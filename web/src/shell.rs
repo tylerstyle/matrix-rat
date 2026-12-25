@@ -1945,9 +1945,12 @@ impl Shell {
         if self.stopped() {
             return;
         }
-        let mut latch = self.latch();
-        let event = latch.press_bar(key);
-        self.set_latch(latch);
+        let (event, dirty) = self.app.try_borrow_mut().map_or((None, false), |mut app| {
+            (app.press_bar_key(key), app.take_dirty())
+        });
+        if dirty {
+            self.ask_frame();
+        }
         if let Some(event) = event {
             let gesture = if key == BarKey::Paste {
                 GestureFocus::Preserve

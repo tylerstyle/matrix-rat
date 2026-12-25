@@ -900,6 +900,15 @@ fn draw_set_up(frame: &mut Frame, app: &mut App, area: Rect, form: &mut SetUpFor
                 Role::Muted,
             );
         }
+        SetUpStep::Sure => {
+            text(
+                "The recovery key you have now stops working as soon as the new one is made, \
+                 also where you wrote it down or saved it.",
+                Role::Text,
+            );
+            text("", Role::Text);
+            text("Make a new one only if you can save it now.", Role::Muted);
+        }
         SetUpStep::Ask => {
             if form.from_hint {
                 text(

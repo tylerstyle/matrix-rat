@@ -35,6 +35,15 @@ const KEY_PAUSE: Duration = Duration::from_millis(400);
 /// whole there, in less.
 const WORD_TAKES: Duration = Duration::from_secs(1);
 
+/// For this long after the chat opened that was asked for, with the message that was begun
+/// meanwhile, a key is still one for the window where it was begun ([`App::along`]).
+const ALONG: Duration = WORD_TAKES;
+
+/// For this long after the app took a text field away by itself, a tap on the key bar does
+/// nothing: an on-screen keyboard closes with the field, and the bar comes to where the keys
+/// were that the user still taps.
+const BAR_RESTS: Duration = crate::verify::GUARD;
+
 /// Said when the first of what was typed goes nowhere, and nothing else is said already. Short
 /// enough for a phone's width.
 pub(super) const TYPED_FOR_BEFORE: &str = "Screen changed: pause, then type on";
@@ -114,6 +123,20 @@ pub(super) struct KeysWent {
     typed: Typed,
     /// Keys go nowhere since, and the user was told.
     told: bool,
+    /// The app moved the keys to `to` together with what was being typed, as the user had
+    /// asked: when.
+    along: Option<Instant>,
+}
+
+/// What an input becomes that comes just after the app took what was being typed along.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Along {
+    /// What it is: more of the text, or nothing to do with it.
+    Itself,
+    /// A line break in the text, where Enter would send it now.
+    NewLine,
+    /// It goes nowhere: it was for the window before.
+    Nowhere,
 }
 
 /// Never where: the room's id stays out of `Debug` output.
@@ -150,6 +173,11 @@ impl Input {
             Self::Key | Self::Click | Self::Other => Typed::Nothing,
         }
     }
+}
+
+/// Whether the key bar still does nothing at `now`, after the app took a field at `taken`.
+fn bar_rests(taken: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(taken) < BAR_RESTS
 }
 
 impl App {
@@ -234,6 +262,62 @@ impl App {
         }
     }
 
+    /// Whether the user's last input left the keys where they go now.
+    pub(super) fn keys_are_here(&self) -> bool {
+        let here = self.keys_place();
+        self.keys_went.as_ref().is_some_and(|went| went.to == here)
+    }
+
+    /// What was being typed went along to where the keys go now, as the user had asked: more
+    /// of it is meant for there.
+    pub(super) fn keys_go_along(&mut self) {
+        let to = self.keys_place();
+        if let Some(went) = &mut self.keys_went {
+            went.to = to;
+            went.moved = None;
+            went.along = Some(Instant::now());
+        }
+    }
+
+    /// What `event` becomes: just after what was being typed went along into the chat that was
+    /// asked for, text goes on there, and any other key was pressed for the window before.
+    /// Enter broke the line there, so it does here, and sends nothing.
+    pub(super) fn along(&self, event: &InputEvent) -> Along {
+        let along = self.keys_went.as_ref().and_then(|went| went.along);
+        if along.is_none_or(|since| since.elapsed() >= ALONG) || !self.keys_are_here() {
+            return Along::Itself;
+        }
+        match event {
+            InputEvent::Key(key) if self.input_kind(event) == Input::Key => {
+                let (code, mods) = keymap::normalize(*key);
+                let plain = !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+                #[expect(
+                    clippy::wildcard_enum_match_arm,
+                    reason = "input events stand in for the terminal's (crate::input)"
+                )]
+                match code {
+                    KeyCode::Enter => Along::NewLine,
+                    KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End if plain => {
+                        Along::Itself
+                    }
+                    _ if Self::is_composer_chord(code, mods) => Along::Itself,
+                    _ => Along::Nowhere,
+                }
+            }
+            InputEvent::Shell(ShellCommand::Submit | ShellCommand::Enter) => Along::NewLine,
+            _ if self.input_kind(event) == Input::Key => Along::Nowhere,
+            InputEvent::Key(_)
+            | InputEvent::Mouse(_)
+            | InputEvent::Scroll { .. }
+            | InputEvent::Paste(_)
+            | InputEvent::Edit { .. }
+            | InputEvent::Shell(_)
+            | InputEvent::Resize(..)
+            | InputEvent::FocusGained
+            | InputEvent::FocusLost => Along::Itself,
+        }
+    }
+
     /// Whether `input` was meant for another place than the one it would go to: the app moved
     /// the keys since the last one, and the user is still typing, or had begun this one before.
     pub(super) fn meant_for_before(&self, input: Input) -> bool {
@@ -314,11 +398,18 @@ impl App {
             Input::Other if moved || to == *before => return,
             Input::Other => typed,
         };
+        // (Not after a click: the user looked.)
+        let along = self
+            .keys_went
+            .as_ref()
+            .and_then(|went| went.along)
+            .filter(|_| input != Input::Click && to == *before);
         self.keys_went = Some(KeysWent {
             to,
             moved: None,
             typed,
             told: false,
+            along,
         });
     }
 
@@ -326,14 +417,30 @@ impl App {
     /// end, or the clock): when it moves the keys, [`Self::drops_typed`] knows.
     pub(super) fn by_itself<T>(&mut self, what: impl FnOnce(&mut Self) -> T) -> T {
         // However long ago the last input was: the next may be on its way.
-        let before = self.keys_went.is_some().then(|| self.keys_place());
+        let before = self.keys_place();
         let done = what(self);
-        if before.is_some_and(|before| before != self.keys_place())
-            && let Some(went) = &mut self.keys_went
-        {
-            went.moved = Some(Instant::now());
+        let now = self.keys_place();
+        if before != now {
+            // (Where what was being typed went along, as the user had asked, so did the field.)
+            let along = |went: &KeysWent| went.along.is_some() && went.to == now;
+            if before.field.is_some()
+                && before.field != now.field
+                && !self.keys_went.as_ref().is_some_and(along)
+            {
+                self.field_taken = Some(Instant::now());
+            }
+            if let Some(went) = &mut self.keys_went {
+                went.moved = Some(Instant::now());
+            }
         }
         done
+    }
+
+    /// Whether a tap on the key bar does nothing just now, see [`BAR_RESTS`]. A field that the
+    /// user closed starts no rest; nor does closing one end a rest that the app began.
+    pub(super) fn key_bar_rests(&self) -> bool {
+        self.field_taken
+            .is_some_and(|taken| bar_rests(taken, Instant::now()))
     }
 
     /// For the tests, where no time passes: the user looks at what has changed, and presses
@@ -347,8 +454,11 @@ impl App {
     /// longer ago.
     #[cfg(test)]
     fn time_passes(&mut self, time: Duration) {
-        let moved = self.keys_went.as_mut().and_then(|went| went.moved.as_mut());
-        for at in self.verify.last_key.iter_mut().chain(moved) {
+        let went = self.keys_went.as_mut();
+        let app_did = went.map(|went| [went.moved.as_mut(), went.along.as_mut()]);
+        let app_did = app_did.into_iter().flatten().flatten();
+        let app_did = app_did.chain(self.field_taken.as_mut());
+        for at in self.verify.last_key.iter_mut().chain(app_did) {
             *at = at.checked_sub(time).expect("the clock goes back that far");
         }
     }
@@ -380,6 +490,7 @@ impl App {
 
     /// The text field that a shell has of its own was tapped: the user looked at it.
     pub fn field_tapped(&mut self) {
+        self.first_room_touched();
         self.keys_moved_by_user();
     }
 
@@ -899,31 +1010,658 @@ mod tests {
         assert!(app.toast.is_none(), "nothing was held back");
     }
 
-    /// A room that was asked for with Enter opens a moment later, by itself: the first message
-    /// there may be typed in one go with the address before.
-    #[test]
-    fn typing_goes_on_at_once_in_the_room_that_was_asked_for() {
-        let (mut app, mut commands) = connected();
+    const BOB: &str = "!bob:example.org";
+
+    /// "New chat" with bob, as a phone's or a terminal's user asks for it.
+    fn chat_asked_for(app: &mut App, commands: &mut Commands) {
         app.perform(Action::Manage(crate::manage::Click::Stage(
             crate::manage::Stage::Direct,
         )));
-        type_in(&mut app, "@bob:example.org");
-        enter(&mut app);
-        assert_eq!(sent(&mut commands).len(), 1);
-        // (A character for the window that waits goes nowhere, as always.)
-        type_in(&mut app, "h");
+        type_in(app, "@bob:example.org");
+        enter(app);
+        assert_eq!(sent(commands), ["Manage(DirectChat(create: true))"]);
+    }
+
+    /// The server's answer to the request made last.
+    fn answered(app: &mut App, result: Result<String, String>) {
         app.on_matrix(MatrixEvent::Manage(ManageEvent::Opened {
             request: app.manage.requests_for_test(),
-            result: Ok(CATS.into()),
+            result,
         }));
+    }
+
+    /// The chat with bob comes into the room list, where the other two are already.
+    fn bob_is_listed(app: &mut App) {
+        app.on_matrix(MatrixEvent::Rooms(vec![
+            room(RATS, "Rats"),
+            room(CATS, "Cats"),
+            room(BOB, "bob"),
+        ]));
+    }
+
+    /// What is written in the window that waits for a chat.
+    fn begun(app: &App) -> &str {
+        match &app.modal {
+            Some(crate::modal::Modal::New(popup)) if popup.takes_message() => &popup.message,
+            other => panic!("no message is taken: {other:?}"),
+        }
+    }
+
+    /// A chat that was asked for with Enter opens a moment later, by itself: the first message
+    /// there may be typed in one go with the address before. Whatever comes first of the
+    /// answer and the room list, no letter of it is lost, and nothing is sent.
+    #[test]
+    fn typing_goes_on_at_once_in_the_room_that_was_asked_for() {
+        let (mut app, mut commands) = connected();
+        chat_asked_for(&mut app, &mut commands);
+        type_in(&mut app, "hel");
+        assert_eq!(begun(&app), "hel");
+        answered(&mut app, Ok(BOB.into()));
+        // The server has it, the room list not yet.
+        assert_eq!(app.open_room_id(), Some(RATS));
+        type_in(&mut app, "lo b");
+        assert_eq!(begun(&app), "hello b");
+        bob_is_listed(&mut app);
         assert!(app.modal.is_none(), "{:?}", app.modal);
-        assert_eq!(app.open_room_id(), Some(CATS));
-        type_in(&mut app, "ello bob");
-        assert_eq!(app.composer.text(), "ello bob");
+        assert_eq!(app.open_room_id(), Some(BOB));
+        type_in(&mut app, "ob");
+        assert_eq!(app.composer.text(), "hello bob");
+        assert!(app.toast.is_none(), "nothing was held back");
+        assert_eq!(sent(&mut commands), Vec::<String>::new());
+        // The user sees whom the message is for, and sends it.
+        after(&mut app, ALONG);
         enter(&mut app);
         assert!(app.composer.is_empty());
         assert_eq!(sent(&mut commands).len(), 1);
+    }
+
+    /// The same where the chat is in the room list already.
+    #[test]
+    fn what_is_begun_goes_into_a_chat_that_is_listed_already() {
+        let (mut app, mut commands) = connected();
+        chat_asked_for(&mut app, &mut commands);
+        type_in(&mut app, "h");
+        answered(&mut app, Ok(CATS.into()));
+        assert!(app.modal.is_none(), "{:?}", app.modal);
+        assert_eq!(app.open_room_id(), Some(CATS));
+        type_in(&mut app, "i");
+        assert_eq!(app.composer.text(), "hi");
         assert!(app.toast.is_none(), "nothing was held back");
+        assert_eq!(sent(&mut commands), Vec::<String>::new());
+    }
+
+    /// Enter breaks the line there, and so does one pressed as the chat opens. The caret goes
+    /// along as it was.
+    #[test]
+    fn an_enter_for_the_message_that_is_begun_sends_nothing() {
+        let (mut app, mut commands) = connected();
+        chat_asked_for(&mut app, &mut commands);
+        enter(&mut app);
+        type_in(&mut app, "hello bob");
+        enter(&mut app);
+        press(&mut app, KeyCode::Enter, KeyModifiers::SHIFT);
+        app.on_event(InputEvent::Shell(ShellCommand::Submit));
+        type_in(&mut app, "bye");
+        assert_eq!(begun(&app), "\nhello bob\n\n\nbye");
+        press(&mut app, KeyCode::Left, KeyModifiers::NONE);
+        answered(&mut app, Ok(CATS.into()));
+        type_in(&mut app, "-");
+        assert_eq!(app.composer.text(), "\nhello bob\n\n\nby-e");
+        for event in [
+            InputEvent::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            InputEvent::Shell(ShellCommand::Submit),
+            InputEvent::Shell(ShellCommand::Enter),
+        ] {
+            app.on_event(event);
+        }
+        assert_eq!(app.composer.text(), "\nhello bob\n\n\nby-\n\n\ne");
+        assert_eq!(sent(&mut commands), Vec::<String>::new());
+    }
+
+    /// A key that is neither text nor Enter was pressed for the window: as the chat opens it
+    /// moves nothing on and opens nothing. The user's own click ends that at once.
+    #[test]
+    fn a_key_for_the_window_does_nothing_in_the_chat_that_just_opened() {
+        for ends in [false, true] {
+            let (mut app, mut commands) = connected();
+            chat_asked_for(&mut app, &mut commands);
+            type_in(&mut app, "hello");
+            answered(&mut app, Ok(CATS.into()));
+            if ends {
+                drawn(&mut app);
+                let area = app.hits.rect_of(HitId::ComposerText).unwrap();
+                app.on_event(InputEvent::Mouse(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: area.x + 5,
+                    row: area.y,
+                    modifiers: KeyModifiers::NONE,
+                }));
+            }
+            if !ends {
+                press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+                assert_eq!(app.open_room_id(), Some(CATS));
+            }
+            for (code, mods) in [
+                (KeyCode::F(2), KeyModifiers::NONE),
+                (KeyCode::Char('g'), KeyModifiers::CONTROL),
+            ] {
+                press(&mut app, code, mods);
+                assert_eq!(app.modal.is_some(), ends, "{code:?}");
+                app.modal = None;
+                app.focus = Pane::Composer;
+            }
+            press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+            assert_eq!(app.focus != Pane::Composer, ends);
+            app.focus = Pane::Composer;
+            app.on_event(InputEvent::Shell(ShellCommand::SendComposer));
+            assert_eq!(app.composer.is_empty(), ends);
+            assert_eq!(sent(&mut commands).len(), usize::from(ends));
+            if !ends {
+                assert_eq!(app.composer.text(), "hello");
+                after(&mut app, ALONG);
+                press(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+                assert!(app.modal.is_some(), "it is over soon");
+            }
+        }
+    }
+
+    /// The page's field is the same one before and after, with the same text: the word that is
+    /// being swiped, or composed, goes on in it.
+    #[test]
+    fn a_word_on_its_way_goes_along_into_the_chat_that_was_asked_for() {
+        let (mut app, mut commands) = connected();
+        app.set_platform(crate::platform::Platform::Browser);
+        chat_asked_for(&mut app, &mut commands);
+        let field = |app: &App| {
+            let focus = app.text_focus().expect("a field has the focus");
+            (focus.kind(), focus.label(), focus.text().to_owned())
+        };
+        let message = |text: &str| (crate::app::TextKind::Composer, "Message", text.to_owned());
+        assert_eq!(field(&app), message(""));
+        assert!(app.text_focus().is_some_and(|focus| focus.auto_focus()));
+        field_holds(&mut app, "Hello\nB");
+        assert_eq!(begun(&app), "Hello\nB");
+        assert_eq!(field(&app), message("Hello\nB"));
+        answered(&mut app, Ok(CATS.into()));
+        assert_eq!(app.open_room_id(), Some(CATS));
+        assert_eq!(field(&app), message("Hello\nB"));
+        app.take_field_stale();
+        after(&mut app, Duration::from_millis(1_800));
+        field_holds(&mut app, "Hello\nBob");
+        assert_eq!(app.composer.text(), "Hello\nBob");
+        assert!(!app.take_field_stale(), "it holds what the app has");
+        assert!(app.toast.is_none(), "nothing was held back");
+        assert_eq!(sent(&mut commands), Vec::<String>::new());
+    }
+
+    /// Nothing came of it: the address is there again with the error, and what was typed waits
+    /// in the same window for the next try. What follows at once is not typed into the address.
+    #[test]
+    fn what_is_begun_waits_for_the_next_try_when_the_chat_cannot_be_made() {
+        let (mut app, mut commands) = connected();
+        chat_asked_for(&mut app, &mut commands);
+        type_in(&mut app, "hello ");
+        answered(&mut app, Err("Could not start the chat: not now".into()));
+        type_in(&mut app, "bob");
+        let Some(crate::modal::Modal::New(popup)) = &app.modal else {
+            panic!("the window is gone");
+        };
+        assert_eq!(&*popup.user, "@bob:example.org");
+        assert_eq!(&*popup.message, "hello ");
+        assert!(popup.error.is_some() && !popup.takes_message());
+        let screen = drawn(&mut app);
+        assert!(
+            screen.contains("Message") && screen.contains("hello"),
+            "{screen}"
+        );
+        after(&mut app, TEXT_PAUSE);
+        enter(&mut app);
+        assert_eq!(sent(&mut commands), ["Manage(DirectChat(create: true))"]);
+        type_in(&mut app, "bob");
+        assert_eq!(begun(&app), "hello bob");
+        answered(&mut app, Ok(CATS.into()));
+        assert_eq!(app.composer.text(), "hello bob");
+        assert_eq!(app.open_room_id(), Some(CATS));
+        assert_eq!(sent(&mut commands), Vec::<String>::new());
+    }
+
+    /// Esc, pressed twice, drops what was typed with the window, also when the chat is made already and only
+    /// not listed yet: it does not open then, and nothing is put anywhere.
+    #[test]
+    fn what_is_begun_goes_nowhere_once_the_window_is_closed() {
+        for made in [false, true] {
+            let (mut app, mut commands) = connected();
+            type_in(&mut app, "a draft");
+            chat_asked_for(&mut app, &mut commands);
+            type_in(&mut app, "hello");
+            if made {
+                answered(&mut app, Ok(BOB.into()));
+            }
+            press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+            assert_eq!(begun(&app), "hello", "the first one asks");
+            press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+            assert!(app.modal.is_none());
+            if !made {
+                answered(&mut app, Ok(BOB.into()));
+            }
+            assert!(app.toast.is_some(), "the user is told");
+            bob_is_listed(&mut app);
+            assert_eq!(app.open_room_id(), Some(RATS), "{made}");
+            assert_eq!(app.composer.text(), "a draft", "{made}");
+            assert_eq!(sent(&mut commands), Vec::<String>::new());
+        }
+    }
+
+    /// The answer to an earlier request, whose window was closed, is none to the one that is
+    /// open now, with another message begun in it.
+    #[test]
+    fn what_is_begun_does_not_go_into_the_chat_of_an_older_request() {
+        let (mut app, mut commands) = connected();
+        chat_asked_for(&mut app, &mut commands);
+        let older = app.manage.requests_for_test();
+        type_in(&mut app, "for bob");
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        chat_asked_for(&mut app, &mut commands);
+        type_in(&mut app, "for cat");
+        app.on_matrix(MatrixEvent::Manage(ManageEvent::Opened {
+            request: older,
+            result: Ok(BOB.into()),
+        }));
+        bob_is_listed(&mut app);
+        assert_eq!(begun(&app), "for cat");
+        assert_eq!(app.open_room_id(), Some(RATS));
+        answered(&mut app, Ok(CATS.into()));
+        assert_eq!(app.open_room_id(), Some(CATS));
+        assert_eq!(app.composer.text(), "for cat");
+    }
+
+    /// The room in which the rats' room goes on.
+    const NEXT: &str = "!next:example.org";
+
+    /// The room list, where that room is or is not yet, and so is the chat with bob.
+    fn lists(app: &mut App, next: bool, bob: bool) {
+        let mut rats = room(RATS, "Rats");
+        rats.lineage.tombstoned = true;
+        rats.lineage.successor = Some(NEXT.into());
+        let mut rooms = vec![rats, room(CATS, "Cats")];
+        if next {
+            let mut next = room(NEXT, "Rats again");
+            next.lineage.predecessor = Some(RATS.into());
+            rooms.push(next);
+        }
+        if bob {
+            rooms.push(room(BOB, "bob"));
+        }
+        app.on_matrix(MatrixEvent::Rooms(rooms));
+    }
+
+    fn opened(app: &mut App, request: u64, room_id: &str) {
+        app.on_matrix(MatrixEvent::Manage(ManageEvent::Opened {
+            request,
+            result: Ok(room_id.into()),
+        }));
+    }
+
+    /// The rats' next room is asked for, by "Go to new room" or by the upgrade that makes it,
+    /// and then a chat with bob, with a message begun. Both are made (`first`: the room's
+    /// answer comes before the chat's), and the room list has neither.
+    fn next_room_and_chat(upgrade: bool, first: bool) -> (App, Commands) {
+        let (mut app, mut commands) = connected();
+        lists(&mut app, false, false);
+        let next = if upgrade {
+            app.note_upgrade(700);
+            700
+        } else {
+            app.perform(Action::GoToNewRoom);
+            let sent = sent(&mut commands);
+            assert!(
+                matches!(sent.as_slice(), [one] if one.starts_with("Manage(FollowTombstone(")),
+                "{sent:?}"
+            );
+            app.manage.requests_for_test()
+        };
+        chat_asked_for(&mut app, &mut commands);
+        type_in(&mut app, "hel");
+        let mut answers = [(next, NEXT), (app.manage.requests_for_test(), BOB)];
+        if !first {
+            answers.reverse();
+        }
+        for (request, room_id) in answers {
+            opened(&mut app, request, room_id);
+        }
+        type_in(&mut app, "lo");
+        assert_eq!(begun(&app), "hello");
+        assert_eq!(app.open_room_id(), Some(RATS));
+        (app, commands)
+    }
+
+    /// Another room that was asked for opens behind the window, once it is listed. It gets
+    /// nothing of what is typed, and the chat still opens with all of it.
+    #[test]
+    fn what_is_begun_does_not_go_into_another_room_that_opens_meanwhile() {
+        for (upgrade, first) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (mut app, mut commands) = next_room_and_chat(upgrade, first);
+            lists(&mut app, true, false);
+            assert_eq!(app.open_room_id(), Some(NEXT), "{upgrade} {first}");
+            assert!(app.composer.is_empty(), "{upgrade} {first}");
+            type_in(&mut app, " b");
+            assert_eq!(begun(&app), "hello b", "{upgrade} {first}");
+            lists(&mut app, true, true);
+            assert!(app.modal.is_none(), "{:?}", app.modal);
+            assert_eq!(app.open_room_id(), Some(BOB), "{upgrade} {first}");
+            type_in(&mut app, "ob");
+            assert_eq!(app.composer.text(), "hello bob", "{upgrade} {first}");
+            app.open_room(app.rooms.iter().position(|room| room.id == NEXT).unwrap());
+            assert!(app.composer.is_empty(), "{upgrade} {first}");
+            assert_eq!(sent(&mut commands), Vec::<String>::new());
+        }
+    }
+
+    /// The user goes on writing in the chat: the other room does not take its place, whether it
+    /// is listed at the same time or later.
+    #[test]
+    fn the_chat_with_what_is_begun_stays_open_when_another_room_comes() {
+        for upgrade in [false, true] {
+            for at_once in [false, true] {
+                let (mut app, mut commands) = next_room_and_chat(upgrade, at_once);
+                lists(&mut app, at_once, true);
+                assert_eq!(app.open_room_id(), Some(BOB), "{upgrade} {at_once}");
+                type_in(&mut app, " bob");
+                lists(&mut app, true, true);
+                assert_eq!(app.open_room_id(), Some(BOB), "{upgrade} {at_once}");
+                assert_eq!(app.composer.text(), "hello bob", "{upgrade} {at_once}");
+                assert_eq!(sent(&mut commands), Vec::<String>::new());
+            }
+        }
+    }
+
+    /// Without the window the chat does not open any more, and the other room still does.
+    #[test]
+    fn closing_the_window_ends_the_wait_for_its_own_chat_only() {
+        for upgrade in [false, true] {
+            let (mut app, mut commands) = next_room_and_chat(upgrade, false);
+            press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+            press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+            assert!(app.modal.is_none(), "{:?}", app.modal);
+            lists(&mut app, true, true);
+            assert_eq!(app.open_room_id(), Some(NEXT), "{upgrade}");
+            assert!(app.composer.is_empty(), "{upgrade}");
+            assert_eq!(sent(&mut commands), Vec::<String>::new());
+        }
+    }
+
+    /// The same with a room that was made in a window before this one, which closed with the
+    /// answer: it is listed while the chat is not.
+    #[test]
+    fn what_is_begun_does_not_go_into_a_room_that_was_made_before() {
+        use crate::manage::{NewPopup, Stage};
+        let (mut app, mut commands) = connected();
+        let mut older = NewPopup::new(Stage::Create);
+        older.busy = Some("Creating the room…");
+        older.request = Some(700);
+        app.modal = Some(Modal::New(Box::new(older)));
+        opened(&mut app, 700, NEXT);
+        assert!(app.modal.is_none(), "{:?}", app.modal);
+        chat_asked_for(&mut app, &mut commands);
+        type_in(&mut app, "hello");
+        answered(&mut app, Ok(BOB.into()));
+        lists(&mut app, true, false);
+        assert_eq!(app.open_room_id(), Some(NEXT));
+        assert_eq!(begun(&app), "hello");
+        assert!(app.composer.is_empty());
+        lists(&mut app, true, true);
+        assert_eq!(app.open_room_id(), Some(BOB));
+        assert_eq!(app.composer.text(), "hello");
+        assert_eq!(sent(&mut commands), Vec::<String>::new());
+    }
+
+    /// What waits in the chat's message box stays, and what was begun comes after it.
+    #[test]
+    fn what_is_begun_comes_after_the_draft_of_the_chat() {
+        let (mut app, mut commands) = connected();
+        app.open_room(1);
+        type_in(&mut app, "an old draft");
+        app.open_room(0);
+        chat_asked_for(&mut app, &mut commands);
+        type_in(&mut app, "hello");
+        answered(&mut app, Ok(CATS.into()));
+        type_in(&mut app, " bob");
+        assert_eq!(app.composer.text(), "an old draft\n\nhello bob");
+        assert_eq!(sent(&mut commands), Vec::<String>::new());
+    }
+
+    /// A message there that is being changed stays what it is: what was begun waits behind it.
+    #[test]
+    fn what_is_begun_waits_behind_a_message_that_is_being_changed() {
+        let (mut app, mut commands) = connected();
+        let own = Message {
+            id: "e1".into(),
+            item: Some(ItemRef::Event("$e1:example.org".into())),
+            sender: "me".into(),
+            sender_id: Some("@me:example.org".into()),
+            body: "see you".into(),
+            own: true,
+            ..Message::default()
+        };
+        app.on_matrix(MatrixEvent::Timeline {
+            room_id: RATS.into(),
+            generation: app.generation,
+            messages: vec![own],
+            reached_start: true,
+            detached: None,
+        });
+        app.perform(Action::EditLast);
+        assert!(matches!(app.compose_mode, ComposeMode::Edit(_)));
+        chat_asked_for(&mut app, &mut commands);
+        type_in(&mut app, "hello ");
+        // Bob's chat is the room that is open.
+        answered(&mut app, Ok(RATS.into()));
+        type_in(&mut app, "bob");
+        assert_eq!(app.composer.text(), "see you");
+        assert!(matches!(app.compose_mode, ComposeMode::Edit(_)));
+        after(&mut app, TEXT_PAUSE);
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(matches!(app.compose_mode, ComposeMode::Normal));
+        assert_eq!(app.composer.text(), "hello ");
+        assert_eq!(sent(&mut commands), Vec::<String>::new());
+    }
+
+    /// A chat that the room list does not get for a minute does not open by itself any more:
+    /// the window says so and keeps what was typed.
+    #[test]
+    fn a_chat_that_is_not_listed_in_time_leaves_the_message_in_the_window() {
+        let (mut app, mut commands) = connected();
+        chat_asked_for(&mut app, &mut commands);
+        type_in(&mut app, "hello");
+        answered(&mut app, Ok(BOB.into()));
+        app.on_tick();
+        assert_eq!(begun(&app), "hello");
+        let Some(crate::modal::Modal::New(popup)) = &mut app.modal else {
+            panic!("the window is gone");
+        };
+        let ago = crate::app::rooms::OPEN_WITHIN + Duration::from_secs(1);
+        let (_, since) = popup.made.as_mut().expect("the chat is made");
+        *since = since
+            .checked_sub(ago)
+            .expect("the clock goes back that far");
+        app.on_tick();
+        type_in(&mut app, " bob");
+        let Some(crate::modal::Modal::New(popup)) = &app.modal else {
+            panic!("the window is gone");
+        };
+        assert!(popup.error.is_some() && !popup.takes_message());
+        assert_eq!(&*popup.message, "hello");
+        assert_eq!(&*popup.user, "@bob:example.org");
+        bob_is_listed(&mut app);
+        assert_eq!(app.open_room_id(), Some(RATS));
+        assert!(app.modal.is_some());
+    }
+
+    /// What is begun is bounded, and what is pasted into it keeps its lines.
+    #[test]
+    fn what_is_begun_takes_a_paste_whole_and_no_more_than_a_message_can_hold() {
+        let (mut app, mut commands) = connected();
+        chat_asked_for(&mut app, &mut commands);
+        app.on_event(InputEvent::Paste("one\r\ntwo\n".into()));
+        assert_eq!(begun(&app), "one\ntwo\n");
+        // Eight bytes of these are there, and three more go in each time: the last does not fit.
+        app.on_event(InputEvent::Paste("\u{20ac}".repeat(30_000)));
+        let most = crate::manage::MESSAGE_MAX;
+        assert_eq!((most - 8) % 3, 2);
+        assert_eq!(begun(&app).len(), most - 2);
+        assert!(begun(&app).ends_with("\u{20ac}\u{20ac}"));
+        app.on_event(InputEvent::Paste("rat".into()));
+        assert_eq!(begun(&app).len(), most);
+        answered(&mut app, Ok(CATS.into()));
+        assert_eq!(app.composer.text().len(), most);
+        assert!(app.composer.text().ends_with("\u{20ac}ra"));
+        assert_eq!(sent(&mut commands), Vec::<String>::new());
+    }
+
+    /// The session ends elsewhere: what was begun goes into no chat of the next one by itself.
+    /// (It waits in its window, see [`crate::app::begun`].)
+    #[test]
+    fn what_is_begun_goes_into_no_chat_after_the_session() {
+        let (mut app, mut commands) = connected();
+        chat_asked_for(&mut app, &mut commands);
+        type_in(&mut app, "hello");
+        app.on_matrix(login_again());
+        assert!(matches!(&app.modal, Some(crate::modal::Modal::Login(_))));
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@me:example.org".into(),
+        });
+        answered(&mut app, Ok(CATS.into()));
+        app.on_matrix(both());
+        assert!(app.composer.is_empty());
+    }
+
+    /// The on-screen keyboard closes with the field that the app takes away, and the key bar
+    /// comes to where its keys were: the taps that are still on their way there do nothing.
+    #[test]
+    fn the_key_bar_rests_for_a_moment_after_the_app_took_the_field_away() {
+        use crate::keybar::{BarKey, LatchState};
+        type Typing = fn(&mut App);
+        let typing: [Typing; 3] = [
+            |app| field_holds(app, "see you at"),
+            // Nothing yet: the field was tapped only.
+            |_| {},
+            // The recovery key, in the window that asks for it.
+            |app| {
+                app.on_matrix(MatrixEvent::Recovery(
+                    crate::matrix::RecoveryStatus::NeedsKey,
+                ));
+                app.on_tick();
+                assert!(matches!(app.modal, Some(Modal::Recovery(_))));
+                field_holds(app, "EsTx 1234");
+            },
+        ];
+        let tap = |app: &mut App, key: BarKey, on_the_grid: bool| {
+            if on_the_grid {
+                drawn(app);
+                let at = app.hits.rect_of(HitId::KeyBar(key)).expect("on the bar");
+                app.on_event(InputEvent::Mouse(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: at.x,
+                    row: at.y,
+                    modifiers: KeyModifiers::NONE,
+                }));
+            } else if let Some(event) = app.press_bar_key(key) {
+                app.on_event(event);
+            }
+        };
+        let field = |app: &App| app.text_focus().map(|focus| focus.label());
+        for begin in typing {
+            for on_the_grid in [false, true] {
+                let (mut app, _commands) = connected();
+                app.set_platform(crate::platform::Platform::Browser);
+                app.set_key_bar(true);
+                begin(&mut app);
+                app.on_matrix(login_again());
+                let first = field(&app);
+                assert!(matches!(app.modal, Some(Modal::Login(_))) && first.is_some());
+                app.take_os_requests();
+                for key in [
+                    BarKey::Tab,
+                    BarKey::Ctrl,
+                    BarKey::Down,
+                    BarKey::Palette,
+                    BarKey::Paste,
+                    BarKey::Esc,
+                ] {
+                    tap(&mut app, key, on_the_grid);
+                }
+                app.long_press_bar_key(BarKey::Alt);
+                assert_eq!(field(&app), first, "Tab and the arrow move nothing on");
+                assert!(matches!(app.modal, Some(Modal::Login(_))));
+                assert!(app.take_os_requests().is_empty(), "nothing is pasted");
+                assert!(!app.should_quit());
+                assert_eq!(app.key_bar_latch().ctrl, LatchState::Off);
+                assert_eq!(app.key_bar_latch().alt, LatchState::Off);
+                // A moment later the bar is one again.
+                after(&mut app, BAR_RESTS);
+                tap(&mut app, BarKey::Ctrl, on_the_grid);
+                assert_eq!(app.key_bar_latch().ctrl, LatchState::Latched);
+                tap(&mut app, BarKey::Ctrl, on_the_grid);
+                app.long_press_bar_key(BarKey::Alt);
+                assert_eq!(app.key_bar_latch().alt, LatchState::Locked);
+            }
+        }
+    }
+
+    /// To the moment.
+    #[test]
+    fn the_key_bar_rests_until_its_time_is_over() {
+        let taken = Instant::now();
+        let last = BAR_RESTS.checked_sub(Duration::from_millis(1)).unwrap();
+        assert!(bar_rests(taken, taken));
+        assert!(bar_rests(taken, taken + last));
+        assert!(!bar_rests(taken, taken + BAR_RESTS));
+    }
+
+    /// The app took a field away, and the user closes another one just after: the taps that
+    /// were on their way still are.
+    #[test]
+    fn closing_a_field_does_not_end_the_rest_of_the_key_bar() {
+        let (mut app, _commands) = writing_a_topic();
+        app.on_matrix(details(false));
+        assert!(app.key_bar_rests());
+        app.perform(Action::OpenPalette);
+        app.keys_moved_by_user();
+        field_holds(&mut app, "se");
+        assert_eq!(
+            app.text_focus()
+                .map(|focus| focus.text().to_owned())
+                .as_deref(),
+            Some("se")
+        );
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.modal.is_none(), "{:?}", app.modal);
+        assert!(app.key_bar_rests());
+        after(&mut app, BAR_RESTS);
+        assert!(!app.key_bar_rests());
+    }
+
+    /// A field that the user closed, or took along into the chat that was asked for, leaves
+    /// the bar as it is.
+    #[test]
+    fn the_key_bar_does_not_rest_after_what_the_user_did_with_the_field() {
+        use crate::keybar::BarKey;
+        let (mut app, mut commands) = connected();
+        app.set_platform(crate::platform::Platform::Browser);
+        app.set_key_bar(true);
+        app.perform(Action::OpenPalette);
+        field_holds(&mut app, "se");
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.modal.is_none() && !app.key_bar_rests());
+        chat_asked_for(&mut app, &mut commands);
+        field_holds(&mut app, "hello");
+        answered(&mut app, Ok(CATS.into()));
+        assert_eq!(app.composer.text(), "hello");
+        assert!(!app.key_bar_rests());
+        let event = app.press_bar_key(BarKey::Left).expect("an arrow");
+        app.on_event(event);
+        assert_eq!(app.composer.cursor(), 4);
     }
 
     /// Keys that type nothing are held back only for a moment, however fast they follow each

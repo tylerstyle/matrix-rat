@@ -144,6 +144,10 @@ pub struct OfflineDrafts {
     /// down when it came): a quit before the merge writes it back below this run's
     /// edits instead of over it.
     unmerged_file: Option<(String, Vec<PendingDraft>)>,
+    /// By account, the message that was begun in the "New chat" window as the session ended.
+    /// Its chat is not there, so it is no draft: the window opens again with it
+    /// ([`App::reopen_begun_chat`]).
+    pub(super) kept_chats: HashMap<String, super::begun::KeptChat>,
 }
 
 /// Hand-written: never print account IDs, room IDs, thread IDs, or draft text.
@@ -168,6 +172,7 @@ impl std::fmt::Debug for OfflineDrafts {
                 "unmerged_file",
                 &self.unmerged_file.as_ref().map(|(_, drafts)| drafts.len()),
             )
+            .field("kept_chats", &self.kept_chats.len())
             .finish()
     }
 }
@@ -179,6 +184,7 @@ impl OfflineDrafts {
         self.applied_file_owner = None;
         self.file_locked = false;
         self.unmerged_file = None;
+        self.kept_chats.clear();
     }
 
     pub(super) fn mark_file_locked(&mut self) {
@@ -629,6 +635,50 @@ impl App {
     /// Clears any remembered auto-open carry-over scope.
     pub(super) fn clear_carried_draft(&mut self) {
         self.drafts.carried = None;
+    }
+
+    /// The first message to somebody, begun while the chat was being made: it goes into the
+    /// message box of that chat, which is open now, with the caret where it was. Unsent, and
+    /// after what waits there. False if the box holds a message that is being changed: the
+    /// new one waits behind that, and nothing of it is typed into the other.
+    pub(super) fn go_on_in_chat(&mut self, text: &str, cursor: usize) -> bool {
+        // An Enter too many is no message.
+        let text = if text.trim().is_empty() { "" } else { text };
+        // What the chat has is looked at first, so that what comes counts as written now.
+        self.note_draft();
+        let editing = matches!(self.compose_mode, ComposeMode::Edit(_));
+        if text.is_empty() {
+            return !editing;
+        }
+        if editing {
+            let stash = self.edit_stash.take().unwrap_or_default();
+            self.edit_stash = Some(if stash.trim().is_empty() {
+                text.to_owned()
+            } else {
+                format!("{stash}\n\n{text}")
+            });
+            self.show_toast("Your new message waits until the change is done");
+        } else {
+            let scope = self.attach_scope();
+            if let Some((room_id, _)) = &scope {
+                self.save_room_marks(room_id);
+            }
+            let draft = self.composer.take();
+            self.clear_completion_marks();
+            self.composer.set_text_with_cursor(text, cursor);
+            if let Some(scope) = scope {
+                if draft.trim().is_empty() {
+                    // One in the store may be on its way.
+                    self.note_carried_draft(scope);
+                } else {
+                    self.merge_saved_draft(&scope, &draft, true);
+                }
+            }
+            self.sync_completion();
+        }
+        self.note_draft();
+        self.dirty = true;
+        !editing
     }
 
     /// Prepends `draft` (with `draft_marks`) above the current composer text, preserving
@@ -1248,8 +1298,8 @@ impl App {
         }
     }
 
-    /// Preserves unsaved open-composer text, recent `SaveDraft`s, and unacknowledged
-    /// text sends in `offline_drafts` right before `reset_session()` runs for an
+    /// Preserves unsaved open-composer text, recent `SaveDraft`s, unacknowledged text
+    /// sends, and a message begun in the "New chat" window in `offline_drafts` right before `reset_session()` runs for an
     /// involuntary session interruption (`NeedReauth`, `NeedLogin`, `Blocked`). Never
     /// called on explicit user logout.
     pub(super) fn stash_for_session_reset(&mut self, keep_empty: bool) {
@@ -1259,6 +1309,7 @@ impl App {
         let Some(owner) = self.user_id.clone() else {
             return;
         };
+        self.keep_begun_chat(&owner);
         self.note_draft();
         // The open conversation's draft is kept as written, without what is out.
         let mut kept_as_written = None;

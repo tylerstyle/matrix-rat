@@ -434,6 +434,54 @@ fn log_out_does_not_ask_where_it_cannot_be_read() {
     assert!(ui::question_words(&screen.app).is_some());
 }
 
+/// The way out of the "New chat" window with a message written: the words for Esc, on the
+/// window's last line, ask there, whole, and the second tap drops the message.
+#[test]
+fn a_second_tap_on_esc_drops_the_message_that_was_begun() {
+    for size in SIZES {
+        for window in ["extra: new chat starting", "extra: new chat not started"] {
+            let mut screen = Screen::open(size, window, |_| ());
+            let words = if screen.app.key_bar {
+                "Tap again to drop your message"
+            } else {
+                "Esc again drops your message"
+            };
+            let at = screen.app.hits.rect_of(HitId::PopupEscape).unwrap();
+            // The first and the last cell of it.
+            for column in [at.x, at.right() - 1] {
+                let mut screen = Screen::open(size, window, |_| ());
+                let sent = screen.tap_twice_at((column, at.y), words, |screen| {
+                    assert_eq!(ui::question_words(&screen.app).as_deref(), Some(words));
+                    let Some(Modal::New(popup)) = &screen.app.modal else {
+                        panic!("{size:?} {window}: the window is gone");
+                    };
+                    assert_eq!(&*popup.message, "Hello Bob,\nare you there?");
+                });
+                assert!(sent.is_empty(), "{sent:?}");
+                assert!(screen.app.modal.is_none(), "{size:?} {window}");
+            }
+            // The key bar's Esc, or the keyboard's, asks and answers as well.
+            screen.key(KeyCode::Esc);
+            assert!(screen.find(words).is_some(), "{}", screen.text());
+            screen.key(KeyCode::Esc);
+            assert!(screen.app.modal.is_none(), "{size:?} {window}");
+        }
+    }
+    // Where there is no room for all of it, it is short, not cut.
+    for (touch, words) in [(true, "Tap again drops"), (false, "Esc again drops")] {
+        let mut screen = Screen::open((22, 12), "extra: new chat starting", |app| {
+            app.set_key_bar(touch);
+        });
+        screen.key(KeyCode::Esc);
+        assert!(
+            screen.find(&format!(" {words} ")).is_some(),
+            "{}",
+            screen.text()
+        );
+        assert_eq!(ui::question_words(&screen.app).as_deref(), Some(words));
+    }
+}
+
 /// Another button than the one that asks is no answer: the question about an address goes,
 /// and is not there again when the change is through.
 #[test]
