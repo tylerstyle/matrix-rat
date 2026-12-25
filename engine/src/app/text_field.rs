@@ -679,8 +679,9 @@ impl App {
     /// Whether `(col, row)` sits on a text input or the composer pane, so a touch shell
     /// can focus its native text field synchronously inside the tap gesture.
     pub fn is_text_hit(&self, col: u16, row: u16) -> bool {
-        matches!(
-            self.hits.at_rect(col, row).map(|(_, id)| id),
+        let hit = self.hits.at_rect(col, row).map(|(_, id)| id);
+        if matches!(
+            hit,
             Some(
                 crate::ui::hit::HitId::ComposerText
                     | crate::ui::hit::HitId::Pane(Pane::Composer)
@@ -689,6 +690,15 @@ impl App {
                     | crate::ui::hit::HitId::InputLabel(_)
                     | crate::ui::hit::HitId::Field(_)
             )
+        ) {
+            return true;
+        }
+        matches!(
+            (hit, &self.modal),
+            (
+                Some(crate::ui::hit::HitId::PollFormSlot(slot_idx)),
+                Some(Modal::PollForm(form)),
+            ) if form.slots().get(slot_idx) == Some(&crate::modal::PollFormSlot::AddAnswer)
         )
     }
 
@@ -1366,7 +1376,13 @@ impl App {
         let modal = &mut self.modal;
         match target {
             InputTarget::Login(slot) => match modal {
-                Some(Modal::Login(form)) => form.field_at_mut(slot).map_or(Ignored, set),
+                Some(Modal::Login(form)) => {
+                    let outcome = form.field_at_mut(slot).map_or(Ignored, set);
+                    if outcome.changed() {
+                        form.clear_attempt_error();
+                    }
+                    outcome
+                }
                 _ => Ignored,
             },
             InputTarget::Recovery => match modal {
@@ -4707,5 +4723,90 @@ mod tests {
         assert!(app.room_filter_active());
         app.reset_session();
         assert!(!app.room_filter_active());
+    }
+
+    #[test]
+    fn login_edit_line_clears_error_when_text_changes() {
+        let mut app = App::demo();
+        let mut form = crate::modal::LoginForm::new(None);
+        form.set_attempt_error("Bad homeserver".to_owned());
+        app.modal = Some(Modal::Login(form));
+        let target = LineTarget::Input(InputTarget::Login(0));
+        // Editing to the existing value ("matrix.org") does not change the field.
+        let _ = app.edit_line(target, "matrix.org", 10);
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Login(form)) if form.error.as_deref() == Some("Bad homeserver")
+        ));
+        // Changing the text clears the stale attempt error.
+        let _ = app.edit_line(target, "example.org", 11);
+        match &app.modal {
+            Some(Modal::Login(form)) => assert_eq!(form.error, None),
+            other => panic!("expected login modal: {other:?}"),
+        }
+
+        // NeedLogin and blocked errors stay visible while editing.
+        app.modal = Some(Modal::Login(crate::modal::LoginForm::new(Some(
+            "Session ended".to_owned(),
+        ))));
+        let _ = app.edit_line(target, "example.org", 11);
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Login(form)) if form.error.as_deref() == Some("Session ended")
+        ));
+        app.modal = Some(Modal::Login(crate::modal::LoginForm::blocked(
+            crate::matrix::Hold::Keyring,
+            "Keyring locked".to_owned(),
+        )));
+        let _ = app.edit_line(target, "example.org", 11);
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Login(form)) if form.error.as_deref() == Some("Keyring locked")
+        ));
+    }
+
+    #[test]
+    fn is_text_hit_matches_poll_add_answer_only() {
+        let mut app = App::demo();
+        let form = crate::modal::PollFormPopup::create("!room:example.org".into(), "");
+        let slots = form.slots();
+        let add_idx = slots
+            .iter()
+            .position(|slot| *slot == crate::modal::PollFormSlot::AddAnswer)
+            .expect("AddAnswer slot");
+        let kind_idx = slots
+            .iter()
+            .position(|slot| *slot == crate::modal::PollFormSlot::Kind)
+            .expect("Kind slot");
+        let submit_idx = slots
+            .iter()
+            .position(|slot| *slot == crate::modal::PollFormSlot::Submit)
+            .expect("Submit slot");
+        let cancel_idx = slots
+            .iter()
+            .position(|slot| *slot == crate::modal::PollFormSlot::Cancel)
+            .expect("Cancel slot");
+        app.modal = Some(Modal::PollForm(form));
+        app.hits.clear();
+        app.hits.add(
+            ratatui::layout::Rect::new(0, 0, 12, 1),
+            crate::ui::hit::HitId::PollFormSlot(add_idx),
+        );
+        app.hits.add(
+            ratatui::layout::Rect::new(0, 1, 12, 1),
+            crate::ui::hit::HitId::PollFormSlot(kind_idx),
+        );
+        app.hits.add(
+            ratatui::layout::Rect::new(0, 2, 12, 1),
+            crate::ui::hit::HitId::PollFormSlot(submit_idx),
+        );
+        app.hits.add(
+            ratatui::layout::Rect::new(0, 3, 12, 1),
+            crate::ui::hit::HitId::PollFormSlot(cancel_idx),
+        );
+        assert!(app.is_text_hit(2, 0));
+        assert!(!app.is_text_hit(2, 1));
+        assert!(!app.is_text_hit(2, 2));
+        assert!(!app.is_text_hit(2, 3));
     }
 }
