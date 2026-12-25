@@ -530,10 +530,9 @@ impl NewSession {
         typed_homeserver: Option<&str>,
     ) -> Self {
         let session = MatrixSession::from(made);
-        // Where the answer says the server is, as the SDK's own login has it.
         let named = made.well_known.as_ref();
-        let named = named.and_then(|named| Url::parse(&named.homeserver.base_url).ok());
-        let homeserver = named.unwrap_or_else(|| client.homeserver()).to_string();
+        let named = named.map(|named| named.homeserver.base_url.as_str());
+        let homeserver = super::address_after_login(named, client.homeserver()).to_string();
         Self {
             give_back: GiveBack::Logout {
                 homeserver: homeserver.clone(),
