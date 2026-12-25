@@ -448,14 +448,22 @@ async fn became(client: &Client, room: &Room, request: &Request) -> Option<Optio
         Some(&[RelationType::Reference]),
     );
     let steps = steps.await.ok()?;
+    Some(told_by(steps.iter().map(|(step, _)| step.raw()), request).await)
+}
+
+/// What became of `request` by `steps`, the events that refer to it.
+async fn told_by<'a>(
+    steps: impl Iterator<Item = &'a Raw<AnySyncTimelineEvent>>,
+    request: &Request,
+) -> Option<Became> {
     let mut told = Told::default();
-    for (n, (step, _)) in steps.iter().enumerate() {
+    for (n, step) in steps.enumerate() {
         if n % STEPS_A_TURN == STEPS_A_TURN - 1 {
             rt::yield_turn().await;
         }
-        told.hear(step.raw(), request);
+        told.hear(step, request);
     }
-    Some(told.became(request))
+    told.became(request)
 }
 
 #[cfg(test)]
@@ -494,18 +502,10 @@ mod tests {
         }
     }
 
-    fn told_by(steps: &[Step], request: &Request) -> Option<Became> {
-        let mut told = Told::default();
-        for step in steps {
-            told.hear(step, request);
-        }
-        told.became(request)
-    }
-
     /// Only the two whom it is about have a say, a verification is completed once both of them
     /// say so, and a warning is never lost.
-    #[test]
-    fn what_became_of_a_request_is_what_the_two_of_them_say() {
+    #[tokio::test]
+    async fn what_became_of_a_request_is_what_the_two_of_them_say() {
         let (ann, bob, eve) = (
             user_id!("@ann:example.org"),
             user_id!("@bob:example.org"),
@@ -539,10 +539,26 @@ mod tests {
                 Some(Became::KeysDiffered),
             ),
         ] {
-            assert_eq!(told_by(&steps, &request), became, "{steps:?}");
+            let told = told_by(steps.iter(), &request).await;
+            assert_eq!(told, became, "{steps:?}");
         }
         assert_eq!(Became::Completed.line(), "Asked to verify · completed");
         assert!(Became::EmojiDiffered.line().contains("⚠"));
+    }
+
+    /// Whatever a third person sends that refers to the request, and wherever the store has
+    /// the one step that counts among it.
+    #[tokio::test]
+    async fn a_third_person_cannot_hide_a_warning_behind_what_they_send() {
+        let (ann, bob) = (user_id!("@ann:example.org"), user_id!("@bob:example.org"));
+        let request = request(ann.to_owned(), bob.to_owned());
+        let theirs = step("done", user_id!("@eve:example.org"), "");
+        for at in [0, 2_500, 5_000] {
+            let mut steps = vec![theirs.clone(); 5_000];
+            steps.insert(at, step("cancel", bob, "m.mismatched_sas"));
+            let became = told_by(steps.iter(), &request).await;
+            assert_eq!(became, Some(Became::EmojiDiffered), "at {at}");
+        }
     }
 
     /// However many requests go through a room while it is open, only those that can say
@@ -597,14 +613,15 @@ mod tests {
     }
 
     /// One and the same person cannot be the two who say that it is done.
-    #[test]
-    fn who_asks_themselves_never_completes_it() {
+    #[tokio::test]
+    async fn who_asks_themselves_never_completes_it() {
         let eve = owned_user_id!("@eve:example.org");
         let request = request(eve.clone(), eve.clone());
         let done = step("done", &eve, "");
-        assert_eq!(told_by(&[done.clone(), done.clone()], &request), None);
+        let twice = [done.clone(), done.clone()];
+        assert_eq!(told_by(twice.iter(), &request).await, None);
         let warned = step("cancel", &eve, "m.mismatched_sas");
-        let became = told_by(&[warned, done], &request);
+        let became = told_by([warned, done].iter(), &request).await;
         assert_eq!(became, Some(Became::EmojiDiffered));
     }
 }
