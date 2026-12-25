@@ -113,6 +113,7 @@ def make_fake_repo(
     )
     (root / "web" / "sw.js").write_text(SW_TEMPLATE, encoding="utf-8")
     shutil.copy2(REPO_ROOT / "web" / "early.js", root / "web" / "early.js")
+    shutil.copy2(REPO_ROOT / "web" / "encode_worker.js", root / "web" / "encode_worker.js")
     (root / "fake-syntaxes.packdump").write_bytes(FAKE_SYNTAXES)
 
 
@@ -156,6 +157,7 @@ def make_staged_site(stage: Path, public_url: str = "/matrix-rat/") -> None:
     <meta name="build-time" content="" />
     <meta name="preview" content="" />
     <meta name="syntaxes" content="" />
+    <meta name="encode-worker" content="" />
     <title>matrix-rat</title>
     <link rel="manifest" href="manifest.webmanifest" />
     <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png" />
@@ -3025,6 +3027,194 @@ async function runLoaderCatch(err) {
     def test_resolve_syntaxes_packdump_finds_the_vendored_grammars(self) -> None:
         data = post_build.resolve_syntaxes_packdump(REPO_ROOT, {})
         self.assertGreater(len(data), 200_000)
+
+    def test_encode_worker_staged_precached_and_checked(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo"
+            stage = Path(td) / "dist"
+            make_fake_repo(root)
+            make_staged_site(stage)
+            post_build.run_post_build(stage, root, fake_build_env(root))
+            check_dist.write_sums(stage)
+            ok, errors, _ = check_dist.check_dist(stage, require_sums=True)
+            self.assertTrue(ok, msg="\n".join(errors))
+
+            workers = list(stage.glob("encode-worker-*.js"))
+            self.assertEqual(len(workers), 1)
+            worker_name = workers[0].name
+            self.assertEqual(
+                workers[0].read_bytes(), (REPO_ROOT / "web" / "encode_worker.js").read_bytes()
+            )
+            html_path = stage / "index.html"
+            html = html_path.read_text(encoding="utf-8")
+            self.assertIn(f'<meta name="encode-worker" content="{worker_name}" />', html)
+
+            sw_text = (stage / "sw.js").read_text(encoding="utf-8")
+            files_list = json.loads(check_dist.SW_FILES_RE.search(sw_text).group(1))
+            on_demand_list = json.loads(check_dist.SW_ON_DEMAND_RE.search(sw_text).group(1))
+            self.assertIn(f"./{worker_name}", [p for p, _ in files_list])
+            self.assertNotIn(f"./{worker_name}", [p for p, _ in on_demand_list])
+
+            # Mismatched meta fails check_dist.
+            html_path.write_text(
+                html.replace(worker_name, "encode-worker-0000000000000000.js"), encoding="utf-8"
+            )
+            check_dist.write_sums(stage)
+            ok, errors, _ = check_dist.check_dist(stage, require_sums=True)
+            self.assertFalse(ok)
+            self.assertIn("does not match dist worker script", "\n".join(errors))
+
+            # Malformed meta fails check_dist.
+            html_path.write_text(
+                html.replace(worker_name, "../encode_worker.js"), encoding="utf-8"
+            )
+            check_dist.write_sums(stage)
+            ok, errors, _ = check_dist.check_dist(stage, require_sums=True)
+            self.assertFalse(ok)
+            self.assertIn("unexpected encode-worker meta file name", "\n".join(errors))
+
+            # Debug symbol inside worker script fails release hygiene check.
+            html_path.write_text(html, encoding="utf-8")
+            workers[0].write_bytes(workers[0].read_bytes() + b"\n// smoke_download\n")
+            check_dist.write_sums(stage)
+            ok, errors, _ = check_dist.check_dist(stage, require_sums=True)
+            self.assertFalse(ok)
+            self.assertIn(f"smoke_download found in {worker_name}", "\n".join(errors))
+
+    def test_encode_worker_script_behavior_and_cleanup(self) -> None:
+        node = shutil.which("node")
+        self.assertIsNotNone(node, "node must be on PATH")
+        worker_src = (REPO_ROOT / "web" / "encode_worker.js").read_text(encoding="utf-8")
+        harness = r"""
+const assert = require("assert");
+const vm = require("vm");
+
+const makeBitmap = (w = 800, h = 600) => {
+  const b = { width: w, height: h, closed: 0, close() { this.closed++; } };
+  return b;
+};
+
+const runWorker = async (opts, payload) => {
+  const posted = [];
+  let created = [];
+  const ctx = {
+    self: {
+      onmessage: null,
+      postMessage(msg, transfer) { posted.push({ msg, transfer }); },
+    },
+  };
+  if (opts.hasOffscreen !== false) {
+    function FakeOffscreen(w, h) {
+      this.width = w;
+      this.height = h;
+      this.opts = null;
+      created.push(this);
+    }
+    if (opts.hasConvert !== false) {
+      FakeOffscreen.prototype.convertToBlob = async function (encodeOpts) {
+        this.opts = encodeOpts;
+        if (opts.convert) return opts.convert(encodeOpts);
+        return {
+          size: 4,
+          type: encodeOpts.type,
+          arrayBuffer: async () => new Uint8Array([1, 2, 3, 4]).buffer,
+        };
+      };
+    }
+    FakeOffscreen.prototype.getContext = function () {
+      if (opts.noCtx) return null;
+      return {
+        drawImage() {
+          if (opts.throwDraw) throw new Error("draw failed");
+        },
+      };
+    };
+    ctx.OffscreenCanvas = FakeOffscreen;
+  }
+  vm.runInNewContext(process.env.WORKER_JS, ctx);
+  await ctx.self.onmessage({ data: payload });
+  return { posted, created };
+};
+
+(async () => {
+  // 1. JPEG success passes quality, closes bitmap, zeroes canvas, transfers ArrayBuffer.
+  let bmp = makeBitmap(640, 480);
+  let res = await runWorker({}, { id: 7, bitmap: bmp, mime: "image/jpeg", quality: 0.8, maxBytes: 100 });
+  assert.strictEqual(res.posted.length, 1);
+  assert.strictEqual(res.posted[0].msg.id, 7);
+  assert.strictEqual(res.posted[0].msg.status, "ok");
+  assert.strictEqual(res.posted[0].transfer.length, 1);
+  assert.strictEqual(res.posted[0].transfer[0], res.posted[0].msg.buf);
+  assert.strictEqual(res.created[0].opts.quality, 0.8);
+  assert.strictEqual(bmp.closed, 1);
+  assert.strictEqual(res.created[0].width, 0);
+  assert.strictEqual(res.created[0].height, 0);
+
+  // 2. PNG omits quality.
+  bmp = makeBitmap(96, 96);
+  res = await runWorker({}, { id: 8, bitmap: bmp, mime: "image/png", quality: 0.9, maxBytes: 100 });
+  assert.strictEqual(res.posted[0].msg.status, "ok");
+  assert.strictEqual("quality" in res.created[0].opts, false);
+  assert.strictEqual(bmp.closed, 1);
+
+  // 3. Oversized blob skips arrayBuffer() and posts oversized.
+  let abCalled = false;
+  bmp = makeBitmap();
+  res = await runWorker({
+    convert: async (o) => ({ size: 101, type: o.type, arrayBuffer: async () => { abCalled = true; return new ArrayBuffer(101); } }),
+  }, { id: 9, bitmap: bmp, mime: "image/jpeg", quality: 0.8, maxBytes: 100 });
+  assert.strictEqual(res.posted[0].msg.status, "oversized");
+  assert.strictEqual(abCalled, false);
+  assert.strictEqual(bmp.closed, 1);
+  assert.strictEqual(res.created[0].width, 0);
+
+  // 4. MIME mismatch posts error.
+  bmp = makeBitmap();
+  res = await runWorker({
+    convert: async () => ({ size: 4, type: "image/png", arrayBuffer: async () => new Uint8Array([1, 2, 3, 4]).buffer }),
+  }, { id: 10, bitmap: bmp, mime: "image/jpeg", quality: 0.8, maxBytes: 100 });
+  assert.strictEqual(res.posted[0].msg.status, "error");
+  assert.strictEqual(bmp.closed, 1);
+
+  // 5. Missing OffscreenCanvas / convertToBlob / 2d ctx posts unsupported and closes bitmap.
+  for (const cfg of [{ hasOffscreen: false }, { hasConvert: false }, { noCtx: true }]) {
+    bmp = makeBitmap();
+    res = await runWorker(cfg, { id: 11, bitmap: bmp, mime: "image/jpeg", quality: 0.8, maxBytes: 100 });
+    assert.strictEqual(res.posted[0].msg.status, "unsupported");
+    assert.strictEqual(bmp.closed, 1);
+    if (res.created[0]) {
+      assert.strictEqual(res.created[0].width, 0);
+      assert.strictEqual(res.created[0].height, 0);
+    }
+  }
+
+  // 6. Invalid dimensions, draw exception, and convert exception close bitmap & zero canvas.
+  bmp = makeBitmap(0, 100);
+  res = await runWorker({}, { id: 12, bitmap: bmp, mime: "image/jpeg", quality: 0.8, maxBytes: 100 });
+  assert.strictEqual(res.posted[0].msg.status, "error");
+  assert.strictEqual(bmp.closed, 1);
+
+  bmp = makeBitmap();
+  res = await runWorker({ throwDraw: true }, { id: 13, bitmap: bmp, mime: "image/jpeg", quality: 0.8, maxBytes: 100 });
+  assert.strictEqual(res.posted[0].msg.status, "error");
+  assert.strictEqual(bmp.closed, 1);
+  assert.strictEqual(res.created[0].width, 0);
+
+  bmp = makeBitmap();
+  res = await runWorker({ convert: async () => { throw new Error("boom"); } }, { id: 14, bitmap: bmp, mime: "image/jpeg", quality: 0.8, maxBytes: 100 });
+  assert.strictEqual(res.posted[0].msg.status, "error");
+  assert.strictEqual(bmp.closed, 1);
+  assert.strictEqual(res.created[0].width, 0);
+})().catch((err) => { console.error(err); process.exit(1); });
+"""
+        res = subprocess.run(
+            [node, "-e", harness],
+            capture_output=True,
+            text=True,
+            env=dict(os.environ, WORKER_JS=worker_src),
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, msg=f"stdout={res.stdout}\nstderr={res.stderr}")
 
 
 if __name__ == "__main__":

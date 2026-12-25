@@ -15,16 +15,13 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use js_sys::{Function, Object, Promise, Reflect, Uint8Array};
-use matrix_rat_engine::engine::{
-    BlurHash, Instant, MAX_VIDEO_THUMBNAIL_BYTES, VideoMeta, sleep_until, timeout,
-};
+use js_sys::{Function, Object, Promise, Reflect};
+use matrix_rat_engine::engine::{BlurHash, Instant, VideoMeta, sleep_until, timeout};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
-    Blob, CanvasRenderingContext2d, Document, EventTarget, File, HtmlCanvasElement,
-    HtmlVideoElement, Url,
+    CanvasRenderingContext2d, Document, EventTarget, File, HtmlCanvasElement, HtmlVideoElement, Url,
 };
 
 use crate::dom;
@@ -146,61 +143,9 @@ async fn wait_video_event(
     matches!(result, Ok(Ok(val)) if val.as_bool() == Some(true))
 }
 
-/// Encodes `canvas` as JPEG within `deadline`: [`canvas_to_bytes`].
+/// Encodes `canvas` as JPEG within `deadline` via [`crate::encode_dom::canvas_to_bytes`].
 async fn canvas_to_jpeg(canvas: &HtmlCanvasElement, deadline: Instant) -> Option<Vec<u8>> {
-    canvas_to_bytes(canvas, POSTER_MIME, JPEG_QUALITY, deadline).await
-}
-
-/// Encodes `canvas` as `mime` (`quality` for a JPEG) within `deadline`; `None` past it,
-/// and for an encoding larger than a small version may be
-/// ([`MAX_VIDEO_THUMBNAIL_BYTES`]), which is then never copied into wasm memory. Uses
-/// `Closure::once_into_js` so that even if `timeout` fires before `toBlob`'s browser
-/// callback runs, the eventual invocation is a safe no-op that frees itself without
-/// panicking.
-pub(crate) async fn canvas_to_bytes(
-    canvas: &HtmlCanvasElement,
-    mime: &str,
-    quality: f64,
-    deadline: Instant,
-) -> Option<Vec<u8>> {
-    let now = Instant::now();
-    if now >= deadline {
-        return None;
-    }
-    let remaining = deadline.saturating_duration_since(now);
-    let mut resolve_fn: Option<Function> = None;
-    let promise = Promise::new(&mut |resolve, _reject| {
-        resolve_fn = Some(resolve);
-    });
-    let resolve = resolve_fn?;
-    let callback = Closure::once_into_js(move |blob: JsValue| {
-        let _ = resolve.call1(&JsValue::NULL, &blob);
-    });
-    canvas
-        .to_blob_with_type_and_encoder_options(
-            callback.unchecked_ref(),
-            mime,
-            &JsValue::from_f64(quality),
-        )
-        .ok()?;
-    let blob_val = timeout(remaining, JsFuture::from(promise))
-        .await
-        .ok()?
-        .ok()?;
-    let blob: Blob = blob_val.dyn_into().ok()?;
-    if blob.size() > MAX_VIDEO_THUMBNAIL_BYTES as f64 {
-        return None;
-    }
-    let now = Instant::now();
-    if now >= deadline {
-        return None;
-    }
-    let remaining = deadline.saturating_duration_since(now);
-    let buffer = timeout(remaining, JsFuture::from(blob.array_buffer()))
-        .await
-        .ok()?
-        .ok()?;
-    Some(Uint8Array::new(&buffer).to_vec())
+    crate::encode_dom::canvas_to_bytes(canvas, POSTER_MIME, JPEG_QUALITY, deadline).await
 }
 
 /// Attempts to extract video dimensions, duration, and a JPEG poster frame (capped at
