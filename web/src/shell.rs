@@ -290,7 +290,7 @@ use crate::keybar::{self, BarKey, KeyBarMode, ModifierLatch};
 use crate::keys::KeyDown;
 use crate::notify::{DeliveryState, FallbackNote, NoticeClick};
 use crate::storage::{BrowserStorage, LocalStore, MemoryStore};
-use crate::typing::Wanted;
+use crate::typing::{self, Step, Wanted};
 use crate::{
     audio_dom, avatars_dom, backdrop_dom, bitmaps, dom, emoji_dom, field_dom, files_dom, jumbo_dom,
     listen, notify, notify_dom, page, pictures_dom, pointer, push, push_dom, service_worker,
@@ -1945,7 +1945,8 @@ impl Shell {
         let force_sync = force_sync || stale;
         if self.field.is_desktop() {
             let (covered, mac) = (self.video_interactive(), self.field.is_mac());
-            let wanted = Wanted::new(focus.as_ref(), covered, mac, false).takes_focus();
+            let dead_key = self.field.typing().after_dead() || self.field.is_composing();
+            let wanted = Wanted::new(focus.as_ref(), covered, mac, dead_key).takes_focus();
             self.field.sync_desktop(focus.as_ref(), wanted, force_sync);
             return;
         }
@@ -1958,6 +1959,49 @@ impl Shell {
         if !self.stopped() && self.field.lost_focus() {
             self.sync_field(GestureFocus::None, false);
         }
+    }
+
+    /// What happens to a `keydown` on a computer ([`Typing::keydown`]); `in_field`: the field
+    /// has it. The page has it where the field has not the focus. A plain dead key brings the
+    /// focus there if text is typed here at all: some systems then still make the accent, and
+    /// the others the letter.
+    pub(crate) fn desktop_keydown(&self, down: &KeyDown<'_>, in_field: bool) -> Step {
+        let mut in_field = in_field;
+        if !in_field && typing::is_plain_dead(down) {
+            let covered = self.video_interactive();
+            let focus = self.app.try_borrow().ok().and_then(|app| app.text_focus());
+            if Wanted::new(focus.as_ref(), covered, self.field.is_mac(), true).takes_focus() {
+                self.field.sync_desktop(focus.as_ref(), true, false);
+                in_field = self.field.is_dom_focused();
+            }
+        }
+        let (mut typing, mut latch) = (self.field.typing(), self.latch());
+        let step = self.app.try_borrow().map_or(Step::Native, |app| {
+            typing.keydown(down, in_field, self.field.is_mac(), &mut latch, &*app)
+        });
+        self.field.set_typing(typing);
+        self.set_latch(latch);
+        step
+    }
+
+    /// What the field on a computer holds now, as an edit of the app's text: the field may have
+    /// only a part of that. `None` where it is no part of what the app has by now; the field is
+    /// then written anew.
+    pub(crate) fn desktop_edit(&self) -> Option<InputEvent> {
+        let (value, caret) = self.field.read_value_and_cursor()?;
+        let part = self.field.part();
+        let (text, cursor) = if part.is_whole() {
+            (value, caret)
+        } else {
+            let focus = self.app.try_borrow().ok()?.text_focus()?;
+            part.put_back(focus.text(), &value, caret)?
+        };
+        Some(InputEvent::Edit { text, cursor })
+    }
+
+    /// The field takes on what the app has now; a composition in it goes on.
+    pub(crate) fn follow_app(&self) {
+        self.sync_field(GestureFocus::None, false);
     }
 
     /// Writes the field on a computer anew from the app.

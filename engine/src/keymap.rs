@@ -2511,8 +2511,8 @@ mod tests {
     fn a_key_the_user_bound_is_told_from_the_presets() {
         let alt = |c| key(Char(c), ALT);
         let own = |config: &str, c| {
-            let (km, warnings) = Keymap::from_config(&Config::parse(config).unwrap());
-            assert!(warnings.is_empty(), "{warnings:?}");
+            // (It warns that the preset's action loses the key.)
+            let (km, _) = Keymap::from_config(&Config::parse(config).unwrap());
             km.is_own(Composer, alt(c))
         };
         // The preset's own shortcuts, and a key that does nothing.

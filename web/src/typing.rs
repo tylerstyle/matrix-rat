@@ -10,9 +10,11 @@
 //!
 //! Pure rules, tested natively; the DOM side is in `field_dom.rs` and `listen.rs`.
 
-use matrix_rat_engine::engine::{TextFocus, TextPlace};
+use matrix_rat_engine::engine::{App, KeyEvent, ModifierLatch, TextFocus, TextPlace};
 
 use crate::field::FieldFocusPlan;
+use crate::keybar;
+use crate::keys::{self, KeyDown};
 
 /// Whether `user_agent` and `max_touch_points` are those of a Mac (an iPad says that it is one,
 /// but has a touch screen).
@@ -83,6 +85,170 @@ pub fn focus_plan(wanted: bool, holder: Holder) -> FieldFocusPlan {
     }
 }
 
+/// What happens to a `keydown` on a computer. No `Debug`: it can be a letter of a password.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// The browser does what it does with the key: an input method or a dead key has it, or it
+    /// is none of the app's (a chord of the browser's own). Of the last kind nothing gets into
+    /// the field ([`Typing::allows`]).
+    Native,
+    /// Nobody does anything with it.
+    Stop,
+    /// It is the app's.
+    Key(KeyEvent),
+}
+
+/// What the app says of a key.
+pub trait Keys {
+    /// [`App::binds`]
+    fn binds(&self, key: KeyEvent) -> bool;
+    /// [`App::binds_by_choice`]
+    fn binds_by_choice(&self, key: KeyEvent) -> bool;
+}
+
+impl Keys for App {
+    fn binds(&self, key: KeyEvent) -> bool {
+        Self::binds(self, key)
+    }
+
+    fn binds_by_choice(&self, key: KeyEvent) -> bool {
+        Self::binds_by_choice(self, key)
+    }
+}
+
+/// What the keys on a computer have come to so far: which of them are the field's.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Typing {
+    /// The last key was a dead key that has begun no composition: Windows has none, there the
+    /// next key brings the accented letter, or both signs.
+    after_dead: bool,
+    /// The last key was an input method's or a dead key's, so what changes in the field now is
+    /// theirs.
+    typed_in_field: bool,
+    /// The app has taken a dead key, which macOS begins an accent with all the same.
+    dead_key_taken: bool,
+}
+
+impl Typing {
+    /// Where a `keydown` goes. `in_field`: the field has it, and not the page. `mac`: Option
+    /// with E, U, I, N or the grave accent begins an accent, unless the user has bound the key.
+    pub fn keydown(
+        &mut self,
+        down: &KeyDown<'_>,
+        in_field: bool,
+        mac: bool,
+        latch: &mut ModifierLatch,
+        app: &impl Keys,
+    ) -> Step {
+        if is_modifier(down.key) {
+            return Step::Native;
+        }
+        let after_dead = self.after_dead;
+        *self = Self::default();
+        let dead = down.key == "Dead";
+        let option_dead =
+            dead && down.alt && !(down.ctrl || down.alt_graph || down.meta || down.composing);
+        let to_field = if option_dead {
+            let own = keys::key_event(down).is_some_and(|key| app.binds_by_choice(key));
+            in_field && mac && !own
+        } else {
+            dead || down.composing
+                || down.key_code == 229
+                || matches!(down.key, "Process" | "Unidentified" | "")
+                || (after_dead && in_field && is_text(down))
+        };
+        if to_field {
+            self.typed_in_field = true;
+            self.after_dead = dead && in_field && !down.composing && !down.meta;
+            return Step::Native;
+        }
+        self.dead_key_taken = option_dead;
+        let from_bar = latch.is_active();
+        let Some(key) = keybar::apply_keydown(latch, *down) else {
+            return Step::Native;
+        };
+        if keys::accepts(key, app.binds(key)) {
+            return Step::Key(key);
+        }
+        let held = down.ctrl || down.alt || down.meta;
+        if (from_bar && !held) || (in_field && is_text(down)) {
+            Step::Stop
+        } else {
+            Step::Native
+        }
+    }
+
+    /// A composition begins. Whether it may: not when the app has done something with the dead
+    /// key that begins it.
+    pub fn composition_starts(&mut self) -> bool {
+        let taken = self.dead_key_taken;
+        self.after_dead = false;
+        self.dead_key_taken = false;
+        !taken
+    }
+
+    /// A dead key waits for the letter it goes on.
+    pub fn after_dead(self) -> bool {
+        self.after_dead
+    }
+
+    /// Whether the browser may make a change (its `inputType`) in the field: only what an input
+    /// method, a dead key, dictation or the system's emoji window does. The rest is the app's:
+    /// it pastes, deletes and breaks lines itself, and what the browser could undo there is not
+    /// what the user has done.
+    pub fn allows(self, input_type: &str, composing: bool) -> bool {
+        match input_type {
+            "insertText"
+            | "insertReplacementText"
+            | "insertCompositionText"
+            | "insertFromComposition"
+            | "deleteCompositionText"
+            | "deleteByComposition" => true,
+            // An input method takes back a letter to write another one.
+            "deleteByCut" | "deleteByDrag" => false,
+            other => other.starts_with("delete") && (composing || self.typed_in_field),
+        }
+    }
+}
+
+/// Whether `key` is a modifier or a lock on its own.
+fn is_modifier(key: &str) -> bool {
+    matches!(
+        key,
+        "Shift"
+            | "Control"
+            | "Alt"
+            | "AltGraph"
+            | "Meta"
+            | "OS"
+            | "Super"
+            | "Hyper"
+            | "CapsLock"
+            | "NumLock"
+            | "ScrollLock"
+            | "Fn"
+            | "FnLock"
+            | "Symbol"
+            | "SymbolLock"
+    )
+}
+
+/// Whether a key types text: a character, or the accent and the character that did not go
+/// together ("´z").
+fn is_text(down: &KeyDown<'_>) -> bool {
+    let mut chars = down.key.chars();
+    let one = chars.next().is_some_and(|first| {
+        // The keys with a name are "Enter", "ArrowUp", "F1".
+        chars.next().is_none() || !first.is_ascii_alphabetic()
+    });
+    one && !down.meta && (down.alt_graph || !(down.ctrl || down.alt))
+}
+
+/// Whether a key is a dead key that a text field may have, wherever it has its shortcuts.
+pub fn is_plain_dead(down: &KeyDown<'_>) -> bool {
+    down.key == "Dead" && !down.meta && (down.alt_graph || !(down.ctrl || down.alt))
+}
+
 /// A text up to this long (bytes) is in the field as a whole.
 const WHOLE: usize = 2048;
 /// Of a longer one, about this much before the caret and after it.
@@ -151,7 +317,14 @@ impl FieldPart {
 
 #[cfg(test)]
 mod tests {
+    use matrix_rat_engine::engine::{
+        ColorScheme, Config, InputEvent, KeyCode, KeyModifiers, MouseButton, MouseEvent,
+        MouseEventKind, NothingHere, Platform, ShellCommand, TextKind, draw,
+    };
+    use ratzilla::ratatui::{Terminal, backend::TestBackend, buffer::Buffer};
+
     use super::*;
+    use crate::storage::{BrowserStorage, MemoryStore};
 
     const TYPING: Wanted = Wanted {
         focused: true,
@@ -279,5 +452,707 @@ mod tests {
         // Cut inside a character of the new text.
         let part = FieldPart::around(&"x".repeat(4096), 2047);
         assert_eq!(part.of(&"€".repeat(1500)), None);
+    }
+
+    /// Two pages with the same app, over the browser's side of the field as far as it matters:
+    /// one takes every key on the page, as with `mr.text_field=never`, the other has the field.
+    struct Page {
+        app: App,
+        latch: ModifierLatch,
+        mac: bool,
+        field: Option<Field>,
+    }
+
+    /// The field of a page, and what the browser does in it.
+    #[derive(Default)]
+    struct Field {
+        typing: Typing,
+        target: Option<(TextKind, &'static str)>,
+        focused: bool,
+        part: FieldPart,
+        value: String,
+        caret: usize,
+        /// The bytes of the value that are being composed.
+        composing: Option<std::ops::Range<usize>>,
+    }
+
+    impl Page {
+        fn new(field: bool, config: &str) -> Self {
+            let storage = Box::new(BrowserStorage::new(MemoryStore::default()));
+            let mut app = App::new_in_scheme(
+                &Config::parse(config).unwrap(),
+                storage,
+                Box::new(NothingHere),
+                None,
+                ColorScheme::Dark,
+            );
+            app.set_platform(Platform::Browser);
+            app.add_demo_space();
+            let mut page = Self {
+                app,
+                latch: ModifierLatch::default(),
+                mac: false,
+                field: field.then(Field::default),
+            };
+            page.draw();
+            page.sync();
+            page
+        }
+
+        fn typing_into(field: bool, text: &str) -> Self {
+            let mut page = Self::new(field, "");
+            page.input(InputEvent::Shell(ShellCommand::FocusText));
+            page.input(InputEvent::Paste(text.to_owned()));
+            assert_eq!(page.text(), text);
+            page
+        }
+
+        fn text(&self) -> String {
+            let focus = self.app.text_focus();
+            focus.map_or_else(String::new, |focus| focus.text().to_owned())
+        }
+
+        /// What the shell does after every event ([`TextField::sync_desktop`]).
+        ///
+        /// [`TextField::sync_desktop`]: crate::field_dom
+        fn sync(&mut self) {
+            let Some(field) = &mut self.field else {
+                return;
+            };
+            let focus = self.app.text_focus();
+            let dead_key = field.typing.after_dead() || field.composing.is_some();
+            let wanted = Wanted::new(focus.as_ref(), false, self.mac, dead_key).takes_focus();
+            let secret = |focus: &TextFocus| matches!(focus.kind(), TextKind::Secret { .. });
+            let Some(focus) = focus.filter(|focus| wanted && !secret(focus)) else {
+                *field = Field::default();
+                return;
+            };
+            let target = Some((focus.kind(), focus.label()));
+            if field.target != target {
+                *field = Field {
+                    target,
+                    ..Field::default()
+                };
+            }
+            field.focused = true;
+            if field.composing.is_none() {
+                field.part = FieldPart::around(focus.text(), focus.cursor());
+                field.value = field.part.of(focus.text()).unwrap().to_owned();
+                field.caret = field.part.caret(focus.cursor());
+            }
+        }
+
+        fn input(&mut self, input: InputEvent) {
+            self.app.on_event(input);
+            self.sync();
+        }
+
+        fn focused(&self) -> bool {
+            self.field.as_ref().is_some_and(|field| field.focused)
+        }
+
+        /// A key; `makes`: what the browser types into a field that has it.
+        fn key(&mut self, down: &KeyDown<'_>, makes: &str) {
+            let in_field = self.focused();
+            let step = if let Some(field) = &mut self.field {
+                let latch = &mut self.latch;
+                field
+                    .typing
+                    .keydown(down, in_field, self.mac, latch, &self.app)
+            } else {
+                match keybar::apply_keydown(&mut self.latch, *down) {
+                    Some(key) if keys::accepts(key, self.app.binds(key)) => Step::Key(key),
+                    _ => Step::Native,
+                }
+            };
+            match step {
+                Step::Key(key) => self.input(InputEvent::Key(key)),
+                Step::Native if in_field => self.browser_does(down, makes),
+                Step::Native | Step::Stop => {}
+            }
+        }
+
+        /// The browser's own action on a key in a text field.
+        fn browser_does(&mut self, down: &KeyDown<'_>, makes: &str) {
+            let (value, caret) = {
+                let field = self.field.as_ref().unwrap();
+                (field.value.clone(), field.caret)
+            };
+            let (head, tail) = value.split_at(caret);
+            let back = head.char_indices().next_back().map_or(0, |(at, _)| at);
+            let on = tail.chars().next().map_or(0, char::len_utf8);
+            let chord = down.ctrl && !down.alt_graph;
+            let (kind, text, caret) = match (down.key, chord) {
+                ("Backspace", _) => (
+                    "deleteContentBackward",
+                    head[..back].to_owned() + tail,
+                    back,
+                ),
+                ("Delete", _) => ("deleteContentForward", head.to_owned() + &tail[on..], caret),
+                ("Enter", _) => ("insertLineBreak", format!("{head}\n{tail}"), caret + 1),
+                ("z" | "y", true) => ("historyUndo", String::new(), 0),
+                ("x", true) => ("deleteByCut", String::new(), 0),
+                ("k", true) => ("deleteSoftLineForward", head.to_owned(), caret),
+                (_, false) if !makes.is_empty() => (
+                    "insertText",
+                    format!("{head}{makes}{tail}"),
+                    caret + makes.len(),
+                ),
+                // The caret moves, and is put back.
+                _ => return,
+            };
+            if self.field.as_ref().unwrap().typing.allows(kind, false) {
+                self.typed(text, caret);
+            }
+        }
+
+        /// The browser's `input`.
+        fn typed(&mut self, value: String, caret: usize) {
+            let field = self.field.as_mut().unwrap();
+            (field.value, field.caret) = (value, caret);
+            let (part, text) = (field.part, self.text());
+            let field = self.field.as_ref().unwrap();
+            let edit = part.put_back(&text, &field.value, field.caret);
+            let (text, cursor) = edit.expect("a part of the app's text");
+            self.input(InputEvent::Edit { text, cursor });
+        }
+
+        /// A composition that shows each of `shown` and then keeps the last; `key`: what each
+        /// of its keys says.
+        fn compose(&mut self, first: &KeyDown<'_>, shown: &[&str]) {
+            assert!(self.focused());
+            self.key(first, "");
+            let field = self.field.as_mut().unwrap();
+            assert!(field.typing.composition_starts());
+            let start = field.caret;
+            field.composing = Some(start..start);
+            for (nth, text) in shown.iter().enumerate() {
+                if nth > 0 {
+                    let next = KeyDown {
+                        composing: true,
+                        ..down("Process")
+                    };
+                    self.key(&next, "");
+                }
+                let field = self.field.as_mut().unwrap();
+                let range = field.composing.clone().expect("it goes on");
+                let mut value = field.value.clone();
+                value.replace_range(range, text);
+                field.composing = Some(start..start + text.len());
+                self.typed(value, start + text.len());
+            }
+            self.field.as_mut().unwrap().composing = None;
+            self.sync();
+        }
+
+        fn draw(&mut self) -> Buffer {
+            let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+            terminal
+                .draw(|frame| draw(frame, &mut self.app))
+                .unwrap()
+                .buffer
+                .clone()
+        }
+    }
+
+    fn down(key: &str) -> KeyDown<'_> {
+        KeyDown {
+            key,
+            ..KeyDown::default()
+        }
+    }
+
+    const DEAD: KeyDown<'static> = KeyDown {
+        key: "Dead",
+        code: "Equal",
+        ctrl: false,
+        alt: false,
+        shift: false,
+        meta: false,
+        alt_graph: false,
+        composing: false,
+        key_code: 0,
+        repeat: false,
+    };
+
+    fn option_dead(code: &'static str) -> KeyDown<'static> {
+        KeyDown {
+            code,
+            alt: true,
+            key_code: 229,
+            ..DEAD
+        }
+    }
+
+    /// The two pages have the same text, the same caret and the same screen, and the field has
+    /// what the app has.
+    fn assert_same(page: &mut Page, with_field: &mut Page, what: &str) {
+        let of = |page: &Page| {
+            let focus = page.app.text_focus();
+            focus.map(|focus| (focus.label(), focus.text().to_owned(), focus.cursor()))
+        };
+        let app = of(page);
+        assert!(app == of(with_field), "{what}: other text or caret");
+        if with_field.focused() {
+            let (_, text, cursor) = app.expect("a text target");
+            let field = with_field.field.as_ref().unwrap();
+            assert_eq!(field.part.of(&text), Some(field.value.as_str()), "{what}");
+            assert_eq!(field.part.caret(cursor), field.caret, "{what}");
+        }
+        // Drawn again if a clock on the screen went on between the two.
+        let same = (0..3).any(|_| page.draw() == with_field.draw());
+        assert!(same, "{what}: another screen");
+    }
+
+    /// Numbers that come out the same with every run.
+    struct Dice(u64);
+
+    impl Dice {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            usize::try_from(self.0 % n as u64).unwrap()
+        }
+
+        fn of<T: Copy>(&mut self, all: &[T]) -> T {
+            all[self.below(all.len())]
+        }
+    }
+
+    const LETTERS: &str = "abcdefghijklmnopqrstuvwxyz";
+    const NAMED: &[&str] = &[
+        "Enter",
+        "Tab",
+        "Backspace",
+        "Escape",
+        "ArrowLeft",
+        "ArrowRight",
+        "ArrowUp",
+        "ArrowDown",
+        "Home",
+        "End",
+        "PageUp",
+        "PageDown",
+        "Delete",
+        "Insert",
+        "F1",
+        "F2",
+        "F5",
+        "ContextMenu",
+        "Shift",
+        "Control",
+        "AltGraph",
+        "CapsLock",
+        "AudioVolumeUp",
+    ];
+
+    /// Any one thing a user can do, done on both pages; what it was.
+    fn anything(dice: &mut Dice, pages: [&mut Page; 2], last_click: &mut (u16, u16)) -> String {
+        let code_of = |letter: &str| format!("Key{}", letter.to_ascii_uppercase());
+        let letter = {
+            let at = dice.below(LETTERS.len());
+            &LETTERS[at..=at]
+        };
+        let code = code_of(letter);
+        let shifted = letter.to_ascii_uppercase();
+        let typed = dice.of(&[
+            "ä", "ß", "/", ":", "@", "?", "1", " ", " ", ".", "😀", "'", "é",
+        ]);
+        let base = KeyDown::default();
+        let (key, makes) = match dice.below(20) {
+            0..=6 => (
+                KeyDown {
+                    key: letter,
+                    code: &code,
+                    ..base
+                },
+                letter,
+            ),
+            7 | 8 => (KeyDown { key: typed, ..base }, typed),
+            9 => {
+                let key = KeyDown {
+                    key: &shifted,
+                    code: &code,
+                    shift: true,
+                    ..base
+                };
+                (key, shifted.as_str())
+            }
+            10 | 11 => (
+                KeyDown {
+                    key: letter,
+                    code: &code,
+                    ctrl: true,
+                    ..base
+                },
+                "",
+            ),
+            12 => (
+                KeyDown {
+                    key: letter,
+                    code: &code,
+                    alt: true,
+                    ..base
+                },
+                "",
+            ),
+            13 => (
+                KeyDown {
+                    key: "@",
+                    code: "KeyQ",
+                    alt_graph: true,
+                    ctrl: true,
+                    alt: true,
+                    ..base
+                },
+                "@",
+            ),
+            14..=16 => (
+                KeyDown {
+                    key: dice.of(NAMED),
+                    ..base
+                },
+                "",
+            ),
+            17 => {
+                let (ctrl, shift) = (dice.below(2) == 0, dice.below(2) == 0);
+                (
+                    KeyDown {
+                        key: dice.of(NAMED),
+                        ctrl,
+                        shift,
+                        ..base
+                    },
+                    "",
+                )
+            }
+            18 => {
+                let long = "viele Wörter ".repeat(300);
+                let text = dice.of(&["zwei\nZeilen", "Grüße", long.as_str()]);
+                for page in pages {
+                    page.input(InputEvent::Paste(text.to_owned()));
+                }
+                return format!("paste of {}", text.len());
+            }
+            _ => {
+                // Never two clicks on one place: how fast they come would decide what they do.
+                let at = |dice: &mut Dice| (dice.below(100) as u16, dice.below(30) as u16);
+                let mut place = at(dice);
+                while place == *last_click {
+                    place = at(dice);
+                }
+                *last_click = place;
+                for page in pages {
+                    let button = MouseButton::Left;
+                    for kind in [MouseEventKind::Down(button), MouseEventKind::Up(button)] {
+                        page.input(InputEvent::Mouse(MouseEvent {
+                            kind,
+                            column: place.0,
+                            row: place.1,
+                            modifiers: KeyModifiers::NONE,
+                        }));
+                    }
+                }
+                return format!("click at {place:?}");
+            }
+        };
+        for page in pages {
+            page.key(&key, makes);
+        }
+        let held = [
+            ("ctrl-", key.ctrl),
+            ("alt-", key.alt),
+            ("shift-", key.shift),
+        ];
+        let held: String = held
+            .iter()
+            .filter(|(_, on)| *on)
+            .map(|(name, _)| *name)
+            .collect();
+        format!("{held}{}", key.key)
+    }
+
+    #[test]
+    fn who_types_no_accent_notices_no_difference_between_the_page_and_the_field() {
+        let (mut focused, mut in_parts) = (0, 0);
+        for seed in 1..=20 {
+            let mut dice = Dice(seed * 0x9e37_79b9);
+            let (mut page, mut with_field) = (Page::new(false, ""), Page::new(true, ""));
+            let (mut done, mut last_click) = (Vec::new(), (0, 0));
+            for nth in 0..150 {
+                done.push(anything(
+                    &mut dice,
+                    [&mut page, &mut with_field],
+                    &mut last_click,
+                ));
+                let from = done.len().saturating_sub(12);
+                let what = format!("seed {seed}, step {nth}, after {:?}", &done[from..]);
+                assert_same(&mut page, &mut with_field, &what);
+                let field = with_field.field.as_ref().unwrap();
+                focused += usize::from(field.focused && !field.value.is_empty());
+                in_parts += usize::from(!field.part.is_whole());
+            }
+        }
+        // Not only in places where nothing is typed.
+        assert!(focused > 400 && in_parts > 50, "{focused} {in_parts}");
+    }
+
+    #[test]
+    fn an_accent_from_dead_keys_does_what_one_from_a_key_of_its_own_does() {
+        let mut composed = 0;
+        for seed in 1..=20 {
+            let mut dice = Dice(seed * 0x51_7cc1);
+            let (mut page, mut with_field) = (Page::new(false, ""), Page::new(true, ""));
+            let (mut done, mut last_click) = (Vec::new(), (0, 0));
+            for nth in 0..150 {
+                // (A one-line field that is full takes no more keys, but of an edit it takes the
+                // beginning, as on a phone.)
+                let field = with_field.field.as_ref().unwrap();
+                let one_line = field
+                    .target
+                    .is_some_and(|(kind, _)| kind != TextKind::Composer);
+                let full = one_line && with_field.text().len() > 1000;
+                if with_field.focused() && !full && dice.below(3) == 0 {
+                    page.key(&down("é"), "é");
+                    with_field.compose(&DEAD, dice.of(&[&["´", "é"], &["", "é"], &["é", "é"]]));
+                    composed += 1;
+                    done.push("accent".to_owned());
+                } else {
+                    done.push(anything(
+                        &mut dice,
+                        [&mut page, &mut with_field],
+                        &mut last_click,
+                    ));
+                }
+                let from = done.len().saturating_sub(12);
+                let what = format!("seed {seed}, step {nth}, after {:?}", &done[from..]);
+                assert_same(&mut page, &mut with_field, &what);
+            }
+        }
+        assert!(composed > 200, "{composed}");
+    }
+
+    #[test]
+    fn whatever_windows_sends_after_a_dead_key_the_letter_is_there_once() {
+        // The keys as they say what they are, what the browser types for each into a field, and
+        // the text after them.
+        type Pressed = &'static [(KeyDown<'static>, &'static str)];
+        const fn key(key: &'static str) -> KeyDown<'static> {
+            KeyDown { key, ..DEAD }
+        }
+        const SHIFTED: KeyDown<'static> = KeyDown {
+            shift: true,
+            ..key("Dead")
+        };
+        const ALT_GR: KeyDown<'static> = KeyDown {
+            ctrl: true,
+            alt: true,
+            alt_graph: true,
+            ..key("Dead")
+        };
+        const CASES: &[(Pressed, &str)] = &[
+            // The letter says what comes of it, or what is printed on the key.
+            (&[(DEAD, ""), (key("é"), "é")], "xé"),
+            (&[(DEAD, ""), (key("e"), "é")], "xé"),
+            (&[(DEAD, ""), (key("Shift"), ""), (key("E"), "É")], "xÉ"),
+            (&[(SHIFTED, ""), (key("e"), "è")], "xè"),
+            (&[(ALT_GR, ""), (key("n"), "ñ")], "xñ"),
+            // No such letter: both signs, with the second key or one with each.
+            (&[(DEAD, ""), (key("´z"), "´z")], "x´z"),
+            (&[(DEAD, ""), (key("^z"), "^z")], "x^z"),
+            (&[(DEAD, ""), (key("z"), "´z")], "x´z"),
+            // The sign alone, with a space or by the same key again.
+            (&[(DEAD, ""), (key(" "), "´")], "x´"),
+            (&[(DEAD, ""), (DEAD, "´´")], "x´´"),
+            (&[(DEAD, ""), (DEAD, "´"), (key("e"), "é")], "x´é"),
+            (&[(DEAD, ""), (DEAD, "´´"), (key("e"), "e")], "x´´e"),
+            // What follows is typed by the app again.
+            (&[(DEAD, ""), (key("e"), "é"), (key("e"), "twice")], "xée"),
+            // A key that types nothing is the app's, and ends the wait for a letter.
+            (
+                &[(DEAD, ""), (key("Backspace"), ""), (key("a"), "twice")],
+                "a",
+            ),
+            (&[(DEAD, ""), (key("Home"), ""), (key("a"), "twice")], "ax"),
+        ];
+        for (nth, (keys, text)) in CASES.iter().enumerate() {
+            let mut page = Page::typing_into(true, "x");
+            for (key, makes) in *keys {
+                page.key(key, makes);
+            }
+            assert_eq!(page.text(), *text, "{nth}");
+        }
+    }
+
+    #[test]
+    fn a_letter_that_comes_after_the_field_has_lost_the_dead_key_is_the_apps() {
+        for lost in ["blur", "target"] {
+            let mut page = Page::typing_into(true, "x");
+            page.key(&DEAD, "");
+            assert!(page.field.as_ref().unwrap().typing.after_dead());
+            if lost == "blur" {
+                page.field.as_mut().unwrap().typing = Typing::default();
+            } else {
+                let search = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL);
+                page.input(InputEvent::Key(search));
+                assert_eq!(page.text(), "");
+            }
+            let before = page.text();
+            page.key(&down("e"), "twice");
+            assert_eq!(page.text(), before + "e", "{lost}");
+        }
+    }
+
+    #[test]
+    fn on_a_mac_option_begins_an_accent_where_text_is_typed_unless_the_user_has_bound_the_key() {
+        let bound = "[keys.composer]\nemoji = \"alt-e\"";
+        let step = |config: &str, mac: bool, in_field: bool, code| {
+            let page = Page::typing_into(true, "x");
+            let app = Page::new(true, config).app;
+            let mut typing = page.field.unwrap().typing;
+            let latch = &mut ModifierLatch::default();
+            let mut focused = app;
+            focused.on_event(InputEvent::Shell(ShellCommand::FocusText));
+            let step = typing.keydown(&option_dead(code), in_field, mac, latch, &focused);
+            (step, typing.composition_starts())
+        };
+        for code in ["KeyE", "KeyU", "KeyI", "KeyN", "Backquote"] {
+            // The accent, and its composition goes on.
+            assert!(step("", true, true, code) == (Step::Native, true), "{code}");
+        }
+        let shortcut = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT);
+        // The user's own key; what macOS begins with it is dropped.
+        let own = (Step::Key(shortcut('e')), false);
+        assert!(step(bound, true, true, "KeyE") == own);
+        assert!(step(bound, true, true, "KeyU") == (Step::Native, true));
+        // Elsewhere, and in the room list, it is the shortcut it was.
+        assert!(step("", false, true, "KeyU") == (Step::Key(shortcut('u')), false));
+        assert!(step("", true, false, "KeyU") == (Step::Key(shortcut('u')), false));
+    }
+
+    #[test]
+    fn a_key_the_app_has_no_use_for_types_nothing_into_the_field_but_a_sign_on_a_mac() {
+        struct NoKeys;
+        impl Keys for NoKeys {
+            fn binds(&self, _: KeyEvent) -> bool {
+                false
+            }
+            fn binds_by_choice(&self, _: KeyEvent) -> bool {
+                false
+            }
+        }
+        let step = |down: KeyDown<'_>, in_field| {
+            let latch = &mut ModifierLatch::default();
+            Typing::default().keydown(&down, in_field, true, latch, &NoKeys)
+        };
+        let alt_gr = KeyDown {
+            ctrl: true,
+            alt: true,
+            alt_graph: true,
+            ..down("@")
+        };
+        // As on the page, where the browser had nowhere to type it.
+        for key in [down("a"), down("€"), alt_gr] {
+            assert!(step(key, true) == Step::Stop, "{}", key.key);
+            assert!(step(key, false) == Step::Native, "{}", key.key);
+        }
+        // Option-L is how a German Mac types this one.
+        let option = KeyDown {
+            code: "KeyL",
+            alt: true,
+            ..down("@")
+        };
+        assert!(step(option, true) == Step::Native);
+        // The browser's own chords.
+        let reload = KeyDown {
+            ctrl: true,
+            ..down("r")
+        };
+        assert!(step(reload, true) == Step::Native);
+        assert!(step(down("F5"), true) == Step::Native);
+    }
+
+    #[test]
+    fn on_a_mac_the_room_list_keeps_its_shortcuts_and_the_filter_takes_accents() {
+        let mut page = Page::new(true, "");
+        page.mac = true;
+        while page
+            .app
+            .text_focus()
+            .is_none_or(|focus| focus.place() != TextPlace::RoomFilter)
+        {
+            page.key(&down("Tab"), "");
+        }
+        page.sync();
+        assert!(!page.focused());
+        page.key(&down("e"), "twice");
+        assert_eq!(page.text(), "e");
+        assert!(page.focused());
+        page.compose(&option_dead("KeyE"), &["´", "é"]);
+        assert_eq!(page.text(), "eé");
+        page.key(&down("Backspace"), "");
+        page.key(&down("Backspace"), "");
+        assert_eq!(page.text(), "");
+    }
+
+    #[test]
+    fn nothing_but_an_input_method_changes_the_field() {
+        let mut typing = Typing::default();
+        let (from_app, theirs) = (typing, {
+            let latch = &mut ModifierLatch::default();
+            let app = Page::new(true, "").app;
+            let key = KeyDown {
+                key_code: 229,
+                ..down("Backspace")
+            };
+            assert!(typing.keydown(&key, true, false, latch, &app) == Step::Native);
+            typing
+        });
+        for kind in [
+            "insertText",
+            "insertCompositionText",
+            "insertFromComposition",
+        ] {
+            assert!(from_app.allows(kind, false), "{kind}");
+        }
+        for kind in [
+            "historyUndo",
+            "historyRedo",
+            "insertFromPaste",
+            "insertFromDrop",
+            "insertFromYank",
+            "insertLineBreak",
+            "insertParagraph",
+            "insertTranspose",
+            "formatBold",
+            "deleteByCut",
+            "deleteByDrag",
+            "",
+        ] {
+            assert!(!from_app.allows(kind, false), "{kind}");
+            assert!(!theirs.allows(kind, true), "{kind}");
+        }
+        for kind in ["deleteContentBackward", "deleteWordBackward"] {
+            assert!(!from_app.allows(kind, false), "{kind}");
+            assert!(from_app.allows(kind, true), "{kind}");
+            assert!(theirs.allows(kind, false), "{kind}");
+        }
+    }
+
+    #[test]
+    fn a_draft_too_long_for_the_field_keeps_every_letter_that_is_composed_into_it() {
+        let long = "Grüße aus Köln.\n".repeat(400);
+        let mut page = Page::typing_into(true, &long);
+        assert!(!page.field.as_ref().unwrap().part.is_whole());
+        page.compose(&DEAD, &["´", "é"]);
+        for _ in 0..200 {
+            page.key(&down("ArrowUp"), "");
+        }
+        page.compose(&DEAD, &["´", "é"]);
+        let text = page.text();
+        assert_eq!(text.len(), long.len() + 2 * "é".len());
+        assert_eq!(text.replace('é', ""), long);
+        assert!(text.ends_with('é'));
     }
 }

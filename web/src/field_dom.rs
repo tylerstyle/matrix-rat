@@ -25,7 +25,7 @@ use crate::field::{
     FieldSelection, FieldTarget, GestureFocus, PendingCompositionRead, PointerModality,
     SyncedFieldSnapshot,
 };
-use crate::typing::{self, FieldPart, Holder};
+use crate::typing::{self, FieldPart, Holder, Typing};
 
 /// Live DOM handles and state for the native text field (`Overlay` on phones and `Desktop` on
 /// computers by default, or visible `Bar` with `mr.text_field=always`).
@@ -57,6 +57,10 @@ pub(crate) struct TextField {
     placed: Cell<u32>,
     /// On a computer: whether the app takes text that the field is for, as of the last sync.
     wanted: Cell<bool>,
+    /// On a computer: which keys were the field's.
+    typing: Cell<Typing>,
+    /// On a computer: the composition that is about to end is not wanted.
+    dropping: Cell<bool>,
 }
 
 /// A control of the field on a computer, whichever it is.
@@ -162,6 +166,8 @@ impl TextField {
             part: Cell::new(FieldPart::default()),
             placed: Cell::new(0),
             wanted: Cell::new(false),
+            typing: Cell::new(Typing::default()),
+            dropping: Cell::new(false),
         };
         // Detach all controls immediately so no inactive input (and especially no
         // `#field-secret`) sits in the DOM until needed.
@@ -799,9 +805,47 @@ impl TextField {
         }));
     }
 
+    pub(crate) fn typing(&self) -> Typing {
+        self.typing.get()
+    }
+
+    /// The keys so far, after another one.
+    pub(crate) fn set_typing(&self, typing: Typing) {
+        self.typing.set(typing);
+        self.dropping.set(false);
+    }
+
+    /// Forgets the keys so far: the field has lost the focus.
+    pub(crate) fn forget_keys(&self) {
+        self.typing.set(Typing::default());
+    }
+
+    /// Whether a composition that has just begun on a computer goes on. If not it is ended at
+    /// once, and nothing of it is the app's.
+    pub(crate) fn begin_desktop_composition(&self) -> bool {
+        let mut typing = self.typing.get();
+        let goes_on = typing.composition_starts();
+        self.typing.set(typing);
+        if !goes_on {
+            self.dropping.set(true);
+            self.blur_active();
+            self.composing.set(false);
+        }
+        goes_on
+    }
+
+    /// Whether what is in the field is of a composition that nobody wants; `ended`: with this
+    /// event it is over.
+    pub(crate) fn drops_input(&self, ended: bool) -> bool {
+        let dropping = self.dropping.get();
+        self.dropping.set(dropping && !ended);
+        dropping
+    }
+
     /// Takes every control out of the page and the focus from it.
     fn leave_controls(&self) {
         self.composing.set(false);
+        self.typing.set(Typing::default());
         self.cancel_composition_state();
         self.last_target.set(None);
         self.active_kind.set(None);
@@ -850,6 +894,7 @@ impl TextField {
         self.active_kind.set(Some(focus.kind()));
         if target_changed {
             self.cancel_composition_state();
+            self.typing.set(Typing::default());
             let classes = self.container.class_list();
             let _ = classes.toggle_with_force("mr-field-line", element == FieldElement::LineInput);
             let _ = classes.toggle_with_force("mr-field-row", focus.one_row());
@@ -889,6 +934,11 @@ impl TextField {
         if control.selection() != Some((caret, caret)) {
             control.set_caret(caret);
         }
+    }
+
+    /// Which part of the app's text the field on a computer holds.
+    pub(crate) fn part(&self) -> FieldPart {
+        self.part.get()
     }
 
     /// Puts the caret back where the app has it, on a computer: nothing but the app moves it,
