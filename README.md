@@ -492,6 +492,16 @@ itself), and once you are in the new room the old one leaves the room list (a li
 banner with `" Open call "` (`V` opens the room's verified `matrix.to` link in the browser);
 incoming calls show a ringing banner/notice with `" Decline "`.
 
+**Lists that change while you look at them.** In Room info (join requests, a space's rooms, image
+packs, addresses), the ignored users, the pinned and the saved messages, the highlight stays with
+its entry, wherever that moves. When the entry itself goes, because someone took back a request to
+join, say, or because you just removed it, nothing is highlighted until you choose: `↓` goes to the
+entry that has come to its place, `↑` to the one above. So `Enter` or `Del`, pressed twice or a
+moment late, never acts on another one. For a moment after a change nothing else does either: a
+click is not taken where something else stood just before, nor a key right after such a click, nor
+one where the same steps would have led to another entry in the list you saw. The status line then
+says that the list just changed.
+
 **Inviting someone** (`/invite`, "Invite someone…" in Room info, or the command palette) says
 what they will be able to read of the past. In an encrypted room whose history is open to new
 members there is a switch, **Share past messages**, on by default: with it on, the keys to what

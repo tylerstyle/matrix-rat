@@ -86,6 +86,7 @@ mod recovery;
 mod replaced;
 mod reply_guard;
 mod rich;
+mod rowguard;
 mod rt;
 mod saved;
 mod scroll;

@@ -6,6 +6,7 @@ use crate::emoji;
 use crate::lineedit::LineEdit;
 use crate::matrix::{CustomEmoji, EmoteCatalog, Hold, ReauthKind, ReauthTarget, StickerItem};
 use crate::qr_login::QrLogin;
+use crate::rowguard::{ALL_THE_WAY, RowGuard};
 use crate::time::Instant;
 use crate::verify::GUARD;
 
@@ -2260,7 +2261,9 @@ pub struct IgnoredUsersPopup {
     pub filter: LineEdit,
     pub all: Vec<String>,
     pub filtered: Vec<usize>,
+    /// Index into `filtered`: who is highlighted, unless nobody is (see `Self::selected_user`).
     pub selected: usize,
+    pub guard: RowGuard,
     pub scroll: usize,
     pub page: usize,
     pub reveal: bool,
@@ -2287,29 +2290,50 @@ impl IgnoredUsersPopup {
             all,
             filtered,
             selected: 0,
+            guard: RowGuard::default(),
             scroll: 0,
             page: 0,
             reveal: false,
         }
     }
 
+    /// The list as it is now: the highlight stays with its user, or goes with them.
     pub fn sync_users<'a>(&mut self, users: impl IntoIterator<Item = &'a String>) {
-        let keep = self.selected_user().map(str::to_owned);
+        let before = self.shown_users();
         let mut all: Vec<String> = users.into_iter().cloned().collect();
         all.sort();
         all.dedup();
         self.all = all;
-        self.refilter_preserving(keep.as_deref());
+        self.filtered = self.matching();
+        let now = self.shown_users();
+        self.selected = self.guard.changed(&before, &now, self.selected);
+        self.reveal = true;
     }
 
+    /// The filter was typed: the highlight stays with its user while they match.
     pub fn refilter(&mut self) {
         let keep = self.selected_user().map(str::to_owned);
-        self.refilter_preserving(keep.as_deref());
+        self.filtered = self.matching();
+        let kept = keep.and_then(|user| self.shown_users().iter().position(|u| *u == user));
+        let last = self.filtered.len().saturating_sub(1);
+        self.selected = kept.unwrap_or(self.selected.min(last));
+        self.guard.narrowed();
+        self.reveal = true;
     }
 
-    fn refilter_preserving(&mut self, keep: Option<&str>) {
+    /// Who is listed, from the top.
+    fn shown_users(&self) -> Vec<String> {
+        let users = self
+            .filtered
+            .iter()
+            .filter_map(|&index| self.all.get(index));
+        users.cloned().collect()
+    }
+
+    /// The places in `all` of those the filter matches.
+    fn matching(&self) -> Vec<usize> {
         let query = self.filter.as_str().trim().to_lowercase();
-        self.filtered = if query.is_empty() {
+        if query.is_empty() {
             (0..self.all.len()).collect()
         } else {
             self.all
@@ -2318,33 +2342,35 @@ impl IgnoredUsersPopup {
                 .filter(|(_, user)| user.to_lowercase().contains(&query))
                 .map(|(index, _)| index)
                 .collect()
-        };
-        self.selected = keep
-            .and_then(|wanted| {
-                self.filtered
-                    .iter()
-                    .position(|&idx| self.all.get(idx).map(String::as_str) == Some(wanted))
-            })
-            .unwrap_or_else(|| self.selected.min(self.filtered.len().saturating_sub(1)));
-        self.reveal = true;
+        }
     }
 
     pub fn selected_user(&self) -> Option<&str> {
-        self.filtered
-            .get(self.selected)
-            .and_then(|&idx| self.all.get(idx))
-            .map(String::as_str)
+        self.user_at(self.guard.highlighted(self.selected)?)
+    }
+
+    pub fn user_at(&self, row: usize) -> Option<&str> {
+        let index = *self.filtered.get(row)?;
+        self.all.get(index).map(String::as_str)
+    }
+
+    /// The user in this row is highlighted.
+    pub fn point_at(&mut self, row: usize) {
+        if row < self.filtered.len() {
+            self.selected = row;
+            self.guard.chosen(row);
+        }
     }
 
     pub fn step(&mut self, delta: isize) {
-        let len = self.filtered.len();
-        if len == 0 {
-            self.selected = 0;
-            return;
-        }
-        let max = (len - 1) as isize;
-        self.selected = (self.selected as isize + delta).clamp(0, max) as usize;
+        self.selected = self.guard.step(self.selected, delta, self.filtered.len());
         self.reveal = true;
+    }
+
+    /// A page of `delta` users up or down.
+    pub fn step_page(&mut self, delta: isize) {
+        self.guard.paging();
+        self.step(delta);
     }
 
     pub fn scroll_by(&mut self, lines: isize) {
@@ -2437,7 +2463,9 @@ pub struct PinnedPopup {
     pub loading: bool,
     pub error: Option<String>,
     pub can_pin: bool,
+    /// The highlighted message, unless none is: see `Self::selected_item`.
     pub selected: usize,
+    pub guard: RowGuard,
     pub scroll: usize,
     pub page: usize,
     pub reveal: bool,
@@ -2464,40 +2492,48 @@ impl PinnedPopup {
             error: None,
             can_pin,
             selected: 0,
+            guard: RowGuard::default(),
             scroll: 0,
             page: 10,
             reveal: true,
         }
     }
 
+    /// The list as it is now: the highlight stays with its message, or goes with it.
     pub fn set_items(&mut self, items: Vec<crate::model::PinnedMessage>, error: Option<String>) {
-        let prev_id = self.selected_item().map(|m| m.event_id.clone());
+        let ids = |items: &[crate::model::PinnedMessage]| -> Vec<String> {
+            items.iter().map(|item| item.event_id.clone()).collect()
+        };
+        let (before, now) = (ids(&self.items), ids(&items));
         self.items = items;
-        self.loading = false;
         self.error = error;
-        self.selected = prev_id
-            .and_then(|id| self.items.iter().position(|m| m.event_id == id))
-            .unwrap_or_else(|| self.selected.min(self.items.len().saturating_sub(1)));
+        self.selected = self.guard.changed(&before, &now, self.selected);
+        if std::mem::take(&mut self.loading) {
+            self.guard.loaded();
+        }
         self.reveal = true;
     }
 
     pub fn selected_item(&self) -> Option<&crate::model::PinnedMessage> {
-        self.items.get(self.selected)
+        self.items.get(self.guard.highlighted(self.selected)?)
     }
 
     pub fn remove_event(&mut self, event_id: &str) {
-        self.items.retain(|m| m.event_id != event_id);
-        self.selected = self.selected.min(self.items.len().saturating_sub(1));
-        self.reveal = true;
+        let mut items = self.items.clone();
+        items.retain(|item| item.event_id != event_id);
+        self.set_items(items, None);
+    }
+
+    /// The message in this row is highlighted.
+    pub fn point_at(&mut self, row: usize) {
+        if row < self.items.len() {
+            self.selected = row;
+            self.guard.chosen(row);
+        }
     }
 
     pub fn step(&mut self, delta: isize) {
-        if self.items.is_empty() {
-            self.selected = 0;
-            return;
-        }
-        let max = (self.items.len() - 1) as isize;
-        self.selected = (self.selected as isize + delta).clamp(0, max) as usize;
+        self.selected = self.guard.step(self.selected, delta, self.items.len());
         self.reveal = true;
     }
 
@@ -2507,13 +2543,11 @@ impl PinnedPopup {
     }
 
     pub fn select_first(&mut self) {
-        self.selected = 0;
-        self.reveal = true;
+        self.step(-ALL_THE_WAY);
     }
 
     pub fn select_last(&mut self) {
-        self.selected = self.items.len().saturating_sub(1);
-        self.reveal = true;
+        self.step(ALL_THE_WAY);
     }
 
     pub fn clamp_scroll(&mut self, visible: usize) {
@@ -4728,6 +4762,8 @@ pub(crate) mod tests {
         assert_eq!(pinned.selected, 0);
         pinned.remove_event("$ev1:example.org");
         assert_eq!(pinned.items.len(), 1);
+        assert!(pinned.selected_item().is_none());
+        pinned.step(1);
         assert_eq!(pinned.selected_item().unwrap().event_id, "$ev2:example.org");
 
         let mut redact = ReasonConfirmPopup::redact(

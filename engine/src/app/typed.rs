@@ -470,6 +470,7 @@ impl App {
     #[cfg(test)]
     pub(super) fn after_a_pause(&mut self) {
         self.time_passes(WORD_PAUSE);
+        self.settle_rows();
     }
 
     /// For the tests: the last input, and what the app did with the keys since, was this much

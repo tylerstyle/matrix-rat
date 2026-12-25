@@ -1,0 +1,28 @@
+---
+source: engine/src/app/rowguard.rs
+expression: text
+---
+"╭ 1 Rooms ────────── + ╮╭ 2 #Rats ─────────────────────────────────────────────╮"
+"│ Fi╭ Saved messages ──────────────────────────────────────────────────────╮   │"
+"│ ○ │ Rats · saved 1970-01-01 00:00                       remind   remove  │   │"
+"│ Ro│   …                                                                  │   │"
+"│▌ R│ Rats · saved 1970-01-01 00:00                       remind   remove  │   │"
+"│▌  │   …                                                                  │   │"
+"│   │                                                                      │   │"
+"│   │                                                                      │   │"
+"│   │                                                                      │   │"
+"│   │                                                                      │   │"
+"│   │                                                                      │   │"
+"│   │                                                                      │   │"
+"│   │                                                                      │   │"
+"│   │                                                                      │   │"
+"│   │                                                                      │   │"
+"│   │                                                                      │   │"
+"│   │                                                                      │   │"
+"│   │                                                                      │   │"
+"│   │                                                                      │   │"
+"│   │                                                                      │───╯"
+"│   │                                                                      │e ─╮"
+"│   │                                                                      │🙂 │" Hidden by multi-width symbols: [(77, " ")]
+"╰───╰─────────────────────────────────────── ↑↓ choose another · Esc close ╯───╯"
+" Removed from the saved messages                                                "

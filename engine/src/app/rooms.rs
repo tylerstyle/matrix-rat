@@ -27,6 +27,7 @@ use crate::matrix::{
 };
 use crate::modal::{Modal, ToastPopup};
 use crate::model::{MsgKind, RoomKind};
+use crate::rowguard::{ALL_THE_WAY, RowGuard};
 use crate::text::sanitize_line;
 use crate::time::Instant;
 
@@ -1506,6 +1507,7 @@ impl App {
         // While the selected row is out of view for a filter that nobody matches,
         // the keys that would act on it edit the filter.
         let blind = info.typing_blind();
+        let nobody = info.guard.nobody();
         #[expect(
             clippy::wildcard_enum_match_arm,
             reason = "input events stand in for the terminal's (crate::input)"
@@ -1515,38 +1517,38 @@ impl App {
             KeyCode::F(4) if mods.is_empty() => self.close_manage(),
             KeyCode::Up | KeyCode::BackTab => info.step(-1),
             KeyCode::Down | KeyCode::Tab => info.step(1),
-            KeyCode::PageUp => info.step(-page),
-            KeyCode::PageDown => info.step(page),
+            KeyCode::PageUp => info.step_page(-page),
+            KeyCode::PageDown => info.step_page(page),
             KeyCode::Home => {
                 // All the way: the first row, and what stands above it.
-                info.step(-(isize::MAX / 2));
+                info.step(-ALL_THE_WAY);
                 info.scroll = 0;
                 info.reveal = false;
             }
-            KeyCode::End => info.step(isize::MAX / 2),
+            KeyCode::End => info.step(ALL_THE_WAY),
             KeyCode::Left | KeyCode::Right
                 if matches!(row, Some(InfoRow::Notify | InfoRow::ImagePack(_)))
                     && plain
                     && !blind =>
             {
-                if let Some(row) = row {
+                if let Some(row) = row
+                    && self.row_key_counts()
+                {
                     self.info_activate(row, if code == KeyCode::Left { -1 } else { 1 });
                 }
             }
             KeyCode::Left if row == Some(InfoRow::SettingsToggle) && plain && !blind => {
                 if info.settings_open {
-                    info.settings_open = false;
+                    info.show_settings(false);
                     info.error = None;
                     info.notice = None;
-                    info.reveal = true;
                 }
             }
             KeyCode::Right if row == Some(InfoRow::SettingsToggle) && plain && !blind => {
                 if !info.settings_open {
-                    info.settings_open = true;
+                    info.show_settings(true);
                     info.error = None;
                     info.notice = None;
-                    info.reveal = true;
                     self.ask_access();
                 }
             }
@@ -1562,16 +1564,23 @@ impl App {
                 ) && plain
                     && info.filter.is_empty() =>
             {
-                if let Some(row) = row {
+                if let Some(row) = row
+                    && self.row_key_counts()
+                {
                     self.info_activate(row, 0);
                 }
             }
             // Not on a row that is out of view behind a filter nobody matches.
             KeyCode::Enter if !blind => {
-                if let Some(row) = row {
+                if let Some(row) = row
+                    && self.row_key_counts()
+                {
                     self.info_activate(row, 0);
                 }
             }
+            // Meant for the row that is gone, and no text for the filter.
+            KeyCode::Delete if nobody && plain => {}
+            KeyCode::Char(' ') if nobody && plain && info.filter.is_empty() => {}
             KeyCode::Delete if matches!(row, Some(InfoRow::Member(_))) && plain && !blind => {
                 self.remove_or_unban_member()
             }
@@ -1581,7 +1590,9 @@ impl App {
             KeyCode::Char(' ')
                 if matches!(row, Some(InfoRow::Child(_))) && plain && info.filter.is_empty() =>
             {
-                self.toggle_child_suggested();
+                if self.row_key_counts() {
+                    self.toggle_child_suggested();
+                }
             }
             KeyCode::Delete if matches!(row, Some(InfoRow::KnockRequest(_))) && plain && !blind => {
                 self.decline_knock()
@@ -1702,7 +1713,7 @@ impl App {
                 }
             }
             Click::Row(index) | Click::Step(index, _) | Click::Select(index) => {
-                let Some(Modal::RoomInfo(info)) = &mut self.modal else {
+                let Some(Modal::RoomInfo(info)) = &self.modal else {
                     return;
                 };
                 let Some(row) = info.rows().get(index).copied() else {
@@ -1711,14 +1722,23 @@ impl App {
                 if info.editing.is_some() {
                     return;
                 }
-                if info.selected != index {
-                    info.selected = index;
+                // Also where it only highlights the row: the next key acts on that.
+                if !self.row_click_counts(Some(index)) {
+                    return;
+                }
+                let Some(Modal::RoomInfo(info)) = &mut self.modal else {
+                    return;
+                };
+                if info.guard.highlighted(info.selected) != Some(index) {
                     info.confirm = None;
                 }
-                info.blind = false;
-                if let Click::Row(_) = click {
-                    self.info_activate(row, 0);
-                } else if let Click::Step(_, step) = click {
+                info.point_at(index);
+                let step = if let Click::Step(_, step) = click {
+                    step
+                } else {
+                    0
+                };
+                if !matches!(click, Click::Select(_)) {
                     self.info_activate(row, step);
                 }
             }
@@ -1735,7 +1755,11 @@ impl App {
             Click::MemberRole => self.open_role_chooser(),
             Click::RoleOption(index) => self.pick_role_option(index),
             Click::MemberIgnore => self.toggle_ignore_member(),
-            Click::KnockAccept => self.accept_knock(),
+            Click::KnockAccept => {
+                if self.row_click_counts(None) {
+                    self.accept_knock();
+                }
+            }
             Click::KnockDecline => self.decline_knock(),
             Click::KnockBan => self.open_ban_prompt(),
             Click::Favourite => self.toggle_room_tag(false),
@@ -1747,6 +1771,10 @@ impl App {
             Click::SettingChoice(idx) => self.on_setting_choice(idx),
             Click::SettingSlot(slot) => self.on_setting_slot(slot),
             Click::AddressRow(idx) => {
+                // The next key acts on the row.
+                if !self.row_click_counts(Some(idx)) {
+                    return;
+                }
                 if let Some(Modal::RoomInfo(info)) = &mut self.modal
                     && info.busy.is_none()
                     && let Some(SettingSubview::Addresses {
@@ -1758,14 +1786,28 @@ impl App {
                     }) = &mut info.setting_view
                 {
                     *selected = idx;
+                    info.address_guard.chosen(idx);
                     *confirm_delete = None;
                     *error = None;
                     *notice = None;
                 }
             }
-            Click::AddressMakeMain(idx) => self.make_main_alias_at(idx),
-            Click::AddressPublishAlt(idx) => self.publish_alt_alias_at(idx),
-            Click::AddressUnpublish(idx) => self.unpublish_alias_at(idx),
+            Click::AddressMakeMain(idx) => {
+                if self.row_click_counts(Some(idx)) {
+                    self.make_main_alias_at(idx);
+                }
+            }
+            Click::AddressPublishAlt(idx) => {
+                if self.row_click_counts(Some(idx)) {
+                    self.publish_alt_alias_at(idx);
+                }
+            }
+            Click::AddressUnpublish(idx) => {
+                if self.row_click_counts(Some(idx)) {
+                    self.unpublish_alias_at(idx);
+                }
+            }
+            // Asks first, by the address.
             Click::AddressDeleteLocal(idx) => self.delete_local_alias_at(idx),
             Click::AddToSpace => self.add_target_room_to_space(),
             // Asked in the room's info, as leaving is.
@@ -1781,7 +1823,11 @@ impl App {
                     self.open_child(row);
                 }
             }
-            Click::ChildSuggest => self.toggle_child_suggested(),
+            Click::ChildSuggest => {
+                if self.row_click_counts(None) {
+                    self.toggle_child_suggested();
+                }
+            }
             Click::ChildRemove => self.remove_child(),
             Click::PermSet(row_idx, level) => {
                 if let Some(Modal::RoomInfo(info)) = &mut self.modal
@@ -2015,8 +2061,7 @@ impl App {
                 return;
             }
             InfoRow::SettingsToggle => {
-                info.settings_open = !info.settings_open;
-                info.reveal = true;
+                info.show_settings(!info.settings_open);
                 if info.settings_open {
                     self.ask_access();
                 }
@@ -3478,6 +3523,7 @@ impl App {
                 });
             }
             RoomSetting::Addresses => {
+                info.address_guard = RowGuard::default();
                 info.setting_view = Some(SettingSubview::Addresses {
                     input: LineEdit::new().with_max_bytes(FIELD_MAX),
                     focus: 0,
@@ -3747,12 +3793,10 @@ impl App {
                     )]
                     match code {
                         KeyCode::Up | KeyCode::Char('k') if code == KeyCode::Up || plain => {
-                            *selected = selected.saturating_sub(1);
+                            *selected = info.address_guard.step(*selected, -1, entry_count);
                         }
-                        KeyCode::Down | KeyCode::Char('j')
-                            if (code == KeyCode::Down || plain) && *selected + 1 < entry_count =>
-                        {
-                            *selected += 1;
+                        KeyCode::Down | KeyCode::Char('j') if code == KeyCode::Down || plain => {
+                            *selected = info.address_guard.step(*selected, 1, entry_count);
                         }
                         _ => {}
                     }
@@ -3776,13 +3820,11 @@ impl App {
                         *focus = step_focus(*focus, stops, -1);
                     }
                     KeyCode::Up => {
-                        *selected = selected.saturating_sub(1);
+                        *selected = info.address_guard.step(*selected, -1, entry_count);
                         *confirm_delete = None;
                     }
                     KeyCode::Down => {
-                        if *selected + 1 < entry_count {
-                            *selected += 1;
-                        }
+                        *selected = info.address_guard.step(*selected, 1, entry_count);
                         *confirm_delete = None;
                     }
                     KeyCode::Left | KeyCode::Right if *focus >= 1 && plain => {
@@ -3794,26 +3836,31 @@ impl App {
                         self.on_setting_slot(slot);
                     }
                     KeyCode::Char('k') if *focus != 0 && plain => {
-                        *selected = selected.saturating_sub(1);
+                        *selected = info.address_guard.step(*selected, -1, entry_count);
                         *confirm_delete = None;
                     }
                     KeyCode::Char('j') if *focus != 0 && plain => {
-                        if *selected + 1 < entry_count {
-                            *selected += 1;
-                        }
+                        *selected = info.address_guard.step(*selected, 1, entry_count);
                         *confirm_delete = None;
                     }
                     KeyCode::Char('m') if *focus != 0 && plain => {
                         let idx = *selected;
-                        self.make_main_alias_at(idx);
+                        if self.row_key_counts() {
+                            self.make_main_alias_at(idx);
+                        }
                     }
                     KeyCode::Char('u') if *focus != 0 && plain => {
                         let idx = *selected;
-                        self.unpublish_alias_at(idx);
+                        if self.row_key_counts() {
+                            self.unpublish_alias_at(idx);
+                        }
                     }
+                    // Asks first, by the address.
                     KeyCode::Delete if *focus != 0 && plain => {
-                        let idx = *selected;
-                        self.delete_local_alias_at(idx);
+                        let highlighted = info.address_guard.highlighted(*selected);
+                        if let Some(idx) = highlighted {
+                            self.delete_local_alias_at(idx);
+                        }
                     }
                     _ if *focus == 0 && input.handle_key(code, mods, EditKeys::FULL).changed() => {
                         *confirm_delete = None;
@@ -4466,6 +4513,11 @@ impl App {
     }
 
     fn clear_main_alias(&mut self) {
+        // The main address is the first of the list: the one that was shown goes, and not one
+        // that has just taken its place.
+        if !self.row_click_counts(Some(0)) {
+            return;
+        }
         let Some(Modal::RoomInfo(info)) = &self.modal else {
             return;
         };
@@ -7788,8 +7840,10 @@ mod tests {
         );
         assert!(info(&app).editing.is_none());
         find(&screen(&mut app, &mut terminal), "no longer allowed");
-        // Typing goes to the member filter again, and Enter sends no rename.
+        // Enter, meant to save the name, does nothing: the row is gone, and no other one is
+        // highlighted for it.
         app.on_event(key(KeyCode::Enter));
+        assert!(info(&app).editing.is_none());
         assert!(
             sent(&mut commands)
                 .iter()
@@ -7809,7 +7863,6 @@ mod tests {
             "This room is not known yet.",
         );
         // A member list that could not be brought up to date is flagged, not emptied.
-        app.on_event(key(KeyCode::Esc));
         let mut stale = details();
         stale.members_error = Some("Could not load the member list: not allowed".into());
         answer(

@@ -523,7 +523,7 @@ async fn out_of_time(stop: &mut watch::Receiver<Stop>, times: &Times) {
 /// something is: one of the SDK's own tasks may just have been opening a connection to a
 /// store when that was closed. [`until_closed`] cannot see it before it is open, and it
 /// makes its journal again while the folder is being emptied.
-async fn delete(dir: &Path) -> bool {
+pub(super) async fn delete(dir: &Path) -> bool {
     if delete_now(dir).await {
         return true;
     }

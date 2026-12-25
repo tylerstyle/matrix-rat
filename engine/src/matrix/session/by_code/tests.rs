@@ -12,7 +12,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use super::super::tests::{
-    DISK, TestKeyring, at_an_earlier_start, end, identity_in, logged_in, temp_paths,
+    DISK, TestKeyring, at_an_earlier_start, end, held_a_moment, identity_in, logged_in, temp_paths,
 };
 use super::super::tls_front::Front;
 use super::*;
@@ -437,28 +437,12 @@ async fn stopped_at_any_step_it_leaves_no_device_and_no_folder_and_the_session_a
     }
 }
 
-/// What cannot go at first is a folder closed to writing here, in place of the journal that
-/// a late connection makes beside a database just deleted.
 #[tokio::test]
 async fn a_folder_that_cannot_go_while_a_file_in_it_is_open_goes_once_that_is_closed() {
-    use std::os::unix::fs::PermissionsExt;
-    // Before the folder is made: nobody would take it away.
-    if !Path::new("/proc/self/fd").exists() {
-        return eprintln!("skipped: without /proc what is open cannot be told");
-    }
     let paths = temp_paths("code-delete-again");
     let dir = paths.login_store_dir();
-    let inner = dir.join("inner");
-    std::fs::create_dir_all(&inner).unwrap();
-    std::fs::write(inner.join("file"), b"x").unwrap();
-    let open = std::fs::File::open(inner.join("file")).unwrap();
-    let mode = |mode| std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(mode));
-    mode(0o500).unwrap();
-    let closes = async {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        // Gone already where every folder can be written to, as for root.
-        let _ = mode(0o700);
-        drop(open);
+    let Some(closes) = held_a_moment(&dir) else {
+        return;
     };
     let (gone, ()) = tokio::join!(delete(&dir), closes);
     assert!(gone && !dir.exists());
