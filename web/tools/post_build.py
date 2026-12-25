@@ -314,6 +314,9 @@ OPEN_ROOM_STORAGE_KEY = "mr.open_room"
 LOAD_AGAIN_STORAGE_KEY = "mr.load_again"
 LOAD_AGAIN_WINDOW_SECS = 30
 LOAD_AGAIN_MAX = 2
+# In `localStorage`: which tab has the session, where the browser has no Web Locks
+# (`PEER_STORAGE_OWNER` in `web/src/tab_lock.rs`).
+PEER_OWNER_STORAGE_KEY = "mr.tab_owner"
 CRASH_NOTE_STORAGE_KEY = "mr.crash_note"
 CRASH_LOOP_STORAGE_KEY = "mr.crash_loop"
 RESET_EVENT_CACHE_STORAGE_KEY = "mr.reset_event_cache"
@@ -409,6 +412,7 @@ DB_GATE_JS = """const dbGate = (() => {
   const arm = () => {
     if (armed || typeof IDBDatabase === "undefined" || typeof IDBFactory === "undefined") return;
     armed = true;
+    isShut = forGood;
     const { transaction } = IDBDatabase.prototype;
     const { open, deleteDatabase } = IDBFactory.prototype;
     IDBDatabase.prototype.transaction = function (...args) {
@@ -426,12 +430,13 @@ DB_GATE_JS = """const dbGate = (() => {
       // The first listener, ahead of the caller's: it may have been asked for before the gate
       // shut, and an upgrade writes.
       request.addEventListener("upgradeneeded", (ev) => {
+        const upgrade = request.transaction;
         if (!isShut) {
-          follow(request.transaction);
+          if (upgrade) follow(upgrade);
           return;
         }
         ev.stopImmediatePropagation();
-        undo(request.transaction);
+        if (upgrade) undo(upgrade);
       });
       return request;
     };
@@ -510,6 +515,7 @@ const RELOAD_TO_CONTINUE_MSG = {json.dumps(RELOAD_TO_CONTINUE_MSG)};
 const LOGGED_OUT_ELSEWHERE_KEY = {json.dumps(LOGGED_OUT_ELSEWHERE_STORAGE_KEY)};
 const OPEN_ROOM_KEY = {json.dumps(OPEN_ROOM_STORAGE_KEY)};
 const LOAD_AGAIN_KEY = {json.dumps(LOAD_AGAIN_STORAGE_KEY)};
+const PEER_OWNER_KEY = {json.dumps(PEER_OWNER_STORAGE_KEY)};
 const LOAD_AGAIN_WINDOW_SECS = {LOAD_AGAIN_WINDOW_SECS};
 const LOAD_AGAIN_MAX = {LOAD_AGAIN_MAX};
 const DRAFT_COPY_LABEL = {json.dumps(DRAFT_COPY_LABEL)};
@@ -585,6 +591,20 @@ const crashOverlay = (() => {{
   }};
   const unregisterLock = (releaseFn) => {{
     lockReleases.delete(releaseFn);
+  }};
+  // Where the browser has no Web Locks, this tab has the session by an entry of its own in
+  // `mr.tab_owner` (web/src/lock.rs): `<16hex>:<ms>`. It goes like a lock, never before the
+  // gate is shut for good, also where the module is gone. An entry of another tab stays.
+  let peerTab = null;
+  const notePeerTab = (id) => {{
+    peerTab = typeof id === "string" && /^[0-9a-f]{{16}}$/.test(id) ? id : null;
+  }};
+  const dropPeerEntry = () => {{
+    if (peerTab === null) return;
+    try {{
+      const owner = localStorage.getItem(PEER_OWNER_KEY) || "";
+      if (owner.split(":")[0] === peerTab) localStorage.removeItem(PEER_OWNER_KEY);
+    }} catch (_) {{}}
   }};
   const registerMediaStream = (stream) => {{
     if (stream && typeof stream.getTracks === "function") mediaStreams.add(stream);
@@ -717,8 +737,11 @@ const crashOverlay = (() => {{
     loadAgainTimer = null;
   }};
 
+  // The locks go with the page, the entry in mr.tab_owner does not.
   const loadAgainNow = () => {{
     callOffLoadAgain();
+    dbGate.shutForGood();
+    dropPeerEntry();
     try {{
       location.reload();
     }} catch (_) {{}}
@@ -852,9 +875,12 @@ const crashOverlay = (() => {{
     }}
   }};
 
-  // Whoever gets the locks may write: this page may not from here on.
+  // Whoever gets the locks may write: this page may not from here on. Not before either:
+  // while it holds them (until its worker has ended, or 3 s) nobody else writes, and a write
+  // under way ends well.
   const releaseAllLocks = () => {{
     dbGate.shutForGood();
+    dropPeerEntry();
     for (const release of Array.from(lockReleases)) {{
       lockReleases.delete(release);
       try {{
@@ -1220,7 +1246,8 @@ const crashOverlay = (() => {{
     }}
     // What the module trips over after a write was refused while the page was frozen is no
     // crash: the page loads again, or says that it needs to where that would lose something.
-    // Asked before the teardown, which shuts the gate for good.
+    // Asked before the teardown: the gate is shut for good as the locks go, there or once the
+    // worker has ended, and says nothing of it any more.
     const refused = dbGate.refused() && !isCrashRecorded();
     teardown();
     if (refused) {{
@@ -1440,6 +1467,7 @@ const crashOverlay = (() => {{
     loadAgainNow,
     callOffLoadAgain,
     noteOwnLogin,
+    notePeerTab,
     showLoggedOutElsewhere,
     teardown,
     deferLockRelease,

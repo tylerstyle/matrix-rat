@@ -1016,18 +1016,21 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
                 shell.run(Work::FlushDraft);
                 shell.field().wipe_secret();
             }
-            lock::on_pagehide();
         }
     })?;
-    // After the handler above, whose save of the draft has begun by now: a page that goes
-    // into the back-forward cache begins no other write.
+    // A listener of its own, after the one above: between the two the worker has its turn,
+    // and mostly begins the save of the draft that was asked for there, which may then finish.
+    // Mostly, not always: while it waits for something else, the save comes after this and is
+    // refused in a page that goes into the back-forward cache. What was typed was stored
+    // before, as typing paused, at `beforeunload` or as the page was hidden, so that at most
+    // the last words are lost, where the browser said neither before it left the page. The
+    // page loads anew when it is shown again, in any case (`dom::reload_when_shown_again`).
     on(&window, "pagehide", |event| {
-        if event
-            .dyn_ref::<PageTransitionEvent>()
-            .is_some_and(PageTransitionEvent::persisted)
-        {
-            dom::shut_db_gate_for_new();
-        }
+        lock::on_pagehide(
+            event
+                .dyn_ref::<PageTransitionEvent>()
+                .is_some_and(PageTransitionEvent::persisted),
+        );
     })?;
 
     // Android Back button: clear any stale sentinel from a reload-while-overlay-open,

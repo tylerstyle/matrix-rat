@@ -264,20 +264,36 @@ pub(crate) fn arm_db_gate() {
     }
 }
 
-/// The page is about to be frozen: nothing is written from here on, and writes under way
-/// are undone.
-pub(crate) fn shut_db_gate() {
-    let _ = call_db_gate("shut");
+/// Says that this page writes nothing new to its databases. Whoever lets go of what keeps
+/// another page from running the session (a lock, the entry in `mr.tab_owner`) has to have
+/// it: that page may write from then on.
+#[derive(Clone, Copy)]
+pub(crate) struct GateShut(());
+
+impl GateShut {
+    /// For a page that has not started its worker: it has no database open.
+    pub(crate) const fn nothing_open() -> Self {
+        Self(())
+    }
 }
 
-/// The page is about to go into the back-forward cache: nothing new is written.
-pub(crate) fn shut_db_gate_for_new() {
+/// The page is about to be frozen: nothing is written from here on, and writes under way
+/// are undone.
+pub(crate) fn shut_db_gate() -> GateShut {
+    let _ = call_db_gate("shut");
+    GateShut(())
+}
+
+/// The page is about to go, or into the back-forward cache: nothing new is written.
+pub(crate) fn shut_db_gate_for_new() -> GateShut {
     let _ = call_db_gate("shutForNew");
+    GateShut(())
 }
 
 /// This page writes no more, whatever comes: before another one may.
-pub(crate) fn shut_db_gate_for_good() {
+pub(crate) fn shut_db_gate_for_good() -> GateShut {
     let _ = call_db_gate("shutForGood");
+    GateShut(())
 }
 
 /// Opens the gate again for a page that still has the session. `false` if something was
@@ -371,6 +387,13 @@ pub(crate) fn register_crash_lock(release: &Function) {
 /// Removes a Web Lock's JS `resolve` callback once released normally.
 pub(crate) fn unregister_crash_lock(release: &Function) {
     let _ = call_crash_overlay("unregisterLock", Some(release.as_ref()));
+}
+
+/// Tells the loader by which `mr.tab_owner` entry this tab has the session, where the
+/// browser has no Web Locks: where the module is gone, or the page loads again before the
+/// worker has ended, the loader removes it, once the gate is shut for good.
+pub(crate) fn note_peer_tab(tab_id: &str) {
+    let _ = call_crash_overlay("notePeerTab", Some(&JsValue::from_str(tab_id)));
 }
 
 /// Registers a JS-callable Rust stop callback invoked BEFORE pure-JS trap teardown
