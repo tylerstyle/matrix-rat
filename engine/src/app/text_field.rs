@@ -41,6 +41,21 @@ pub struct TextFocus {
     focused: bool,
     auto_focus: bool,
     one_row: bool,
+    place: TextPlace,
+}
+
+/// The two text targets that a shell with a field of its own treats in another way than the
+/// rest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TextPlace {
+    /// The filter over the room list, which has the keys with the list: many of them are for
+    /// the list.
+    RoomFilter,
+    /// What the emoji picker looks for. A shell that draws the picker itself has a field of
+    /// its own there.
+    EmojiSearch,
+    /// The message box, or any other field.
+    Other,
 }
 
 impl TextFocus {
@@ -98,6 +113,11 @@ impl TextFocus {
     pub fn one_row(&self) -> bool {
         self.one_row
     }
+
+    /// Which of the targets it is, as far as a shell treats them differently.
+    pub fn place(&self) -> TextPlace {
+        self.place
+    }
 }
 
 /// Never prints the text, nor for a secret its length or caret.
@@ -117,6 +137,7 @@ impl fmt::Debug for TextFocus {
             .field("focused", &self.focused)
             .field("auto_focus", &self.auto_focus)
             .field("one_row", &self.one_row)
+            .field("place", &self.place)
             .finish()
     }
 }
@@ -331,6 +352,7 @@ impl App {
                 focused,
                 auto_focus: false,
                 one_row: false,
+                place: TextPlace::Other,
             },
             Focused::Line {
                 target,
@@ -366,6 +388,11 @@ impl App {
                     )
                 ) || (target == LineTarget::RoomFilter && self.sidebar.filter_active),
                 one_row: field.is_message(),
+                place: match target {
+                    LineTarget::RoomFilter => TextPlace::RoomFilter,
+                    LineTarget::Input(InputTarget::EmojiQuery) => TextPlace::EmojiSearch,
+                    LineTarget::Input(_) => TextPlace::Other,
+                },
             },
         })
     }
@@ -4620,6 +4647,22 @@ mod tests {
         assert!(app.active_text_and_cursor_matches("rust", 2));
         assert!(!app.active_text_and_cursor_matches("rust", 4));
         assert!(!app.active_text_and_cursor_matches("other", 2));
+    }
+
+    #[test]
+    fn a_shell_is_told_the_room_filter_and_the_emoji_search_from_other_fields() {
+        let (mut app, _commands) = demo();
+        let place = |app: &App| app.text_focus().map(|focus| focus.place());
+        app.set_focus(Pane::Composer);
+        assert_eq!(place(&app), Some(TextPlace::Other));
+        app.set_focus(Pane::Sidebar);
+        assert_eq!(place(&app), Some(TextPlace::RoomFilter));
+        app.set_focus(Pane::Composer);
+        app.perform(Action::OpenPalette);
+        assert_eq!(place(&app), Some(TextPlace::Other));
+        app.close_modal();
+        app.perform(Action::OpenEmoji);
+        assert_eq!(place(&app), Some(TextPlace::EmojiSearch));
     }
 
     #[test]

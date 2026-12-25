@@ -290,6 +290,7 @@ use crate::keybar::{self, BarKey, KeyBarMode, ModifierLatch};
 use crate::keys::KeyDown;
 use crate::notify::{DeliveryState, FallbackNote, NoticeClick};
 use crate::storage::{BrowserStorage, LocalStore, MemoryStore};
+use crate::typing::Wanted;
 use crate::{
     audio_dom, avatars_dom, backdrop_dom, bitmaps, dom, emoji_dom, field_dom, files_dom, jumbo_dom,
     listen, notify, notify_dom, page, pictures_dom, pointer, push, push_dom, service_worker,
@@ -484,6 +485,11 @@ impl Effects {
 
 type DefaultCellColors = ((u8, u8, u8), (u8, u8, u8));
 
+/// A rectangle of cells: column, row, columns, rows.
+type CellRect = (u16, u16, u16, u16);
+/// See [`Shell::field_place`].
+type FieldPlace = (Option<CellRect>, (f32, f32), Option<pointer::Grid>);
+
 pub(crate) struct Shell {
     app: RefCell<App>,
     terminal: RefCell<Terminal<GridBackend>>,
@@ -494,6 +500,8 @@ pub(crate) struct Shell {
     cell_metrics: Cell<Option<(f32, f32)>>,
     /// Cached grid geometry for zero-reflow mouse hover cursor mapping on `pointermove`.
     cached_grid: Cell<Option<pointer::Grid>>,
+    /// For which text target, cell size and grid the field on a computer was last laid over.
+    field_place: Cell<Option<FieldPlace>>,
     /// Last hover cursor hint applied to `#term` (`mr-cursor-*`).
     last_cursor: Cell<CursorHint>,
     /// Last hovered grid cell under a non-touch pointer, re-evaluated on `draw()`.
@@ -813,6 +821,7 @@ impl Shell {
             cursor_el: RefCell::new(None),
             cell_metrics: Cell::new(Some(initial_cell)),
             cached_grid: Cell::new(None),
+            field_place: Cell::new(None),
             last_cursor: Cell::new(CursorHint::Default),
             last_hover_cell: Cell::new(None),
             pointer_held: Cell::new(false),
@@ -1637,9 +1646,7 @@ impl Shell {
             .field
             .update_visibility(modality, self.keybar_mode == KeyBarMode::Never);
         self.sync_field(GestureFocus::None, true);
-        if self.field.is_overlay() {
-            self.sync_overlay_rect();
-        }
+        self.sync_overlay_rect();
         if field_layout_changed {
             dom::dispatch_resize();
         } else if bar_changed || was_overlay != self.field.is_overlay() {
@@ -1657,8 +1664,8 @@ impl Shell {
     }
 
     /// Updates hybrid-device pointer modality from `PointerEvent.pointerType` (`"touch"`
-    /// vs `"mouse"`), immediately switching `#field` between `Overlay` and `Hidden` (in
-    /// `FieldMode::Auto`) without touching the grid key bar.
+    /// vs `"mouse"`), immediately switching `#field` between `Overlay` and `Desktop` (or
+    /// `Hidden` on a tablet, in `FieldMode::Auto`) without touching the grid key bar.
     pub(crate) fn observe_pointer_type(&self, pointer_type: &str) {
         if self.stopped() {
             return;
@@ -1673,9 +1680,7 @@ impl Shell {
             .field
             .update_visibility(modality, self.keybar_mode == KeyBarMode::Never);
         self.sync_field(GestureFocus::None, true);
-        if self.field.is_overlay() {
-            self.sync_overlay_rect();
-        }
+        self.sync_overlay_rect();
         if field_layout_changed {
             dom::dispatch_resize();
         } else if was_overlay != self.field.is_overlay() {
@@ -1687,7 +1692,7 @@ impl Shell {
     /// (relative to `body`, so it moves atomically with `--vv-top`/`--vv-left` and stays
     /// exact after viewport offset changes or resizes).
     pub(crate) fn sync_overlay_rect(&self) {
-        if self.stopped() || !self.field.is_overlay() {
+        if self.stopped() || !(self.field.is_overlay() || self.field.is_desktop()) {
             return;
         }
         let Some(cell_size) = self.cell_metrics.get() else {
@@ -1706,12 +1711,19 @@ impl Shell {
 
     fn sync_overlay_rect_for(
         &self,
-        focus_rect: Option<(u16, u16, u16, u16)>,
+        focus_rect: Option<CellRect>,
         cell_size: (f32, f32),
         composer_first_row: usize,
         text_size: u8,
     ) {
-        if !self.field.is_overlay() {
+        // On a computer the place matters for an input method's window only. It is measured when
+        // the grid or the box has moved, not with every frame: that would lay the page out once
+        // more for each key.
+        let desktop = self.field.is_desktop();
+        let place = (focus_rect, cell_size, self.cached_grid.get());
+        if !(self.field.is_overlay() || desktop)
+            || (desktop && self.field_place.replace(Some(place)) == Some(place))
+        {
             return;
         }
         let Some(term) = dom::element("term") else {
@@ -1741,7 +1753,7 @@ impl Shell {
             ),
         };
         self.field.sync_overlay_rect(rect);
-        if self.field.active_kind() == Some(TextKind::Composer) {
+        if !desktop && self.field.active_kind() == Some(TextKind::Composer) {
             let (_, _, inv_scale) = field::overlay_field_scale(text_size);
             let scroll_top =
                 (composer_first_row as f64 * f64::from(cell_size.1) * inv_scale).round() as i32;
@@ -1930,12 +1942,27 @@ impl Shell {
                     let stale = app.take_field_stale();
                     (app.text_focus(), stale, app.phone_enter_sends())
                 });
-        self.field.sync(
-            focus.as_ref(),
-            gesture,
-            force_sync || stale,
-            phone_enter_sends,
-        );
+        let force_sync = force_sync || stale;
+        if self.field.is_desktop() {
+            let (covered, mac) = (self.video_interactive(), self.field.is_mac());
+            let wanted = Wanted::new(focus.as_ref(), covered, mac, false).takes_focus();
+            self.field.sync_desktop(focus.as_ref(), wanted, force_sync);
+            return;
+        }
+        self.field
+            .sync(focus.as_ref(), gesture, force_sync, phone_enter_sends);
+    }
+
+    /// Gives the field on a computer the focus back when nothing on the page has it.
+    pub(crate) fn recover_field_focus(&self) {
+        if !self.stopped() && self.field.lost_focus() {
+            self.sync_field(GestureFocus::None, false);
+        }
+    }
+
+    /// Writes the field on a computer anew from the app.
+    pub(crate) fn rewrite_field(&self) {
+        self.sync_field(GestureFocus::None, true);
     }
 
     /// Whether the app handles `key` in its current screen (docs/WEB-PHASE-2.md §2).
@@ -2775,6 +2802,8 @@ impl Shell {
         self.drain();
         self.busy.set(false);
         self.settle();
+        // The emoji picker, a video or a button may have had the focus and gone with this frame.
+        self.recover_field_focus();
         if glide_active && !self.stopped() && self.glide.try_borrow().is_ok_and(|g| g.is_active()) {
             self.schedule_frame();
         }

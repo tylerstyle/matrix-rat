@@ -25,9 +25,10 @@ use crate::field::{
     FieldSelection, FieldTarget, GestureFocus, PendingCompositionRead, PointerModality,
     SyncedFieldSnapshot,
 };
+use crate::typing::{self, FieldPart, Holder};
 
-/// Live DOM handles and state for the native text field (`Overlay` on phones by default,
-/// or visible `Bar` with `mr.text_field=always`).
+/// Live DOM handles and state for the native text field (`Overlay` on phones and `Desktop` on
+/// computers by default, or visible `Bar` with `mr.text_field=always`).
 pub(crate) struct TextField {
     container: Element,
     textarea: HtmlTextAreaElement,
@@ -48,6 +49,68 @@ pub(crate) struct TextField {
     secret_dirty: Cell<bool>,
     cleared_when_none: Cell<bool>,
     last_synced: Cell<Option<SyncedFieldSnapshot>>,
+    /// Whether this is a Mac.
+    mac: bool,
+    /// On a computer: which part of the app's text the control holds, and where its caret was
+    /// put there (UTF-16 units).
+    part: Cell<FieldPart>,
+    placed: Cell<u32>,
+    /// On a computer: whether the app takes text that the field is for, as of the last sync.
+    wanted: Cell<bool>,
+}
+
+/// A control of the field on a computer, whichever it is.
+#[derive(Clone, Copy)]
+enum Control<'a> {
+    Area(&'a HtmlTextAreaElement),
+    Input(&'a HtmlInputElement),
+}
+
+impl<'a> Control<'a> {
+    fn html(self) -> &'a HtmlElement {
+        match self {
+            Self::Area(el) => el.as_ref(),
+            Self::Input(el) => el.as_ref(),
+        }
+    }
+
+    fn value(self) -> String {
+        match self {
+            Self::Area(el) => el.value(),
+            Self::Input(el) => el.value(),
+        }
+    }
+
+    fn set_value(self, value: &str) {
+        match self {
+            Self::Area(el) => el.set_value(value),
+            Self::Input(el) => el.set_value(value),
+        }
+    }
+
+    /// The selection, in UTF-16 units.
+    fn selection(self) -> Option<(u32, u32)> {
+        let (start, end) = match self {
+            Self::Area(el) => (el.selection_start(), el.selection_end()),
+            Self::Input(el) => (el.selection_start(), el.selection_end()),
+        };
+        Some((start.ok()??, end.ok()??))
+    }
+
+    fn set_caret(self, at: u32) {
+        let _ = match self {
+            Self::Area(el) => el.set_selection_range(at, at),
+            Self::Input(el) => el.set_selection_range(at, at),
+        };
+    }
+
+    fn enable(self) {
+        match self {
+            Self::Area(el) => el.set_disabled(false),
+            Self::Input(el) => el.set_disabled(false),
+        }
+        let _ = self.html().remove_attribute("hidden");
+    }
 }
 
 impl TextField {
@@ -95,6 +158,10 @@ impl TextField {
             secret_dirty: Cell::new(false),
             cleared_when_none: Cell::new(false),
             last_synced: Cell::new(None),
+            mac: dom::is_mac(),
+            part: Cell::new(FieldPart::default()),
+            placed: Cell::new(0),
+            wanted: Cell::new(false),
         };
         // Detach all controls immediately so no inactive input (and especially no
         // `#field-secret`) sits in the DOM until needed.
@@ -153,6 +220,15 @@ impl TextField {
 
     pub(crate) fn is_overlay(&self) -> bool {
         self.presentation.get() == FieldPresentation::Overlay
+    }
+
+    /// Whether the field is a computer's ([`crate::typing`]).
+    pub(crate) fn is_desktop(&self) -> bool {
+        self.presentation.get() == FieldPresentation::Desktop
+    }
+
+    pub(crate) fn is_mac(&self) -> bool {
+        self.mac
     }
 
     pub(crate) fn is_composing(&self) -> bool {
@@ -221,6 +297,12 @@ impl TextField {
         self.presentation.set(next);
         self.note_dom_changed();
         let classes = self.container.class_list();
+        let desktop = |of| of == FieldPresentation::Desktop;
+        if desktop(prev) != desktop(next) {
+            // Each begins with no control in the page and nothing focused.
+            self.leave_controls();
+            let _ = classes.toggle_with_force(dom::DESKTOP_FIELD, desktop(next));
+        }
         match next {
             FieldPresentation::Hidden => {
                 self.last_target.set(None);
@@ -242,6 +324,11 @@ impl TextField {
                 } else {
                     let _ = classes.remove_1("mr-field-focused");
                 }
+            }
+            FieldPresentation::Desktop => {
+                let _ = self.container.remove_attribute("hidden");
+                // Never `mr-field-focused`: no click is for the field.
+                let _ = classes.add_1("mr-field-overlay");
             }
             FieldPresentation::Bar => {
                 let _ = classes.remove_1("mr-field-overlay");
@@ -267,7 +354,8 @@ impl TextField {
     /// Moves the invisible phone overlay (`--mr-field-*`) over the focused text's grid
     /// cells (no-op in `Hidden` or `Bar` mode or when unchanged).
     pub(crate) fn sync_overlay_rect(&self, rect: (f64, f64, f64, f64)) {
-        if !self.is_overlay() || self.last_overlay_rect.get() == Some(rect) {
+        let laid_over = self.is_overlay() || self.is_desktop();
+        if !laid_over || self.last_overlay_rect.get() == Some(rect) {
             return;
         }
         self.last_overlay_rect.set(Some(rect));
@@ -277,7 +365,7 @@ impl TextField {
     /// Keeps `#field-text.scrollTop` synchronized with the engine's `composer_view.first_row`
     /// in `Overlay` mode so taps on scrolled multi-line drafts land on the visible row.
     pub(crate) fn sync_composer_scroll_top(&self, scroll_top: i32) {
-        if !self.is_overlay() {
+        if !self.is_overlay() && !self.is_desktop() {
             return;
         }
         if self.textarea.scroll_top() != scroll_top {
@@ -709,6 +797,134 @@ impl TextField {
             snap.composing = self.composing.get();
             snap
         }));
+    }
+
+    /// Takes every control out of the page and the focus from it.
+    fn leave_controls(&self) {
+        self.composing.set(false);
+        self.cancel_composition_state();
+        self.last_target.set(None);
+        self.active_kind.set(None);
+        self.wanted.set(false);
+        self.blur_active();
+        self.detach_inactive(None);
+        let _ = self
+            .container
+            .class_list()
+            .remove_2("mr-field-line", "mr-field-row");
+    }
+
+    /// The control on a computer for a text target of this kind; `None` for a secret, which is
+    /// typed without the field.
+    fn desktop_control(&self, kind: TextKind) -> Option<(FieldElement, Control<'_>)> {
+        match kind {
+            TextKind::Composer => Some((FieldElement::TextArea, Control::Area(&self.textarea))),
+            TextKind::Line(_) => Some((FieldElement::LineInput, Control::Input(&self.line))),
+            TextKind::Secret { .. } => None,
+        }
+    }
+
+    /// [`Self::sync`] on a computer: the control of the app's text target has the focus while
+    /// it is `wanted`, whatever the user did last, and holds the app's text around the caret.
+    /// Out of a composition, or with `force_sync` and another text, that is written anew.
+    pub(crate) fn sync_desktop(&self, focus: Option<&TextFocus>, wanted: bool, force_sync: bool) {
+        let target = focus.filter(|_| wanted).and_then(|focus| {
+            let (element, control) = self.desktop_control(focus.kind())?;
+            Some((focus, element, control))
+        });
+        self.wanted.set(target.is_some());
+        let Some((focus, element, control)) = target else {
+            if self.mounted.get().is_some() || self.is_dom_focused() {
+                self.leave_controls();
+            }
+            return;
+        };
+        let after = FieldTarget {
+            kind: focus.kind(),
+            label: focus.label(),
+            focused: focus.focused(),
+            auto_focus: focus.auto_focus(),
+        };
+        let before = self.last_target.replace(Some(after));
+        let target_changed = before.map(|b| (b.kind, b.label)) != Some((after.kind, after.label));
+        self.active_kind.set(Some(focus.kind()));
+        if target_changed {
+            self.cancel_composition_state();
+            let classes = self.container.class_list();
+            let _ = classes.toggle_with_force("mr-field-line", element == FieldElement::LineInput);
+            let _ = classes.toggle_with_force("mr-field-row", focus.one_row());
+            set_attr_if_changed(control.html(), "aria-label", focus.label());
+        }
+        let holder = match self.focused_control() {
+            Some(focused) if focused == element => Holder::Target,
+            Some(_) => Holder::OtherControl,
+            None if dom::focused_element().is_some() => Holder::Elsewhere,
+            None => Holder::Nothing,
+        };
+        self.attach_control(element);
+        control.enable();
+        let held = || self.part.get().of(focus.text()) == Some(control.value().as_str());
+        if !self.composing.get() || target_changed || (force_sync && !held()) {
+            self.composing.set(false);
+            self.cancel_composition_state();
+            self.write_part(control, focus.text(), focus.cursor());
+        }
+        if typing::focus_plan(wanted, holder) == FieldFocusPlan::Focus {
+            dom::focus_no_scroll(control.html());
+            control.set_caret(self.placed.get());
+        }
+        self.detach_inactive(Some(element));
+    }
+
+    /// The app's text around its caret, and the caret.
+    fn write_part(&self, control: Control<'_>, text: &str, cursor: usize) {
+        let part = FieldPart::around(text, cursor);
+        let held = part.of(text).unwrap_or_default();
+        self.part.set(part);
+        if control.value() != held {
+            control.set_value(held);
+        }
+        let caret = field::byte_to_utf16(held, part.caret(cursor));
+        self.placed.set(caret);
+        if control.selection() != Some((caret, caret)) {
+            control.set_caret(caret);
+        }
+    }
+
+    /// Puts the caret back where the app has it, on a computer: nothing but the app moves it,
+    /// and what is selected in a field that nobody sees would go with the next accent.
+    pub(crate) fn hold_caret(&self) {
+        if self.composing.get() {
+            return;
+        }
+        let control = self
+            .active_kind
+            .get()
+            .and_then(|kind| self.desktop_control(kind));
+        let placed = self.placed.get();
+        if let Some((_, control)) = control
+            && control.selection() != Some((placed, placed))
+        {
+            control.set_caret(placed);
+        }
+    }
+
+    /// Whether the field on a computer is to have the focus and nothing on the page has it: what
+    /// had it (the emoji picker, a button) has gone, or a click has taken it. Not while text of
+    /// the page is marked: that would go with the focus.
+    pub(crate) fn lost_focus(&self) -> bool {
+        self.is_desktop()
+            && self.wanted.get()
+            && dom::focused_element().is_none()
+            && !dom::page_text_selected()
+    }
+
+    /// Ends a composition on a computer the way a click does in any field: what is composed
+    /// stays, and its `input` goes to the app before this returns.
+    pub(crate) fn commit_composition(&self) {
+        if self.is_desktop() && self.composing.get() {
+            self.blur_active();
+        }
     }
 
     /// Wipes any secret value, neutralizes and detaches inactive controls, disables

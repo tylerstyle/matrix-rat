@@ -87,7 +87,7 @@ pub(crate) use media::ViewerNav;
 pub use notes::WavRequest;
 pub use picked::FilePlace;
 pub use playback::{AudioState, AudioView};
-pub use text_field::{EnterHint, LineKind, SecretKind, TextFocus, TextKind};
+pub use text_field::{EnterHint, LineKind, SecretKind, TextFocus, TextKind, TextPlace};
 pub use transcode::ConvertView;
 pub use voice::{RecordingView, TakePhase};
 
@@ -8612,6 +8612,23 @@ impl App {
             Pane::Composer | Pane::Sidebar | Pane::Timeline => {}
         }
         Self::is_plain_app_key(code, mods)
+    }
+
+    /// Whether `key` does something here because the user said so in `[keys]` (or in the
+    /// key editor), and not because the preset does. A shell on a Mac asks: Option with some
+    /// letters begins an accent there, which goes before the preset's shortcut in a text field,
+    /// but not before the user's own.
+    pub fn binds_by_choice(&self, key: KeyEvent) -> bool {
+        let covered = self.modal.is_some()
+            || self.help_open
+            || self.images.viewer_open()
+            || self.video_open();
+        let context = match self.focus {
+            Pane::Sidebar => Context::Sidebar,
+            Pane::Timeline => Context::Timeline,
+            Pane::Composer => Context::Composer,
+        };
+        !covered && self.keymap.is_own(context, key) && self.binds(key)
     }
 
     fn on_key(&mut self, key: KeyEvent) {

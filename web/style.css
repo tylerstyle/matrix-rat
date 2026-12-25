@@ -456,7 +456,8 @@ body.mr-kbd-open {
    focused text cells (--mr-field-*) so iOS/Android soft keyboards, autocorrect, dictation,
    IME, and native Paste callouts land in the right spot while text and cursor draw in the
    grid. Takes 0 px of flex layout height; pointer-events stay none until focused so taps
-   on "3 Message" hit #term and open the keyboard synchronously. */
+   on "3 Message" hit #term and open the keyboard synchronously. On a computer
+   (.mr-field-desktop) they stay none always: .mr-field-focused is never set there. */
 #field.mr-field-overlay {
   position: absolute;
   left: var(--mr-field-left, 0px);

@@ -298,6 +298,10 @@ pub enum FieldPresentation {
     /// layout height while keeping native soft keyboard, autocorrect, dictation, IME, and
     /// edit callouts).
     Overlay,
+    /// On a computer: as invisible as [`Self::Overlay`], but no tap or click ever reaches it,
+    /// and it has the focus whenever the app takes text. The app takes the keys; only what an
+    /// input method or a dead key makes is typed into the field ([`crate::typing`]).
+    Desktop,
     /// Step 15's visible 52 px row + Send button below `#term` (`mr.text_field=always`).
     Bar,
 }
@@ -332,8 +336,8 @@ pub fn overlay_field_scale(font_px: u8) -> (u8, f64, f64) {
 /// When and how the native HTML text field is shown (docs/WEB-PHASE-2.md §3, Task 129).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FieldMode {
-    /// On coarse pointers (phones), an invisible overlay over the focused text cells; on
-    /// fine pointers (desktop), hidden.
+    /// An invisible field over the focused text cells: the phones' on coarse pointers and
+    /// after a touch, a computer's with a mouse.
     #[default]
     Auto,
     /// Always shows step 15's visible 52 px row and Send button (for desktop IME users /
@@ -376,8 +380,12 @@ impl FieldMode {
             Self::Auto => {
                 if effective_touch {
                     FieldPresentation::Overlay
-                } else {
+                } else if coarse_media {
+                    // A mouse on a tablet: a field with the focus would open the on-screen
+                    // keyboard.
                     FieldPresentation::Hidden
+                } else {
+                    FieldPresentation::Desktop
                 }
             }
             Self::Always => FieldPresentation::Bar,
@@ -421,6 +429,7 @@ const fn apply_keybar_fallback(
         FieldPresentation::Overlay if keybar_suppressed => FieldPresentation::Bar,
         FieldPresentation::Overlay => FieldPresentation::Overlay,
         FieldPresentation::Hidden => FieldPresentation::Hidden,
+        FieldPresentation::Desktop => FieldPresentation::Desktop,
         FieldPresentation::Bar => FieldPresentation::Bar,
     }
 }
@@ -1422,11 +1431,11 @@ mod tests {
 
         assert_eq!(
             FieldMode::Auto.presentation(false, false),
-            FieldPresentation::Hidden
+            FieldPresentation::Desktop
         );
         assert_eq!(
             FieldMode::Auto.presentation(false, true),
-            FieldPresentation::Hidden
+            FieldPresentation::Desktop
         );
         assert_eq!(
             FieldMode::Auto.presentation(true, true),
@@ -1459,6 +1468,8 @@ mod tests {
         assert!(!FieldPresentation::Hidden.is_active());
         assert!(FieldPresentation::Overlay.is_active());
         assert!(FieldPresentation::Bar.is_active());
+        assert!(FieldPresentation::Desktop.is_active());
+        assert!(!FieldPresentation::Desktop.takes_layout_height());
         assert!(!FieldPresentation::Overlay.takes_layout_height());
         assert!(FieldPresentation::Bar.takes_layout_height());
     }
@@ -3187,7 +3198,11 @@ mod tests {
         );
         assert_eq!(
             FieldMode::Auto.presentation_for(false, None),
-            FieldPresentation::Hidden
+            FieldPresentation::Desktop
+        );
+        assert_eq!(
+            FieldMode::Auto.presentation_for(false, Some(false)),
+            FieldPresentation::Desktop
         );
         assert_eq!(
             FieldMode::Auto.presentation_for(false, Some(true)),
@@ -3224,10 +3239,12 @@ mod tests {
         );
         assert!(modality.observe_pointer_type("mouse"));
         assert!(!modality.effective_touch());
-        assert_eq!(
-            FieldMode::Auto.presentation_for_modality(modality, false),
-            FieldPresentation::Hidden
-        );
+        for keybar_suppressed in [false, true] {
+            assert_eq!(
+                FieldMode::Auto.presentation_for_modality(modality, keybar_suppressed),
+                FieldPresentation::Desktop
+            );
+        }
         modality.on_coarse_media_change(true);
         assert!(modality.effective_touch());
         assert_eq!(modality.last_pointer_is_touch, None);

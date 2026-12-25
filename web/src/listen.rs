@@ -816,7 +816,13 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
         })?;
         on(&target, "input", {
             let shell = shell.clone();
-            move |_| field_input(&shell)
+            move |_| {
+                if shell.field().is_desktop() {
+                    desktop_input(&shell);
+                } else {
+                    field_input(&shell);
+                }
+            }
         })?;
         on(&target, "compositionstart", {
             let shell = shell.clone();
@@ -829,6 +835,10 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
             move |_| {
                 if !shell.stopped() {
                     let generation = shell.on_composition_end(dom::now_ms());
+                    if shell.field().is_desktop() {
+                        desktop_input(&shell);
+                        return;
+                    }
                     field_input(&shell);
                     let weak = Rc::downgrade(&shell);
                     wasm_bindgen_futures::spawn_local(async move {
@@ -849,7 +859,8 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
         on(&target, "focus", {
             let shell = shell.clone();
             move |_| {
-                if !shell.stopped() {
+                // On a computer the field follows the app, never the app the field.
+                if !shell.stopped() && !shell.field().is_desktop() {
                     shell.field().set_overlay_focused(true);
                     shell.run(Work::Input(InputEvent::Shell(ShellCommand::FocusText)));
                 }
@@ -862,6 +873,9 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
                 // while another field control already holds DOM focus.
                 if !shell.stopped() && !shell.field().is_dom_focused() {
                     shell.cancel_composition_state();
+                    if shell.field().is_desktop() {
+                        return;
+                    }
                     shell.field().set_overlay_focused(false);
                     shell.set_composer_selection(None);
                     shell.clear_room_filter_active();
@@ -882,6 +896,20 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
     on(&document, "selectionchange", {
         let shell = shell.clone();
         move |_| field_selection(&shell)
+    })?;
+    // A click anywhere on the page takes the focus from the field; on a computer it is back as
+    // soon as the button is let go.
+    on(&document, "pointerup", {
+        let shell = shell.clone();
+        move |_| {
+            let weak = Rc::downgrade(&shell);
+            wasm_bindgen_futures::spawn_local(async move {
+                matrix_rat_engine::engine::yield_turn().await;
+                if let Some(shell) = weak.upgrade() {
+                    shell.recover_field_focus();
+                }
+            });
+        }
     })?;
     let send_button: EventTarget = shell.field().send_button().clone().into();
     on(&send_button, "pointerdown", {
@@ -1168,6 +1196,10 @@ fn field_beforeinput(shell: &Rc<Shell>, event: &DomInputEvent) {
     if shell.stopped() {
         return;
     }
+    if shell.field().is_desktop() {
+        event.prevent_default();
+        return;
+    }
     let input_type = event.input_type();
     let data = event.data();
     let (action, _) = shell.handle_field_beforeinput(&input_type, data.as_deref());
@@ -1207,8 +1239,19 @@ fn field_input(shell: &Rc<Shell>) {
     shell.run(Work::Input(InputEvent::Edit { text, cursor }));
 }
 
+/// The field on a computer has another text than the app gave it.
+fn desktop_input(shell: &Rc<Shell>) {
+    if !shell.stopped() {
+        shell.rewrite_field();
+    }
+}
+
 /// Pushes caret movement or non-collapsed composer selection inside the focused native field to `App`.
 fn field_selection(shell: &Rc<Shell>) {
+    if !shell.stopped() && shell.field().is_desktop() {
+        shell.field().hold_caret();
+        return;
+    }
     if shell.stopped()
         || shell.is_busy()
         || !shell.field().active()
@@ -1266,6 +1309,7 @@ fn keydown(shell: &Rc<Shell>, event: &KeyboardEvent) {
                 if let Some(button) = el.dyn_ref::<HtmlElement>() {
                     let _ = button.blur();
                 }
+                shell.recover_field_focus();
                 event.prevent_default();
                 return;
             }
@@ -1338,10 +1382,10 @@ fn keydown(shell: &Rc<Shell>, event: &KeyboardEvent) {
     // Step 15: keys in the native text field edit natively unless they mean more than
     // editing (Enter, Esc, Tab, Up/Down, PageUp/PageDown, F-keys, app Ctrl/Alt chords,
     // or any key with step 14's key-bar latch active).
-    if target
+    let in_field = target
         .as_ref()
-        .is_some_and(|t| shell.field().is_field_target(t))
-    {
+        .is_some_and(|t| shell.field().is_field_target(t));
+    if in_field && !shell.field().is_desktop() {
         let (action, had_bar_modifier) = shell.route_field_key(&down, dom::now_ms());
         let key = match action {
             FieldKeyAction::Engine(key) => key,
@@ -1387,8 +1431,8 @@ fn keydown(shell: &Rc<Shell>, event: &KeyboardEvent) {
 }
 
 /// Pasted files and pictures go to `App::on_files`; otherwise pasted text becomes
-/// `InputEvent::Paste(text)` while the grid takes keys, or pastes natively into `#field`
-/// when focused (and `input` carries the result to the engine as `InputEvent::Edit`).
+/// `InputEvent::Paste(text)` while the grid takes keys and on a computer, or pastes natively
+/// into a phone's `#field` when focused (and `input` carries the result to the engine as `InputEvent::Edit`).
 fn paste(shell: &Rc<Shell>, event: &ClipboardEvent) {
     if shell.stopped() {
         return;
@@ -1398,9 +1442,11 @@ fn paste(shell: &Rc<Shell>, event: &ClipboardEvent) {
     if files_dom::paste_files(shell, event) {
         return;
     }
-    if event
-        .target()
-        .is_some_and(|target| shell.field().is_field_target(&target))
+    // On a computer the app pastes, as everywhere.
+    if !shell.field().is_desktop()
+        && event
+            .target()
+            .is_some_and(|target| shell.field().is_field_target(&target))
     {
         return;
     }
@@ -1571,6 +1617,7 @@ fn pointer_down(
         return;
     }
     shell.cancel_glide();
+    shell.field().commit_composition();
     shell.observe_pointer_type(&event.pointer_type());
     if is_touch(event) {
         shell.reset_hover_cursor();
