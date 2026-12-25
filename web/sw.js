@@ -88,10 +88,14 @@ async function fetchForInstall(url, path, integrity) {
   return retry;
 }
 
-// What the host says of the bytes it sent, which the page as it is kept no longer has.
+// What the host says of the bytes it sent, which the page as it is kept no longer has, and
+// "link", which can ask for the wasm as the tag does (the page names all it needs itself).
 // Every other header stays: the content security policy as the host sends it (with
 // frame-ancestors, which the page's meta element cannot say), nosniff, the referrer policy.
-const HEADERS_OF_THE_BYTES = ["content-encoding", "content-length", "etag", "last-modified", "accept-ranges"];
+const NOT_KEPT = [
+  "content-encoding", "content-length", "content-range", "accept-ranges", "etag", "last-modified",
+  "content-digest", "repr-digest", "digest", "content-md5", "link",
+];
 
 // The page as it is kept: without its preload of the wasm. A page that does not have the
 // tag exactly once is not as built.
@@ -99,7 +103,7 @@ async function pageToKeep(response) {
   const around = (await response.text()).split(WASM_PRELOAD);
   if (around.length !== 2) throw new Error("the page is not as built");
   const headers = new Headers(response.headers);
-  for (const name of HEADERS_OF_THE_BYTES) headers.delete(name);
+  for (const name of NOT_KEPT) headers.delete(name);
   return new Response(around.join(""), { headers });
 }
 

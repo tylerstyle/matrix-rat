@@ -444,8 +444,8 @@ def resolve_local_ref(ref: str, public_url: str, dist_dir: Path | None = None) -
 
 def check_wasm_preload(dist_dir: Path, sw_text: str) -> list[str]:
     """Verifies that the tag `sw.js` takes out of the page it keeps is the page's one
-    preload of the wasm. The worker looks for exactly this text, once: with any other, no
-    browser could install it."""
+    preload of the wasm, that tag alone and the only one of its kind. The worker looks for
+    exactly this text, once: with any other, no browser could install it."""
     match = SW_WASM_PRELOAD_RE.search(sw_text)
     if not match:
         return ["sw.js is missing const WASM_PRELOAD"]
@@ -458,7 +458,7 @@ def check_wasm_preload(dist_dir: Path, sw_text: str) -> list[str]:
     inspector.close()
     links = inspector.links
     if (
-        len(inspector.events) != 1
+        not re.fullmatch(r"<link\b[^>]*>", tag)
         or len(links) != 1
         or (links[0].get("rel") or "").lower() != "preload"
         or links[0].get("as") != "fetch"
@@ -468,9 +468,20 @@ def check_wasm_preload(dist_dir: Path, sw_text: str) -> list[str]:
     index_path = dist_dir / "index.html"
     if not index_path.is_file():
         return []  # Reported with the missing files.
-    found = index_path.read_text(encoding="utf-8").count(tag)
+    html = index_path.read_text(encoding="utf-8")
+    found = html.count(tag)
     if found != 1:
         return [f"sw.js WASM_PRELOAD is in index.html {found} times, expected once"]
+    page = IndexInspector()
+    page.feed(html)
+    page.close()
+    fetched = [
+        link
+        for link in page.links
+        if (link.get("rel") or "").lower() == "preload" and link.get("as") == "fetch"
+    ]
+    if len(fetched) != 1:
+        return [f"index.html has {len(fetched)} preloads for fetch, expected only the wasm's"]
     return []
 
 

@@ -811,7 +811,8 @@ stall a phone).
   only to a request that is there when the answer comes, so on later starts the loader's own
   `fetch` has to be the one that asks. The host's headers stay with it, the content security
   policy with `frame-ancestors` too, except those about the bytes as sent (encoding, length,
-  ETag, date of change, ranges); the page from the network keeps its preload.
+  ETag, date of change, ranges, digests) and `Link`, which can preload the wasm as well; the
+  page from the network keeps its preload.
 - **Installing:** on an iPhone or iPad, Safari's Share, then Add to Home Screen; on Android,
   Chrome's Install app; on a desktop, Chrome's or Edge's Install; Firefox runs it in a tab.
   The README gets a section "In the browser".

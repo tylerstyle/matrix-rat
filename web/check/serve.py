@@ -26,6 +26,7 @@ a few addresses of its own for the checks. On 127.0.0.1 only.
 - On the other port, /other: an answer for any origin (CORS), never cached.
 """
 
+import email.utils
 import gzip
 import hashlib
 import http.client
@@ -198,7 +199,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.headers.get("If-None-Match") == etag:
             return self.answer(b"", TYPES.get(file.suffix, "application/octet-stream"),
                                "max-age=600", 304, etag)
-        return self.answer(body, kind, "max-age=600", 200, etag)
+        changed = email.utils.formatdate(file.stat().st_mtime, usegmt=True)
+        return self.answer(body, kind, "max-age=600", 200, etag, {"Last-Modified": changed})
 
     def do_GET(self):
         path = self.path.split("?", 1)[0]

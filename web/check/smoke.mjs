@@ -18772,7 +18772,7 @@ if (part("worker")) {
       }
       ok(`${host}: a first visit gets the page from the network, with its preload of the wasm`,
         first.drawn && !first.fromWorker && !!first.headers["content-type"] && (first.headers["content-encoding"] ?? null) === encoding &&
-          !!first.headers.etag === (encoding === null) &&
+          !!first.headers.etag === (encoding === null) && !!first.headers["last-modified"] === (encoding === null) &&
           first.wasmPreloads === 1 && same(first.wasm, ["link"]),
         JSON.stringify({ ...first, headers: undefined, encoding: first.headers["content-encoding"] ?? null }));
       const again = await start(tab);
@@ -18781,7 +18781,8 @@ if (part("worker")) {
           again.fontPreloads === 2 && same(again.fonts, ["link", "link"]) && again.modulePreloads === 1,
         JSON.stringify({ ...again, headers: undefined }));
       const keptPage = await tab.eval(KEPT_PAGE);
-      const about = ["content-encoding", "content-length", "etag", "last-modified", "accept-ranges"];
+      const about = ["content-encoding", "content-length", "content-range", "accept-ranges", "etag", "last-modified",
+        "content-digest", "repr-digest", "digest", "content-md5", "link"];
       const stale = [...new Set([again.headers, keptPage?.headers ?? {}].flatMap((all) => about.filter((name) => name in all)))];
       const lost = Object.keys(first.headers).filter((name) => !about.includes(name) &&
         (name === "date" ? !again.headers.date : first.headers[name] !== again.headers[name]));

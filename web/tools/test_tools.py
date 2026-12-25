@@ -3311,6 +3311,11 @@ class KeptPageTests(unittest.TestCase):
                 (json.dumps(font), "is not one preload of the wasm"),
                 # More than the one tag.
                 (json.dumps(f"{font}\n    {tag}"), "is not one preload of the wasm"),
+                # The tag with what stands around it in the page: the worker would take that
+                # out as well.
+                (json.dumps(f"{tag}</head>"), "is not one preload of the wasm"),
+                (json.dumps(f"<!-- x -->{tag}"), "is not one preload of the wasm"),
+                (json.dumps(f"{tag}\n"), "is not one preload of the wasm"),
                 ('""', "is not one preload of the wasm"),
                 ('/* wasm_preload */ ""', "unfilled post_build placeholders"),
                 ("null", "is missing const WASM_PRELOAD"),
@@ -3330,6 +3335,13 @@ class KeptPageTests(unittest.TestCase):
             ok, errors, _ = check_dist.check_dist(stage, require_sums=True)
             self.assertFalse(ok)
             self.assertIn("is in index.html 2 times", "\n".join(errors))
+            # A page that preloads something else for a fetch, too.
+            other = '<link rel="preload" href="other.bin" as="fetch" />'
+            page.write_text(page.read_text(encoding="utf-8").replace(tag + tag, tag + other), encoding="utf-8")
+            check_dist.write_sums(stage)
+            ok, errors, _ = check_dist.check_dist(stage, require_sums=True)
+            self.assertFalse(ok)
+            self.assertIn("index.html has 2 preloads for fetch", "\n".join(errors))
 
     def test_the_worker_keeps_the_page_without_the_tag_and_with_its_headers(self) -> None:
         node = shutil.which("node")
@@ -3344,7 +3356,8 @@ const vm = require("vm");
 const { worker, page, tag } = JSON.parse(fs.readFileSync(0, "utf8"));
 const SCOPE = "https://example.org/matrix-rat/";
 const PAGE = SCOPE + "index.html";
-// As the live host sends the page, and what other hosts say of a file's bytes.
+// As the live host sends the page, and what other hosts say of a file's bytes or have the
+// browser load beside it.
 const SECURITY = {
   "content-type": "text/html; charset=utf-8",
   "cache-control": "no-cache",
@@ -3359,6 +3372,12 @@ const BYTES = {
   "etag": '"abc"',
   "last-modified": "Fri, 25 Dec 2026 01:21:00 GMT",
   "accept-ranges": "bytes",
+  "content-range": "bytes 0-3440/3441",
+  "content-digest": "sha-256=:YWJj:",
+  "repr-digest": "sha-256=:YWJj:",
+  "digest": "sha-256=YWJj",
+  "content-md5": "YWJj",
+  "link": "</matrix-rat/matrix-rat-web-12345678_bg.wasm>; rel=preload; as=fetch",
 };
 // The worker with a cache and a network of its own, installed with `text` as the page: the
 // caches it made, what the network gave, and the error the install ended with.
