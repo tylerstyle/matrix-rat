@@ -1364,7 +1364,7 @@ impl App {
         &mut self,
         scope: &Scope,
         text: &str,
-        marks: Vec<crate::complete::MentionMark>,
+        mut marks: Vec<crate::complete::MentionMark>,
     ) {
         if matches!(self.compose_mode, ComposeMode::Edit(_)) {
             // Where the draft the edit put aside waits, as that draft's own text would
@@ -1381,6 +1381,7 @@ impl App {
             // begun over a draft.
             self.composer.set_text(text);
             self.clear_completion_marks();
+            crate::complete::anchor_marks_in_segment(text, &mut marks, 0);
             self.complete.marks = marks;
             self.sync_completion();
         } else {
