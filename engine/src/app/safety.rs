@@ -368,6 +368,7 @@ impl super::App {
         popup.user_results = results;
         popup.user_more = more;
         popup.user_selected = None;
+        popup.user_in_view = None;
         popup.user_scroll = 0;
     }
 

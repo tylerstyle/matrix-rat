@@ -91,7 +91,7 @@ mod saved;
 mod scroll;
 mod shell;
 mod storage;
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod testbus;
 mod text;
 mod textcmd;

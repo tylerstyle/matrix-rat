@@ -1150,6 +1150,7 @@ impl NewPopup {
         self.user_results.clear();
         self.user_more = false;
         self.user_selected = None;
+        self.user_in_view = None;
         self.user_scroll = 0;
         self.user_searching = false;
         self.user_search_gen = None;
