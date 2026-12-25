@@ -23111,7 +23111,7 @@ if (sessionUrl && part("phone-live")) {
       let deleted = false;
       if (aliasListed && del1) {
         await aPage.tap(del1[0], del1[1], touchId());
-        confirmWhole = await aPage.waitText("click again to confirm.", 6000);
+        confirmWhole = await aPage.waitText("Tap again to confirm.", 6000);
         await sleep(100);
         del2 = await findCenter(aPage, delLabel);
         const afterText = await aPage.text();
