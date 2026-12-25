@@ -3,6 +3,9 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::AtomicU8;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Result, anyhow};
 use matrix_sdk::ruma::RoomId;
@@ -36,53 +39,92 @@ pub fn below_stored(stored: &str, written: &str) -> String {
     }
 }
 
+/// What the store held for a conversation before the session wrote anything there: for the
+/// UI, and for the drafts that go below it.
+#[derive(Default)]
+pub struct First {
+    /// Read once, by whichever of the two comes first. Never after a draft that went below
+    /// it: the UI would be told its own text as one from before.
+    text: OnceCell<String>,
+    /// The UI was told it, or has no need to be.
+    told: AtomicBool,
+    /// So many reads fail before one does not.
+    #[cfg(test)]
+    failing: Arc<AtomicU8>,
+}
+
+impl First {
+    /// Reads it, unless that was done.
+    pub async fn read(&self, room: &Room, thread: Option<&str>) -> Result<&String> {
+        self.text
+            .get_or_try_init(|| async {
+                #[cfg(test)]
+                testing::fail(&self.failing)?;
+                load(room, thread).await
+            })
+            .await
+    }
+
+    /// What was read, for the UI: once.
+    pub fn to_tell(&self) -> Option<String> {
+        let text = self.text.get()?;
+        (!self.told.swap(true, Ordering::Relaxed)).then(|| text.clone())
+    }
+}
+
 /// What a session knows of the stored draft of one conversation.
 #[derive(Default)]
 struct Conversation {
-    /// The UI was told what is stored, or is about to be.
-    told: bool,
-    /// What the store held before the session wrote anything there, read once: for the
-    /// UI, or for the first draft that goes below it, whichever comes first. Never after
-    /// that draft: the UI would be told its own text as one from before.
-    first: Arc<OnceCell<String>>,
+    first: Arc<First>,
     /// How often it could not be read as a draft was to go below it.
     unread: u8,
 }
 
-impl Conversation {
-    /// `text` below what is `stored`, unless that could not be read: then `text` waits (the
-    /// UI tries again), for it may be read the next time.
-    fn below(&mut self, stored: Result<&String>, text: String) -> Result<String> {
-        match stored {
-            Ok(stored) => Ok(below_stored(stored, &text)),
-            Err(err) if self.unread < READS => {
-                self.unread += 1;
-                Err(err)
-            }
-            Err(err) => {
-                tracing::warn!(why = %logsafe::kind_any(&err), "a stored draft that cannot be read is replaced");
-                // Nothing to go below from now on: what is read next is the user's own text.
-                let _ = self.first.set(String::new());
-                Ok(text)
-            }
-        }
-    }
-}
-
 /// The stored drafts of a session's rooms and threads (named as by [`threads::key`]).
 #[derive(Default)]
-pub struct StoredDrafts(HashMap<String, Conversation>);
+pub struct StoredDrafts {
+    conversations: HashMap<String, Conversation>,
+    /// [`First::failing`] of all conversations.
+    #[cfg(test)]
+    pub failing: Arc<AtomicU8>,
+}
 
 impl StoredDrafts {
-    /// Where to read ([`first`]) what the UI is to be told of a conversation. `None` if it
-    /// was told already.
-    pub fn tell(&mut self, room_id: &str, thread: Option<&str>) -> Option<Arc<OnceCell<String>>> {
-        let conversation = self.0.entry(threads::key(room_id, thread)).or_default();
-        (!std::mem::replace(&mut conversation.told, true)).then(|| conversation.first.clone())
+    fn conversation(&mut self, room_id: &str, thread: Option<&str>) -> &mut Conversation {
+        let key = threads::key(room_id, thread);
+        #[cfg(test)]
+        let failing = &self.failing;
+        self.conversations
+            .entry(key)
+            .or_insert_with(|| Conversation {
+                first: Arc::new(First {
+                    #[cfg(test)]
+                    failing: failing.clone(),
+                    ..First::default()
+                }),
+                unread: 0,
+            })
+    }
+
+    /// What the UI is to be told of a conversation: to be read ([`First::read`]) and told
+    /// ([`First::to_tell`]). `None` once it was told. One that cannot be read is told the
+    /// next time that is asked, or once it was read for a draft that goes below it
+    /// ([`Self::to_tell`]).
+    pub fn tell(&mut self, room_id: &str, thread: Option<&str>) -> Option<Arc<First>> {
+        let first = &self.conversation(room_id, thread).first;
+        (!first.told.load(Ordering::Relaxed)).then(|| first.clone())
+    }
+
+    /// What [`Self::save`] read there that the UI was not told yet: to be told now, or the
+    /// user would not know what is above their draft.
+    pub fn to_tell(&self, room_id: &str, thread: Option<&str>) -> Option<String> {
+        let conversation = self.conversations.get(&threads::key(room_id, thread))?;
+        conversation.first.to_tell()
     }
 
     /// Stores `text` as [`save`] does. `below`: the UI does not know yet what is stored
-    /// there ([`below_stored`]).
+    /// there ([`below_stored`]). If that cannot be read, `text` waits (the UI tries again),
+    /// for it may be read the next time.
     pub async fn save(
         &mut self,
         room: &Room,
@@ -90,34 +132,41 @@ impl StoredDrafts {
         text: String,
         below: bool,
     ) -> Result<()> {
-        let key = threads::key(room.room_id().as_str(), thread);
-        let conversation = self.0.entry(key).or_default();
+        let conversation = self.conversation(room.room_id().as_str(), thread);
         if !below {
-            // The UI knows better from here on.
-            conversation.first = Arc::default();
+            // The UI knows better from here on: there is nothing to tell it.
+            conversation.first = Arc::new(First {
+                told: true.into(),
+                ..First::default()
+            });
             return save(room, thread, text).await;
         }
-        let stored = conversation.first.clone();
-        let text = conversation.below(first(&stored, room, thread).await, text)?;
+        let first = conversation.first.clone();
+        let text = match first.read(room, thread).await {
+            Ok(stored) => below_stored(stored, &text),
+            Err(err) if conversation.unread < READS => {
+                conversation.unread += 1;
+                return Err(err);
+            }
+            Err(err) => {
+                tracing::warn!(why = %logsafe::kind_any(&err), "a stored draft that cannot be read is replaced");
+                // Nothing to go below from now on: what is read next is the user's own text.
+                conversation.first = Arc::new(First {
+                    text: OnceCell::new_with(Some(String::new())),
+                    ..First::default()
+                });
+                text
+            }
+        };
         save(room, thread, text).await
     }
 
     /// The room is gone: what is stored for it is told again, should it come back.
     pub fn forget_room(&mut self, room_id: &str) {
         let in_room = threads::key(room_id, Some(""));
-        self.0
+        self.conversations
             .retain(|key, _| key != room_id && !key.starts_with(&in_room));
     }
-}
-
-/// What the store held for a conversation before the session wrote there: read now, or
-/// what was read then (`first` is the conversation's).
-pub async fn first<'a>(
-    first: &'a OnceCell<String>,
-    room: &Room,
-    thread: Option<&str>,
-) -> Result<&'a String> {
-    first.get_or_try_init(|| load(room, thread)).await
 }
 
 fn thread_root(thread: Option<&str>) -> Result<Option<OwnedEventId>> {
@@ -180,6 +229,20 @@ pub async fn forget(client: &Client, room_id: &str, threads: &[String]) -> Resul
 }
 
 #[cfg(test)]
+mod testing {
+    use super::{AtomicU8, Ordering, Result, anyhow};
+
+    /// Fails as long as `failing` says so.
+    pub fn fail(failing: &AtomicU8) -> Result<()> {
+        let left = failing.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+        match left {
+            Ok(_) => Err(anyhow!("busy")),
+            Err(_) => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::time::Duration;
 
@@ -231,8 +294,9 @@ mod tests {
             write("", true).await;
             assert_eq!(stored().await, "old");
             write("new", true).await;
-            let told = first(&to_tell, &room, thread).await;
-            assert_eq!(told.expect("it can be read"), "old");
+            to_tell.read(&room, thread).await.expect("it can be read");
+            assert_eq!(to_tell.to_tell().as_deref(), Some("old"));
+            assert_eq!(to_tell.to_tell(), None, "told once");
             write("mine", false).await;
             assert_eq!(stored().await, "mine");
             write("", false).await;
@@ -247,22 +311,41 @@ mod tests {
     }
 
     /// A stored draft that cannot be read is not written over at once: the next try may
-    /// read it. It does not keep what the user writes out of the store for good.
-    #[test]
-    fn a_stored_draft_that_cannot_be_read_is_given_up_after_a_few_tries() {
-        let mut conversation = Conversation::default();
-        for _ in 0..READS {
-            let below = conversation.below(Err(anyhow!("busy")), "new".to_owned());
-            assert!(below.is_err());
+    /// read it. It does not keep what the user writes out of the store for good. Given up, it
+    /// is told as none: the user's own text is never taken for one from before.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stored_draft_that_cannot_be_read_is_given_up_after_a_few_tries() {
+        const ROOM: &str = "!drafts:localhost";
+        let server = Server {
+            joined: vec![ROOM],
+            ..Server::default()
+        };
+        let client = server.client().await;
+        let room = client
+            .get_room(&RoomId::parse(ROOM).expect("a room id"))
+            .expect("the account is in the room");
+        let stored = async || load(&room, None).await.expect("it can be read");
+        for given_up in [false, true] {
+            save(&room, None, "old".to_owned()).await.expect("saved");
+            let mut drafts = StoredDrafts::default();
+            drafts
+                .failing
+                .store(READS + u8::from(given_up), Ordering::SeqCst);
+            for _ in 0..READS {
+                let saved = drafts.save(&room, None, "new".to_owned(), true).await;
+                assert!(saved.is_err());
+                assert_eq!(stored().await, "old");
+                assert_eq!(drafts.to_tell(ROOM, None), None, "it may be read yet");
+            }
+            for (text, read) in [("new", "old\n\nnew"), ("newer", "old\n\nnewer")] {
+                let saved = drafts.save(&room, None, text.to_owned(), true).await;
+                saved.expect("saved");
+                assert_eq!(stored().await, if given_up { text } else { read });
+            }
+            let told = if given_up { "" } else { "old" };
+            assert_eq!(drafts.to_tell(ROOM, None).as_deref(), Some(told));
+            assert_eq!(drafts.to_tell(ROOM, None), None, "told once");
         }
-        assert!(conversation.first.get().is_none(), "it may be read yet");
-        let old = "old".to_owned();
-        let read = conversation.below(Ok(&old), "new".to_owned());
-        assert_eq!(read.expect("it was read"), "old\n\nnew");
-        let given_up = conversation.below(Err(anyhow!("busy")), "new".to_owned());
-        assert_eq!(given_up.expect("it is given up"), "new");
-        // What is stored now is what was written: it is not read as one from before.
-        assert_eq!(conversation.first.get().map(String::as_str), Some(""));
     }
 
     /// Waits for the room list, logging in if the worker asks for it; opens the shared

@@ -1080,51 +1080,116 @@ async fn a_draft_that_cannot_be_stored_is_told() {
     );
 }
 
+impl Stage {
+    /// The store holds the draft "old" for the room, which was opened already: as if it had
+    /// just come (back), and nobody been told.
+    async fn holds_an_old_draft(&mut self) -> matrix_sdk::Room {
+        let id = matrix_sdk::ruma::RoomId::parse(ROOM).expect("a room id");
+        let room = self.client.get_room(&id).expect("the room is known");
+        crate::matrix::drafts::save(&room, None, "old".to_owned())
+            .await
+            .expect("saved");
+        self.handle(MatrixCmd::ForgetDrafts {
+            room_id: ROOM.to_owned(),
+            threads: Vec::new(),
+        })
+        .await;
+        while self.events.try_recv().is_ok() {}
+        room
+    }
+
+    async fn open(&mut self, generation: u64) {
+        self.handle(MatrixCmd::OpenRoom {
+            room_id: ROOM.to_owned(),
+            generation,
+        })
+        .await;
+    }
+
+    /// Stores a draft of a UI that was not told what the store holds.
+    async fn write_untold(&mut self, text: &str) {
+        self.handle(MatrixCmd::SaveDraft {
+            room_id: ROOM.to_owned(),
+            text: text.to_owned(),
+            below_stored: true,
+        })
+        .await;
+    }
+
+    /// The next stored draft the UI is told.
+    async fn told_draft(&mut self) -> String {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(MatrixEvent::Draft { text, .. }) = self.events.recv().await {
+                    return text;
+                }
+            }
+        })
+        .await
+        .expect("the UI is told")
+    }
+
+    /// The stored drafts the UI was told by now.
+    fn told_by_now(&mut self) -> Vec<String> {
+        let mut told = Vec::new();
+        while let Ok(event) = self.events.try_recv() {
+            if let MatrixEvent::Draft { text, .. } = event {
+                told.push(text);
+            }
+        }
+        told
+    }
+}
+
 /// A draft that is saved the moment its room opens (a letter was typed, or a message sent,
 /// before the UI could be told what is stored there) goes below the stored one, and the UI
 /// is told that as it was. Before, the save came first more often than not, and the stored
 /// draft was gone before it was read.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_draft_saved_as_its_room_opens_leaves_the_stored_one() {
-    use crate::matrix::drafts;
-
     let mut stage = Stage::new(Refused::Message("never said"), 0).await;
-    let id = matrix_sdk::ruma::RoomId::parse(ROOM).expect("a room id");
-    let room = stage.client.get_room(&id).expect("the room is known");
-    drafts::save(&room, None, "old".to_owned())
-        .await
-        .expect("saved");
-    // The stage has opened the room already: as if it had just come (back).
-    stage
-        .handle(MatrixCmd::ForgetDrafts {
-            room_id: ROOM.to_owned(),
-            threads: Vec::new(),
-        })
-        .await;
-    while stage.events.try_recv().is_ok() {}
-    stage
-        .handle(MatrixCmd::OpenRoom {
-            room_id: ROOM.to_owned(),
-            generation: 2,
-        })
-        .await;
-    stage
-        .handle(MatrixCmd::SaveDraft {
-            room_id: ROOM.to_owned(),
-            text: "new".to_owned(),
-            below_stored: true,
-        })
-        .await;
-    let told = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        loop {
-            if let Some(MatrixEvent::Draft { text, .. }) = stage.events.recv().await {
-                return text;
+    let room = stage.holds_an_old_draft().await;
+    stage.open(2).await;
+    stage.write_untold("new").await;
+    assert_eq!(stage.told_draft().await, "old");
+    let stored = crate::matrix::drafts::load(&room, None).await;
+    assert_eq!(stored.expect("it can be read"), "old\n\nnew");
+}
+
+/// The stored draft cannot be read as its room is opened: the UI is told it when the room is
+/// opened again, or as soon as it was read for a draft that goes below it. Before, it was
+/// told nothing in that session, while "old" stood above each draft in the store.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stored_draft_that_could_not_be_read_at_first_is_told_later() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    for opened_again in [true, false] {
+        let mut stage = Stage::new(Refused::Message("never said"), 0).await;
+        let room = stage.holds_an_old_draft().await;
+        let failing = stage.timelines.stored_drafts.failing.clone();
+        failing.store(1, SeqCst);
+        stage.open(2).await;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while failing.load(SeqCst) > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
+        })
+        .await
+        .expect("the read failed");
+        assert_eq!(stage.told_by_now(), Vec::<String>::new());
+
+        if opened_again {
+            stage.open(3).await;
+        } else {
+            stage.write_untold("new").await;
         }
-    })
-    .await
-    .expect("the UI is told");
-    assert_eq!(told, "old");
-    let stored = drafts::load(&room, None).await.expect("it can be read");
-    assert_eq!(stored, "old\n\nnew");
+        assert_eq!(stage.told_draft().await, "old");
+        // Told once, and never what the UI wrote itself.
+        stage.write_untold("newer").await;
+        stage.open(4).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(stage.told_by_now(), Vec::<String>::new());
+        let stored = crate::matrix::drafts::load(&room, None).await;
+        assert_eq!(stored.expect("it can be read"), "old\n\nnewer");
+    }
 }

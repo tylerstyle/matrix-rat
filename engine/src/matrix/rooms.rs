@@ -966,17 +966,15 @@ impl Timelines {
         let thread = thread.map(str::to_owned);
         let events = self.events.clone();
         self.spawn_lookup(async move {
-            match drafts::first(&first, &room, thread.as_deref()).await {
-                Ok(text) => {
-                    let _ = events.send(MatrixEvent::Draft {
-                        room_id,
-                        thread,
-                        text: text.clone(),
-                    });
-                }
-                Err(err) => {
-                    tracing::warn!(why = %logsafe::kind_any(&err), "could not load the draft")
-                }
+            // One that cannot be read is told later (`StoredDrafts::tell`).
+            if let Err(err) = first.read(&room, thread.as_deref()).await {
+                tracing::warn!(why = %logsafe::kind_any(&err), "could not load the draft");
+            } else if let Some(text) = first.to_tell() {
+                let _ = events.send(MatrixEvent::Draft {
+                    room_id,
+                    thread,
+                    text,
+                });
             }
         });
     }
@@ -2567,6 +2565,15 @@ impl Timelines {
                     }
                     Err(err) => Err(err),
                 };
+                // What it went below, if the UI does not know that yet: it could not be
+                // read as the room was opened, or its answer is still on the way.
+                if let Some(text) = self.stored_drafts.to_tell(&room_id, self.thread.as_deref()) {
+                    let _ = self.events.send(MatrixEvent::Draft {
+                        room_id: room_id.clone(),
+                        thread: self.thread.clone(),
+                        text,
+                    });
+                }
                 if let Err(err) = saved {
                     tracing::warn!(why = %logsafe::kind_any(&err), "could not save the draft");
                     let _ = self.events.send(MatrixEvent::DraftNotSaved {
