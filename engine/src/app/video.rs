@@ -21,7 +21,7 @@ use std::fmt;
 
 use super::{App, OsRequest};
 use crate::action::Action;
-use crate::files;
+use crate::files::{self, Content};
 use crate::images::{human_size_down, human_size_up};
 use crate::input::{KeyCode, KeyEvent, KeyModifiers};
 use crate::keymap::Context;
@@ -172,7 +172,7 @@ impl App {
         let video = self.video.current.as_ref()?;
         let (phase, message, can_download) = match &video.stage {
             // Hide Download while fetching/decoding so a second copy is never downloaded
-            // and decrypted in parallel in wasm memory.
+            // and decrypted in parallel.
             Stage::Fetching | Stage::Decoding => {
                 (Phase::Loading, Some("Loading video…".to_owned()), false)
             }
@@ -241,7 +241,7 @@ impl App {
     ///
     /// While `Playing` or `TapToPlay`, reuses the decrypted `Blob` already held by the web
     /// shell (`OsRequest::DownloadVideo`, zero extra fetch/copy). While `Fetching` or
-    /// `Decoding`, does nothing so no parallel fetch doubles wasm memory. On a retryable
+    /// `Decoding`, does nothing so that no second fetch runs beside it. On a retryable
     /// `Failed` card, falls back to `save_attachment(false)`.
     pub fn save_video_original(&mut self) {
         let Some(video) = self.video.current.as_ref() else {
@@ -443,7 +443,7 @@ impl App {
 
     /// Worker response for [`MatrixCmd::FetchVideo`]. Late responses for closed or replaced
     /// attempts are ignored.
-    pub(super) fn on_video_fetched(&mut self, id: u64, result: Result<Vec<u8>, FetchError>) {
+    pub(super) fn on_video_fetched(&mut self, id: u64, result: Result<Content, FetchError>) {
         let Some(current) = self
             .video
             .current
@@ -500,7 +500,7 @@ impl App {
                 };
                 self.os_requests.push(OsRequest::ReleaseVideo);
             }
-            Ok(bytes) => {
+            Ok(content) => {
                 let Some(formats) = self.video.browser else {
                     let origin = self.video.current.take().map(|video| video.origin);
                     self.os_requests.push(OsRequest::ReleaseVideo);
@@ -510,11 +510,11 @@ impl App {
                     self.show_toast(NO_BROWSER_VIDEO_TOAST);
                     return;
                 };
-                if bytes.len() as u64 > current.max_bytes {
+                if content.size() > current.max_bytes {
                     current.stage = Stage::Failed {
                         reason: too_large_message(
                             &current.file.name,
-                            Some(bytes.len() as u64),
+                            Some(content.size()),
                             current.max_bytes,
                             current.phone,
                         ),
@@ -523,7 +523,7 @@ impl App {
                     self.os_requests.push(OsRequest::ReleaseVideo);
                     return;
                 }
-                let format = Format::resolve(current.stated, &bytes);
+                let format = Format::resolve(current.stated, content.head());
                 let mime = match format {
                     Some(format) => match format.playback_mime(formats) {
                         Some(mime) => mime,
@@ -542,7 +542,7 @@ impl App {
                 let gif_loop = current.file.gif_loop;
                 self.os_requests.push(OsRequest::PlayVideo {
                     id,
-                    bytes,
+                    content,
                     mime,
                     gif_loop,
                 });
@@ -747,8 +747,9 @@ mod tests {
 
     use super::*;
     use crate::action::Pane;
+    use crate::files::HeldDownload;
     use crate::input::InputEvent;
-    use crate::matrix::{MatrixEvent, MatrixHandle, SyncStatus};
+    use crate::matrix::{Checked, MatrixEvent, MatrixHandle, SyncStatus};
     use crate::model::{ItemRef, MediaKind, MsgKind, Room, RoomKind, SendState};
     use crate::platform::Platform;
 
@@ -827,14 +828,14 @@ mod tests {
         let mp4 = b"\0\0\0\x18ftypisom\0\0\x02\0".to_vec();
         app.on_matrix(MatrixEvent::VideoFetched {
             id: 1,
-            result: Ok(mp4.clone()),
+            result: Ok(mp4.clone().into()),
         });
         assert_eq!(app.video_overlay().unwrap().phase, Phase::Loading);
         assert_eq!(
             app.take_os_requests(),
             vec![OsRequest::PlayVideo {
                 id: 1,
-                bytes: mp4,
+                content: mp4.into(),
                 mime: "video/mp4",
                 gif_loop: false,
             }]
@@ -1009,13 +1010,13 @@ mod tests {
         let mov = b"\0\0\0\x14ftypqt  \x20\x05\x03\x00qt  ".to_vec();
         app.on_matrix(MatrixEvent::VideoFetched {
             id: 1,
-            result: Ok(mov.clone()),
+            result: Ok(mov.clone().into()),
         });
         assert_eq!(
             app.take_os_requests(),
             vec![OsRequest::PlayVideo {
                 id: 1,
-                bytes: mov.clone(),
+                content: mov.clone().into(),
                 mime: "video/mp4",
                 gif_loop: false,
             }]
@@ -1027,13 +1028,13 @@ mod tests {
         let mkv = b"\x1a\x45\xdf\xa3\x42\x82\x88matroska".to_vec();
         app.on_matrix(MatrixEvent::VideoFetched {
             id: 2,
-            result: Ok(mkv.clone()),
+            result: Ok(mkv.clone().into()),
         });
         assert_eq!(
             app.take_os_requests(),
             vec![OsRequest::PlayVideo {
                 id: 2,
-                bytes: mkv,
+                content: mkv.into(),
                 mime: "video/webm",
                 gif_loop: false,
             }]
@@ -1044,13 +1045,13 @@ mod tests {
         app.take_os_requests();
         app.on_matrix(MatrixEvent::VideoFetched {
             id: 3,
-            result: Ok(mov.clone()),
+            result: Ok(mov.clone().into()),
         });
         assert_eq!(
             app.take_os_requests(),
             vec![OsRequest::PlayVideo {
                 id: 3,
-                bytes: mov,
+                content: mov.into(),
                 mime: "video/mp4",
                 gif_loop: false,
             }]
@@ -1117,12 +1118,111 @@ mod tests {
         app.take_os_requests();
         app.on_matrix(MatrixEvent::VideoFetched {
             id: 3,
-            result: Ok(b"RIFF\0\0\0\0AVI LIST".to_vec()),
+            result: Ok(b"RIFF\0\0\0\0AVI LIST".to_vec().into()),
         });
         let ov = app.video_overlay().unwrap();
         assert_eq!(ov.phase, Phase::Failed);
         assert!(ov.message.unwrap().contains("AVI"));
         assert_eq!(app.take_os_requests(), vec![OsRequest::ReleaseVideo]);
+    }
+
+    /// A video that lies outside the app's memory is let go of with the last that names it:
+    /// one that nobody waits for any more, or that will not be played, leaves nothing.
+    #[test]
+    fn a_video_nobody_waits_for_is_let_go_of() {
+        const MP4: &[u8] = b"\0\0\0\x18ftypisom\0\0\x02\0";
+        const AVI: &[u8] = b"RIFF\0\0\0\0AVI LIST";
+        type Meanwhile = fn(&mut App);
+        let nothing: Meanwhile = |_| {};
+        let only_mp4: Meanwhile =
+            |app| app.set_video_formats(Formats::default().with(Format::Mp4, true));
+        let cases: [(&str, Meanwhile, &[u8], u64); 6] = [
+            ("closed", |app| app.close_video(), MP4, 1),
+            ("another is played", |app| app.click_image(1), MP4, 1),
+            ("logged out", |app| app.reset_session(), MP4, 1),
+            ("never asked for", nothing, MP4, 99),
+            ("a kind that is not played", only_mp4, AVI, 1),
+            ("no player", |app| app.video.browser = None, MP4, 1),
+        ];
+        for (case, meanwhile, bytes, id) in cases {
+            let (mut app, _cmds) = browser_app(
+                vec![
+                    video_msg("v1", "clip.mp4", Some(4096), Some("video/mp4")),
+                    video_msg("v2", "other.mp4", Some(4096), Some("video/mp4")),
+                ],
+                false,
+            );
+            app.click_image(0);
+            meanwhile(&mut app);
+            app.take_os_requests();
+            let held = HeldDownload::new(Checked::of(bytes));
+            let is_held = held.watch();
+            app.on_matrix(MatrixEvent::VideoFetched {
+                id,
+                result: Ok(Content::Held(held)),
+            });
+            assert!(!is_held(), "{case}");
+            assert!(
+                !app.take_os_requests()
+                    .iter()
+                    .any(|request| matches!(request, OsRequest::PlayVideo { .. })),
+                "{case}"
+            );
+        }
+
+        // One that is played goes with the request the page takes.
+        let (mut app, _cmds) = browser_app(
+            vec![video_msg("v1", "clip.mp4", Some(4096), Some("video/mp4"))],
+            false,
+        );
+        app.click_image(0);
+        app.take_os_requests();
+        let held = HeldDownload::new(Checked::of(MP4));
+        let is_held = held.watch();
+        app.on_matrix(MatrixEvent::VideoFetched {
+            id: 1,
+            result: Ok(Content::Held(held)),
+        });
+        let requests = app.take_os_requests();
+        assert!(matches!(
+            requests[..],
+            [OsRequest::PlayVideo {
+                mime: "video/mp4",
+                ..
+            }]
+        ));
+        assert!(is_held());
+        drop(requests);
+        assert!(!is_held());
+    }
+
+    /// The player's `Blob` is of the page's own origin: its type is one of ours, or none
+    /// where neither the first bytes nor the sender name a kind of video.
+    #[test]
+    fn a_video_gets_no_type_its_sender_made_up() {
+        for (says, expected) in [
+            (Some("text/html"), ""),
+            (Some("image/svg+xml"), ""),
+            (Some("video/html"), ""),
+            (None, ""),
+            (Some("video/mp4; codecs=\"<script>\""), "video/mp4"),
+        ] {
+            let (mut app, _cmds) =
+                browser_app(vec![video_msg("v1", "clip.mp4", Some(4096), says)], false);
+            app.click_image(0);
+            app.take_os_requests();
+            app.on_matrix(MatrixEvent::VideoFetched {
+                id: 1,
+                result: Ok(Content::Held(HeldDownload::new(Checked::of(
+                    b"<html><script>alert(1)</script></html>",
+                )))),
+            });
+            let requests = app.take_os_requests();
+            let [OsRequest::PlayVideo { mime, .. }] = requests[..] else {
+                panic!("not played: {requests:?}");
+            };
+            assert_eq!(mime, expected, "says {says:?}");
+        }
     }
 
     #[test]
@@ -1134,7 +1234,7 @@ mod tests {
         app.click_image(0);
         app.on_matrix(MatrixEvent::VideoFetched {
             id: 1,
-            result: Ok(b"\x1a\x45\xdf\xa3\x42\x82\x84webm".to_vec()),
+            result: Ok(b"\x1a\x45\xdf\xa3\x42\x82\x84webm".to_vec().into()),
         });
         app.take_os_requests();
 
@@ -1233,7 +1333,7 @@ mod tests {
         // Late fetch result for video 1 is ignored.
         app.on_matrix(MatrixEvent::VideoFetched {
             id: 1,
-            result: Ok(b"\0\0\0\x18ftypisom".to_vec()),
+            result: Ok(b"\0\0\0\x18ftypisom".to_vec().into()),
         });
         assert!(app.take_os_requests().is_empty());
         assert_eq!(app.video_overlay().unwrap().id, 2);
@@ -1241,7 +1341,7 @@ mod tests {
         // Video 2 arrives and plays.
         app.on_matrix(MatrixEvent::VideoFetched {
             id: 2,
-            result: Ok(b"\0\0\0\x18ftypisom".to_vec()),
+            result: Ok(b"\0\0\0\x18ftypisom".to_vec().into()),
         });
         app.take_os_requests();
         app.on_video(Update {
@@ -1272,7 +1372,7 @@ mod tests {
         // Late fetch for closed video 3 is ignored.
         app.on_matrix(MatrixEvent::VideoFetched {
             id: 3,
-            result: Ok(b"\0\0\0\x18ftypisom".to_vec()),
+            result: Ok(b"\0\0\0\x18ftypisom".to_vec().into()),
         });
         assert!(!app.video_open());
         assert!(app.take_os_requests().is_empty());
@@ -1374,7 +1474,7 @@ mod tests {
     fn video_overlay_and_os_request_debug_redact_bytes_and_names() {
         let req = OsRequest::PlayVideo {
             id: 5,
-            bytes: b"secret-video-bytes".to_vec(),
+            content: b"secret-video-bytes".to_vec().into(),
             mime: "video/webm",
             gif_loop: false,
         };
@@ -1620,7 +1720,7 @@ mod tests {
         );
         assert!(app.open_video(0));
         let id = app.video.current.as_ref().unwrap().id;
-        app.on_video_fetched(id, Ok(b"\0\0\0\x18ftypisom\0\0\x02\0".to_vec()));
+        app.on_video_fetched(id, Ok(b"\0\0\0\x18ftypisom\0\0\x02\0".to_vec().into()));
         app.on_video(Update {
             id,
             event: Event::Ready,

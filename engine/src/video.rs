@@ -9,20 +9,13 @@
 
 use std::fmt;
 
-/// Maximum in-memory video size on phones (`coarse_pointer == true`): 100 MB (decimal),
-/// matching [`crate::files::LARGE_FILE`]. Encrypted videos are decrypted whole in memory
-/// before being copied once into a JS `Blob`.
+/// Maximum video size on phones (`coarse_pointer == true`): 100 MB (decimal), matching
+/// [`crate::files::LARGE_FILE`]. The page holds the whole decrypted video in a `Blob`.
 pub const PHONE_MAX_FILE: u64 = crate::files::LARGE_FILE;
 
-/// Maximum in-memory video size on desktop browsers: 250 MB (decimal), matching
-/// [`crate::files::DESKTOP_DOWNLOAD_LIMIT`].
-///
-/// While decrypting an encrypted video in 32-bit wasm linear memory, both ciphertext and
-/// plaintext sit in wasm memory at once (~2× file size, up to ~500 MB — retained by wasm
-/// linear memory for the tab's lifetime because wasm memory does not shrink), followed by
-/// one copy from a `Uint8Array::view` directly into the browser's `Blob` before dropping
-/// the plaintext `Vec`. Streaming fetch reads small chunks so no full-file JS buffer sits
-/// alongside wasm memory.
+/// Maximum video size on desktop browsers: 250 MB (decimal), matching
+/// [`crate::files::DESKTOP_DOWNLOAD_LIMIT`]. It is decrypted in pieces of 512 KiB, which
+/// wait in `Blob`s outside the app's memory (`matrix::media::pieces`).
 pub const DESKTOP_MAX_FILE: u64 = crate::files::DESKTOP_DOWNLOAD_LIMIT;
 
 /// Active video size ceiling in bytes for the current pointer class.

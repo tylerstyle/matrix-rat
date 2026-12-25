@@ -167,7 +167,7 @@ impl App {
         if self.platform.is_browser() {
             let shown = files::safe_name(&file.name);
             let limit = files::browser_download_limit(self.coarse_pointer);
-            // Browser downloads hold the decrypted file in memory (100 MB on phones,
+            // The page holds a browser download until it is saved (100 MB on phones,
             // 250 MB on desktop; docs/WEB-PHASE-2.md §4): refuse above `limit` before
             // starting the fetch when the sender stated a size. Files without a stated
             // size are bounded while streaming in the worker and re-checked on arrival.
@@ -233,8 +233,8 @@ impl App {
     }
 
     pub(super) fn on_file_saved(&mut self, key: String, open: bool, result: Result<Saved, String>) {
-        // Not ours any more (logged out since): a file on disk stays, bytes are dropped,
-        // nothing is shown or opened.
+        // Not ours any more (logged out since): a file on disk stays, one for the browser
+        // is dropped, nothing is shown or opened.
         if !self.saving.remove(&key) {
             return;
         }
@@ -249,8 +249,7 @@ impl App {
             Ok(Saved::Bytes { name, mime, data }) => {
                 let name = files::safe_name(&name);
                 let limit = files::browser_download_limit(self.coarse_pointer);
-                if let Some(reason) =
-                    crate::upload::too_large_for_limit(&name, data.len() as u64, limit)
+                if let Some(reason) = crate::upload::too_large_for_limit(&name, data.size(), limit)
                 {
                     self.show_toast(reason);
                     return;
@@ -261,7 +260,7 @@ impl App {
                 self.os_requests.push(OsRequest::Download {
                     name,
                     mime,
-                    bytes: data,
+                    content: data,
                 });
             }
             Err(err) => self.show_toast(format!("Could not save: {err}")),
@@ -301,6 +300,7 @@ mod tests {
 
     use super::*;
     use crate::action::{Action, Pane};
+    use crate::files::{Content, HeldDownload};
     use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
     use crate::matrix::{MatrixEvent, MatrixHandle};
     use crate::modal::Modal;
@@ -630,6 +630,42 @@ mod tests {
         assert_eq!(app.take_opened(), ["geo:51.5074,-0.1278"]);
     }
 
+    /// A file that lies outside the app's memory is let go of with the last that names it:
+    /// one whose login has ended, or that is too large after all, leaves nothing.
+    #[test]
+    fn a_saved_file_nobody_waits_for_is_let_go_of() {
+        let saved = |held: &HeldDownload| MatrixEvent::FileSaved {
+            key: "mxc://example.org/report.pdf".to_owned(),
+            open: false,
+            result: Ok(Saved::Bytes {
+                name: "report.pdf".to_owned(),
+                mime: "application/pdf".to_owned(),
+                data: Content::Held(held.clone()),
+            }),
+        };
+        for wanted in [false, true] {
+            let (mut app, _commands) = app_with(vec![file_message("report.pdf", 5000)]);
+            app.set_platform(crate::platform::Platform::Browser);
+            app.timeline.selected = Some(0);
+            app.perform(Action::Save);
+            if !wanted {
+                app.reset_session();
+            }
+            app.take_os_requests();
+            let held = HeldDownload::new(crate::matrix::Checked::of(b"%PDF-1.7"));
+            let is_held = held.watch();
+            app.on_matrix(saved(&held));
+            drop(held);
+            assert_eq!(is_held(), wanted);
+            // The page takes it with the request.
+            let requests = app.take_os_requests();
+            assert_eq!(requests.len(), usize::from(wanted));
+            assert_eq!(is_held(), wanted);
+            drop(requests);
+            assert!(!is_held());
+        }
+    }
+
     #[test]
     fn browser_saves_and_opens_into_downloads_with_cleaned_names() {
         let (mut app, mut commands) = app_with(vec![file_message("../dir/report.pdf", 5000)]);
@@ -648,7 +684,7 @@ mod tests {
             result: Ok(Saved::Bytes {
                 name: "../../.hidden/report\x1b[31m.pdf".to_owned(),
                 mime: "application/pdf".to_owned(),
-                data: b"%PDF-1.7".to_vec(),
+                data: b"%PDF-1.7".to_vec().into(),
             }),
         });
         assert_eq!(toast(&app), "Downloading report[31m.pdf");
@@ -658,7 +694,7 @@ mod tests {
             [OsRequest::Download {
                 name: "report[31m.pdf".to_owned(),
                 mime: "application/pdf".to_owned(),
-                bytes: b"%PDF-1.7".to_vec(),
+                content: b"%PDF-1.7".to_vec().into(),
             }]
         );
 
@@ -674,7 +710,7 @@ mod tests {
             result: Ok(Saved::Bytes {
                 name: "report.pdf".to_owned(),
                 mime: "application/pdf".to_owned(),
-                data: b"pdf".to_vec(),
+                data: b"pdf".to_vec().into(),
             }),
         });
         assert_eq!(
@@ -682,7 +718,7 @@ mod tests {
             [OsRequest::Download {
                 name: "report.pdf".to_owned(),
                 mime: "application/pdf".to_owned(),
-                bytes: b"pdf".to_vec(),
+                content: b"pdf".to_vec().into(),
             }]
         );
 
@@ -698,7 +734,7 @@ mod tests {
             result: Ok(Saved::Bytes {
                 name: "report.pdf".to_owned(),
                 mime: "application/pdf".to_owned(),
-                data: b"late".to_vec(),
+                data: b"late".to_vec().into(),
             }),
         });
         assert!(app.toast.is_none());
@@ -756,7 +792,7 @@ mod tests {
             result: Ok(Saved::Bytes {
                 name: "../mystery.bin".to_owned(),
                 mime: "application/octet-stream".to_owned(),
-                data: vec![0u8; files::LARGE_FILE as usize + 1],
+                data: vec![0u8; files::LARGE_FILE as usize + 1].into(),
             }),
         });
         assert!(
@@ -808,12 +844,21 @@ mod tests {
         let request = OsRequest::Download {
             name: "secret-report.pdf".to_owned(),
             mime: "application/x-secret".to_owned(),
-            bytes: b"classified payload".to_vec(),
+            content: b"classified payload".to_vec().into(),
         };
-        let shown = format!("{request:?}");
-        assert_eq!(shown, "Download(18 bytes)");
-        for leaked in ["secret-report", "x-secret", "classified", "payload"] {
-            assert!(!shown.contains(leaked), "{shown}");
+        let held = OsRequest::Download {
+            name: "secret-report.pdf".to_owned(),
+            mime: "application/x-secret".to_owned(),
+            content: Content::Held(HeldDownload::new(crate::matrix::Checked::of(
+                b"classified payload",
+            ))),
+        };
+        for request in [request, held] {
+            let shown = format!("{request:?}");
+            assert_eq!(shown, "Download(18 bytes)");
+            for leaked in ["secret-report", "x-secret", "classified", "payload"] {
+                assert!(!shown.contains(leaked), "{shown}");
+            }
         }
     }
 }
