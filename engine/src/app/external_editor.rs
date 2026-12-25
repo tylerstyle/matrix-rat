@@ -173,7 +173,7 @@ mod tests {
     fn saves(commands: &mut UnboundedReceiver<MatrixCmd>) -> Vec<String> {
         let mut seen = Vec::new();
         while let Ok(command) = commands.try_recv() {
-            if let MatrixCmd::SaveDraft { room_id, text } = command {
+            if let MatrixCmd::SaveDraft { room_id, text, .. } = command {
                 seen.push(format!("{room_id}={text}"));
             }
         }
@@ -300,7 +300,8 @@ mod tests {
     fn emptying_the_file_empties_the_draft_but_nothing_from_nothing() {
         let (mut app, mut commands) = connected();
         app.composer.insert("gone");
-        app.note_draft();
+        app.save_draft();
+        assert_eq!(saves(&mut commands), ["!a=gone"]);
         write_in_editor(&mut app, |_| Some(" \n".to_owned()));
         assert_eq!(app.composer.text(), "");
         app.save_idle_draft(Duration::ZERO);

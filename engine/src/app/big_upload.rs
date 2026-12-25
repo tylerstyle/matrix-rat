@@ -1485,7 +1485,7 @@ mod tests {
     fn draft_saves(sent: &[MatrixCmd]) -> Vec<String> {
         sent.iter()
             .filter_map(|command| match command {
-                MatrixCmd::SaveDraft { room_id, text } => Some(format!("{room_id}={text}")),
+                MatrixCmd::SaveDraft { room_id, text, .. } => Some(format!("{room_id}={text}")),
                 _ => None,
             })
             .collect()
@@ -1746,7 +1746,7 @@ mod tests {
             let (mut app, mut receiver) = connected();
             timeline(&mut app, vec![remote("one")]);
             let scope = app.attach_scope().expect("a conversation is open");
-            app.put_aside_above(&scope, "kept");
+            app.put_aside_above(&scope, "kept", Vec::new());
             app.on_files(vec![picked]);
             app.composer.set_text(caption);
             key(&mut app, KeyCode::Enter);

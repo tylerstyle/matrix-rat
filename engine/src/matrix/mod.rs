@@ -114,6 +114,7 @@ pub use devices::{
 #[cfg(test)]
 pub use directory::PreviewJoinRule;
 pub use directory::{DirectoryPage, PreviewMembership, PublicRoom, RoomPreview};
+pub(crate) use drafts::below_stored;
 #[cfg(any(test, feature = "fuzzing"))]
 pub use emotes::EmotePack;
 pub(crate) use emotes::clean_shortcode;
@@ -613,6 +614,9 @@ pub enum MatrixCmd {
     SaveDraft {
         room_id: String,
         text: String,
+        /// The UI has not been told yet what is stored there, so the user has not seen
+        /// it: it stays, and `text` goes below it.
+        below_stored: bool,
     },
     /// The room is gone from the room list: remove its stored draft and those of
     /// these threads (by the event they start at), unless the account is still in
@@ -937,7 +941,7 @@ impl MatrixCmd {
                 ("SearchHistory", vec![Some(format!("enabled: {enabled}"))])
             }
             // A draft is message text.
-            Self::SaveDraft { room_id, text } => (
+            Self::SaveDraft { room_id, text, .. } => (
                 "SaveDraft",
                 vec![id(room_id), Some(format!("{} bytes", text.len()))],
             ),
@@ -12692,6 +12696,7 @@ mod tests {
         handle.send(MatrixCmd::SaveDraft {
             room_id: "!room:localhost".to_owned(),
             text: "kept before freeze".to_owned(),
+            below_stored: false,
         });
         handle.send(MatrixCmd::Paginate {
             room_id: "!none:localhost".to_owned(),
@@ -12729,6 +12734,7 @@ mod tests {
         handle.send(MatrixCmd::SaveDraft {
             room_id: "!room:localhost".to_owned(),
             text: "late fenced draft".to_owned(),
+            below_stored: false,
         });
         handle.send(MatrixCmd::ResumeSync);
         tokio::time::sleep(Duration::from_millis(200)).await;

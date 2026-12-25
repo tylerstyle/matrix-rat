@@ -4605,7 +4605,6 @@ impl App {
         self.cancel_compose();
         self.reclaim_aside_if_plain();
         self.save_draft();
-        self.clear_carried_draft();
         // If the carried command was cleared to empty, put its aside draft (and marks)
         // back onto the room; if a command is still typed, its own marks stay with it
         // while the aside draft and its marks stay together in `drafts.aside`.
@@ -4896,6 +4895,10 @@ impl App {
     fn send(&mut self) {
         // Nothing is sent from under a recording: it is ended first, on purpose.
         if self.recording_refuses_send() {
+            return;
+        }
+        // Nor a stored draft that came into the composer in this very moment.
+        if self.holds_unseen_draft() {
             return;
         }
         // A room command does what it says (and waits while a message is edited).
@@ -8141,7 +8144,6 @@ impl App {
                 self.compose_mode = ComposeMode::Normal;
                 self.typing_sent = None;
                 if open_id.is_some() {
-                    self.clear_carried_draft();
                     let (draft, new_id) = self
                         .rooms
                         .get_mut(self.active)
@@ -8156,14 +8158,11 @@ impl App {
                 } else {
                     // First list or auto-switched off a pending invite or knock: restore
                     // the newly opened room's draft when nothing was typed yet; merge
-                    // when both early typing and an in-memory draft exist; remember the
-                    // carried scope when the room has no in-memory draft yet so a stored
-                    // draft arriving after `OpenRoom` merges too; clear stale text when
+                    // when both early typing and an in-memory draft exist (a stored one
+                    // that arrives after `OpenRoom` is merged then); clear stale text when
                     // an auto-opened pending room vanished leaving no rooms.
                     match self.rooms.get_mut(self.active) {
-                        Some(room) if room.is_pending() => {
-                            self.clear_carried_draft();
-                        }
+                        Some(room) if room.is_pending() => {}
                         Some(room) => {
                             let draft = std::mem::take(&mut room.draft);
                             let id = room.id.clone();
@@ -8171,16 +8170,11 @@ impl App {
                             if self.composer.text().trim().is_empty() {
                                 self.composer.set_text(&draft);
                                 self.restore_room_marks(&id);
-                                self.clear_carried_draft();
-                            } else if !draft.is_empty() {
-                                self.merge_saved_draft(&scope, &draft, true);
-                                self.clear_carried_draft();
                             } else {
-                                self.note_carried_draft(scope);
+                                self.merge_saved_draft(&scope, &draft, true);
                             }
                         }
                         None => {
-                            self.clear_carried_draft();
                             if switched_from_pending {
                                 self.composer.set_text("");
                                 self.clear_completion_marks();
@@ -8258,6 +8252,7 @@ impl App {
             return self.wipe_typed(event);
         }
         let before = self.keys_place();
+        self.look_at_unseen_draft(input);
         self.show_open_field(&event);
         self.typing_from = Some(self.composer_mark());
         self.first_room_used(&event);
@@ -8706,9 +8701,14 @@ impl App {
         // edit emptied by hand would otherwise have no way out by this key).
         let composing = self.compose_mode != ComposeMode::Normal;
         if !self.composer.is_empty() || composing {
+            // A stored draft that came above it in this very moment was not meant.
+            let unseen = self.unseen_draft_in_composer().map(str::to_owned);
             self.composer.take();
             self.clear_completion_marks();
             self.cancel_compose();
+            if let Some(draft) = unseen {
+                self.composer.set_text(&draft);
+            }
             return true;
         }
         had_files
@@ -13227,7 +13227,7 @@ mod tests {
 
         app.composer.set_text("/upload ");
         app.attach
-            .stash_draft(("!a".to_owned(), None), "caption words".to_owned());
+            .merge_stashed_draft(("!a".to_owned(), None), "caption words".to_owned());
         app.on_event(key(KeyCode::Esc));
         assert_eq!(app.composer.text(), "caption words");
         assert_eq!(typing(&mut commands), Vec::<String>::new());

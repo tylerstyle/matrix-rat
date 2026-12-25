@@ -265,6 +265,23 @@ impl App {
             && !(input != Input::Key && went.to.text_begins_in(&place, went.typed))
     }
 
+    /// Whether the user has looked, before `input`, at what the app has shown them by itself
+    /// since `shown`: they clicked, or paused as nobody does who is still typing.
+    pub(super) fn has_looked(&self, shown: Instant, input: Input) -> bool {
+        let typed = self
+            .keys_went
+            .as_ref()
+            .map_or(Typed::Nothing, |went| went.typed);
+        match input {
+            Input::Click => true,
+            Input::Text | Input::Words | Input::Key => {
+                let since = self.verify.last_key.map_or(shown, |last| last.max(shown));
+                since.elapsed() >= typed.pause()
+            }
+            Input::Other => false,
+        }
+    }
+
     /// Whether `input` is to go nowhere, because it was [meant for before](Self::meant_for_before).
     pub(super) fn drops_typed(&mut self, input: Input) -> bool {
         if !self.meant_for_before(input) {
@@ -348,7 +365,8 @@ impl App {
     #[cfg(test)]
     fn time_passes(&mut self, time: Duration) {
         let moved = self.keys_went.as_mut().and_then(|went| went.moved.as_mut());
-        for at in self.verify.last_key.iter_mut().chain(moved) {
+        let shown = self.drafts.unseen_shown();
+        for at in self.verify.last_key.iter_mut().chain(moved).chain(shown) {
             *at = at.checked_sub(time).expect("the clock goes back that far");
         }
     }

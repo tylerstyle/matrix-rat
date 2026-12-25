@@ -276,6 +276,26 @@ impl App {
         self.complete.close_popup();
     }
 
+    /// `shift` bytes of text went above `text`, the unsent text waiting in a conversation
+    /// that is not open: its marks go along.
+    pub(super) fn anchor_waiting_marks(
+        &mut self,
+        (room_id, thread): &super::attach::Scope,
+        text: &str,
+        shift: usize,
+    ) {
+        let marks = match thread {
+            Some(key) => {
+                let place = (room_id.clone(), key.clone());
+                self.complete.thread_marks.get_mut(&place)
+            }
+            None => self.complete.draft_marks.get_mut(room_id),
+        };
+        if let Some(marks) = marks {
+            crate::complete::anchor_marks_in_segment(text, marks, shift);
+        }
+    }
+
     pub(super) fn anchor_edit_stash_marks(&mut self, text: &str, shift: usize) {
         if let Some(marks) = &mut self.complete.edit_stash_marks {
             crate::complete::anchor_marks_in_segment(text, marks, shift);

@@ -2,11 +2,15 @@
 //! while the app runs; here it is also handed to the worker, which keeps it in the
 //! session's store: when a conversation is left, after a pause in typing, and at quit.
 //! The worker reports what is stored when a conversation is opened for the first time.
+//! That may take a moment, and the user need not wait for it: a stored draft they have not
+//! seen is never written over ([`Drafts::told`]), but put above what they wrote meanwhile
+//! ([`App::on_stored_draft`]), and Enter does not send it along
+//! ([`App::holds_unseen_draft`]).
 //!
 //! Only the text of a new message is kept. An edit is not a draft (the draft put aside
 //! for it is), and a reply is stored as plain text: what it answered is not restored.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(not(target_family = "wasm"))]
 use std::path::Path;
 use std::time::Duration;
@@ -14,9 +18,10 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use super::attach::Scope;
+use super::typed::Input;
 use super::{App, ComposeMode};
 use crate::action::Pane;
-use crate::matrix::MatrixCmd;
+use crate::matrix::{MatrixCmd, below_stored};
 use crate::model::ItemRef;
 #[cfg(test)]
 use crate::model::RoomKind;
@@ -41,6 +46,10 @@ pub struct PendingDraft {
     pub room_id: String,
     pub thread: Option<String>,
     pub text: String,
+    /// It was written while the user had not been told yet what the store holds there: that
+    /// stays, above it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub below_stored: bool,
 }
 
 /// Hand-written: never print room IDs, thread IDs, or draft text in logs/`Debug`.
@@ -49,6 +58,7 @@ impl std::fmt::Debug for PendingDraft {
         f.debug_struct("PendingDraft")
             .field("in_thread", &self.thread.is_some())
             .field("bytes", &self.text.len())
+            .field("below_stored", &self.below_stored)
             .finish()
     }
 }
@@ -98,17 +108,24 @@ pub enum PendingDraftsLoad {
     Ready(Vec<PendingDraft>),
 }
 
+/// A draft to be handed to the worker once there is one.
+struct OfflineDraft {
+    text: String,
+    /// See [`PendingDraft::below_stored`].
+    below_stored: bool,
+}
+
 /// Per-account offline drafts held inside [`OfflineDrafts`].
 #[derive(Default)]
 struct OwnerOfflineDrafts {
     /// Drafts edited while offline, carried across a crash/restart from recent saves, or
     /// loaded from `pending-drafts.json` and not yet handed to a live `LoggedIn` worker.
     /// Persisted to `pending-drafts.json` if the user quits before reconnecting.
-    dirty: HashMap<Scope, String>,
+    dirty: HashMap<Scope, OfflineDraft>,
     /// Older `SaveDraft` entries kept in memory only for reconnect re-sync; never written
     /// to plaintext `pending-drafts.json` on quit because they were already sent well
     /// before the outage.
-    resend_only: HashMap<Scope, String>,
+    resend_only: HashMap<Scope, OfflineDraft>,
     /// Drafts waiting to be applied into `rooms`, `threads.drafts`, or the open composer
     /// once `MatrixEvent::Rooms` arrives.
     pending_restore: HashMap<Scope, String>,
@@ -217,33 +234,38 @@ impl OfflineDrafts {
         }
     }
 
-    pub(super) fn record(&mut self, owner: Option<&str>, scope: Scope, text: String) {
+    fn record(&mut self, owner: Option<&str>, scope: Scope, draft: OfflineDraft) {
         let Some(owner) = owner.filter(|s| !s.is_empty()) else {
             return;
         };
         let bucket = self.by_owner.entry(owner.to_owned()).or_default();
         bucket.resend_only.remove(&scope);
-        bucket.dirty.insert(scope, text);
+        bucket.dirty.insert(scope, draft);
         self.active_owner = Some(owner.to_owned());
     }
 
-    fn record_if_absent(&mut self, owner: Option<&str>, scope: Scope, text: String) {
+    fn record_if_absent(&mut self, owner: Option<&str>, scope: Scope, draft: OfflineDraft) {
         let Some(owner) = owner.filter(|s| !s.is_empty()) else {
             return;
         };
         let bucket = self.by_owner.entry(owner.to_owned()).or_default();
         bucket.resend_only.remove(&scope);
-        bucket.dirty.entry(scope).or_insert(text);
+        bucket.dirty.entry(scope).or_insert(draft);
         self.active_owner = Some(owner.to_owned());
     }
 
-    fn record_resend_only_if_absent(&mut self, owner: Option<&str>, scope: Scope, text: String) {
+    fn record_resend_only_if_absent(
+        &mut self,
+        owner: Option<&str>,
+        scope: Scope,
+        draft: OfflineDraft,
+    ) {
         let Some(owner) = owner.filter(|s| !s.is_empty()) else {
             return;
         };
         let bucket = self.by_owner.entry(owner.to_owned()).or_default();
         if !bucket.dirty.contains_key(&scope) {
-            bucket.resend_only.entry(scope).or_insert(text);
+            bucket.resend_only.entry(scope).or_insert(draft);
         }
     }
 
@@ -321,11 +343,21 @@ const RETRY_PAUSES: [u32; 3] = [5, 15, 60];
 /// text on quit.
 const RECENT_SAVE_DRAFT_WINDOW: Duration = Duration::from_secs(10);
 
-/// A saved draft and its mention marks kept aside while a carried `/command` stays in
-/// the composer.
+/// A saved draft and its mention marks kept aside while a `/command` stays in the
+/// composer.
+#[derive(Default)]
 struct AsideDraft {
     text: String,
     marks: Vec<crate::complete::MentionMark>,
+}
+
+/// A stored draft that came into the open conversation by itself.
+struct Unseen {
+    scope: Scope,
+    text: String,
+    /// Since when it is in the composer, for the user to see. `None` while it is behind a
+    /// command or an edit.
+    shown: Option<Instant>,
 }
 
 /// A send handed to the worker whose text was the draft of its conversation: a new
@@ -378,12 +410,17 @@ pub struct Drafts {
     touched: bool,
     /// When the draft last changed, if that has not been dealt with yet.
     changed: Option<Instant>,
-    /// Conversation into which early composer text was carried on auto-open while
-    /// waiting for its stored draft from the worker.
-    carried: Option<Scope>,
-    /// Saved drafts (with their mention marks) kept aside while a carried `/command` is
-    /// still in the composer, so running, cancelling, or turning the command into plain
-    /// text puts the draft back untouched.
+    /// The conversations whose stored draft came here, or gave way to a newer one that
+    /// was written with it in view. For all others the store may hold one nobody has seen
+    /// yet, and what is written there goes below it (`MatrixCmd::SaveDraft`). Stays over
+    /// a restart of the worker, which tells every draft again: what is here is newer.
+    told: HashSet<Scope>,
+    /// The stored draft that came into the open conversation last, until the user has
+    /// had a look at it.
+    unseen: Option<Unseen>,
+    /// Saved drafts (with their mention marks) kept aside while a `/command` is still in
+    /// the composer, so running, cancelling, or turning the command into plain text puts
+    /// the draft back untouched.
     aside: HashMap<Scope, AsideDraft>,
     /// Sends whose text was the draft of their conversation, handed to the worker and
     /// not answered yet. Until the send queue holds such a message its text is still
@@ -420,7 +457,8 @@ impl std::fmt::Debug for Drafts {
             .field("seen", &self.seen.is_some())
             .field("touched", &self.touched)
             .field("changed", &self.changed.is_some())
-            .field("carried", &self.carried.is_some())
+            .field("told", &self.told.len())
+            .field("unseen", &self.unseen.is_some())
             .field("aside", &self.aside.len())
             .field("handed", &self.handed)
             .field("sends", &self.sends)
@@ -446,6 +484,12 @@ impl Drafts {
     pub(super) fn next_send(&mut self) -> u64 {
         self.sends += 1;
         self.sends
+    }
+
+    /// Since when the user could have seen the stored draft that came by itself.
+    #[cfg(test)]
+    pub(super) fn unseen_shown(&mut self) -> Option<&mut Instant> {
+        self.unseen.as_mut()?.shown.as_mut()
     }
 
     /// The number of the message handed to the worker last.
@@ -601,34 +645,27 @@ impl App {
         }
     }
 
-    /// Puts `text` aside in `scope`, where a command is being written, above what is
-    /// aside there already (it was written first).
-    pub(super) fn put_aside_above(&mut self, scope: &Scope, text: &str) {
-        let aside = self
-            .drafts
-            .aside
-            .entry(scope.clone())
-            .or_insert_with(|| AsideDraft {
-                text: String::new(),
-                marks: Vec::new(),
-            });
+    /// Puts `text` (with its `marks`) aside in `scope`, where a command is being written,
+    /// above what is aside there already (it was written first).
+    pub(super) fn put_aside_above(
+        &mut self,
+        scope: &Scope,
+        text: &str,
+        mut marks: Vec<crate::complete::MentionMark>,
+    ) {
+        let aside = self.drafts.aside.entry(scope.clone()).or_default();
         if aside.text.trim().is_empty() {
-            aside.text = text.to_owned();
-        } else {
+            *aside = AsideDraft {
+                text: text.to_owned(),
+                marks,
+            };
+        } else if aside.text.trim() != text.trim() {
             crate::complete::anchor_marks_in_segment(&aside.text, &mut aside.marks, text.len() + 2);
+            crate::complete::anchor_marks_in_segment(text, &mut marks, 0);
+            marks.append(&mut aside.marks);
+            aside.marks = marks;
             aside.text = format!("{text}\n\n{}", aside.text);
         }
-    }
-
-    /// Remembers that early composer text was carried into `scope` on auto-open while
-    /// waiting for its stored draft from the worker.
-    pub(super) fn note_carried_draft(&mut self, scope: Scope) {
-        self.drafts.carried = (!self.drafts.stored.contains_key(&scope)).then_some(scope);
-    }
-
-    /// Clears any remembered auto-open carry-over scope.
-    pub(super) fn clear_carried_draft(&mut self) {
-        self.drafts.carried = None;
     }
 
     /// Prepends `draft` (with `draft_marks`) above the current composer text, preserving
@@ -664,10 +701,10 @@ impl App {
         self.show_toast("Restored saved draft above your text");
     }
 
-    /// Combines an existing saved `draft` for `scope` with early text already in the
-    /// composer. Slash commands keep the saved draft (and its room marks) aside so the
-    /// command still runs without inheriting the draft's mentions; normal text merges
-    /// the saved draft above a blank line.
+    /// Puts the saved `draft` of `scope`, the open conversation, where its draft is: into
+    /// the composer, above what was typed meanwhile, or behind the edit or the command that
+    /// is under way there, which it comes back after. The user has not seen it yet
+    /// ([`Self::holds_unseen_draft`]).
     pub(super) fn merge_saved_draft(
         &mut self,
         scope: &Scope,
@@ -682,37 +719,112 @@ impl App {
         } else {
             Vec::new()
         };
-        if self.composer.text().trim() == draft.trim() {
-            if self.complete.marks.is_empty() && !draft_marks.is_empty() {
+        let editing = matches!(self.compose_mode, ComposeMode::Edit(_));
+        let front = match editing {
+            true => self.edit_stash.as_deref().unwrap_or_default(),
+            false => self.composer.text(),
+        };
+        if front.trim() == draft.trim() {
+            if !editing && self.complete.marks.is_empty() && !draft_marks.is_empty() {
                 let mut marks = draft_marks;
                 crate::complete::anchor_marks_in_segment(self.composer.text(), &mut marks, 0);
                 self.complete.marks = marks;
             }
             return;
         }
-        if crate::upload::command_argument(self.composer.text()).is_some() {
-            let had_stash = !self.attach.stashed(scope).trim().is_empty();
-            self.attach
-                .merge_stashed_draft(scope.clone(), draft.to_owned());
-            self.show_toast(if had_stash {
-                "Saved draft added to the waiting caption"
-            } else {
-                "Saved draft kept aside while you finish the command"
-            });
+        let said = if front.trim().is_empty() {
+            None
+        } else if crate::upload::command_argument(front).is_some()
+            && !self.attach.stashed(scope).trim().is_empty()
+        {
+            Some("Saved draft added to the waiting caption")
+        } else if starts_with_slash(front) {
+            Some("Saved draft kept aside while you finish the command")
+        } else {
+            Some("Restored saved draft above your text")
+        };
+        self.drafts.unseen = Some(Unseen {
+            scope: scope.clone(),
+            text: draft.to_owned(),
+            shown: None,
+        });
+        self.put_back_open(scope, draft, draft_marks);
+        self.note_unseen_draft();
+        if let Some(said) = said {
+            self.show_toast(said);
+        }
+    }
+
+    /// Before an input is dealt with: whether the user has seen by now the stored draft that
+    /// came into the composer by itself.
+    pub(super) fn look_at_unseen_draft(&mut self, input: Input) {
+        self.note_unseen_draft();
+        if let Some(Unseen {
+            shown: Some(shown), ..
+        }) = self.drafts.unseen
+            && self.has_looked(shown, input)
+        {
+            self.drafts.unseen = None;
+        }
+    }
+
+    /// Notes since when the stored draft that came by itself is in the composer. Once its
+    /// conversation was left it is a draft like any other, seen when that is opened again.
+    fn note_unseen_draft(&mut self) {
+        if self.drafts.unseen.is_none() {
             return;
         }
-        if starts_with_slash(self.composer.text()) {
-            self.drafts.aside.insert(
-                scope.clone(),
-                AsideDraft {
-                    text: draft.to_owned(),
-                    marks: draft_marks,
-                },
-            );
-            self.show_toast("Saved draft kept aside while you finish the command");
-            return;
+        let open = self.draft_scope();
+        let there = self.unseen_draft_in_composer().is_some();
+        self.drafts
+            .unseen
+            .take_if(|unseen| open.as_ref() != Some(&unseen.scope));
+        if let Some(unseen) = &mut self.drafts.unseen {
+            unseen.shown = there.then(|| unseen.shown.unwrap_or_else(Instant::now));
         }
-        self.merge_draft_with_marks(draft, draft_marks);
+    }
+
+    /// The stored draft that came into the composer by itself, if the user has not had a
+    /// look at it yet ([`Self::look_at_unseen_draft`]). `None` while it is behind a command
+    /// or an edit, and once it was changed.
+    pub(super) fn unseen_draft_in_composer(&self) -> Option<&str> {
+        let Unseen { scope, text, .. } = self.drafts.unseen.as_ref()?;
+        let there = self.draft_scope().as_ref() == Some(scope)
+            && !matches!(self.compose_mode, ComposeMode::Edit(_))
+            && self.composer.text().starts_with(text);
+        there.then_some(text)
+    }
+
+    /// Enter: a stored draft that came into the composer while the user typed goes out only
+    /// once they had a look at it ([`Self::look_at_unseen_draft`]). Until then what they
+    /// wrote below it goes alone, and the draft is back in the composer after that, as
+    /// after a command. True if that leaves nothing to send, or files whose caption is to
+    /// be looked at first.
+    pub(super) fn holds_unseen_draft(&mut self) -> bool {
+        let Some(scope) = self.draft_scope() else {
+            return false;
+        };
+        let Some(draft) = self.unseen_draft_in_composer().map(str::to_owned) else {
+            return false;
+        };
+        let written = self.composer.text()[draft.len()..].to_owned();
+        let written = written.strip_prefix("\n\n").unwrap_or(&written);
+        if !self.attachments().is_empty() {
+            self.show_toast("Press Enter again to send the files");
+            return true;
+        }
+        if written.trim().is_empty() {
+            return true;
+        }
+        let above = self.composer.text().len() - written.len();
+        let cursor = self.composer.cursor().saturating_sub(above);
+        self.composer.set_text_with_cursor(written, cursor);
+        // (A stored draft has none.)
+        for mark in &mut self.complete.marks {
+            mark.at = mark.at.and_then(|at| at.checked_sub(above));
+        }
+        self.put_aside_above(&scope, &draft, Vec::new());
+        false
     }
 
     /// Puts `text` that came back to the open conversation while an edit is under way
@@ -734,26 +846,7 @@ impl App {
             self.attach
                 .merge_stashed_draft(scope.clone(), text.to_owned());
         } else if starts_with_slash(&stash) {
-            let aside = self
-                .drafts
-                .aside
-                .entry(scope.clone())
-                .or_insert_with(|| AsideDraft {
-                    text: String::new(),
-                    marks: Vec::new(),
-                });
-            if aside.text.trim().is_empty() {
-                aside.text = text.to_owned();
-                aside.marks.clear();
-            } else if aside.text.trim() != text.trim() {
-                let earlier = std::mem::take(&mut aside.text);
-                crate::complete::anchor_marks_in_segment(
-                    &earlier,
-                    &mut aside.marks,
-                    text.len() + 2,
-                );
-                aside.text = format!("{text}\n\n{earlier}");
-            }
+            self.put_aside_above(scope, text, Vec::new());
         } else {
             self.anchor_edit_stash_marks(&stash, text.len() + 2);
             self.edit_stash = Some(format!("{text}\n\n{stash}"));
@@ -865,6 +958,7 @@ impl App {
     /// `note_draft`, without putting a draft kept aside for a command back into the
     /// composer first.
     fn note_draft_as_it_is(&mut self) {
+        self.note_unseen_draft();
         let Some(scope) = self.draft_scope() else {
             self.drafts.seen = None;
             return;
@@ -915,18 +1009,15 @@ impl App {
     }
 
     /// After a message was sent: its text is no draft any more. Unlike `save_draft`
-    /// this also clears a stored draft the worker has not reported yet.
+    /// this also clears the store where it is not known what that holds of the
+    /// conversation's drafts.
     pub(super) fn forget_sent_draft(&mut self) {
-        if self.drafts.carried.as_ref() == self.draft_scope().as_ref() {
-            self.drafts.carried = None;
-        }
         self.write_draft(true);
     }
 
-    /// `unknown_differs`: what to assume while the worker has not said what is stored.
-    /// Normally that it is nothing, so an empty composer the user did not touch needs
-    /// no command (and a draft they have not seen yet is not removed). An emptied one
-    /// does: whatever is stored is older than what the user did.
+    /// `unknown_differs`: what to assume where it is not known what the store holds (the
+    /// worker went, or it refused the last draft). Normally that it is nothing, so an empty
+    /// composer the user did not touch needs no command. An emptied one does.
     fn write_draft(&mut self, unknown_differs: bool) {
         self.note_draft();
         self.write_noted_draft(unknown_differs);
@@ -945,6 +1036,9 @@ impl App {
         let text = self.drafts.to_store(&scope, text);
         let same = match self.drafts.stored.get(&scope) {
             Some(stored) => *stored == text,
+            // Nothing is to go below the stored draft, which the user has not seen: it
+            // stays, whatever they typed and deleted.
+            None if !self.drafts.told.contains(&scope) => text.is_empty(),
             None => text.is_empty() && !unknown_differs && !self.drafts.touched,
         };
         // One the store refused is written again, whatever it is thought to hold.
@@ -955,21 +1049,22 @@ impl App {
             // Track every room/thread draft modified while the worker is down so
             // reconnect flushes all of them and quitting writes them to disk. One the
             // store refused stays marked so.
-            let owner = self.user_id.as_deref();
-            self.offline_drafts.record(owner, scope, text);
+            self.record_offline(scope, text);
             self.drafts.touched = true;
             return;
         }
         self.drafts.unsaved.remove(&scope);
-        self.offline_drafts
-            .remove_scope_for(self.user_id.as_deref(), &scope);
-        // Addressed to the open thread by `send_matrix`, like the scope says.
-        self.send_matrix(MatrixCmd::SaveDraft {
-            room_id: scope.0.clone(),
-            text: text.clone(),
-        });
-        self.drafts.sent_by_us.insert(scope.clone(), Instant::now());
-        self.drafts.stored.insert(scope, text);
+        self.hand_to_store(scope, text);
+    }
+
+    /// Keeps `text`, the draft of `scope`, until there is a worker to take it.
+    fn record_offline(&mut self, scope: Scope, text: String) {
+        let draft = OfflineDraft {
+            text,
+            below_stored: !self.drafts.told.contains(&scope),
+        };
+        let owner = self.user_id.as_deref();
+        self.offline_drafts.record(owner, scope, draft);
     }
 
     /// Writes the stored draft of `scope`, which need not be the open one, its unsent
@@ -979,15 +1074,21 @@ impl App {
         if !self.is_demo() && !self.worker_live() {
             // No worker to take it: kept with the drafts written while it is down, which
             // go to the store once a session is back and to disk at quit.
-            let owner = self.user_id.as_deref();
-            self.offline_drafts.record(owner, scope, text);
+            self.record_offline(scope, text);
             return;
         }
+        self.drafts.unsaved.remove(&scope);
+        self.hand_to_store(scope, text);
+    }
+
+    /// Has the live worker store `text`, the draft of `scope`.
+    fn hand_to_store(&mut self, scope: Scope, text: String) {
         self.offline_drafts
             .remove_scope_for(self.user_id.as_deref(), &scope);
         let command = MatrixCmd::SaveDraft {
             room_id: scope.0.clone(),
             text: text.clone(),
+            below_stored: !self.drafts.told.contains(&scope),
         };
         let command = match &scope.1 {
             Some(root) => MatrixCmd::InThread {
@@ -1000,7 +1101,6 @@ impl App {
         if let Some(matrix) = &self.matrix {
             matrix.send(command);
         }
-        self.drafts.unsaved.remove(&scope);
         // Written again after a crash, should the worker have dropped it.
         self.drafts.sent_by_us.insert(scope.clone(), Instant::now());
         self.drafts.stored.insert(scope, text);
@@ -1166,7 +1266,7 @@ impl App {
             return Back::Nowhere;
         }
         if self.draft_scope().as_ref() == Some(&scope) {
-            self.put_back_open(&scope, text);
+            self.put_back_open(&scope, text, Vec::new());
             self.note_draft();
             self.save_draft();
             Back::Composer
@@ -1185,16 +1285,21 @@ impl App {
         let Some(scope) = self.draft_scope() else {
             return;
         };
-        self.put_back_open(&scope, text);
+        self.put_back_open(&scope, text, Vec::new());
         self.note_draft();
         self.save_draft();
         self.show_toast("Discarded: the text is back in the composer");
     }
 
-    /// Puts `text` back where the open conversation's draft is: the composer, or behind
-    /// an edit or an `/upload` command begun meanwhile. Above what is there: it was
+    /// Puts `text` (with its `marks`) back where the open conversation's draft is: the
+    /// composer, or behind an edit or a command begun meanwhile. Above what is there: it was
     /// written first.
-    fn put_back_open(&mut self, scope: &Scope, text: &str) {
+    fn put_back_open(
+        &mut self,
+        scope: &Scope,
+        text: &str,
+        marks: Vec<crate::complete::MentionMark>,
+    ) {
         if matches!(self.compose_mode, ComposeMode::Edit(_)) {
             // Where the draft the edit put aside waits, as that draft's own text would
             // go: behind a command kept there it is not put above the command.
@@ -1203,14 +1308,17 @@ impl App {
             self.attach
                 .merge_stashed_draft(scope.clone(), text.to_owned());
         } else if starts_with_slash(self.composer.text()) {
-            // A command is being written: the text waits aside, as a saved draft does.
-            self.put_aside_above(scope, text);
+            // A command is being written: the text waits aside.
+            self.put_aside_above(scope, text, marks);
         } else if self.composer.text().trim().is_empty() {
+            // Also into a reply that was begun but not written yet, as when a reply is
+            // begun over a draft.
             self.composer.set_text(text);
             self.clear_completion_marks();
+            self.complete.marks = marks;
             self.sync_completion();
         } else {
-            self.merge_draft_with_marks(text, Vec::new());
+            self.merge_draft_with_marks(text, marks);
         }
         // Put back, not typed: no typing notice for it.
         self.typing_from = None;
@@ -1238,11 +1346,15 @@ impl App {
                 if !keep_empty && text.is_empty() {
                     continue;
                 }
+                let draft = OfflineDraft {
+                    text,
+                    below_stored: !self.drafts.told.contains(&scope),
+                };
                 if sent_at.elapsed() <= RECENT_SAVE_DRAFT_WINDOW {
-                    self.offline_drafts.record_if_absent(owner, scope, text);
+                    self.offline_drafts.record_if_absent(owner, scope, draft);
                 } else {
                     self.offline_drafts
-                        .record_resend_only_if_absent(owner, scope, text);
+                        .record_resend_only_if_absent(owner, scope, draft);
                 }
             }
         }
@@ -1266,11 +1378,12 @@ impl App {
             let text = self.draft_text(&scope);
             let same_as_stored = match self.drafts.stored.get(&scope) {
                 Some(stored) => *stored == text,
+                None if !self.drafts.told.contains(&scope) => text.is_empty(),
                 None => text.is_empty() && !self.drafts.touched,
             };
             if !same_as_stored && (keep_empty || !text.is_empty()) {
                 kept_as_written = Some(scope.clone());
-                self.offline_drafts.record(Some(&owner), scope, text);
+                self.record_offline(scope, text);
             }
         }
         self.stash_sent_drafts(keep_empty);
@@ -1282,7 +1395,8 @@ impl App {
             let bucket = self.offline_drafts.by_owner.get(&owner);
             let existing = bucket
                 .and_then(|bucket| bucket.dirty.get(&scope))
-                .or_else(|| bucket.and_then(|bucket| bucket.resend_only.get(&scope)));
+                .or_else(|| bucket.and_then(|bucket| bucket.resend_only.get(&scope)))
+                .map(|draft| &draft.text);
             let as_written = kept_as_written.as_ref() == Some(&scope);
             let merged = match existing {
                 Some(existing)
@@ -1294,7 +1408,7 @@ impl App {
                 Some(existing) if !existing.trim().is_empty() => format!("{held}\n\n{existing}"),
                 _ => held,
             };
-            self.offline_drafts.record(Some(&owner), scope, merged);
+            self.record_offline(scope, merged);
         }
     }
 
@@ -1314,47 +1428,25 @@ impl App {
             return;
         }
         let rooms_empty = self.rooms.is_empty();
-        let dirty: Vec<(Scope, String)> = bucket.dirty.drain().collect();
-        let resend_only: Vec<(Scope, String)> = bucket.resend_only.drain().collect();
-        let mut flushed_scopes = std::collections::HashSet::with_capacity(dirty.len());
         if rooms_empty {
-            for (scope, text) in &dirty {
+            for (scope, draft) in &bucket.dirty {
                 bucket
                     .pending_restore
                     .entry(scope.clone())
-                    .or_insert_with(|| text.clone());
+                    .or_insert_with(|| draft.text.clone());
             }
         }
-        for (scope, text) in dirty {
-            flushed_scopes.insert(scope.clone());
-            self.send_scoped_save_draft(scope, text);
-        }
-        for (scope, text) in resend_only {
-            if flushed_scopes.contains(&scope) {
-                continue;
+        // One that is in both was changed since it was sent.
+        let mut drafts = std::mem::take(&mut bucket.resend_only);
+        drafts.extend(bucket.dirty.drain());
+        for (scope, draft) in drafts {
+            if !draft.below_stored {
+                // Newer than what the store holds, which the worker may tell yet.
+                self.drafts.told.insert(scope.clone());
             }
-            self.send_scoped_save_draft(scope, text);
+            self.hand_to_store(scope, draft.text);
         }
         self.offline_drafts.prune_owner(&user_id);
-    }
-
-    fn send_scoped_save_draft(&mut self, scope: Scope, text: String) {
-        let cmd = MatrixCmd::SaveDraft {
-            room_id: scope.0.clone(),
-            text: text.clone(),
-        };
-        let wrapped = match &scope.1 {
-            Some(root) => MatrixCmd::InThread {
-                root: root.clone(),
-                command: Box::new(cmd),
-            },
-            None => cmd,
-        };
-        if let Some(matrix) = &self.matrix {
-            matrix.send(wrapped);
-        }
-        self.drafts.sent_by_us.insert(scope.clone(), Instant::now());
-        self.drafts.stored.insert(scope, text);
     }
 
     /// Queues offline drafts belonging to `owner` for store flush on `LoggedIn` and for
@@ -1406,8 +1498,23 @@ impl App {
                 continue;
             }
             bucket.resend_only.remove(&scope);
-            bucket.dirty.insert(scope.clone(), draft.text.clone());
-            bucket.pending_restore.entry(scope).or_insert(draft.text);
+            let mut draft = OfflineDraft {
+                text: draft.text,
+                below_stored: draft.below_stored,
+            };
+            // What it goes below was told by now.
+            if draft.below_stored && same_logged_in && self.drafts.told.contains(&scope) {
+                let stored = self.drafts.stored.get(&scope).map_or("", String::as_str);
+                draft = OfflineDraft {
+                    text: below_stored(stored, &draft.text),
+                    below_stored: false,
+                };
+            }
+            bucket
+                .pending_restore
+                .entry(scope.clone())
+                .or_insert_with(|| draft.text.clone());
+            bucket.dirty.insert(scope, draft);
             inserted_any = true;
             replaces_open |= is_open && same_logged_in && open_shows_stored;
         }
@@ -1500,19 +1607,9 @@ impl App {
                 continue;
             }
             if open_scope.as_ref() == Some(&scope) {
-                if self.composer.text().trim().is_empty()
-                    && matches!(
-                        self.compose_mode,
-                        ComposeMode::Normal | ComposeMode::Reply(_)
-                    )
-                {
-                    self.composer.set_text(&text);
-                    self.clear_completion_marks();
-                    self.sync_completion();
-                } else if !text.is_empty() {
-                    self.merge_saved_draft(&scope, &text, false);
-                }
-                self.drafts.seen = Some((scope, self.composer.text().to_owned()));
+                self.merge_saved_draft(&scope, &text, false);
+                let now = self.draft_text(&scope);
+                self.drafts.seen = Some((scope, now));
             } else if let Some(thread_key) = scope.1 {
                 if text.is_empty() {
                     self.threads.drafts.remove(&(scope.0, thread_key));
@@ -1567,16 +1664,20 @@ impl App {
                 {
                     continue;
                 }
-                bucket.dirty.entry(scope).or_insert(draft.text);
+                bucket.dirty.entry(scope).or_insert(OfflineDraft {
+                    text: draft.text,
+                    below_stored: draft.below_stored,
+                });
             }
         }
         let mut drafts: Vec<PendingDraft> = bucket
             .dirty
             .into_iter()
-            .map(|((room_id, thread), text)| PendingDraft {
+            .map(|((room_id, thread), draft)| PendingDraft {
                 room_id,
                 thread,
-                text,
+                text: draft.text,
+                below_stored: draft.below_stored,
             })
             .collect();
         drafts.sort_by(|a, b| {
@@ -1638,7 +1739,7 @@ impl App {
                     && !self.offline_drafts.dirty_contains(owner, &scope)
                     && self.drafts.stored.get(&scope).map(String::as_str) != Some(text.as_str())
                 {
-                    self.offline_drafts.record(owner, scope, text);
+                    self.record_offline(scope, text);
                 }
             }
         }
@@ -1675,11 +1776,11 @@ impl App {
     }
 
     /// The worker reports the draft the store holds for a room or thread that was
-    /// opened for the first time. It never replaces something the user typed, and it
-    /// is never dropped unseen: if nothing was written in that conversation since it
-    /// was opened, it goes where its draft is (the composer, or behind an edit or an
-    /// `/upload` command begun meanwhile); for a conversation that was left it waits
-    /// with it. Only what the user wrote instead takes its place in the store.
+    /// opened for the first time. The user has not seen it yet, so whatever they did there
+    /// meanwhile it is not lost: it goes above what is written there now, into the empty
+    /// composer after a message was sent or a text deleted, or behind an edit or a command
+    /// that is under way ([`Self::merge_saved_draft`]). In a conversation that was left it
+    /// waits, above what waits there.
     pub(super) fn on_stored_draft(
         &mut self,
         room_id: String,
@@ -1687,115 +1788,52 @@ impl App {
         text: String,
     ) {
         self.note_draft();
-        let scope = (room_id, thread);
-        let carried = self.drafts.carried.as_ref() == Some(&scope);
-        if carried {
-            self.drafts.carried = None;
-        }
-        // Something was saved since the room was opened (also a draft the store refused
-        // since; a send stores its text before it goes): that is newer than the answer.
-        if self.drafts.stored.contains_key(&scope) || self.drafts.unsaved.contains_key(&scope) {
+        // The room is gone; should it come back, its draft is told again.
+        if !self.rooms.iter().any(|room| room.id == room_id) {
             return;
         }
-        self.drafts.stored.insert(scope.clone(), text.clone());
-        if text.is_empty() {
-            if carried
-                && self.draft_scope().as_ref() == Some(&scope)
-                && !self.draft_text(&scope).is_empty()
-            {
+        let scope = (room_id, thread);
+        if !self.drafts.told.insert(scope.clone()) {
+            return;
+        }
+        // What was written since the conversation was opened went below it into the store.
+        // Where the worker was restarted since, that is what it read.
+        let written = self.drafts.stored.remove(&scope).unwrap_or_default();
+        let unseen: &str = match text.strip_suffix(written.as_str()) {
+            Some("") => "",
+            Some(above) if !written.is_empty() => above.strip_suffix("\n\n").unwrap_or(&text),
+            _ => &text,
+        };
+        self.drafts
+            .stored
+            .insert(scope.clone(), below_stored(&text, &written));
+        let open = self.draft_scope().as_ref() == Some(&scope);
+        if open {
+            self.merge_saved_draft(&scope, unseen, false);
+        } else if !unseen.is_empty()
+            && self
+                .waiting_draft(&scope)
+                .is_none_or(|waiting| waiting.trim() != unseen.trim())
+        {
+            let (room_id, thread) = scope.clone();
+            self.put_back_waiting(room_id, thread, unseen);
+        }
+        let now = match open {
+            true => self.draft_text(&scope),
+            false => self.waiting_draft(&scope).unwrap_or_default(),
+        };
+        let kept = self.drafts.to_store(&scope, now.clone());
+        let differs = self.drafts.stored.get(&scope) != Some(&kept);
+        if open {
+            self.drafts.seen = Some((scope, now));
+            // Stored at the next pause.
+            if differs {
+                self.drafts.touched = true;
                 self.drafts.changed = Some(Instant::now());
             }
-            return;
+        } else if differs {
+            self.write_draft_of(scope, now);
         }
-        if self.draft_scope().as_ref() != Some(&scope) {
-            let (room_id, thread) = scope;
-            return self.keep_stored_draft(room_id, thread, text);
-        }
-        if carried {
-            let editing = matches!(self.compose_mode, ComposeMode::Edit(_));
-            let front = match editing {
-                true => self.edit_stash.as_deref().unwrap_or_default(),
-                false => self.composer.text(),
-            };
-            if crate::upload::command_argument(front).is_some() {
-                let had_stash = !self.attach.stashed(&scope).trim().is_empty();
-                self.attach.merge_stashed_draft(scope.clone(), text.clone());
-                let now = self.draft_text(&scope);
-                let differs = now != text;
-                self.drafts.seen = Some((scope, now));
-                if differs {
-                    self.drafts.touched = true;
-                    self.drafts.changed = Some(Instant::now());
-                }
-                self.show_toast(if had_stash {
-                    "Saved draft added to the waiting caption"
-                } else {
-                    "Saved draft kept aside while you finish the command"
-                });
-                return;
-            } else if !front.trim().is_empty() {
-                if front.trim() != text.trim() {
-                    if editing {
-                        let early = front.to_owned();
-                        if starts_with_slash(&early) {
-                            self.drafts.aside.insert(
-                                scope.clone(),
-                                AsideDraft {
-                                    text: text.clone(),
-                                    marks: Vec::new(),
-                                },
-                            );
-                            self.show_toast("Saved draft kept aside while you finish the command");
-                        } else {
-                            let offset = text.len() + 2;
-                            self.anchor_edit_stash_marks(&early, offset);
-                            self.edit_stash = Some(format!("{text}\n\n{early}"));
-                            self.show_toast("Restored saved draft above your text");
-                        }
-                    } else {
-                        self.merge_saved_draft(&scope, &text, false);
-                    }
-                }
-                let now = self.draft_text(&scope);
-                let differs = now != text;
-                self.drafts.seen = Some((scope, now));
-                if differs {
-                    self.drafts.touched = true;
-                    self.drafts.changed = Some(Instant::now());
-                }
-                return;
-            }
-            // Carried early text was cleared before the stored draft arrived: fall
-            // through and restore the stored draft as if untouched.
-        } else if self.drafts.touched || !self.draft_text(&scope).is_empty() {
-            // What the user wrote instead takes its place in the store at the next
-            // pause.
-            self.drafts.changed = Some(Instant::now());
-            return;
-        }
-        // Untouched and empty: the stored draft goes where `draft_text` looks.
-        let editing = matches!(self.compose_mode, ComposeMode::Edit(_));
-        let front = match editing {
-            true => self.edit_stash.as_deref().unwrap_or_default(),
-            false => self.composer.text(),
-        };
-        if crate::upload::command_argument(front).is_some() {
-            // It comes back as the caption when the file is chosen or the command
-            // given up.
-            self.attach.stash_draft(scope.clone(), text.clone());
-        } else if editing {
-            // It comes back when the edit ends.
-            self.edit_stash = Some(text.clone());
-        } else {
-            // Also into a reply that was begun but not written yet, as when a reply
-            // is begun over a draft.
-            self.composer.set_text(&text);
-            // Mention marks are not stored with a draft: after a restart a restored
-            // `@name` is plain text, and is sent as such unless it is completed again.
-            self.clear_completion_marks();
-            self.sync_completion();
-        }
-        self.drafts.seen = Some((scope, text));
     }
 
     /// A room is gone from the list (left, declined, or removed from it): nothing
@@ -1832,8 +1870,9 @@ impl App {
             }
             self.offline_drafts.prune_owner(&user_id);
         }
-        if matches!(&self.drafts.carried, Some((room, _)) if room == room_id) {
-            self.drafts.carried = None;
+        self.drafts.told.retain(|(room, _)| room != room_id);
+        if matches!(&self.drafts.unseen, Some(unseen) if unseen.scope.0 == room_id) {
+            self.drafts.unseen = None;
         }
         if matches!(&self.drafts.seen, Some(((room, _), _)) if room == room_id) {
             self.drafts.seen = None;
@@ -1995,6 +2034,9 @@ pub fn load_pending_drafts_for_user(path: &Path, user_id: &str) -> PendingDrafts
 }
 
 #[cfg(test)]
+mod late;
+
+#[cfg(test)]
 mod tests {
     use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -2045,9 +2087,11 @@ mod tests {
         let mut seen = Vec::new();
         while let Ok(command) = commands.try_recv() {
             match command {
-                MatrixCmd::SaveDraft { room_id, text } => seen.push(format!("{room_id}={text}")),
+                MatrixCmd::SaveDraft { room_id, text, .. } => {
+                    seen.push(format!("{room_id}={text}"))
+                }
                 MatrixCmd::InThread { root, command } => {
-                    if let MatrixCmd::SaveDraft { room_id, text } = *command {
+                    if let MatrixCmd::SaveDraft { room_id, text, .. } = *command {
                         seen.push(format!("{room_id} in {root}={text}"));
                     }
                 }
@@ -2082,28 +2126,57 @@ mod tests {
         assert_eq!(app.composer.text(), "see you at @ann's");
     }
 
+    /// The third way it was lost: what was typed at once took its place.
     #[test]
-    fn a_stored_draft_never_replaces_what_the_user_typed() {
+    fn a_stored_draft_goes_above_what_the_user_typed_meanwhile() {
         let (mut app, mut commands) = connected();
         type_text(&mut app, "new");
+        app.on_event(key(KeyCode::Left));
         app.on_matrix(stored("!a", "old"));
-        assert_eq!(app.composer.text(), "new");
-        // What was typed takes the old draft's place in the store.
+        assert_eq!(app.composer.text(), "old\n\nnew");
+        assert_eq!(app.composer.cursor(), "old\n\nne".len());
+        assert_eq!(
+            app.toast.as_ref().map(|(text, _)| text.as_str()),
+            Some("Restored saved draft above your text")
+        );
         app.save_idle_draft(Duration::ZERO);
-        assert_eq!(saves(&mut commands), ["!a=new"]);
+        assert_eq!(saves(&mut commands), ["!a=old\n\nnew"]);
     }
 
+    /// The second way: a letter typed and deleted again was the user emptying the
+    /// composer, though they had not seen yet what was to be there.
     #[test]
-    fn a_stored_draft_stays_out_after_typing_even_if_the_composer_is_empty_again() {
+    fn a_stored_draft_comes_into_a_composer_that_was_typed_in_and_is_empty_again() {
         let (mut app, mut commands) = connected();
         type_text(&mut app, "x");
         app.on_event(key(KeyCode::Backspace));
         assert!(app.composer.is_empty());
         app.on_matrix(stored("!a", "old"));
-        assert_eq!(app.composer.text(), "");
-        // The store follows the composer.
+        assert_eq!(app.composer.text(), "old");
+        nothing_is_written(&mut app, &mut commands);
+        assert_eq!(app.composer.text(), "old");
+    }
+
+    /// Once the user has seen it, what they do counts: emptied or written over, it stays
+    /// gone, also when the worker was restarted and tells it again.
+    #[test]
+    fn a_stored_draft_the_user_has_seen_and_deleted_stays_gone() {
+        let (mut app, mut commands) = connected();
+        app.on_matrix(stored("!a", "ab"));
+        app.on_event(key(KeyCode::Backspace));
+        app.on_event(key(KeyCode::Backspace));
         app.save_idle_draft(Duration::ZERO);
         assert_eq!(saves(&mut commands), ["!a="]);
+        app.on_matrix(stored("!a", "ab"));
+        assert_eq!(app.composer.text(), "");
+
+        type_text(&mut app, "new");
+        app.on_matrix(stored("!a", "ab"));
+        assert_eq!(app.composer.text(), "new");
+        app.perform(Action::OpenRoom(1));
+        app.on_matrix(stored("!a", "ab"));
+        assert_eq!(app.rooms[0].draft, "new");
+        assert_eq!(saves(&mut commands), ["!a=new"]);
     }
 
     /// Nothing was saved, by a pause in typing, by leaving the room or by quitting.
@@ -2187,16 +2260,17 @@ mod tests {
     }
 
     #[test]
-    fn only_what_the_user_wrote_takes_a_late_stored_drafts_place() {
-        // Written into a reply.
+    fn what_the_user_wrote_meanwhile_stays_below_a_late_stored_draft() {
+        // Written into a reply, which it stays.
         let (mut app, mut commands) = connected();
         app.timeline.selected = Some(0);
         app.perform(Action::Reply);
         type_text(&mut app, "yes");
         app.on_matrix(stored("!a", "old"));
-        assert_eq!(app.composer.text(), "yes");
+        assert_eq!(app.composer.text(), "old\n\nyes");
+        assert_eq!(app.compose_mode, ComposeMode::Reply(0));
         app.save_idle_draft(Duration::ZERO);
-        assert_eq!(saves(&mut commands), ["!a=yes"]);
+        assert_eq!(saves(&mut commands), ["!a=old\n\nyes"]);
 
         // Written before an edit was begun over it.
         let (mut app, mut commands) = connected();
@@ -2204,23 +2278,23 @@ mod tests {
         app.timeline.selected = Some(1);
         app.perform(Action::Edit);
         app.on_matrix(stored("!a", "old"));
+        assert_eq!(app.composer.text(), "line 1");
         app.perform(Action::CancelCompose);
-        assert_eq!(app.composer.text(), "mine");
+        assert_eq!(app.composer.text(), "old\n\nmine");
         app.save_idle_draft(Duration::ZERO);
-        assert_eq!(saves(&mut commands), ["!a=mine"]);
+        assert_eq!(saves(&mut commands), ["!a=old\n\nmine"]);
     }
 
     #[test]
-    fn a_draft_emptied_before_the_store_answered_stays_empty() {
-        // Typed, erased and left: the user emptied the field, so what the store
-        // holds is removed and its late answer does not come back.
+    fn what_was_typed_and_deleted_before_the_store_answered_takes_nothing_from_it() {
+        // Also where the room was left before the answer.
         let (mut app, mut commands) = connected();
         type_text(&mut app, "x");
         app.on_event(key(KeyCode::Backspace));
         app.perform(Action::OpenRoom(1));
-        assert_eq!(saves(&mut commands), ["!a="]);
+        assert_eq!(saves(&mut commands), Vec::<String>::new());
         app.on_matrix(stored("!a", "old"));
-        assert_eq!(app.rooms[0].draft, "");
+        assert_eq!(app.rooms[0].draft, "old");
 
         // Merely passing through a room removes nothing.
         let (mut app, mut commands) = connected();
@@ -2321,20 +2395,27 @@ mod tests {
         assert_eq!(app.composer.text(), "old");
         assert_eq!(saves(&mut commands), Vec::<String>::new());
 
-        // Not if something was typed there before it was left: that was saved, and
-        // the answer is older.
+        // Above what was typed there before it was left, as the worker stored that.
         let (mut app, mut commands) = connected();
         type_text(&mut app, "new");
         app.perform(Action::OpenRoom(1));
         assert_eq!(saves(&mut commands), ["!a=new"]);
         app.on_matrix(stored("!a", "old"));
-        assert_eq!(app.rooms[0].draft, "new");
+        assert_eq!(app.rooms[0].draft, "old\n\nnew");
+        assert_eq!(saves(&mut commands), Vec::<String>::new());
 
-        // Nor over a draft that waits there for another reason.
-        let (mut app, _commands) = connected();
+        // And above a draft that waits there for another reason.
+        let (mut app, mut commands) = connected();
         app.rooms[1].draft = "waiting".to_owned();
         app.on_matrix(stored("!b", "old"));
-        assert_eq!(app.rooms[1].draft, "waiting");
+        assert_eq!(app.rooms[1].draft, "old\n\nwaiting");
+        assert_eq!(saves(&mut commands), ["!b=old\n\nwaiting"]);
+        // What waits there already does not wait there twice.
+        let (mut app, mut commands) = connected();
+        app.rooms[1].draft = "old".to_owned();
+        app.on_matrix(stored("!b", "old"));
+        assert_eq!(app.rooms[1].draft, "old");
+        assert_eq!(saves(&mut commands), Vec::<String>::new());
     }
 
     #[test]
@@ -2415,6 +2496,7 @@ mod tests {
         // A restored draft is sent.
         let (mut app, mut commands) = connected();
         app.on_matrix(stored("!a", "hello"));
+        app.after_a_pause();
         app.on_event(key(KeyCode::Enter));
         assert_eq!(app.composer.text(), "");
         assert_eq!(saves(&mut commands), Vec::<String>::new());
@@ -2440,17 +2522,17 @@ mod tests {
         queued(&mut app);
         assert_eq!(saves(&mut commands), ["!a="]);
 
-        // Sent before the worker said what is stored: the same, and the late answer
-        // does not bring the old draft back.
+        // Sent before the worker said what is stored (the fourth way that was lost):
+        // cleared is only what was sent, and the stored draft is in the composer after it.
         let (mut app, mut commands) = connected();
         type_text(&mut app, "abc");
         app.on_event(key(KeyCode::Enter));
         app.on_matrix(stored("!a", "old"));
-        assert_eq!(app.composer.text(), "");
+        assert_eq!(app.composer.text(), "old");
         queued(&mut app);
-        assert_eq!(saves(&mut commands), ["!a=abc", "!a="]);
-        app.perform(Action::OpenRoom(1));
-        assert_eq!(app.rooms[0].draft, "");
+        assert_eq!(saves(&mut commands), ["!a=abc", "!a=old"]);
+        nothing_is_written(&mut app, &mut commands);
+        assert_eq!(app.composer.text(), "old");
     }
 
     /// Until the worker says the send queue holds a message, its text stays the
@@ -2714,23 +2796,20 @@ mod tests {
         assert_eq!(app.composer.text(), "hello\n\nreal draft");
     }
 
-    /// What the store held when a conversation was first opened, told after the draft
-    /// there was written since (and refused), or emptied by a send not yet queued, is
-    /// older than that and stays out, also of a conversation left meanwhile. Before, it
-    /// came back there, over what the user did.
+    /// What the store held when a conversation was first opened never takes anything from
+    /// what was written there since and is refused, or is on its way to the send queue,
+    /// also in a conversation left meanwhile; nor does that take anything from it.
     #[test]
-    fn a_late_answer_from_the_store_never_brings_an_older_draft_back() {
-        // Emptied and left; the empty draft is refused.
+    fn a_late_answer_from_the_store_joins_what_is_not_stored_yet() {
+        // Written and left; that is refused.
         let (mut app, mut commands) = connected();
         type_text(&mut app, "x");
-        app.on_event(key(KeyCode::Backspace));
         app.perform(Action::OpenRoom(1));
-        assert_eq!(saves(&mut commands), ["!a="]);
+        assert_eq!(saves(&mut commands), ["!a=x"]);
         refused(&mut app, "!a");
         app.on_matrix(stored("!a", "old"));
-        assert_eq!(app.rooms[0].draft, "");
-        app.save_idle_draft(Duration::ZERO);
-        assert_eq!(saves(&mut commands), ["!a="]);
+        assert_eq!(app.rooms[0].draft, "old\n\nx");
+        assert_eq!(saves(&mut commands), ["!a=old\n\nx"]);
 
         // Sent and left before the store answered.
         let (mut app, mut commands) = connected();
@@ -2738,10 +2817,10 @@ mod tests {
         app.on_event(key(KeyCode::Enter));
         app.perform(Action::OpenRoom(1));
         app.on_matrix(stored("!a", "old"));
-        assert_eq!(app.rooms[0].draft, "");
+        assert_eq!(app.rooms[0].draft, "old");
         queued(&mut app);
-        // Stored before it went, and emptied once the send queue holds it.
-        assert_eq!(saves(&mut commands), ["!a=abc", "!a="]);
+        // The message stays stored until the send queue holds it, the draft after that.
+        assert_eq!(saves(&mut commands), ["!a=abc", "!a=abc\n\nold", "!a=old"]);
     }
 
     /// A conversation whose room is gone is written to no more: not after a refusal,
@@ -2873,6 +2952,7 @@ mod tests {
         let command = MatrixCmd::SaveDraft {
             room_id: "!a".to_owned(),
             text: "secret".to_owned(),
+            below_stored: false,
         };
         assert_eq!(format!("{command:?}"), "SaveDraft(6 bytes)");
         assert_eq!(format!("{:?}", stored("!a", "secret")), "Draft(6 bytes)");
@@ -3000,7 +3080,8 @@ mod tests {
         app.on_event(key(KeyCode::Home));
         app.on_event(key(KeyCode::Delete));
         assert_eq!(app.composer.text(), "remember milk\n\ntopic x");
-        app.perform(Action::Send);
+        app.after_a_pause();
+        app.on_event(key(KeyCode::Enter));
         let mut sent_plain = None;
         while let Ok(cmd) = commands.try_recv() {
             if let MatrixCmd::Send {

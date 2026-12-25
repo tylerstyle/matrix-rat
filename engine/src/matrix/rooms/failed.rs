@@ -1054,6 +1054,7 @@ async fn a_draft_that_cannot_be_stored_is_told() {
     let save = |room_id: &str, text: &str| MatrixCmd::SaveDraft {
         room_id: room_id.to_owned(),
         text: text.to_owned(),
+        below_stored: false,
     };
     stage.handle(save("!nowhere:localhost", "kept")).await;
     stage
@@ -1077,4 +1078,53 @@ async fn a_draft_that_cannot_be_stored_is_told() {
             (ROOM.to_owned(), Some("no event id".to_owned())),
         ]
     );
+}
+
+/// A draft that is saved the moment its room opens (a letter was typed, or a message sent,
+/// before the UI could be told what is stored there) goes below the stored one, and the UI
+/// is told that as it was. Before, the save came first more often than not, and the stored
+/// draft was gone before it was read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_draft_saved_as_its_room_opens_leaves_the_stored_one() {
+    use crate::matrix::drafts;
+
+    let mut stage = Stage::new(Refused::Message("never said"), 0).await;
+    let id = matrix_sdk::ruma::RoomId::parse(ROOM).expect("a room id");
+    let room = stage.client.get_room(&id).expect("the room is known");
+    drafts::save(&room, None, "old".to_owned())
+        .await
+        .expect("saved");
+    // The stage has opened the room already: as if it had just come (back).
+    stage
+        .handle(MatrixCmd::ForgetDrafts {
+            room_id: ROOM.to_owned(),
+            threads: Vec::new(),
+        })
+        .await;
+    while stage.events.try_recv().is_ok() {}
+    stage
+        .handle(MatrixCmd::OpenRoom {
+            room_id: ROOM.to_owned(),
+            generation: 2,
+        })
+        .await;
+    stage
+        .handle(MatrixCmd::SaveDraft {
+            room_id: ROOM.to_owned(),
+            text: "new".to_owned(),
+            below_stored: true,
+        })
+        .await;
+    let told = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(MatrixEvent::Draft { text, .. }) = stage.events.recv().await {
+                return text;
+            }
+        }
+    })
+    .await
+    .expect("the UI is told");
+    assert_eq!(told, "old");
+    let stored = drafts::load(&room, None).await.expect("it can be read");
+    assert_eq!(stored, "old\n\nnew");
 }

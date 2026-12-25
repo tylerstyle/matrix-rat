@@ -485,33 +485,6 @@ impl App {
         }
     }
 
-    /// A draft from the store for a conversation that is not the one being written
-    /// in: it waits where that conversation's unsent text waits, unless there is some
-    /// already. `thread` is the event the thread starts at; `None` means the room.
-    pub(super) fn keep_stored_draft(
-        &mut self,
-        room_id: String,
-        thread: Option<String>,
-        text: String,
-    ) {
-        match thread {
-            Some(root) => {
-                self.threads.drafts.entry((room_id, root)).or_insert(text);
-            }
-            None => {
-                let Some(index) = self.rooms.iter().position(|room| room.id == room_id) else {
-                    return;
-                };
-                // The open room's draft is put aside while one of its threads is shown.
-                let open = self.open_index();
-                let draft = self.room_draft_mut(index, open);
-                if draft.is_empty() {
-                    *draft = text;
-                }
-            }
-        }
-    }
-
     /// The draft of a conversation that is not the one being written in, as it is to be
     /// stored: its unsent text, or the caption an `/upload` command waiting there will
     /// take. `None` once its room is gone.
@@ -539,23 +512,16 @@ impl App {
         Some(self.with_aside(scope, text))
     }
 
-    /// The text of a message that was never sent goes back to a conversation that is
-    /// not the one being written in: above the unsent text waiting there (it was written
-    /// first), or as the caption an `/upload` command waiting there will take. Returns
-    /// what the conversation's draft is now, for the store.
+    /// The text of a message that was never sent, or a stored draft, goes back to a
+    /// conversation that is not the one being written in: above the unsent text waiting
+    /// there (it was written first), or as the caption an `/upload` command waiting there
+    /// will take. Returns what the conversation's draft is now, for the store.
     pub(super) fn put_back_waiting(
         &mut self,
         room_id: String,
         thread: Option<String>,
         text: &str,
     ) -> String {
-        let above = |below: &str| {
-            if below.trim().is_empty() {
-                text.to_owned()
-            } else {
-                format!("{text}\n\n{below}")
-            }
-        };
         let waiting = match &thread {
             Some(root) => self
                 .threads
@@ -581,11 +547,18 @@ impl App {
         if super::drafts::starts_with_slash(waiting) {
             let command = waiting.clone();
             let scope = (room_id, thread);
-            self.put_aside_above(&scope, text);
+            self.put_aside_above(&scope, text, Vec::new());
             return self.with_aside(&scope, &command);
         }
-        *waiting = above(waiting);
-        waiting.clone()
+        let below = std::mem::take(waiting);
+        let merged = if below.trim().is_empty() {
+            text.to_owned()
+        } else {
+            format!("{text}\n\n{below}")
+        };
+        waiting.clone_from(&merged);
+        self.anchor_waiting_marks(&(room_id, thread), &below, text.len() + 2);
+        merged
     }
 
     /// Drops the unsent text kept for the threads of a room that is gone, and says
