@@ -197,9 +197,9 @@ impl SetUpForm {
             from_hint,
             unconfirmed: false,
             step: SetUpStep::Ask,
-            // What takes the place of a key is not the button an Enter falls on, nor does
-            // it count at once: the page is a single letter away from the status page.
-            focus: usize::from(reset),
+            // What takes the place of a key does not count at once: the page is a single
+            // letter away from the status page.
+            focus: Self::ask_focus(reset, false),
             request: None,
             armed_at: (from_hint || reset).then(|| Instant::now() + crate::verify::GUARD),
         }
@@ -211,9 +211,15 @@ impl SetUpForm {
     pub fn unconfirmed() -> Self {
         Self {
             unconfirmed: true,
-            focus: 2,
+            focus: Self::ask_focus(true, true),
             ..Self::new(true, false)
         }
+    }
+
+    /// The button of the question that an Enter falls on: "Later", or not the one for a key
+    /// that takes the place of another.
+    fn ask_focus(reset: bool, unconfirmed: bool) -> usize {
+        if unconfirmed { 2 } else { usize::from(reset) }
     }
 
     /// Shows `step` in place of the page before. An Enter falls on what changes nothing where
@@ -222,8 +228,8 @@ impl SetUpForm {
         self.focus = match step {
             SetUpStep::LosesCaught => 1,
             SetUpStep::Failed(_) => usize::from(self.reset),
-            SetUpStep::Ask
-            | SetUpStep::Sure
+            SetUpStep::Ask => Self::ask_focus(self.reset, self.unconfirmed),
+            SetUpStep::Sure
             | SetUpStep::Password { .. }
             | SetUpStep::Web { .. }
             | SetUpStep::BackupExists => 0,
@@ -514,6 +520,22 @@ mod tests {
     use super::*;
 
     const KEY: &str = "EsTx Test Key1 2345 6789 abcd efgh ijkm nopq rstu vwxy zABC";
+
+    #[test]
+    fn the_question_has_the_same_button_whether_it_opens_or_is_shown_again() {
+        for (mut form, focus) in [
+            (SetUpForm::new(false, false), 0),
+            (SetUpForm::new(false, true), 0),
+            (SetUpForm::new(true, false), 1),
+            (SetUpForm::unconfirmed(), 2),
+        ] {
+            assert_eq!(form.focus, focus, "{form:?}");
+            form.show(SetUpStep::Sure);
+            form.show(SetUpStep::Ask);
+            assert_eq!(form.focus, focus, "{form:?}");
+            assert!(!form.armed());
+        }
+    }
 
     fn security(
         recovery: RecoveryStatus,

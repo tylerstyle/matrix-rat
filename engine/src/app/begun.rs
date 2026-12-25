@@ -2,6 +2,8 @@
 //! It is stored nowhere, so it does not go by one key or by itself: leaving the window or the
 //! app asks once more, no other window takes its place, and it outlives the end of a session.
 
+use zeroize::Zeroizing;
+
 use super::App;
 use super::typed::Input;
 use crate::manage::{NewPopup, Stage};
@@ -17,10 +19,11 @@ pub(super) const CHAT_BEGUN: &str = "Finish or close your message first";
 const LOGIN_ENDED: &str =
     "Your login ended before the chat could open. What you wrote waits for the next try.";
 
-/// Whom a message was begun to and the message, kept while nobody is logged in.
+/// Whom a message was begun to and the message, kept while nobody is logged in. Wiped, as
+/// the window's field is, when it goes away unused.
 pub(super) struct KeptChat {
     user: String,
-    message: String,
+    message: Zeroizing<String>,
 }
 
 /// Leaving the app or the page while a message is begun.
@@ -122,7 +125,7 @@ impl App {
         };
         let kept = KeptChat {
             user: popup.user.as_str().to_owned(),
-            message: popup.message.take_string(),
+            message: popup.message.take_secret(),
         };
         self.offline_drafts
             .kept_chats
@@ -143,7 +146,7 @@ impl App {
         };
         let mut popup = NewPopup::new(Stage::Direct);
         popup.user.set(kept.user);
-        popup.message.set(kept.message);
+        popup.message.set(kept.message.as_str());
         popup.error = Some(LOGIN_ENDED.to_owned());
         self.open_modal(Modal::New(Box::new(popup)));
     }
