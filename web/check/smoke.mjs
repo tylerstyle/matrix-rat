@@ -1098,24 +1098,29 @@ async function serverHasCatchPlace(server) {
   if (catchPlace === null) {
     const answer = await fetch(`${server}/_matrix/client/unstable/org.matrix.msc3814.v1/dehydrated_device`,
       { signal: AbortSignal.timeout(10000) });
-    // Without a token: 401 where the address is known.
-    catchPlace = (await answer.json()).errcode !== "M_UNRECOGNIZED";
+    const errcode = await answer.json().then((body) => body?.errcode, () => null);
+    // Without a token: 401 where the address is known. Any other answer is no place: should
+    // the offer come all the same, `putAwayKeyPages` says so.
+    catchPlace = answer.status === 401 && errcode !== "M_UNRECOGNIZED";
   }
   return catchPlace;
 }
 // Puts away what follows a saved recovery key. "ok" when the offer came where the server
-// has the place, and only there, and is gone.
+// has the place, and only there, also when it came late, and none of the pages is open.
 async function putAwayKeyPages(page, server) {
   const has = await serverHasCatchPlace(server);
-  const offered = has ? await page.waitText(CATCH_OFFER, 5000) : (await page.text()).includes(CATCH_OFFER);
-  for (let i = 0; i < 4; i++) {
+  let offered = has && (await page.waitText(CATCH_OFFER, 5000));
+  let open = null;
+  for (let i = 0; i < 5; i++) {
     const text = await page.text();
-    if (![CATCH_OFFER, "Key backup", "Set up recovery"].some((title) => text.includes(title))) break;
+    open = [CATCH_OFFER, "Key backup", "Set up recovery"].find((title) => text.includes(title)) ?? null;
+    if (open === CATCH_OFFER) offered = true;
+    if (open === null || i === 4) break;
     await page.key("Escape", "Escape", 27);
     await sleep(300);
   }
   if (offered !== has) return `"${CATCH_OFFER}" offered: ${offered}, the server has the place: ${has}`;
-  return (await page.text()).includes(CATCH_OFFER) ? `"${CATCH_OFFER}" stayed open` : "ok";
+  return open === null ? "ok" : `"${open}" stayed open`;
 }
 
 // How often the screen `text` says `said`, over the breaks of its lines and the frame.
