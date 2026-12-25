@@ -160,7 +160,7 @@ mod tests {
 
     use super::*;
     use crate::action::Action;
-    use crate::app::{OsRequest, UpdateBanner};
+    use crate::app::{OsRequest, ReloadLoses, UpdateBanner};
     use crate::config::Config;
     use crate::input::{
         InputEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
@@ -639,7 +639,13 @@ mod tests {
         assert!(app.composer.is_empty());
         assert!(!app.reload_held());
         app.on_matrix(MatrixEvent::NeedLogin { reason: None });
-        assert!(app.reload_held());
+        // The page asks before it goes, but has nothing to offer: the login it belongs to ended.
+        let kept_chat = ReloadLoses {
+            kept_chat: true,
+            ..ReloadLoses::default()
+        };
+        assert_eq!(app.reload_loses(), kept_chat);
+        assert_eq!(app.composer_text(), "");
         logged_in(&mut app, ME);
         assert_eq!(message(&app), "see you");
     }
@@ -676,6 +682,13 @@ mod tests {
             let (mut app, _commands) = open("see you");
             app.set_platform(Platform::Browser);
             assert!(app.reload_held() && !app.sends_out());
+            // It is none on its way, and the stopped page can offer it.
+            let begun_chat = ReloadLoses {
+                begun_chat: true,
+                ..ReloadLoses::default()
+            };
+            assert_eq!(app.reload_loses(), begun_chat);
+            assert_eq!(app.composer_text(), "see you");
             press(&mut app, KeyCode::Esc);
             assert!(app.reload_held(), "it is still there");
             press(&mut app, KeyCode::Esc);
