@@ -1802,6 +1802,7 @@ class PrecompressTests(unittest.TestCase):
             "cb.writeText",
             "localStorage.removeItem",
             "window.__mrCrashOverlay",
+            "window.__mrDbGate",
             "isValidNote",
             "trapNote",
             "recordTrap",
@@ -1859,6 +1860,9 @@ function runScaffold({
   hasSession = true,
   search = "",
   clipboard = "ok",
+  // Seconds the clock stands at, instead of the time now.
+  clock = null,
+  sessionForgets = false,
 } = {}) {
   const attrsMap = new Map();
   let activeElement = null;
@@ -1951,14 +1955,19 @@ function runScaffold({
       if (failStorage) throw new Error("QuotaExceededError");
       storage.set(k, String(v));
     },
-    removeItem(k) { storage.delete(k); },
+    removeItem(k) {
+      storage.delete(k);
+      if (k === "mr.tab_owner") ownerRemoved();
+    },
   };
+  let ownerRemoved = () => {};
+  let reloading = () => {};
   const sessionStore = new Map();
   const sessionStorage = {
     getItem(k) { return sessionStore.has(k) ? sessionStore.get(k) : null; },
     setItem(k, v) {
       if (failStorage || failSessionStorage) throw new Error("QuotaExceededError");
-      sessionStore.set(k, String(v));
+      if (!sessionForgets) sessionStore.set(k, String(v));
     },
     removeItem(k) { sessionStore.delete(k); },
   };
@@ -2054,7 +2063,7 @@ function runScaffold({
     location: {
       href: "https://example.invalid/app/" + search + "#frag",
       search,
-      reload() { reloadCount += 1; },
+      reload() { reloadCount += 1; reloading(); },
     },
     // No clipboard at all: as a browser that has none, or none for this page.
     navigator: clipboard === "none" ? { serviceWorker: swObj } : {
@@ -2072,9 +2081,28 @@ function runScaffold({
       serviceWorker: swObj,
     },
   };
+  // Stand-ins for the browser's databases, for the gate before them.
+  ctx.IDBDatabase = class {
+    transaction() { return { aborted: 0, addEventListener() {}, abort() { this.aborted += 1; } }; }
+  };
+  ctx.IDBFactory = class { open() {} deleteDatabase() {} };
+  ctx.DOMException = DOMException;
+  if (clock !== null) ctx.Date = class extends Date { static now() { return clock * 1000; } };
   vm.runInNewContext(process.env.SCAFFOLD_JS, ctx);
   return {
     api: windowObj.__mrCrashOverlay,
+    gate: windowObj.__mrDbGate,
+    mayWrite: () => {
+      try {
+        new ctx.IDBDatabase().transaction("a", "readwrite");
+        return true;
+      } catch (_) {
+        return false;
+      }
+    },
+    beginWrite: () => new ctx.IDBDatabase().transaction("a", "readwrite"),
+    onOwnerRemoved: (fn) => { ownerRemoved = fn; },
+    onReload: (fn) => { reloading = fn; },
     windowObj,
     byId: (id) => attrsMap.get(id),
     localStorage,
@@ -2090,8 +2118,11 @@ function runScaffold({
     getSwActivated: () => swActivated,
     getQsaCount: () => qsaCount,
     getSwRegCount: () => swRegCount,
-    flushTimers: () => {
-      for (const entry of timers.splice(0)) {
+    // The timers that are due within so many milliseconds, or all.
+    flushTimers: (within = Infinity) => {
+      const due = timers.filter((entry) => !(entry.ms > within));
+      for (const entry of due) timers.splice(timers.indexOf(entry), 1);
+      for (const entry of due) {
         if (!entry.cleared) entry.fn();
       }
     },
@@ -2239,6 +2270,231 @@ const validNote = [
   noSessStore.byId("overlay-reset-cache").click();
   assert.strictEqual(noSessStore.getReloadCount(), 0);
   assert.strictEqual(noSessStore.byId("overlay-reset-cache").hidden, true);
+}
+
+// 2b-gate. A page that stops writes no more from the moment its locks go: whoever gets them
+// may write.
+{
+  const { api, gate, mayWrite } = runScaffold();
+  gate.arm();
+  const atRelease = [];
+  api.registerLock(() => { atRelease.push(mayWrite()); });
+  assert.strictEqual(mayWrite(), true);
+  api.teardown();
+  assert.deepStrictEqual(atRelease, [false]);
+  assert.strictEqual(gate.reopen(), false);
+}
+
+// 2b-order. While the page keeps its locks (its worker is ending, or 3 s), nobody else writes,
+// so that its own writes go on and end well; the gate is shut for good before the first lock
+// goes, whichever way it goes. The entry in mr.tab_owner, which stands for a lock where the
+// browser has none, goes the same way, and only if it is this tab's.
+async function checkOrder() {
+  const own = "0123456789abcdef";
+  const other = "fedcba9876543210";
+  const after = async (run) => { run(); await new Promise((r) => setImmediate(r)); };
+  let end = null;
+  const ways = {
+    // The panic hook, with a worker that ends, and with one that does not.
+    "worker's end": [(it) => { it.api.deferLockRelease(3000); it.api.teardown(); }, (it) => it.api.notifyWorkerStopped()],
+    "3 s": [(it) => { it.api.deferLockRelease(3000); it.api.teardown(); }, (it) => it.flushTimers()],
+    // A trap of the page's script: the module lives and says when its worker has ended.
+    "trap, promise kept": [(it) => {
+      it.api.registerStop(() => new Promise((r) => { end = r; }));
+      it.api.recordTrap("js-error");
+    }, () => end()],
+    "trap, 3 s": [(it) => {
+      it.api.registerStop(() => new Promise(() => {}));
+      it.api.recordTrap("js-error");
+    }, (it) => it.flushTimers()],
+    // The module is gone, or has nothing to stop.
+    "trap, module gone": [null, (it) => {
+      it.api.registerStop(() => { throw new WebAssembly.RuntimeError("unreachable"); });
+      it.api.recordTrap("wasm-oom-or-trap");
+    }],
+    "trap, nothing to stop": [null, (it) => { it.api.registerStop(() => undefined); it.api.recordTrap("js-error"); }],
+    // A trap in a page that had stopped as it should.
+    "trap after the end": [(it) => { it.api.markCleanStopped(); it.api.recordTrap("wasm-oom-or-trap"); }, (it) => it.flushTimers()],
+  };
+  for (const [way, [begin, goes]] of Object.entries(ways)) {
+    for (const named of [own, other]) {
+      const it = runScaffold();
+      const entry = `${named}:1`;
+      it.storage.set("mr.tab_owner", entry);
+      it.api.notePeerTab(own);
+      it.gate.arm();
+      const seen = [];
+      it.api.registerLock(() => { seen.push(it.mayWrite()); });
+      it.onOwnerRemoved(() => { seen.push(it.mayWrite()); });
+      const under = it.beginWrite();
+      if (begin !== null) {
+        begin(it);
+        assert.deepStrictEqual([it.mayWrite(), under.aborted, seen.length], [true, 0, 0], way);
+        assert.strictEqual(it.storage.get("mr.tab_owner"), entry, way);
+      }
+      await after(() => goes(it));
+      assert.deepStrictEqual(seen, named === own ? [false, false] : [false], `${way}, ${named}`);
+      assert.strictEqual(it.storage.get("mr.tab_owner"), named === own ? undefined : entry, way);
+      assert.deepStrictEqual([under.aborted, it.gate.reopen()], [1, false], way);
+    }
+  }
+}
+
+// 2b-peer. A panic over a refused write, with the worker at work, in a page without Web Locks:
+// the release waits for the worker, and the page loads again at once. Its entry goes before
+// that, behind a gate that is shut for good; the start would take it for another tab's.
+{
+  const it = runScaffold();
+  it.storage.set("mr.tab_owner", "0123456789abcdef:1");
+  it.api.notePeerTab("0123456789abcdef");
+  it.gate.arm();
+  it.gate.shut();
+  assert.strictEqual(it.mayWrite(), false);
+  let reopens = null;
+  it.onOwnerRemoved(() => { reopens = it.gate.refused(); });
+  assert.strictEqual(it.api.deferLockRelease(3000), true);
+  it.api.teardown();
+  assert.strictEqual(it.storage.has("mr.tab_owner"), true);
+  assert.strictEqual(it.gate.refused(), true);
+  assert.strictEqual(it.api.loadAgainWithin(0), true);
+  let atReload = null;
+  it.onReload(() => { atReload = [it.storage.has("mr.tab_owner"), it.mayWrite()]; });
+  // At once, not after the 3 s that the release of the locks waits for the worker.
+  it.flushTimers(0);
+  assert.deepStrictEqual(atReload, [false, false]);
+  assert.strictEqual(reopens, false, "shut for good before the entry goes");
+}
+
+// 2b-again. Loads again by itself twice within half a minute, without asking whether to leave
+// and without a crash note for what comes after; then no more, nor where it cannot be counted.
+{
+  const now = Math.floor(Date.now() / 1000);
+  const { api, windowObj, storage, sessionStore, getReloadCount, flushTimers } = runScaffold();
+  windowObj.addEventListener("beforeunload", (ev) => ev.preventDefault());
+  assert.strictEqual(windowObj.dispatchEvent("beforeunload").defaultPrevented, true);
+  assert.strictEqual(api.loadAgainWithin(3000), true);
+  assert.strictEqual(windowObj.dispatchEvent("beforeunload").defaultPrevented, false);
+  api.recordTrap("wasm-oom-or-trap");
+  assert.strictEqual(storage.has("mr.crash_note"), false);
+  assert.strictEqual(sessionStore.has("mr.crash_loop"), false);
+  assert.strictEqual(getReloadCount(), 0);
+  // The timer's reload, for a module that says nothing more; done before, it comes once.
+  flushTimers();
+  assert.strictEqual(getReloadCount(), 1);
+  assert.strictEqual(api.loadAgainWithin(3000), true);
+  api.loadAgainNow();
+  flushTimers();
+  assert.strictEqual(getReloadCount(), 2);
+  assert.strictEqual(api.loadAgainWithin(3000), false);
+  flushTimers();
+  assert.strictEqual(getReloadCount(), 2);
+  assert.ok(sessionStore.get("mr.load_again").split(",").length === 2);
+
+  // Half a minute later it may again; what is not a list of times counts for nothing.
+  for (const [before, may] of [
+    [`${now - 31},${now - 40}`, true], [`${now - 31},${now - 5}`, true], [`${now - 6},${now - 5}`, false],
+    ["x,y", true], ["1".repeat(80), true],
+    // Exactly half a minute ago counts no more, a second less does.
+    [`${now - 30},${now - 5}`, true], [`${now - 29},${now - 5}`, false],
+    // Times to come (the clock was set back) count for nothing.
+    [`${now + 10},${now + 20}`, true],
+  ]) {
+    const it = runScaffold({ clock: now });
+    it.sessionStore.set("mr.load_again", before);
+    assert.strictEqual(it.api.loadAgainWithin(0), may, before);
+  }
+  // A storage that takes the times and does not keep them cannot count.
+  const forgets = runScaffold({ sessionForgets: true });
+  assert.strictEqual(forgets.api.loadAgainWithin(0), false);
+  forgets.flushTimers();
+  assert.strictEqual(forgets.getReloadCount(), 0);
+  const called = runScaffold();
+  assert.strictEqual(called.api.loadAgainWithin(3000), true);
+  called.api.callOffLoadAgain();
+  called.flushTimers();
+  assert.strictEqual(called.getReloadCount(), 0);
+  const nowhere = runScaffold({ failSessionStorage: true });
+  assert.strictEqual(nowhere.api.loadAgainWithin(0), false);
+  nowhere.flushTimers();
+  assert.strictEqual(nowhere.getReloadCount(), 0);
+}
+
+// 2b-loses. Where the module said last that loading again would lose something, the page does
+// not do so by itself after such a trap: it says "Reload to continue". Once the module says
+// that nothing would be lost any more, it does.
+for (const [said, reloads] of [[[false], 0], [[false, true], 1]]) {
+  const { api, gate, mayWrite, byId, storage, getReloadCount, flushTimers } = runScaffold();
+  gate.arm();
+  for (const may of said) api.noteByItself(may);
+  gate.shut();
+  assert.strictEqual(mayWrite(), false);
+  assert.strictEqual(api.recordTrap("wasm-oom-or-trap"), false);
+  flushTimers();
+  assert.strictEqual(getReloadCount(), reloads, said.join());
+  assert.strictEqual(storage.has("mr.crash_note"), false);
+  assert.strictEqual(byId("overlay").hidden, reloads === 1);
+  if (reloads === 0) assert.match(byId("overlay-text").textContent, /Reload to continue\.$/);
+}
+
+// 2b-refused. A trap over a write that was refused while the page was frozen is no crash: no
+// note, no count towards the reset, the locks go and the page loads again; the third time
+// within half a minute it says so instead.
+{
+  const { api, gate, mayWrite, byId, storage, sessionStore, getReloadCount, flushTimers } = runScaffold();
+  let released = 0;
+  api.registerLock(() => { released += 1; });
+  gate.arm();
+  gate.shut();
+  assert.strictEqual(mayWrite(), false);
+  assert.strictEqual(api.recordTrap("wasm-oom-or-trap"), false);
+  flushTimers();
+  assert.deepStrictEqual([released, getReloadCount()], [1, 1]);
+  assert.strictEqual(api.isCrashRecorded(), false);
+  assert.deepStrictEqual([storage.has("mr.crash_note"), sessionStore.has("mr.crash_loop")], [false, false]);
+  assert.strictEqual(byId("overlay-note").hidden, true);
+}
+{
+  const { api, gate, mayWrite, byId, storage, sessionStore, getReloadCount, flushTimers } = runScaffold();
+  const now = Math.floor(Date.now() / 1000);
+  sessionStore.set("mr.load_again", `${now - 9},${now - 4}`);
+  gate.arm();
+  gate.shut();
+  assert.strictEqual(mayWrite(), false);
+  api.recordTrap("unhandled-rejection");
+  api.recordTrap("wasm-oom-or-trap");
+  flushTimers();
+  assert.strictEqual(getReloadCount(), 0);
+  assert.strictEqual(byId("overlay").hidden, false);
+  assert.ok(byId("overlay-text").textContent.endsWith("Reload to continue."));
+  assert.strictEqual(byId("overlay-link").textContent, "Reload");
+  assert.deepStrictEqual([storage.has("mr.crash_note"), sessionStore.has("mr.crash_loop")], [false, false]);
+}
+// Refused, but the page had recorded its crash, had stopped as it should, or was shut for good
+// since: the trap leads to no loading again. Only the last is a crash that is still to be told.
+for (const [before, noted] of [
+  [(it) => { it.byId("overlay").setAttribute("data-crash-recorded", "1"); }, false],
+  [(it) => { it.api.markCleanStopped(); }, false],
+  [(it) => { it.gate.shutForGood(); }, true],
+]) {
+  const it = runScaffold();
+  it.gate.arm();
+  it.gate.shut();
+  assert.strictEqual(it.mayWrite(), false);
+  before(it);
+  it.api.recordTrap("wasm-oom-or-trap");
+  it.flushTimers();
+  assert.strictEqual(it.getReloadCount(), 0, String(before));
+  assert.strictEqual(it.storage.has("mr.crash_note"), noted, String(before));
+  assert.strictEqual(it.sessionStore.has("mr.crash_loop"), noted, String(before));
+}
+// A shut gate that refused nothing makes no difference: that is a crash.
+{
+  const { api, gate, storage, getReloadCount, flushTimers } = runScaffold();
+  gate.arm();
+  gate.shut();
+  api.recordTrap("wasm-oom-or-trap");
+  flushTimers();
+  assert.deepStrictEqual([storage.has("mr.crash_note"), getReloadCount()], [true, 0]);
 }
 
 // 2c. Nit 2 (repeated teardown skips redundant DOM/SW queries) & Nit 3 (throwing err.name getter)
@@ -2573,6 +2829,7 @@ async function checkBarReload() {
       run.byId("term").textContent = "what a room said";
       run.byId("avatars").textContent = "its pictures";
       run.sessionStore.set("mr.open_room", "a room's ID");
+      run.sessionStore.set("mr.load_again", "1");
       stop(run);
       assert.strictEqual(run.byId("term").textContent, "", about);
       assert.strictEqual(run.byId("avatars").textContent, "", about);
@@ -2587,6 +2844,7 @@ async function checkBarReload() {
       assert.strictEqual(run.getReloadCount(), 1, about);
       assert.strictEqual(run.sessionStore.get("mr.logged_out_elsewhere"), "1", about);
       assert.ok(!run.sessionStore.has("mr.open_room"), about);
+      assert.ok(!run.sessionStore.has("mr.load_again"), about);
       run.touch(null);
       assert.strictEqual(run.getReloadCount(), 1, about + ": once");
 
@@ -2677,7 +2935,7 @@ async function checkBarReload() {
   assert.strictEqual(JSON.stringify(answers), JSON.stringify([{ owns: false, ready: false, pending: false }]));
 }
 
-Promise.all([checkBarReload(), checkRegisterStop()]).catch((err) => { console.error(err); process.exit(1); });
+Promise.all([checkBarReload(), checkRegisterStop(), checkOrder()]).catch((err) => { console.error(err); process.exit(1); });
 
 // 7. "Copy unsent draft" copies the text the module left on the button (a property,
 //    never shown) and says "Copied"; where the browser refuses, or has no clipboard, it
@@ -2753,12 +3011,265 @@ Promise.all([checkBarReload(), checkRegisterStop()]).catch((err) => { console.er
         )
         self.assertEqual(res.returncode, 0, msg=f"stdout={res.stdout}\nstderr={res.stderr}")
 
+    def test_the_loader_and_the_module_say_the_same_of_a_refused_write(self) -> None:
+        page = (Path(post_build.__file__).resolve().parents[1] / "src/page.rs").read_text(encoding="utf-8")
+        said = re.search(r'const RELOAD_TO_CONTINUE: &str = "(.*?)";', page, re.S)
+        self.assertIsNotNone(said)
+        self.assertEqual(re.sub(r"\\\n\s*", "", said.group(1)), post_build.RELOAD_TO_CONTINUE_MSG)
+        self.assertIn(post_build.RELOAD_TO_CONTINUE_MSG, post_build.CRASH_STOPPED_MESSAGES)
+
+    def test_the_gate_before_the_stores_refuses_writes_only_while_it_is_shut(self) -> None:
+        """DB_GATE_JS in Node, on stand-ins for the browser's databases: nothing is wrapped
+        before `arm`, a shut gate refuses at once and lets reading through, writes under way
+        are undone, and after a refusal it does not open again."""
+        node = shutil.which("node")
+        self.assertIsNotNone(node, "node must be on PATH")
+        harness = r"""
+const assert = require("assert");
+const vm = require("vm");
+
+function page() {
+  class Target {
+    constructor() { this.on = new Map(); }
+    addEventListener(type, fn) {
+      if (!this.on.has(type)) this.on.set(type, []);
+      this.on.get(type).push(fn);
+    }
+    fire(type) {
+      let stopped = false;
+      const ev = { type, target: this, stopImmediatePropagation() { stopped = true; } };
+      for (const fn of this.on.get(type) || []) {
+        if (stopped) return;
+        fn(ev);
+      }
+    }
+  }
+  class Tx extends Target {
+    constructor(mode) { super(); this.mode = mode; this.aborted = 0; this.committing = false; }
+    abort() {
+      if (this.committing) throw new Error("InvalidStateError");
+      this.aborted += 1;
+    }
+  }
+  // What reached the browser, whichever of its functions it was.
+  const made = [];
+  class IDBDatabase {
+    transaction(stores, mode, options) {
+      const tx = new Tx(mode === undefined ? "readonly" : mode);
+      tx.asked = [this, stores, mode, options];
+      made.push(tx);
+      return tx;
+    }
+  }
+  class IDBFactory {
+    open(name, version) {
+      const request = new Target();
+      request.asked = [this, name, version];
+      request.transaction = null;
+      made.push(request);
+      return request;
+    }
+    deleteDatabase(name) {
+      const request = { asked: [this, name] };
+      made.push(request);
+      return request;
+    }
+  }
+  const window = {};
+  const ctx = { window, IDBDatabase, IDBFactory, DOMException, Reflect };
+  const plain = {
+    transaction: IDBDatabase.prototype.transaction,
+    open: IDBFactory.prototype.open,
+    deleteDatabase: IDBFactory.prototype.deleteDatabase,
+  };
+  vm.runInNewContext(process.env.GATE_JS, ctx);
+  return { gate: window.__mrDbGate, db: new IDBDatabase(), factory: new IDBFactory(), Tx, IDBDatabase, IDBFactory, plain, made };
+}
+const refusedWith = (fn) => assert.throws(fn, (err) => err.name === "AbortError");
+
+// Not armed (the demo, a page without the app): the browser's own functions, whatever is called.
+{
+  const { gate, db, IDBDatabase, IDBFactory, plain } = page();
+  assert.strictEqual(Object.isFrozen(gate), true);
+  gate.shutForNew();
+  gate.shut();
+  assert.strictEqual(IDBDatabase.prototype.transaction, plain.transaction);
+  assert.strictEqual(IDBFactory.prototype.open, plain.open);
+  assert.strictEqual(IDBFactory.prototype.deleteDatabase, plain.deleteDatabase);
+  assert.strictEqual(db.transaction("a", "readwrite").mode, "readwrite");
+  assert.strictEqual(gate.reopen(), true);
+  assert.strictEqual(gate.refused(), false);
+}
+// Armed and open: the calls go through as they were made. Armed again, it is wrapped once.
+{
+  const { gate, db, factory, IDBDatabase, IDBFactory, plain, made } = page();
+  const now = () => [IDBDatabase.prototype.transaction, IDBFactory.prototype.open, IDBFactory.prototype.deleteDatabase];
+  gate.arm();
+  const once = now();
+  assert.ok(once.every((fn, i) => fn !== [plain.transaction, plain.open, plain.deleteDatabase][i]));
+  gate.arm();
+  assert.ok(now().every((fn, i) => fn === once[i]));
+  const options = { durability: "relaxed" };
+  assert.deepStrictEqual(db.transaction(["a", "b"], "readwrite", options).asked, [db, ["a", "b"], "readwrite", options]);
+  assert.strictEqual(db.transaction("a").mode, "readonly");
+  assert.deepStrictEqual(factory.open("x", 3).asked, [factory, "x", 3]);
+  assert.deepStrictEqual(factory.deleteDatabase("x").asked, [factory, "x"]);
+  assert.strictEqual(made.length, 4);
+}
+// Shut and nothing asked for: it opens again, and writes go through.
+{
+  const { gate, db } = page();
+  gate.arm();
+  gate.shut();
+  assert.strictEqual(db.transaction("a").mode, "readonly");
+  assert.strictEqual(db.transaction("a", "readonly").mode, "readonly");
+  assert.strictEqual(gate.refused(), false);
+  assert.strictEqual(gate.reopen(), true);
+  assert.strictEqual(db.transaction("a", "readwrite").mode, "readwrite");
+}
+// Shut: a write, an open and a delete are refused at once, before the browser hears of them;
+// it stays shut, also after another freeze.
+for (const ask of [
+  ({ db }) => db.transaction("a", "readwrite"),
+  ({ factory }) => factory.open("x"),
+  ({ factory }) => factory.deleteDatabase("x"),
+]) for (const how of ["shut", "shutForNew"]) {
+  const it = page();
+  it.gate.arm();
+  ask(it);
+  assert.strictEqual(it.made.length, 1);
+  it.made.length = 0;
+  it.gate[how]();
+  refusedWith(() => ask(it));
+  assert.strictEqual(it.made.length, 0);
+  assert.strictEqual(it.gate.refused(), true);
+  assert.strictEqual(it.gate.reopen(), false);
+  it.gate.shut();
+  assert.strictEqual(it.gate.reopen(), false);
+  refusedWith(() => ask(it));
+}
+// A write under way is undone and counts as refused; one that ended before does not.
+{
+  const { gate, db } = page();
+  gate.arm();
+  const [done, undone, reading, under] = [
+    db.transaction("a", "readwrite"), db.transaction("a", "readwrite"),
+    db.transaction("a"), db.transaction("a", "readwrite"),
+  ];
+  done.fire("complete");
+  undone.fire("abort");
+  gate.shut();
+  assert.deepStrictEqual([done, undone, reading, under].map((tx) => tx.aborted), [0, 0, 0, 1]);
+  assert.strictEqual(gate.refused(), true);
+  assert.strictEqual(gate.reopen(), false);
+}
+// One the browser is finishing already is stored: nothing was refused.
+{
+  const { gate, db } = page();
+  gate.arm();
+  db.transaction("a", "readwrite").committing = true;
+  gate.shut();
+  assert.strictEqual(gate.refused(), false);
+  assert.strictEqual(gate.reopen(), true);
+}
+// Going into the back-forward cache: what is under way may finish, nothing new begins.
+{
+  const { gate, db } = page();
+  gate.arm();
+  const draft = db.transaction("a", "readwrite");
+  gate.shutForNew();
+  assert.strictEqual(draft.aborted, 0);
+  refusedWith(() => db.transaction("a", "readwrite"));
+}
+// An open that was asked for before is not let through to its upgrade then either.
+{
+  const { gate, factory, Tx } = page();
+  gate.arm();
+  const request = factory.open("x", 2);
+  let upgraded = 0;
+  request.addEventListener("upgradeneeded", () => { upgraded += 1; });
+  gate.shutForNew();
+  request.transaction = new Tx("versionchange");
+  request.fire("upgradeneeded");
+  assert.deepStrictEqual([request.transaction.aborted, upgraded], [1, 0]);
+  assert.deepStrictEqual([gate.refused(), gate.reopen()], [true, false]);
+}
+// An upgrade that comes up after it shut is undone, and the caller's own is not run; one
+// under way as it shuts is undone too.
+{
+  const { gate, factory, Tx } = page();
+  gate.arm();
+  const request = factory.open("x", 2);
+  let upgraded = 0;
+  request.addEventListener("upgradeneeded", () => { upgraded += 1; });
+  gate.shut();
+  assert.strictEqual(gate.refused(), false);
+  request.transaction = new Tx("versionchange");
+  request.fire("upgradeneeded");
+  assert.deepStrictEqual([request.transaction.aborted, upgraded], [1, 0]);
+  assert.strictEqual(gate.refused(), true);
+}
+{
+  const { gate, factory, Tx } = page();
+  gate.arm();
+  const request = factory.open("x", 2);
+  let upgraded = 0;
+  request.addEventListener("upgradeneeded", () => { upgraded += 1; });
+  request.transaction = new Tx("versionchange");
+  request.fire("upgradeneeded");
+  assert.deepStrictEqual([request.transaction.aborted, upgraded], [0, 1]);
+  gate.shut();
+  assert.strictEqual(request.transaction.aborted, 1);
+  assert.deepStrictEqual([gate.refused(), gate.reopen()], [true, false]);
+}
+// An upgrade the browser gives no transaction for has nothing to follow or undo; the
+// caller's own is not run behind a shut gate all the same.
+for (const [shutBefore, runs] of [[false, 1], [true, 0]]) {
+  const { gate, factory } = page();
+  gate.arm();
+  const request = factory.open("x", 2);
+  let upgraded = 0;
+  request.addEventListener("upgradeneeded", () => { upgraded += 1; });
+  if (shutBefore) gate.shut();
+  request.fire("upgradeneeded");
+  gate.shut();
+  assert.strictEqual(upgraded, runs);
+  assert.strictEqual(gate.refused(), false);
+}
+// Shut for good before it was armed (the page was stopped before its start): armed, it is shut.
+{
+  const { gate, db, made } = page();
+  gate.shutForGood();
+  gate.arm();
+  refusedWith(() => db.transaction("a", "readwrite"));
+  assert.strictEqual(made.length, 0);
+  assert.strictEqual(gate.reopen(), false);
+}
+// Shut for good: it opens no more, and what it refuses an ended page is of no account.
+{
+  const { gate, db } = page();
+  gate.arm();
+  const under = db.transaction("a", "readwrite");
+  gate.shutForGood();
+  assert.strictEqual(under.aborted, 1);
+  refusedWith(() => db.transaction("a", "readwrite"));
+  assert.strictEqual(gate.refused(), false);
+  assert.strictEqual(gate.reopen(), false);
+}
+"""
+        env = dict(os.environ, GATE_JS=post_build.DB_GATE_JS)
+        res = subprocess.run([node, "-e", harness], capture_output=True, text=True, env=env, check=False)
+        self.assertEqual(res.returncode, 0, msg=f"stdout={res.stdout}\nstderr={res.stderr}")
+
     def test_the_loader_starts_nothing_after_a_logout_in_another_tab(self) -> None:
         """The start a stopped page's own reload leads to: the overlay's words, no app."""
         node = shutil.which("node")
         self.assertIsNotNone(node, "node must be on PATH")
         shell = (Path(post_build.__file__).resolve().parents[1] / "src/shell.rs").read_text(encoding="utf-8")
         self.assertIn(f'const OPEN_ROOM_KEY: &str = "{post_build.OPEN_ROOM_STORAGE_KEY}";', shell)
+        self.assertIn(f'const LOAD_AGAIN_KEY: &str = "{post_build.LOAD_AGAIN_STORAGE_KEY}";', shell)
+        tab_lock = (Path(post_build.__file__).resolve().parents[1] / "src/tab_lock.rs").read_text(encoding="utf-8")
+        self.assertIn(f'const PEER_STORAGE_OWNER: &str = "{post_build.PEER_OWNER_STORAGE_KEY}";', tab_lock)
         wrapped = post_build.wrap_loader("globalThis.__started += 1;\n")
         harness = r"""
 const assert = require("assert");

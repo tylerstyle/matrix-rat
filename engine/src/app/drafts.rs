@@ -914,6 +914,34 @@ impl App {
         }
     }
 
+    /// Whether the store holds all that is written and not sent, as far as known: the open
+    /// conversation's draft as it was last handed to it, and none that it refused. Never
+    /// while the composer has something that is no draft (`draft_text` leaves it out): an
+    /// edit, an `/upload`, or a command above a saved draft that is kept aside. The browser
+    /// asks before it loads the page again by itself.
+    pub fn drafts_stored(&self) -> bool {
+        if !self.drafts.unsaved.is_empty() {
+            return false;
+        }
+        let written = self.composer.text();
+        if matches!(self.compose_mode, ComposeMode::Edit(_))
+            || crate::upload::command_argument(written).is_some()
+        {
+            return false;
+        }
+        let Some(scope) = self.draft_scope() else {
+            return written.trim().is_empty();
+        };
+        if self.drafts.aside.contains_key(&scope) && is_slash_command(written) {
+            return false;
+        }
+        let text = self.drafts.to_store(&scope, self.draft_text(&scope));
+        match self.drafts.stored.get(&scope) {
+            Some(stored) => *stored == text,
+            None => text.is_empty(),
+        }
+    }
+
     /// After a message was sent: its text is no draft any more. Unlike `save_draft`
     /// this also clears a stored draft the worker has not reported yet.
     pub(super) fn forget_sent_draft(&mut self) {
@@ -2610,6 +2638,99 @@ mod tests {
             room_id: room_id.to_owned(),
             thread: None,
         });
+    }
+
+    /// The browser's page loads again by itself only where its new start finds all that is
+    /// written: what was typed since the last save, a draft the store refused (also one of a
+    /// room left meanwhile), what an edit changed and the path of an `/upload` hold it back.
+    #[test]
+    fn what_is_written_counts_as_stored_only_once_the_store_has_all_of_it() {
+        let (mut app, _commands) = connected();
+        assert!(app.drafts_stored(), "nothing written");
+        type_text(&mut app, "abc");
+        assert!(!app.drafts_stored(), "typed, not saved yet");
+        app.save_idle_draft(Duration::ZERO);
+        assert!(app.drafts_stored());
+        refused(&mut app, "!a");
+        assert!(!app.drafts_stored(), "refused");
+        app.save_idle_draft(Duration::ZERO);
+        assert!(app.drafts_stored(), "written again");
+
+        app.perform(Action::OpenRoom(1));
+        assert!(app.drafts_stored());
+        refused(&mut app, "!a");
+        assert!(!app.drafts_stored(), "refused for the room left");
+        app.save_idle_draft(Duration::ZERO);
+        assert!(app.drafts_stored());
+
+        let (mut app, _commands) = connected();
+        app.perform(Action::EditLast);
+        assert!(matches!(app.compose_mode, ComposeMode::Edit(_)));
+        type_text(&mut app, " and more");
+        app.save_idle_draft(Duration::ZERO);
+        assert!(!app.drafts_stored(), "an edit is no draft");
+
+        let (mut app, _commands) = connected();
+        type_text(&mut app, "/upload photo");
+        app.save_idle_draft(Duration::ZERO);
+        assert!(!app.drafts_stored(), "neither is an upload's path");
+    }
+
+    /// What the composer has and the store never gets does not count as stored because a
+    /// saved draft happens to have the same words: an edit, an `/upload`, a command above a
+    /// draft that is kept aside.
+    #[test]
+    fn words_a_saved_draft_has_too_do_not_make_an_edit_or_a_command_stored() {
+        let (mut app, _commands) = connected();
+        type_text(&mut app, "hello world, see /upload photo and /me waves");
+        app.save_idle_draft(Duration::ZERO);
+        assert!(app.drafts_stored());
+        // The draft waits while the edit is open, and stays the stored one.
+        app.timeline.selected = Some(1);
+        app.perform(Action::Edit);
+        assert!(matches!(app.compose_mode, ComposeMode::Edit(_)));
+        for text in ["hello", ""] {
+            app.composer.set_text(text);
+            app.save_idle_draft(Duration::ZERO);
+            assert!(!app.drafts_stored(), "an edit: {text:?}");
+        }
+
+        // Begun before the rooms were there, a command has the saved draft wait beside it.
+        for command in ["/upload photo", "/me waves"] {
+            let mut app = App::demo();
+            let (handle, _commands) = MatrixHandle::for_test();
+            app.matrix = Some(handle);
+            app.rooms.clear();
+            app.screen = ratatui::layout::Rect::new(0, 0, 100, 30);
+            app.perform(Action::Focus(Pane::Composer));
+            type_text(&mut app, command);
+            app.on_matrix(MatrixEvent::Rooms(vec![listed("!a")]));
+            let draft = format!("a draft with {command} in it");
+            app.on_matrix(stored("!a", &draft));
+            app.save_idle_draft(Duration::ZERO);
+            assert_eq!(app.composer.text(), command);
+            let scope = app.draft_scope().unwrap();
+            assert_eq!(app.drafts.stored.get(&scope), Some(&draft));
+            assert!(!app.drafts_stored(), "{command}");
+        }
+
+        // A command with no draft beside it is stored as it is.
+        let (mut app, _commands) = connected();
+        type_text(&mut app, "/me waves");
+        app.save_idle_draft(Duration::ZERO);
+        assert!(app.drafts_stored());
+    }
+
+    /// What was sent and is not in the send queue yet is still its room's draft.
+    #[test]
+    fn a_message_on_its_way_to_the_send_queue_is_stored_as_the_draft_it_was() {
+        let (mut app, _commands) = connected();
+        type_text(&mut app, "important");
+        app.on_event(key(KeyCode::Enter));
+        assert!(app.composer.text().is_empty());
+        assert!(app.drafts_stored());
+        refused(&mut app, "!a");
+        assert!(!app.drafts_stored());
     }
 
     /// A draft the store refused while a send from its conversation is out (its text

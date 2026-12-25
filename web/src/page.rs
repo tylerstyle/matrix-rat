@@ -4,7 +4,7 @@
 
 use matrix_rat_engine::engine::crash::{self, CrashPart};
 use matrix_rat_engine::engine::{
-    ColorScheme, HeldEvents, MatrixEvent, NotificationPermission, PageColors, Platform,
+    ColorScheme, HeldEvents, MatrixEvent, NotificationPermission, PageColors, Platform, ReloadLoses,
 };
 
 /// The tab's title while the `window_title` setting is off (and before the app's first
@@ -35,6 +35,46 @@ pub const TAKEN_OVER: &str = "matrix-rat was opened in another tab or window; th
 /// Said by a frozen tab when it resumes after another tab took over the session (`H1`).
 pub const MOVED_TO_ANOTHER_TAB: &str =
     "This session moved to another tab; this page stopped. Reload to use it here.";
+/// Said by a page that was frozen in the middle of its work and still has the session, for
+/// the moment until it loads again: what it was about to store was refused, so it does not
+/// run on.
+pub const LOADING_AGAIN: &str = "The browser put this page to sleep in the middle of its \
+     work. Loading it again…";
+/// And where it does not load again by itself: it just did, more than once, or something
+/// would be lost ([`reload_to_continue`]).
+pub const RELOAD_TO_CONTINUE: &str = "The browser put this page to sleep in the middle of its \
+     work. Reload to continue.";
+
+/// [`RELOAD_TO_CONTINUE`], and what is to be done again after it, for what is lost then.
+pub fn reload_to_continue(loses: ReloadLoses) -> String {
+    let ReloadLoses {
+        files,
+        recovery_key,
+        message,
+        archive,
+    } = loses;
+    let again = [
+        (
+            files,
+            "Files or a recording that were not sent have to be added again.",
+        ),
+        (
+            recovery_key,
+            "If you did not save your new recovery key, make a new one: open Settings, then \
+             Key backup.",
+        ),
+        (
+            message,
+            "Then look in the chat whether your last message was sent.",
+        ),
+        (archive, "The room's archive has to be made again."),
+    ];
+    let said = again.into_iter().filter(|(lost, _)| *lost);
+    std::iter::once(RELOAD_TO_CONTINUE)
+        .chain(said.map(|(_, sentence)| sentence))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 pub const NOT_TAKEN_OVER: &str = "The session could not be taken over from the other tab \
      or window.";
 /// The browser has Web Locks, but a request failed: the page cannot tell that it is the
@@ -176,19 +216,59 @@ pub fn claim_first_panic(flag: &std::sync::atomic::AtomicBool) -> bool {
     !flag.swap(true, std::sync::atomic::Ordering::SeqCst)
 }
 
-/// Decides whether the Rust panic hook should record a new crash note and log line
-/// (symmetric first-note-wins across Rust and JS, Browser N4): returns `false` if either
-/// an earlier JS trap already marked `#overlay[data-crash-recorded="1"]` OR a Rust panic
-/// already claimed `flag`. Safe teardown and Web Lock release always run before this check.
-pub fn should_record_rust_panic(
+/// What the Rust panic hook does with a panic, once the safe teardown and the release of the
+/// Web Locks have run: those always do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanicReport {
+    /// The first crash of this page: a crash note, a count towards `mr.crash_loop`, a line.
+    Record,
+    /// A task left over in a page that had stopped as it should (the session went to another
+    /// tab, or the app was closed): one line, and nothing is recorded.
+    LeftOver,
+    /// The page was refused a write while it was frozen, and the SDK did not get over it:
+    /// no crash of the app's. The page loads again, as it does without a panic: one line,
+    /// and nothing is recorded.
+    LoadAgain,
+    /// Not the first one: nothing more is said.
+    Ignore,
+}
+
+/// Decides what is done with a panic (symmetric first-note-wins across Rust and JS, Browser
+/// N4): only the first of a page is told of, whichever way, and none after a JS trap that
+/// already marked `#overlay[data-crash-recorded="1"]`. `flag` is the latch of the first one,
+/// `refused` whether the gate before the stores refused the frozen page something.
+pub fn panic_report(
     flag: &std::sync::atomic::AtomicBool,
     already_recorded_in_dom: bool,
-) -> bool {
-    if already_recorded_in_dom {
-        flag.store(true, std::sync::atomic::Ordering::SeqCst);
-        return false;
+    ended_well: bool,
+    refused: bool,
+) -> PanicReport {
+    let first = claim_first_panic(flag);
+    if !first || already_recorded_in_dom {
+        PanicReport::Ignore
+    } else if ended_well {
+        PanicReport::LeftOver
+    } else if refused {
+        PanicReport::LoadAgain
+    } else {
+        PanicReport::Record
     }
-    claim_first_panic(flag)
+}
+
+/// The console's line for a panic at `file` and `line`, where the panic says where it was.
+pub fn panic_line(report: PanicReport, file: Option<&str>, line: Option<u32>) -> Option<String> {
+    let what = match report {
+        PanicReport::Record => "stopped by a panic",
+        PanicReport::LeftOver => "this page had stopped before; a task left over panicked",
+        PanicReport::LoadAgain => {
+            "a write was refused while the page was frozen, and a task panicked over it"
+        }
+        PanicReport::Ignore => return None,
+    };
+    Some(match (file, line) {
+        (Some(file), Some(line)) => format!("{what} at {}:{line}", place(file)),
+        _ => what.to_owned(),
+    })
 }
 
 /// Whether `#overlay-reset-cache` should be offered for a runtime crash (`L5`): only for
@@ -667,6 +747,8 @@ mod tests {
             TAKEOVER_CANCELLED,
             TAKEN_OVER,
             MOVED_TO_ANOTHER_TAB,
+            LOADING_AGAIN,
+            RELOAD_TO_CONTINUE,
             NOT_TAKEN_OVER,
             NO_LOCK,
             ONE_TAB,
@@ -677,6 +759,64 @@ mod tests {
                 assert!(!note.contains(detail), "{note}");
             }
         }
+    }
+
+    /// A page that does not load again by itself says what is to be done again after the
+    /// user's own Reload, for each thing the browser would ask about, and nothing where
+    /// nothing is lost.
+    #[test]
+    fn a_page_that_stays_stopped_says_what_is_to_be_done_again() {
+        let nothing = ReloadLoses::default();
+        assert_eq!(reload_to_continue(nothing), RELOAD_TO_CONTINUE);
+        let files = ReloadLoses {
+            files: true,
+            ..nothing
+        };
+        let recovery_key = ReloadLoses {
+            recovery_key: true,
+            ..nothing
+        };
+        let message = ReloadLoses {
+            message: true,
+            ..nothing
+        };
+        let archive = ReloadLoses {
+            archive: true,
+            ..nothing
+        };
+        for (loses, sentence) in [
+            (
+                files,
+                "Files or a recording that were not sent have to be added again.",
+            ),
+            (
+                recovery_key,
+                "If you did not save your new recovery key, make a new one: open Settings, \
+                 then Key backup.",
+            ),
+            (
+                message,
+                "Then look in the chat whether your last message was sent.",
+            ),
+            (archive, "The room's archive has to be made again."),
+        ] {
+            assert_eq!(
+                reload_to_continue(loses),
+                format!("{RELOAD_TO_CONTINUE} {sentence}")
+            );
+        }
+        // More than one: each, in this order.
+        let both = ReloadLoses {
+            files: true,
+            recovery_key: true,
+            ..nothing
+        };
+        assert_eq!(
+            reload_to_continue(both),
+            "The browser put this page to sleep in the middle of its work. Reload to continue. \
+             Files or a recording that were not sent have to be added again. If you did not \
+             save your new recovery key, make a new one: open Settings, then Key backup."
+        );
     }
 
     #[test]
@@ -1035,18 +1175,108 @@ mod tests {
     }
 
     #[test]
-    fn should_record_rust_panic_preserves_prior_js_trap_note_symmetrically() {
+    fn a_panic_is_recorded_only_if_neither_a_js_trap_nor_a_panic_was_before() {
         use std::sync::atomic::AtomicBool;
         // JS trap recorded first -> Rust panic must NOT overwrite note or claim recording.
         let panicked_after_js = AtomicBool::new(false);
-        assert!(!should_record_rust_panic(&panicked_after_js, true));
+        assert_eq!(
+            panic_report(&panicked_after_js, true, false, false),
+            PanicReport::Ignore
+        );
         // Even if the DOM attribute is later cleared, the latch stays closed for this run.
-        assert!(!should_record_rust_panic(&panicked_after_js, false));
+        assert_eq!(
+            panic_report(&panicked_after_js, false, false, false),
+            PanicReport::Ignore
+        );
 
         // Fresh run with no prior JS trap -> first Rust panic records, second does not.
         let fresh = AtomicBool::new(false);
-        assert!(should_record_rust_panic(&fresh, false));
-        assert!(!should_record_rust_panic(&fresh, false));
+        assert_eq!(
+            panic_report(&fresh, false, false, false),
+            PanicReport::Record
+        );
+        assert_eq!(
+            panic_report(&fresh, false, false, false),
+            PanicReport::Ignore
+        );
+    }
+
+    #[test]
+    fn a_task_left_over_in_a_page_that_ended_well_is_told_of_once_and_not_recorded() {
+        use std::sync::atomic::AtomicBool;
+        let left_over = AtomicBool::new(false);
+        assert_eq!(
+            panic_report(&left_over, false, true, false),
+            PanicReport::LeftOver
+        );
+        // What panics after it in the same page says nothing more.
+        assert_eq!(
+            panic_report(&left_over, false, true, false),
+            PanicReport::Ignore
+        );
+        assert_eq!(
+            panic_report(&left_over, false, false, false),
+            PanicReport::Ignore
+        );
+        // Nor does it after a crash that was recorded, by the page's script or by the hook.
+        assert_eq!(
+            panic_report(&AtomicBool::new(false), true, true, false),
+            PanicReport::Ignore
+        );
+        assert_eq!(
+            panic_report(&AtomicBool::new(true), false, true, false),
+            PanicReport::Ignore
+        );
+    }
+
+    #[test]
+    fn a_panic_over_a_refused_write_is_no_crash_unless_one_came_before() {
+        use std::sync::atomic::AtomicBool;
+        let panicked = AtomicBool::new(false);
+        assert_eq!(
+            panic_report(&panicked, false, false, true),
+            PanicReport::LoadAgain
+        );
+        assert_eq!(
+            panic_report(&panicked, false, false, true),
+            PanicReport::Ignore
+        );
+        // A crash that was recorded stays one, and a page that had ended loads nothing.
+        assert_eq!(
+            panic_report(&AtomicBool::new(false), true, false, true),
+            PanicReport::Ignore
+        );
+        assert_eq!(
+            panic_report(&AtomicBool::new(false), false, true, true),
+            PanicReport::LeftOver
+        );
+        assert_eq!(
+            panic_line(PanicReport::LoadAgain, Some("web/src/start.rs"), Some(7)).as_deref(),
+            Some(
+                "a write was refused while the page was frozen, and a task panicked over it at \
+                 web/src/start.rs:7"
+            )
+        );
+    }
+
+    #[test]
+    fn a_panic_without_a_place_still_says_what_happened() {
+        assert_eq!(
+            panic_line(PanicReport::LeftOver, None, None).as_deref(),
+            Some("this page had stopped before; a task left over panicked")
+        );
+        assert_eq!(
+            panic_line(PanicReport::Record, None, None).as_deref(),
+            Some("stopped by a panic")
+        );
+        assert_eq!(
+            panic_line(PanicReport::Record, Some("web/src/start.rs"), Some(7)).as_deref(),
+            Some("stopped by a panic at web/src/start.rs:7")
+        );
+        assert_eq!(
+            panic_line(PanicReport::Ignore, Some("web/src/start.rs"), Some(7)),
+            None
+        );
     }
 
     #[test]
