@@ -35,6 +35,12 @@ matrix-rat compiles to WebAssembly and runs directly in desktop and mobile brows
 
 ---
 
+## Typing on a computer
+
+- **Known limit: dead keys and input methods.** On a computer the app reads the keyboard itself, without a text field of the browser. So an accent typed with a dead key is lost (`´` then `e` gives `e`; on Windows it mostly works), and the Compose key, input methods such as those for Chinese, Japanese or Korean, and the system's emoji and dictation windows do not reach it. Letters with a key of their own (`ä`, `ß`, `€` with AltGr) and pasting work, as do phones and the terminal app.
+
+---
+
 ## On phones
 
 - **Native keyboard and selection:** Type with your phone's own keyboard (autocorrect, dictation, IME, tap-to-caret selection). The square `➤` Send button beside the message box sends without dismissing the keyboard.

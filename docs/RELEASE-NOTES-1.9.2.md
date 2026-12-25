@@ -78,6 +78,10 @@ type. No new features.
 
 ## Good to know
 
+- **Known, in every version so far:** the browser app on a computer loses accents typed with a dead key
+  (`´` then `e` gives "e"; on Windows it mostly works), and takes no input methods such as those for
+  Chinese or Japanese. Keys such as `ä`, `ß` or `€`, pasting, phones and the terminal app are not
+  affected. This is the first thing we work on next.
 - **Tests:** @UNIT@ unit tests, @SERVER@ tests against a real homeserver, all of them on Continuwuity and
   on Tuwunel, @BROWSER@ checks in a headless browser, 18 fuzz targets for 30 minutes each, and a round on
   an Android phone.
