@@ -26122,6 +26122,78 @@ if (sessionUrl && part("new-chat")) {
     return { id: el?.id ?? "", value: el?.value ?? null, name: el?.getAttribute?.("placeholder") ?? "" };
   })()`);
 
+  // Ten people are found, half of them in view: a swipe brings the others, and picks nobody.
+  // The answer to the search is made here, the tenth in it is `b`: ten accounts that can find
+  // each other are slow to make.
+  const people = async (page, b, openDirect) => {
+    const server = b.user_id.split(":").slice(1).join(":");
+    const results = Array.from({ length: 10 }, (_, n) => ({
+      user_id: n < 9 ? `@rat${n}:${server}` : b.user_id, display_name: `Rat ${n}`,
+    }));
+    const search = {
+      method: "Fetch.requestPaused",
+      predicate: (data) => data.sessionId === page.sessionId,
+      resolve: (params) => {
+        eventListeners.push(search);
+        page.cmd("Fetch.fulfillRequest", {
+          requestId: params.requestId,
+          responseCode: 200,
+          responseHeaders: [
+            { name: "Content-Type", value: "application/json" },
+            { name: "Access-Control-Allow-Origin", value: "*" },
+          ],
+          body: Buffer.from(JSON.stringify({ results, limited: true })).toString("base64"),
+        }).catch(() => {});
+      },
+    };
+    const seen = {};
+    // Whom the list shows, and the signs in it: the marks for more, the highlight.
+    const list = (t) => {
+      const rows = t.split("\n").filter((row) => /Rat \d/.test(row)).join("\n");
+      return [...rows.matchAll(/Rat (\d)|[▲▼›]/g)].map((m) => m[1] ?? m[0]).join("");
+    };
+    // From one name on the screen to `rows` rows above it (below it, if negative).
+    const swipe = async (name, rows, id) => {
+      const [at, g] = [await page.find(name), await page.geometry()];
+      if (!at) throw new Error(`${name} is not on the screen`);
+      await page.swipe(at[0], at[1], at[1] - rows * g.cellH, 10, id);
+    };
+    const inWindow = async (people) =>
+      (await page.waitFor((t) => list(t) === people, `the people ${people}`, 5000)) &&
+      (await field(page)).value === "rat";
+    eventListeners.push(search);
+    try {
+      await page.cmd("Fetch.enable", { patterns: [{ urlPattern: "*/user_directory/search*", requestStage: "Request" }] });
+      seen.window = await openDirect();
+      await page.cmd("Input.insertText", { text: "rat" });
+      seen.five = await inWindow("01234▼");
+      seen.more = (await page.text()).includes("More people match: type more");
+      await swipe("Rat 4", 8, 880);
+      seen.last = await inWindow("5▲6789");
+      await page.screenshot("new-chat-people.png");
+      await swipe("Rat 5", -8, 881);
+      seen.first = await inWindow("01234▼");
+      await swipe("Rat 4", 8, 882);
+      seen.lastAgain = await inWindow("5▲6789");
+      // (Not while the list still glides.)
+      await sleep(1500);
+      const at = await page.find("Rat 9");
+      if (at) await page.tap(at[0], at[1], 883);
+      seen.tenth = await page.waitFor((t) => t.includes("User info") && t.includes("@nc_b_"), "the tenth person's profile", 5000);
+      for (let i = 0; i < 3 && /User info|Start a direct chat/.test(await page.text()); i++) {
+        await page.key("Escape", "Escape", 27);
+        await sleep(500);
+      }
+      seen.closed = !/User info|Start a direct chat/.test(await page.text());
+    } finally {
+      await page.cmd("Fetch.disable").catch(() => {});
+      const at = eventListeners.indexOf(search);
+      if (at >= 0) eventListeners.splice(at, 1);
+    }
+    ok("new-chat: a swipe goes through the people found to the tenth, who is picked with a tap",
+      Object.values(seen).every(Boolean), JSON.stringify(seen));
+  };
+
   const talk = async (page, a, b) => {
     let touchId = 900;
     // The window that asks for a person's address.
@@ -26163,6 +26235,7 @@ if (sessionUrl && part("new-chat")) {
       await its.loginOnPhone(page, a);
       seen.synced = (await page.waitFor((t) => isSyncedScreen(t, true), "the new-chat login", 60000)) &&
         (await afterLogin(page, a.username));
+      await people(page, b, openDirect);
 
       eventListeners.push(createEntry);
       await page.cmd("Fetch.enable", { patterns: [{ urlPattern: "*/createRoom*", requestStage: "Request" }] });

@@ -723,6 +723,7 @@ fn kitty() -> bool {
 mod tests {
     use super::*;
     use crate::notify::tests::{TempDir, notice};
+    use crate::testbus::TestBus;
 
     #[test]
     fn our_own_icon_is_only_named_where_it_is_installed() {
@@ -817,53 +818,12 @@ mod tests {
         assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
     }
 
-    /// A message bus of its own for a test, with a stand-in for the desktop's
-    /// notification service on it. `None` where there is no `dbus-daemon` to run.
-    struct TestBus {
-        daemon: std::process::Child,
-        address: String,
-        _dir: TempDir,
-    }
-
-    impl Drop for TestBus {
-        fn drop(&mut self) {
-            let _ = self.daemon.kill();
-            let _ = self.daemon.wait();
-        }
-    }
-
     /// What the stand-in service was asked to show: its id for it, who asked (the
     /// connection's name on the bus) and the actions.
     type Shown = (u32, String, Vec<String>);
 
+    /// A bus with a stand-in for the desktop's notification service on it.
     impl TestBus {
-        fn start(name: &str) -> Option<Self> {
-            use std::io::BufRead;
-            let dir = TempDir::new(name);
-            let mut daemon = std::process::Command::new("dbus-daemon")
-                // Not `--session`: that could start the desktop's own services.
-                .arg(crate::testbus::config_arg())
-                .arg("--nofork")
-                .arg("--print-address")
-                .arg(format!(
-                    "--address=unix:path={}",
-                    dir.0.join("bus").display()
-                ))
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .ok()?;
-            let mut address = String::new();
-            let read = std::io::BufReader::new(daemon.stdout.take()?).read_line(&mut address);
-            let bus = Self {
-                daemon,
-                address: address.trim().to_owned(),
-                _dir: dir,
-            };
-            (read.is_ok() && !bus.address.is_empty()).then_some(bus)
-        }
-
         /// Starts the service with these capabilities. Gives its connection (to send
         /// signals as the service) and what it is asked to show.
         async fn serve(
@@ -1262,7 +1222,7 @@ mod tests {
         let mut clickable = Clickable::new(Some(bus.address.clone()));
         assert!(clickable.show(&clickable_notification(), None).await);
         asked.recv().await.unwrap();
-        let daemon = libc::pid_t::try_from(bus.daemon.id()).unwrap();
+        let daemon = bus.pid();
         // SAFETY: a plain system call, to the test's own bus daemon.
         unsafe { libc::kill(daemon, libc::SIGSTOP) };
         // More than the socket holds: the sending itself waits.

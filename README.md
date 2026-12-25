@@ -289,7 +289,7 @@ the new one is complete.
 | `Esc` | one step back at a time: closes the help or a popup, clears the room list's filter, goes back to the composer, gives up a reply or an edit, leaves a thread. In the composer with nothing left to cancel it closes the chat: no room is open (nothing in it counts as read, and its messages notify you like any other room's), your draft waits there, and the room list has the focus; `Enter` or a click opens a room again. Set `esc_closes_chat = false` (or switch off "Esc closes the chat" in the settings) to have `Esc` stop at the composer |
 | `Alt-U` | jump to the first unread message (the "new" line) |
 | `Ctrl-K` · `Ctrl-F` · `Ctrl-G` · `Ctrl-P` | find a room · find in this room · search all rooms · command palette |
-| `Ctrl-N` | join a room (search public rooms, or an address or a link), start a chat (search people by name or ID), create a room or a space (`info` or `Enter` for User info) |
+| `Ctrl-N` | join a room (search public rooms, or an address or a link), start a chat (search people by name or ID: ten at most, and `↑` `↓`, the wheel or a swipe go through them; a line below them says when the server has more), create a room or a space (`info` or `Enter` for User info) |
 | `F4` | room details, Room settings (join rule, guest access, room directory, history, encryption, picture, addresses, direct chat, permissions, upgrade), join requests, members (`Enter` on a member for User info) |
 | `Alt-S` | step through your spaces (header shows unread counts; or pick a space in `Ctrl-P`); right-click the header for the space's info and its rooms (see Spaces below) |
 | `Alt-O` · `Alt-D` | filter the room list to unread rooms · direct chats (`Esc` clears filters) |

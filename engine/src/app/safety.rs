@@ -259,14 +259,7 @@ impl super::App {
 
     fn prune_ignored_from_user_search(&mut self) {
         if let Some(Modal::New(popup)) = &mut self.modal {
-            popup
-                .user_results
-                .retain(|person| !self.ignored_users.contains(&person.user_id));
-            if let Some(selected) = popup.user_selected
-                && selected >= popup.user_results.len()
-            {
-                popup.user_selected = popup.user_results.len().checked_sub(1);
-            }
+            popup.drop_people_found(|user_id| self.ignored_users.contains(user_id));
         }
     }
 
@@ -350,7 +343,13 @@ impl super::App {
         self.check_person();
     }
 
-    pub(super) fn on_user_search_results(&mut self, generation: u64, mut results: Vec<UserMatch>) {
+    /// `more`: the server has more people who match than are in `results`.
+    pub(super) fn on_user_search_results(
+        &mut self,
+        generation: u64,
+        mut results: Vec<UserMatch>,
+        more: bool,
+    ) {
         let own = self.user_id.as_deref();
         let ignored = &self.ignored_users;
         let Some(Modal::New(popup)) = &mut self.modal else {
@@ -367,7 +366,10 @@ impl super::App {
         });
         popup.user_searching = false;
         popup.user_results = results;
+        popup.user_more = more;
         popup.user_selected = None;
+        popup.user_in_view = None;
+        popup.user_scroll = 0;
     }
 
     pub(super) fn pick_user_search(&mut self, index: usize) {
@@ -814,6 +816,7 @@ mod tests {
             MatrixEvent::UserSearchResults {
                 generation: 9,
                 results: vec![m.clone()],
+                more: true,
             },
         ];
         let confirms = [Confirm::Ignore(BOB.into()), Confirm::Unignore(BOB.into())];
@@ -901,6 +904,7 @@ mod tests {
                 display_name: Some("Stale".into()),
                 avatar: None,
             }],
+            more: false,
         });
         if let Some(Modal::New(popup)) = &app.modal {
             assert!(popup.user_results.is_empty());
@@ -932,6 +936,7 @@ mod tests {
                     avatar: None,
                 },
             ],
+            more: false,
         });
         app.on_event(key(KeyCode::Down));
         insta::assert_snapshot!("user_search_dropdown", screen(&mut app, &mut terminal));
@@ -969,6 +974,7 @@ mod tests {
                 display_name: Some("Carol".into()),
                 avatar: None,
             }],
+            more: false,
         });
         app.on_event(key(KeyCode::Down));
         app.on_event(key(KeyCode::Enter));
@@ -1051,6 +1057,7 @@ mod tests {
         app.on_matrix(MatrixEvent::UserSearchResults {
             generation: g,
             results: Vec::new(),
+            more: false,
         });
         if let Some(Modal::New(popup)) = &app.modal {
             assert!(popup.error.is_none());
@@ -1062,6 +1069,441 @@ mod tests {
             app.on_event(key(KeyCode::Backspace));
         }
         assert!(app.user_search_debounce.is_none());
+    }
+
+    /// Where the server has more people than the ten it was asked for, the windows that show
+    /// them say so in a line below, which is no person: the arrow keys and a click pass it.
+    /// Before, somebody not among the ten was just not there.
+    #[test]
+    fn the_people_found_say_when_the_server_has_more() {
+        const HINT: &str = "More people match: type more";
+        for (stage, shot) in [
+            (Stage::Direct, "user_search_more_direct"),
+            (Stage::Invite, "user_search_more_invite"),
+        ] {
+            let (mut app, mut terminal, mut commands) = connected();
+            app.on_matrix(MatrixEvent::IgnoredUsers(vec![BOB.into()]));
+            app.perform(Action::Manage(Click::Stage(stage)));
+            let answer = |app: &mut App, results: &[&str], more| {
+                app.on_user_search_input_changed();
+                app.on_matrix(MatrixEvent::UserSearchResults {
+                    generation: app.user_search_gen,
+                    results: results
+                        .iter()
+                        .map(|id| UserMatch {
+                            user_id: (*id).into(),
+                            display_name: None,
+                            avatar: None,
+                        })
+                        .collect(),
+                    more,
+                });
+            };
+            let popup = |app: &App| match &app.modal {
+                Some(Modal::New(popup)) => (popup.user_selected, popup.user.as_str().to_owned()),
+                _ => panic!("the window is gone"),
+            };
+            type_text(&mut app, "a");
+            answer(&mut app, &[CAROL, "@carl:example.org"], false);
+            assert!(!screen(&mut app, &mut terminal).contains(HINT), "{stage:?}");
+
+            answer(&mut app, &[CAROL, BOB, "@carl:example.org"], true);
+            insta::assert_snapshot!(shot, screen(&mut app, &mut terminal));
+            // Down stops on the last person.
+            for _ in 0..4 {
+                app.on_event(key(KeyCode::Down));
+            }
+            assert_eq!(popup(&app), (Some(1), "a".into()), "{stage:?}");
+            // A click on the line does nothing.
+            drain_cmds(&mut commands);
+            let (column, row) = find(&screen(&mut app, &mut terminal), HINT);
+            app.on_event(click(column, row));
+            assert_eq!(popup(&app), (Some(1), "a".into()), "{stage:?}");
+            assert!(drain_cmds(&mut commands).is_empty(), "{stage:?}");
+
+            // It goes by what the server said, not by who is left of the ten.
+            answer(&mut app, &[BOB], true);
+            let view = screen(&mut app, &mut terminal);
+            assert!(view.contains(HINT), "{stage:?}:\n{view}");
+            assert!(!view.contains("Searching…"), "{stage:?}:\n{view}");
+            // The next search says that it runs, and the line goes with the text.
+            app.on_event(key(KeyCode::Char('b')));
+            let view = screen(&mut app, &mut terminal);
+            assert!(view.contains("Searching…"), "{stage:?}:\n{view}");
+            assert!(!view.contains(HINT), "{stage:?}:\n{view}");
+            answer(&mut app, &[BOB], true);
+            for _ in 0..2 {
+                app.on_event(key(KeyCode::Backspace));
+            }
+            assert!(!screen(&mut app, &mut terminal).contains(HINT), "{stage:?}");
+        }
+    }
+
+    /// Five of the people found are in view at a time, fewer on a low screen. The wheel and a
+    /// swipe go through the others, and marks say on which side there are more; whom the keys
+    /// are on and what is in the field stay as they are. Before, only the arrow keys got to
+    /// the sixth person, and nothing said that there is one.
+    #[test]
+    fn the_wheel_and_a_swipe_go_through_the_people_found() {
+        let turn = |kind| {
+            InputEvent::Mouse(MouseEvent {
+                kind,
+                column: 20,
+                row: 6,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        let swipe = |lines| InputEvent::Scroll {
+            column: 20,
+            row: 6,
+            lines,
+        };
+        let id = |n: usize| format!("@p{n}:example.org");
+        let marks = |view: &str| (view.contains('▲'), view.contains('▼'));
+        for stage in [Stage::Direct, Stage::Invite] {
+            for (width, height) in [(100, 30), (41, 30), (36, 12), (41, 9)] {
+                let (mut app, _, mut commands) = connected();
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                app.perform(Action::Manage(Click::Stage(stage)));
+                type_text(&mut app, "p");
+                app.on_matrix(MatrixEvent::UserSearchResults {
+                    generation: app.user_search_gen,
+                    results: (0..10)
+                        .map(|n| UserMatch {
+                            user_id: id(n),
+                            display_name: None,
+                            avatar: None,
+                        })
+                        .collect(),
+                    more: true,
+                });
+                drain_cmds(&mut commands);
+                let popup = |app: &App| match &app.modal {
+                    Some(Modal::New(popup)) => {
+                        (popup.user_selected, popup.user.as_str().to_owned())
+                    }
+                    _ => panic!("the window is gone"),
+                };
+                // Who is in view: the first of them, and how many.
+                let shown = |view: &str| {
+                    let all: Vec<_> = (0..10).filter(|n| view.contains(&id(*n))).collect();
+                    assert!(all.windows(2).all(|two| two[0] + 1 == two[1]), "{view}");
+                    (*all.first().expect("somebody"), all.len())
+                };
+                let size = format!("{stage:?}, {width}x{height}");
+                let top = screen(&mut app, &mut terminal);
+                let (first, page) = shown(&top);
+                assert_eq!((first, marks(&top)), (0, (false, true)), "{size}:\n{top}");
+                if height == 30 {
+                    assert_eq!(page, 5, "{size}:\n{top}");
+                }
+
+                // One at a time, down to the tenth and up again; no further.
+                let ways = [
+                    (
+                        turn(MouseEventKind::ScrollDown),
+                        turn(MouseEventKind::ScrollUp),
+                    ),
+                    (swipe(1), swipe(-1)),
+                ];
+                for (down, up) in ways {
+                    for at in 1..=10 - page {
+                        app.on_event(down.clone());
+                        let view = screen(&mut app, &mut terminal);
+                        assert_eq!(shown(&view), (at, page), "{size}:\n{view}");
+                        assert_eq!(marks(&view), (true, at + page < 10), "{size}:\n{view}");
+                    }
+                    app.on_event(down);
+                    let end = screen(&mut app, &mut terminal);
+                    assert_eq!(shown(&end), (10 - page, page), "{size}:\n{end}");
+                    for _ in 0..10 {
+                        app.on_event(up.clone());
+                    }
+                    assert_eq!(screen(&mut app, &mut terminal), top, "{size}");
+                }
+                assert_eq!(popup(&app), (None, "p".into()), "{size}");
+
+                // With the first person highlighted: upwards they stay, and out of sight too.
+                app.on_event(key(KeyCode::Down));
+                let first = screen(&mut app, &mut terminal);
+                app.on_event(turn(MouseEventKind::ScrollUp));
+                app.on_event(swipe(-3));
+                assert_eq!(popup(&app), (Some(0), "p".into()), "{size}");
+                assert_eq!(screen(&mut app, &mut terminal), first, "{size}");
+                app.on_event(swipe(20));
+                let end = screen(&mut app, &mut terminal);
+                assert_eq!(shown(&end), (10 - page, page), "{size}:\n{end}");
+                assert_eq!(popup(&app), (Some(0), "p".into()), "{size}");
+                // The keys go on from there, in sight.
+                app.on_event(key(KeyCode::Down));
+                assert_eq!(popup(&app).0, Some(1), "{size}");
+                let view = screen(&mut app, &mut terminal);
+                assert!(view.contains(&id(1)), "{size}:\n{view}");
+                // So they do where they cannot go further.
+                app.on_event(key(KeyCode::Up));
+                app.on_event(key(KeyCode::Up));
+                app.on_event(key(KeyCode::Up));
+                assert_eq!(popup(&app).0, Some(9), "{size}");
+                screen(&mut app, &mut terminal);
+                app.on_event(swipe(-20));
+                app.on_event(key(KeyCode::Down));
+                assert_eq!(popup(&app).0, Some(9), "{size}");
+                let view = screen(&mut app, &mut terminal);
+                assert!(view.contains(&id(9)), "{size}:\n{view}");
+                assert!(drain_cmds(&mut commands).is_empty(), "{size}");
+
+                // A click is on whom it shows.
+                app.on_event(swipe(-20));
+                app.on_event(swipe(20));
+                let (column, row) = find(&screen(&mut app, &mut terminal), &id(9));
+                app.on_event(click(column, row));
+                let picked = match &app.modal {
+                    Some(Modal::UserInfo(popup)) => popup.user_id.clone(),
+                    Some(Modal::New(popup)) => popup.user.as_str().to_owned(),
+                    _ => panic!("{size}: the window is gone"),
+                };
+                assert_eq!(picked, id(9), "{size}");
+                let profile = matches!(app.modal, Some(Modal::UserInfo(_)));
+                assert_eq!(profile, stage == Stage::Direct, "{size}");
+            }
+        }
+    }
+
+    /// The highlighted person stays in view when the window gets lower, as it does when a
+    /// phone's keyboard comes up, and new people are shown from the first.
+    #[test]
+    fn the_highlighted_person_stays_in_view_in_a_lower_window() {
+        let (mut app, _, _commands) = connected();
+        let mut high = Terminal::new(TestBackend::new(41, 30)).unwrap();
+        let mut low = Terminal::new(TestBackend::new(41, 9)).unwrap();
+        app.perform(Action::Manage(Click::Stage(Stage::Direct)));
+        let answer = |app: &mut App| {
+            app.on_user_search_input_changed();
+            app.on_matrix(MatrixEvent::UserSearchResults {
+                generation: app.user_search_gen,
+                results: (0..10)
+                    .map(|n| UserMatch {
+                        user_id: format!("@p{n}:example.org"),
+                        display_name: Some(format!("Person {n}")),
+                        avatar: None,
+                    })
+                    .collect(),
+                more: true,
+            });
+        };
+        let highlighted = |view: &str| {
+            let row = view.lines().find(|line| line.contains('›'));
+            row.is_some_and(|row| row.contains("@p3:example.org"))
+        };
+        type_text(&mut app, "p");
+        answer(&mut app);
+        screen(&mut app, &mut high);
+        for _ in 0..4 {
+            app.on_event(key(KeyCode::Down));
+        }
+        let view = screen(&mut app, &mut high);
+        assert!(highlighted(&view), "{view}");
+        let view = screen(&mut app, &mut low);
+        assert!(highlighted(&view), "{view}");
+        insta::assert_snapshot!("user_search_scrolled_low", view);
+        let view = screen(&mut app, &mut high);
+        assert!(highlighted(&view), "{view}");
+        insta::assert_snapshot!("user_search_scrolled", view);
+
+        answer(&mut app);
+        let view = screen(&mut app, &mut high);
+        assert!(view.contains("@p0:") && !view.contains('▲'), "{view}");
+    }
+
+    /// `@p0:…` to `@p{count}:…` found for "p", in the window at `stage`.
+    fn with_people_found(
+        stage: Stage,
+        count: usize,
+    ) -> (App, Terminal<TestBackend>, UnboundedReceiver<MatrixCmd>) {
+        let (mut app, terminal, mut commands) = connected();
+        app.perform(Action::Manage(Click::Stage(stage)));
+        type_text(&mut app, "p");
+        app.on_matrix(MatrixEvent::UserSearchResults {
+            generation: app.user_search_gen,
+            results: (0..count)
+                .map(|n| UserMatch {
+                    user_id: format!("@p{n}:example.org"),
+                    display_name: None,
+                    avatar: None,
+                })
+                .collect(),
+            more: false,
+        });
+        drain_cmds(&mut commands);
+        (app, terminal, commands)
+    }
+
+    /// The ways to learn that somebody is ignored: the account's list (another session did
+    /// it), and the answer to what was asked for here.
+    fn ways_to_be_ignored(user_id: &str) -> [MatrixEvent; 2] {
+        [
+            MatrixEvent::IgnoredUsers(vec![user_id.to_owned()]),
+            MatrixEvent::IgnoreResult {
+                user_id: user_id.to_owned(),
+                ignored: true,
+                result: Ok(()),
+            },
+        ]
+    }
+
+    /// Who is highlighted on the screen.
+    fn highlighted_person(view: &str) -> Option<usize> {
+        let row = view.lines().find(|line| line.contains('›'))?;
+        (0..10).find(|n| row.contains(&format!("@p{n}:")))
+    }
+
+    /// Somebody found goes from the list as they are ignored: the highlight stays with its
+    /// person wherever their row is then, and Enter means them.
+    #[test]
+    fn the_highlight_stays_with_its_person_as_somebody_else_found_is_ignored() {
+        for stage in [Stage::Direct, Stage::Invite] {
+            for (gone, way) in [(0, 0), (0, 1), (3, 0), (3, 1)] {
+                let case = format!("{stage:?}, {gone} gone, way {way}");
+                let (mut app, mut terminal, mut commands) = with_people_found(stage, 4);
+                for _ in 0..3 {
+                    app.on_event(key(KeyCode::Down));
+                }
+                let view = screen(&mut app, &mut terminal);
+                assert_eq!(highlighted_person(&view), Some(2), "{case}\n{view}");
+
+                let [list, answer] = ways_to_be_ignored(&format!("@p{gone}:example.org"));
+                app.on_matrix(if way == 0 { list } else { answer });
+                let view = screen(&mut app, &mut terminal);
+                assert!(!view.contains(&format!("@p{gone}:")), "{case}\n{view}");
+                assert_eq!(highlighted_person(&view), Some(2), "{case}\n{view}");
+                app.on_event(key(KeyCode::Enter));
+                match &app.modal {
+                    Some(Modal::UserInfo(popup)) if stage == Stage::Direct => {
+                        assert_eq!(popup.user_id, "@p2:example.org", "{case}");
+                    }
+                    Some(Modal::New(popup)) if stage == Stage::Invite => {
+                        assert_eq!(popup.user.as_str(), "@p2:example.org", "{case}");
+                    }
+                    _ => panic!("{case}: Enter did not pick the highlighted person"),
+                }
+                drain_cmds(&mut commands);
+            }
+        }
+    }
+
+    /// The highlighted person goes from the list as they are ignored: nobody is highlighted
+    /// then, not whoever has their row, and Enter picks nobody.
+    #[test]
+    fn nobody_is_highlighted_after_the_highlighted_person_found_is_ignored() {
+        for stage in [Stage::Direct, Stage::Invite] {
+            for (gone, way) in [(1, 0), (1, 1), (3, 0), (3, 1)] {
+                let case = format!("{stage:?}, {gone} gone, way {way}");
+                let (mut app, mut terminal, mut commands) = with_people_found(stage, 4);
+                for _ in 0..=gone {
+                    app.on_event(key(KeyCode::Down));
+                }
+                let view = screen(&mut app, &mut terminal);
+                assert_eq!(highlighted_person(&view), Some(gone), "{case}\n{view}");
+
+                let [list, answer] = ways_to_be_ignored(&format!("@p{gone}:example.org"));
+                app.on_matrix(if way == 0 { list } else { answer });
+                let view = screen(&mut app, &mut terminal);
+                assert_eq!(highlighted_person(&view), None, "{case}\n{view}");
+                app.on_event(key(KeyCode::Enter));
+                let Some(Modal::New(popup)) = &app.modal else {
+                    panic!("{case}: Enter opened somebody");
+                };
+                assert_eq!(popup.user.as_str(), "p", "{case}");
+                let sent = drain_cmds(&mut commands);
+                assert!(
+                    !sent.iter().any(|cmd| matches!(cmd, MatrixCmd::Manage(_))),
+                    "{case}: {sent:?}"
+                );
+            }
+        }
+    }
+
+    /// Somebody goes who is above the people in view: those stay where they are, also with
+    /// the highlighted person scrolled away.
+    #[test]
+    fn the_people_in_view_stay_as_somebody_above_them_is_ignored() {
+        let (mut app, _, _commands) = with_people_found(Stage::Direct, 10);
+        let mut low = Terminal::new(TestBackend::new(41, 9)).unwrap();
+        let shown = |view: &str| -> Vec<usize> {
+            (0..10)
+                .filter(|n| view.contains(&format!("@p{n}:")))
+                .collect()
+        };
+        app.on_event(key(KeyCode::Down));
+        app.on_event(key(KeyCode::Down));
+        screen(&mut app, &mut low);
+        for _ in 0..2 {
+            app.on_event(InputEvent::Scroll {
+                column: 20,
+                row: 6,
+                lines: 2,
+            });
+        }
+        let before = shown(&screen(&mut app, &mut low));
+        assert!(!before.contains(&1), "{before:?}");
+        assert!(before.last().is_some_and(|last| *last < 9), "{before:?}");
+        app.on_matrix(MatrixEvent::IgnoredUsers(vec!["@p0:example.org".into()]));
+        assert_eq!(shown(&screen(&mut app, &mut low)), before);
+        let Some(Modal::New(popup)) = &app.modal else {
+            panic!("the window is gone");
+        };
+        assert_eq!(popup.user_selected, Some(0), "the second of before");
+    }
+
+    /// The marks take their columns only from the rows they stand on, and never read as a part
+    /// of an address.
+    #[test]
+    fn a_mark_for_more_people_stands_apart_from_a_long_address() {
+        for height in 6..=30 {
+            for highlighted in [false, true] {
+                let (mut app, _, _commands) = connected();
+                let mut terminal = Terminal::new(TestBackend::new(41, height)).unwrap();
+                app.perform(Action::Manage(Click::Stage(Stage::Direct)));
+                type_text(&mut app, "p");
+                app.on_matrix(MatrixEvent::UserSearchResults {
+                    generation: app.user_search_gen,
+                    results: (0..10)
+                        .map(|n| UserMatch {
+                            user_id: format!("@p{n}_who_has_a_long_name:example.org"),
+                            display_name: None,
+                            avatar: None,
+                        })
+                        .collect(),
+                    more: false,
+                });
+                screen(&mut app, &mut terminal);
+                for _ in 0..3 {
+                    if highlighted {
+                        app.on_event(key(KeyCode::Down));
+                    } else {
+                        app.on_event(InputEvent::Scroll {
+                            column: 20,
+                            row: 6,
+                            lines: 1,
+                        });
+                    }
+                }
+                let view = screen(&mut app, &mut terminal);
+                let rows: Vec<&str> = view.lines().filter(|row| row.contains("@p")).collect();
+                assert!(height < 10 || !rows.is_empty(), "{height}:\n{view}");
+                for row in rows {
+                    let marked = row.split(['▲', '▼']).next().unwrap_or_default();
+                    if marked != row {
+                        assert!(marked.ends_with(' '), "{height}:\n{view}");
+                    } else if !row.contains('›') {
+                        assert!(
+                            row.contains("@p") && row.contains("name:exa"),
+                            "{height}:\n{view}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1085,10 +1527,12 @@ mod tests {
                 avatar: None,
             });
             popup.user_searching = true;
+            popup.user_more = true;
         }
         app.reset_session();
         if let Some(Modal::New(popup)) = &app.modal {
             assert!(popup.user_results.is_empty());
+            assert!(!popup.user_more);
             assert!(!popup.user_searching);
         }
     }

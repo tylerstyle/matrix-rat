@@ -7839,7 +7839,8 @@ impl App {
             MatrixEvent::UserSearchResults {
                 generation,
                 results,
-            } => self.on_user_search_results(generation, results),
+                more,
+            } => self.on_user_search_results(generation, results, more),
             MatrixEvent::DirectoryResults(page) => self.on_directory_results(page),
             MatrixEvent::DirectoryError {
                 generation,
@@ -9486,6 +9487,12 @@ impl App {
             Some(Modal::New(ref popup)) if popup.stage == crate::manage::Stage::Browse
         ) {
             self.scroll_dir_browse(amount.delta(1).signum());
+            self.dirty = true;
+            return;
+        }
+        if let Some(Modal::New(popup)) = &mut self.modal {
+            // The other windows of this kind list nothing but the people found.
+            popup.scroll_user_search(amount.delta(1));
             self.dirty = true;
             return;
         }

@@ -1838,6 +1838,7 @@ mod tests {
                 display_name: Some("Bob".into()),
                 avatar: None,
             }],
+            more: false,
         });
         app.on_event(key(KeyCode::Down));
         click_on(&mut app, &mut terminal, " info ");

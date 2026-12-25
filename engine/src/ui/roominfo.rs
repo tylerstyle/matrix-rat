@@ -26,6 +26,9 @@ use crate::text::{sanitize_line, truncate, width, wrap, wrap_at_spaces};
 use crate::theme::{Role, Theme};
 
 const USER_SEARCH_MAX_ROWS: usize = 5;
+/// Under the people found, where the server has more of them. With its indent it fits
+/// the window on a phone of 36 columns.
+const MORE_PEOPLE: &str = "More people match: type more";
 /// The width of `[x] `, under whose label the line about the switch starts.
 const SHARE_INDENT: usize = 4;
 
@@ -446,14 +449,16 @@ fn starting_chat(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPop
 }
 
 fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
+    let people_before = std::mem::take(&mut form.user_page);
     if form.takes_message() {
         return starting_chat(frame, app, area, form);
     }
     let show_search = matches!(form.stage, Stage::Direct | Stage::Invite)
         && form.busy.is_none()
-        && (!form.user_results.is_empty() || form.user_searching);
+        && (!form.user_results.is_empty() || form.user_searching || form.user_more);
     let list_rows = if show_search {
-        form.user_results.len().clamp(1, USER_SEARCH_MAX_ROWS) as u16
+        let people = form.user_results.len().min(USER_SEARCH_MAX_ROWS);
+        (people + usize::from(form.user_more)).max(1) as u16
     } else {
         0
     };
@@ -636,15 +641,9 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
             .add(value_rect, HitId::Input(InputTarget::NewField(0)));
     }
     if show_search && shown_list_rows > 0 {
-        user_search_rows(
-            frame,
-            app,
-            &theme,
-            inner,
-            input_y + 1,
-            usize::from(shown_list_rows),
-            form,
-        );
+        let rows = Rect::new(inner.x, inner.y + input_y + 1, inner.width, shown_list_rows)
+            .intersection(inner);
+        user_search_rows(frame, app, &theme, rows, people_before, form);
     }
     if kept {
         let at = row(inner, past_y);
@@ -1305,20 +1304,24 @@ fn preview(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
     }
 }
 
+/// The people found, below the field: as many as there is room for, with the highlighted one
+/// among them, until the wheel or a swipe goes on through them. `page_before`: how many the
+/// last draw had room for.
 fn user_search_rows(
     frame: &mut Frame,
     app: &mut App,
     theme: &Theme,
-    inner: Rect,
-    start_row: u16,
-    max_rows: usize,
-    form: &NewPopup,
+    rows: Rect,
+    page_before: usize,
+    form: &mut NewPopup,
 ) {
+    let max_rows = usize::from(rows.height);
     if max_rows == 0 {
         return;
     }
-    if form.user_results.is_empty() {
-        let r = row(inner, start_row);
+    let found = form.user_results.len();
+    if found == 0 && form.user_searching {
+        let r = row(rows, 0);
         if r.width > 0 {
             frame.render_widget(
                 Line::from(Span::styled("  Searching…", theme.style(Role::Muted))),
@@ -1327,15 +1330,30 @@ fn user_search_rows(
         }
         return;
     }
-    let visible = max_rows
+    // On a low screen two of the people come before the hint, and it before the others: the
+    // marks say that there are these, and nothing else says that the server has more.
+    let hint = form.user_more && max_rows > found.min(2);
+    let visible = (max_rows - usize::from(hint))
         .min(USER_SEARCH_MAX_ROWS)
-        .min(form.user_results.len());
-    let start = match form.user_selected {
-        Some(sel) if sel < form.user_results.len() && sel >= visible => {
-            (sel + 1 - visible).min(form.user_results.len().saturating_sub(visible))
-        }
-        _ => 0,
-    };
+        .min(found);
+    if hint {
+        let line = Line::from(Span::styled(
+            format!("  {MORE_PEOPLE}"),
+            theme.style(Role::Muted),
+        ));
+        let at = row(rows, visible as u16);
+        crate::ui::draw_line(frame.buffer_mut(), at, &line);
+    }
+    if let Some(selected) = form.user_selected
+        && (form.user_in_view != form.user_selected || page_before != visible)
+    {
+        form.user_scroll =
+            scroll::to_show(form.user_scroll, selected..selected + 1, visible, found);
+    }
+    form.user_in_view = form.user_selected;
+    form.user_page = visible;
+    let start = form.user_scroll.min(found - visible);
+    form.user_scroll = start;
     for (offset, (i, person)) in form
         .user_results
         .iter()
@@ -1344,10 +1362,21 @@ fn user_search_rows(
         .take(visible)
         .enumerate()
     {
-        let r = row(inner, start_row + offset as u16);
-        if r.width == 0 {
+        let whole = row(rows, offset as u16);
+        if whole.width == 0 {
             continue;
         }
+        // At the end of the first and the last row: that there are more. (On a single row both.)
+        let above = offset == 0 && start > 0;
+        let below = offset + 1 == visible && start + visible < found;
+        let marks = match (above, below) {
+            (true, true) => "▲▼",
+            (true, false) => "▲",
+            (false, true) => "▼",
+            (false, false) => "",
+        };
+        let marks_w = width(marks) as u16;
+        let r = Rect::new(whole.x, whole.y, whole.width.saturating_sub(marks_w), 1);
         let selected = form.user_selected == Some(i);
         let marker = if selected { "› " } else { "  " };
         let clean_name = person
@@ -1365,7 +1394,13 @@ fn user_search_rows(
             used += 3;
         }
         let show_info = selected && (r.width as usize) > used + 12;
-        let info_w: usize = if show_info { 7 } else { 0 };
+        // With the blank before it; before the marks alone there is one as well, or they would
+        // read as a part of the address.
+        let info_w = if show_info {
+            7
+        } else {
+            usize::from(!marks.is_empty())
+        };
         let avail = (r.width as usize).saturating_sub(used + info_w);
         let text_style = if selected {
             theme.style(Role::TitleFocused)
@@ -1389,7 +1424,11 @@ fn user_search_rows(
             }
         }
         crate::ui::draw_line(frame.buffer_mut(), r, &Line::from(spans));
-        app.hits.add(r, HitId::UserSearchRow(i));
+        app.hits.add(whole, HitId::UserSearchRow(i));
+        frame.render_widget(
+            Line::from(Span::styled(marks, theme.style(Role::Muted))),
+            Rect::new(whole.right().saturating_sub(marks_w), whole.y, marks_w, 1),
+        );
         if show_info {
             let info_rect = Rect::new(r.right().saturating_sub(6), r.y, 6, 1);
             frame.render_widget(
