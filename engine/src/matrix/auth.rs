@@ -371,7 +371,7 @@ pub(crate) fn homeserver_syntax_error(raw: &str) -> Option<&'static str> {
         }
         return None;
     }
-    if matrix_sdk::ruma::ServerName::parse(s).is_err() {
+    if matrix_sdk::sanitize_server_name(s).is_err() {
         return Some("That does not look like a homeserver address (for example, matrix.org).");
     }
     None
@@ -403,7 +403,9 @@ mod tests {
         for ok in [
             "",
             "matrix.org",
+            "matrix.org/",
             "example.org:8448",
+            "example.org:8448/",
             "localhost:6167",
             "127.0.0.1:6167",
             "[::1]:8448",

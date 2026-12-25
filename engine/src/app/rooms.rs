@@ -2723,8 +2723,9 @@ impl App {
             None => format!("{user_id}: {text}"),
         });
         // The next request to join can be accepted before the answer about this one is in.
+        // Put the outcome first so narrow status lines keep it visible beside a long user ID.
         let done = if accepted {
-            format!("{user_id}: {done}")
+            format!("{done} · {user_id}")
         } else {
             done.to_owned()
         };
@@ -2747,7 +2748,7 @@ impl App {
                         None
                     };
                     let shown = match without {
-                        Some(text) if accepted => format!("{user_id}: {text}"),
+                        Some(text) if accepted => format!("{text} · {user_id}"),
                         Some(text) => text.to_owned(),
                         None => done,
                     };
@@ -5949,7 +5950,7 @@ mod tests {
     /// A note is gone after a moment, and this cannot be taken back.
     #[test]
     fn an_identity_that_changed_while_the_past_was_shared_is_told_until_it_was_read() {
-        let said = "Invited · past shared, identity changed";
+        let said = "Invitation sent · past messages shared, but their identity changed";
         let (mut app, mut terminal, mut commands) = connected();
         inviting(&mut app, &mut commands, PastMessages::Shareable);
         type_text(&mut app, ERIN);
@@ -5961,7 +5962,7 @@ mod tests {
             other => panic!("nothing is told: {other:?}"),
         };
         assert!(told(&app).starts_with(&hers), "{}", told(&app));
-        find(&screen(&mut app, &mut terminal), "Invited");
+        find(&screen(&mut app, &mut terminal), "Invitation sent");
         // The key was meant for the window before it.
         for meant in [KeyCode::Esc, KeyCode::Enter, KeyCode::Char(' ')] {
             app.on_event(key(meant));
@@ -6012,7 +6013,7 @@ mod tests {
         assert_eq!(
             told(&app),
             format!(
-                "{CAROL} · Rats: Accepted · past shared, identity changed: ask if they reset it"
+                "{CAROL} · Rats: Join request accepted · past messages shared, but their identity changed meanwhile: ask them whether they reset it"
             )
         );
     }
@@ -6033,7 +6034,7 @@ mod tests {
         }
         app.on_tick();
         assert!(matches!(app.modal, Some(Modal::RoomInfo(_))));
-        assert!(toast(&app).starts_with(&format!("{ERIN} · Rats: Invited")));
+        assert!(toast(&app).starts_with(&format!("{ERIN} · Rats: Invitation sent")));
         app.on_event(key(KeyCode::Esc));
         hands_off(&mut app);
         app.on_tick();
@@ -6192,7 +6193,10 @@ mod tests {
         let request = new_popup(&app).request.unwrap();
         accepted_as(&mut app, request, Ok(PastShared::No));
         assert!(app.modal.is_none());
-        assert_eq!(toast(&app), format!("{CAROL}: Accepted · no past messages"));
+        assert_eq!(
+            toast(&app),
+            format!("Accepted · no past messages · {CAROL}")
+        );
         // Somebody else in the field did not ask for anything: that is an invitation.
         accepting_carol(&mut app, &mut commands);
         accepted(&mut app, Err(doubtful(another_identity())));
@@ -6522,7 +6526,7 @@ mod tests {
         type_text(&mut app, ERIN);
         app.on_event(key(KeyCode::Enter));
         invited(&mut app, ERIN, Ok(PastShared::No));
-        assert_eq!(toast(&app), "Invited · past not shared");
+        assert_eq!(toast(&app), "Invited · past messages not shared");
     }
 
     /// The room info with Carol's request to join, accepted.
@@ -6593,7 +6597,7 @@ mod tests {
             accepted(&mut app, Ok(shared));
             assert!(info(&app).pending.is_none());
             // The next one can be accepted before the answer about this one is in.
-            assert_eq!(toast(&app), format!("{CAROL}: {said}"));
+            assert_eq!(toast(&app), format!("{said} · {CAROL}"));
             find(&screen(&mut app, &mut terminal), said);
         }
     }

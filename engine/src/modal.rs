@@ -37,6 +37,9 @@ pub struct LoginForm {
     /// A progress message while a login is running; input is locked meanwhile.
     pub busy: Option<String>,
     pub error: Option<String>,
+    /// Whether `error` came from a login/restore/logout attempt (cleared on edit),
+    /// rather than from why login is needed or why the profile is blocked.
+    pub error_from_attempt: bool,
     /// Non-error informational notice shown when entering re-authenticate mode.
     pub note: Option<String>,
     /// Shown during a browser login, in case the browser did not open by itself.
@@ -69,6 +72,7 @@ impl Default for LoginForm {
             focus: 0,
             busy: None,
             error: None,
+            error_from_attempt: false,
             note: None,
             browser_url: None,
             code: None,
@@ -148,12 +152,32 @@ impl LoginForm {
     /// What the form says when Esc came too late ([`Self::too_late_to_stop`]).
     const TOO_LATE: &str = "This login cannot be stopped any more; it is over in a moment.";
 
+    /// Records an error produced by an explicit attempt (cleared once the user edits a field).
+    pub fn set_attempt_error(&mut self, error: String) {
+        self.error = Some(error);
+        self.error_from_attempt = true;
+    }
+
+    /// Clears any displayed error and its attempt flag.
+    pub fn clear_error(&mut self) {
+        self.error = None;
+        self.error_from_attempt = false;
+    }
+
+    /// Clears the displayed error only when it came from a previous attempt, preserving
+    /// `NeedLogin` and `blocked` explanations while the user types.
+    pub fn clear_attempt_error(&mut self) {
+        if self.error_from_attempt {
+            self.clear_error();
+        }
+    }
+
     /// The login the user stopped had begun to be saved, or failed and is being logged out
     /// again, and is finished (the form is under way again: Esc had given it back).
     pub fn stopped_too_late(&mut self) {
         self.code = None;
         self.browser_url = None;
-        self.error = None;
+        self.clear_error();
         self.logout_offered = false;
         self.busy = Some(Self::TOO_LATE.to_owned());
     }
@@ -195,6 +219,7 @@ impl LoginForm {
             focus,
             busy: None,
             error: None,
+            error_from_attempt: false,
             note: Some(note),
             browser_url: None,
             code: None,
@@ -247,7 +272,7 @@ impl LoginForm {
 
     /// Shows the login by a code in place of the form.
     pub fn show_code(&mut self, login: QrLogin) {
-        self.error = None;
+        self.clear_error();
         self.browser_url = None;
         self.logout_offered = false;
         self.busy = Some(Self::BY_CODE.to_owned());
@@ -2092,7 +2117,7 @@ impl Setting {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct SettingsMenu {
     /// Index into `Setting::ALL`.
     pub selected: usize,
@@ -2117,6 +2142,27 @@ pub struct SettingsMenu {
     pub scroll: usize,
     /// Whether the next draw should scroll the selected setting into view.
     pub reveal: bool,
+    /// Whether the selected setting was on screen in the last draw (defaults to `true`
+    /// so non-drawing tests act on the selected setting immediately).
+    pub selected_visible: bool,
+}
+
+impl Default for SettingsMenu {
+    fn default() -> Self {
+        Self {
+            selected: 0,
+            confirm_logout: false,
+            logout_asked: None,
+            logout_caught: false,
+            editing: None,
+            show_theme_pair: false,
+            platform: crate::platform::Platform::default(),
+            drawn: None,
+            scroll: 0,
+            reveal: false,
+            selected_visible: true,
+        }
+    }
 }
 
 impl SettingsMenu {

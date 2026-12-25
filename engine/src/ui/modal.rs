@@ -971,6 +971,9 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
         drawn.asked = drawn.row_of(selected_first);
     }
     let visible = visible.saturating_sub(usize::from(blank));
+    menu.selected_visible = visible > 0
+        && selected_first >= scroll
+        && (selected_last < scroll + visible || selected_first == scroll);
     let listed = blank + visible.min(lines.len().saturating_sub(scroll)) as u16;
     // (Pressed at the lower edge, the row may have its label in sight and not the lines
     // below it.)

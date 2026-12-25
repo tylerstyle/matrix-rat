@@ -474,18 +474,18 @@ pub fn invited_text(accepted: bool, past: crate::matrix::PastShared) -> &'static
         (false, PastShared::NoVerifiedDevice) => {
             "Invited · no past messages: they have no verified device"
         }
-        (false, PastShared::Unsure) => "Invited · past shared if verified",
+        (false, PastShared::Unsure) => "Invited · past shared if they have a verified device",
         (false, PastShared::Changed) => {
-            "Invited · past shared, identity changed: ask if they reset it"
+            "Invitation sent · past messages shared, but their identity changed meanwhile: ask them whether they reset it"
         }
         (false, PastShared::No) => "Invitation sent",
         (true, PastShared::Given) => "Accepted · past messages shared",
         (true, PastShared::NoVerifiedDevice) => {
             "Accepted · no past messages: they have no verified device"
         }
-        (true, PastShared::Unsure) => "Accepted · past shared if verified",
+        (true, PastShared::Unsure) => "Accepted · past shared if they have a verified device",
         (true, PastShared::Changed) => {
-            "Accepted · past shared, identity changed: ask if they reset it"
+            "Join request accepted · past messages shared, but their identity changed meanwhile: ask them whether they reset it"
         }
         (true, PastShared::No) => "Join request accepted",
     }
@@ -496,9 +496,9 @@ pub fn invited_text(accepted: bool, past: crate::matrix::PastShared) -> &'static
 /// open, otherwise because the switch had gone off by itself and stayed off.
 pub fn invited_without_text(accepted: bool, not_shared: bool) -> &'static str {
     match (accepted, not_shared) {
-        (false, true) => "Invited · past not shared",
+        (false, true) => "Invited · past messages not shared",
         (false, false) => "Invited · no past messages",
-        (true, true) => "Accepted · past not shared",
+        (true, true) => "Accepted · past messages not shared",
         (true, false) => "Accepted · no past messages",
     }
 }

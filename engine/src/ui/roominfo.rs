@@ -1743,22 +1743,28 @@ pub(crate) fn format_retention(retention: RoomRetention) -> Option<String> {
     }
 }
 
-fn info_height(app: &App, frame: &Frame, area: Rect, min: u16, max: u16) -> u16 {
-    let status_h = if area.bottom() == frame.area().bottom() {
-        super::status::height(app, area.width, area.height)
-    } else {
-        0
-    };
-    let reserved = status_h.max(1) * 2;
-    let ceiling = area.height.saturating_sub(status_h).max(min);
-    area.height
-        .saturating_sub(reserved)
-        .clamp(min, max)
-        .min(ceiling)
+fn info_rect(app: &App, frame: &Frame, area: Rect, width: u16, min: u16, max: u16) -> Option<Rect> {
+    let mut rect = centered(area, width, area.height.saturating_sub(2).clamp(min, max))?;
+    if area.bottom() == frame.area().bottom() {
+        let status_h = super::status::height(app, area.width, area.height);
+        let max_bottom = area.bottom().saturating_sub(status_h);
+        if status_h > 1 && rect.bottom() > max_bottom {
+            let trimmed = max_bottom.saturating_sub(rect.y);
+            if trimmed >= 5 {
+                rect.height = trimmed;
+            }
+        }
+    }
+    Some(rect)
+}
+
+fn bounded_knock_reason(raw: Option<&str>) -> Option<String> {
+    raw.map(|r| truncate(sanitize_line(r).trim(), crate::model::Deletion::REASON_MAX))
+        .filter(|r| !r.is_empty())
 }
 
 pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPopup) {
-    let Some(rect) = centered(area, 74, info_height(app, frame, area, 5, 40)) else {
+    let Some(rect) = info_rect(app, frame, area, 74, 5, 40) else {
         return;
     };
     let rows = info.rows();
@@ -1956,17 +1962,17 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
             let buttons_w = buttons_width(&buttons);
             let inline_buttons = !buttons.is_empty() && buttons_w + 12 <= row_room;
             let inline_buttons_w = if inline_buttons { buttons_w } else { 0 };
-            if let Some(reason) = req
-                .reason
-                .as_deref()
-                .map(sanitize_line)
-                .filter(|r| !r.is_empty())
-            {
+            if let Some(reason) = bounded_knock_reason(req.reason.as_deref()) {
                 let clean_id = sanitize_line(&req.user_id);
                 let fits_inline =
                     knock_id_and_reason(&clean_id, Some(&reason), row_room, inline_buttons_w).2;
                 if !fits_inline {
-                    for line in wrap(&reason, row_room.max(1)) {
+                    let lines = if index == info.selected {
+                        wrap(&reason, row_room.max(1))
+                    } else {
+                        wrap_hint_with_more(&reason, row_room.max(1), "", 2)
+                    };
+                    for line in lines {
                         entries.push(Entry::KnockReason(Line::from(vec![
                             Span::raw("  "),
                             Span::styled(line, theme.style(Role::Text)),
@@ -2030,7 +2036,7 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
     });
     // The row that asks stays where it was. A question is only open while it can be read:
     // where it cannot, the second press must not count.
-    let asked = confirm_prompt(info).and_then(|prompt| {
+    let asked = confirm_prompt(info, app.key_bar).and_then(|prompt| {
         let line = selected_line.unwrap_or(info.scroll);
         let span = selected_line.map_or(1, |start| (selected_end - start + 1) as u16);
         let stay = Drawn::stay(info.drawn, inner, Some(line));
@@ -2368,7 +2374,7 @@ fn wrap_hint_with_more(text: &str, room: usize, more: &str, max_rows: usize) -> 
 
 /// The question that is open, if any. The keys come first, up to the `·`: a narrow
 /// window may cut the explanation, never them (see `confirm_keys`).
-pub(super) fn confirm_prompt(info: &InfoPopup) -> Option<String> {
+pub(super) fn confirm_prompt(info: &InfoPopup, touch: bool) -> Option<String> {
     let name = |user_id: &String| {
         info.details
             .iter()
@@ -2391,7 +2397,8 @@ pub(super) fn confirm_prompt(info: &InfoPopup) -> Option<String> {
             name(user_id)
         ),
         Confirm::DeclineKnock(user_id) => format!(
-            "Del again to decline, Esc to keep · {} will not be invited",
+            "{} again to decline, Esc to keep · {} will not be invited",
+            if touch { "Tap" } else { "Del" },
             name(user_id)
         ),
         Confirm::Unban(user_id) => format!(
@@ -2435,7 +2442,7 @@ fn status_text(
     touch: bool,
 ) -> (String, Role) {
     // First, always: a question that can be answered must be the thing on screen.
-    if let Some(prompt) = confirm_prompt(info) {
+    if let Some(prompt) = confirm_prompt(info, touch) {
         return (crate::text::sanitize_line(&prompt), Role::Error);
     }
     if let Some(busy) = info.busy {
@@ -3456,7 +3463,7 @@ fn knock_row(
     let clean_name = sanitize_line(&req.name);
     let clean_id = sanitize_line(&req.user_id);
     let name = format!("{} ", fit(&clean_name, name_width.saturating_sub(1)));
-    let clean_reason = req.reason.as_deref().map(sanitize_line);
+    let clean_reason = bounded_knock_reason(req.reason.as_deref());
     let (id_part, reason_part, _) =
         knock_id_and_reason(&clean_id, clean_reason.as_deref(), room, buttons_w);
     let used = 2 + width(&name) + width(&id_part) + width(&reason_part);
@@ -4770,8 +4777,7 @@ fn draw_addresses_subview(
     error: Option<&str>,
     notice: Option<&str>,
 ) {
-    let height = info_height(app, frame, area, 12, 24);
-    let Some(rect) = centered(area, 74, height) else {
+    let Some(rect) = info_rect(app, frame, area, 74, 12, 24) else {
         *confirm_delete = None;
         return;
     };
@@ -7350,15 +7356,32 @@ mod tests {
         let mut info = InfoPopup::new(&room.id, &room.name, room.kind);
         info.details = Some(full_settings_details());
         app.modal = Some(Modal::RoomInfo(Box::new(info)));
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let row0_before = app.hits.rect_of(hit(Click::Row(0))).expect("row 0 before");
+        let overlay_before = app.hits.rect_of(HitId::Overlay).expect("overlay before");
+
         app.show_toast(
             "Warning: a long waiting notice that wraps onto two lines at eighty columns so both \
              rows must stay visible beneath room info.",
         );
-        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         terminal
             .draw(|frame| crate::ui::draw(frame, &mut app))
             .unwrap();
         let overlay = app.hits.rect_of(HitId::Overlay).expect("room info overlay");
+        let row0_during = app.hits.rect_of(hit(Click::Row(0))).expect("row 0 during");
+        assert_eq!(
+            overlay.y, overlay_before.y,
+            "room info top moved with 2-row toast"
+        );
+        assert_eq!(
+            (row0_during.x, row0_during.y),
+            (row0_before.x, row0_before.y),
+            "row 0 shifted with 2-row toast"
+        );
         assert!(
             overlay.bottom() <= 22,
             "room info covered row 22: {overlay:?}"
@@ -7372,6 +7395,181 @@ mod tests {
             "row 22: {row22:?}"
         );
         assert!(row23.contains("beneath room info."), "row 23: {row23:?}");
+
+        app.toast = None;
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let overlay_after = app.hits.rect_of(HitId::Overlay).expect("overlay after");
+        let row0_after = app.hits.rect_of(hit(Click::Row(0))).expect("row 0 after");
+        assert_eq!(
+            overlay_after.y, overlay_before.y,
+            "room info top moved after toast cleared"
+        );
+        assert_eq!(
+            (row0_after.x, row0_after.y),
+            (row0_before.x, row0_before.y),
+            "row 0 shifted after toast cleared"
+        );
+    }
+
+    #[test]
+    fn join_request_reasons_are_bounded_and_unselected_capped_at_41_cols() {
+        use crate::config::Config;
+        use crate::matrix::{MatrixHandle, RoomKnockRequest};
+        use crate::platform::Platform;
+
+        let huge_reason = format!(
+            "{}END500 {}BEYOND500 {}",
+            "word ".repeat(88),
+            "x ".repeat(40),
+            "extra ".repeat(11_000)
+        );
+        assert!(huge_reason.len() > 60 * 1024);
+
+        let (handle, _rx) = MatrixHandle::for_test();
+        let mut app = App::new(&Config::default(), std::path::PathBuf::new(), Some(handle));
+        app.set_platform(Platform::Browser);
+        app.set_key_bar(true);
+        app.rooms.push(crate::model::Room::new(
+            "!room:example.org",
+            "Room",
+            crate::model::RoomKind::Room,
+        ));
+        app.active = 0;
+
+        let mut info = InfoPopup::new("!room:example.org", "Room", crate::model::RoomKind::Room);
+        let mut details = full_settings_details();
+        details.knock_requests = (0..200)
+            .map(|i| RoomKnockRequest {
+                user_id: format!("@k{i:03}:example.org"),
+                name: format!("K{i:03}"),
+                reason: Some(huge_reason.clone()),
+                acceptable: true,
+                declinable: true,
+                bannable: true,
+            })
+            .collect();
+        let rows = {
+            info.details = Some(details);
+            info.rows()
+        };
+        let leave_idx = rows
+            .iter()
+            .position(|r| matches!(r, InfoRow::Leave))
+            .expect("leave row");
+        let knock0_idx = rows
+            .iter()
+            .position(|r| matches!(r, InfoRow::KnockRequest(0)))
+            .expect("knock 0 row");
+        let knock199_idx = rows
+            .iter()
+            .position(|r| matches!(r, InfoRow::KnockRequest(199)))
+            .expect("knock 199 row");
+
+        info.selected = leave_idx;
+        info.reveal = true;
+        app.modal = Some(Modal::RoomInfo(Box::new(info)));
+        let mut terminal = Terminal::new(TestBackend::new(41, 23)).unwrap();
+        let read_rows = |terminal: &Terminal<TestBackend>| {
+            let buf = terminal.backend().buffer();
+            (0..23)
+                .map(|y| (0..41).map(|x| buf[(x, y)].symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+        };
+
+        // Bring `Leave` into view, then scroll down past it so unselected K000 and K001 are shown.
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        app.on_event(crate::input::InputEvent::Scroll {
+            column: 20,
+            row: 10,
+            lines: 8,
+        });
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let screen_rows = read_rows(&terminal);
+        let y0 = screen_rows
+            .iter()
+            .position(|line| line.contains("K000"))
+            .unwrap_or_else(|| panic!("K000 row missing:\n{}", screen_rows.join("\n")));
+        let y1 = screen_rows
+            .iter()
+            .position(|line| line.contains("K001"))
+            .unwrap_or_else(|| panic!("K001 row missing:\n{}", screen_rows.join("\n")));
+        assert_eq!(
+            y1 - y0,
+            3,
+            "unselected K000 should emit 1 row + 2 reason lines:\n{}",
+            screen_rows.join("\n")
+        );
+        assert!(
+            screen_rows[y0 + 2].contains('…'),
+            "truncated unselected reason missing ellipsis: {:?}",
+            screen_rows[y0 + 2]
+        );
+
+        // Selected knock request displays the full bounded 500-col reason, never 60 KB.
+        if let Some(Modal::RoomInfo(info)) = &mut app.modal {
+            info.selected = knock0_idx;
+            info.reveal = true;
+        }
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let mut selected_text = read_rows(&terminal).join("\n");
+        // Scroll through the bounded 500-col reason (~17 wrapped lines + buttons at 41×23)
+        // so both its tail and K001 immediately after it are verified.
+        for _ in 0..2 {
+            app.on_event(crate::input::InputEvent::Scroll {
+                column: 20,
+                row: 10,
+                lines: 8,
+            });
+            terminal
+                .draw(|frame| crate::ui::draw(frame, &mut app))
+                .unwrap();
+            selected_text.push('\n');
+            selected_text.push_str(&read_rows(&terminal).join("\n"));
+        }
+        assert!(
+            selected_text.contains("END500"),
+            "selected reason did not show bounded tail:\n{selected_text}"
+        );
+        assert!(
+            selected_text.contains("K001"),
+            "K001 did not follow K000's bounded reason:\n{selected_text}"
+        );
+        assert!(
+            !selected_text.contains("BEYOND500"),
+            "selected reason exceeded 500-col bound:\n{selected_text}"
+        );
+        assert!(
+            !selected_text.contains("extra"),
+            "selected reason leaked text beyond 500-col bound:\n{selected_text}"
+        );
+
+        // Selecting the last of 200 requests keeps scroll small (proving all 199 unselected
+        // 60 KB requests stayed capped instead of expanding to thousands of lines each).
+        if let Some(Modal::RoomInfo(info)) = &mut app.modal {
+            info.selected = knock199_idx;
+            info.reveal = true;
+        }
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        match &app.modal {
+            Some(Modal::RoomInfo(info)) => {
+                assert!(
+                    info.scroll <= 200 * 3 + 50,
+                    "unbounded unselected knock reasons inflated scroll to {}",
+                    info.scroll
+                );
+            }
+            other => panic!("expected room info modal: {other:?}"),
+        }
     }
 
     #[test]
@@ -7451,6 +7649,23 @@ mod tests {
         terminal
             .draw(|frame| crate::ui::draw(frame, &mut app))
             .unwrap();
+        let buf = terminal.backend().buffer();
+        let confirm_words = (0..23)
+            .map(|y| (0..41).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join(" ")
+            .split([' ', '│'])
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            confirm_words.contains("Tap again to decline, Esc to keep"),
+            "missing touch decline prompt: {confirm_words}"
+        );
+        assert!(
+            !confirm_words.contains("Del"),
+            "touch decline prompt mentioned Del: {confirm_words}"
+        );
         let decline_again = app
             .hits
             .rect_of(hit(Click::KnockDecline))

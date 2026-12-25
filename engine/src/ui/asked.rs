@@ -34,7 +34,7 @@ pub(crate) fn question_words(app: &App) -> Option<String> {
                 let asks = confirm_delete.is_some() && popup.details.is_some();
                 return asks.then(|| roominfo::SHORT_CONFIRM.to_owned());
             }
-            let question = roominfo::confirm_prompt(popup).map(keys);
+            let question = roominfo::confirm_prompt(popup, app.key_bar).map(keys);
             question.or_else(|| last_admin(&popup.role_chooser))
         }
         _ => None,

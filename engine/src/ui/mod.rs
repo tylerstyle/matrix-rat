@@ -9304,42 +9304,59 @@ mod tests {
         use crate::manage::{invited_text, invited_without_text};
         use crate::matrix::PastShared;
 
+        // 30-column user ID: accepted status-line toasts must put the outcome before it.
+        const LONG_USER: &str = "@longusername12345:example.org";
+        assert_eq!(crate::text::width(LONG_USER), 30);
+
         let cases = [
             (
-                invited_text(false, PastShared::Given),
+                invited_text(false, PastShared::Given).to_owned(),
                 "past messages shared",
             ),
             (
-                invited_text(false, PastShared::NoVerifiedDevice),
+                invited_text(false, PastShared::NoVerifiedDevice).to_owned(),
                 "no past messages",
             ),
             (
-                invited_text(false, PastShared::Unsure),
-                "past shared if verified",
+                invited_text(false, PastShared::Unsure).to_owned(),
+                "past shared if they have",
             ),
-            (invited_text(false, PastShared::Changed), "past shared"),
-            (invited_without_text(false, true), "past not shared"),
-            (invited_without_text(false, false), "no past messages"),
             (
-                invited_text(true, PastShared::Given),
+                invited_without_text(false, true).to_owned(),
+                "past messages not shared",
+            ),
+            (
+                invited_without_text(false, false).to_owned(),
+                "no past messages",
+            ),
+            (
+                format!("{} · {LONG_USER}", invited_text(true, PastShared::Given)),
                 "past messages shared",
             ),
             (
-                invited_text(true, PastShared::NoVerifiedDevice),
+                format!(
+                    "{} · {LONG_USER}",
+                    invited_text(true, PastShared::NoVerifiedDevice)
+                ),
                 "no past messages",
             ),
             (
-                invited_text(true, PastShared::Unsure),
-                "past shared if verified",
+                format!("{} · {LONG_USER}", invited_text(true, PastShared::Unsure)),
+                "past shared if they have",
             ),
-            (invited_text(true, PastShared::Changed), "past shared"),
-            (invited_without_text(true, true), "past not shared"),
-            (invited_without_text(true, false), "no past messages"),
+            (
+                format!("{} · {LONG_USER}", invited_without_text(true, true)),
+                "past messages not shared",
+            ),
+            (
+                format!("{} · {LONG_USER}", invited_without_text(true, false)),
+                "no past messages",
+            ),
         ];
         for (text, expected) in cases {
             let mut app = App::demo();
             app.set_key_bar(true);
-            app.show_toast(text);
+            app.show_toast(text.as_str());
             let shown = render(&mut app, 41, 23);
             assert!(
                 shown.contains(expected),

@@ -1379,7 +1379,7 @@ impl App {
                 Some(Modal::Login(form)) => {
                     let outcome = form.field_at_mut(slot).map_or(Ignored, set);
                     if outcome.changed() {
-                        form.error = None;
+                        form.clear_attempt_error();
                     }
                     outcome
                 }
@@ -4728,9 +4728,9 @@ mod tests {
     #[test]
     fn login_edit_line_clears_error_when_text_changes() {
         let mut app = App::demo();
-        app.modal = Some(Modal::Login(crate::modal::LoginForm::new(Some(
-            "Bad homeserver".to_owned(),
-        ))));
+        let mut form = crate::modal::LoginForm::new(None);
+        form.set_attempt_error("Bad homeserver".to_owned());
+        app.modal = Some(Modal::Login(form));
         let target = LineTarget::Input(InputTarget::Login(0));
         // Editing to the existing value ("matrix.org") does not change the field.
         let _ = app.edit_line(target, "matrix.org", 10);
@@ -4738,12 +4738,31 @@ mod tests {
             &app.modal,
             Some(Modal::Login(form)) if form.error.as_deref() == Some("Bad homeserver")
         ));
-        // Changing the text clears the stale error.
+        // Changing the text clears the stale attempt error.
         let _ = app.edit_line(target, "example.org", 11);
         match &app.modal {
             Some(Modal::Login(form)) => assert_eq!(form.error, None),
             other => panic!("expected login modal: {other:?}"),
         }
+
+        // NeedLogin and blocked errors stay visible while editing.
+        app.modal = Some(Modal::Login(crate::modal::LoginForm::new(Some(
+            "Session ended".to_owned(),
+        ))));
+        let _ = app.edit_line(target, "example.org", 11);
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Login(form)) if form.error.as_deref() == Some("Session ended")
+        ));
+        app.modal = Some(Modal::Login(crate::modal::LoginForm::blocked(
+            crate::matrix::Hold::Keyring,
+            "Keyring locked".to_owned(),
+        )));
+        let _ = app.edit_line(target, "example.org", 11);
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Login(form)) if form.error.as_deref() == Some("Keyring locked")
+        ));
     }
 
     #[test]
