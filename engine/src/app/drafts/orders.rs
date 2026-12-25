@@ -1195,8 +1195,9 @@ impl World {
     }
 }
 
-/// Goes through `orders` orders of up to 60 steps, from the first number on.
-fn go_through(first: u64, orders: u64) {
+/// Goes through an order of up to 60 steps for each number.
+fn go_through(seeds: impl ExactSizeIterator<Item = u64>) {
+    let orders = seeds.len();
     let begun = Instant::now();
     // The shortest of each kind of failure (what, and after which step), and how many.
     let mut failed: BTreeMap<String, (usize, u64, String)> = BTreeMap::new();
@@ -1209,7 +1210,7 @@ fn go_through(first: u64, orders: u64) {
             world.all_is_there();
         })
     };
-    for seed in first..first + orders {
+    for seed in seeds {
         let order = go(seed, false);
         if let Err(why) = order {
             let why = why.downcast::<String>().map(|why| *why).unwrap_or_default();
@@ -1248,11 +1249,27 @@ fn go_through(first: u64, orders: u64) {
 }
 
 /// So many orders are gone through at every run of the tests, in a fraction of a second. After
-/// a change to how drafts are kept it is worth a minute to go through 10,000 once.
-const ORDERS: u64 = 200;
+/// a change to how drafts are kept it is worth a few minutes to go through 100,000 of other
+/// numbers once.
+const ORDERS: u32 = 200;
 
 /// Whatever comes first, no word of a draft is lost, doubled, or sent unseen.
 #[test]
 fn a_draft_survives_whatever_order_things_happen_in() {
-    go_through(1, ORDERS);
+    go_through((0..ORDERS).map(u64::from));
+}
+
+/// Orders that lost a word, doubled one or sent it unseen, at one time or another. (A change of
+/// what is done here makes other orders of the same numbers.)
+const FAILED_ONCE: [u64; 48] = [
+    296, 1_357, 1_439, 1_762, 2_367, 2_636, 3_168, 3_926, 5_078, 5_654, 6_240, 6_531, 6_913, 7_124,
+    8_316, 9_358, 10_098, 10_142, 11_242, 11_919, 12_117, 12_416, 12_648, 13_582, 13_786, 15_131,
+    15_753, 18_494, 19_163, 19_423, 19_574, 20_699, 21_279, 21_428, 21_711, 21_983, 22_045, 22_237,
+    24_234, 25_820, 29_379, 29_738, 1_003_206, 1_022_586, 1_030_079, 1_039_038, 1_048_515,
+    1_053_849,
+];
+
+#[test]
+fn a_draft_survives_the_orders_that_lost_one_before() {
+    go_through(FAILED_ONCE.into_iter());
 }

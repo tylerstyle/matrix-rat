@@ -1892,10 +1892,11 @@ impl App {
         }
     }
 
-    /// Preserves unsaved open-composer text, recent `SaveDraft`s, unacknowledged text
-    /// sends, and a message begun in the "New chat" window in `offline_drafts` right before `reset_session()` runs for an
-    /// involuntary session interruption (`NeedReauth`, `NeedLogin`, `Blocked`). Never
-    /// called on explicit user logout.
+    /// Preserves unsaved open-composer text, recent `SaveDraft`s, drafts the store has
+    /// refused, unacknowledged text sends, and a message begun in the "New chat" window in
+    /// `offline_drafts` right before `reset_session()` runs for an involuntary session
+    /// interruption (`NeedReauth`, `NeedLogin`, `Blocked`). Never called on explicit user
+    /// logout.
     pub(super) fn stash_for_session_reset(&mut self, keep_empty: bool) {
         if self.is_demo() || self.explicit_logout || self.logged_out {
             return;

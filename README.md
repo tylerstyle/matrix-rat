@@ -1025,8 +1025,9 @@ There is no command that lists or removes profiles; a profile is its two folders
   in the profile's data folder, readable by you only (mode 0600), **as plain text outside
   the encrypted store**, until that account reconnects and hands them back to the
   encrypted store. So are drafts saved in the last 10 seconds before the connection
-  stopped (they may not have reached the store), and drafts kept when the session ends
-  without a logout (it expired, or another login is asked for). At the next start they go
+  stopped (they may not have reached the store), drafts the store could not take until
+  you quit (the disk is full), and drafts kept when the session ends without a logout (it
+  expired, or another login is asked for). At the next start they go
   where the drafts are; if you have begun to write there meanwhile, above that, with an
   empty line between. Each stays in the file until the store has it, and then the file is
   removed; if it cannot be, it is renamed `pending-drafts.json.flushed`, or else emptied
