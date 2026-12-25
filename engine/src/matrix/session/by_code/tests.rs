@@ -10,7 +10,9 @@ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
-use super::super::tests::{DISK, TestKeyring, end, identity_in, logged_in, temp_paths};
+use super::super::tests::{
+    DISK, TestKeyring, at_an_earlier_start, end, identity_in, logged_in, temp_paths,
+};
 use super::super::tls_front::Front;
 use super::*;
 use crate::matrix::grant::tests::{State, client as phone, client_at as phone_at, server};
@@ -240,11 +242,13 @@ async fn profile_with_a_session(
 ) -> (Paths, String) {
     let paths = temp_paths(tag);
     let options = WorkerOptions::agent(mode);
-    let old = commit_fresh_session(&paths, logged_in("OLD").await, &options, keyring)
-        .await
-        .unwrap();
-    end(&paths, old).await;
-    let key = identity_in(&paths, keyring, "OLD").await;
+    let key = at_an_earlier_start(async || {
+        let old = commit_fresh_session(&paths, logged_in("OLD").await, &options, keyring)
+            .await
+            .unwrap();
+        end(&paths, old).await;
+        identity_in(&paths, keyring, "OLD").await
+    });
     (paths, key)
 }
 
