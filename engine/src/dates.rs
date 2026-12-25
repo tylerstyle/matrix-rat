@@ -14,28 +14,22 @@
 
 use jiff::ToSpan;
 use jiff::civil::Date;
-use serde::Deserialize;
 
 /// How the date beside the time is written.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum DateStyle {
     /// No date: the time only, as on today's messages.
-    #[serde(rename = "off")]
     Off,
     /// `16 Dec`; `16 Dec 2025` from twelve months back, so that a date without its year
     /// can only mean the latest one. Four digits after a month's name: `16 Dec 25` reads
     /// like the 25th.
     #[default]
-    #[serde(rename = "day-month")]
     DayMonth,
     /// `16.12.25`, always with the year: `16.12.` alone would look like a time.
-    #[serde(rename = "dd.mm.yy")]
     Dotted,
     /// `2025-12-16`.
-    #[serde(rename = "iso")]
     Iso,
     /// `12/16/25`, the month first.
-    #[serde(rename = "us")]
     Us,
 }
 
