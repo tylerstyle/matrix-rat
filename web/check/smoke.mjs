@@ -11543,7 +11543,9 @@ if (sessionUrl && part("avatars")) {
     // People search popup ("Start a direct chat") + User info popup (clicking " info " on alice).
     await runPalette("Start a direct chat");
     const searchOpen = await avPage.waitText("Start a direct chat", 8000);
-    await avPage.type("alice");
+    // With the server's name: a search gives ten people at most, and accounts of other tests
+    // whose names begin with "alice" (`@alice-1:…`) come before her.
+    await avPage.type(aliceId.slice(1));
     const foundAlice = await avPage.waitText("@alice:", 10000);
     let peopleModalSnap = null;
     for (let i = 0; i < 80; i++) {
