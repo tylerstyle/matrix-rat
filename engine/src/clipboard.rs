@@ -27,6 +27,8 @@ use image::ImageFormat;
 use crate::images::human_size_down;
 use crate::upload::FALLBACK_LIMIT;
 
+#[cfg(test)]
+pub(crate) use system::in_a_group_of_its_own;
 #[cfg(not(target_family = "wasm"))]
 pub use system::{paste, remove_leftovers, run_tool, stop_tools, tools_from_env};
 
