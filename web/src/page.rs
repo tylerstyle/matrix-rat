@@ -45,15 +45,28 @@ pub const LOADING_AGAIN: &str = "The browser put this page to sleep in the middl
 pub const RELOAD_TO_CONTINUE: &str = "The browser put this page to sleep in the middle of its \
      work. Reload to continue.";
 
-/// [`RELOAD_TO_CONTINUE`], and what is to be done again after it, for what is lost then.
+/// [`RELOAD_TO_CONTINUE`], and what is to be done before it or again after it, for what is
+/// lost then.
 pub fn reload_to_continue(loses: ReloadLoses) -> String {
     let ReloadLoses {
         files,
         recovery_key,
         message,
+        begun_chat,
+        kept_chat,
         archive,
     } = loses;
     let again = [
+        // The one thing that can still be saved, and by the button beside this.
+        (
+            begun_chat,
+            "The message you began for a new chat is stored nowhere: take it along with \
+             “Copy unsent draft”, or write it again.",
+        ),
+        (
+            kept_chat,
+            "The message you began for a new chat has to be written again.",
+        ),
         (
             files,
             "Files or a recording that were not sent have to be added again.",
@@ -780,6 +793,14 @@ mod tests {
             message: true,
             ..nothing
         };
+        let begun_chat = ReloadLoses {
+            begun_chat: true,
+            ..nothing
+        };
+        let kept_chat = ReloadLoses {
+            kept_chat: true,
+            ..nothing
+        };
         let archive = ReloadLoses {
             archive: true,
             ..nothing
@@ -797,6 +818,15 @@ mod tests {
             (
                 message,
                 "Then look in the chat whether your last message was sent.",
+            ),
+            (
+                begun_chat,
+                "The message you began for a new chat is stored nowhere: take it along with \
+                 “Copy unsent draft”, or write it again.",
+            ),
+            (
+                kept_chat,
+                "The message you began for a new chat has to be written again.",
             ),
             (archive, "The room's archive has to be made again."),
         ] {

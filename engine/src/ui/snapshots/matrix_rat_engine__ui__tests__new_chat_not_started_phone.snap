@@ -1,0 +1,27 @@
+---
+source: engine/src/ui/mod.rs
+expression: "render(&mut phone, 41, 23)"
+---
+" ╭ Start a direct chat ────────────────╮ "
+"╭│ Search by name or enter a user ID   │╮"
+"││ like @name:server. Any existing     ││"
+"││ chat is opened.                     ││"
+"││                                     ││"
+"││ User ID      @bob:example.org_____  ││"
+"││ Message      …the station already.  ││"
+"││                                     ││"
+"││  Start chat                         ││"
+"││                                     ││"
+"││ Could not start the chat: the       ││"
+"││ server took too long                ││"
+"│╰───────── Enter continue · Esc close ╯│"
+"╰ carol is typing… ─────────────────────╯"
+"                                         "
+"                                         "
+"≡ Esc Tab Ctl Alt  ↵   ←   ↑   ↓   →  Pst"
+"                                         "
+"                                         "
+"╭ 3 Message ─────────────────────╮       "
+"│ Type a message…          📎 🙂 │   ➤   " Hidden by multi-width symbols: [(28, " "), (31, " ")]
+"╰────────────────────────────────╯       "
+"                   @1                    "

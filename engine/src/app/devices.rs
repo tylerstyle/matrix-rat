@@ -2439,6 +2439,17 @@ pub(super) mod tests {
         }
     }
 
+    /// Says yes to a new key, on the page that asks and on the one that asks again.
+    fn new_key(app: &mut App) {
+        for step in ["Ask", "Sure"] {
+            let form = set_up_form(app).expect("the question");
+            assert!(format!("{form:?}").contains(step), "{form:?}");
+            arm(app);
+            app.on_event(key(KeyCode::Tab));
+            app.on_event(key(KeyCode::Enter));
+        }
+    }
+
     fn recovery(request: u64, outcome: crate::matrix::RecoveryOutcome) -> MatrixEvent {
         devices(DevicesEvent::Recovery { request, outcome })
     }
@@ -2777,7 +2788,7 @@ pub(super) mod tests {
         let text = screen(&mut app, &mut terminal_small);
         insta::assert_snapshot!("recovery_reset_ask", text);
         find(&text, "key stops working, on every device");
-        app.on_event(key(KeyCode::Enter));
+        new_key(&mut app);
         let (request, password) = sent_recovery(&mut commands).expect("a new key asked for");
         assert_eq!(password, None);
         find(
@@ -2798,6 +2809,109 @@ pub(super) mod tests {
             "{}",
             toast(&app)
         );
+    }
+
+    /// The letters of the status page are shortcuts, and one of them asks for a new recovery
+    /// key: a word that was meant for something else, and its Enter, replace no key, however
+    /// slowly they are typed.
+    #[test]
+    fn a_word_and_an_enter_in_the_key_window_replace_no_recovery_key() {
+        let words = ('a'..='z').map(String::from).chain(
+            ["remember", "for", "error", "her"]
+                .into_iter()
+                .map(str::to_owned),
+        );
+        for word in words {
+            for slowly in [false, true] {
+                let (mut app, _terminal, mut commands) = with_recovery();
+                app.perform(Action::Setting(Setting::KeyBackup));
+                assert!(on_status(&app));
+                for _ in 0..3 {
+                    for code in word.chars().map(KeyCode::Char).chain([KeyCode::Enter]) {
+                        if slowly {
+                            arm(&mut app);
+                        }
+                        app.on_event(key(code));
+                    }
+                }
+                let sent = drain(&mut commands);
+                assert!(
+                    !sent.iter().any(|command| matches!(
+                        command,
+                        MatrixCmd::Devices(DevicesCmd::ResetRecoveryKey { .. })
+                    )),
+                    "{word}, slowly: {slowly}: {sent:?}"
+                );
+            }
+        }
+    }
+
+    /// A key that is there is replaced after two questions only. The second says what is lost,
+    /// an Enter alone keeps the old key at both, and no answer counts in the first moment.
+    #[test]
+    fn a_new_recovery_key_is_asked_for_twice() {
+        let (mut app, mut terminal, mut commands) = with_recovery();
+        let focused = |app: &mut App| set_up_form(app).and_then(|form| form.focused());
+        app.perform(Action::Devices(Click::ResetRecoveryKey));
+        assert_eq!(focused(&mut app), Some(Click::Cancel));
+        app.on_event(key(KeyCode::Tab));
+        app.on_event(key(KeyCode::Enter));
+        let text = screen(&mut app, &mut terminal);
+        find(&text, "takes the place of the one you have");
+        arm(&mut app);
+        app.on_event(key(KeyCode::Enter));
+        let mut small = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let text = screen(&mut app, &mut small);
+        insta::assert_snapshot!("recovery_reset_sure", text);
+        find(&text, "The recovery key you have now stops working");
+        // At once, on the yes: not yet. Later, without a move: the old key is kept.
+        app.on_event(key(KeyCode::Tab));
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(focused(&mut app), Some(Click::Confirm));
+        app.on_event(key(KeyCode::BackTab));
+        arm(&mut app);
+        app.on_event(key(KeyCode::Enter));
+        assert!(on_status(&app));
+        assert_eq!(sent_recovery(&mut commands), None);
+
+        // Both answered with yes. Where it did not work, an Enter goes back.
+        app.perform(Action::Devices(Click::ResetRecoveryKey));
+        new_key(&mut app);
+        let (request, _) = sent_recovery(&mut commands).expect("a new key asked for");
+        app.on_matrix(recovery(
+            request,
+            crate::matrix::RecoveryOutcome::Failed("timed out".into()),
+        ));
+        arm(&mut app);
+        assert_eq!(focused(&mut app), Some(Click::Cancel));
+        app.on_event(key(KeyCode::BackTab));
+        app.on_event(key(KeyCode::Enter));
+        assert!(sent_recovery(&mut commands).is_some(), "tried again");
+
+        // The first key needs one yes, at once.
+        let (mut app, _terminal, mut commands) = without_recovery();
+        app.perform(Action::Devices(Click::SetUpRecovery));
+        app.on_event(key(KeyCode::Enter));
+        assert!(sent_recovery(&mut commands).is_some());
+    }
+
+    /// Nor does a click on yes count in the first moment, on either of the two pages.
+    #[test]
+    fn a_click_on_yes_to_a_new_recovery_key_counts_after_the_first_moment() {
+        let (mut app, _terminal, mut commands) = with_recovery();
+        app.perform(Action::Devices(Click::ResetRecoveryKey));
+        for step in ["Ask", "Sure"] {
+            for armed in [false, true] {
+                let form = set_up_form(&mut app).expect("the question");
+                assert!(form.reset && format!("{form:?}").contains(step), "{form:?}");
+                assert_eq!(sent_recovery(&mut commands), None, "{step}");
+                if armed {
+                    arm(&mut app);
+                }
+                app.perform(Action::Devices(Click::Confirm));
+            }
+        }
+        assert!(sent_recovery(&mut commands).is_some());
     }
 
     #[test]
@@ -3056,7 +3170,7 @@ pub(super) mod tests {
         app.verify.last_key = None;
         app.on_tick();
         arm(&mut app);
-        app.on_event(key(KeyCode::Tab));
+        app.on_event(key(KeyCode::BackTab));
         app.on_event(key(KeyCode::Enter));
         assert!(app.modal.is_none());
         assert!(key_confirmed(&drain(&mut commands)));
@@ -3068,8 +3182,12 @@ pub(super) mod tests {
         app.on_matrix(devices(DevicesEvent::KeyUnconfirmed));
         app.verify.last_key = None;
         app.on_tick();
-        arm(&mut app);
-        app.on_event(key(KeyCode::Enter));
+        // An Enter alone is "Later" here.
+        assert_eq!(
+            set_up_form(&mut app).and_then(|form| form.focused()),
+            Some(Click::Cancel)
+        );
+        new_key(&mut app);
         let sent = drain(&mut commands);
         let request = sent
             .iter()
@@ -3265,7 +3383,7 @@ pub(super) mod tests {
         app.set_update_banner(crate::app::UpdateBanner::Offer);
         app.perform(Action::Setting(Setting::KeyBackup));
         app.on_event(key(KeyCode::Char('r')));
-        app.on_event(key(KeyCode::Enter));
+        new_key(&mut app);
         sent_recovery(&mut commands).expect("a new key asked for");
         let asked = click_reload(&mut app, &mut terminal);
         assert!(!asked.contains(&OsRequest::ApplyUpdate), "{asked:?}");
@@ -3435,12 +3553,22 @@ pub(super) mod tests {
             Hint,
             /// Approval on the account's web page.
             Web,
+            /// A new key: the question, and the one that asks again.
+            Reset,
+            Sure,
             /// The status page, with "Reset recovery key…", its widest button.
             Status,
             Key,
         }
         for (width, height, key_bar) in [(41, 23, true), (36, 24, false), (36, 24, true)] {
-            for stage in [Stage::Hint, Stage::Web, Stage::Status, Stage::Key] {
+            for stage in [
+                Stage::Hint,
+                Stage::Web,
+                Stage::Reset,
+                Stage::Sure,
+                Stage::Status,
+                Stage::Key,
+            ] {
                 let (mut app, _, _commands) = without_recovery();
                 app.set_platform(crate::platform::Platform::Browser);
                 app.set_key_bar(key_bar);
@@ -3461,6 +3589,14 @@ pub(super) mod tests {
                                     .into(),
                             ),
                         };
+                        let buttons = form.buttons();
+                        (KeysStage::SetUp(form), buttons)
+                    }
+                    Stage::Reset | Stage::Sure => {
+                        let mut form = SetUpForm::new(true, false);
+                        if matches!(stage, Stage::Sure) {
+                            form.show(SetUpStep::Sure);
+                        }
                         let buttons = form.buttons();
                         (KeysStage::SetUp(form), buttons)
                     }

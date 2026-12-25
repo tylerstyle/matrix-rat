@@ -535,7 +535,8 @@ body.mr-kbd-open {
 }
 /* Single-line fields stay on one horizontally scrolling row inside the invisible overlay
    so tapping the right side never snaps the caret onto a wrapped line 1 boundary. */
-#field.mr-field-overlay.mr-field-line #field-line {
+#field.mr-field-overlay.mr-field-line #field-line,
+#field.mr-field-overlay.mr-field-row #field-text {
   white-space: pre;
   overflow-wrap: normal;
   overflow-x: auto;

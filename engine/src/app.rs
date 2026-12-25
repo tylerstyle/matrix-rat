@@ -3,6 +3,7 @@
 #[cfg(all(test, not(target_family = "wasm")))]
 mod again;
 mod attach;
+mod begun;
 mod big_upload;
 mod catching;
 mod code;
@@ -875,6 +876,9 @@ pub struct App {
     typing_from: Option<(u64, u64)>,
     /// Where the user's last input left the keys (`typed`).
     keys_went: Option<typed::KeysWent>,
+    /// When the app last took a text field away by itself: the key bar rests for a moment
+    /// ([`Self::key_bar_rests`]).
+    field_taken: Option<Instant>,
     /// An edit went nowhere, and where the keys went when [`Self::take_field_stale`] was asked
     /// last.
     edit_dropped: bool,
@@ -1528,6 +1532,7 @@ impl App {
             typing_sent: None,
             typing_from: None,
             keys_went: None,
+            field_taken: None,
             edit_dropped: false,
             field_place: None,
             typing_notices: true,
@@ -2032,9 +2037,11 @@ impl App {
         }
         // The page that loads again would not have the recovery key that is shown, or
         // waits to be, or is being made: it is not shown again. Nor the voice message
-        // recorded here, nor the files that wait to be sent.
+        // recorded here, nor the message begun to somebody there is no chat with yet, nor the
+        // files that wait to be sent.
         if self.recovery_holds_leaving(crate::recovery::Leave::Reload)
             || self.voice_holds_leaving(crate::recovery::Leave::Reload)
+            || self.message_holds_leaving(crate::recovery::Leave::Reload)
             || self.files_hold_reload()
         {
             return;
@@ -2137,7 +2144,8 @@ impl App {
     /// (the browser's setting "Enter on phones"); the default is a new line. The browser
     /// shell reads it for the keyboard's Enter, the app itself for `↵`.
     pub fn phone_enter_sends(&self) -> bool {
-        self.phone_enter == crate::config::PhoneEnter::Send
+        // (Not while the chat is only being made: its first message is not sent from there.)
+        self.phone_enter == crate::config::PhoneEnter::Send && self.message_begun().is_none()
     }
 
     /// The browser font size in CSS pixels (`10..=24`, default `15`).
@@ -2182,11 +2190,12 @@ impl App {
     /// The user asked to quit (a key, the palette, a command, a menu). Quitting would
     /// throw a recovery key away unseen: one on screen is saved first, and one being
     /// made is left only when asked twice. So is a voice message recorded here and not
-    /// sent. (The shell ending the app, by a signal or a closed window, is not held up:
+    /// sent, and a message begun to somebody there is no chat with yet. (The shell ending the app, by a signal or a closed window, is not held up:
     /// [`Self::quit`].)
     pub(super) fn quit_asked(&mut self) {
         if !self.recovery_holds_leaving(crate::recovery::Leave::Quit)
             && !self.voice_holds_leaving(crate::recovery::Leave::Quit)
+            && !self.message_holds_leaving(crate::recovery::Leave::Quit)
         {
             self.should_quit = true;
         }
@@ -3752,6 +3761,11 @@ impl App {
             self.os_requests
                 .push(OsRequest::RaiseWindow(command.clone()));
         }
+        // (Nor is it opened over a message that was begun: that is said instead.)
+        if self.message_written() {
+            self.show_toast(begun::CHAT_BEGUN);
+            return;
+        }
         // A jump to a message that is still on its way would take the view
         // somewhere else afterwards.
         self.cancel_pending_jump();
@@ -4144,9 +4158,7 @@ impl App {
                 Modal::Recovery(form) => {
                     form.busy = false;
                 }
-                Modal::New(popup) => {
-                    popup.busy = None;
-                }
+                Modal::New(popup) => popup.stop_waiting(),
                 Modal::RoomInfo(popup) => {
                     popup.busy = None;
                     popup.pending = None;
@@ -4448,6 +4460,10 @@ impl App {
         if let Some(Modal::New(popup)) = &mut self.modal {
             popup.clear_user_search();
             popup.clear_dir_search();
+            // What was written to somebody goes with the account it was written from
+            // (`keep_begun_chat` has it if that account did not log out).
+            popup.stop_waiting();
+            popup.message.clear();
         }
         // Popups that show the session's rooms or messages go with it (an archive or a
         // catch-up among them: what ran for it was forgotten above).
@@ -6586,6 +6602,12 @@ impl App {
             self.show_toast(recovery::SAVE_FIRST);
             return;
         }
+        // Nor does another window take the place of a message that was begun. (Of the login
+        // form's session it is kept: `keep_begun_chat`.)
+        if self.message_written() && !matches!(modal, Modal::Login(_)) {
+            self.show_toast(begun::CHAT_BEGUN);
+            return;
+        }
         if matches!(modal, Modal::Recovery(_)) {
             // However it opened: the popup that waited for a pause in the typing is
             // this one.
@@ -6964,7 +6986,10 @@ impl App {
         // in Keybinds bypasses `on_modal_key` via `on_key`, and calls `close_modal()`
         // on plain Esc itself).
         if code == KeyCode::Esc {
-            self.close_modal();
+            // Held down, it does not drop a message that was written.
+            if key.kind != KeyEventKind::Repeat || !self.message_written() {
+                self.close_modal();
+            }
             return;
         }
         let plain = !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
@@ -7418,6 +7443,7 @@ impl App {
                 self.unread.session_begins();
                 self.discover_push();
                 self.flush_offline_drafts();
+                self.reopen_begun_chat();
                 if restarted {
                     self.resume_after_restart();
                 }
@@ -8258,11 +8284,26 @@ impl App {
         if self.drops_typed(input) {
             return self.wipe_typed(event);
         }
+        let along = self.along(&event);
+        if along == typed::Along::Nowhere {
+            return;
+        }
         let before = self.keys_place();
+        // (Esc held down asks nothing and answers nothing: `on_modal_key`.)
+        let esc_held = matches!(
+            &event,
+            InputEvent::Key(key) if key.kind == KeyEventKind::Repeat && key.code == KeyCode::Esc
+        );
+        let asked = !esc_held && self.asks_to_drop();
         self.show_open_field(&event);
         self.typing_from = Some(self.composer_mark());
         self.first_room_used(&event);
         match event {
+            _ if along == typed::Along::NewLine => {
+                self.perform(Action::Newline);
+                self.update_typing();
+                self.note_draft();
+            }
             InputEvent::Key(key) if key.kind != KeyEventKind::Release => {
                 self.on_key(key);
                 self.update_typing();
@@ -8368,6 +8409,7 @@ impl App {
         // opened it may still look rooms up by their place in the list.
         self.hide_left_replaced();
         self.typing_from = None;
+        self.message_used(input, asked);
         self.note_keys_went(input, &before);
     }
 
@@ -8992,8 +9034,7 @@ impl App {
         if let Some(HitId::KeyBar(key)) = hit
             && matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
         {
-            self.dirty = true;
-            if let Some(event) = self.key_bar_latch.press_bar(key) {
+            if let Some(event) = self.press_bar_key(key) {
                 self.on_event(event);
             }
             return;
@@ -9555,7 +9596,7 @@ impl App {
             }
             InputTarget::NewField(slot) => {
                 if let Some(Modal::New(popup)) = &mut self.modal
-                    && popup.busy.is_none()
+                    && (popup.busy.is_none() || slot == crate::manage::NewPopup::MESSAGE)
                 {
                     if slot < popup.slots() {
                         popup.focus = slot;
@@ -9728,6 +9769,7 @@ impl App {
         self.older_retry_tick(crate::time::Instant::now());
         self.verify_tick();
         self.tell_later_tick();
+        self.made_chat_tick();
         // Also after a window closed by itself (`on_event` sees the others close).
         self.gallery_back();
         self.end_lost_gallery_walk();
@@ -17075,6 +17117,8 @@ mod tests {
             "private.example",
             "needle",
             "my private draft",
+            "my private message",
+            "more lines",
             "garden filter",
             "typed into",
             "copied secret",
@@ -17567,6 +17611,31 @@ mod tests {
         );
         app.modal = Some(Modal::New(Box::new(invitation)));
         shown.push(format!("{app:?} {:?}", app.text_focus()));
+        // The first message to somebody, while the chat is made and after that failed.
+        let mut chat = crate::manage::NewPopup::new(crate::manage::Stage::Direct);
+        chat.user = LineEdit::from("@bob:private.example");
+        chat.busy = Some("Starting the chat…");
+        app.modal = Some(Modal::New(Box::new(chat)));
+        type_text(&mut app, "my private message");
+        app.on_event(InputEvent::Paste("two\nmore lines".into()));
+        shown.push(format!("{app:?} {:?}", app.text_focus()));
+        let Some(Modal::New(chat)) = &mut app.modal else {
+            panic!("the window is gone");
+        };
+        assert_eq!(&*chat.message, "my private messagetwo\nmore lines");
+        chat.made = Some(("!hidden-room:private.example".into(), Instant::now()));
+        shown.push(format!("{app:?} {:?}", app.text_focus()));
+        let Some(Modal::New(chat)) = &mut app.modal else {
+            panic!("the window is gone");
+        };
+        chat.stop_waiting();
+        chat.error = Some("Could not start the chat: private.example said no".into());
+        shown.push(format!("{app:?} {:?}", app.text_focus()));
+        // Kept while nobody is logged in.
+        app.keep_begun_chat("@alice:private.example");
+        assert_eq!(app.offline_drafts.kept_chats.len(), 1);
+        shown.push(format!("{app:?} {:?}", app.offline_drafts));
+        app.offline_drafts.clear();
         // And what became of one, waiting to be told.
         app.tell_later
             .push_back("@bob:private.example: Identity changed".into());
