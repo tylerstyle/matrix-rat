@@ -4752,7 +4752,9 @@ fn draw_addresses_subview(
     }
 
     let confirm_style = theme.style(Role::Error).add_modifier(Modifier::BOLD);
+    let short_lines = wrap_at_spaces(SHORT_CONFIRM, room);
     let mut heading_drawn = false;
+    let mut deferred_short_confirm = false;
     if can_edit && let (Some(target), Some(full)) = (confirm_delete, confirm_full.as_deref()) {
         match (spacer_row, heading_row) {
             (Some(sy), Some(hy)) => {
@@ -4761,6 +4763,19 @@ fn draw_addresses_subview(
                         Line::from(Span::styled(full.to_owned(), confirm_style)),
                         row(inner, sy),
                     );
+                } else if let [first, second, ..] = short_lines.as_slice() {
+                    // Keep `SHORT_CONFIRM` whole on the two consecutive reserved rows
+                    // without shifting the list or action buttons.
+                    frame.render_widget(
+                        Line::from(Span::styled(first.clone(), confirm_style)),
+                        row(inner, sy),
+                    );
+                    frame.render_widget(
+                        Line::from(Span::styled(second.clone(), confirm_style)),
+                        row(inner, hy),
+                    );
+                    heading_drawn = true;
+                    confirm_status_text = Some(confirm_line1(target));
                 } else {
                     frame.render_widget(
                         Line::from(Span::styled(confirm_line1(target), confirm_style)),
@@ -4779,6 +4794,22 @@ fn draw_addresses_subview(
                         Line::from(Span::styled(full.to_owned(), confirm_style)),
                         row(inner, hy),
                     );
+                } else if short_lines.len() >= 2 {
+                    // Rows 0 and 1 hold `Main address` and `local_aliases_error` (no hits):
+                    // show `SHORT_CONFIRM` whole on consecutive rows without touching the
+                    // field, action buttons, or list row.
+                    for (offset, line) in short_lines.iter().take(2).enumerate() {
+                        let r = row(inner, offset as u16);
+                        frame.render_widget(
+                            Line::from(Span::styled(" ".repeat(r.width as usize), confirm_style)),
+                            r,
+                        );
+                        frame.render_widget(
+                            Line::from(Span::styled(line.clone(), confirm_style)),
+                            r,
+                        );
+                    }
+                    confirm_status_text = Some(confirm_line1(target));
                 } else {
                     frame.render_widget(
                         Line::from(Span::styled(confirm_line1(target), confirm_style)),
@@ -4789,11 +4820,12 @@ fn draw_addresses_subview(
                 heading_drawn = true;
             }
             _ => {
-                confirm_status_text = Some(if width(full) <= room {
-                    full.to_owned()
+                if width(full) <= room {
+                    confirm_status_text = Some(full.to_owned());
                 } else {
-                    truncate(SHORT_CONFIRM, room)
-                });
+                    deferred_short_confirm = short_lines.len() >= 2;
+                    confirm_status_text = Some(truncate(SHORT_CONFIRM, room));
+                }
             }
         }
     }
@@ -4810,6 +4842,7 @@ fn draw_addresses_subview(
     }
 
     let avail = status_row.saturating_sub(y) as usize;
+    let mut selected_row_span: Option<(u16, u16)> = None;
     if entries.is_empty() && avail > 0 {
         frame.render_widget(
             Line::from(Span::styled(
@@ -4870,6 +4903,9 @@ fn draw_addresses_subview(
                     draw_pill_buttons(frame, app, theme, r, pills_w, inline_pills);
                 }
             }
+            if is_sel {
+                selected_row_span = Some((r.y - inner.y, r.y - inner.y + u16::from(extra_row)));
+            }
             y += 1;
             if is_sel && extra_row {
                 let btn_r = row(inner, y);
@@ -4900,6 +4936,21 @@ fn draw_addresses_subview(
         }
     }
 
+    if deferred_short_confirm
+        && info.busy.is_none()
+        && status_row >= 2
+        && selected_row_span.is_none_or(|(_, end)| end < status_row - 1)
+    {
+        for (offset, line) in short_lines.iter().take(2).enumerate() {
+            let r = row(inner, status_row - 1 + offset as u16);
+            frame.render_widget(
+                Line::from(Span::styled(" ".repeat(r.width as usize), confirm_style)),
+                r,
+            );
+            frame.render_widget(Line::from(Span::styled(line.clone(), confirm_style)), r);
+        }
+        confirm_status_text = None;
+    }
     if let Some(msg) = confirm_status_text
         && info.busy.is_none()
     {
@@ -6759,6 +6810,71 @@ mod tests {
             assert!(
                 screen_text.contains("click again to confirm."),
                 "short confirmation truncated at {w}x{h} key_bar={key_bar}:\n{screen_text}"
+            );
+        }
+
+        // Narrow widths (< 36 cols): SHORT_CONFIRM (30 chars) wraps cleanly across two lines
+        // without truncating or moving the delete pill between presses.
+        for (w, h, check_btn) in [
+            (35u16, 20u16, true),
+            (34, 20, true),
+            (32, 16, true),
+            (24, 14, false),
+        ] {
+            let mut app = App::demo();
+            app.set_platform(Platform::Browser);
+            app.set_key_bar(true);
+            let room = app.rooms[app.active].clone();
+            let mut info = InfoPopup::new(&room.id, &room.name, room.kind);
+            info.details = Some(full_settings_details());
+            info.setting_view = Some(SettingSubview::Addresses {
+                input: LineEdit::default(),
+                focus: 0,
+                selected: 3,
+                confirm_delete: None,
+                error: None,
+                notice: None,
+            });
+            app.modal = Some(Modal::RoomInfo(Box::new(info)));
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            terminal
+                .draw(|frame| crate::ui::draw(frame, &mut app))
+                .unwrap();
+            let before = check_btn.then(|| {
+                app.hits
+                    .rect_of(hit(Click::AddressDeleteLocal(3)))
+                    .expect("delete button")
+            });
+            let Some(Modal::RoomInfo(info)) = &mut app.modal else {
+                panic!("roominfo closed");
+            };
+            let Some(SettingSubview::Addresses { confirm_delete, .. }) = &mut info.setting_view
+            else {
+                panic!("addresses closed");
+            };
+            *confirm_delete = Some(long_alias.to_owned());
+            terminal
+                .draw(|frame| crate::ui::draw(frame, &mut app))
+                .unwrap();
+            if let Some(before) = before {
+                assert_eq!(
+                    app.hits.rect_of(hit(Click::AddressDeleteLocal(3))),
+                    Some(before),
+                    "delete button shifted at {w}x{h}"
+                );
+            }
+            let buf = terminal.backend().buffer();
+            let words = (0..h)
+                .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join(" ")
+                .split([' ', '│'])
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                words.contains(SHORT_CONFIRM),
+                "SHORT_CONFIRM cut at {w}x{h}: {words}"
             );
         }
     }
