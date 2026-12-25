@@ -624,8 +624,9 @@ async fn load_again(shell: Rc<Shell>, active: Option<ActiveLock>) {
 /// Called synchronously from `document`'s `"freeze"` listener (`A1-8`, `A1-9`, `H1`).
 /// Arms the session write fence synchronously (preventing `token_saver`, `SaveDraft`,
 /// `UnknownToken`, or shutdown from mutating shared `mr.session`/IndexedDB), shuts the gate
-/// before the SDK's own writes, pauses sync, and releases `mr.worker` while keeping `mr.page` so another tab's `"Use here"` never
-/// deadlocks. (Drafts were already flushed on `visibilitychange:hidden` before freeze.)
+/// before the SDK's own writes, pauses sync, and releases `mr.worker` while keeping `mr.page`
+/// so another tab's `"Use here"` never deadlocks. (Drafts were already flushed on
+/// `visibilitychange:hidden` before freeze.)
 pub(crate) fn on_freeze(shell: &Rc<Shell>) {
     if shell.stopped() {
         return;
