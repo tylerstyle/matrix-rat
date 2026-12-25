@@ -1,0 +1,84 @@
+# matrix-rat 1.9.2
+
+Smaller, quicker and easier on memory, above all in the browser, and more careful with what you
+type. No new features.
+
+## Before you upgrade
+
+- **Your profile stays as it is.** Going back to 1.9.1 works.
+- **Browser: old ended logins are cleaned up.** When a session ends, its messages and keys stay in
+  the browser. From now on matrix-rat keeps the newest one of each account, until you log out. Older
+  ones are deleted for good, keys and all, 30 days after they were set aside; for those that are
+  there already the 30 days begin with the update.
+- **Restart `matrix-rat serve`** if you use agents or scripts.
+
+## Faster and smaller
+
+- **The browser app starts sooner.** @NUMBERS from the timed run: 1.9.1 against 1.9.2, 1x and 4x@
+  Chromium now uses the compiled code it has kept from the last visit.
+- **The first visit loads @SIZE@** (@SIZE 1.9.1@ with 1.9.1).
+- **Saving and playing big files in the browser** goes in small pieces: saving 50 MB takes about 1 MB
+  of the app's memory instead of 50. @iPhone round, if there was one@
+- **The terminal app gives memory back** after a busy start (Linux with glibc): on an account with 200
+  rooms 102 MB a minute later, instead of 165.
+- **Photos on Android**: getting one ready takes about 0.3 seconds. In Chrome it could take 5 seconds
+  for each photo.
+
+## Fixed
+
+### Typing
+
+- **What you type while a new chat is being made** lands in that chat and in no other. The window has a
+  **Message** field for it, and closing it asks first if there is something in it.
+- **A draft from last time never gets lost behind what you type now.** If it comes a moment later, it
+  goes above your text, and `Enter` does not send it before you could see it.
+- **Terminal: what you wrote without a connection** is there after the next start, also when you have
+  already begun to write something else, when you had to log in again, or when the disk was full. If
+  matrix-rat cannot tell whether it already has a text, it shows it twice rather than lose it.
+- **A command with a text below it**, such as `/upload` above a draft, says what to do instead of taking
+  the text for a file's name.
+
+### In the browser
+
+- **Two tabs:** a page the browser froze in the middle of saving no longer writes over what another tab
+  did meanwhile. It loads itself again if nothing is lost by that, and otherwise asks. This was the
+  point still open in 1.9.1.
+
+### Logging in and verifying
+
+- **A login the server gave to another device is not kept.** matrix-rat logs it out again, says so, and
+  leaves the session you had as it was.
+- **A login by QR code that is not kept leaves nothing behind** on the disk.
+- **Verifying two of your own devices** also ends well if the other one is done a moment sooner.
+- **A request to verify in a chat** shows what became of it: completed, timed out, cancelled, or the
+  emoji did not match.
+- **"synced" means that the server has answered.** After 40 seconds of silence the status line says
+  "no answer", and the browser shows "offline" as soon as the device has no network.
+- **A message that cannot be read** offers the recovery key where that is what may help.
+
+### Windows and lists
+
+- **Finding people:** a line says when more people match than are shown, `▲` and `▼` show where there are
+  more, and the mouse wheel or a swipe goes through them.
+- **A key or a click only acts on the entry you saw.** If somebody takes back a request to join in the
+  moment you press `Enter`, the next person is not let in instead: nothing is highlighted until you
+  choose again. It is the same for pinned and saved messages, ignored users and a room's addresses,
+  also after you removed an entry yourself: to remove several, press `↓` before the next `Del`.
+- **Terminal: a tiny file that says it is a huge picture** no longer keeps a processor busy for seconds.
+- **Buttons, questions and notes** fit narrow phone screens and say "tap" where you tap. Requests to join
+  show the whole reason.
+- **A new recovery key is asked about twice**, because the old one stops working. `Enter` alone keeps the
+  old key.
+- **A mistyped server address** is named before anything is asked of it.
+
+## Good to know
+
+- **Tests:** @UNIT@ unit tests, @SERVER@ tests against a real homeserver, all of them on Continuwuity and
+  on Tuwunel, @BROWSER@ checks in a headless browser, 18 fuzz targets for 30 minutes each, and a round on
+  an Android phone.
+
+## For packagers and server operators
+
+- `matrix-sdk` stays at `=0.21.0`. The minimum Rust version (1.99), the profile format, the content
+  security policy and the supported browsers are unchanged.
+- `toml` is no longer a direct dependency: settings and themes are read with `toml_edit` alone.
