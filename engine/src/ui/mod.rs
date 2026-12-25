@@ -5260,6 +5260,16 @@ mod tests {
             popup.error = Some("Could not start the chat: the server took too long".into());
         }
         insta::assert_snapshot!("new_chat_not_started_phone", render(&mut phone, 41, 23));
+        // Esc was pressed: the last line asks whether that goes.
+        if let Some(Modal::New(popup)) = &mut phone.modal {
+            popup.drop_asked = true;
+        }
+        insta::assert_snapshot!("new_chat_asks_again_phone", render(&mut phone, 41, 23));
+        let mut asks = starting("Hello");
+        if let Some(Modal::New(popup)) = &mut asks.modal {
+            popup.drop_asked = true;
+        }
+        insta::assert_snapshot!("new_chat_asks_again", render(&mut asks, 80, 24));
     }
 
     /// What there is to say about a person before past messages are shared with them, and

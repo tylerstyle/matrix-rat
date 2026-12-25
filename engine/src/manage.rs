@@ -645,6 +645,9 @@ pub struct NewPopup {
     /// The first message to that person, typed while the chat is being made
     /// ([`Self::takes_message`]): it goes along into the chat's message box, unsent.
     pub message: LineEdit,
+    /// Esc was pressed with that message written: the window asks, in its last line, and only
+    /// the next Esc drops it. Whatever else is done takes the question back.
+    pub drop_asked: bool,
     pub name: LineEdit,
     pub topic: LineEdit,
     pub public: bool,
@@ -769,6 +772,7 @@ impl NewPopup {
             single: stage != Stage::Choose,
             user: LineEdit::new().with_max_bytes(FIELD_MAX),
             message: LineEdit::message().with_max_bytes(MESSAGE_MAX),
+            drop_asked: false,
             name: LineEdit::new().with_max_bytes(NAME_MAX),
             topic: LineEdit::new().with_max_bytes(FIELD_MAX),
             public: false,
@@ -830,6 +834,12 @@ impl NewPopup {
     /// them can be typed.
     pub fn takes_message(&self) -> bool {
         self.stage == Stage::Direct && self.busy.is_some()
+    }
+
+    /// There is a message in it that would be lost with the window, whether it is being typed
+    /// or waits for the next try.
+    pub fn message_written(&self) -> bool {
+        !crate::text::is_blank(&self.message)
     }
 
     /// Nothing is waited for any more, and nothing came of it: the form is as it was before,

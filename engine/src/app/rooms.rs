@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use super::begun::CHAT_BEGUN;
 use super::{
     App, bump_search_gen, search_debounce_deadline, take_due_search_debounce,
     validate_avatar_source,
@@ -55,6 +56,8 @@ pub struct ManageState {
     pub(super) pending_space: Option<(String, Instant)>,
     /// The demo's suggested rooms, by space and room id.
     pub(super) demo_suggested: Vec<(String, String)>,
+    /// Leaving the app or the page with a message begun in the "New chat" window.
+    pub(super) leaving: super::begun::Leaving,
 }
 
 /// Hand-written: the rooms and spaces waited for are named by their ids.
@@ -65,6 +68,7 @@ impl std::fmt::Debug for ManageState {
             .field("requests", &self.requests)
             .field("pending_space", &self.pending_space.is_some())
             .field("demo_suggested", &self.demo_suggested.len())
+            .field("leaving", &self.leaving)
             .finish()
     }
 }
@@ -199,6 +203,10 @@ impl App {
             _ => None,
         };
         if self.images.viewer_open() || self.video_open() {
+            return;
+        }
+        if self.message_written() {
+            self.show_toast(CHAT_BEGUN);
             return;
         }
         if matches!(self.modal, Some(Modal::New(ref popup)) if popup.busy.is_none()) {
@@ -1245,8 +1253,11 @@ impl App {
         }
     }
 
-    /// Esc: one step back.
+    /// Esc: one step back. A message that was written goes only when asked twice.
     pub(super) fn manage_escape(&mut self) {
+        if self.message_holds_window() {
+            return;
+        }
         if let Some(Modal::RoomInfo(info)) = &mut self.modal
             && info.pending.is_none()
             && info.busy.is_some()
@@ -7427,6 +7438,8 @@ mod tests {
         find(&text, "hello");
         find(&text, "not allowed");
         assert!(new_popup(&app).single, "Esc closes the window");
+        app.on_event(key(KeyCode::Esc));
+        assert_eq!(&*new_popup(&app).message, "hello", "it asks first");
         app.on_event(key(KeyCode::Esc));
         assert!(app.modal.is_none());
         // An answer about someone who is no longer listed asks nothing.

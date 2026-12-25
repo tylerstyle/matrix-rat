@@ -3,6 +3,7 @@
 #[cfg(all(test, not(target_family = "wasm")))]
 mod again;
 mod attach;
+mod begun;
 mod big_upload;
 mod catching;
 mod code;
@@ -2036,9 +2037,10 @@ impl App {
         }
         // The page that loads again would not have the recovery key that is shown, or
         // waits to be, or is being made: it is not shown again. Nor the voice message
-        // recorded here.
+        // recorded here, nor the message begun to somebody there is no chat with yet.
         if self.recovery_holds_leaving(crate::recovery::Leave::Reload)
             || self.voice_holds_leaving(crate::recovery::Leave::Reload)
+            || self.message_holds_leaving(crate::recovery::Leave::Reload)
         {
             return;
         }
@@ -2186,11 +2188,12 @@ impl App {
     /// The user asked to quit (a key, the palette, a command, a menu). Quitting would
     /// throw a recovery key away unseen: one on screen is saved first, and one being
     /// made is left only when asked twice. So is a voice message recorded here and not
-    /// sent. (The shell ending the app, by a signal or a closed window, is not held up:
+    /// sent, and a message begun to somebody there is no chat with yet. (The shell ending the app, by a signal or a closed window, is not held up:
     /// [`Self::quit`].)
     pub(super) fn quit_asked(&mut self) {
         if !self.recovery_holds_leaving(crate::recovery::Leave::Quit)
             && !self.voice_holds_leaving(crate::recovery::Leave::Quit)
+            && !self.message_holds_leaving(crate::recovery::Leave::Quit)
         {
             self.should_quit = true;
         }
@@ -3756,6 +3759,11 @@ impl App {
             self.os_requests
                 .push(OsRequest::RaiseWindow(command.clone()));
         }
+        // (Nor is it opened over a message that was begun: that is said instead.)
+        if self.message_written() {
+            self.show_toast(begun::CHAT_BEGUN);
+            return;
+        }
         // A jump to a message that is still on its way would take the view
         // somewhere else afterwards.
         self.cancel_pending_jump();
@@ -4455,7 +4463,8 @@ impl App {
         if let Some(Modal::New(popup)) = &mut self.modal {
             popup.clear_user_search();
             popup.clear_dir_search();
-            // What was written to somebody goes with the account it was written from.
+            // What was written to somebody goes with the account it was written from
+            // (`keep_begun_chat` has it if that account did not log out).
             popup.stop_waiting();
             popup.message.clear();
         }
@@ -6596,6 +6605,12 @@ impl App {
             self.show_toast(recovery::SAVE_FIRST);
             return;
         }
+        // Nor does another window take the place of a message that was begun. (Of the login
+        // form's session it is kept: `keep_begun_chat`.)
+        if self.message_written() && !matches!(modal, Modal::Login(_)) {
+            self.show_toast(begun::CHAT_BEGUN);
+            return;
+        }
         if matches!(modal, Modal::Recovery(_)) {
             // However it opened: the popup that waited for a pause in the typing is
             // this one.
@@ -6974,7 +6989,10 @@ impl App {
         // in Keybinds bypasses `on_modal_key` via `on_key`, and calls `close_modal()`
         // on plain Esc itself).
         if code == KeyCode::Esc {
-            self.close_modal();
+            // Held down, it does not drop a message that was written.
+            if key.kind != KeyEventKind::Repeat || !self.message_written() {
+                self.close_modal();
+            }
             return;
         }
         let plain = !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
@@ -7428,6 +7446,7 @@ impl App {
                 self.unread.session_begins();
                 self.discover_push();
                 self.flush_offline_drafts();
+                self.reopen_begun_chat();
                 if restarted {
                     self.resume_after_restart();
                 }
@@ -8273,6 +8292,9 @@ impl App {
             return;
         }
         let before = self.keys_place();
+        // (Esc held down asks nothing and answers nothing: `on_modal_key`.)
+        let held = matches!(&event, InputEvent::Key(key) if key.kind == KeyEventKind::Repeat);
+        let asked = !held && self.asks_to_drop();
         self.show_open_field(&event);
         self.typing_from = Some(self.composer_mark());
         self.first_room_used(&event);
@@ -8387,6 +8409,7 @@ impl App {
         // opened it may still look rooms up by their place in the list.
         self.hide_left_replaced();
         self.typing_from = None;
+        self.message_used(input, asked);
         self.note_keys_went(input, &before);
     }
 
@@ -17602,6 +17625,11 @@ mod tests {
         chat.stop_waiting();
         chat.error = Some("Could not start the chat: private.example said no".into());
         shown.push(format!("{app:?} {:?}", app.text_focus()));
+        // Kept while nobody is logged in.
+        app.keep_begun_chat("@alice:private.example");
+        assert_eq!(app.offline_drafts.kept_chats.len(), 1);
+        shown.push(format!("{app:?} {:?}", app.offline_drafts));
+        app.offline_drafts.clear();
         // And what became of one, waiting to be told.
         app.tell_later
             .push_back("@bob:private.example: Identity changed".into());

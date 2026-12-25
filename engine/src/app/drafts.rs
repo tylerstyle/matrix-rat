@@ -144,6 +144,10 @@ pub struct OfflineDrafts {
     /// down when it came): a quit before the merge writes it back below this run's
     /// edits instead of over it.
     unmerged_file: Option<(String, Vec<PendingDraft>)>,
+    /// By account, the message that was begun in the "New chat" window as the session ended.
+    /// Its chat is not there, so it is no draft: the window opens again with it
+    /// ([`App::reopen_begun_chat`]).
+    pub(super) kept_chats: HashMap<String, super::begun::KeptChat>,
 }
 
 /// Hand-written: never print account IDs, room IDs, thread IDs, or draft text.
@@ -168,6 +172,7 @@ impl std::fmt::Debug for OfflineDrafts {
                 "unmerged_file",
                 &self.unmerged_file.as_ref().map(|(_, drafts)| drafts.len()),
             )
+            .field("kept_chats", &self.kept_chats.len())
             .finish()
     }
 }
@@ -179,6 +184,7 @@ impl OfflineDrafts {
         self.applied_file_owner = None;
         self.file_locked = false;
         self.unmerged_file = None;
+        self.kept_chats.clear();
     }
 
     pub(super) fn mark_file_locked(&mut self) {
@@ -1292,8 +1298,8 @@ impl App {
         }
     }
 
-    /// Preserves unsaved open-composer text, recent `SaveDraft`s, and unacknowledged
-    /// text sends in `offline_drafts` right before `reset_session()` runs for an
+    /// Preserves unsaved open-composer text, recent `SaveDraft`s, unacknowledged text
+    /// sends, and a message begun in the "New chat" window in `offline_drafts` right before `reset_session()` runs for an
     /// involuntary session interruption (`NeedReauth`, `NeedLogin`, `Blocked`). Never
     /// called on explicit user logout.
     pub(super) fn stash_for_session_reset(&mut self, keep_empty: bool) {
@@ -1303,6 +1309,7 @@ impl App {
         let Some(owner) = self.user_id.clone() else {
             return;
         };
+        self.keep_begun_chat(&owner);
         self.note_draft();
         // The open conversation's draft is kept as written, without what is out.
         let mut kept_as_written = None;

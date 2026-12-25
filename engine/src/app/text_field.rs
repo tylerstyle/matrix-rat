@@ -609,9 +609,13 @@ impl App {
     }
 
     /// What is in the composer now: for the browser's stopped page, which offers to copy
-    /// it (a draft is stored only after a pause in typing).
+    /// it (a draft is stored only after a pause in typing). A message begun in the "New chat"
+    /// window goes before it: that one is stored nowhere, and the draft behind the window is.
     pub fn composer_text(&self) -> &str {
-        self.composer.text()
+        match &self.modal {
+            Some(Modal::New(popup)) if popup.message_written() => popup.message.as_str(),
+            _ => self.composer.text(),
+        }
     }
 
     /// Tells the engine whether the browser reports a coarse primary pointer (phone/tablet):
@@ -943,10 +947,12 @@ impl App {
                 match popup.stage {
                     // Enter on a person picked from the search: their profile (a chat
                     // starts from there), or their ID into the field.
-                    NewStage::Direct if popup.user_selected.is_some() => {
+                    NewStage::Direct
+                        if popup.user_selected.is_some() && !popup.message_written() =>
+                    {
                         line(target, K::Identifier, field, "User ID", "Open profile", Go)
                     }
-                    NewStage::Invite if popup.user_selected.is_some() => {
+                    NewStage::Direct | NewStage::Invite if popup.user_selected.is_some() => {
                         line(target, K::Identifier, field, "User ID", "Pick", Done)
                     }
                     NewStage::Direct => {

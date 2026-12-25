@@ -23816,7 +23816,8 @@ if (sessionUrl && part("new-chat")) {
     const empty = await until(async () => (await field(page)).value === "");
     ok("new-chat: the user sends it there", !!roomId && sentOnce && empty, JSON.stringify({ room: !!roomId, sentOnce, empty }));
 
-    // The window is closed before the answer: nothing opens, and what was typed is gone.
+    // The window is closed before the answer: that asks first, as the page does before it goes.
+    // Then nothing opens, and what was typed is gone.
     await page.cmd("Fetch.disable");
     await page.cmd("Fetch.enable", { patterns: [{ urlPattern: "*/createRoom*", requestStage: "Request" }] });
     const closed = {};
@@ -23825,15 +23826,40 @@ if (sessionUrl && part("new-chat")) {
     await insert(`@nobody_${mark}:${(b.user_id ?? ":").split(":").slice(1).join(":")}`);
     await page.key("Enter", "Enter", 13);
     closed.asked = await until(() => held.length === 1);
-    await insert("not for anybody");
+    await insert("not for");
+    const there = async () => {
+      const text = await page.text();
+      return text.includes("Start a direct chat") && text.includes("not for");
+    };
+    const asksAgain = () => page.waitFor((t) => /(Tap again to drop|Esc again drops) your message/.test(t),
+      "the window asks before the message goes", 5000);
+    const leaving = waitEvent(
+      "Page.javascriptDialogOpening",
+      (d) => d.sessionId === page.sessionId && d.params.type === "beforeunload",
+      8000,
+    ).catch(() => null);
+    page.cmd("Page.reload").catch(() => {});
+    closed.reloadAsks = !!(await leaving);
+    if (closed.reloadAsks) await page.cmd("Page.handleJavaScriptDialog", { accept: false }).catch(() => {});
+    closed.keptByReload = await there();
+    // The phone's Back.
+    await page.eval("history.back()");
+    closed.backAsks = await asksAgain();
+    closed.keptByBack = await there();
+    await insert(" anybody");
+    closed.goesOn = await page.waitFor((t) => t.includes("not for anybody") && !t.includes("your message"),
+      "typing on takes the question back", 5000);
     await page.key("Escape", "Escape", 27);
+    closed.escAsks = await asksAgain();
+    closed.keptByEsc = await there();
+    await page.eval("history.back()");
     closed.gone = await page.waitGone("Start a direct chat", 5000);
     await answer("Fetch.continueRequest");
     await sleep(3000);
     const after = await page.text();
     closed.nothingLeft = !after.includes("not for anybody") && !((await field(page)).value ?? "").includes("not for");
     closed.sent = sentCount() === sentBefore + 1;
-    ok("new-chat: an answer after the window was closed opens nothing, and what was typed there goes nowhere",
+    ok("new-chat: closing the window or loading the page again asks before what is typed goes; an answer after that opens nothing",
       Object.values(closed).every(Boolean), JSON.stringify(closed));
   } finally {
     await page.cmd("Fetch.disable").catch(() => {});

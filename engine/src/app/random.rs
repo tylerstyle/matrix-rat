@@ -1246,6 +1246,8 @@ enum Question {
     Button(Confirm),
     /// The role that the last admin would get.
     LastAdmin(usize),
+    /// The message written in the "New chat" window, to drop.
+    Message,
 }
 
 /// The question that is open now.
@@ -1277,6 +1279,7 @@ fn asks_again(app: &App) -> Option<Question> {
             let button = popup.confirm.clone().map(Question::Button);
             button.or_else(|| last_admin(&popup.role_chooser))
         }
+        Modal::New(form) => form.drop_asked.then_some(Question::Message),
         _ => None,
     }
 }

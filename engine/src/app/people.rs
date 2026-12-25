@@ -179,6 +179,10 @@ impl App {
             if popup.busy.is_some() {
                 return;
             }
+            if popup.message_written() {
+                self.show_toast(super::begun::CHAT_BEGUN);
+                return;
+            }
             let Some(picked) = popup.user_results.get(index).cloned() else {
                 return;
             };

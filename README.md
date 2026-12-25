@@ -457,8 +457,10 @@ rooms, and matrix.org's when yours has nothing for the search; a room's address
 their profile. Rooms are previewed before joining or knocking; opening an unjoined room link
 uses the same preview. While the server makes a new direct chat, its window has a **Message**
 field for the first message: what you type there (`Enter` makes a new line) goes into the chat's
-message box as the chat opens, for you to send. If the chat cannot be started, the text waits for
-the next try; closing the window drops it.
+message box as the chat opens, for you to send. If the chat cannot be started, or your login ends
+meanwhile, the text waits for the next try. It is stored nowhere until the chat opens: `Esc` asks
+before it drops what you wrote (press it again), **Quit** asks too, and so does the browser before
+the page closes or loads again.
 In Room info (`F4`), see which spaces the room belongs to (`In spaces`), the server's
 message retention policy when advertised (`Retention`), and any room image packs (with
 **"Use this pack in all rooms"** on stable packs); moderators can accept, decline, or ban

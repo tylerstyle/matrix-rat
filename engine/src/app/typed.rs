@@ -1220,7 +1220,7 @@ mod tests {
         assert_eq!(sent(&mut commands), Vec::<String>::new());
     }
 
-    /// Esc drops what was typed with the window, also when the chat is made already and only
+    /// Esc, pressed twice, drops what was typed with the window, also when the chat is made already and only
     /// not listed yet: it does not open then, and nothing is put anywhere.
     #[test]
     fn what_is_begun_goes_nowhere_once_the_window_is_closed() {
@@ -1232,6 +1232,8 @@ mod tests {
             if made {
                 answered(&mut app, Ok(BOB.into()));
             }
+            press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+            assert_eq!(begun(&app), "hello", "the first one asks");
             press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
             assert!(app.modal.is_none());
             if !made {
@@ -1253,6 +1255,7 @@ mod tests {
         chat_asked_for(&mut app, &mut commands);
         let older = app.manage.requests_for_test();
         type_in(&mut app, "for bob");
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         chat_asked_for(&mut app, &mut commands);
         type_in(&mut app, "for cat");
@@ -1361,9 +1364,10 @@ mod tests {
         assert_eq!(sent(&mut commands), Vec::<String>::new());
     }
 
-    /// The session ends elsewhere: what was begun is wiped with the window.
+    /// The session ends elsewhere: what was begun goes into no chat of the next one by itself.
+    /// (It waits in its window, see [`crate::app::begun`].)
     #[test]
-    fn what_is_begun_is_gone_with_the_session() {
+    fn what_is_begun_goes_into_no_chat_after_the_session() {
         let (mut app, mut commands) = connected();
         chat_asked_for(&mut app, &mut commands);
         type_in(&mut app, "hello");

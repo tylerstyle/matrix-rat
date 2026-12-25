@@ -2787,6 +2787,17 @@ pub(super) fn extra_sweep_fixtures() -> Vec<Fixture> {
             backdrop_ignored: false,
         },
         Fixture {
+            name: "extra: new chat starting asked again",
+            setup: |app| {
+                let mut popup = first_message("Hello Bob,\nare you there?");
+                popup.busy = Some("Starting the chat…");
+                popup.drop_asked = true;
+                app.modal = Some(Modal::New(Box::new(popup)));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
             name: "extra: new chat not started",
             setup: |app| {
                 let mut popup = first_message("Hello Bob,\nare you there?");
@@ -3121,6 +3132,7 @@ fn key_interactive_popups_keep_controls_visible_on_narrow_phones() {
         "extra: keys new recovery key",
         "extra: keys new recovery key asked again",
         "extra: new chat starting",
+        "extra: new chat starting asked again",
         "extra: new chat not started",
     ];
     let mut all_fixtures = fixtures();
