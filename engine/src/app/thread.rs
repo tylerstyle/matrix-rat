@@ -404,8 +404,14 @@ impl App {
             self.close_timeline_viewer();
             self.stop_recording();
             self.stop_draft_audio();
-            // The thread's unsent text goes to the store while it still is the open draft.
+            // The thread's unsent text goes to the store while it still is the open draft. A
+            // draft that waits for a command there is back if the command is gone
+            // (`leave_open_room`).
+            self.cancel_compose();
             self.save_draft();
+            if self.composer.text().trim().is_empty() {
+                self.restore_aside_draft();
+            }
         }
         let Some(view) = self.threads.open.take() else {
             return false;
@@ -514,12 +520,8 @@ impl App {
                 _ => self.rooms[index].draft.as_str(),
             },
         };
-        let text = match crate::upload::command_argument(text) {
-            Some(_) => self.attach.stashed(scope),
-            None => text,
-        };
-        // With what is kept aside there for a slash command being written.
-        Some(self.with_aside(scope, text))
+        // With what waits there for a command being written.
+        Some(self.with_waiting(scope, text))
     }
 
     /// What waits to be written on in a conversation that is not the one being written in: a
@@ -561,10 +563,10 @@ impl App {
             if self.takes_caption(&scope, &below) {
                 self.attach
                     .merge_stashed_draft(scope.clone(), text.to_owned());
-                return self.attach.stashed(&scope).to_owned();
+            } else {
+                self.put_aside_above(&scope, text, Vec::new());
             }
-            self.put_aside_above(&scope, text, Vec::new());
-            return self.with_aside(&scope, &below);
+            return self.with_waiting(&scope, &below);
         }
         let merged = if below.trim().is_empty() {
             text.to_owned()

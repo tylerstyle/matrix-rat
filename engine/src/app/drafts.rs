@@ -751,7 +751,7 @@ impl Drafts {
 }
 
 /// `upper`, which was written first, above `lower`.
-fn above(upper: &str, lower: &str) -> String {
+pub(super) fn above(upper: &str, lower: &str) -> String {
     if upper.trim().is_empty() {
         lower.to_owned()
     } else if lower.trim().is_empty() {
@@ -814,34 +814,33 @@ impl App {
             ComposeMode::Edit(_) => self.edit_stash.as_deref().unwrap_or_default(),
             ComposeMode::Normal | ComposeMode::Reply(_) => self.composer.text(),
         };
-        // Neither is an `/upload` command; again, what was put aside for it is.
-        let text = match crate::upload::command_argument(text) {
-            Some(_) => self.attach.stashed(scope),
-            None => text,
-        };
-        self.with_aside(scope, text)
+        self.with_waiting(scope, text)
     }
 
-    /// `text`, the unsent text of `scope`, as it is to be stored. A saved draft kept
-    /// aside for a carried slash command is never dropped: while the command (or an
-    /// empty composer) stays, the aside draft is stored; if plain text somehow sits
-    /// beside it (e.g. behind an edit), both are. Also for a conversation that is not
-    /// the open one: what is kept aside stays with it.
-    pub(super) fn with_aside(&self, scope: &Scope, text: &str) -> String {
-        if let Some(aside) = self.drafts.aside.get(scope) {
-            return if is_slash_command(text)
-                || text.trim().is_empty()
-                || text.trim() == aside.text.trim()
-            {
-                aside.text.clone()
-            } else {
-                format!("{}\n\n{text}", aside.text)
-            };
-        }
-        if text.trim().is_empty() {
-            String::new()
+    /// The draft that waits in `scope` until the command written there is done, whatever is
+    /// in the message box by now: what is aside for it, with the caption of an `/upload`
+    /// below. Empty if there is none.
+    fn waits_in(&self, scope: &Scope) -> String {
+        let aside = self.drafts.aside.get(scope);
+        let aside = aside.map_or("", |aside| aside.text.as_str());
+        above(aside, self.attach.stashed(scope))
+    }
+
+    /// `text`, the unsent text of `scope`, as it is to be stored: below what waits there,
+    /// which is never dropped. A command alone is no draft beside that (and an `/upload` is
+    /// none in any case); one with a text below it is. Also for a conversation that is not
+    /// the open one: what waits stays with it.
+    pub(super) fn with_waiting(&self, scope: &Scope, text: &str) -> String {
+        let waits = self.waits_in(scope);
+        let alone = !waits.trim().is_empty() && is_slash_command(text);
+        if alone
+            || crate::upload::command_argument(text).is_some()
+            || text.trim().is_empty()
+            || text.trim() == waits.trim()
+        {
+            waits
         } else {
-            text.to_owned()
+            above(&waits, text)
         }
     }
 
@@ -868,6 +867,35 @@ impl App {
         }
     }
 
+    /// The same below what is aside there: it was written later.
+    fn put_aside_below(
+        &mut self,
+        scope: Scope,
+        text: String,
+        mut marks: Vec<crate::complete::MentionMark>,
+    ) {
+        let aside = self.drafts.aside.entry(scope).or_default();
+        if aside.text.trim().is_empty() {
+            *aside = AsideDraft { text, marks };
+        } else if aside.text.trim() != text.trim() {
+            crate::complete::anchor_marks_in_segment(&text, &mut marks, aside.text.len() + 2);
+            crate::complete::anchor_marks_in_segment(&aside.text, &mut aside.marks, 0);
+            aside.marks.append(&mut marks);
+            aside.text = format!("{}\n\n{text}", aside.text);
+        }
+    }
+
+    /// The caption that waits in the open conversation for an `/upload` waits like any other
+    /// draft from now on: the command is another one, or none.
+    fn put_caption_aside(&mut self) {
+        if let Some(scope) = self.attach_scope() {
+            let caption = self.attach.take_stashed(&scope);
+            if !caption.trim().is_empty() {
+                self.put_aside_below(scope, caption, Vec::new());
+            }
+        }
+    }
+
     /// A text is about to go below what is being written in the open conversation. If that is
     /// a command, the draft that waits for it comes above it: all is one text from now on,
     /// and stored as one.
@@ -880,10 +908,7 @@ impl App {
             true => self.edit_stash.clone().unwrap_or_default(),
             false => self.composer.text().to_owned(),
         };
-        let caption = match crate::upload::command_argument(&front) {
-            Some(_) => self.attach.take_stashed(&scope),
-            None => String::new(),
-        };
+        let caption = self.attach.take_stashed(&scope);
         if !editing {
             if !caption.trim().is_empty() {
                 self.merge_draft_with_marks(&caption, Vec::new());
@@ -1339,22 +1364,22 @@ impl App {
         true
     }
 
-    /// Once a carried `/command` is edited into plain text, puts the aside draft back
-    /// into the composer right away so leaving, quitting or sending can never lose it.
-    /// Text starting with `//` stays unmerged so the leading `//` escape still works on
-    /// send (while `draft_text` still saves both on leave or quit).
+    /// Once a carried `/command` is edited into plain text, puts the draft that waits for it
+    /// back into the composer right away, above that, so that it is seen, and leaving,
+    /// quitting or sending can never lose it. So with a text below an `/upload`, which is not
+    /// run then. Another command takes such a text with it, and one starting with `//` works
+    /// only at the start: there the draft stays aside (and `draft_text` has both). Nor does it
+    /// come into an emptied composer, where the next Backspace would take it away again.
     pub(super) fn reclaim_aside_if_plain(&mut self) {
         if matches!(self.compose_mode, ComposeMode::Edit(_)) {
             return;
         }
-        let text = self.composer.text();
-        if text.trim().is_empty() || starts_with_slash(text) {
-            return;
+        if crate::upload::command_argument(self.composer.text()).is_none() {
+            self.put_caption_aside();
         }
-        let Some(scope) = self.attach_scope() else {
-            return;
-        };
-        if self.drafts.aside.contains_key(&scope) {
+        let text = self.composer.text();
+        let command = starts_with_slash(text) && !crate::upload::is_command_with_text_below(text);
+        if !text.trim().is_empty() && !command {
             self.restore_aside_draft();
         }
     }
@@ -1381,6 +1406,7 @@ impl App {
     /// Stashes any non-empty composer draft (and its marks) into `self.drafts.aside`,
     /// sets the composer to `prefix`, focuses `Pane::Composer`, and syncs completion.
     pub(super) fn stash_draft_for_command(&mut self, prefix: &str) {
+        self.put_caption_aside();
         let text = self.composer.text();
         if !text.trim().is_empty()
             && let Some(scope) = self.attach_scope()
@@ -1389,20 +1415,8 @@ impl App {
                 self.clear_completion_marks();
             } else {
                 let text = self.composer.take();
-                let mut marks = std::mem::take(&mut self.complete.marks);
-                if let Some(existing) = self.drafts.aside.get_mut(&scope) {
-                    let offset = existing.text.len() + 2;
-                    crate::complete::anchor_marks_in_segment(&text, &mut marks, offset);
-                    crate::complete::anchor_marks_in_segment(
-                        &existing.text,
-                        &mut existing.marks,
-                        0,
-                    );
-                    existing.marks.extend(marks);
-                    existing.text = format!("{}\n\n{text}", existing.text);
-                } else {
-                    self.drafts.aside.insert(scope, AsideDraft { text, marks });
-                }
+                let marks = std::mem::take(&mut self.complete.marks);
+                self.put_aside_below(scope, text, marks);
             }
         } else {
             self.clear_completion_marks();

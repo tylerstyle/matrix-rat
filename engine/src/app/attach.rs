@@ -747,7 +747,9 @@ impl App {
         if upload::command_argument(self.composer.text()).is_some() {
             return;
         }
-        let draft = self.composer.take();
+        // (Below what waits there already, if anything does.)
+        let waits = self.attach.take_stashed(&scope);
+        let draft = super::drafts::above(&waits, &self.composer.take());
         if !draft.trim().is_empty() {
             self.attach.stash.insert(scope, draft);
         }
@@ -805,8 +807,7 @@ impl App {
     /// yet) and the draft comes back. False if the composer holds no such command.
     pub(super) fn upload_command(&mut self) -> bool {
         let text = self.composer.text().to_owned();
-        let command = text.trim().split("\n\n").next().unwrap_or_default();
-        if upload::has_text_below(&text) && upload::command_argument(command).is_some() {
+        if upload::is_command_with_text_below(&text) {
             self.show_toast("Take the command or the text below it out first");
             return true;
         }
