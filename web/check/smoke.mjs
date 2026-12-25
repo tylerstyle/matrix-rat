@@ -20553,9 +20553,10 @@ if (only?.has("crash-note-panic")) {
   }
 
   // 4d. The same in a browser without Web Locks, where the tab has the session by its entry in
-  //     mr.tab_owner. The page loads again before its worker has ended, and nothing of the module
-  //     runs any more: the entry must be gone by then, or the new start takes it for another
-  //     tab's. It goes behind a gate that is shut for good.
+  //     mr.tab_owner. The page loads again before its worker has ended, with nothing of the
+  //     module's running any more (here the loader never hears of the worker's end, and the
+  //     module not of `pagehide`, so that it is always so). The entry must be gone by then, or
+  //     the new start takes it for another tab's. It goes behind a gate that is shut for good.
   const peerPage = await Page.open("crash-note-panic-peer", null, 1280, 800);
   try {
     await peerPage.cmd("Page.addScriptToEvaluateOnNewDocument", { source: `(() => {
@@ -20566,6 +20567,7 @@ if (only?.has("crash-note-panic")) {
         remove.apply(this, arguments);
         if (named) sessionStorage.setItem("smoke.gate", JSON.stringify([window.__mrDbGate.reopen(), window.__mrDbGate.refused()]));
       };
+      addEventListener("pagehide", (ev) => { if (window.__beforePanic) ev.stopImmediatePropagation(); }, true);
     })()` });
     await peerPage.navigate(pageUrl);
     await peerPage.waitText("Log in to Matrix", 30000);
@@ -20573,6 +20575,7 @@ if (only?.has("crash-note-panic")) {
     const ownerBefore = await ownerOf();
     const panicked = await peerPage.eval(`(() => {
       window.__beforePanic = true;
+      window.__mrCrashOverlay = { ...window.__mrCrashOverlay, notifyWorkerStopped() {} };
       document.dispatchEvent(new Event("freeze"));
       try { indexedDB.open("crash-note-panic-refused"); } catch (_) { /* refused */ }
       try { window.wasmBindings.test_crash_hook_panic(); } catch (err) { return String(err?.name || "Error"); }
