@@ -832,7 +832,9 @@ There is no command that lists or removes profiles; a profile is its two folders
   The browser app keeps them too, in the page's storage (`localStorage`): up to 20, as
   `mr.previous.<n>.session` (the session, without its tokens) and
   `mr.previous.<n>.passphrase` (the key of its stores in IndexedDB), though it has no
-  way yet to open one again. A session the server ended stays in `mr.session`, without
+  way yet to open one again. Of each account the newest one that still has its stores stays
+  until a logout; the others are deleted for good, keys and all, 30 days after they were set
+  aside. A session the server ended stays in `mr.session`, without
   its tokens, until a login sets it aside or a logout deletes it. The stores a logout
   leaves for the next start to delete are listed in `mr.logged_out` until they are
   gone. The room that is open is kept for this tab alone (`mr.open_room` in

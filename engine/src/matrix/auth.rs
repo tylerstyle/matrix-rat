@@ -23,6 +23,8 @@ mod kv;
 mod leftovers;
 #[cfg(any(target_family = "wasm", test))]
 mod oauth;
+#[cfg(any(target_family = "wasm", test))]
+pub(super) mod old_logins;
 #[cfg(target_family = "wasm")]
 mod page;
 #[cfg(any(target_family = "wasm", test))]
