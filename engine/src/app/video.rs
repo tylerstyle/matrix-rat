@@ -1133,9 +1133,27 @@ mod tests {
         const MP4: &[u8] = b"\0\0\0\x18ftypisom\0\0\x02\0";
         const AVI: &[u8] = b"RIFF\0\0\0\0AVI LIST";
         type Meanwhile = fn(&mut App);
+        struct Case {
+            name: &'static str,
+            on_phone: bool,
+            /// What happened between the click and the answer.
+            meanwhile: Meanwhile,
+            /// How the answer begins, its size, and the number it answers.
+            bytes: &'static [u8],
+            size: u64,
+            id: u64,
+        }
+        fn case(name: &'static str, meanwhile: Meanwhile) -> Case {
+            Case {
+                name,
+                on_phone: false,
+                meanwhile,
+                bytes: MP4,
+                size: MP4.len() as u64,
+                id: 1,
+            }
+        }
         let nothing: Meanwhile = |_| {};
-        let only_mp4: Meanwhile =
-            |app| app.set_video_formats(Formats::default().with(Format::Mp4, true));
         // The same answer once more: the video is with the player already.
         let answered: Meanwhile = |app| {
             app.on_matrix(MatrixEvent::VideoFetched {
@@ -1147,42 +1165,39 @@ mod tests {
                 Stage::Fetching
             ));
         };
-        let small = MP4.len() as u64;
-        let phone = crate::video::max_file(true);
-        let desktop = crate::video::max_file(false);
-        let cases: [(&str, bool, Meanwhile, &[u8], u64, u64); 9] = [
-            ("closed", false, |app| app.close_video(), MP4, small, 1),
-            (
-                "another is played",
-                false,
-                |app| app.click_image(1),
-                MP4,
-                small,
-                1,
-            ),
-            (
-                "logged out",
-                false,
-                |app| app.reset_session(),
-                MP4,
-                small,
-                1,
-            ),
-            ("never asked for", false, nothing, MP4, small, 99),
-            ("came already", false, answered, MP4, small, 1),
-            ("too large", false, nothing, MP4, desktop + 1, 1),
-            ("too large for a phone", true, nothing, MP4, phone + 1, 1),
-            ("a kind that is not played", false, only_mp4, AVI, small, 1),
-            (
-                "no player",
-                false,
-                |app| app.video.browser = None,
-                MP4,
-                small,
-                1,
-            ),
-        ];
-        for (case, on_phone, meanwhile, bytes, size, id) in cases {
+        for Case {
+            name,
+            on_phone,
+            meanwhile,
+            bytes,
+            size,
+            id,
+        } in [
+            case("closed", |app| app.close_video()),
+            case("another is played", |app| app.click_image(1)),
+            case("logged out", |app| app.reset_session()),
+            case("came already", answered),
+            case("no player", |app| app.video.browser = None),
+            Case {
+                id: 99,
+                ..case("never asked for", nothing)
+            },
+            Case {
+                size: crate::video::max_file(false) + 1,
+                ..case("too large", nothing)
+            },
+            Case {
+                on_phone: true,
+                size: crate::video::max_file(true) + 1,
+                ..case("too large for a phone", nothing)
+            },
+            Case {
+                bytes: AVI,
+                ..case("a kind that is not played", |app| {
+                    app.set_video_formats(Formats::default().with(Format::Mp4, true));
+                })
+            },
+        ] {
             let (mut app, _cmds) = browser_app(
                 vec![
                     video_msg("v1", "clip.mp4", Some(4096), Some("video/mp4")),
@@ -1199,12 +1214,12 @@ mod tests {
                 id,
                 result: Ok(Content::Held(held)),
             });
-            assert!(!is_held(), "{case}");
+            assert!(!is_held(), "{name}");
             assert!(
                 !app.take_os_requests()
                     .iter()
                     .any(|request| matches!(request, OsRequest::PlayVideo { .. })),
-                "{case}"
+                "{name}"
             );
         }
 
