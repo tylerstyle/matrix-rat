@@ -20515,9 +20515,10 @@ if (only?.has("crash-note-panic")) {
         window.__beforePanic = true;
         document.dispatchEvent(new Event("freeze"));
         let refused = "";
+        let panicked = "";
         try { indexedDB.open("crash-note-panic-refused"); } catch (err) { refused = String(err?.name || "Error"); }
-        try { window.wasmBindings.test_crash_hook_panic(); } catch (_) { /* the panic's end */ }
-        return refused;
+        try { window.wasmBindings.test_crash_hook_panic(); } catch (err) { panicked = String(err?.name || "Error"); }
+        return [refused, panicked, document.getElementById("overlay").getAttribute("data-crash-recorded")];
       })()`);
       let again = false;
       for (let n = 0; n < 50 && !again; n++) {
@@ -20539,7 +20540,8 @@ if (only?.has("crash-note-panic")) {
     const said = lines.filter((l) => /and a task panicked over it at web\/src\/start\.rs:\d+$/.test(l)).length;
     const crashes = lines.filter((l) => l.includes("stopped by a")).length;
     ok("crash-note-panic: a panic over a write that was refused while frozen loads the page again, at most twice, and leaves no crash note",
-      runs.length === 3 && runs.every(({ refused }) => refused === "AbortError") &&
+      runs.length === 3 && runs.every(({ refused: [refused, panicked, recorded] }) =>
+        refused === "AbortError" && panicked === "RuntimeError" && recorded === null) &&
       runs[0].back && runs[1].back && !runs[2].again &&
       words.shown && words.text.endsWith("Reload to continue.") && words.linkText === "Reload" &&
       after.note === null && after.loop === null && !after.noteShown && after.locks === 0 &&
@@ -20548,6 +20550,45 @@ if (only?.has("crash-note-panic")) {
         noteShown: after.noteShown, locks: after.locks, said, crashes }));
   } finally {
     await refusedPage.close().catch(() => {});
+  }
+
+  // 4d. The same in a browser without Web Locks, where the tab has the session by its entry in
+  //     mr.tab_owner. The page loads again before its worker has ended, and nothing of the module
+  //     runs any more: the entry must be gone by then, or the new start takes it for another
+  //     tab's. It goes behind a gate that is shut for good.
+  const peerPage = await Page.open("crash-note-panic-peer", null, 1280, 800);
+  try {
+    await peerPage.cmd("Page.addScriptToEvaluateOnNewDocument", { source: `(() => {
+      Object.defineProperty(Navigator.prototype, "locks", { configurable: true, get: () => undefined });
+      const remove = Storage.prototype.removeItem;
+      Storage.prototype.removeItem = function (key) {
+        const named = key === "mr.tab_owner" && this.getItem(key) !== null;
+        remove.apply(this, arguments);
+        if (named) sessionStorage.setItem("smoke.gate", JSON.stringify([window.__mrDbGate.reopen(), window.__mrDbGate.refused()]));
+      };
+    })()` });
+    await peerPage.navigate(pageUrl);
+    await peerPage.waitText("Log in to Matrix", 30000);
+    const ownerOf = () => peerPage.eval("(localStorage.getItem('mr.tab_owner') ?? '').split(':')[0]");
+    const ownerBefore = await ownerOf();
+    const panicked = await peerPage.eval(`(() => {
+      window.__beforePanic = true;
+      document.dispatchEvent(new Event("freeze"));
+      try { indexedDB.open("crash-note-panic-refused"); } catch (_) { /* refused */ }
+      try { window.wasmBindings.test_crash_hook_panic(); } catch (err) { return String(err?.name || "Error"); }
+      return "";
+    })()`);
+    const back = await peerPage.waitText("Log in to Matrix", 8000);
+    const anew = await peerPage.eval("window.__beforePanic !== true");
+    const ownerAfter = await ownerOf();
+    const gate = await peerPage.eval("sessionStorage.getItem('smoke.gate')");
+    ok("crash-note-panic: without Web Locks, a page that loads again after such a panic has the session itself again, its old entry gone behind a shut gate",
+      /^[0-9a-f]{16}$/.test(ownerBefore) && panicked === "RuntimeError" && anew && !!back && !(await peerPage.overlay()).shown &&
+        /^[0-9a-f]{16}$/.test(ownerAfter) && ownerAfter !== ownerBefore && gate === "[false,false]",
+      JSON.stringify({ named: ownerBefore !== "", panicked, anew, back: !!back, another: ownerAfter !== ownerBefore, gate,
+        text: (await peerPage.overlay()).text }));
+  } finally {
+    await peerPage.close().catch(() => {});
   }
 
   // 5. L4: Real non-panic Wasm `unreachable` trap from a requestAnimationFrame callback
@@ -21724,9 +21765,32 @@ if (part("browser-crash-safety")) {
     // 4. A1-8 + L1 + Nit 5 fallback when navigator.locks is absent:
     //    ONE_TAB warning stays visible, mr.tab_owner writes <16hex>:<ts> heartbeat, Tab B sees
     //    "Use here", stops Tab A cleanly, and exiting Tab B cleans up mr.tab_owner/mr.tab_bus.
-    const hideLocksScript = `Object.defineProperty(Navigator.prototype, "locks", { configurable: true, get: () => undefined });`;
+    // With the locks gone, the tab's entry in mr.tab_owner takes their place: whether the page
+    // may still write as that goes is told in smoke.gate. A full storage is one that takes no
+    // such entry until the page is frozen.
+    const hideLocksScript = `(() => {
+      Object.defineProperty(Navigator.prototype, "locks", { configurable: true, get: () => undefined });
+      const remove = Storage.prototype.removeItem;
+      Storage.prototype.removeItem = function (key) {
+        const named = key === "mr.tab_owner" && this.getItem(key) !== null;
+        remove.apply(this, arguments);
+        if (!named) return;
+        let may = true;
+        try { indexedDB.open("mr-check"); } catch (_) { may = false; }
+        this.setItem("smoke.gate", may ? "open" : "shut");
+      };
+      if (sessionStorage.getItem("smoke.full") === null) return;
+      let full = true;
+      document.addEventListener("freeze", () => { full = false; }, true);
+      const set = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (key) {
+        if (full && key === "mr.tab_owner") throw new DOMException("full", "QuotaExceededError");
+        return set.apply(this, arguments);
+      };
+    })()`;
     const noLockA = await Page.open("h4-nolocks-a", "", 1280, 800);
     let noLockB = null;
+    let over = null;
     try {
       await noLockA.cmd("Page.addScriptToEvaluateOnNewDocument", { source: hideLocksScript });
       const fallbackLogsBefore = consoleLines.filter((l) => l.includes("using tab channel fallback")).length;
@@ -21755,15 +21819,16 @@ if (part("browser-crash-safety")) {
       const keysAfterExit = await noLockA.eval(`(() => ({
         owner: localStorage.getItem('mr.tab_owner'),
         bus: localStorage.getItem('mr.tab_bus'),
+        gate: localStorage.getItem('smoke.gate'),
       }))()`);
-      ok("browser-crash-safety: A1-8/L1/Nit5 navigator.locks=undefined keeps one-tab warning, heartbeats mr.tab_owner, hands off cleanly, and cleans keys on exit",
+      ok("browser-crash-safety: A1-8/L1/Nit5 navigator.locks=undefined keeps one-tab warning, heartbeats mr.tab_owner, hands off cleanly, and cleans keys on exit once nothing new is written",
         tabAReady && fallbackLogsAfter > fallbackLogsBefore &&
         tabAState.barNote === "Open matrix-rat in one tab only" &&
         /^[0-9a-f]{16}:[0-9]+$/.test(tabAState.owner) &&
         choice?.shown && choice.text.includes("open in another tab or window") &&
         choice.button === "Use here" && !choice.grid &&
         !!tabAStopped?.shown && tabBReady &&
-        keysAfterExit.owner === null && keysAfterExit.bus === null,
+        keysAfterExit.owner === null && keysAfterExit.bus === null && keysAfterExit.gate === "shut",
         `fallbackLogs=${fallbackLogsAfter - fallbackLogsBefore}, barNote=${tabAState.barNote}, owner=${tabAState.owner}, keysAfterExit=${JSON.stringify(keysAfterExit)}`);
 
       // Fallback heartbeat ownership check: if another tab's entry appears in mr.tab_owner
@@ -21796,7 +21861,7 @@ if (part("browser-crash-safety")) {
       await noLockB.navigate(sessionUrl);
       const startedAgain = await noLockB.waitText("Log in to Matrix", 30000);
       const ownId = ((await owner()) ?? "").split(":")[0];
-      const over = await Page.open("h4-nolocks-c", new URL("manifest.webmanifest", sessionUrl).href, 1280, 800,
+      over = await Page.open("h4-nolocks-c", new URL("manifest.webmanifest", sessionUrl).href, 1280, 800,
         "dark", noLockA.browserContextId, false);
       await over.cmd("Page.bringToFront");
       await noLockB.cmd("Emulation.setFocusEmulationEnabled", { enabled: false });
@@ -21813,8 +21878,7 @@ if (part("browser-crash-safety")) {
         `started=${startedAgain}, frozen=${frozenOnce}, goesOn=${goesOn}, sameOwner=${sameOwner}`);
 
       // And here another tab took over while it was frozen and was closed, which leaves nobody
-      // named. (The entry is taken away by hand: a page frozen by DevTools still answers a tab
-      // that asks who has the session, so that no other tab starts here without asking.)
+      // named. (The entry is taken away by hand: another tab would start only once it is old.)
       await noLockB.cmd("Page.setWebLifecycleState", { state: "frozen" });
       await sleep(500);
       const frozenTwice = frozenLines() - frozenBefore;
@@ -21835,13 +21899,75 @@ if (part("browser-crash-safety")) {
       await over.eval("localStorage.removeItem('mr.tab_owner')");
       const beatStopped = await noLockB.waitOverlay(movedOn, "the stop at the next heartbeat", 10000);
       const ownerAfterBeat = await owner();
-      await over.close();
       ok("browser-crash-safety: without Web Locks, a running tab whose entry is gone stops at its next heartbeat",
         runsAgain && !!beatStopped && movedOn(beatStopped) && ownerAfterBeat === null,
         `runs=${runsAgain}, stopped=${!!beatStopped?.shown}, nobodyNamed=${ownerAfterBeat === null}`);
+
+      // A tab that could not write its entry yet (a full storage) is frozen, and then there is
+      // room. Asked meanwhile who has the session, it neither answers nor writes its entry
+      // now: awake again it would take that for its own, whoever took over in between. (A page
+      // frozen by DevTools still hears what it is asked, as a real one does before `resume`.)
+      await noLockB.cmd("Page.bringToFront");
+      await noLockB.eval("sessionStorage.setItem('smoke.full', '1'); true");
+      await noLockB.navigate(sessionUrl);
+      const runsUnnamed = (await noLockB.waitText("Log in to Matrix", 30000)) && (await owner()) === null;
+      await over.cmd("Page.bringToFront");
+      const frozenThen = frozenLines();
+      await noLockB.cmd("Page.setWebLifecycleState", { state: "frozen" });
+      await sleep(500);
+      const answers = await over.eval(`new Promise((done) => {
+        const channel = new BroadcastChannel("mr.tab");
+        let answers = 0;
+        channel.onmessage = (ev) => { if (String(ev.data).startsWith("alive:")) answers += 1; };
+        channel.postMessage("probe:0123456789abcdef");
+        setTimeout(() => { channel.close(); done(answers); }, 1000);
+      })`);
+      const namedAsleep = await owner();
+      await noLockB.cmd("Page.setWebLifecycleState", { state: "active" });
+      const unnamedStopped = await noLockB.waitOverlay(movedOn, "the waking tab's stop with no entry of its own", 10000);
+      ok("browser-crash-safety: without Web Locks, a frozen tab answers nobody and writes no entry, and stops when it wakes with none",
+        runsUnnamed && frozenLines() - frozenThen === 1 && answers === 0 && namedAsleep === null &&
+          !!unnamedStopped && movedOn(unnamedStopped) && (await owner()) === null,
+        `runs=${runsUnnamed}, frozen=${frozenLines() - frozenThen}, answers=${answers}, named=${namedAsleep !== null}, stopped=${!!unnamedStopped?.shown}`);
     } finally {
+      if (over) await over.close().catch(() => {});
       if (noLockB) await noLockB.close().catch(() => {});
       await noLockA.close().catch(() => {});
+    }
+
+    // 5. A start that fails once its worker has begun (here the text field is missing): the
+    //    page lets go of its locks when the worker has ended, and writes nothing from then on.
+    const failing = await Page.open("start-fails", "", 1280, 800);
+    try {
+      await failing.cmd("Page.addScriptToEvaluateOnNewDocument", { source: `(() => {
+        const get = Document.prototype.getElementById;
+        Document.prototype.getElementById = function (id) { return id === "field-text" ? null : get.call(this, id); };
+        window.__released = [];
+        const ask = LockManager.prototype.request;
+        LockManager.prototype.request = function (name, options, hold) {
+          return ask.call(this, name, options, (lock) => {
+            const held = hold(lock);
+            if (lock && String(name).startsWith("mr.")) Promise.resolve(held).then(() => {
+              let may = true;
+              try { indexedDB.open("mr-check"); } catch (_) { may = false; }
+              window.__released.push([name, may]);
+            });
+            return held;
+          });
+        };
+      })()` });
+      await failing.navigate(sessionUrl);
+      const said = await failing.waitOverlay((o) => o.shown && o.text.includes("could not start"), "a start that fails", 30000);
+      let released = [];
+      for (let n = 0; n < 50 && released.length < 2; n++) {
+        await sleep(100);
+        released = await failing.eval("window.__released");
+      }
+      ok("browser-crash-safety: a start that fails lets go of its locks only once it writes nothing more",
+        !!said?.shown && released.length === 2 && released.every(([, may]) => !may),
+        `said=${!!said?.shown}, released=${JSON.stringify(released)}`);
+    } finally {
+      await failing.close().catch(() => {});
     }
   }
 }
@@ -22031,7 +22157,7 @@ if (sessionUrl && part("session-end")) {
     await sleep(1000);
     const sent = await inRoom();
     // The counts of a page that loaded again went with it.
-    const tokens = await tabA.eval("(({ refused, asked, answered }) => ({ refused, asked, answered }))(window.__endTokens)");
+    const tokens = await tabA.eval("(({ refused, asked, answered }) => ({ refused, asked, answered }))(window.__endTokens ?? {})");
     ok("session-end: tokens refreshed while the page was frozen are in the record once it runs again",
       loggedIn && roomOpen && refreshBefore === "smoke-refresh-one" && refreshing &&
         linesWith("page frozen: paused sync and released worker lock") > frozenBefore &&
@@ -22380,7 +22506,10 @@ const accountOf = (reader, record) => reader.eval(`(async () => {
       req.onsuccess = () => done(req.result);
       req.onerror = () => fail(req.error);
     });
-    const plain = JSON.stringify(value, (_, v) => v instanceof ArrayBuffer ? [...new Uint8Array(v)] : ArrayBuffer.isView(v) ? [...new Uint8Array(v.buffer)] : v);
+    // Nothing there would be the same before and after, and say that all is well.
+    if (value === undefined) throw new Error("no account in the store");
+    const plain = JSON.stringify(value, (_, v) => v instanceof ArrayBuffer ? [...new Uint8Array(v)]
+      : ArrayBuffer.isView(v) ? [...new Uint8Array(v.buffer, v.byteOffset, v.byteLength)] : v);
     const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(plain));
     return [...new Uint8Array(hash)].map((b) => b.toString(16).padStart(2, "0")).join("");
   } finally { db.close(); }
@@ -22396,20 +22525,24 @@ async function raceOnce({ tabA, reader, record, mode, news, user, settle }) {
   await tabA.cmd("Page.setWebLifecycleState", { state: "frozen" });
   await sleep(400);
   const tabB = await Page.open("race-b", null, 1280, 800, "dark", tabA.browserContextId);
-  await tabB.cmd("Page.addScriptToEvaluateOnNewDocument", { source: RACE.replace("window.__raceNow(what);", "") });
-  await tabB.navigate(sessionUrl);
-  const choice = await tabB.waitOverlay((o) => o.shown && o.button === "Use here", "Use here");
-  if (choice?.button === "Use here") await tabB.clickOverlayButton();
-  const running = (await tabB.waitFor((t) => isSyncedScreen(t), "the session in tab B", 60000)) && (await afterStart(tabB, user));
-  const uploadsBefore = await tabB.eval("window.__race.uploads");
-  await news();
+  let running = false;
   let uploaded = false;
-  for (let n = 0; n < 100 && !uploaded; n++) {
-    await sleep(100);
-    uploaded = (await tabB.eval("window.__race.uploads")) > uploadsBefore;
+  try {
+    await tabB.cmd("Page.addScriptToEvaluateOnNewDocument", { source: RACE.replace("window.__raceNow(what);", "") });
+    await tabB.navigate(sessionUrl);
+    const choice = await tabB.waitOverlay((o) => o.shown && o.button === "Use here", "Use here");
+    if (choice?.button === "Use here") await tabB.clickOverlayButton();
+    running = (await tabB.waitFor((t) => isSyncedScreen(t), "the session in tab B", 60000)) && (await afterStart(tabB, user));
+    const uploadsBefore = await tabB.eval("window.__race.uploads");
+    await news();
+    for (let n = 0; n < 100 && !uploaded; n++) {
+      await sleep(100);
+      uploaded = (await tabB.eval("window.__race.uploads")) > uploadsBefore;
+    }
+    await sleep(1000);
+  } finally {
+    await tabB.close().catch(() => {});
   }
-  await sleep(1000);
-  await tabB.close();
   await sleep(500);
   const ofB = await accountOf(reader, record);
   await tabA.cmd("Page.setWebLifecycleState", { state: "active" });
@@ -22550,12 +22683,39 @@ if (sessionUrl && part("wake")) {
       await tab.eval("document.getElementById('overlay-link')?.click(); true").catch(() => {});
       return tab.waitFor((t) => isSyncedScreen(t) && t.split("\n")[0].includes("Wake"), what, 30000);
     };
-    const chosen = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === tab.sessionId, 15000).catch(() => null);
+    const pickFile = async () => {
+      const chosen = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === tab.sessionId, 15000).catch(() => null);
+      await tab.key("a", "KeyA", 65, 1);
+      const chooser = await chosen;
+      if (chooser) await tab.cmd("DOM.setFileInputFiles", { backendNodeId: chooser.backendNodeId, files: [join(dir, "wake-notes.txt")] });
+      return !!chooser && (await tab.waitFor((t) => t.includes("wake-notes.txt") && t.includes("✕"), "the picked file", 10000));
+    };
     const askedBefore = await wouldAsk(tab);
-    await tab.key("a", "KeyA", 65, 1);
-    const chooser = await chosen;
-    if (chooser) await tab.cmd("DOM.setFileInputFiles", { backendNodeId: chooser.backendNodeId, files: [join(dir, "wake-notes.txt")] });
-    const waits = !!chooser && (await tab.waitFor((t) => t.includes("wake-notes.txt") && t.includes("✕"), "the picked file", 10000));
+
+    // A page the browser keeps for the back button (Safari does, with one like this) begins no
+    // write there, and shown again it loads anew without asking, whatever is not sent: with the
+    // gate shut it could not go on if the user said no.
+    const heldBack = (await pickFile()) && (await wouldAsk(tab));
+    const askedToLeave = waitEvent("Page.javascriptDialogOpening", (d) => d.sessionId === tab.sessionId, 6000).then(async () => {
+      await tab.cmd("Page.handleJavaScriptDialog", { accept: true }).catch(() => {});
+      return true;
+    }, () => false);
+    await tab.eval("window.__sameDocument = true");
+    const keptRefused = await tab.eval(`(() => {
+      window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+      let refused = "";
+      try { indexedDB.open("mr-check"); } catch (err) { refused = err.name; }
+      setTimeout(() => window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true })), 100);
+      return refused;
+    })()`);
+    const keptAsked = await askedToLeave;
+    const keptBack = await tab.waitFor((t) => isSyncedScreen(t) && t.split("\n")[0].includes("Wake"), "the page kept for the back button", 30000);
+    const keptAnew = await tab.eval("window.__sameDocument === undefined");
+    ok("wake: a page kept for the back button begins no write, and loads itself again without asking when it is shown",
+      heldBack && keptRefused === "AbortError" && !keptAsked && keptBack && keptAnew,
+      `would ask=${heldBack}, refused=${keptRefused}, asked=${keptAsked}, back=${keptBack}, new document=${keptAnew}`);
+
+    const waits = await pickFile();
     const askedWithFile = await wouldAsk(tab);
     const withFile = await refusedAndStops();
     const fileBack = await reloadByHand("the room after the reload by hand");
@@ -22680,87 +22840,96 @@ if (sessionUrl && raceRuns.length > 0) {
   const alice = await loginOf("alice");
   const tabA = await Page.open("race-a", null, 1280, 800);
   const context = tabA.browserContextId;
-  await tabA.cmd("Runtime.addBinding", { name: "__raceNow" });
-  await tabA.cmd("Page.addScriptToEvaluateOnNewDocument", { source: RACE });
-  let ungated = null;
-  const loadA = async (gated) => {
-    if (!gated && !ungated) {
-      ungated = (await tabA.cmd("Page.addScriptToEvaluateOnNewDocument", { source: UNGATED })).identifier;
-    } else if (gated && ungated) {
-      await tabA.cmd("Page.removeScriptToEvaluateOnNewDocument", { identifier: ungated });
-      ungated = null;
-    }
-    await tabA.navigate(sessionUrl);
-  };
-  await loadA(raceRuns[0].gated);
-  const { loggedIn, record } = await logInOn(tabA, "bob", "bobpass");
-  const bob = record.tokens.access;
-  const room = (await call(bob, "POST", "createRoom", { name: "Race", preset: "private_chat" }))?.room_id ?? "";
-  // A page of the origin that runs nothing of the app's.
-  const reader = await Page.open("race-reader", new URL("manifest.webmanifest", sessionUrl).href, 1280, 800, "dark", context, false);
-  await useUpSpareKeys(alice, record);
-  // Something for the sync to bring, and a one-time key less on the server.
-  let sent = 0;
-  const news = async () => {
-    await claimKey(alice, record);
-    sent += 1;
-    await call(bob, "PUT", `rooms/${encodeURIComponent(room)}/send/m.room.message/race_${Date.now()}_${sent}`, { msgtype: "m.text", body: "news" });
-  };
-  await tabA.cmd("Emulation.setFocusEmulationEnabled", { enabled: false });
-  await reader.cmd("Page.bringToFront");
-  const restored = () => consoleLines.filter((line) => line.includes("matrix-rat: session restored")).length;
-  // Tab A stays in the background, where a page draws nothing: its own line says that it runs.
-  const startA = async (gated) => {
-    const before = restored();
-    await loadA(gated);
-    for (let n = 0; n < 300 && restored() === before; n++) await sleep(100);
-    await sleep(3000);
-  };
-  let gatedNow = raceRuns[0].gated;
-  for (const { mode, gated } of raceRuns) {
-    const label = `store-race${gated ? "" : "-ungated"} "${mode}"`;
-    if (gated !== gatedNow) await startA(gated);
-    gatedNow = gated;
-    let tried = 0;
-    let over = 0;
-    let late = 0;
-    let noticed = 0;
-    let lateMost = 0;
-    const missed = [];
-    for (let i = 0; i < TRIES && over < 3; i++) {
-      watch(`${label}, ${i + 1}`);
-      const one = await raceOnce({ tabA, reader, record, mode, news, user: "bob", settle: 2500 });
-      if (one.missed) {
-        missed.push(one.missed);
-      } else {
-        tried += 1;
-        info(`${label} ${tried}: ${one.over ? "written over" : "as tab B left it"}, ${one.late.length} write(s) after waking`);
-        if (one.over) over += 1;
-        if (one.late.length > 0) late += 1;
-        lateMost = Math.max(lateMost, ...one.late);
-        if (one.stopped) noticed += 1;
+  let reader = null;
+  let bob = "";
+  let room = "";
+  try {
+    await tabA.cmd("Runtime.addBinding", { name: "__raceNow" });
+    await tabA.cmd("Page.addScriptToEvaluateOnNewDocument", { source: RACE });
+    let ungated = null;
+    const loadA = async (gated) => {
+      if (!gated && !ungated) {
+        ungated = (await tabA.cmd("Page.addScriptToEvaluateOnNewDocument", { source: UNGATED })).identifier;
+      } else if (gated && ungated) {
+        await tabA.cmd("Page.removeScriptToEvaluateOnNewDocument", { identifier: ungated });
+        ungated = null;
       }
-      await startA(gated);
+      await tabA.navigate(sessionUrl);
+    };
+    await loadA(raceRuns[0].gated);
+    const { loggedIn, record } = await logInOn(tabA, "bob", "bobpass");
+    bob = record.tokens.access;
+    room = (await call(bob, "POST", "createRoom", { name: "Race", preset: "private_chat" }))?.room_id ?? "";
+    secrets.push(room);
+    // A page of the origin that runs nothing of the app's.
+    reader = await Page.open("race-reader", new URL("manifest.webmanifest", sessionUrl).href, 1280, 800, "dark", context, false);
+    await useUpSpareKeys(alice, record);
+    // Something for the sync to bring, and a one-time key less on the server.
+    let sent = 0;
+    const news = async () => {
+      await claimKey(alice, record);
+      sent += 1;
+      await call(bob, "PUT", `rooms/${encodeURIComponent(room)}/send/m.room.message/race_${Date.now()}_${sent}`, { msgtype: "m.text", body: "news" });
+    };
+    await tabA.cmd("Emulation.setFocusEmulationEnabled", { enabled: false });
+    await reader.cmd("Page.bringToFront");
+    const restored = () => consoleLines.filter((line) => line.includes("matrix-rat: session restored")).length;
+    // Tab A stays in the background, where a page draws nothing: its own line says that it runs.
+    const startA = async (gated) => {
+      const before = restored();
+      await loadA(gated);
+      for (let n = 0; n < 300 && restored() === before; n++) await sleep(100);
+      await sleep(3000);
+    };
+    let gatedNow = raceRuns[0].gated;
+    for (const { mode, gated } of raceRuns) {
+      const label = `store-race${gated ? "" : "-ungated"} "${mode}"`;
+      if (gated !== gatedNow) await startA(gated);
+      gatedNow = gated;
+      let tried = 0;
+      let over = 0;
+      let late = 0;
+      let noticed = 0;
+      let lateMost = 0;
+      const missed = [];
+      for (let i = 0; i < TRIES && over < 3; i++) {
+        watch(`${label}, ${i + 1}`);
+        const one = await raceOnce({ tabA, reader, record, mode, news, user: "bob", settle: 2500 });
+        if (one.missed) {
+          missed.push(one.missed);
+        } else {
+          tried += 1;
+          info(`${label} ${tried}: ${one.over ? "written over" : "as tab B left it"}, ${one.late.length} write(s) after waking`);
+          if (one.over) over += 1;
+          if (one.late.length > 0) late += 1;
+          lateMost = Math.max(lateMost, ...one.late);
+          if (one.stopped) noticed += 1;
+        }
+        await startA(gated);
+      }
+      info(`${label}: ${tried} tries, the account written over in ${over}, tab A wrote it after waking in ${late}` +
+        ` (at most ${lateMost} ms after), tab A stopped in ${noticed}${missed.length ? `; not counted: ${missed.join(" | ")}` : ""}`);
+      if (gated) {
+        ok(`${label}: a tab that wakes leaves the other tab's account as it is, and stops`,
+          loggedIn && tried >= 5 && over === 0 && late === 0 && noticed === tried,
+          `written over in ${over} of ${tried}, written at all in ${late}, stopped in ${noticed}`);
+      } else if (mode === "upload") {
+        ok(`${label}: counted without the gate`, loggedIn && tried >= 5, `written over in ${over} of ${tried}`);
+      } else {
+        ok(`${label}: without the gate the check sees the older account written over the other tab's`,
+          loggedIn && over > 0, `${over} of ${tried}`);
+      }
     }
-    info(`${label}: ${tried} tries, the account written over in ${over}, tab A wrote it after waking in ${late}` +
-      ` (at most ${lateMost} ms after), tab A stopped in ${noticed}${missed.length ? `; not counted: ${missed.join(" | ")}` : ""}`);
-    if (gated) {
-      ok(`${label}: a tab that wakes leaves the other tab's account as it is, and stops`,
-        loggedIn && tried >= 5 && over === 0 && late === 0 && noticed === tried,
-        `written over in ${over} of ${tried}, written at all in ${late}, stopped in ${noticed}`);
-    } else if (mode === "upload") {
-      ok(`${label}: counted without the gate`, loggedIn && tried >= 5, `written over in ${over} of ${tried}`);
-    } else {
-      ok(`${label}: without the gate the check sees the older account written over the other tab's`,
-        loggedIn && over > 0, `${over} of ${tried}`);
+  } finally {
+    watch("store-race, the end");
+    await tabA.close().catch(() => {});
+    if (reader) await reader.close().catch(() => {});
+    if (room) {
+      await call(bob, "POST", `rooms/${encodeURIComponent(room)}/leave`, {}).catch(() => {});
+      await call(bob, "POST", `rooms/${encodeURIComponent(room)}/forget`, {}).catch(() => {});
     }
+    for (const token of [bob, alice]) if (token) await call(token, "POST", "logout", {}).catch(() => {});
   }
-  watch("store-race, the end");
-  await tabA.close().catch(() => {});
-  await reader.close().catch(() => {});
-  await call(bob, "POST", `rooms/${encodeURIComponent(room)}/leave`, {});
-  await call(bob, "POST", `rooms/${encodeURIComponent(room)}/forget`, {});
-  for (const token of [bob, alice]) await call(token, "POST", "logout", {});
 }
 
 // --- 11. Opt-in (SMOKE_ONLY=wake-count, or wake-count-<case> for one): what the gate at the database has to refuse ---
@@ -22958,6 +23127,7 @@ if (sessionUrl && wakeRuns.some((names) => names.length > 0)) {
     const user = `wake_${label.replaceAll("-", "_")}_${run}`;
     const own = await newAccount(user, password);
     const room = (await askServer(sender.token, "POST", "createRoom", { name: "Wake", preset: "private_chat", invite: [own.id] })).json?.room_id ?? "";
+    secrets.push(room);
     await askServer(own.token, "POST", `join/${encodeURIComponent(room)}`, {});
     const page = await Page.open(`wake-${label}`, null, 1280, 800);
     let spacer = null;
@@ -23047,9 +23217,12 @@ if (sessionUrl && wakeRuns.some((names) => names.length > 0)) {
       await askServer(own.token, "POST", "logout/all", {}).catch(() => {});
     }
   };
+  // One after the other: they share the check's one watch, and the slowed phone its processor.
   for (const [ended, names] of [[false, wakeRuns[0]], [true, wakeRuns[1]]]) {
-    await Promise.all(names.map((name) => countWakes(name, ended).catch((e) =>
-      ok(`wake-count ${name}${ended ? "-ended" : ""}: ran to its end`, false, String(e?.message ?? e).slice(0, 80)))));
+    for (const name of names) {
+      await countWakes(name, ended).catch((e) =>
+        ok(`wake-count ${name}${ended ? "-ended" : ""}: ran to its end`, false, String(e?.message ?? e).slice(0, 80)));
+    }
   }
   await askServer(sender.token, "POST", "logout", {});
 }
@@ -23162,7 +23335,13 @@ if (sessionUrl && againRuns.length > 0) {
     over = await Page.open("again-over", new URL("manifest.webmanifest", sessionUrl).href, 1280, 800, "dark", page.browserContextId, false);
     await page.cmd("Emulation.setFocusEmulationEnabled", { enabled: false });
     let asked = 0;
-    const askedToStay = (data) => { if (data.sessionId === page.sessionId) asked += 1; };
+    // The page is not to ask; does it, the answer is to stay, and the check ends there.
+    const askedToStay = async () => {
+      asked += 1;
+      await page.cmd("Page.handleJavaScriptDialog", { accept: false }).catch(() => {});
+    };
+    // From waking to the new document of those that loaded again by themselves, in ms.
+    const reloads = [];
     const calm = async () => {
       for (let n = 0; n < 200 && !(await page.eval("window.__cutCalm()").catch(() => false)); n++) await sleep(100);
     };
@@ -23185,11 +23364,17 @@ if (sessionUrl && againRuns.length > 0) {
       const ways = { again: LOADS_AGAIN, stopped: STOPS, on: RUNS_ON };
       const before = Object.values(ways).map(linesOf);
       const came = () => Object.keys(ways).find((_, i) => linesOf(Object.values(ways)[i]) > before[i]) ?? "";
-      const dialog = waitEvent("Page.javascriptDialogOpening", (e) => e.sessionId === page.sessionId, 8000).then(askedToStay, () => {});
+      void waitEvent("Page.javascriptDialogOpening", (e) => e.sessionId === page.sessionId, 8000).then(askedToStay, () => {});
+      const newDocument = waitEvent("Page.frameNavigated", (e) => e.sessionId === page.sessionId && !e.params?.frame?.parentId, 10000)
+        .then(() => Date.now(), () => 0);
       await page.cmd("Page.bringToFront");
+      const woke = Date.now();
       await page.cmd("Page.setWebLifecycleState", { state: "active" });
       for (let n = 0; n < 100 && !came(); n++) await sleep(100);
-      void dialog;
+      if (came() === "again") {
+        const at = await newDocument;
+        if (at > 0) reloads.push(at - woke);
+      }
       if (came() === "stopped") {
         await sleep(1000);
         stops.push((await page.overlay()).text);
@@ -23245,6 +23430,10 @@ if (sessionUrl && againRuns.length > 0) {
             page.eval(`(document.activeElement ?? document.body).dispatchEvent(new KeyboardEvent("keydown",
               { key: "Enter", code: "Enter", bubbles: true, cancelable: true })); true`));
         }
+        if (asked > 0) {
+          wrong.push(`${tries}: asked whether to leave`);
+          break;
+        }
         const back = await page.waitFor(isBack, `the page after try ${tries}`, 45000);
         let fine = back && (await deviceIs());
         let what = "";
@@ -23293,22 +23482,27 @@ if (sessionUrl && againRuns.length > 0) {
       }
       const lastSent = `${SLEPT} Reload to continue. Then look in the chat whether your last message was sent.`;
       info(`wake-again ${kind}: ${tries} tries, loaded again in ${again} (by hand in ${stops.length}), ran on in ${ranOn}; ` +
-        [...outcomes].map(([what, n]) => `${n}x ${what}`).join("; "));
+        [...outcomes].map(([what, n]) => `${n}x ${what}`).join("; ") +
+        (reloads.length ? `; ${reloads.length} by themselves after at most ${Math.max(...reloads)} ms, the median ${reloads.sort((a, b) => a - b)[reloads.length >> 1]} ms` : ""));
+      reloads.length = 0;
       ok(`wake-again ${kind}: a page that loads again after a refused write has lost nothing`,
         ready && bothRead && again >= wanted && whole === again && starts === again && asked === 0 && wrong.length === 0 &&
           stops.every((text) => kind === "send" && text === lastSent),
         `${whole} of ${again}, by hand=${stops.length}, starts=${starts}, asked whether to leave=${asked}` +
           `${wrong.length ? `; ${wrong.join(" | ")}` : ""}${stops.some((text) => text !== lastSent) ? `; ${stops.join(" | ")}` : ""}`);
+      if (asked > 0) break;
     }
   } finally {
     if (over) await over.close().catch(() => {});
     await page.close().catch(() => {});
     await friend.close().catch(() => {});
     for (const name of [user, friendName]) {
-      const { json } = await askServer("", "POST", "login", { type: "m.login.password", identifier: { type: "m.id.user", user: name }, password });
-      secret(json?.access_token);
-      await askServer(json?.access_token, "POST", `rooms/${encodeURIComponent(room)}/leave`, {}).catch(() => {});
-      await askServer(json?.access_token, "POST", "logout/all", {}).catch(() => {});
+      const login = { type: "m.login.password", identifier: { type: "m.id.user", user: name }, password };
+      const { json } = await askServer("", "POST", "login", login).catch(() => ({ json: null }));
+      if (!json?.access_token) continue;
+      secret(json.access_token);
+      await askServer(json.access_token, "POST", `rooms/${encodeURIComponent(room)}/leave`, {}).catch(() => {});
+      await askServer(json.access_token, "POST", "logout/all", {}).catch(() => {});
     }
   }
 }
