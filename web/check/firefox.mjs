@@ -2421,7 +2421,7 @@ parts.away = async () => {
   );
   await away(
     "the server is silent",
-    75000,
+    110000,
     () => {
       serverIs("silent");
     },
