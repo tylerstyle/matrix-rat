@@ -32,14 +32,12 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Key
     let Some(rect) = centered(area, WIDTH, height as u16) else {
         return;
     };
-    let inner = popup(
-        frame,
-        app,
-        area,
-        rect,
-        "Notification keywords",
-        "Enter add · Del remove · ↑↓ select · Esc close",
-    );
+    let footer = if app.key_bar {
+        "Enter add · Tap remove · ↑↓ select · Esc close"
+    } else {
+        "Enter add · Del remove · ↑↓ select · Esc close"
+    };
+    let inner = popup(frame, app, area, rect, "Notification keywords", footer);
     let theme = app.theme.clone();
     if inner.width < 10 || inner.height < 3 {
         state.confirm = None;
@@ -104,7 +102,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Key
     }
     let confirm_block: Option<(Vec<String>, Range<u16>)> =
         state.confirm.as_ref().and_then(|keyword| {
-            let prompt = confirm_prompt(keyword);
+            let prompt = confirm_prompt(keyword, app.key_bar);
             let lines = wrap_at_spaces(&prompt, inner.width as usize);
             let keys_rows =
                 wrap_at_spaces(confirm_keys(&sanitize_line(&prompt)), inner.width as usize).len();
@@ -155,7 +153,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Key
             );
         }
     } else {
-        let (text, role) = status_text(state);
+        let (text, role) = status_text(state, app.key_bar);
         frame.render_widget(
             Line::from(Span::styled(
                 truncate(&text, inner.width as usize),
@@ -248,9 +246,9 @@ fn draw_list(
 
 /// The bottom line: the question first, then what is under way, what went wrong, or
 /// how many there are.
-fn status_text(state: &KeywordsPopup) -> (String, Role) {
+fn status_text(state: &KeywordsPopup, touch: bool) -> (String, Role) {
     if let Some(keyword) = &state.confirm {
-        return (confirm_prompt(keyword), Role::Error);
+        return (confirm_prompt(keyword, touch), Role::Error);
     }
     match &state.pending {
         Some((_, Pending::Add(_))) => return ("Adding…".to_owned(), Role::Muted),

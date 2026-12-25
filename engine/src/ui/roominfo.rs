@@ -1781,7 +1781,11 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
             "Enter accept · Del decline · Alt-B ban · Esc close"
         }
     } else if matches!(current, Some(InfoRow::Child(_))) && info.can_edit_children() {
-        "Enter open · Del remove · Esc close"
+        if app.key_bar {
+            "Enter open · Tap remove · Esc close"
+        } else {
+            "Enter open · Del remove · Esc close"
+        }
     } else {
         "↑↓ select · Enter · Esc close"
     };
@@ -2390,19 +2394,19 @@ pub(super) fn confirm_prompt(info: &InfoPopup, touch: bool) -> Option<String> {
             })
             .unwrap_or_else(|| user_id.clone())
     };
+    let key = if touch { "Tap" } else { "Del" };
     Some(match info.confirm.as_ref()? {
         Confirm::Leave => info.leave_confirm().to_owned(),
         Confirm::Remove(user_id) => format!(
-            "Del again to remove, Esc to keep · {} will be out of the room",
+            "{key} again to remove, Esc to keep · {} will be out of the room",
             name(user_id)
         ),
         Confirm::DeclineKnock(user_id) => format!(
-            "{} again to decline, Esc to keep · {} will not be invited",
-            if touch { "Tap" } else { "Del" },
+            "{key} again to decline, Esc to keep · {} will not be invited",
             name(user_id)
         ),
         Confirm::Unban(user_id) => format!(
-            "Del again to unban, Esc to keep · {} will be allowed back",
+            "{key} again to unban, Esc to keep · {} will be allowed back",
             name(user_id)
         ),
         Confirm::Ignore(user_id) => format!(
@@ -2424,7 +2428,7 @@ pub(super) fn confirm_prompt(info: &InfoPopup, touch: bool) -> Option<String> {
                 .map_or("the space", |space| space.name.as_str())
         ),
         Confirm::RemoveChild(room_id) => format!(
-            "Del again to remove, Esc to keep · {} will no longer be in this space",
+            "{key} again to remove, Esc to keep · {} will no longer be in this space",
             info.children()
                 .iter()
                 .find(|child| child.room_id == *room_id && !child.name.is_empty())
@@ -4762,6 +4766,15 @@ fn tight_pills_width(pills: &[(&str, Click)]) -> usize {
 
 /// The end of the question before an address goes, by itself where the whole has no room.
 pub(super) const SHORT_CONFIRM: &str = "Del or click again to confirm.";
+const SHORT_CONFIRM_TOUCH: &str = "Tap again to confirm.";
+
+pub(super) fn short_confirm(touch: bool) -> &'static str {
+    if touch {
+        SHORT_CONFIRM_TOUCH
+    } else {
+        SHORT_CONFIRM
+    }
+}
 
 #[expect(clippy::too_many_arguments)]
 fn draw_addresses_subview(
@@ -4783,7 +4796,11 @@ fn draw_addresses_subview(
     };
     let can_edit = info.setting_editable(RoomSetting::Addresses);
     let footer = if can_edit {
-        "↑↓ list · Tab focus · m main · u unpublish · Del delete · Esc back"
+        if app.key_bar {
+            "↑↓ list · Tab focus · Tap actions · Esc back"
+        } else {
+            "↑↓ list · Tab focus · m main · u unpublish · Del delete · Esc back"
+        }
     } else {
         "↑↓ list · Read-only · Esc back"
     };
@@ -4857,9 +4874,14 @@ fn draw_addresses_subview(
             }
             at
         };
-    let confirm_full = confirm_delete
-        .as_deref()
-        .map(|target| format!("Delete local {target}? Press {SHORT_CONFIRM}"));
+    let short = short_confirm(app.key_bar);
+    let confirm_full = confirm_delete.as_deref().map(|target| {
+        if app.key_bar {
+            format!("Delete local {target}? {short}")
+        } else {
+            format!("Delete local {target}? Press {short}")
+        }
+    });
     let confirm_line1 = |target: &str| {
         if room >= 15 {
             format!("Delete local {}?", truncate(target, room - 14))
@@ -4987,7 +5009,7 @@ fn draw_addresses_subview(
     };
 
     let confirm_style = theme.style(Role::Error).add_modifier(Modifier::BOLD);
-    let short_lines = wrap_at_spaces(SHORT_CONFIRM, room);
+    let short_lines = wrap_at_spaces(short, room);
     let mut heading_drawn = false;
     let mut wrapped_confirm: Option<std::ops::Range<u16>> = None;
     let mut clear_confirm = false;
@@ -5022,7 +5044,7 @@ fn draw_addresses_subview(
                         row(inner, sy),
                     );
                     frame.render_widget(
-                        Line::from(Span::styled(truncate(SHORT_CONFIRM, room), confirm_style)),
+                        Line::from(Span::styled(truncate(short, room), confirm_style)),
                         row(inner, hy),
                     );
                     heading_drawn = true;
@@ -5032,11 +5054,11 @@ fn draw_addresses_subview(
                         Line::from(Span::styled(confirm_line1(target), confirm_style)),
                         row(inner, hy),
                     );
-                    confirm_status_text = Some(truncate(SHORT_CONFIRM, room));
+                    confirm_status_text = Some(truncate(short, room));
                     heading_drawn = true;
                 }
                 _ => {
-                    confirm_status_text = Some(truncate(SHORT_CONFIRM, room));
+                    confirm_status_text = Some(truncate(short, room));
                 }
             }
         } else {
@@ -6997,11 +7019,11 @@ mod tests {
             }
             assert_subview_hits_inside(&app, inner2, &format!("tap2 {w}x{h} many={many_aliases}"));
 
-            // L2: the action prompt "click again to confirm." stays whole even with a 70-char
-            // address at 36 and 41 columns.
+            // L2: the action prompt stays whole even with a 70-char address at 36 and 41 columns.
             let whole = rejoin(&lines2);
+            let expected_short = short_confirm(w < 60);
             assert!(
-                whole.contains("Delete local ") && whole.contains("click again to confirm."),
+                whole.contains("Delete local ") && whole.contains(expected_short),
                 "confirmation question truncated at {w}x{h} ({local_alias}):\n{}",
                 lines2.join("\n")
             );
@@ -7030,7 +7052,7 @@ mod tests {
             );
         }
 
-        // L2 short sideways phone (41x9, 41x10, with/without key bar): "click again to confirm."
+        // L2 short sideways phone (41x9, 41x10, with/without key bar): the short confirmation
         // stays whole on the status row without shifting the list.
         for (w, h, key_bar) in [
             (41u16, 9u16, true),
@@ -7063,23 +7085,25 @@ mod tests {
                 .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>())
                 .collect::<Vec<_>>()
                 .join("\n");
+            let expected_short = short_confirm(key_bar);
             assert!(
-                screen_text.contains("click again to confirm."),
+                screen_text.contains(expected_short),
                 "short confirmation truncated at {w}x{h} key_bar={key_bar}:\n{screen_text}"
             );
         }
 
-        // Narrow widths (< 36 cols): SHORT_CONFIRM (30 chars) wraps cleanly across two lines
+        // Narrow widths (< 36 cols): short confirmation wraps cleanly across two lines
         // without truncating or moving the delete pill between presses.
-        for (w, h, check_btn) in [
-            (35u16, 20u16, true),
-            (34, 20, true),
-            (32, 20, true),
-            (24, 20, false),
+        for (w, h, key_bar, check_btn) in [
+            (35u16, 20u16, false, true),
+            (34, 20, false, true),
+            (32, 20, false, true),
+            (24, 20, false, false),
+            (24, 20, true, false),
         ] {
             let mut app = App::demo();
             app.set_platform(Platform::Browser);
-            app.set_key_bar(true);
+            app.set_key_bar(key_bar);
             let room = app.rooms[app.active].clone();
             let mut info = InfoPopup::new(&room.id, &room.name, room.kind);
             info.details = Some(full_settings_details());
@@ -7128,14 +7152,15 @@ mod tests {
                 .filter(|part| !part.is_empty())
                 .collect::<Vec<_>>()
                 .join(" ");
+            let expected_short = short_confirm(key_bar);
             assert!(
-                words.contains(SHORT_CONFIRM),
-                "SHORT_CONFIRM cut at {w}x{h}: {words}"
+                words.contains(expected_short),
+                "short_confirm({key_bar}) cut at {w}x{h}: {words}"
             );
         }
 
-        // When a narrow short window (32x16 + key_bar -> 4 inner rows) cannot fit the
-        // wrapped SHORT_CONFIRM without covering the field, buttons, or selected row, the
+        // When a narrow short window (24x16 + key_bar -> 4 inner rows, room=18 < 21) cannot fit
+        // the wrapped confirmation without covering the field, buttons, or selected row, the
         // pending confirmation is withdrawn rather than shown truncated.
         {
             let mut app = App::demo();
@@ -7153,7 +7178,7 @@ mod tests {
                 notice: None,
             });
             app.modal = Some(Modal::RoomInfo(Box::new(info)));
-            let mut terminal = Terminal::new(TestBackend::new(32, 16)).unwrap();
+            let mut terminal = Terminal::new(TestBackend::new(24, 16)).unwrap();
             terminal
                 .draw(|frame| crate::ui::draw(frame, &mut app))
                 .unwrap();
@@ -7168,7 +7193,7 @@ mod tests {
                         ..
                     })
                 ),
-                "unreadable confirmation should be cleared at 32x16+key_bar"
+                "unreadable confirmation should be cleared at 24x16+key_bar"
             );
         }
     }
@@ -7683,5 +7708,243 @@ mod tests {
             }
         }
         assert!(declined, "tapping decline twice did not decline knock");
+    }
+
+    #[test]
+    fn touch_confirm_questions_never_mention_del_at_41_cols() {
+        use crate::keywords::KeywordsPopup;
+        use crate::lineedit::LineEdit;
+        use crate::matrix::{RoomKnockRequest, RoomMember, SpaceChild, SpaceDetails};
+        use crate::platform::Platform;
+
+        let check_screen = |label: &str, app: &mut App, expected: &str, allow_delete_word: bool| {
+            app.set_platform(Platform::Browser);
+            app.set_key_bar(true);
+            let mut terminal = Terminal::new(TestBackend::new(41, 23)).unwrap();
+            terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+            let buf = terminal.backend().buffer();
+            let raw_lines: Vec<String> = (0..23)
+                .map(|y| (0..41).map(|x| buf[(x, y)].symbol()).collect::<String>())
+                .collect();
+            let joined = raw_lines
+                .join(" ")
+                .split(|c: char| c.is_whitespace() || matches!(c, '│' | '╭' | '╮' | '╰' | '╯'))
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                joined.contains(expected),
+                "{label}: missing expected touch prompt {expected:?}:\n{}",
+                raw_lines.join("\n")
+            );
+            let question = crate::ui::question_words(app)
+                .unwrap_or_else(|| panic!("{label}: question_words was None"));
+            assert!(
+                question.starts_with("Tap again"),
+                "{label}: question_words={question:?} did not start with 'Tap again'"
+            );
+            let has_del_token = raw_lines.iter().any(|line| {
+                line.split(|c: char| !c.is_alphanumeric())
+                    .any(|word| word == "Del")
+            });
+            assert!(
+                !has_del_token,
+                "{label}: standalone 'Del' appeared on phone screen:\n{}",
+                raw_lines.join("\n")
+            );
+            if !allow_delete_word {
+                assert!(
+                    !joined.contains("Del"),
+                    "{label}: 'Del' appeared on phone screen:\n{}",
+                    raw_lines.join("\n")
+                );
+            }
+
+            // Desktop counterpart without key bar keeps the Del wording.
+            app.set_key_bar(false);
+            let desktop = crate::ui::question_words(app)
+                .unwrap_or_else(|| panic!("{label}: desktop question_words was None"));
+            assert!(
+                desktop.starts_with("Del "),
+                "{label}: desktop question_words={desktop:?} did not start with 'Del '"
+            );
+        };
+
+        // 1. Confirm::Remove (member removal)
+        {
+            let mut app = App::demo();
+            let mut info =
+                InfoPopup::new("!room:example.org", "Room", crate::model::RoomKind::Room);
+            let mut details = full_settings_details();
+            details.members = vec![RoomMember {
+                user_id: "@bob:example.org".into(),
+                name: "Bob".into(),
+                role: crate::matrix::MemberRole::User,
+                power_level: 0,
+                invited: false,
+                banned: false,
+                own: false,
+                removable: true,
+                bannable: true,
+                unbannable: false,
+                role_editable: false,
+            }];
+            info.details = Some(details);
+            let rows = info.rows();
+            info.selected = rows
+                .iter()
+                .position(|r| matches!(r, InfoRow::Member(0)))
+                .expect("member row");
+            info.reveal = true;
+            info.confirm = Some(Confirm::Remove("@bob:example.org".into()));
+            app.modal = Some(Modal::RoomInfo(Box::new(info)));
+            check_screen(
+                "Confirm::Remove",
+                &mut app,
+                "Tap again to remove, Esc to keep",
+                false,
+            );
+        }
+
+        // 2. Confirm::Unban (banned member)
+        {
+            let mut app = App::demo();
+            let mut info =
+                InfoPopup::new("!room:example.org", "Room", crate::model::RoomKind::Room);
+            let mut details = full_settings_details();
+            details.members = vec![RoomMember {
+                user_id: "@mallory:example.org".into(),
+                name: "Mallory".into(),
+                role: crate::matrix::MemberRole::User,
+                power_level: 0,
+                invited: false,
+                banned: true,
+                own: false,
+                removable: false,
+                bannable: false,
+                unbannable: true,
+                role_editable: false,
+            }];
+            info.details = Some(details);
+            let rows = info.rows();
+            info.selected = rows
+                .iter()
+                .position(|r| matches!(r, InfoRow::Member(0)))
+                .expect("banned member row");
+            info.reveal = true;
+            info.confirm = Some(Confirm::Unban("@mallory:example.org".into()));
+            app.modal = Some(Modal::RoomInfo(Box::new(info)));
+            check_screen(
+                "Confirm::Unban",
+                &mut app,
+                "Tap again to unban, Esc to keep",
+                false,
+            );
+        }
+
+        // 3. Confirm::RemoveChild (space child)
+        {
+            let mut app = App::demo();
+            let mut info =
+                InfoPopup::new("!space:example.org", "Team", crate::model::RoomKind::Room);
+            info.space = true;
+            let mut details = full_settings_details();
+            details.space = Some(SpaceDetails {
+                children: vec![SpaceChild {
+                    room_id: "!child:example.org".into(),
+                    name: "General".into(),
+                    joined: true,
+                    space: false,
+                    suggested: false,
+                    via: vec!["example.org".into()],
+                }],
+                more: false,
+                can_edit: true,
+            });
+            info.details = Some(details);
+            let rows = info.rows();
+            info.selected = rows
+                .iter()
+                .position(|r| matches!(r, InfoRow::Child(0)))
+                .expect("child row");
+            info.reveal = true;
+            info.confirm = Some(Confirm::RemoveChild("!child:example.org".into()));
+            app.modal = Some(Modal::RoomInfo(Box::new(info)));
+            check_screen(
+                "Confirm::RemoveChild",
+                &mut app,
+                "Tap again to remove, Esc to keep",
+                false,
+            );
+        }
+
+        // 4. Confirm::DeclineKnock
+        {
+            let mut app = App::demo();
+            let mut info =
+                InfoPopup::new("!room:example.org", "Room", crate::model::RoomKind::Room);
+            let mut details = full_settings_details();
+            details.knock_requests = vec![RoomKnockRequest {
+                user_id: "@carol:example.org".into(),
+                name: "Carol".into(),
+                reason: Some("Let me in".into()),
+                acceptable: true,
+                declinable: true,
+                bannable: true,
+            }];
+            info.details = Some(details);
+            let rows = info.rows();
+            info.selected = rows
+                .iter()
+                .position(|r| matches!(r, InfoRow::KnockRequest(0)))
+                .expect("knock row");
+            info.reveal = true;
+            info.confirm = Some(Confirm::DeclineKnock("@carol:example.org".into()));
+            app.modal = Some(Modal::RoomInfo(Box::new(info)));
+            check_screen(
+                "Confirm::DeclineKnock",
+                &mut app,
+                "Tap again to decline, Esc to keep",
+                false,
+            );
+        }
+
+        // 5. RoomInfo Addresses local-alias delete confirmation
+        {
+            let mut app = App::demo();
+            let mut info =
+                InfoPopup::new("!room:example.org", "Room", crate::model::RoomKind::Room);
+            info.details = Some(full_settings_details());
+            info.setting_view = Some(SettingSubview::Addresses {
+                input: LineEdit::default(),
+                focus: 0,
+                selected: 3,
+                confirm_delete: Some("#local:example.org".into()),
+                error: None,
+                notice: None,
+            });
+            app.modal = Some(Modal::RoomInfo(Box::new(info)));
+            check_screen(
+                "Addresses::confirm_delete",
+                &mut app,
+                "Tap again to confirm.",
+                true,
+            );
+        }
+
+        // 6. Keywords removal confirmation
+        {
+            let mut app = App::demo();
+            let mut popup = KeywordsPopup::new(Some((vec!["alpha".into(), "beta".into()], 2)));
+            popup.selected = 1;
+            popup.confirm = Some("beta".into());
+            app.modal = Some(Modal::Keywords(popup));
+            check_screen(
+                "Keywords::confirm",
+                &mut app,
+                "Tap again to remove, Esc to keep",
+                false,
+            );
+        }
     }
 }

@@ -22,7 +22,7 @@ pub(crate) fn question_words(app: &App) -> Option<String> {
         Modal::Settings(menu) => menu.confirm_logout.then(|| modal::LOGOUT_AGAIN.to_owned()),
         Modal::Keywords(popup) => {
             let keyword = popup.confirm.as_ref()?;
-            Some(keys(keywords::confirm_prompt(keyword)))
+            Some(keys(keywords::confirm_prompt(keyword, app.key_bar)))
         }
         Modal::UserInfo(popup) => {
             let question = popup.confirm_prompt().map(keys);
@@ -32,7 +32,7 @@ pub(crate) fn question_words(app: &App) -> Option<String> {
             if let Some(SettingSubview::Addresses { confirm_delete, .. }) = &popup.setting_view {
                 // (Without the room's details the window only says that it waits for them.)
                 let asks = confirm_delete.is_some() && popup.details.is_some();
-                return asks.then(|| roominfo::SHORT_CONFIRM.to_owned());
+                return asks.then(|| roominfo::short_confirm(app.key_bar).to_owned());
             }
             let question = roominfo::confirm_prompt(popup, app.key_bar).map(keys);
             question.or_else(|| last_admin(&popup.role_chooser))
