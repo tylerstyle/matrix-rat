@@ -10813,6 +10813,24 @@ if (sessionUrl && part("old-logins")) {
 
   // What the page keeps, by the stores of the logins (`logins`, in their order): never printed.
   const page = await Page.open("old-logins", null);
+  // Puts the page to sleep in the middle of what a start deletes, where asked to: the second
+  // database is under way, the next ones are not asked for yet.
+  await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: `(() => {
+    const ask = IDBFactory.prototype.deleteDatabase;
+    let asked = 0;
+    IDBFactory.prototype.deleteDatabase = function (...args) {
+      const request = Reflect.apply(ask, this, args);
+      asked += 1;
+      if (asked === 2 && sessionStorage.getItem("smoke.sleep")) {
+        sessionStorage.removeItem("smoke.sleep");
+        Promise.resolve().then(() => {
+          document.dispatchEvent(new Event("freeze"));
+          window.__asleep = true;
+        });
+      }
+      return request;
+    };
+  })()` });
   const logins = [];
   const keeps = async () => {
     const kept = await page.eval(`(async () => {
@@ -10988,13 +11006,36 @@ if (sessionUrl && part("old-logins")) {
       request.onsuccess = () => { window.__held = request.result; resolve(true); };
       request.onerror = () => resolve(false);
     })`);
-    const blocked = (await startAgain()) && (await keeps());
+    // And this start goes to sleep in the middle: the rest is not deleted then, nor forgotten.
+    await page.eval("sessionStorage.setItem('smoke.sleep', '1')");
+    await page.navigate(sessionUrl);
+    let slept = false;
+    for (let i = 0; i < 300 && !slept; i++) {
+      await sleep(100);
+      slept = (await page.eval("window.__asleep === true").catch(() => false)) === true;
+    }
+    await sleep(1500);
+    const asleep = await keeps();
+    ok("old-logins: a start that goes to sleep in the middle of deleting leaves the rest, still noted, and nothing else is gone",
+      slept && asleep.running === "C" && asleep.aside === "B" && asleep.noted === "A" && asleep.stores.endsWith("B,C") &&
+        asleep.ofA > 1 && asleep.ofA < later.ofA && asleep.others === 0,
+      JSON.stringify({ slept, ...asleep, dates: undefined }));
+    // It wakes, and loads itself again: that start goes on with it.
+    await page.eval("document.dispatchEvent(new Event('resume'))");
+    let anew = false;
+    for (let i = 0; i < 300 && !anew; i++) {
+      await sleep(100);
+      anew = (await page.eval("document.readyState === 'complete' && window.__asleep === undefined").catch(() => false)) === true;
+    }
+    const woke = anew && (await page.waitFor((t) => isSyncedScreen(t), "the session after the sleep", 60000)) &&
+      (await afterStart(page, user));
+    const blocked = woke && (await keeps());
     await holder.eval("window.__held?.close()");
     await holder.close();
-    ok("old-logins: the next start deletes its databases; one that another tab still uses stays noted, for the start after",
+    ok("old-logins: awake, it loads again and deletes the rest; one that another tab still uses stays noted, for the start after",
       held && !!blocked && blocked.running === "C" && blocked.aside === "B" && blocked.noted === "A" &&
         blocked.stores === "A,B,C" && later.ofA > 1 && blocked.ofA === 1,
-      JSON.stringify({ held, ...blocked, dates: undefined }));
+      JSON.stringify({ held, anew, ...blocked, dates: undefined }));
 
     const again = (await startAgain()) && (await keeps());
     const reads = (await openRoom(first)) && (await say(second, 2)) && (await page.waitText(first, 5000));

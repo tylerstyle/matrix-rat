@@ -1220,7 +1220,8 @@ async fn discover_revocation_endpoint(
 
 /// Deletes the databases `unused`: whether the browser was asked to (the list may have
 /// changed), and whether it deleted them all. One that is still there (in use in another
-/// page, refused) stays noted, for a later start to try again.
+/// page, or refused, as to a page that the browser put to sleep meanwhile) stays noted, for a
+/// later start to try again.
 async fn delete_databases(unused: &[String]) -> (bool, bool) {
     let mut asked = false;
     let mut all = true;

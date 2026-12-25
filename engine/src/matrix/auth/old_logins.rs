@@ -11,7 +11,10 @@
 //! - noted, the entries still there: they name the stores, so the start keeps them, and the
 //!   next running session tries again;
 //! - the passphrase removed, the record still there: the same;
-//! - a store that no entry names, noted or not: the start deletes it as unused.
+//! - a store that no entry names, noted or not: the start deletes it as unused;
+//! - a start that ends, or that the browser puts to sleep, in the middle of deleting (the page
+//!   may then ask for no more): the stores stay noted until all their databases are gone, and
+//!   the start after it goes on.
 //!
 //! The terminal's sessions set aside (`store.previous.<n>`) stay as they are.
 
