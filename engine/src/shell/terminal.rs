@@ -4299,6 +4299,96 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The app is quit while the worker is down. The store holds this run's newer draft, so
+    /// there is nothing to write: the older drafts file, which was read for that, goes, or the
+    /// next start would put its text over the newer one. A file of another account, or of a
+    /// newer version, stays as it is.
+    #[tokio::test]
+    async fn a_quit_with_nothing_to_write_removes_the_drafts_file_it_has_read_and_no_other() {
+        use super::{App, Config};
+        use crate::action::Action;
+        use crate::matrix::{MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!(
+            "matrix-rat-pending-drafts-read-quit-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("pending-drafts.json");
+        let room = |id: &str| RoomSummary {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            category: RoomCategory::Room,
+            notifications: 0,
+            preview: None,
+            server_notifications: 0,
+            mention: false,
+            mentions: 0,
+            unread: false,
+            marked_unread: false,
+            avatar: None,
+            alias: None,
+            direct: false,
+            muted: false,
+            encrypted: true,
+            call_participants: 0,
+            lineage: Default::default(),
+        };
+        let one_of = |version: u32, owner: &str| {
+            format!(
+                r#"{{"version":{version},"owner":"{owner}","drafts":[{{"room_id":"!a:x","thread":null,"text":"old"}}]}}"#
+            )
+        };
+        for (written, goes) in [
+            (one_of(1, "@alice:x"), true),
+            (one_of(1, "@bob:x"), false),
+            (one_of(999, "@alice:x"), false),
+        ] {
+            std::fs::write(&file, &written).unwrap();
+            let (handle, _commands) = MatrixHandle::for_test();
+            let mut app = App::new_in_scheme(
+                &Config::default(),
+                Box::new(crate::storage::MemStorage::default()),
+                Box::new(crate::probes::TestProbes::default()),
+                Some(handle),
+                crate::theme::ColorScheme::Dark,
+            );
+            app.on_matrix(MatrixEvent::LoggedIn {
+                user_id: "@alice:x".to_owned(),
+            });
+            app.on_matrix(MatrixEvent::Rooms(vec![room("!a:x"), room("!b:x")]));
+            app.on_matrix(MatrixEvent::Draft {
+                room_id: "!a:x".to_owned(),
+                thread: None,
+                text: "old".to_owned(),
+            });
+            app.composer.set_text("a newer one");
+            app.perform(Action::OpenRoom(1));
+            app.age_sent_draft_for_test("!a:x", Duration::from_secs(60));
+            app.on_worker_crashed(false);
+
+            let mut io = super::PendingDraftsIo::new(file.clone());
+            io.start_requested(&mut app);
+            assert!(!io.in_flight, "no load while the worker is down");
+            let worker = super::WorkerLoopState {
+                matrix: None,
+                events: None,
+                alive: false,
+                held: super::external_editor::HeldEvents::default(),
+                budget: super::WorkerRestartBudget::default(),
+                restart_at: None,
+                dying_client: None,
+                fence_deadline: None,
+            };
+            super::finish_drafts_and_worker_at_quit(&mut app, worker, io, &file, false).await;
+            let left = std::fs::read_to_string(&file).ok();
+            assert_eq!(left, (!goes).then_some(written));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The drafts file is being changed as the app is quit, on a slow disk: that ends before
     /// the quit writes the file, or it could go over that. If nothing is under way the quit
     /// does not wait.
