@@ -97,6 +97,7 @@ MAX_ZSTD_WINDOW_BYTES = 8 * 1024 * 1024
 
 HASHED_PATTERNS = {
     "early": re.compile(r"^early-[0-9a-f]{16}\.js$"),
+    "encode_worker": re.compile(r"^encode-worker-[0-9a-f]{16}\.js$"),
     "loader": re.compile(r"^loader-[0-9a-f]{16}\.js$"),
     "css": re.compile(r"^style-[0-9a-f]+\.css$"),
     "js": re.compile(r"^matrix-rat-web-[0-9a-f]+\.js$"),
@@ -811,6 +812,16 @@ def check_dist(
                     elif sri_sha384(target.read_bytes()) != syn_sri:
                         errors.append(f'syntaxes meta SRI mismatch for "{syn_rel}"')
 
+        encode_worker_vals = meta_by_name.get("encode-worker", [])
+        if len(encode_worker_vals) != 1:
+            errors.append('expected single <meta name="encode-worker"> tag')
+        else:
+            ew_rel = encode_worker_vals[0]
+            if not HASHED_PATTERNS["encode_worker"].fullmatch(ew_rel):
+                errors.append(f'unexpected encode-worker meta file name: "{ew_rel}"')
+            elif matched_hashed["encode_worker"] != [ew_rel]:
+                errors.append(f'encode-worker meta "{ew_rel}" does not match dist worker script')
+
         # CSP / zero inline checks.
         if inspector.style_tags > 0:
             errors.append(f"inline <style> tag found in index.html ({inspector.style_tags})")
@@ -939,6 +950,7 @@ def check_dist(
     # 5. No debug / test exports in release JS, sw.js, or wasm.
     code_targets = [
         *matched_hashed["early"],
+        *matched_hashed["encode_worker"],
         *matched_hashed["loader"],
         *matched_hashed["js"],
         *matched_hashed["wasm"],

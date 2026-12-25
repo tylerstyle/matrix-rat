@@ -7,6 +7,47 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
+/// Generation-guarded count of files currently being read across queued batches.
+/// Clearing on logout bumps `generation` so an already-running batch from an earlier
+/// session can never subtract from a newer session's count.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReadingCounter {
+    remaining: usize,
+    generation: u64,
+}
+
+impl ReadingCounter {
+    /// Adds `count` files to the active reading count and returns `(generation, total)`.
+    pub fn add(&mut self, count: usize) -> (u64, usize) {
+        self.remaining = self.remaining.saturating_add(count);
+        (self.generation, self.remaining)
+    }
+
+    /// Subtracts `count` files for `generation`. Returns `Some(next)` only when
+    /// `generation` is still current and the count actually changed.
+    pub fn sub(&mut self, generation: u64, count: usize) -> Option<usize> {
+        if self.generation != generation {
+            return None;
+        }
+        let prev = self.remaining;
+        let next = prev.saturating_sub(count);
+        self.remaining = next;
+        (next != prev).then_some(next)
+    }
+
+    /// Clears the count on logout/stop and invalidates any in-flight batch guards.
+    pub fn clear(&mut self) {
+        self.remaining = 0;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Resets any leftover non-zero count once the batch queue drains completely.
+    pub fn finish_idle(&mut self) -> Option<usize> {
+        let prev = std::mem::replace(&mut self.remaining, 0);
+        (prev != 0).then_some(0)
+    }
+}
+
 /// The `accept` attribute when the app asks for pictures only (avatars).
 pub const IMAGE_ACCEPT: &str = "image/*";
 
@@ -821,5 +862,27 @@ mod tests {
         let (_p_big2, ev) = phone.push("blob:phone-100mb", 100_000_000);
         assert_eq!(ev, vec!["blob:phone-99mb", "blob:phone-2mb"]);
         assert_eq!(phone.take(p_big), None);
+    }
+
+    #[test]
+    fn reading_counter_ignores_stale_generation_after_logout_clear() {
+        let mut counter = ReadingCounter::default();
+        let (old_gen, total) = counter.add(3);
+        assert_eq!(total, 3);
+        assert_eq!(counter.sub(old_gen, 1), Some(2));
+
+        // Logout clears pending files and advances generation; user logs in again and
+        // starts reading 2 new files while the old batch is still unwinding.
+        counter.clear();
+        let (new_gen, total) = counter.add(2);
+        assert_ne!(old_gen, new_gen);
+        assert_eq!(total, 2);
+
+        // Old batch finishing/dropping must not subtract from the new session's count.
+        assert_eq!(counter.sub(old_gen, 2), None);
+        assert_eq!(counter.sub(new_gen, 1), Some(1));
+        assert_eq!(counter.sub(new_gen, 1), Some(0));
+        assert_eq!(counter.sub(new_gen, 1), None);
+        assert_eq!(counter.finish_idle(), None);
     }
 }
