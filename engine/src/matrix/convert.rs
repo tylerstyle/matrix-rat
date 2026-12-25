@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use jiff::ZonedDateTime;
 use matrix_sdk::ruma::events::StateEventContentChange;
+use matrix_sdk::ruma::events::room::member::MembershipState;
 use matrix_sdk::ruma::events::room::message::{
     AudioMessageEventContent, FormattedBody, LocationMessageEventContent, MessageType,
 };
@@ -897,24 +898,12 @@ pub(super) fn event_message(
                 (name.clone(), name)
             };
             message.subject = Some((name, user.to_string()));
-            let what = match change.change() {
-                Some(MembershipChange::Joined | MembershipChange::InvitationAccepted) => {
-                    "joined".to_owned()
-                }
-                Some(MembershipChange::Left) => "left".to_owned(),
-                Some(MembershipChange::Invited) => format!("was invited by {shown}"),
-                Some(MembershipChange::InvitationRejected) => "declined the invitation".to_owned(),
-                Some(MembershipChange::InvitationRevoked) => {
-                    "had their invitation withdrawn".to_owned()
-                }
-                Some(MembershipChange::Kicked) => format!("was removed by {shown}"),
-                Some(MembershipChange::Banned | MembershipChange::KickedAndBanned) => {
-                    format!("was banned by {shown}")
-                }
-                Some(MembershipChange::Unbanned) => format!("was unbanned by {shown}"),
-                Some(MembershipChange::Knocked) => "asked to join".to_owned(),
-                _ => "changed membership".to_owned(),
-            };
+            let is_invite = matches!(
+                change.content(),
+                StateEventContentChange::Original { content, .. }
+                    if content.membership == MembershipState::Invite
+            );
+            let what = membership_change_text(change.change(), is_invite, &shown);
             system(&mut message, format!("{who} {what}"));
         }
         TimelineItemContent::ProfileChange(_) => {
@@ -963,6 +952,33 @@ pub(super) fn event_message(
         reaction.key = sanitize_line(&reaction.key);
     }
     Some(message)
+}
+
+/// Text after the subject for a room membership change event. When `change` is `None`
+/// (same previous and new membership) and the new state is `invite`, render it as a
+/// repeated invitation instead of a generic membership change.
+pub(super) fn membership_change_text(
+    change: Option<MembershipChange>,
+    is_invite: bool,
+    shown: &str,
+) -> String {
+    match change {
+        Some(MembershipChange::Joined | MembershipChange::InvitationAccepted) => {
+            "joined".to_owned()
+        }
+        Some(MembershipChange::Left) => "left".to_owned(),
+        Some(MembershipChange::Invited) => format!("was invited by {shown}"),
+        Some(MembershipChange::None) if is_invite => format!("was invited again by {shown}"),
+        Some(MembershipChange::InvitationRejected) => "declined the invitation".to_owned(),
+        Some(MembershipChange::InvitationRevoked) => "had their invitation withdrawn".to_owned(),
+        Some(MembershipChange::Kicked) => format!("was removed by {shown}"),
+        Some(MembershipChange::Banned | MembershipChange::KickedAndBanned) => {
+            format!("was banned by {shown}")
+        }
+        Some(MembershipChange::Unbanned) => format!("was unbanned by {shown}"),
+        Some(MembershipChange::Knocked) => "asked to join".to_owned(),
+        _ => "changed membership".to_owned(),
+    }
 }
 
 /// Who deleted a deleted event (see [`deleter`]).
@@ -2417,5 +2433,25 @@ mod tests {
         ));
         assert!(!is_mau_gif_json(r#"{"content":{"msgtype":"m.video"}}"#));
         assert!(!is_mau_gif_json("not json"));
+    }
+
+    #[test]
+    fn second_invitation_of_already_invited_user_says_invited_again() {
+        assert_eq!(
+            membership_change_text(Some(MembershipChange::None), true, "Alice"),
+            "was invited again by Alice"
+        );
+        assert_eq!(
+            membership_change_text(Some(MembershipChange::None), false, "Alice"),
+            "changed membership"
+        );
+        assert_eq!(
+            membership_change_text(Some(MembershipChange::Invited), true, "Alice"),
+            "was invited by Alice"
+        );
+        assert_eq!(
+            membership_change_text(None, true, "Alice"),
+            "changed membership"
+        );
     }
 }

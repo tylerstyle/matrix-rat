@@ -5268,7 +5268,7 @@ mod tests {
                     false,
                     format!(
                         "It is not known whether the invitation went out (the server could not be \
-                         reached): look at the member list. {out}."
+                         reached): open Room info (F4) and check the member list. {out}."
                     ),
                 ),
                 (
@@ -9297,5 +9297,72 @@ mod tests {
             form.busy = Some("Logging in…".to_owned());
         }
         assert_eq!(app.cursor_kind_at(8, 8), CursorHint::Default);
+    }
+
+    #[test]
+    fn invite_result_toast_keeps_outcome_visible_at_41_cols() {
+        use crate::manage::{NOT_SHARED, WITHOUT_PAST, invited_text};
+        use crate::matrix::PastShared;
+
+        let cases = [
+            (
+                invited_text(false, PastShared::Given).to_owned(),
+                "past messages shared",
+            ),
+            (
+                invited_text(false, PastShared::NoVerifiedDevice).to_owned(),
+                "no past messages",
+            ),
+            (
+                invited_text(false, PastShared::Unsure).to_owned(),
+                "past shared if verified",
+            ),
+            (
+                invited_text(false, PastShared::Changed).to_owned(),
+                "past shared",
+            ),
+            (
+                format!("{}{NOT_SHARED}", invited_text(false, PastShared::No)),
+                "past not shared",
+            ),
+            (
+                format!("{}{WITHOUT_PAST}", invited_text(false, PastShared::No)),
+                "no past messages",
+            ),
+            (
+                invited_text(true, PastShared::Given).to_owned(),
+                "past messages shared",
+            ),
+            (
+                invited_text(true, PastShared::NoVerifiedDevice).to_owned(),
+                "no past messages",
+            ),
+            (
+                invited_text(true, PastShared::Unsure).to_owned(),
+                "past shared if verified",
+            ),
+            (
+                invited_text(true, PastShared::Changed).to_owned(),
+                "past shared",
+            ),
+            (
+                format!("{}{NOT_SHARED}", invited_text(true, PastShared::No)),
+                "past not shared",
+            ),
+            (
+                format!("{}{WITHOUT_PAST}", invited_text(true, PastShared::No)),
+                "no past messages",
+            ),
+        ];
+        for (text, expected) in cases {
+            let mut app = App::demo();
+            app.set_key_bar(true);
+            app.show_toast(text.clone());
+            let shown = render(&mut app, 41, 23);
+            assert!(
+                shown.contains(expected),
+                "expected {expected:?} in 41-col toast for {text:?}:\n{shown}"
+            );
+        }
     }
 }

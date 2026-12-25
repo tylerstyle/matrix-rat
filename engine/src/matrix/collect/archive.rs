@@ -49,7 +49,9 @@ use matrix_sdk::ruma::events::poll::unstable_start::{
 };
 use matrix_sdk::ruma::events::poll::{PollResponseData, compile_unstable_poll_results};
 use matrix_sdk::ruma::events::room::encrypted::OriginalSyncRoomEncryptedEvent;
-use matrix_sdk::ruma::events::room::member::MembershipChange as RumaMembershipChange;
+use matrix_sdk::ruma::events::room::member::{
+    MembershipChange as RumaMembershipChange, MembershipState,
+};
 use matrix_sdk::ruma::events::room::message::{
     MessageType, Relation, RelationWithoutReplacement, RoomMessageEventContent,
     RoomMessageEventContentWithoutRelation, SyncRoomMessageEvent,
@@ -1498,6 +1500,7 @@ enum AggKind {
         user_id: OwnedUserId,
         display_name: Option<String>,
         change: Option<MembershipChange>,
+        is_invite: bool,
     },
     ProfileChange,
     OtherState(String),
@@ -2407,6 +2410,8 @@ async fn aggregate_events_with(
                                     AggKind::ProfileChange
                                 } else {
                                     let mapped = map_membership_change(&change);
+                                    let is_invite =
+                                        ev.content.membership == MembershipState::Invite;
                                     let display_name = ev.content.displayname.or_else(|| {
                                         ev.unsigned.prev_content.and_then(|prev| prev.displayname)
                                     });
@@ -2414,6 +2419,7 @@ async fn aggregate_events_with(
                                         user_id: ev.state_key,
                                         display_name,
                                         change: Some(mapped),
+                                        is_invite,
                                     }
                                 }
                             }
@@ -2421,6 +2427,7 @@ async fn aggregate_events_with(
                                 user_id: ev.state_key,
                                 display_name: None,
                                 change: None,
+                                is_invite: false,
                             },
                         };
                         let idx = items.len();
@@ -3276,6 +3283,7 @@ fn convert_agg_item(
             user_id,
             display_name,
             change,
+            is_invite,
         } => {
             let (name, who) = if user_id == &item.sender {
                 (message.sender.clone(), shown.clone())
@@ -3288,24 +3296,7 @@ fn convert_agg_item(
                 (name.clone(), name)
             };
             message.subject = Some((name, user_id.to_string()));
-            let what = match change {
-                Some(MembershipChange::Joined | MembershipChange::InvitationAccepted) => {
-                    "joined".to_owned()
-                }
-                Some(MembershipChange::Left) => "left".to_owned(),
-                Some(MembershipChange::Invited) => format!("was invited by {shown}"),
-                Some(MembershipChange::InvitationRejected) => "declined the invitation".to_owned(),
-                Some(MembershipChange::InvitationRevoked) => {
-                    "had their invitation withdrawn".to_owned()
-                }
-                Some(MembershipChange::Kicked) => format!("was removed by {shown}"),
-                Some(MembershipChange::Banned | MembershipChange::KickedAndBanned) => {
-                    format!("was banned by {shown}")
-                }
-                Some(MembershipChange::Unbanned) => format!("was unbanned by {shown}"),
-                Some(MembershipChange::Knocked) => "asked to join".to_owned(),
-                _ => "changed membership".to_owned(),
-            };
+            let what = convert::membership_change_text(change, is_invite, &shown);
             message.kind = MsgKind::System;
             message.body = format!("{who} {what}");
         }
@@ -4812,6 +4803,57 @@ mod tests {
         assert_eq!(
             resolve_archive_name(None, "Test Lounge", &crate::files::SaveTo::Download, &later),
             "Test-Lounge-2026-11-29-1406.md"
+        );
+    }
+
+    #[tokio::test]
+    async fn archived_second_invitation_says_invited_again() {
+        let member_ev = |id: &str, ts: u64, prev_membership: &str, membership: &str| {
+            plain_ev(json!({
+                "type": "m.room.member",
+                "event_id": id,
+                "sender": "@alice:example.org",
+                "state_key": "@bob:example.org",
+                "origin_server_ts": ts,
+                "content": {
+                    "membership": membership,
+                    "displayname": "Bob"
+                },
+                "unsigned": {
+                    "prev_content": {
+                        "membership": prev_membership,
+                        "displayname": "Bob"
+                    }
+                }
+            }))
+        };
+        let events = vec![
+            member_ev("$1", AT, "leave", "invite"),
+            member_ev("$2", AT + 1000, "invite", "invite"),
+            member_ev("$3", AT + 2000, "join", "join"),
+        ];
+        let own = user_id!("@alice:example.org");
+        let ignored = HashSet::new();
+        let profiles = HashMap::new();
+        let now = Zone::Local.now();
+        let mut yielder = Yielder::new();
+        let agg = aggregate_events(events, &rules(), &mut yielder).await;
+        let messages = build_messages(&agg, &profiles, own, &ignored, &now, &mut yielder).await;
+        assert_eq!(messages.len(), 3, "{messages:?}");
+        assert!(
+            messages[0].body.contains("was invited by"),
+            "{:?}",
+            messages[0].body
+        );
+        assert!(
+            messages[1].body.contains("was invited again by"),
+            "{:?}",
+            messages[1].body
+        );
+        assert!(
+            messages[2].body.contains("changed membership"),
+            "{:?}",
+            messages[2].body
         );
     }
 }

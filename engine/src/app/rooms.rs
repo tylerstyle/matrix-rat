@@ -5405,7 +5405,7 @@ mod tests {
         assert!(sent(&mut commands).is_empty());
         invited(&mut app, ERIN, Ok(PastShared::Given));
         assert!(app.modal.is_none());
-        assert_eq!(toast(&app), "Invitation sent · past messages shared");
+        assert_eq!(toast(&app), "Invited · past messages shared");
 
         // Turned off by keys.
         inviting(&mut app, &mut commands, PastMessages::Shareable);
@@ -5652,7 +5652,7 @@ mod tests {
         assert!(app.modal.is_none());
         assert_eq!(
             toast(&app),
-            "Invitation sent · past messages not shared: they have no verified device"
+            "Invited · no past messages: they have no verified device"
         );
     }
 
@@ -5752,7 +5752,7 @@ mod tests {
             [ManageCmd::Invite { user_id, share: false, despite: None, .. }] if user_id == ERIN
         ));
         invited(&mut app, ERIN, Ok(PastShared::No));
-        assert_eq!(toast(&app), "Invitation sent · without past messages");
+        assert_eq!(toast(&app), "Invitation sent · no past messages");
 
         doubting_erin(&mut app, &mut commands, Some(another_identity()));
         read(&mut app, &mut terminal);
@@ -5841,7 +5841,7 @@ mod tests {
             }]
         ));
         invited(&mut app, ERIN, Ok(PastShared::No));
-        assert_eq!(toast(&app), "Invitation sent · without past messages");
+        assert_eq!(toast(&app), "Invitation sent · no past messages");
     }
 
     #[test]
@@ -5944,7 +5944,7 @@ mod tests {
     /// A note is gone after a moment, and this cannot be taken back.
     #[test]
     fn an_identity_that_changed_while_the_past_was_shared_is_told_until_it_was_read() {
-        let said = "Invitation sent · past messages shared, but their identity changed";
+        let said = "Invited · past shared, identity changed";
         let (mut app, mut terminal, mut commands) = connected();
         inviting(&mut app, &mut commands, PastMessages::Shareable);
         type_text(&mut app, ERIN);
@@ -5956,7 +5956,7 @@ mod tests {
             other => panic!("nothing is told: {other:?}"),
         };
         assert!(told(&app).starts_with(&hers), "{}", told(&app));
-        find(&screen(&mut app, &mut terminal), "Invitation sent");
+        find(&screen(&mut app, &mut terminal), "Invited");
         // The key was meant for the window before it.
         for meant in [KeyCode::Esc, KeyCode::Enter, KeyCode::Char(' ')] {
             app.on_event(key(meant));
@@ -6007,8 +6007,7 @@ mod tests {
         assert_eq!(
             told(&app),
             format!(
-                "{CAROL} · Rats: Join request accepted · past messages shared, but their identity \
-                 changed meanwhile: ask them whether they reset it"
+                "{CAROL} · Rats: Accepted · past shared, identity changed: ask if they reset it"
             )
         );
     }
@@ -6029,7 +6028,7 @@ mod tests {
         }
         app.on_tick();
         assert!(matches!(app.modal, Some(Modal::RoomInfo(_))));
-        assert!(toast(&app).starts_with(&format!("{ERIN} · Rats: Invitation sent")));
+        assert!(toast(&app).starts_with(&format!("{ERIN} · Rats: Invited")));
         app.on_event(key(KeyCode::Esc));
         hands_off(&mut app);
         app.on_tick();
@@ -6190,7 +6189,7 @@ mod tests {
         assert!(app.modal.is_none());
         assert_eq!(
             toast(&app),
-            format!("{CAROL}: Join request accepted · without past messages")
+            format!("{CAROL}: Join request accepted · no past messages")
         );
         // Somebody else in the field did not ask for anything: that is an invitation.
         accepting_carol(&mut app, &mut commands);
@@ -6297,7 +6296,7 @@ mod tests {
         for said in [
             format!(
                 "It is not known whether {CAROL} was let in (the server could not be reached): \
-                 look at the member list. {out}, {changed}"
+                 open Room info (F4) and check the member list. {out}, {changed}"
             ),
             format!("Could not accept that join request: not allowed. {out}."),
             format!("Could not accept that join request: not allowed. {out}, {changed}"),
@@ -6521,10 +6520,7 @@ mod tests {
         type_text(&mut app, ERIN);
         app.on_event(key(KeyCode::Enter));
         invited(&mut app, ERIN, Ok(PastShared::No));
-        assert_eq!(
-            toast(&app),
-            "Invitation sent · past messages could not be shared"
-        );
+        assert_eq!(toast(&app), "Invitation sent · past not shared");
     }
 
     /// The room info with Carol's request to join, accepted.
@@ -6587,10 +6583,7 @@ mod tests {
     #[test]
     fn accepting_a_join_request_says_that_past_messages_were_shared() {
         for (shared, said) in [
-            (
-                PastShared::Given,
-                "Join request accepted · past messages shared",
-            ),
+            (PastShared::Given, "Accepted · past messages shared"),
             (PastShared::No, "Join request accepted"),
         ] {
             let (mut app, mut terminal, mut commands) = connected();

@@ -319,7 +319,9 @@ fn footer(form: &NewPopup) -> &'static str {
             "Space on/off · Enter invite · Esc close"
         }
     } else if matches!(form.stage, Stage::Direct | Stage::Invite) && !form.user_results.is_empty() {
-        if form.single {
+        if form.share_offered() {
+            "↑↓ pick · Tab sharing · Enter · Esc close"
+        } else if form.single {
             "↑↓ pick · Enter · Esc close"
         } else {
             "↑↓ pick · Enter · Esc back"
@@ -329,6 +331,12 @@ fn footer(form: &NewPopup) -> &'static str {
             "Tab to sharing · Enter accept · Esc close"
         } else {
             "Tab to sharing · Enter invite · Esc close"
+        }
+    } else if form.stage == Stage::Invite {
+        if form.accepts() {
+            "Enter accept · Esc close"
+        } else {
+            "Enter invite · Esc close"
         }
     } else if form.single {
         "Enter continue · Esc close"
@@ -1717,8 +1725,22 @@ pub(crate) fn format_retention(retention: RoomRetention) -> Option<String> {
     }
 }
 
+fn info_height(app: &App, frame: &Frame, area: Rect, min: u16, max: u16) -> u16 {
+    let status_h = if area.bottom() == frame.area().bottom() {
+        super::status::height(app, area.width, area.height)
+    } else {
+        0
+    };
+    let reserved = status_h.max(1) * 2;
+    let ceiling = area.height.saturating_sub(status_h).max(min);
+    area.height
+        .saturating_sub(reserved)
+        .clamp(min, max)
+        .min(ceiling)
+}
+
 pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPopup) {
-    let Some(rect) = centered(area, 74, area.height.saturating_sub(2).clamp(5, 40)) else {
+    let Some(rect) = centered(area, 74, info_height(app, frame, area, 5, 40)) else {
         return;
     };
     let rows = info.rows();
@@ -4590,7 +4612,7 @@ fn draw_addresses_subview(
     error: Option<&str>,
     notice: Option<&str>,
 ) {
-    let height = area.height.saturating_sub(2).clamp(12, 24);
+    let height = info_height(app, frame, area, 12, 24);
     let Some(rect) = centered(area, 74, height) else {
         return;
     };
@@ -7030,5 +7052,59 @@ mod tests {
                 .unwrap();
             assert!(format!("{}", terminal.backend()).contains("Loading…"));
         }
+    }
+
+    #[test]
+    fn invite_footer_mentions_tab_with_results_and_specific_enter_verb() {
+        let mut form = NewPopup::new(Stage::Invite);
+        form.single = true;
+        form.past = Some(crate::matrix::PastMessages::Shareable);
+        form.user_results.push(crate::matrix::UserMatch {
+            user_id: "@bob:example.org".to_owned(),
+            display_name: Some("Bob".to_owned()),
+            avatar: None,
+        });
+        assert_eq!(footer(&form), "↑↓ pick · Tab sharing · Enter · Esc close");
+
+        form.past = Some(crate::matrix::PastMessages::NoCrossSigning);
+        assert_eq!(footer(&form), "↑↓ pick · Enter · Esc close");
+
+        form.user_results.clear();
+        assert_eq!(footer(&form), "Enter invite · Esc close");
+
+        form.user.set("@bob:example.org");
+        form.join_request = Some("@bob:example.org".to_owned());
+        assert_eq!(footer(&form), "Enter accept · Esc close");
+    }
+
+    #[test]
+    fn room_info_at_80x24_leaves_two_row_toast_uncovered() {
+        let mut app = App::demo();
+        let room = app.rooms[app.active].clone();
+        let mut info = InfoPopup::new(&room.id, &room.name, room.kind);
+        info.details = Some(full_settings_details());
+        app.modal = Some(Modal::RoomInfo(Box::new(info)));
+        app.show_toast(
+            "Warning: a long waiting notice that wraps onto two lines at eighty columns so both \
+             rows must stay visible beneath room info.",
+        );
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let overlay = app.hits.rect_of(HitId::Overlay).expect("room info overlay");
+        assert!(
+            overlay.bottom() <= 22,
+            "room info covered row 22: {overlay:?}"
+        );
+        let buf = terminal.backend().buffer();
+        let row_text = |y: u16| (0..80).map(|x| buf[(x, y)].symbol()).collect::<String>();
+        let row22 = row_text(22);
+        let row23 = row_text(23);
+        assert!(
+            row22.contains("Warning: a long waiting notice"),
+            "row 22: {row22:?}"
+        );
+        assert!(row23.contains("beneath room info."), "row 23: {row23:?}");
     }
 }
