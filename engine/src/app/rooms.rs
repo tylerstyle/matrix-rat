@@ -3,13 +3,15 @@
 
 use std::time::Duration;
 
+use super::begun::CHAT_BEGUN;
 use super::{
     App, bump_search_gen, search_debounce_deadline, take_due_search_debounce,
     validate_avatar_source,
 };
 use crate::action::{Action, Pane};
 use crate::files::Source;
-use crate::input::{InputEvent, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
+use crate::input::{InputEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
+use crate::keymap::Context;
 use crate::lineedit::{EditKeys, LineEdit};
 use crate::manage::{
     BanPrompt, BrowseTarget, Click, Confirm, DIR_FALLBACK, FIELD_MAX, InfoPopup, InfoRow, NAME_MAX,
@@ -31,6 +33,11 @@ use crate::time::Instant;
 /// A room that was joined or created shows up in the room list a moment later. Longer
 /// than this and opening it by itself would come as a surprise.
 pub(super) const OPEN_WITHIN: Duration = Duration::from_secs(60);
+/// Said of a chat that was made, and that the room list does not have after [`OPEN_WITHIN`].
+const CHAT_NOT_LISTED: &str =
+    "The chat was made, but the room list does not have it yet. Look for it there in a while.";
+/// Said when the window was closed before the chat it had asked for could open.
+const CHAT_MADE: &str = "Done: the room is in your room list";
 pub(super) const NO_ACCOUNT: &str = "The demo has no account to do this with.";
 /// How many windows wait at most to tell what became of an invitation: more than anybody
 /// has on its way at once.
@@ -41,7 +48,8 @@ const UPGRADE_PAGE: usize = 5;
 
 #[derive(Default)]
 pub struct ManageState {
-    /// The room to open as soon as the room list has it, and since when.
+    /// The room to open as soon as the room list has it, and since when. The chat that a
+    /// "New chat" window waits for is that window's own ([`NewPopup::made`]).
     pending_open: Option<(String, Instant)>,
     /// Numbers the requests whose answers have to find the popup that asked.
     requests: u64,
@@ -49,6 +57,8 @@ pub struct ManageState {
     pub(super) pending_space: Option<(String, Instant)>,
     /// The demo's suggested rooms, by space and room id.
     pub(super) demo_suggested: Vec<(String, String)>,
+    /// Leaving the app or the page with a message begun in the "New chat" window.
+    pub(super) leaving: super::begun::Leaving,
 }
 
 /// Hand-written: the rooms and spaces waited for are named by their ids.
@@ -59,6 +69,7 @@ impl std::fmt::Debug for ManageState {
             .field("requests", &self.requests)
             .field("pending_space", &self.pending_space.is_some())
             .field("demo_suggested", &self.demo_suggested.len())
+            .field("leaving", &self.leaving)
             .finish()
     }
 }
@@ -175,6 +186,9 @@ impl App {
         // From the room info view the form takes its place; any other popup stays.
         let from_info = match &self.modal {
             Some(Modal::RoomInfo(info)) => Some(info.room_id.clone()),
+            // Nor does the question there about a new chat need the person's window any more
+            // (`start_chat_with`).
+            Some(Modal::UserInfo(_)) if stage == Stage::Direct => None,
             Some(Modal::New(_)) | None => None,
             Some(_) => return,
         };
@@ -186,6 +200,10 @@ impl App {
             _ => None,
         };
         if self.images.viewer_open() || self.video_open() {
+            return;
+        }
+        if self.message_written() {
+            self.show_toast(CHAT_BEGUN);
             return;
         }
         if matches!(self.modal, Some(Modal::New(ref popup)) if popup.busy.is_none()) {
@@ -233,6 +251,14 @@ impl App {
         if stage == Stage::Browse {
             self.init_dir_browse();
         }
+    }
+
+    /// The user said yes to a new chat with `user_id`, in the person's window or in the list
+    /// of members: it is made from the "New chat" window, which takes the first message
+    /// meanwhile and has the address for another try.
+    pub(super) fn start_chat_with(&mut self, user_id: &str) {
+        self.open_new_with(Stage::Direct, |popup| popup.user.set(user_id));
+        self.submit_new();
     }
 
     /// Asks what someone invited to the room of the open invitation could read of its past,
@@ -331,7 +357,7 @@ impl App {
             }
             Stage::Direct => parse_user(&popup.user).and_then(|user_id| {
                 not_yourself(&user_id)?;
-                Ok((chat(user_id), "Opening the chat…"))
+                Ok((chat(user_id), "Starting the chat…"))
             }),
             Stage::Invite => parse_user(&popup.user).and_then(|user_id| {
                 not_yourself(&user_id)?;
@@ -462,6 +488,21 @@ impl App {
         let Some(Modal::New(popup)) = &mut self.modal else {
             return;
         };
+        if popup.takes_message() {
+            // As in the message box, but that Enter breaks the line too: there is no chat yet
+            // to send the message to, and none that the user could see it go to.
+            let newline = code == KeyCode::Enter
+                || self
+                    .keymap
+                    .lookup(Context::Composer, KeyEvent::new(code, mods))
+                    == Some(Action::Newline);
+            if newline {
+                popup.message.insert("\n");
+            } else {
+                popup.message.handle_key(code, mods, EditKeys::FULL);
+            }
+            return;
+        }
         if popup.busy.is_some() {
             return;
         }
@@ -1203,8 +1244,11 @@ impl App {
         }
     }
 
-    /// Esc: one step back.
+    /// Esc: one step back. A message that was written goes only when asked twice.
     pub(super) fn manage_escape(&mut self) {
+        if self.message_holds_window() {
+            return;
+        }
         if let Some(Modal::RoomInfo(info)) = &mut self.modal
             && info.pending.is_none()
             && info.busy.is_some()
@@ -1236,7 +1280,13 @@ impl App {
             return;
         }
         match &mut self.modal {
-            Some(Modal::New(_)) => self.close_manage(),
+            Some(Modal::New(popup)) => {
+                let made = popup.made.is_some();
+                self.close_manage();
+                if made {
+                    self.show_toast(CHAT_MADE);
+                }
+            }
             Some(Modal::RoomInfo(info)) => {
                 if let Some(SettingSubview::Addresses { confirm_delete, .. }) =
                     &mut info.setting_view
@@ -1275,6 +1325,10 @@ impl App {
     pub(super) fn on_manage_paste(&mut self, full_text: &str, first_line: &str) {
         let browser = self.platform.is_browser();
         match &mut self.modal {
+            // All of it, as into the message box.
+            Some(Modal::New(popup)) if popup.takes_message() => {
+                popup.message.paste(full_text);
+            }
             Some(Modal::New(popup)) if popup.busy.is_none() => {
                 let search_stage = matches!(popup.stage, Stage::Direct | Stage::Invite);
                 let browse_stage = popup.stage == Stage::Browse;
@@ -2018,19 +2072,14 @@ impl App {
         }
         let user_id = member.user_id.clone();
         let confirmed = std::mem::take(&mut info.confirm);
-        let create = confirmed == Some(Confirm::NewChat(user_id.clone()));
-        info.wait_for(
-            Pending::Chat(request),
-            if create {
-                "Starting the chat…"
-            } else {
-                "Opening the chat…"
-            },
-        );
+        if confirmed == Some(Confirm::NewChat(user_id.clone())) {
+            return self.start_chat_with(&user_id);
+        }
+        info.wait_for(Pending::Chat(request), "Opening the chat…");
         self.manage(ManageCmd::DirectChat {
             request,
             user_id,
-            create,
+            create: false,
         });
     }
 
@@ -2477,16 +2526,25 @@ impl App {
             Some(Modal::New(popup)) if popup.request == Some(request)
                 && popup.preview.as_ref().is_some_and(|preview| preview.space)
         );
+        // The first message goes on being typed until the chat opens (`open_made_chat`).
+        let mut waits = false;
         let asked = match &mut self.modal {
             Some(Modal::New(popup)) if popup.request == Some(request) => {
-                popup.request = None;
-                popup.busy = None;
+                match &result {
+                    Ok(room_id) if popup.takes_message() => {
+                        popup.request = None;
+                        popup.made = Some((room_id.clone(), Instant::now()));
+                        waits = true;
+                    }
+                    Ok(_) | Err(_) => popup.stop_waiting(),
+                }
                 true
             }
             Some(Modal::RoomInfo(info)) => info.answered(Pending::Chat(request)),
             _ => false,
         };
         match (result, asked) {
+            (Ok(_), true) if waits => self.open_pending_room(),
             (Ok(room_id), true) => {
                 self.close_manage();
                 if space {
@@ -2495,7 +2553,7 @@ impl App {
                     self.manage.pending_space = Some((room_id.clone(), Instant::now()));
                     self.select_pending_space();
                 }
-                self.manage.pending_open = Some((room_id, Instant::now()));
+                self.manage.record_pending_open(room_id);
                 self.open_pending_room();
                 if let Some(toast) = open_toast {
                     self.show_toast(toast);
@@ -2520,12 +2578,7 @@ impl App {
                 {
                     return;
                 }
-                self.finish_open_or_knock(
-                    request,
-                    result,
-                    "Done: the room is in your room list",
-                    None,
-                );
+                self.finish_open_or_knock(request, result, CHAT_MADE, None);
             }
             ManageEvent::Knocked { request, result } => {
                 self.finish_open_or_knock(
@@ -3082,8 +3135,19 @@ impl App {
 
     /// Opens the room that was just joined or created, once the room list has it.
     /// Called when the answer arrives and after every update of the list.
+    ///
+    /// The chat that a "New chat" window waits for is another matter than a room that was
+    /// asked for before it (an old room's new one, say): that one opens behind the window.
+    /// Listed together, only the chat opens. The other one, opened first and left at once,
+    /// would count as read, and as a room that the user was in.
     pub(super) fn open_pending_room(&mut self) {
         self.follow_room_list();
+        self.open_made_chat();
+        self.open_asked_room();
+    }
+
+    /// The room asked for last, but for the chat of a window that waits.
+    fn open_asked_room(&mut self) {
         let Some((room_id, since)) = &self.manage.pending_open else {
             return;
         };
@@ -3095,12 +3159,55 @@ impl App {
             return;
         };
         self.manage.pending_open = None;
+        self.open_listed_room(index);
+    }
+
+    /// The chat that the "New chat" window waits for opens in place of the window, and what
+    /// was typed there goes along into this chat and no other.
+    fn open_made_chat(&mut self) {
+        let Some(Modal::New(popup)) = &mut self.modal else {
+            return;
+        };
+        let Some((room_id, _)) = &popup.made else {
+            return;
+        };
+        let Some(index) = self.rooms.iter().position(|room| room.id == *room_id) else {
+            return;
+        };
+        let cursor = popup.message.cursor();
+        let text = popup.message.take_string();
+        let going = self.keys_are_here();
+        self.close_manage();
+        // Here the user goes on writing: a room asked for before does not take its place.
+        self.manage.pending_open = None;
+        self.open_listed_room(index);
+        // What is typed next is for the message box, wherever the keys were behind the window.
+        self.set_focus(Pane::Composer);
+        if self.go_on_in_chat(&text, cursor) && going {
+            self.keys_go_along();
+        }
+    }
+
+    fn open_listed_room(&mut self, index: usize) {
         if Some(index) != self.open_index() || self.thread_open() {
             self.open_room(index);
         }
         if let Some(at) = self.visible_rooms().iter().position(|i| *i == index) {
             self.sidebar.cursor = at;
             self.sidebar.reveal_cursor = true;
+        }
+    }
+
+    /// The chat that was made has not come into the room list for so long that it does not
+    /// open by itself any more: its window says so, and keeps what was typed.
+    pub(super) fn made_chat_tick(&mut self) {
+        if let Some(Modal::New(popup)) = &mut self.modal
+            && let Some((_, since)) = &popup.made
+            && since.elapsed() > OPEN_WITHIN
+        {
+            popup.stop_waiting();
+            popup.error = Some(CHAT_NOT_LISTED.to_owned());
+            self.dirty = true;
         }
     }
 
@@ -7298,10 +7405,16 @@ mod tests {
         app.on_event(key(KeyCode::Enter));
         let (_, made_for, create) = chat_request(&sent(&mut commands)[0]);
         assert!(create && made_for == user);
-        find(&screen(&mut app, &mut terminal), "Starting the chat…");
+        let text = screen(&mut app, &mut terminal);
+        find(&text, "Starting the chat…");
+        find(&text, "@carol:example.org");
+        // The first message to them can be written meanwhile, and goes along.
+        type_text(&mut app, "hello");
+        find(&screen(&mut app, &mut terminal), "hello");
         answer_opened(&mut app, Ok(CHAT.into()));
         assert!(app.modal.is_none());
         assert_eq!(app.room().unwrap().id, CHAT);
+        assert_eq!(app.composer.text(), "hello");
     }
 
     #[test]
@@ -7324,12 +7437,29 @@ mod tests {
         );
         assert_eq!(info(&app).selected_member().unwrap().user_id, user);
         click_on(&mut app, &mut terminal, " chat ");
-        assert!(chat_request(&sent(&mut commands)[0]).2);
-        // An answer about someone who is no longer listed asks nothing.
+        // (The room's window went, and with it what the worker watched for it.)
+        assert!(chat_request(sent(&mut commands).last().unwrap()).2);
+        // It cannot be made: whom it was for, what was written meanwhile and the error are
+        // in the window, for another try.
+        type_text(&mut app, "hello");
         answer_opened(
             &mut app,
             Err("Could not start the chat: not allowed".into()),
         );
+        let text = screen(&mut app, &mut terminal);
+        find(&text, "@bob:example.org");
+        find(&text, "hello");
+        find(&text, "not allowed");
+        assert!(new_popup(&app).single, "Esc closes the window");
+        app.on_event(key(KeyCode::Esc));
+        assert_eq!(&*new_popup(&app).message, "hello", "it asks first");
+        app.on_event(key(KeyCode::Esc));
+        assert!(app.modal.is_none());
+        // An answer about someone who is no longer listed asks nothing.
+        with_info(&mut app, &mut commands);
+        wheel_down(&mut app, &mut terminal);
+        click_on(&mut app, &mut terminal, "@bob:example.org");
+        sent(&mut commands);
         click_on(&mut app, &mut terminal, " chat ");
         let (request, _, _) = chat_request(&sent(&mut commands)[0]);
         answer(

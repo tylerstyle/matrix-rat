@@ -51,6 +51,11 @@ pub struct ReloadLoses {
     pub recovery_key: bool,
     /// A message handed to the worker and not answered yet.
     pub message: bool,
+    /// A message begun to somebody there is no chat with yet, which is stored nowhere: the
+    /// stopped page offers it ([`App::composer_text`]).
+    pub begun_chat: bool,
+    /// Such a message that waits for its account to log in again. It is offered to nobody.
+    pub kept_chat: bool,
     /// A room archive being made.
     pub archive: bool,
 }
@@ -366,13 +371,14 @@ impl App {
     }
 
     /// What loading the browser's page again now would lose: files that wait to be sent or
-    /// are on their way, a voice message recorded here, a message on its way, a recovery key,
-    /// or a room archive being made. The one place that knows: the browser asks before the
-    /// page goes (`beforeunload`), an update that would load it again waits
-    /// (`service_worker::sending`), also one that another tab started, and a page that was
-    /// refused a write while it was frozen does not load again by itself but says what is to
-    /// be done again (`page::reload_to_continue`).
+    /// are on their way, a voice message recorded here, a message on its way, one begun to
+    /// somebody there is no chat with yet, a recovery key, or a room archive being made. The
+    /// one place that knows: the browser asks before the page goes (`beforeunload`), an update
+    /// that would load it again waits (`service_worker::sending`), also one that another tab
+    /// started, and a page that was refused a write while it was frozen does not load again by
+    /// itself but says what is to be done again (`page::reload_to_continue`).
     pub fn reload_loses(&self) -> ReloadLoses {
+        let begun_chat = self.message_at_stake();
         ReloadLoses {
             files: self.attach.sends_out()
                 || self.big_uploads.running()
@@ -380,6 +386,8 @@ impl App {
                 || self.files_at_stake(),
             recovery_key: self.recovery_at_stake(),
             message: self.drafts.texts_out(),
+            begun_chat: begun_chat && self.message_written(),
+            kept_chat: begun_chat && !self.message_written(),
             archive: self.archive_runs(),
         }
     }

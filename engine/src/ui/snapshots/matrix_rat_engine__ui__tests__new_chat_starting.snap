@@ -1,0 +1,28 @@
+---
+source: engine/src/ui/mod.rs
+expression: "render(&mut starting(\"Hello\"), 80, 24)"
+---
+"╭ 1 Rooms ────────── + ╮╭ 2 #rust ─────────────────────────────────────────────╮"
+"│ Filter rooms…        ││   👍 2   🎉 1                                       ││" Hidden by multi-width symbols: [(29, " "), (36, " ")]
+"│ ○ Unread  ○ People   ││· Back-pagination also survives restarts, which is a ││"
+"│ Favourites           ││  big deal for large rooms like this one where       ││"
+"│▌R  rust              ││  scrolling up used to refetch everything from the   ││"
+"│ M  matrix-rat        ││  server every single time.                          ││"
+"│ Peopl╭ Start a direct chat ───────────────────────────────────────────╮─────┃│"
+"│ B  bo│ What you write goes into the chat's message box as it opens.   │     ┃│"
+"│ C  ca│ Nothing is sent yet.                                           │d?   ┃│"
+"│ Rooms│                                                                │     ┃│"
+"│ D  de│ User ID      @bob:example.org________________________________  │     ┃│"
+"│ N  ni│                                                                │ill …┃│"
+"│ O  of│ Starting the chat…                                             │     ┃│"
+"│      │ Message      Hello___________________________________________  │     ┃│"
+"│      │                                                                │     ┃│"
+"│      │                                                                │     ┃│"
+"│      ╰──────────────────────────────────── Enter new line · Esc close ╯     ┃│"
+"│                      ││● dave  10:02                                        ┃│"
+"│                      ││  Shipping a TUI client on top of it this week 🐀    ┃│" Hidden by multi-width symbols: [(73, " ")]
+"│                      │╰ carol is typing… ────────────────────────────────────╯"
+"│                      │╭ 3 Message ───────────────────────────────────────────╮"
+"│                      ││ Type a message…                                📎 🙂 │" Hidden by multi-width symbols: [(74, " "), (77, " ")]
+"╰──────────────────────╯╰──────────────────────────────────────────────────────╯"
+" ● demo data  Enter send      Ctrl-P palette  F1 help  F2 settings  F3 rat-dark "

@@ -1580,6 +1580,8 @@ pub enum MatrixEvent {
     UserSearchResults {
         generation: u64,
         results: Vec<UserMatch>,
+        /// The server has more people who match than it gave.
+        more: bool,
     },
     /// Moderation permissions for a room (sent on open and whenever power levels change).
     RoomPower {
@@ -2044,9 +2046,14 @@ impl MatrixEvent {
             Self::UserSearchResults {
                 generation: g,
                 results,
+                more,
             } => (
                 "UserSearchResults",
-                vec![generation(g), Some(format!("{} results", results.len()))],
+                vec![
+                    generation(g),
+                    Some(format!("{} results", results.len())),
+                    Some(format!("more: {more}")),
+                ],
             ),
             Self::RoomPower { room_id, power } => {
                 ("RoomPower", vec![id(room_id), Some(format!("{power:?}"))])
@@ -5091,6 +5098,7 @@ fn refuse_command_during_restart(command: MatrixCmd, events: &crate::matrix::Mat
             let _ = events.send(MatrixEvent::UserSearchResults {
                 generation,
                 results: Vec::new(),
+                more: false,
             });
         }
         MatrixCmd::SearchDirectory { generation, .. }

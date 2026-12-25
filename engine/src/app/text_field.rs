@@ -12,8 +12,9 @@ use zeroize::Zeroizing;
 use super::thread_list;
 use super::{App, KeyFrom};
 use crate::action::{Action, Pane};
+use crate::composer::clean_raw;
 use crate::devices::{KeysStage, SessionStage};
-use crate::input::{KeyCode, KeyEvent, KeyModifiers, ShellCommand};
+use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers, ShellCommand};
 use crate::lineedit::{EditOutcome, LineEdit};
 use crate::manage::{NewPopup, RoomSetting, SettingSubview, Stage as NewStage};
 use crate::modal::{Modal, PollFormSlot, ReasonConfirmKind, ReportForm};
@@ -39,6 +40,7 @@ pub struct TextFocus {
     enter: EnterHint,
     focused: bool,
     auto_focus: bool,
+    one_row: bool,
 }
 
 impl TextFocus {
@@ -90,6 +92,12 @@ impl TextFocus {
     pub fn auto_focus(&self) -> bool {
         self.auto_focus
     }
+
+    /// Whether the text, line breaks and all, is shown in one row that scrolls sideways: a
+    /// shell's field of several rows does not wrap it then.
+    pub fn one_row(&self) -> bool {
+        self.one_row
+    }
 }
 
 /// Never prints the text, nor for a secret its length or caret.
@@ -108,6 +116,7 @@ impl fmt::Debug for TextFocus {
             .field("enter", &self.enter)
             .field("focused", &self.focused)
             .field("auto_focus", &self.auto_focus)
+            .field("one_row", &self.one_row)
             .finish()
     }
 }
@@ -144,7 +153,8 @@ pub enum SecretKind {
 /// What a text target takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TextKind {
-    /// The composer: a message, with line breaks (from the composer's menu on a phone).
+    /// The composer: a message, with line breaks (from the composer's menu on a phone). Also
+    /// the message that is begun while its chat is being made: it goes on in the composer.
     Composer,
     /// One line of plain text.
     Line(LineKind),
@@ -320,6 +330,7 @@ impl App {
                 enter: EnterHint::Send,
                 focused,
                 auto_focus: false,
+                one_row: false,
             },
             Focused::Line {
                 target,
@@ -351,8 +362,10 @@ impl App {
                             | InputTarget::GlobalSearchQuery
                             | InputTarget::InfoEdit(_)
                             | InputTarget::DownloadDir
+                            | InputTarget::NewField(NewPopup::MESSAGE)
                     )
                 ) || (target == LineTarget::RoomFilter && self.sidebar.filter_active),
+                one_row: field.is_message(),
             },
         })
     }
@@ -578,15 +591,31 @@ impl App {
         Some((rect.x, rect.y, rect.width, rect.height))
     }
 
-    /// First visible wrapped row of the composer from the last drawn frame.
+    /// First visible wrapped row of the composer from the last drawn frame; of the message
+    /// that is begun while its chat is being made, the line with the caret.
     pub fn composer_first_row(&self) -> usize {
+        if let Some(message) = self.message_begun() {
+            return message[..message.cursor()].matches('\n').count();
+        }
         self.composer_view.first_row
     }
 
+    /// The message being typed while its chat is made, if that is what is typed now.
+    pub(super) fn message_begun(&self) -> Option<&LineEdit> {
+        match &self.modal {
+            Some(Modal::New(popup)) if popup.takes_message() => Some(&popup.message),
+            _ => None,
+        }
+    }
+
     /// What is in the composer now: for the browser's stopped page, which offers to copy
-    /// it (a draft is stored only after a pause in typing).
+    /// it (a draft is stored only after a pause in typing). A message begun in the "New chat"
+    /// window goes before it: that one is stored nowhere, and the draft behind the window is.
     pub fn composer_text(&self) -> &str {
-        self.composer.text()
+        match &self.modal {
+            Some(Modal::New(popup)) if popup.message_written() => popup.message.as_str(),
+            _ => self.composer.text(),
+        }
     }
 
     /// Tells the engine whether the browser reports a coarse primary pointer (phone/tablet):
@@ -626,11 +655,22 @@ impl App {
         }
     }
 
+    /// A tap on `key` of the key bar: the event it stands for, for [`Self::on_event`]. None
+    /// for `Ctrl` and `Alt`, which wait for the next key, and for any key just after the app
+    /// took the text field away ([`Self::key_bar_rests`]).
+    pub fn press_bar_key(&mut self, key: crate::keybar::BarKey) -> Option<InputEvent> {
+        if self.key_bar_rests() {
+            return None;
+        }
+        self.dirty = true;
+        self.key_bar_latch.press_bar(key)
+    }
+
     /// Handles a long-press (>= 450 ms) on `Ctrl` or `Alt` on the key bar: locks the
     /// modifier across keys and shows a reminder toast when entering the locked state.
     pub fn long_press_bar_key(&mut self, key: crate::keybar::BarKey) {
         use crate::keybar::BarKey;
-        if self.key_bar_latch.long_press_bar(key) {
+        if !self.key_bar_rests() && self.key_bar_latch.long_press_bar(key) {
             let note = match key {
                 BarKey::Ctrl => "Ctrl is locked: tap Ctrl to release",
                 BarKey::Alt => "Alt is locked: tap Alt to release",
@@ -885,6 +925,19 @@ impl App {
                 )
             }
             Modal::New(popup) => {
+                // It is called as the message box is, where what is typed goes on once the
+                // chat is open. Nothing is sent from here.
+                if popup.takes_message() {
+                    return line_when(
+                        T::NewField(NewPopup::MESSAGE),
+                        TextKind::Composer,
+                        &popup.message,
+                        "Message",
+                        "Send",
+                        false,
+                        Send,
+                    );
+                }
                 if popup.busy.is_some() {
                     return None;
                 }
@@ -894,10 +947,12 @@ impl App {
                 match popup.stage {
                     // Enter on a person picked from the search: their profile (a chat
                     // starts from there), or their ID into the field.
-                    NewStage::Direct if popup.user_selected.is_some() => {
+                    NewStage::Direct
+                        if popup.user_selected.is_some() && !popup.message_written() =>
+                    {
                         line(target, K::Identifier, field, "User ID", "Open profile", Go)
                     }
-                    NewStage::Invite if popup.user_selected.is_some() => {
+                    NewStage::Direct | NewStage::Invite if popup.user_selected.is_some() => {
                         line(target, K::Identifier, field, "User ID", "Pick", Done)
                     }
                     NewStage::Direct => {
@@ -1325,7 +1380,7 @@ impl App {
         let (text, at) = if raw == self.composer.text() {
             (raw.to_owned(), raw_cursor)
         } else {
-            (composer_text(raw), composer_text(&raw[..raw_cursor]).len())
+            (clean_raw(raw), clean_raw(&raw[..raw_cursor]).len())
         };
         let at = crate::composer::floor_grapheme(&text, at);
         let changed = text != self.composer.text();
@@ -1439,7 +1494,7 @@ impl App {
                 };
                 let stage = popup.stage;
                 let outcome = popup.field_at_mut(slot).map_or(Ignored, set);
-                if outcome.changed() {
+                if slot != NewPopup::MESSAGE && outcome.changed() {
                     popup.error = None;
                     match stage {
                         NewStage::Direct | NewStage::Invite => self.on_user_search_input_changed(),
@@ -1724,6 +1779,10 @@ impl App {
     /// One of the shell's own buttons; each goes the way of an action or key there is.
     pub(super) fn on_shell(&mut self, command: ShellCommand) {
         match command {
+            // (The Enter of an on-screen keyboard. The chat is not there to send it to.)
+            ShellCommand::Submit if self.message_begun().is_some() => {
+                self.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            }
             ShellCommand::Submit => {
                 if !self.text_submit().is_some_and(|(_, enabled)| enabled) {
                     return;
@@ -1770,13 +1829,6 @@ impl App {
             }
         }
     }
-}
-
-/// What the composer keeps of `raw`: its line breaks made `\n` (as a paste's are), then
-/// cleaned as everything put into it is ([`crate::composer::clean`]). Character by
-/// character, so the start of `raw` gives the start of the result.
-fn composer_text(raw: &str) -> String {
-    crate::composer::clean(&raw.replace("\r\n", "\n").replace('\r', "\n"))
 }
 
 /// `at` at most `text`'s length and moved down to a character boundary.
@@ -1826,7 +1878,6 @@ mod tests {
     use crate::complete::{Member, MentionKind, MentionMark};
     use crate::devices::{ExportForm, ImportForm, KeysPopup, Rename, SessionsPopup, SignOut};
     use crate::grant::{Grant, Step};
-    use crate::input::InputEvent;
     use crate::manage::{BanPrompt, Confirm, InfoPopup, InfoRow, PreviewButton, RoleChooser};
     use crate::matrix::{
         EmoteCatalog, EmotePack, MatrixCmd, MatrixHandle, RoomDetails, RoomSettingsPower,
@@ -3453,7 +3504,7 @@ mod tests {
 
     /// How a key of the key bar comes in: as the browser's shell sends a tap on it (the
     /// bar's `Ctrl` and `Alt` are the app's, the shell keeps them in step), or as a click
-    /// on the bar the engine drew. Both go through `ModifierLatch::press_bar`.
+    /// on the bar the engine drew. Both go through `App::press_bar_key`.
     #[derive(Debug, Clone, Copy)]
     enum Via {
         Shell,
@@ -3473,10 +3524,7 @@ mod tests {
         match via {
             Via::Shell => {
                 // What `Shell::press_bar_key` does with a tap on the bar.
-                let mut latch = app.key_bar_latch();
-                let event = latch.press_bar(key);
-                app.set_key_bar_latch(latch);
-                if let Some(event) = event {
+                if let Some(event) = app.press_bar_key(key) {
                     app.on_event(event);
                 }
             }

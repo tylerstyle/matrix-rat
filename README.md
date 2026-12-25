@@ -291,7 +291,7 @@ the new one is complete.
 | `Esc` | one step back at a time: closes the help or a popup, clears the room list's filter, goes back to the composer, gives up a reply or an edit, leaves a thread. In the composer with nothing left to cancel it closes the chat: no room is open (nothing in it counts as read, and its messages notify you like any other room's), your draft waits there, and the room list has the focus; `Enter` or a click opens a room again. Set `esc_closes_chat = false` (or switch off "Esc closes the chat" in the settings) to have `Esc` stop at the composer |
 | `Alt-U` | jump to the first unread message (the "new" line) |
 | `Ctrl-K` · `Ctrl-F` · `Ctrl-G` · `Ctrl-P` | find a room · find in this room · search all rooms · command palette |
-| `Ctrl-N` | join a room (search public rooms, or an address or a link), start a chat (search people by name or ID), create a room or a space (`info` or `Enter` for User info) |
+| `Ctrl-N` | join a room (search public rooms, or an address or a link), start a chat (search people by name or ID: ten at most, and `↑` `↓`, the wheel or a swipe go through them; a line below them says when the server has more), create a room or a space (`info` or `Enter` for User info) |
 | `F4` | room details, Room settings (join rule, guest access, room directory, history, encryption, picture, addresses, direct chat, permissions, upgrade), join requests, members (`Enter` on a member for User info) |
 | `Alt-S` | step through your spaces (header shows unread counts; or pick a space in `Ctrl-P`); right-click the header for the space's info and its rooms (see Spaces below) |
 | `Alt-O` · `Alt-D` | filter the room list to unread rooms · direct chats (`Esc` clears filters) |
@@ -457,7 +457,13 @@ In `Ctrl-N`, **Join a room** searches your homeserver's (or another server's) li
 rooms, and matrix.org's when yours has nothing for the search; a room's address
 (`#room:server`) or a matrix.to link goes straight to that room, a person's (`@name:server`) to
 their profile. Rooms are previewed before joining or knocking; opening an unjoined room link
-uses the same preview. In Room info (`F4`), see which spaces the room belongs to (`In spaces`), the server's
+uses the same preview. While the server makes a new direct chat, its window has a **Message**
+field for the first message: what you type there (`Enter` makes a new line) goes into the chat's
+message box as the chat opens, for you to send. If the chat cannot be started, or your login ends
+meanwhile, the text waits for the next try. It is stored nowhere until the chat opens: `Esc` asks
+before it drops what you wrote (press it again), **Quit** asks too, and so does the browser before
+the page closes or loads again.
+In Room info (`F4`), see which spaces the room belongs to (`In spaces`), the server's
 message retention policy when advertised (`Retention`), and any room image packs (with
 **"Use this pack in all rooms"** on stable packs); moderators can accept, decline, or ban
 incoming join requests, and expand **Room settings** above Members to inspect or (where
@@ -561,7 +567,8 @@ room, or in their details.)
   account service, for your approval on its web page: an account that logged in there is
   never asked for its password here). **Encryption** in the settings sets up the identity
   alone, in the same way. `r` makes a **new recovery key**
-  on a verified device that has all of your keys; the old key stops working. The key is
+  on a verified device that has all of your keys; the old key stops working, so this is
+  asked twice, and Enter alone keeps the old key each time. The key is
   shown once, in groups of four: **Copy** (`c`), **Save as .txt** (`s`: a file only you
   can read, in the download folder unless you name another place, never over an
   existing file) and **I've saved it**, the only way to close it; until then neither

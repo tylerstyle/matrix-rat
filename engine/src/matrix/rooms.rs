@@ -12554,11 +12554,7 @@ mod tests {
             })
             .await;
         timeline_where(&mut events, ROOM, 1, |_| true).await;
-        let scratch = crate::upload::tests::Scratch::new("partly-sent");
-        let files = ["one.txt", "two.txt", "three.txt"]
-            .into_iter()
-            .map(|name| scratch.file(name, name.as_bytes()).into())
-            .collect();
+        let files = ["one.txt", "two.txt", "three.txt"].map(in_memory).into();
         timelines
             .handle(MatrixCmd::SendFiles {
                 metadata: crate::picture_metadata::Metadata::Keep,
@@ -12742,6 +12738,21 @@ mod tests {
         timelines.stop().await;
     }
 
+    /// A file for a send that is stopped while it is made ready. Not one from the disk: a
+    /// read held up takes one of the few there may be at a time, and stopped before it
+    /// began it counts as one of a hung mount. Both hold for all reads of the process, and
+    /// the files of a test that runs beside this one would be refused.
+    fn in_memory(name: &str) -> crate::matrix::OutgoingFile {
+        crate::upload::Source::Bytes {
+            name: name.to_owned(),
+            mime: String::new(),
+            data: name.as_bytes().into(),
+            video: None,
+            small: None,
+        }
+        .into()
+    }
+
     /// Files that waited their turn behind a big upload, and now go on as a send, stay
     /// noted as waiting until each reaches the send queue: the worker forgets each note
     /// as its file gets there, and those left when the session ends meanwhile (the app
@@ -12809,11 +12820,7 @@ mod tests {
                 .collect()
         };
         assert_eq!(noted(&timelines), names);
-        let scratch = crate::upload::tests::Scratch::new("waited");
-        let files = names[..3]
-            .iter()
-            .map(|name| scratch.file(name, name.as_bytes()).into())
-            .collect();
+        let files = names[..3].iter().map(|name| in_memory(name)).collect();
         timelines
             .handle(MatrixCmd::SendFiles {
                 metadata: crate::picture_metadata::Metadata::Keep,

@@ -65,6 +65,9 @@ const ID_MAX: usize = 255;
 pub const VIA_MAX: usize = 5;
 /// The longest text any of the one-line inputs of the room popups takes.
 pub const FIELD_MAX: usize = 1024;
+/// The longest message that can be begun while its chat is being made: no server takes an
+/// event of more bytes.
+pub const MESSAGE_MAX: usize = 64 * 1024;
 /// What servers accept for a room name: its input stops there.
 pub const NAME_MAX: usize = 255;
 
@@ -639,6 +642,12 @@ pub struct NewPopup {
     /// Opened at a form directly: Esc closes instead of going back to the chooser.
     pub single: bool,
     pub user: LineEdit,
+    /// The first message to that person, typed while the chat is being made
+    /// ([`Self::takes_message`]): it goes along into the chat's message box, unsent.
+    pub message: LineEdit,
+    /// Esc was pressed with that message written: the window asks, in its last line, and only
+    /// the next Esc drops it. Whatever else is done takes the question back.
+    pub drop_asked: bool,
     pub name: LineEdit,
     pub topic: LineEdit,
     pub public: bool,
@@ -673,10 +682,23 @@ pub struct NewPopup {
     pub check: Option<PersonCheck>,
     /// Number of the request whose answer is awaited; answers to others are not ours.
     pub request: Option<u64>,
+    /// The chat is there (its room id, and since when), and the room list does not have it
+    /// yet: what is typed still goes here ([`Self::busy`] stays), until this very chat opens,
+    /// whatever other room opens meanwhile.
+    pub made: Option<(String, Instant)>,
     /// Type-ahead user search matches shown under the user ID field.
     pub user_results: Vec<crate::matrix::UserMatch>,
+    /// The server has more people who match than it gave: said below them.
+    pub user_more: bool,
     /// Highlighted row inside `user_results`, if the user stepped into the dropdown.
     pub user_selected: Option<usize>,
+    /// The first of `user_results` that is shown.
+    pub user_scroll: usize,
+    /// How many of them the last draw had room for: none where it did not show them.
+    pub user_page: usize,
+    /// The highlighted row that a draw has brought into view already: the wheel may take it
+    /// out of view since.
+    pub user_in_view: Option<usize>,
     /// True while a debounced/worker user directory lookup is pending for this input.
     pub user_searching: bool,
     /// Generation of the most recent user search started from this popup.
@@ -732,6 +754,7 @@ impl std::fmt::Debug for NewPopup {
         f.debug_struct("NewPopup")
             .field("stage", &self.stage)
             .field("busy", &self.busy)
+            .field("made", &self.made.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -743,6 +766,9 @@ impl NewPopup {
     /// The address of a public room, or the encryption switch of a private one.
     pub const EXTRA: usize = 3;
     pub const BUTTON: usize = 4;
+    /// The message to somebody the chat is being made with. No slot to step to: it is there
+    /// while nothing else is.
+    pub const MESSAGE: usize = 5;
 
     /// The switch for past messages of an invitation, under the field for the person.
     pub const SHARE: usize = 1;
@@ -756,6 +782,8 @@ impl NewPopup {
             choice: 0,
             single: stage != Stage::Choose,
             user: LineEdit::new().with_max_bytes(FIELD_MAX),
+            message: LineEdit::message().with_max_bytes(MESSAGE_MAX),
+            drop_asked: false,
             name: LineEdit::new().with_max_bytes(NAME_MAX),
             topic: LineEdit::new().with_max_bytes(FIELD_MAX),
             public: false,
@@ -773,8 +801,13 @@ impl NewPopup {
             share_past: true,
             check: None,
             request: None,
+            made: None,
             user_results: Vec::new(),
+            user_more: false,
             user_selected: None,
+            user_scroll: 0,
+            user_page: 0,
+            user_in_view: None,
             user_searching: false,
             user_search_gen: None,
             dir_query: LineEdit::new().with_max_bytes(FIELD_MAX),
@@ -812,6 +845,31 @@ impl NewPopup {
         }
     }
 
+    /// The chat with the person in the field is being made: meanwhile the first message to
+    /// them can be typed.
+    pub fn takes_message(&self) -> bool {
+        self.stage == Stage::Direct && self.busy.is_some()
+    }
+
+    /// There is a message in it that would be lost with the window, whether it is being typed
+    /// or waits for the next try.
+    pub fn message_written(&self) -> bool {
+        !crate::text::is_blank(&self.message)
+    }
+
+    /// Nothing is waited for any more, and nothing came of it: the form is as it was before,
+    /// and what was typed meanwhile stays for the next try (blanks are nothing to keep). An
+    /// Esc from before says nothing about the form that is there now.
+    pub fn stop_waiting(&mut self) {
+        self.busy = None;
+        self.request = None;
+        self.made = None;
+        self.drop_asked = false;
+        if !self.message_written() {
+            self.message.clear();
+        }
+    }
+
     /// The text being typed into, if the cursor is in a text field.
     pub fn field_mut(&mut self) -> Option<&mut LineEdit> {
         self.field_at_mut(self.focus)
@@ -820,6 +878,7 @@ impl NewPopup {
     pub fn field_at_mut(&mut self, slot: usize) -> Option<&mut LineEdit> {
         match (self.stage, slot) {
             (Stage::Direct | Stage::Invite, 0) => Some(&mut self.user),
+            (Stage::Direct, Self::MESSAGE) if self.takes_message() => Some(&mut self.message),
             (Stage::Browse, Self::DIR_SEARCH) => Some(&mut self.dir_query),
             (Stage::Browse, Self::DIR_SERVER) => Some(&mut self.dir_server),
             (Stage::Preview, 0) if self.preview_has_reason() => Some(&mut self.preview_reason),
@@ -836,6 +895,7 @@ impl NewPopup {
     pub fn field_at(&self, slot: usize) -> Option<&LineEdit> {
         match (self.stage, slot) {
             (Stage::Direct | Stage::Invite, 0) => Some(&self.user),
+            (Stage::Direct, Self::MESSAGE) if self.takes_message() => Some(&self.message),
             (Stage::Browse, Self::DIR_SEARCH) => Some(&self.dir_query),
             (Stage::Browse, Self::DIR_SERVER) => Some(&self.dir_server),
             (Stage::Preview, 0) if self.preview_has_reason() => Some(&self.preview_reason),
@@ -1088,7 +1148,10 @@ impl NewPopup {
 
     pub fn clear_user_search(&mut self) {
         self.user_results.clear();
+        self.user_more = false;
         self.user_selected = None;
+        self.user_in_view = None;
+        self.user_scroll = 0;
         self.user_searching = false;
         self.user_search_gen = None;
     }
@@ -1107,6 +1170,35 @@ impl NewPopup {
             Some(i) if delta < 0 => Some(i - 1),
             other => other,
         };
+        self.user_in_view = None;
+    }
+
+    /// Takes the people who are `gone` out of those found. The highlight stays with its
+    /// person, not with their row, and goes with them: Enter never means somebody else than
+    /// before. Who is in view stays there too.
+    pub fn drop_people_found(&mut self, gone: impl Fn(&str) -> bool) {
+        let people = &self.user_results;
+        let left_above = |row: usize| {
+            let above = people.iter().take(row);
+            above.filter(|person| !gone(&person.user_id)).count()
+        };
+        let row_now = |row: usize| {
+            let person = people.get(row)?;
+            (!gone(&person.user_id)).then(|| left_above(row))
+        };
+        self.user_selected = self.user_selected.and_then(row_now);
+        self.user_in_view = self.user_in_view.and_then(row_now);
+        self.user_scroll = left_above(self.user_scroll);
+        self.user_results.retain(|person| !gone(&person.user_id));
+    }
+
+    /// The wheel and a swipe go through the people found, down with `lines` above 0. What is
+    /// highlighted and what is in the field stay as they are, as in Browse.
+    pub fn scroll_user_search(&mut self, lines: isize) {
+        if self.user_page > 0 {
+            let last = self.user_results.len().saturating_sub(self.user_page);
+            self.user_scroll = self.user_scroll.saturating_add_signed(lines).min(last);
+        }
     }
 
     /// The search field holds an address or a link instead of words to search for: a

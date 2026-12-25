@@ -9,7 +9,7 @@ use ratatui::widgets::{Paragraph, Wrap};
 
 use super::hit::{HitId, InputTarget};
 use super::image::{Avatar, avatar_tile, draw_avatar};
-use super::modal::{button, centered, field, popup, row};
+use super::modal::{button, centered, field, popup, register_popup_escape, row};
 use crate::action::Action;
 use crate::app::App;
 use crate::manage::{
@@ -26,6 +26,9 @@ use crate::text::{sanitize_line, truncate, width, wrap, wrap_at_spaces};
 use crate::theme::{Role, Theme};
 
 const USER_SEARCH_MAX_ROWS: usize = 5;
+/// Under the people found, where the server has more of them. With its indent it fits
+/// the window on a phone of 36 columns.
+const MORE_PEOPLE: &str = "More people match: type more";
 /// The width of `[x] `, under whose label the line about the switch starts.
 const SHARE_INDENT: usize = 4;
 
@@ -298,7 +301,9 @@ fn message(frame: &mut Frame, theme: &Theme, form: &NewPopup, inner: Rect, top: 
 }
 
 fn footer(form: &NewPopup) -> &'static str {
-    if form.busy.is_some() {
+    if form.takes_message() {
+        "Enter new line · Esc close"
+    } else if form.busy.is_some() {
         "Esc close"
     } else if form.stage == Stage::Browse {
         if form.single {
@@ -345,12 +350,115 @@ fn footer(form: &NewPopup) -> &'static str {
     }
 }
 
+/// What the last line of the window says once Esc was pressed with a message written, in
+/// `room` columns: that the next one drops it. `touch`: the user taps, there or on Esc.
+pub(super) fn drop_words(touch: bool, room: usize) -> &'static str {
+    let (whole, short) = if touch {
+        ("Tap again to drop your message", "Tap again drops")
+    } else {
+        ("Esc again drops your message", "Esc again drops")
+    };
+    if width(whole) <= room { whole } else { short }
+}
+
+/// [`popup`] for the window that takes a message. The question whether the message goes
+/// stands where the way out stood, in the colour of the other questions, and is it still.
+fn message_popup(
+    frame: &mut Frame,
+    app: &mut App,
+    area: Rect,
+    rect: Rect,
+    form: &NewPopup,
+    (title, keys): (&str, &str),
+) -> Rect {
+    if !form.drop_asked {
+        return popup(frame, app, area, rect, title, keys);
+    }
+    let words = drop_words(app.key_bar, usize::from(rect.width.saturating_sub(4)));
+    let inner = popup(frame, app, area, rect, title, words);
+    if app.hits.rect_of(HitId::PopupEscape).is_none() {
+        // (Without the key's name in it, it is no way out to `popup`.)
+        let line = format!(" {words} ");
+        register_popup_escape(app, rect, &line, Some((0, width(&line))));
+    }
+    if let Some(at) = app.hits.rect_of(HitId::PopupEscape) {
+        let style = app.theme.style(Role::Error).add_modifier(Modifier::BOLD);
+        frame.buffer_mut().set_style(at, style);
+    }
+    inner
+}
+
+const DIRECT_HINT: &str =
+    "Search by name or enter a user ID like @name:server. Any existing chat is opened.";
+const MESSAGE_HINT: &str =
+    "What you write goes into the chat's message box as it opens. Nothing is sent yet.";
+
+/// The chat is being made: what is waited for, and under it the first message to them, which
+/// can be written meanwhile. In the place of the form with the address, and as high.
+fn starting_chat(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
+    let inner_w = usize::from(
+        66u16
+            .min(area.width.saturating_sub(2))
+            .saturating_sub(4)
+            .max(1),
+    );
+    let lines = |text: &str| crate::text::wrap_at_spaces(text, inner_w);
+    let hint = lines(MESSAGE_HINT);
+    let slot = hint.len().max(lines(DIRECT_HINT).len()).max(2) + 1;
+    let slot = u16::try_from(slot).unwrap_or(u16::MAX);
+    let Some(rect) = centered(area, 66, slot.saturating_add(8)) else {
+        return;
+    };
+    let words = (form.stage.title(), footer(form));
+    let inner = message_popup(frame, app, area, rect, form, words);
+    let theme = app.theme.clone();
+    // On a low screen the explanation gives way first, then the empty row, whom the chat is
+    // with, and what is waited for: the field is there as long as the window is.
+    let hint_h = hint.len() as u16;
+    let (hint_h, person) = if inner.height >= slot.saturating_add(4) {
+        (hint_h, slot)
+    } else if inner.height > hint_h.saturating_add(4) {
+        (hint_h, hint_h + 1)
+    } else {
+        (0, 0)
+    };
+    let below = inner.height.saturating_sub(person);
+    let message = person + below.saturating_sub(1).min(3);
+    for (i, line) in hint.into_iter().take(usize::from(hint_h)).enumerate() {
+        let line = Line::from(Span::styled(line, theme.style(Role::Muted)));
+        frame.render_widget(line, row(inner, i as u16));
+    }
+    if below >= 3 {
+        let at = row(inner, person);
+        field(frame, &theme, at, "User ID", &mut form.user, false, false);
+    }
+    if below >= 2
+        && let Some((text, role)) = message_text(form)
+    {
+        let line = Line::from(Span::styled(text, theme.style(role)));
+        crate::ui::draw_line(frame.buffer_mut(), row(inner, message - 1), &line);
+    }
+    let target = InputTarget::NewField(NewPopup::MESSAGE);
+    let at = row(inner, message);
+    let (cursor, value_rect) = field(frame, &theme, at, "Message", &mut form.message, false, true);
+    app.hits.add(at, HitId::InputLabel(target));
+    app.hits.add(value_rect, HitId::Input(target));
+    if let Some(cursor) = cursor {
+        frame.set_cursor_position(cursor);
+    }
+}
+
 fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
+    let people_before = std::mem::take(&mut form.user_page);
+    if form.takes_message() {
+        return starting_chat(frame, app, area, form);
+    }
     let show_search = matches!(form.stage, Stage::Direct | Stage::Invite)
         && form.busy.is_none()
-        && (!form.user_results.is_empty() || form.user_searching);
+        && (!form.user_results.is_empty() || form.user_searching || form.user_more);
     let list_rows = if show_search {
-        form.user_results.len().clamp(1, USER_SEARCH_MAX_ROWS) as u16
+        let people = form.user_results.len().min(USER_SEARCH_MAX_ROWS);
+        (people + usize::from(form.user_more)).max(1) as u16
     } else {
         0
     };
@@ -377,12 +485,7 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
         | Stage::Create
         | Stage::CreateSpace
         | Stage::Browse
-        | Stage::Preview => (
-            "Search by name or enter a user ID like @name:server. Any existing chat is opened."
-                .to_owned(),
-            "User ID",
-            " Start chat ",
-        ),
+        | Stage::Preview => (DIRECT_HINT.to_owned(), "User ID", " Start chat "),
     };
     let box_w = 66u16.min(area.width.saturating_sub(2));
     let inner_w = box_w.saturating_sub(4).max(1) as usize;
@@ -400,8 +503,14 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
         crate::text::wrap_at_spaces(note, inner_w.saturating_sub(note_indent).max(1))
     });
     let note_rows = u16::try_from(note_lines.len()).unwrap_or(u16::MAX);
+    // What was written while the chat was being made, and it was not: it goes along with the
+    // next try. (Never in an invitation: the row is that of its switch.)
+    let kept = form.stage == Stage::Direct && form.message_written();
+    let switch_row = switch_row + u16::from(kept);
     // Two rows from the start: the popup does not jump when the switch comes.
-    let past_rows = if note_rows == 0 {
+    let past_rows = if kept {
+        2
+    } else if note_rows == 0 {
         0
     } else {
         switch_row
@@ -451,8 +560,11 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
             "Enter invite · Esc close"
         };
     }
-    let inner = popup(frame, app, area, rect, &title, keys);
+    let inner = message_popup(frame, app, area, rect, form, (&title, keys));
     let theme = app.theme.clone();
+    // It gives way to the button and the error.
+    let kept = kept && inner.height > 3;
+    let switch_row = u16::from(offered || kept);
 
     let (hint_h, input_y, shown_list_rows, past_y, note_h, btn_row, msg_row) = if inner.height
         >= hint_slot.saturating_add(controls_full)
@@ -529,14 +641,20 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
             .add(value_rect, HitId::Input(InputTarget::NewField(0)));
     }
     if show_search && shown_list_rows > 0 {
-        user_search_rows(
+        let rows = Rect::new(inner.x, inner.y + input_y + 1, inner.width, shown_list_rows)
+            .intersection(inner);
+        user_search_rows(frame, app, &theme, rows, people_before, form);
+    }
+    if kept {
+        let at = row(inner, past_y);
+        field(
             frame,
-            app,
             &theme,
-            inner,
-            input_y + 1,
-            usize::from(shown_list_rows),
-            form,
+            at,
+            "Message",
+            &mut form.message,
+            false,
+            false,
         );
     }
     if offered {
@@ -1186,20 +1304,24 @@ fn preview(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
     }
 }
 
+/// The people found, below the field: as many as there is room for, with the highlighted one
+/// among them, until the wheel or a swipe goes on through them. `page_before`: how many the
+/// last draw had room for.
 fn user_search_rows(
     frame: &mut Frame,
     app: &mut App,
     theme: &Theme,
-    inner: Rect,
-    start_row: u16,
-    max_rows: usize,
-    form: &NewPopup,
+    rows: Rect,
+    page_before: usize,
+    form: &mut NewPopup,
 ) {
+    let max_rows = usize::from(rows.height);
     if max_rows == 0 {
         return;
     }
-    if form.user_results.is_empty() {
-        let r = row(inner, start_row);
+    let found = form.user_results.len();
+    if found == 0 && form.user_searching {
+        let r = row(rows, 0);
         if r.width > 0 {
             frame.render_widget(
                 Line::from(Span::styled("  Searching…", theme.style(Role::Muted))),
@@ -1208,15 +1330,30 @@ fn user_search_rows(
         }
         return;
     }
-    let visible = max_rows
+    // On a low screen two of the people come before the hint, and it before the others: the
+    // marks say that there are these, and nothing else says that the server has more.
+    let hint = form.user_more && max_rows > found.min(2);
+    let visible = (max_rows - usize::from(hint))
         .min(USER_SEARCH_MAX_ROWS)
-        .min(form.user_results.len());
-    let start = match form.user_selected {
-        Some(sel) if sel < form.user_results.len() && sel >= visible => {
-            (sel + 1 - visible).min(form.user_results.len().saturating_sub(visible))
-        }
-        _ => 0,
-    };
+        .min(found);
+    if hint {
+        let line = Line::from(Span::styled(
+            format!("  {MORE_PEOPLE}"),
+            theme.style(Role::Muted),
+        ));
+        let at = row(rows, visible as u16);
+        crate::ui::draw_line(frame.buffer_mut(), at, &line);
+    }
+    if let Some(selected) = form.user_selected
+        && (form.user_in_view != form.user_selected || page_before != visible)
+    {
+        form.user_scroll =
+            scroll::to_show(form.user_scroll, selected..selected + 1, visible, found);
+    }
+    form.user_in_view = form.user_selected;
+    form.user_page = visible;
+    let start = form.user_scroll.min(found - visible);
+    form.user_scroll = start;
     for (offset, (i, person)) in form
         .user_results
         .iter()
@@ -1225,10 +1362,21 @@ fn user_search_rows(
         .take(visible)
         .enumerate()
     {
-        let r = row(inner, start_row + offset as u16);
-        if r.width == 0 {
+        let whole = row(rows, offset as u16);
+        if whole.width == 0 {
             continue;
         }
+        // At the end of the first and the last row: that there are more. (On a single row both.)
+        let above = offset == 0 && start > 0;
+        let below = offset + 1 == visible && start + visible < found;
+        let marks = match (above, below) {
+            (true, true) => "▲▼",
+            (true, false) => "▲",
+            (false, true) => "▼",
+            (false, false) => "",
+        };
+        let marks_w = width(marks) as u16;
+        let r = Rect::new(whole.x, whole.y, whole.width.saturating_sub(marks_w), 1);
         let selected = form.user_selected == Some(i);
         let marker = if selected { "› " } else { "  " };
         let clean_name = person
@@ -1246,7 +1394,13 @@ fn user_search_rows(
             used += 3;
         }
         let show_info = selected && (r.width as usize) > used + 12;
-        let info_w: usize = if show_info { 7 } else { 0 };
+        // With the blank before it; before the marks alone there is one as well, or they would
+        // read as a part of the address.
+        let info_w = if show_info {
+            7
+        } else {
+            usize::from(!marks.is_empty())
+        };
         let avail = (r.width as usize).saturating_sub(used + info_w);
         let text_style = if selected {
             theme.style(Role::TitleFocused)
@@ -1270,7 +1424,11 @@ fn user_search_rows(
             }
         }
         crate::ui::draw_line(frame.buffer_mut(), r, &Line::from(spans));
-        app.hits.add(r, HitId::UserSearchRow(i));
+        app.hits.add(whole, HitId::UserSearchRow(i));
+        frame.render_widget(
+            Line::from(Span::styled(marks, theme.style(Role::Muted))),
+            Rect::new(whole.right().saturating_sub(marks_w), whole.y, marks_w, 1),
+        );
         if show_info {
             let info_rect = Rect::new(r.right().saturating_sub(6), r.y, 6, 1);
             frame.render_widget(

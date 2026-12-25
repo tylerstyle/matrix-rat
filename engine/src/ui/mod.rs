@@ -5196,6 +5196,185 @@ mod tests {
         }
     }
 
+    /// The line that says that the server has more people is in the window on a normal
+    /// screen and on a phone, below all the people that are shown, and takes nothing from a
+    /// low one: the button, the switch and the keys stay, and so do two of the people.
+    #[test]
+    fn the_line_about_more_people_pushes_nothing_out_of_the_window() {
+        use crate::manage::{NewPopup, Stage};
+        use crate::matrix::{PastMessages, UserMatch};
+        use crate::modal::Modal;
+
+        const HINT: &str = "More people match: type more";
+        let shown = |stage, past, found: usize, more, width, height| {
+            let mut popup = NewPopup::new(stage);
+            if stage == Stage::Invite {
+                popup.room = Some(("!rats:example.org".into(), "Rats".into()));
+            }
+            popup.user = crate::lineedit::LineEdit::from("bob");
+            popup.past = past;
+            popup.user_results = (0..found)
+                .map(|n| UserMatch {
+                    user_id: format!("@bob{n}:example.org"),
+                    display_name: None,
+                    avatar: None,
+                })
+                .collect();
+            popup.user_more = more;
+            let mut app = App::demo();
+            if width < 80 {
+                app.set_platform(crate::platform::Platform::Browser);
+                app.set_coarse_pointer(true);
+                app.set_key_bar(true);
+            }
+            app.modal = Some(Modal::New(Box::new(popup)));
+            let view = render(&mut app, width, height);
+            (app, view)
+        };
+        let people = |view: &str| view.matches("@bob").count();
+        for (stage, past) in [
+            (Stage::Direct, None),
+            (Stage::Invite, None),
+            (Stage::Invite, Some(PastMessages::Shareable)),
+            (Stage::Invite, Some(PastMessages::FromInvite)),
+        ] {
+            for (width, height) in [(80, 24), (41, 30), (36, 30)] {
+                let (_, view) = shown(stage, past, 10, true, width, height);
+                let at = format!("{stage:?}, {past:?}, {width}x{height}:\n{view}");
+                assert!(view.contains(HINT), "{at}");
+                assert_eq!(people(&view), 5, "{at}");
+                let last = view.find("@bob4").unwrap();
+                assert!(view.find(HINT).unwrap() > last, "{at}");
+            }
+            for width in [36, 41, 80, 100] {
+                for height in 3..=30 {
+                    for found in [0, 1, 2, 10] {
+                        let (_, before) = shown(stage, past, found, false, width, height);
+                        let (mut app, view) = shown(stage, past, found, true, width, height);
+                        let at = format!(
+                            "{stage:?}, {past:?}, {found} found, {width}x{height}:\n{view}"
+                        );
+                        for word in [
+                            " Start chat ",
+                            " Invite ",
+                            "Share past messages",
+                            "User ID",
+                            "Esc close",
+                        ] {
+                            assert_eq!(view.contains(word), before.contains(word), "{word}: {at}");
+                        }
+                        // Said whole or not at all.
+                        assert_eq!(view.contains(HINT), view.contains("More people"), "{at}");
+                        let page = people(&view);
+                        assert!(page >= people(&before).min(2), "{at}");
+
+                        // Marks beside the people say where there are more of them, and change
+                        // nothing else.
+                        let marks = |view: &str| (view.contains('▲'), view.contains('▼'));
+                        assert_eq!(marks(&view), (false, 0 < page && page < found), "{at}");
+                        if page == 0 || page == found {
+                            continue;
+                        }
+                        for (lines, up, down) in
+                            [(1, true, page + 1 < found), (found as i16, true, false)]
+                        {
+                            app.on_event(crate::input::InputEvent::Scroll {
+                                column: 0,
+                                row: 0,
+                                lines,
+                            });
+                            let gone = render(&mut app, width, height);
+                            let at = format!("{at}\n{lines} on:\n{gone}");
+                            assert_eq!(marks(&gone), (up, down), "{at}");
+                            assert_eq!(people(&gone), page, "{at}");
+                            assert_eq!(gone.contains(HINT), view.contains(HINT), "{at}");
+                            let last = format!("@bob{}", found - 1);
+                            assert_eq!(gone.contains(&last), !down, "{at}");
+                            assert!(!gone.contains("@bob0"), "{at}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// While a chat is made, its window has the field for the first message, with the caret,
+    /// and says what Enter does there, on every screen a window has room on; what else there
+    /// is to say gives way.
+    #[test]
+    fn the_first_message_can_be_written_on_every_screen_while_the_chat_is_made() {
+        use crate::manage::{NewPopup, Stage};
+        use crate::modal::Modal;
+        use crate::ui::hit::{HitId, InputTarget};
+
+        let starting = |text: &str| {
+            let mut popup = NewPopup::new(Stage::Direct);
+            popup.user.set("@bob:example.org");
+            popup.message.set(text);
+            popup.busy = Some("Starting the chat…");
+            let mut app = App::demo();
+            app.modal = Some(Modal::New(Box::new(popup)));
+            app
+        };
+        for (w, h) in [
+            (80, 24),
+            (100, 30),
+            (41, 23),
+            (41, 12),
+            (41, 8),
+            (36, 11),
+            (100, 8),
+        ] {
+            for bar in [false, true] {
+                let mut app = starting("Hello Bob,\nare you there?");
+                if bar {
+                    app.set_platform(crate::platform::Platform::Browser);
+                    app.set_key_bar(true);
+                }
+                let view = render(&mut app, w, h);
+                assert!(view.contains("Message"), "{w}x{h} {bar}:\n{view}");
+                assert!(view.contains("there?"), "{w}x{h} {bar}:\n{view}");
+                assert!(view.contains("Enter new line"), "{w}x{h} {bar}:\n{view}");
+                let target = InputTarget::NewField(NewPopup::MESSAGE);
+                assert!(app.hits.rect_of(HitId::Input(target)).is_some());
+                if h >= 12 {
+                    assert!(
+                        view.contains("Starting the chat…"),
+                        "{w}x{h} {bar}:\n{view}"
+                    );
+                }
+                if h >= 23 {
+                    let words: String = view.split_whitespace().collect();
+                    for said in ["@bob:example.org", "Nothing", "sent"] {
+                        assert!(words.contains(said), "{w}x{h} {bar} {said}:\n{view}");
+                    }
+                    assert!(view.contains("Bob,↵are"), "{w}x{h} {bar}:\n{view}");
+                }
+            }
+        }
+        insta::assert_snapshot!("new_chat_starting", render(&mut starting("Hello"), 80, 24));
+        let mut phone = starting("Hello Bob,\nare you there? I am at the station already.");
+        phone.set_platform(crate::platform::Platform::Browser);
+        phone.set_key_bar(true);
+        insta::assert_snapshot!("new_chat_starting_phone", render(&mut phone, 41, 23));
+        // It was not made: the address, the error, and what was written.
+        if let Some(Modal::New(popup)) = &mut phone.modal {
+            popup.busy = None;
+            popup.error = Some("Could not start the chat: the server took too long".into());
+        }
+        insta::assert_snapshot!("new_chat_not_started_phone", render(&mut phone, 41, 23));
+        // Esc was pressed: the last line asks whether that goes.
+        if let Some(Modal::New(popup)) = &mut phone.modal {
+            popup.drop_asked = true;
+        }
+        insta::assert_snapshot!("new_chat_asks_again_phone", render(&mut phone, 41, 23));
+        let mut asks = starting("Hello");
+        if let Some(Modal::New(popup)) = &mut asks.modal {
+            popup.drop_asked = true;
+        }
+        insta::assert_snapshot!("new_chat_asks_again", render(&mut asks, 80, 24));
+    }
+
     /// What there is to say about a person before past messages are shared with them, and
     /// the line above the join requests: whole at 80x24 and on a phone's width.
     #[test]

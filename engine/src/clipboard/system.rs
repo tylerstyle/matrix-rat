@@ -213,7 +213,7 @@ impl Tools {
 /// A process group of its own (the terminal's keys do not reach it, and it is killed
 /// with all it starts), and on Linux killed by the kernel when the thread that started
 /// it ends: it is waited for on that thread, so in effect only when the app dies.
-fn in_a_group_of_its_own(command: &mut Command) {
+pub(crate) fn in_a_group_of_its_own(command: &mut Command) {
     use std::os::unix::process::CommandExt;
     command.process_group(0);
     let parent = std::process::id() as libc::pid_t;
