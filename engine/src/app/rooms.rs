@@ -48,7 +48,8 @@ const UPGRADE_PAGE: usize = 5;
 
 #[derive(Default)]
 pub struct ManageState {
-    /// The room to open as soon as the room list has it, and since when.
+    /// The room to open as soon as the room list has it, and since when. The chat that a
+    /// "New chat" window waits for is that window's own ([`NewPopup::made`]).
     pending_open: Option<(String, Instant)>,
     /// Numbers the requests whose answers have to find the popup that asked.
     requests: u64,
@@ -74,10 +75,6 @@ impl std::fmt::Debug for ManageState {
 }
 
 impl ManageState {
-    pub(super) fn forget_pending_open(&mut self) {
-        self.pending_open = None;
-    }
-
     pub(super) fn record_pending_open(&mut self, room_id: String) {
         self.pending_open = Some((room_id, Instant::now()));
     }
@@ -1233,12 +1230,6 @@ impl App {
 
     /// Closes either room popup. What is under way on the server carries on.
     pub(super) fn close_manage(&mut self) {
-        // The chat that was made would have opened from this window.
-        if let Some(Modal::New(popup)) = &self.modal
-            && popup.made.is_some()
-        {
-            self.manage.pending_open = None;
-        }
         if matches!(self.modal, Some(Modal::New(_))) {
             self.cancel_user_search();
             self.cancel_dir_search();
@@ -2535,15 +2526,17 @@ impl App {
             Some(Modal::New(popup)) if popup.request == Some(request)
                 && popup.preview.as_ref().is_some_and(|preview| preview.space)
         );
+        // The first message goes on being typed until the chat opens (`open_made_chat`).
+        let mut waits = false;
         let asked = match &mut self.modal {
             Some(Modal::New(popup)) if popup.request == Some(request) => {
-                popup.request = None;
-                // The first message goes on being typed until the chat opens
-                // (`open_pending_room`).
-                if popup.takes_message() && result.is_ok() {
-                    popup.made = Some(Instant::now());
-                } else {
-                    popup.busy = None;
+                match &result {
+                    Ok(room_id) if popup.takes_message() => {
+                        popup.request = None;
+                        popup.made = Some((room_id.clone(), Instant::now()));
+                        waits = true;
+                    }
+                    Ok(_) | Err(_) => popup.stop_waiting(),
                 }
                 true
             }
@@ -2551,17 +2544,16 @@ impl App {
             _ => false,
         };
         match (result, asked) {
+            (Ok(_), true) if waits => self.open_pending_room(),
             (Ok(room_id), true) => {
-                if self.message_begun().is_none() {
-                    self.close_manage();
-                }
+                self.close_manage();
                 if space {
                     // Joined, it is selected once the list of spaces has it; asked
                     // to join, it waits in the room list as a request does.
                     self.manage.pending_space = Some((room_id.clone(), Instant::now()));
                     self.select_pending_space();
                 }
-                self.manage.pending_open = Some((room_id, Instant::now()));
+                self.manage.record_pending_open(room_id);
                 self.open_pending_room();
                 if let Some(toast) = open_toast {
                     self.show_toast(toast);
@@ -3143,8 +3135,17 @@ impl App {
 
     /// Opens the room that was just joined or created, once the room list has it.
     /// Called when the answer arrives and after every update of the list.
+    ///
+    /// The chat that a "New chat" window waits for is another matter than a room that was
+    /// asked for before it (an old room's new one, say): that one opens behind the window.
     pub(super) fn open_pending_room(&mut self) {
         self.follow_room_list();
+        self.open_asked_room();
+        self.open_made_chat();
+    }
+
+    /// The room asked for last, but for the chat of a window that waits.
+    fn open_asked_room(&mut self) {
         let Some((room_id, since)) = &self.manage.pending_open else {
             return;
         };
@@ -3155,19 +3156,37 @@ impl App {
         let Some(index) = self.rooms.iter().position(|room| room.id == *room_id) else {
             return;
         };
-        // Of the chat this window waits for, not of one asked for before it.
-        let begun = match &mut self.modal {
-            Some(Modal::New(popup)) if popup.made.is_some() => {
-                let cursor = popup.message.cursor();
-                Some((popup.message.take_string(), cursor))
-            }
-            _ => None,
-        };
-        let going = begun.is_some().then(|| self.keys_are_here());
         self.manage.pending_open = None;
-        if begun.is_some() {
-            self.close_manage();
+        self.open_listed_room(index);
+    }
+
+    /// The chat that the "New chat" window waits for opens in place of the window, and what
+    /// was typed there goes along into this chat and no other.
+    fn open_made_chat(&mut self) {
+        let Some(Modal::New(popup)) = &mut self.modal else {
+            return;
+        };
+        let Some((room_id, _)) = &popup.made else {
+            return;
+        };
+        let Some(index) = self.rooms.iter().position(|room| room.id == *room_id) else {
+            return;
+        };
+        let cursor = popup.message.cursor();
+        let text = popup.message.take_string();
+        let going = self.keys_are_here();
+        self.close_manage();
+        // Here the user goes on writing: a room asked for before does not take its place.
+        self.manage.pending_open = None;
+        self.open_listed_room(index);
+        // What is typed next is for the message box, wherever the keys were behind the window.
+        self.set_focus(Pane::Composer);
+        if self.go_on_in_chat(&text, cursor) && going {
+            self.keys_go_along();
         }
+    }
+
+    fn open_listed_room(&mut self, index: usize) {
         if Some(index) != self.open_index() || self.thread_open() {
             self.open_room(index);
         }
@@ -3175,25 +3194,17 @@ impl App {
             self.sidebar.cursor = at;
             self.sidebar.reveal_cursor = true;
         }
-        if let Some((text, cursor)) = begun {
-            // What is typed next is for the message box, wherever the keys were behind the
-            // window.
-            self.set_focus(Pane::Composer);
-            if self.go_on_in_chat(&text, cursor) && going == Some(true) {
-                self.keys_go_along();
-            }
-        }
     }
 
     /// The chat that was made has not come into the room list for so long that it does not
     /// open by itself any more: its window says so, and keeps what was typed.
     pub(super) fn made_chat_tick(&mut self) {
         if let Some(Modal::New(popup)) = &mut self.modal
-            && popup.made.is_some_and(|made| made.elapsed() > OPEN_WITHIN)
+            && let Some((_, since)) = &popup.made
+            && since.elapsed() > OPEN_WITHIN
         {
             popup.stop_waiting();
             popup.error = Some(CHAT_NOT_LISTED.to_owned());
-            self.manage.pending_open = None;
             self.dirty = true;
         }
     }

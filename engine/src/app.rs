@@ -4156,12 +4156,7 @@ impl App {
                 Modal::Recovery(form) => {
                     form.busy = false;
                 }
-                Modal::New(popup) => {
-                    if popup.made.is_some() {
-                        self.manage.forget_pending_open();
-                    }
-                    popup.stop_waiting();
-                }
+                Modal::New(popup) => popup.stop_waiting(),
                 Modal::RoomInfo(popup) => {
                     popup.busy = None;
                     popup.pending = None;
@@ -17622,6 +17617,11 @@ mod tests {
             panic!("the window is gone");
         };
         assert_eq!(&*chat.message, "my private messagetwo\nmore lines");
+        chat.made = Some(("!hidden-room:private.example".into(), Instant::now()));
+        shown.push(format!("{app:?} {:?}", app.text_focus()));
+        let Some(Modal::New(chat)) = &mut app.modal else {
+            panic!("the window is gone");
+        };
         chat.stop_waiting();
         chat.error = Some("Could not start the chat: private.example said no".into());
         shown.push(format!("{app:?} {:?}", app.text_focus()));

@@ -682,9 +682,10 @@ pub struct NewPopup {
     pub check: Option<PersonCheck>,
     /// Number of the request whose answer is awaited; answers to others are not ours.
     pub request: Option<u64>,
-    /// The chat is there (since when), and the room list does not have it yet: what is
-    /// typed still goes here ([`Self::busy`] stays), until it opens.
-    pub made: Option<Instant>,
+    /// The chat is there (its room id, and since when), and the room list does not have it
+    /// yet: what is typed still goes here ([`Self::busy`] stays), until this very chat opens,
+    /// whatever other room opens meanwhile.
+    pub made: Option<(String, Instant)>,
     /// Type-ahead user search matches shown under the user ID field.
     pub user_results: Vec<crate::matrix::UserMatch>,
     /// Highlighted row inside `user_results`, if the user stepped into the dropdown.
@@ -744,6 +745,7 @@ impl std::fmt::Debug for NewPopup {
         f.debug_struct("NewPopup")
             .field("stage", &self.stage)
             .field("busy", &self.busy)
+            .field("made", &self.made.is_some())
             .finish_non_exhaustive()
     }
 }

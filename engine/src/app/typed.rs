@@ -1271,6 +1271,146 @@ mod tests {
         assert_eq!(app.composer.text(), "for cat");
     }
 
+    /// The room in which the rats' room goes on.
+    const NEXT: &str = "!next:example.org";
+
+    /// The room list, where that room is or is not yet, and so is the chat with bob.
+    fn lists(app: &mut App, next: bool, bob: bool) {
+        let mut rats = room(RATS, "Rats");
+        rats.lineage.tombstoned = true;
+        rats.lineage.successor = Some(NEXT.into());
+        let mut rooms = vec![rats, room(CATS, "Cats")];
+        if next {
+            let mut next = room(NEXT, "Rats again");
+            next.lineage.predecessor = Some(RATS.into());
+            rooms.push(next);
+        }
+        if bob {
+            rooms.push(room(BOB, "bob"));
+        }
+        app.on_matrix(MatrixEvent::Rooms(rooms));
+    }
+
+    fn opened(app: &mut App, request: u64, room_id: &str) {
+        app.on_matrix(MatrixEvent::Manage(ManageEvent::Opened {
+            request,
+            result: Ok(room_id.into()),
+        }));
+    }
+
+    /// The rats' next room is asked for, by "Go to new room" or by the upgrade that makes it,
+    /// and then a chat with bob, with a message begun. Both are made (`first`: the room's
+    /// answer comes before the chat's), and the room list has neither.
+    fn next_room_and_chat(upgrade: bool, first: bool) -> (App, Commands) {
+        let (mut app, mut commands) = connected();
+        lists(&mut app, false, false);
+        let next = if upgrade {
+            app.note_upgrade(700);
+            700
+        } else {
+            app.perform(Action::GoToNewRoom);
+            let sent = sent(&mut commands);
+            assert!(
+                matches!(sent.as_slice(), [one] if one.starts_with("Manage(FollowTombstone(")),
+                "{sent:?}"
+            );
+            app.manage.requests_for_test()
+        };
+        chat_asked_for(&mut app, &mut commands);
+        type_in(&mut app, "hel");
+        let mut answers = [(next, NEXT), (app.manage.requests_for_test(), BOB)];
+        if !first {
+            answers.reverse();
+        }
+        for (request, room_id) in answers {
+            opened(&mut app, request, room_id);
+        }
+        type_in(&mut app, "lo");
+        assert_eq!(begun(&app), "hello");
+        assert_eq!(app.open_room_id(), Some(RATS));
+        (app, commands)
+    }
+
+    /// Another room that was asked for opens behind the window, once it is listed. It gets
+    /// nothing of what is typed, and the chat still opens with all of it.
+    #[test]
+    fn what_is_begun_does_not_go_into_another_room_that_opens_meanwhile() {
+        for (upgrade, first) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (mut app, mut commands) = next_room_and_chat(upgrade, first);
+            lists(&mut app, true, false);
+            assert_eq!(app.open_room_id(), Some(NEXT), "{upgrade} {first}");
+            assert!(app.composer.is_empty(), "{upgrade} {first}");
+            type_in(&mut app, " b");
+            assert_eq!(begun(&app), "hello b", "{upgrade} {first}");
+            lists(&mut app, true, true);
+            assert!(app.modal.is_none(), "{:?}", app.modal);
+            assert_eq!(app.open_room_id(), Some(BOB), "{upgrade} {first}");
+            type_in(&mut app, "ob");
+            assert_eq!(app.composer.text(), "hello bob", "{upgrade} {first}");
+            app.open_room(app.rooms.iter().position(|room| room.id == NEXT).unwrap());
+            assert!(app.composer.is_empty(), "{upgrade} {first}");
+            assert_eq!(sent(&mut commands), Vec::<String>::new());
+        }
+    }
+
+    /// The user goes on writing in the chat: the other room does not take its place, whether it
+    /// is listed at the same time or later.
+    #[test]
+    fn the_chat_with_what_is_begun_stays_open_when_another_room_comes() {
+        for upgrade in [false, true] {
+            for at_once in [false, true] {
+                let (mut app, mut commands) = next_room_and_chat(upgrade, at_once);
+                lists(&mut app, at_once, true);
+                assert_eq!(app.open_room_id(), Some(BOB), "{upgrade} {at_once}");
+                type_in(&mut app, " bob");
+                lists(&mut app, true, true);
+                assert_eq!(app.open_room_id(), Some(BOB), "{upgrade} {at_once}");
+                assert_eq!(app.composer.text(), "hello bob", "{upgrade} {at_once}");
+                assert_eq!(sent(&mut commands), Vec::<String>::new());
+            }
+        }
+    }
+
+    /// Without the window the chat does not open any more, and the other room still does.
+    #[test]
+    fn closing_the_window_ends_the_wait_for_its_own_chat_only() {
+        for upgrade in [false, true] {
+            let (mut app, mut commands) = next_room_and_chat(upgrade, false);
+            press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+            press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+            assert!(app.modal.is_none(), "{:?}", app.modal);
+            lists(&mut app, true, true);
+            assert_eq!(app.open_room_id(), Some(NEXT), "{upgrade}");
+            assert!(app.composer.is_empty(), "{upgrade}");
+            assert_eq!(sent(&mut commands), Vec::<String>::new());
+        }
+    }
+
+    /// The same with a room that was made in a window before this one, which closed with the
+    /// answer: it is listed while the chat is not.
+    #[test]
+    fn what_is_begun_does_not_go_into_a_room_that_was_made_before() {
+        use crate::manage::{NewPopup, Stage};
+        let (mut app, mut commands) = connected();
+        let mut older = NewPopup::new(Stage::Create);
+        older.busy = Some("Creating the room…");
+        older.request = Some(700);
+        app.modal = Some(Modal::New(Box::new(older)));
+        opened(&mut app, 700, NEXT);
+        assert!(app.modal.is_none(), "{:?}", app.modal);
+        chat_asked_for(&mut app, &mut commands);
+        type_in(&mut app, "hello");
+        answered(&mut app, Ok(BOB.into()));
+        lists(&mut app, true, false);
+        assert_eq!(app.open_room_id(), Some(NEXT));
+        assert_eq!(begun(&app), "hello");
+        assert!(app.composer.is_empty());
+        lists(&mut app, true, true);
+        assert_eq!(app.open_room_id(), Some(BOB));
+        assert_eq!(app.composer.text(), "hello");
+        assert_eq!(sent(&mut commands), Vec::<String>::new());
+    }
+
     /// What waits in the chat's message box stays, and what was begun comes after it.
     #[test]
     fn what_is_begun_comes_after_the_draft_of_the_chat() {
@@ -1336,7 +1476,10 @@ mod tests {
             panic!("the window is gone");
         };
         let ago = crate::app::rooms::OPEN_WITHIN + Duration::from_secs(1);
-        popup.made = popup.made.and_then(|made| made.checked_sub(ago));
+        let (_, since) = popup.made.as_mut().expect("the chat is made");
+        *since = since
+            .checked_sub(ago)
+            .expect("the clock goes back that far");
         app.on_tick();
         type_in(&mut app, " bob");
         let Some(crate::modal::Modal::New(popup)) = &app.modal else {
