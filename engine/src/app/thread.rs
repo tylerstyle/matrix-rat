@@ -143,6 +143,16 @@ impl ThreadView {
         }
     }
 
+    /// The same as `App::say_what_helps`, for the messages put aside.
+    pub(super) fn say_what_helps(&mut self, security: &crate::matrix::Security) {
+        self.root_message.say_what_helps(security);
+        for message in &mut self.room_messages {
+            message.say_what_helps(security);
+        }
+        // Laid out before the words changed.
+        self.room_rows = None;
+    }
+
     /// Marks the room's put-aside messages that are saved for later (see
     /// `super::saved`); `by_index`: the demo's messages, known by their place.
     pub(super) fn apply_saved(&mut self, saved: &std::collections::HashSet<&str>, by_index: bool) {

@@ -5708,6 +5708,11 @@ impl App {
         if let Some(room_id) = self.room_id() {
             self.complete.mark_namesakes(&room_id, &mut messages);
         }
+        if let Some(security) = &self.verify.security {
+            for message in &mut messages {
+                message.say_what_helps(security);
+            }
+        }
         let selected_id = same_timeline
             .then(|| {
                 self.timeline
@@ -6541,6 +6546,7 @@ impl App {
                     _,
                     crate::devices::Click::SetUpRecovery
                     | crate::devices::Click::ResetRecoveryKey
+                    | crate::devices::Click::RecoveryKey
                     | crate::devices::Click::Catch,
                 ) => self.open_recovery_at(click),
                 _ => {}

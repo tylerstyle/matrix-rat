@@ -189,6 +189,10 @@ impl App {
                 .image
                 .as_ref()
                 .is_some_and(|image| self.images.plays_on_click(image)),
+            wants_recovery_key: message
+                .utd
+                .zip(self.verify.security.as_ref())
+                .is_some_and(|(why, security)| why.here(security).wants_recovery_key()),
             browser: self.platform.is_browser(),
         };
         let items = menu::message_items(message, facts, &self.keymap);

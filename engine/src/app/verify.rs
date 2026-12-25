@@ -401,6 +401,10 @@ impl App {
         let refused = self.verify.request_refused(now).is_some();
         self.verify.security = Some(security);
         let buttons_change = self.verify.request_refused(now).is_some() != refused;
+        if was.is_none_or(|was| (was.device, was.recovery) != (security.device, security.recovery))
+        {
+            self.say_what_helps(&security);
+        }
         // The comparison did confirm the account's identity, and only the store was slow; or the
         // other device's signature came after all.
         let confirmed = security.device == DeviceTrust::Verified
@@ -448,6 +452,16 @@ impl App {
         {
             popup.kind = PopupKind::Status;
             popup.rearm();
+        }
+    }
+
+    /// The messages shown that could not be decrypted say what helps this device now.
+    fn say_what_helps(&mut self, security: &Security) {
+        if let Some(view) = &mut self.threads.open {
+            view.say_what_helps(security);
+        }
+        for message in self.messages_mut().into_iter().flatten() {
+            message.say_what_helps(security);
         }
     }
 
