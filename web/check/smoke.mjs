@@ -23260,32 +23260,37 @@ if (sessionUrl && part("wake")) {
         making.push(params.requestId);
       },
     };
+    const withBegun = {};
     eventListeners.push(paused);
-    await tab.cmd("Fetch.enable", { patterns: [{ urlPattern: "*/createRoom*", requestStage: "Request" }] });
-    await tab.key("p", "KeyP", 80, 2);
-    await tab.waitText("Command palette", 10000);
-    await tab.type("Start a direct chat");
-    await tab.key("Enter", "Enter", 13);
-    await tab.waitText("User ID", 10000);
-    await tab.type(`@nobody_${run}:${own.id.split(":").slice(1).join(":")}`);
-    await tab.key("Enter", "Enter", 13);
-    for (let n = 0; n < 100 && making.length === 0; n++) await sleep(100);
-    await tab.type("begun for you");
-    const isBegun = making.length === 1 && (await tab.waitText("begun for you", 10000));
-    const askedWithBegun = await wouldAsk(tab);
-    const withBegun = await refusedAndStops();
-    const offersBegun = await tab.eval(`(() => {
-      const button = document.getElementById("overlay-draft");
-      return !button.hidden && button.textContent === "Copy unsent draft" && button.__mrDraft === "begun for you";
-    })()`);
-    const begunBack = await reloadByHand("the room after the reload with a message begun");
-    await tab.cmd("Fetch.disable");
-    if (eventListeners.includes(paused)) eventListeners.splice(eventListeners.indexOf(paused), 1);
+    try {
+      await tab.cmd("Fetch.enable", { patterns: [{ urlPattern: "*/createRoom*", requestStage: "Request" }] });
+      await tab.key("p", "KeyP", 80, 2);
+      await tab.waitText("Command palette", 10000);
+      await tab.type("Start a direct chat");
+      await tab.key("Enter", "Enter", 13);
+      await tab.waitText("User ID", 10000);
+      await tab.type(`@nobody_${run}:${own.id.split(":").slice(1).join(":")}`);
+      await tab.key("Enter", "Enter", 13);
+      for (let n = 0; n < 100 && making.length === 0; n++) await sleep(100);
+      await tab.type("begun for you");
+      withBegun.begun = making.length === 1 && (await tab.waitText("begun for you", 10000));
+      withBegun.wouldAsk = await wouldAsk(tab);
+      Object.assign(withBegun, await refusedAndStops());
+      withBegun.offered = await tab.eval(`(() => {
+        const button = document.getElementById("overlay-draft");
+        return !button.hidden && button.textContent === "Copy unsent draft" && button.__mrDraft === "begun for you";
+      })()`);
+      withBegun.back = await reloadByHand("the room after the reload with a message begun");
+    } finally {
+      await tab.cmd("Fetch.disable").catch(() => {});
+      const at = eventListeners.indexOf(paused);
+      if (at >= 0) eventListeners.splice(at, 1);
+    }
     ok("wake: with a message begun for a chat that is not there yet the tab does not load again by itself: it says so, and offers the message",
-      isBegun && askedWithBegun && withBegun.why === "AbortError" && withBegun.stopped === 1 && withBegun.stays &&
-        withBegun.linkText === "Reload" && offersBegun && begunBack &&
+      withBegun.begun && withBegun.wouldAsk && withBegun.why === "AbortError" && withBegun.stopped === 1 && withBegun.stays &&
+        withBegun.linkText === "Reload" && withBegun.offered && withBegun.back &&
         withBegun.text === `${SLEPT} Reload to continue. The message you began for a new chat is stored nowhere: take it along with “Copy unsent draft”, or write it again.`,
-      `begun=${isBegun}, would ask=${askedWithBegun}, refused=${withBegun.why}, said=${withBegun.stopped}, stays=${withBegun.stays}, text=${withBegun.text}, offers it=${offersBegun}, back=${begunBack}`);
+      `begun=${withBegun.begun}, would ask=${withBegun.wouldAsk}, refused=${withBegun.why}, said=${withBegun.stopped}, stays=${withBegun.stays}, text=${withBegun.text}, offers it=${withBegun.offered}, back=${withBegun.back}`);
 
     // A recovery key on the screen is not shown again: after the reload the app offers a new
     // one, once nothing is written in the composer.
@@ -26046,7 +26051,7 @@ if (sessionUrl && part("new-chat")) {
       closed.keptByBack = await there();
       closed.watchedAgain = await until(async () => {
         const now = await watchers();
-        return now.created === first.created + 1 && now.active === 1;
+        return !!first && now?.created === first.created + 1 && now.active === 1;
       }, 3000);
       await phoneBack();
       closed.gone = await page.waitGone("Start a direct chat", 5000);
