@@ -3882,6 +3882,7 @@ async fn prepare_messages(
     readers: &mut super::receipts::Names,
     dedup: &mut super::convert::EventDedup,
     reuse: &mut super::convert::Reuse,
+    requests: &mut super::asked::Requests,
 ) -> Vec<crate::model::Message> {
     // The set is taken out of the channel first: holding the borrow over a conversion of
     // the whole room would hold the channel's lock, and a change of the list would wait.
@@ -3895,6 +3896,7 @@ async fn prepare_messages(
         .annotate(room, &mut messages, items, own, &ignored)
         .await;
     dedup.dedup(&mut messages);
+    requests.annotate(room, items, &mut messages).await;
     // Namesakes the SDK does not know of, among what is loaded.
     crate::model::mark_namesakes(&mut messages);
     messages
@@ -4976,6 +4978,7 @@ struct RoomForwardHooks {
     readers: super::receipts::Names,
     dedup: super::convert::EventDedup,
     reuse: super::convert::Reuse,
+    requests: super::asked::Requests,
     read_threads: threads::ReadThreads,
     asked: HashSet<OwnedEventId>,
     reply_fetches: rt::JoinSet<()>,
@@ -5140,6 +5143,7 @@ impl RoomForwardHooks {
             &mut self.readers,
             &mut self.dedup,
             &mut self.reuse,
+            &mut self.requests,
         )
         .await;
         events.send(self.snapshot(items, marks, messages)).is_ok()
@@ -5233,6 +5237,7 @@ impl ForwardHooks for RoomForwardHooks {
             return false;
         }
         self.bridge = next;
+        self.requests.look_again();
         self.emit_snapshot(items, pending_flush, events).await
     }
 
@@ -5347,6 +5352,7 @@ async fn forward(
         readers: super::receipts::Names::default(),
         dedup: super::convert::EventDedup::default(),
         reuse: super::convert::Reuse::default(),
+        requests: super::asked::Requests::default(),
         read_threads: threads::ReadThreads::default(),
         asked: HashSet::new(),
         reply_fetches: rt::JoinSet::new(),
@@ -9603,6 +9609,106 @@ mod tests {
         messages
             .iter()
             .find(|message| message.item == Some(ItemRef::Event(event.to_owned())))
+    }
+
+    /// A request to verify says so in our words, and what became of it: at once where that is
+    /// known already, and as soon as it is over where it was open.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_request_to_verify_says_what_became_of_it() {
+        use crate::matrix::MatrixCmd;
+        use crate::matrix::spaces::fake;
+        use matrix_sdk::config::SyncSettings;
+        use serde_json::json;
+
+        const ROOM: &str = "!chat:localhost";
+        let bob = "@bob:localhost";
+        let event = |kind: &str, id: &str, sender: &str, content: serde_json::Value| {
+            json!({
+                "type": kind, "room_id": ROOM, "event_id": id, "sender": sender,
+                "origin_server_ts": 1_000, "content": content,
+            })
+        };
+        let request = |id: &str, sender: &str, to: &str| {
+            let content = json!({
+                "msgtype": "m.key.verification.request", "from_device": "THEIRS", "to": to,
+                "body": "your client does not support in-chat key verification",
+                "methods": ["m.sas.v1"],
+            });
+            event("m.room.message", id, sender, content)
+        };
+        let step = |kind: &str, id: &str, sender: &str, of: &str, code: Option<&str>| {
+            let mut content = json!({
+                "m.relates_to": { "rel_type": "m.reference", "event_id": of },
+            });
+            if let Some(code) = code {
+                content["code"] = code.into();
+                content["reason"] = "".into();
+            }
+            let kind = format!("m.key.verification.{kind}");
+            event(&kind, id, sender, content)
+        };
+        let mut chat = fake::joined(false, vec![]);
+        chat["timeline"]["events"] = json!([
+            request("$first:localhost", bob, fake::ME),
+            step("done", "$1:localhost", bob, "$first:localhost", None),
+            step("done", "$2:localhost", fake::ME, "$first:localhost", None),
+            request("$second:localhost", fake::ME, bob),
+        ]);
+        let mut later = fake::joined(false, vec![]);
+        later["timeline"]["events"] = json!([step(
+            "cancel",
+            "$3:localhost",
+            bob,
+            "$second:localhost",
+            Some("m.mismatched_sas")
+        )]);
+        let later = json!({ "next_batch": "s2", "rooms": { "join": { ROOM: later } } }).to_string();
+        let server = fake::Server::answering(
+            json!({ "join": { ROOM: chat } }),
+            Box::new(move |request| {
+                (request.path.ends_with("/sync") && request.query.contains("since=s1"))
+                    .then(|| fake::Reply::Json(later.clone()))
+            }),
+        )
+        .await;
+        let client = fake_client_with_cache(&server.url).await;
+        let (events, mut received) = crate::matrix::matrix_event_channel();
+        let (_ignored, ignored) = tokio::sync::watch::channel(super::IgnoredSet::default());
+        let refresh = std::sync::Arc::new(tokio::sync::watch::Sender::new(0u64));
+        let mut timelines = super::Timelines::new(
+            client.clone(),
+            events,
+            ignored,
+            refresh.subscribe(),
+            crate::matrix::people::OwnRoomNames::default(),
+            crate::matrix::left::LeftRooms::default(),
+        );
+        let _ends = crate::matrix::asked::Ends::follow(&client, refresh);
+        timelines
+            .handle(MatrixCmd::OpenRoom {
+                room_id: ROOM.to_owned(),
+                generation: 1,
+            })
+            .await;
+        let bodies = |messages: &[crate::model::Message]| -> Vec<String> {
+            messages
+                .iter()
+                .filter(|message| message.event_id().is_some())
+                .map(|message| message.body.clone())
+                .collect()
+        };
+        let shown = |first: &str, second: &str| {
+            let wanted = [first.to_owned(), second.to_owned()];
+            move |messages: &[crate::model::Message]| bodies(messages) == wanted
+        };
+        let completed = "Asked to verify · completed";
+        let open = shown(completed, "Asked to verify");
+        timeline_where(&mut received, ROOM, 1, open).await;
+        let settings = SyncSettings::default().token("s1");
+        client.sync_once(settings).await.unwrap();
+        let over = shown(completed, "Asked to verify · ⚠ the emoji did not match");
+        timeline_where(&mut received, ROOM, 1, over).await;
+        drop(server);
     }
 
     /// Ignoring or unignoring someone has the SDK clear every room's event cache in place

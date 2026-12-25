@@ -8,7 +8,7 @@ use super::hit::{HitId, HitMap, InputTarget};
 use super::modal::{button, centered, draw_paste_text, field, popup, row};
 use crate::action::Action;
 use crate::app::App;
-use crate::matrix::{DeviceTrust, SasEmoji, VerifyStage, VerifyUpdate};
+use crate::matrix::{DeviceTrust, OTHER_DEVICES, SasEmoji, VerifyStage, VerifyUpdate};
 use crate::modal::Modal;
 use crate::text::{sanitize_line, width, wrap_at_spaces};
 use crate::theme::{Role, Theme};
@@ -468,6 +468,16 @@ fn flow_body(
             Row::Blank,
             muted("They see the request in your chat. If nothing shows up there, ask again."),
         ],
+        // One device in particular.
+        VerifyStage::Waiting if *peer != OTHER_DEVICES => vec![
+            text(format!("Waiting for {other} to accept…")),
+            Row::Blank,
+            muted(
+                "Open matrix-rat or Element on that device and accept the request there. If \
+                 one of the two has just logged in, it can take a minute until the other \
+                 knows it: if nothing shows up there, ask again.",
+            ),
+        ],
         VerifyStage::Waiting => vec![
             text("Waiting for one of your other devices to accept…".to_owned()),
             Row::Blank,
@@ -791,6 +801,38 @@ mod tests {
             peer_verified: true,
             stage,
         })
+    }
+
+    /// While another device is waited for, the window says which one is asked, which of the two
+    /// gets verified, and what to do there.
+    #[test]
+    fn a_device_that_is_asked_is_named_with_what_to_do_there() {
+        for this_device in [false, true] {
+            let mut app = App::demo();
+            app.user_id = Some("@me:example.org".into());
+            app.on_matrix(MatrixEvent::Verification(VerifyUpdate {
+                flow: 1,
+                peer: "Phone (QWERTYUIOP)".into(),
+                own: true,
+                this_device,
+                peer_verified: false,
+                stage: VerifyStage::Waiting,
+            }));
+            let screen = render(&mut app, 100, 24);
+            let title = if this_device {
+                "Verify this device"
+            } else {
+                "Verify your other device"
+            };
+            for words in [
+                title,
+                "Waiting for your device “Phone (QWERTYUIOP)” to accept",
+                "on that device and accept",
+            ] {
+                assert!(screen.contains(words), "{words}: {screen}");
+            }
+            assert!(!screen.contains("already verified"), "{screen}");
+        }
     }
 
     /// A narrow window shows the beginning of a notice, in one row on a phone and in two

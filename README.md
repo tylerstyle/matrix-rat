@@ -1447,6 +1447,9 @@ There is no command that lists or removes profiles; a profile is its two folders
   that is verified, or verify this one and let them ask again. The same goes for the other side:
   if the device they used is not verified itself, they do not count as verified, and matrix-rat
   says so.
+  In the chat the request stands as "Asked to verify", with what became of it once it has ended:
+  completed, the emoji did not match, timed out or cancelled. That tells of the request alone;
+  whether somebody is verified stands at their name.
 - **"⚠ your identity was replaced — details"** in the status line ("⚠ identity replaced" where
   there is less room): your account has another encryption identity than the one this device had
   verified. If you neither reset it nor set up encryption in another app, someone else may have

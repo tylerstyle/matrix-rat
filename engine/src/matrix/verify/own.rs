@@ -1067,6 +1067,21 @@ async fn a_done_that_overtakes_the_confirmation_of_another_device_still_verifies
     }
 }
 
+/// A device asked for by itself is named from the first word on, and so is which of the two
+/// gets verified.
+#[tokio::test(flavor = "multi_thread")]
+async fn asking_one_device_says_from_the_start_whom_it_verifies() {
+    for (owner, verifies) in [(OTHER, THIS), (OURS, THE_OTHER)] {
+        let mut pair = Pair::new(owner).await;
+        pair.we_ask(the_other()).await;
+        let first = pair.stages.first().unwrap();
+        assert_eq!(first.stage, VerifyStage::Waiting);
+        assert_eq!((first.own, first.this_device), (true, verifies), "{owner}");
+        assert_eq!(first.peer, pair.stages.last().unwrap().peer);
+        pair.verifier.abandon().await;
+    }
+}
+
 /// The same when the other one asks.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_verified_device_that_asks_verifies_this_one() {
