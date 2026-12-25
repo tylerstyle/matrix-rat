@@ -1425,6 +1425,10 @@ pub async fn clear_with<K: KeyringBackend>(
         (keys, kept, saved.is_some(), unknown_stays)
     })
     .await;
+    // Once more where it is not gone: a late connection may have made its journal there again.
+    if !by_code::delete(&paths.store_dir()).await {
+        tracing::warn!("could not delete the store while logging out");
+    }
     // Without its session file, the entry the account's session would have by its
     // name, unless a store that stays may need it.
     if let Some(target) = target
@@ -5130,6 +5134,43 @@ mod tests {
         clear_with(&paths, None, &keyring).await;
         assert!(!left(), "a logout leaves them");
         assert_eq!(std::fs::read(&mine).unwrap(), b"mine");
+        let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
+    }
+
+    /// Makes the folder `dir` with something in it that cannot be deleted until a moment
+    /// after what this gives back is polled: a folder closed to writing, with a file in it
+    /// open, in place of the journal that a late connection makes beside a database just
+    /// deleted. `None`, and no folder, where what is open cannot be told.
+    pub(super) fn held_a_moment(dir: &Path) -> Option<impl Future<Output = ()> + use<>> {
+        use std::os::unix::fs::PermissionsExt;
+        if !Path::new("/proc/self/fd").exists() {
+            eprintln!("skipped: without /proc what is open cannot be told");
+            return None;
+        }
+        let inner = dir.join("inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::write(inner.join("file"), b"x").unwrap();
+        let open = std::fs::File::open(inner.join("file")).unwrap();
+        let mode =
+            move |mode| std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(mode));
+        mode(0o500).unwrap();
+        Some(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            // Gone already where every folder can be written to, as for root.
+            let _ = mode(0o700);
+            drop(open);
+        })
+    }
+
+    #[tokio::test]
+    async fn a_logout_deletes_the_store_once_more_when_it_is_not_gone_at_first() {
+        let paths = temp_paths("logout-store-again");
+        let Some(closes) = held_a_moment(&paths.store_dir()) else {
+            return;
+        };
+        let keyring = TestKeyring::default();
+        tokio::join!(clear_with(&paths, None, &keyring), closes);
+        assert!(!paths.store_dir().exists());
         let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
     }
 
