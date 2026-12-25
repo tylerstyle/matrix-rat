@@ -466,6 +466,24 @@ async fn a_first_browser_login_that_got_another_device_is_logged_out_and_nothing
     }
 }
 
+/// The session there was is not set aside for a login that is not kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_browser_login_that_got_another_device_leaves_the_session_before_as_it_was() {
+    let kind = ReauthKind::Browser;
+    let (server, does) = server().await;
+    let (paths, _) =
+        at_an_earlier_start(async || profile("before-other-device", kind, &server, &does).await);
+    let before = files(&paths.data_dir);
+    *does.device.lock().unwrap() = Some("ANOTHER");
+    let Err(said) = ends(&paths, None, login(kind, &server)).await else {
+        panic!("another device was kept");
+    };
+    assert!(said.contains("as another device"), "{said}");
+    logged_out_once(kind, &server);
+    assert!(files(&paths.data_dir) == before, "the profile changed");
+    remove(&paths);
+}
+
 /// Only the server's word that it is another device counts against a first login: not that
 /// it names none, refuses to say or does not answer.
 #[tokio::test(flavor = "multi_thread")]
