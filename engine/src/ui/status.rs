@@ -128,6 +128,7 @@ pub(crate) fn sync_status_label(sync: Option<&SyncStatus>) -> (&'static str, Rol
         None => ("●", Role::StatusOk, "demo data"),
         Some(SyncStatus::Synced) => ("●", Role::StatusOk, "synced"),
         Some(SyncStatus::Connecting) => ("◌", Role::Muted, "connecting…"),
+        Some(SyncStatus::NoAnswer) => ("○", Role::Error, "no answer"),
         Some(SyncStatus::Offline) => ("○", Role::Error, "offline"),
         Some(SyncStatus::Stopped) => ("○", Role::Muted, "stopped"),
         Some(SyncStatus::Error(_)) => ("✕", Role::Error, "sync error"),
@@ -1511,6 +1512,11 @@ fn browser_phone_items(app: &App) -> Vec<ActivityItem> {
     let mut items = Vec::new();
     match &app.sync {
         None | Some(SyncStatus::Synced) => {}
+        Some(SyncStatus::NoAnswer) => items.push(ActivityItem {
+            long: vec![("no answer".to_owned(), Role::Error)],
+            short: vec![("no answer".to_owned(), Role::Error)],
+            hit: None,
+        }),
         Some(SyncStatus::Offline) => items.push(ActivityItem {
             long: vec![("offline".to_owned(), Role::Error)],
             short: vec![("offline".to_owned(), Role::Error)],
@@ -1639,7 +1645,7 @@ fn browser_monitor_items(app: &App) -> Vec<ActivityItem> {
     {
         let (dot, dot_role, text) = sync_status_label(Some(status));
         let text_role = match status {
-            SyncStatus::Offline | SyncStatus::Error(_) => Role::Error,
+            SyncStatus::NoAnswer | SyncStatus::Offline | SyncStatus::Error(_) => Role::Error,
             SyncStatus::Connecting | SyncStatus::Stopped | SyncStatus::Synced => Role::Status,
         };
         let segs = vec![(format!("{dot} "), dot_role), (text.to_owned(), text_role)];

@@ -665,6 +665,7 @@ impl App {
                 | MatrixCmd::Previews(_)
                 | MatrixCmd::NudgeSync
                 | MatrixCmd::NudgeSyncAfterFocus
+                | MatrixCmd::NetworkGone
                 | MatrixCmd::PauseSync
                 | MatrixCmd::ResumeSync
                 | MatrixCmd::Abandon

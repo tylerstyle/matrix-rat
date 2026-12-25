@@ -432,6 +432,8 @@ pub(crate) enum Work {
     CancelRecording,
     /// Wake or restart the Matrix worker's sync after returning from background / offline.
     NudgeSync,
+    /// The browser has no network (`offline`).
+    NetworkGone,
     /// Pause the Matrix worker's sync and send queue before the browser freezes the tab.
     PauseSync,
     /// Resume the Matrix worker's sync and send queue after unfreezing and re-acquiring lock.
@@ -1469,6 +1471,16 @@ impl Shell {
         self.run(Work::NudgeSync);
     }
 
+    /// The browser has lost its network. The nudge that comes with the next one goes through
+    /// however soon it is.
+    pub(crate) fn network_gone(self: &Rc<Self>) {
+        if self.stopped() {
+            return;
+        }
+        self.sync_nudge.set(page::SyncNudgeGate::default());
+        self.run(Work::NetworkGone);
+    }
+
     /// Pane bucket under `(column, row)` for resetting browser wheel fractional remainders
     /// when the pointer moves between panes or modals.
     pub(crate) fn scroll_pane_key(&self, column: u16, row: u16) -> u8 {
@@ -2264,6 +2276,7 @@ impl Shell {
                 | Work::AnimLoadFailed(_)
                 | Work::FlushDraft
                 | Work::NudgeSync
+                | Work::NetworkGone
                 | Work::PauseSync
                 | Work::ResumeSync
                 | Work::SyntaxesLoaded
@@ -2397,6 +2410,7 @@ impl Shell {
                 Work::AnimLoadFailed(anim_id) => app.on_browser_anim_failed(anim_id),
                 Work::FlushDraft => app.flush_draft(),
                 Work::NudgeSync => app.nudge_sync(),
+                Work::NetworkGone => app.network_gone(),
                 Work::PauseSync => app.pause_sync(),
                 Work::ResumeSync => app.resume_sync(),
                 Work::SyntaxesLoaded => app.on_syntaxes_loaded(),

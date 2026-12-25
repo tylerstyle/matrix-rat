@@ -437,6 +437,9 @@ pub enum MatrixCmd {
     /// away: nothing says the machine slept or the network went, so a sync that runs is
     /// started again only if no answer came for longer than a long poll takes.
     NudgeSyncAfterFocus,
+    /// The browser has no network (its `offline` event). That can be relied on; that it has
+    /// one says nothing of the server, so there is no opposite: a [`Self::NudgeSync`] then.
+    NetworkGone,
     /// Pause the sync service and send queue before the browser freezes the tab (`A1-8`, `A1-9`).
     PauseSync,
     /// Resume the sync service and send queue after the browser unfreezes the tab (`A1-8`, `A1-9`).
@@ -858,6 +861,7 @@ impl MatrixCmd {
             Self::Previews(wanted) => ("Previews", vec![Some(wanted.to_string())]),
             Self::NudgeSync => ("NudgeSync", vec![]),
             Self::NudgeSyncAfterFocus => ("NudgeSyncAfterFocus", vec![]),
+            Self::NetworkGone => ("NetworkGone", vec![]),
             Self::PauseSync => ("PauseSync", vec![]),
             Self::ResumeSync => ("ResumeSync", vec![]),
             Self::Abandon => ("Abandon", vec![]),
@@ -1063,8 +1067,13 @@ pub enum Retried {
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum SyncStatus {
+    /// Started, and no answer of the server yet.
     Connecting,
+    /// The server answers.
     Synced,
+    /// It runs, and for longer than a long poll takes no answer has come
+    /// ([`sync_retry::PATIENCE`]).
+    NoAnswer,
     Offline,
     Error(String),
     Stopped,
@@ -1076,6 +1085,7 @@ impl std::fmt::Debug for SyncStatus {
         f.write_str(match self {
             Self::Connecting => "Connecting",
             Self::Synced => "Synced",
+            Self::NoAnswer => "NoAnswer",
             Self::Offline => "Offline",
             Self::Error(_) => "Error",
             Self::Stopped => "Stopped",
@@ -2325,6 +2335,9 @@ pub struct WorkerOptions {
     /// How long a running sync may go without an answer before it counts as stalled
     /// ([`SYNC_STALL`]; shorter in tests).
     pub sync_stall: Duration,
+    /// How long it may before the bar says that no answer comes
+    /// ([`sync_retry::PATIENCE`]; shorter in tests).
+    pub sync_patience: Duration,
     /// What becomes of the metadata of pictures a client of the agent channel sends: for
     /// `serve`, whose clients have no say in it (the `remove_picture_metadata` setting).
     /// The app says it with each of its files.
@@ -2342,6 +2355,7 @@ impl WorkerOptions {
             recovery_hint: true,
             catch_messages: true,
             sync_stall: SYNC_STALL,
+            sync_patience: sync_retry::PATIENCE,
             metadata: Metadata::Keep,
         }
     }
@@ -2357,6 +2371,7 @@ impl WorkerOptions {
             recovery_hint: false,
             catch_messages: false,
             sync_stall: SYNC_STALL,
+            sync_patience: sync_retry::PATIENCE,
             metadata: Metadata::Keep,
         }
     }
@@ -3311,6 +3326,7 @@ impl Worker {
                 | MatrixCmd::Previews(_)
                 | MatrixCmd::NudgeSync
                 | MatrixCmd::NudgeSyncAfterFocus
+                | MatrixCmd::NetworkGone
                 | MatrixCmd::PauseSync
                 | MatrixCmd::ResumeSync
                 | MatrixCmd::FetchImage { .. }
@@ -3637,6 +3653,8 @@ impl Worker {
         let mut sync_ops = SyncOpRunner::default();
         // When the sync is started again after it failed, and what the bar says meanwhile.
         let mut retry = sync_retry::Retry::default();
+        // Whether the bar says that no answer comes, while it runs.
+        let mut silence = sync_retry::Silence::new(self.options.sync_patience);
         // Its last failure, as the app was told.
         let mut trouble: Option<SyncTrouble> = None;
         // A room's send queue that a passing failure stopped starts again by itself;
@@ -3715,7 +3733,7 @@ impl Worker {
         // (Any subscriber's `get` reads the one state.)
         let state = sync.state().get();
         if !matches!(state, State::Error(_)) {
-            self.emit(MatrixEvent::Sync(sync_status(&state)));
+            self.emit(MatrixEvent::Sync(sync_status(&state, retry.has_answered())));
         }
         // The room list leaves its first state when the first answer of the server
         // has been worked in.
@@ -4027,6 +4045,7 @@ impl Worker {
                 // A room's timeline left unused for long goes (see `rooms::IDLE_TIMELINE`).
                 let timelines_idle = timelines.idle_due();
                 let retry_due = until(retry.next_due());
+                let silence_due = until(silence.next_due());
                 let rooms_now = until(rooms_due.at);
                 let stall_due = until(Some(last_sync_response + self.options.sync_stall));
                 tokio::select! {
@@ -4181,12 +4200,28 @@ impl Worker {
                         beat.set(client.wait_for_sync());
                         let now = crate::time::Instant::now();
                         last_sync_response = now;
+                        let first = !retry.has_answered();
                         retry.answered(now);
+                        let running = matches!(sync.state().get(), State::Running);
+                        if (silence.answered(now) || first) && running && !retry.down() {
+                            self.emit(MatrixEvent::Sync(SyncStatus::Synced));
+                        }
                         // The server has this device's own keys by now, or is just getting
                         // them.
                         if !looked_at_signature && !sync_paused && !self.is_fenced() {
                             looked_at_signature = true;
                             session_tasks.spawn(recovery::sign_after_start(client.clone()));
+                        }
+                    }
+                    // Running, and no answer for longer than a long poll takes. The sync is
+                    // left alone, as the answer may still come (the next branch takes it for
+                    // lost later). While it fails, the bar says what `retry` says.
+                    () = silence_due,
+                        if !sync_paused && !self.is_fenced() && !retry.down() =>
+                    {
+                        if silence.noticed(crate::time::Instant::now()) {
+                            tracing::info!("the sync gets no answer");
+                            self.emit(MatrixEvent::Sync(SyncStatus::NoAnswer));
                         }
                     }
                     // Running, and no answer for long: the request hangs (a black-holed
@@ -4265,7 +4300,10 @@ impl Worker {
                             // tell (through `retry`), never as "sync error".
                             let state = sync.state().get();
                             if !matches!(state, State::Error(_)) {
-                                self.emit(MatrixEvent::Sync(sync_status(&state)));
+                                self.emit(MatrixEvent::Sync(sync_status(
+                                    &state,
+                                    retry.has_answered(),
+                                )));
                             }
                             if let Some(trouble) = trouble.as_mut().filter(|trouble| trouble.reload) {
                                 trouble.reload = false;
@@ -4295,6 +4333,7 @@ impl Worker {
                             }
                             break SessionEnd::Expired;
                         } else if let State::Error(err) = &state {
+                            silence.over();
                             let why = sync_why(err);
                             let failed = retry.failed(why, crate::time::Instant::now());
                             tracing::warn!(
@@ -4369,12 +4408,16 @@ impl Worker {
                             }
                         } else {
                             match state {
-                                State::Running => retry.observed_running(),
+                                State::Running => {
+                                    retry.observed_running();
+                                    silence.waits(crate::time::Instant::now());
+                                }
                                 // Unexpected Idle / Terminated (e.g. a timed-out nudge or
                                 // pause stop finished late, after a `start()` that was a
                                 // no-op): schedule a restart through `retry` so sync never
                                 // stays parked (`L1`).
                                 State::Idle | State::Terminated => {
+                                    silence.over();
                                     retry.schedule_start(
                                         crate::time::Instant::now(),
                                         Duration::from_secs(1),
@@ -4385,7 +4428,10 @@ impl Worker {
                             if !retry.down() {
                                 // While it fails, the bar says what `retry` says: the state says
                                 // running on each start.
-                                self.emit(MatrixEvent::Sync(sync_status(&state)));
+                                self.emit(MatrixEvent::Sync(sync_status(
+                                    &state,
+                                    retry.has_answered(),
+                                )));
                             }
                         }
                     }
@@ -4562,6 +4608,7 @@ impl Worker {
                         timelines.flush_open_timeline();
                         if !sync_paused {
                             let current = sync.state().get();
+                            let network_back = retry.network_back();
                             // A start that waits for its pause comes now; what failed
                             // before still counts (see `Retry::nudged`). Run off the session
                             // loop in a single-slot cancellable task with per-step timeouts so
@@ -4586,10 +4633,9 @@ impl Worker {
                                     )
                                     .await;
                                 });
-                            } else if should_restart_running_sync(
-                                last_sync_response.elapsed(),
-                                stale,
-                            ) {
+                            } else if network_back
+                                || should_restart_running_sync(last_sync_response.elapsed(), stale)
+                            {
                                 retry.started();
                                 last_sync_response = crate::time::Instant::now();
                                 let sync = sync.clone();
@@ -4616,6 +4662,20 @@ impl Worker {
                                     )
                                     .await;
                                 });
+                            }
+                        }
+                    }
+                    // The network goes before the requests on their way fail, and in the
+                    // browser one of them can hang for long. Nothing while paused: the
+                    // resume starts the sync, and that fails at once without a network.
+                    Some(MatrixCmd::NetworkGone) => {
+                        if !sync_paused && !self.is_fenced() {
+                            let went_down = !retry.down();
+                            if retry.network_gone(crate::time::Instant::now()) {
+                                self.emit(MatrixEvent::Sync(SyncStatus::Offline));
+                            }
+                            if went_down {
+                                history.offline();
                             }
                         }
                     }
@@ -5225,6 +5285,7 @@ fn refuse_command_during_restart(command: MatrixCmd, events: &crate::matrix::Mat
         | MatrixCmd::Previews(_)
         | MatrixCmd::NudgeSync
         | MatrixCmd::NudgeSyncAfterFocus
+        | MatrixCmd::NetworkGone
         | MatrixCmd::FetchImage { .. }
         | MatrixCmd::FetchAvatar { .. }
         | MatrixCmd::FetchEmotePicture { .. }
@@ -6431,10 +6492,12 @@ fn token_rejected(err: &matrix_sdk_ui::sync_service::Error) -> Option<bool> {
     Some(data.soft_logout)
 }
 
-fn sync_status(state: &State) -> SyncStatus {
+/// What the bar says of a sync that is not failing; `answered`: the server has answered since
+/// it was started. That it runs means only that its requests go out.
+fn sync_status(state: &State, answered: bool) -> SyncStatus {
     match state {
-        State::Idle => SyncStatus::Connecting,
-        State::Running => SyncStatus::Synced,
+        State::Running if answered => SyncStatus::Synced,
+        State::Idle | State::Running => SyncStatus::Connecting,
         State::Offline => SyncStatus::Offline,
         State::Terminated => SyncStatus::Stopped,
         State::Error(err) => SyncStatus::Error(err.to_string()),
@@ -8296,6 +8359,7 @@ mod tests {
             format!("{:?}", MatrixCmd::NudgeSyncAfterFocus),
             "NudgeSyncAfterFocus"
         );
+        assert_eq!(MatrixCmd::NetworkGone.describe(), "NetworkGone");
         assert_eq!(
             MatrixCmd::NudgeSyncAfterFocus.describe(),
             "NudgeSyncAfterFocus"
@@ -11157,6 +11221,78 @@ mod tests {
             assert_eq!(trouble.in_a_row, u32::try_from(n + 1).unwrap());
             assert!(!trouble.reload, "{trouble:?}");
         }
+
+        handle.send(MatrixCmd::Shutdown);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// "Synced" stands for answers of the server, not for a sync that was started: a server
+    /// that takes the requests and never answers is connecting, then without an answer, and
+    /// synced only once it does answer. A browser that loses its network is offline at once,
+    /// not when a request on its way fails, and back as soon as the server answers.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_server_that_never_answers_the_sync_is_not_called_synced() {
+        use std::sync::atomic::Ordering;
+
+        /// The next `count` words of the bar.
+        async fn says(events: &mut MatrixEventRx, count: usize) -> Vec<SyncStatus> {
+            let mut said = Vec::new();
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while said.len() < count {
+                    match events.recv().await.expect("worker stopped") {
+                        MatrixEvent::LoginFailed(e) | MatrixEvent::Error(e) => panic!("{e}"),
+                        MatrixEvent::Sync(status) if said.last() != Some(&status) => {
+                            said.push(status);
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("the bar said {said:?}, and nothing more"));
+            said
+        }
+
+        let server = MockMatrixServer::start(false).await;
+        let root = std::env::temp_dir().join(format!("matrix-rat-silence-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            log_dir: root.join("log"),
+            runtime_dir: root.join("run"),
+            profile: "silencetest".into(),
+        };
+        paths.create_dirs().unwrap();
+        let options = WorkerOptions {
+            sync_patience: Duration::from_secs(2),
+            sync_stall: Duration::from_secs(5),
+            ..WorkerOptions::agent(SecretStoreMode::File)
+        };
+        let (handle, mut events) = spawn_with(paths.clone(), options);
+        server.stall_sync.store(true, Ordering::SeqCst);
+        handle.send(MatrixCmd::LoginPassword {
+            homeserver: server.base_url.clone(),
+            username: "alice".into(),
+            password: String::from("pw").into(),
+        });
+        assert_eq!(
+            says(&mut events, 2).await,
+            [SyncStatus::Connecting, SyncStatus::NoAnswer]
+        );
+        // What waits hangs for good; the watchdog's start is the first that is answered (it
+        // may be offline for a moment, on a machine that takes long over the start).
+        server.stall_sync.store(false, Ordering::SeqCst);
+        let mut said = says(&mut events, 1).await;
+        if said == [SyncStatus::Offline] {
+            said = says(&mut events, 1).await;
+        }
+        assert_eq!(said, [SyncStatus::Synced]);
+
+        handle.send(MatrixCmd::NetworkGone);
+        assert_eq!(says(&mut events, 1).await, [SyncStatus::Offline]);
+        handle.send(MatrixCmd::NudgeSync);
+        assert_eq!(says(&mut events, 1).await, [SyncStatus::Synced]);
 
         handle.send(MatrixCmd::Shutdown);
         let _ = std::fs::remove_dir_all(&root);

@@ -924,9 +924,11 @@ There is no command that lists or removes profiles; a profile is its two folders
   was lost, the server was restarting or asked to slow down) says `trying again` and
   goes out by itself: after a pause of 5 seconds that grows to a minute, once the server
   answers again.
-- **When the network is in trouble** the status line says so: a sync that gets no
-  answer for a minute and a half is started again and shows as offline (it no longer
-  says `synced` all along), and the terminal checks the connection at once when you come
+- **When the network is in trouble** the status line says so: `synced` stands there once the
+  server has answered, and `no answer` when it has been silent for 40 seconds (one with nothing
+  new answers every half minute). A sync that gets no answer for a minute and a half is started
+  again and shows as `offline`; the browser shows that as soon as the device has no network. The
+  terminal checks the connection at once when you come
   back to its window after a while or the computer wakes from sleep. A sync the server
   itself fails on twice in a row (an error of its own, not a gateway that cannot reach it)
   starts afresh, so that a server stuck on where the app last was does not keep it from

@@ -1101,7 +1101,7 @@ function isSyncedScreen(t, requireRooms = true) {
     && (!requireRooms || !t.includes("no rooms yet"))
     && !t.includes("Log in to Matrix")
     && !t.includes("Re-authenticate")
-    && !/connecting…|offline|stopped|sync error/.test(bottom);
+    && !/connecting…|no answer|offline|stopped|sync error/.test(bottom);
 }
 
 // --- 1. Without ?demo: the login screen; answers of a login by the browser --------
@@ -7163,6 +7163,13 @@ if (sessionUrl && part("session")) {
   cut = true;
   const offline = (value) => page.cmd("Network.emulateNetworkConditions",
     { offline: value, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+  // The status line says so as soon as the browser knows, not when a request fails.
+  await offline(true);
+  const bottomSays = (t, word) => t.split("\n").slice(-2).join("\n").includes(word);
+  const saidOffline = await page.waitFor((t) => bottomSays(t, "offline"), "offline without a network", 2000);
+  await offline(false);
+  ok("without a network the status line says offline at once, and synced again once it is back",
+    saidOffline && await page.waitFor(synced, "the sync with the network back", 20000));
   await offline(true);
   await page.navigate(sessionUrl);
   const offlineRooms = await page.waitFor((t) => t.includes("Rooms") && !t.includes("no rooms yet") &&
@@ -7696,7 +7703,7 @@ if (sessionUrl && part("session")) {
             if (!t) return "empty";
             if (t.includes("Log in to Matrix") || t.includes("Re-authenticate")) return "login";
             const bottom = t.split("\n").slice(-2).join("\n");
-            for (const marker of ["sync error", "connecting…", "offline", "stopped"]) {
+            for (const marker of ["sync error", "connecting…", "no answer", "offline", "stopped"]) {
               if (bottom.includes(marker)) return marker;
             }
             return isSyncedScreen(t) ? "synced" : "unsynced";

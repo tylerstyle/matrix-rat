@@ -2793,6 +2793,13 @@ impl App {
         }
     }
 
+    /// The browser has lost its network: the bar says so at once.
+    pub fn network_gone(&mut self) {
+        if !self.logged_out {
+            self.send_matrix(MatrixCmd::NetworkGone);
+        }
+    }
+
     /// Asks the Matrix worker to pause sync and the send queue before the browser freezes
     /// the tab (`A1-8`, `A1-9`).
     pub fn pause_sync(&mut self) {

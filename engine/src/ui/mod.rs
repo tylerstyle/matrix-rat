@@ -7708,6 +7708,7 @@ mod tests {
             (None, "● demo data"),
             (Some(SyncStatus::Synced), "● synced"),
             (Some(SyncStatus::Connecting), "◌ connecting…"),
+            (Some(SyncStatus::NoAnswer), "○ no answer"),
             (Some(SyncStatus::Offline), "○ offline"),
             (Some(SyncStatus::Stopped), "○ stopped"),
             (Some(SyncStatus::Error("err".into())), "✕ sync error"),

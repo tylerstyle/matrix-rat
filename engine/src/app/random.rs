@@ -733,11 +733,12 @@ impl<'a> Run<'a> {
         };
         let text = TEXTS[usize::from(detail) % TEXTS.len()].to_owned();
         let news = match which % 14 {
-            0 => MatrixEvent::Sync(match detail % 5 {
+            0 => MatrixEvent::Sync(match detail % 6 {
                 0 => SyncStatus::Connecting,
                 1 => SyncStatus::Synced,
                 2 => SyncStatus::Offline,
                 3 => SyncStatus::Error(text),
+                4 => SyncStatus::NoAnswer,
                 _ => SyncStatus::Stopped,
             }),
             1 => MatrixEvent::Typing {
