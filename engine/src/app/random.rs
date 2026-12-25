@@ -751,6 +751,7 @@ impl<'a> Run<'a> {
                 flow: 1,
                 peer: "phone".to_owned(),
                 own: detail & 16 == 0,
+                one_device: detail & 128 == 0,
                 this_device: detail & 32 == 0,
                 peer_verified: detail & 64 == 0,
                 stage: stage(detail),

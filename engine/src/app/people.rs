@@ -2034,6 +2034,7 @@ mod tests {
             flow: 1,
             peer: CAROL.into(),
             own: false,
+            one_device: false,
             this_device: false,
             peer_verified: false,
             stage: VerifyStage::Waiting,

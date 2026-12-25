@@ -2651,6 +2651,7 @@ mod tests {
             flow: 1,
             peer: "a phone with a long device name".into(),
             own: true,
+            one_device: false,
             this_device: true,
             peer_verified: false,
             stage: VerifyStage::Compare {

@@ -1022,6 +1022,8 @@ async fn a_device_that_takes_its_request_back_expects_no_keys() {
     assert_eq!(pair.is_asked_by_them("$asked:localhost").await, refused);
     assert!(pair.is_busy());
     assert_eq!(pair.ended(), (THIS, "Cancelled".to_owned()));
+    // All of them were asked, not one in particular.
+    assert!(pair.stages.iter().all(|update| !update.one_device));
     pair.verifier.abandon().await;
 }
 
@@ -1078,6 +1080,7 @@ async fn asking_one_device_says_from_the_start_whom_it_verifies() {
         assert_eq!(first.stage, VerifyStage::Waiting);
         assert_eq!((first.own, first.this_device), (true, verifies), "{owner}");
         assert_eq!(first.peer, pair.stages.last().unwrap().peer);
+        assert!(pair.stages.iter().all(|update| update.one_device));
         pair.verifier.abandon().await;
     }
 }

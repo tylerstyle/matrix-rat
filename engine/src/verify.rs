@@ -801,6 +801,7 @@ mod tests {
                 flow: 1,
                 peer: "phone".into(),
                 own: true,
+                one_device: false,
                 this_device: true,
                 peer_verified: true,
                 stage,

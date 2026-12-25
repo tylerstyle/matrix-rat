@@ -8,7 +8,7 @@ use super::hit::{HitId, HitMap, InputTarget};
 use super::modal::{button, centered, draw_paste_text, field, popup, row};
 use crate::action::Action;
 use crate::app::App;
-use crate::matrix::{DeviceTrust, OTHER_DEVICES, SasEmoji, VerifyStage, VerifyUpdate};
+use crate::matrix::{DeviceTrust, SasEmoji, VerifyStage, VerifyUpdate};
 use crate::modal::Modal;
 use crate::text::{sanitize_line, width, wrap_at_spaces};
 use crate::theme::{Role, Theme};
@@ -469,7 +469,7 @@ fn flow_body(
             muted("They see the request in your chat. If nothing shows up there, ask again."),
         ],
         // One device in particular.
-        VerifyStage::Waiting if *peer != OTHER_DEVICES => vec![
+        VerifyStage::Waiting if flow.one_device => vec![
             text(format!("Waiting for {other} to accept…")),
             Row::Blank,
             muted(
@@ -797,6 +797,7 @@ mod tests {
             flow: 1,
             peer: "Element Desktop (QWERTYUIOP)".into(),
             own: true,
+            one_device: false,
             this_device: true,
             peer_verified: true,
             stage,
@@ -807,13 +808,19 @@ mod tests {
     /// gets verified, and what to do there.
     #[test]
     fn a_device_that_is_asked_is_named_with_what_to_do_there() {
-        for this_device in [false, true] {
+        // A device may be called what stands for all of them where they are asked together.
+        for (this_device, name) in [
+            (false, "Phone (QWERTYUIOP)"),
+            (true, "Phone (QWERTYUIOP)"),
+            (true, "your other devices"),
+        ] {
             let mut app = App::demo();
             app.user_id = Some("@me:example.org".into());
             app.on_matrix(MatrixEvent::Verification(VerifyUpdate {
                 flow: 1,
-                peer: "Phone (QWERTYUIOP)".into(),
+                peer: name.into(),
                 own: true,
+                one_device: true,
                 this_device,
                 peer_verified: false,
                 stage: VerifyStage::Waiting,
@@ -826,7 +833,7 @@ mod tests {
             };
             for words in [
                 title,
-                "Waiting for your device “Phone (QWERTYUIOP)” to accept",
+                &format!("Waiting for your device “{name}” to accept"),
                 "on that device and accept",
             ] {
                 assert!(screen.contains(words), "{words}: {screen}");
@@ -897,6 +904,7 @@ mod tests {
             flow: 1,
             peer: "Element Desktop (QWERTYUIOP)".into(),
             own: true,
+            one_device: false,
             this_device: false,
             peer_verified: false,
             stage: compare_stage(),
@@ -916,6 +924,7 @@ mod tests {
             flow: 1,
             peer: "Element Desktop (QWERTYUIOP)".into(),
             own: true,
+            one_device: false,
             this_device: false,
             peer_verified: false,
             stage: VerifyStage::Unconfirmed,

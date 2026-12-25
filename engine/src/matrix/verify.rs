@@ -159,7 +159,7 @@ impl std::fmt::Debug for SasEmoji {
 }
 
 /// The other side of a verification that all of the user's other devices are asked for.
-pub const OTHER_DEVICES: &str = "your other devices";
+const OTHER_DEVICES: &str = "your other devices";
 
 /// Where a verification stands.
 #[derive(Clone, PartialEq, Eq)]
@@ -239,6 +239,8 @@ pub struct VerifyUpdate {
     pub peer: String,
     /// The other side is another device of this account.
     pub own: bool,
+    /// We asked `peer`, that device alone, and not all the others of the account.
+    pub one_device: bool,
     /// This device is the one that gets verified: it was not verified yet when the
     /// verification began, or it lacked the signing keys. Otherwise it vouches for the
     /// other side.
@@ -254,6 +256,7 @@ impl std::fmt::Debug for VerifyUpdate {
         f.debug_struct("VerifyUpdate")
             .field("flow", &self.flow)
             .field("own", &self.own)
+            .field("one_device", &self.one_device)
             .field("this_device", &self.this_device)
             .field("peer_verified", &self.peer_verified)
             .field("stage", &self.stage)
@@ -1327,6 +1330,7 @@ fn spawn_guarded_flow(
                 flow: flow_id,
                 peer,
                 own,
+                one_device: false,
                 this_device,
                 peer_verified: false,
                 stage: VerifyStage::Cancelled {
@@ -1700,6 +1704,7 @@ impl Flow {
             flow: self.id,
             peer: self.peer.clone(),
             own: self.own,
+            one_device: matches!(self.target, Target::Device(_)),
             this_device: self.this_device,
             peer_verified: self.peer_verified,
             stage: stage.clone(),

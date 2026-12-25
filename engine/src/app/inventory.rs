@@ -764,6 +764,7 @@ pub(super) fn fixtures() -> Vec<Fixture> {
                     flow: 1,
                     peer: "phone".into(),
                     own: true,
+                    one_device: false,
                     this_device: true,
                     peer_verified: false,
                     stage: VerifyStage::Compare {
@@ -2579,6 +2580,7 @@ pub(super) fn extra_sweep_fixtures() -> Vec<Fixture> {
                     flow: 1,
                     peer: "phone".into(),
                     own: true,
+                    one_device: false,
                     this_device: false,
                     peer_verified: false,
                     stage: VerifyStage::Compare {
