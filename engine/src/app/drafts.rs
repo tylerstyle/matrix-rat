@@ -399,6 +399,16 @@ impl OfflineDrafts {
         }
     }
 
+    /// The store of `owner` is gone with its session: what was thought to be in it is to be
+    /// kept like what never got there.
+    fn store_is_gone(&mut self, owner: &str) {
+        if let Some(bucket) = self.by_owner.get_mut(owner) {
+            for (scope, draft) in std::mem::take(&mut bucket.resend_only) {
+                bucket.dirty.entry(scope).or_insert(draft);
+            }
+        }
+    }
+
     fn remove_scope_for(&mut self, owner: Option<&str>, scope: &Scope) {
         let Some(owner) = owner.filter(|s| !s.is_empty()) else {
             return;
@@ -1892,7 +1902,9 @@ impl App {
         self.stash_sent_drafts(true);
     }
 
-    fn stash_sent_drafts(&mut self, keep_empty: bool) {
+    /// `store_stays`: the next session has the store of this one. Otherwise an empty draft
+    /// has nothing to delete there.
+    fn stash_sent_drafts(&mut self, store_stays: bool) {
         if self.is_demo() || self.explicit_logout {
             return;
         }
@@ -1904,7 +1916,7 @@ impl App {
             .written_before_the_file(self.drafts.sent_by_us.keys());
         for (scope, sent_at) in std::mem::take(&mut self.drafts.sent_by_us) {
             if let Some(text) = self.drafts.stored.remove(&scope) {
-                if !keep_empty && text.is_empty() {
+                if !store_stays && text.is_empty() {
                     continue;
                 }
                 let draft = OfflineDraft {
@@ -1924,9 +1936,10 @@ impl App {
     /// Preserves unsaved open-composer text, recent `SaveDraft`s, drafts the store has
     /// refused, unacknowledged text sends, and a message begun in the "New chat" window in
     /// `offline_drafts` right before `reset_session()` runs for an involuntary session
-    /// interruption (`NeedReauth`, `NeedLogin`, `Blocked`). Never called on explicit user
-    /// logout.
-    pub(super) fn stash_for_session_reset(&mut self, keep_empty: bool) {
+    /// interruption (`NeedReauth`, `NeedLogin`, `Blocked`). Unless `store_stays`, the store
+    /// ends with the session (a login after it is a new device), and every draft the app was
+    /// told of is kept, whenever it was stored. Never called on explicit user logout.
+    pub(super) fn stash_for_session_reset(&mut self, store_stays: bool) {
         if self.is_demo() || self.explicit_logout || self.logged_out {
             return;
         }
@@ -1939,7 +1952,7 @@ impl App {
         // the store has refused elsewhere.
         let mut kept_as_written = HashSet::new();
         for (scope, text) in self.refused_drafts() {
-            if self.draft_scope().as_ref() != Some(&scope) && (keep_empty || !text.is_empty()) {
+            if self.draft_scope().as_ref() != Some(&scope) && (store_stays || !text.is_empty()) {
                 kept_as_written.insert(scope.clone());
                 self.record_offline(scope, text);
             }
@@ -1953,12 +1966,32 @@ impl App {
                 None if !self.drafts.told.contains(&scope) => text.is_empty(),
                 None => text.is_empty() && !self.drafts.touched,
             };
-            if !same_as_stored && (keep_empty || !text.is_empty()) {
+            if !same_as_stored && (store_stays || !text.is_empty()) {
                 kept_as_written.insert(scope.clone());
                 self.record_offline(scope, text);
+            } else if !same_as_stored {
+                // Emptied, and the store that had it is gone. So is what the file waits for.
+                self.drafts.stored.remove(&scope);
+                if self.offline_drafts.is_file_applied_for(&owner) {
+                    self.offline_drafts.no_wait_for(&scope);
+                }
             }
         }
-        self.stash_sent_drafts(keep_empty);
+        self.stash_sent_drafts(store_stays);
+        if !store_stays {
+            // The drafts it had are gone with it, but for those the app was told.
+            for (scope, text) in std::mem::take(&mut self.drafts.stored) {
+                if !text.is_empty() {
+                    let draft = OfflineDraft {
+                        text,
+                        below_stored: !self.drafts.told.contains(&scope),
+                    };
+                    self.offline_drafts
+                        .record_if_absent(Some(&owner), scope, draft);
+                }
+            }
+            self.offline_drafts.store_is_gone(&owner);
+        }
         // The messages and captions out, which no worker will answer now: their text goes
         // above what is kept of their conversation. What the store was last given holds
         // it already, first and whole (`Drafts::to_store`), and is not given it twice; a
@@ -2143,19 +2176,27 @@ impl App {
         let stored = match self.drafts.stored.get(scope) {
             // (Or what they wrote is gone again.)
             Some(stored) if !ours || first == Some(stored) => stored.clone(),
-            _ => String::new(),
+            Some(_) => String::new(),
+            // The store refused it since.
+            None => first.cloned().unwrap_or_default(),
         };
         if !open {
             if stored.is_empty() {
                 return stored;
             }
-            let Some(waiting) = self.waiting_text(scope) else {
-                return String::new();
+            let listed = self.rooms.iter().any(|room| room.id == scope.0);
+            let waiting = if listed {
+                self.waiting_text(scope)
+            } else {
+                // It waits for its room to be listed.
+                let owner = self.user_id.as_deref().unwrap_or_default();
+                let kept = self.offline_drafts.by_owner.get_mut(owner);
+                kept.and_then(|kept| kept.pending_restore.get_mut(scope))
             };
-            if *waiting != stored {
-                return String::new();
-            }
-            return std::mem::take(waiting);
+            return match waiting {
+                Some(waiting) if *waiting == stored => std::mem::take(waiting),
+                _ => String::new(),
+            };
         }
         if matches!(self.compose_mode, ComposeMode::Edit(_)) {
             return String::new();
@@ -2296,8 +2337,10 @@ impl App {
                 self.write_draft_of(scope, now);
             }
         }
-        if let Some(bucket) = self.offline_drafts.by_owner.get_mut(&user_id) {
-            bucket.pending_restore = remaining;
+        if !remaining.is_empty() {
+            // (Nothing else may be kept for the account by now.)
+            let bucket = self.offline_drafts.by_owner.entry(user_id.clone());
+            bucket.or_default().pending_restore.extend(remaining);
         }
         self.offline_drafts.prune_owner(&user_id);
     }
@@ -2360,6 +2403,7 @@ impl App {
                 if scope.0.is_empty() || self.offline_drafts.was_stored_before(&scope, &text) {
                     continue;
                 }
+                let first = self.offline_drafts.first_told.get(&scope).cloned();
                 // This run's own draft there is in the store by now, and is not written in
                 // plain text: it stays, and the file's goes below it.
                 let ours =
@@ -2367,7 +2411,10 @@ impl App {
                 match dirty.entry(scope) {
                     Entry::Occupied(mut written) => {
                         let written = written.get_mut();
-                        if !holds(&written.text, &text) {
+                        if !below_stored && first.as_ref() == Some(&written.text) {
+                            // (Nobody has touched it: see `take_untouched`.)
+                            written.text = text;
+                        } else if !holds(&written.text, &text) {
                             written.text = above(&text, &written.text);
                         }
                         written.below_stored &= below_stored;
