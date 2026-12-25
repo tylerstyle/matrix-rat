@@ -2205,11 +2205,8 @@ async fn read_body(
     Ok(bytes)
 }
 
-/// Streams `url` via `window.fetch` with an `AbortController` and `ReadableStream` reader
-/// so responses without `Content-Length` stop immediately at `limit`, no full-file JS
-/// buffer or `bytes.to_vec()` duplicate is allocated, and dropping/aborting the task
-/// (`CancelVideo`, timeout) aborts the underlying HTTP transfer right away. Given up
-/// after `idle` without progress.
+/// Reads the body of `url` into memory, as natively: never more than `limit` bytes, given
+/// up after `idle` without progress ([`open_get`], [`read_body`]).
 #[cfg(target_family = "wasm")]
 async fn bounded_get_idle(
     client: &Client,
@@ -2219,40 +2216,66 @@ async fn bounded_get_idle(
     size_hint: Option<u64>,
     idle: Duration,
 ) -> Result<Option<Vec<u8>>, Refused> {
-    use js_sys::{Function, Promise, Reflect, Uint8Array};
-    use wasm_bindgen::{JsCast, JsValue};
-    use wasm_bindgen_futures::JsFuture;
-
-    struct AbortOnDrop {
-        controller: web_sys::AbortController,
-        done: bool,
-    }
-    impl Drop for AbortOnDrop {
-        fn drop(&mut self) {
-            if !self.done {
-                self.controller.abort();
-            }
-        }
-    }
-
-    let cancel_reader = |reader: &JsValue| {
-        if let Ok(cancel) = Reflect::get(reader, &JsValue::from_str("cancel"))
-            && let Ok(func) = cancel.dyn_into::<Function>()
-            && let Ok(promise) = func.call0(reader)
-            && let Ok(promise) = promise.dyn_into::<Promise>()
-        {
-            wasm_bindgen_futures::spawn_local(async move {
-                let _ = JsFuture::from(promise).await;
-            });
-        }
+    let Some(answer) = open_get(client, url, authenticated, limit, idle).await? else {
+        return Ok(None);
     };
+    read_body(answer, limit, size_hint, idle).await.map(Some)
+}
+
+/// The browser's answer to a download, its body not read to its end yet. Dropped before
+/// that ([`Answer::all_came`]) it aborts the transfer right away: the task was given up
+/// (`CancelVideo`, a timeout) or the body refused.
+#[cfg(target_family = "wasm")]
+struct Answer {
+    response: web_sys::Response,
+    /// What the server says of the body's length.
+    length: Option<u64>,
+    transfer: AbortOnDrop,
+}
+
+#[cfg(target_family = "wasm")]
+impl Answer {
+    /// The body was read to its end: nothing is left to abort.
+    fn all_came(&mut self) {
+        self.transfer.done = true;
+    }
+}
+
+#[cfg(target_family = "wasm")]
+struct AbortOnDrop {
+    controller: web_sys::AbortController,
+    done: bool,
+}
+
+#[cfg(target_family = "wasm")]
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if !self.done {
+            self.controller.abort();
+        }
+    }
+}
+
+/// The answer to a download of `url` with `window.fetch`, its body not read yet: refused
+/// if it says it is longer than `limit`, `Ok(None)` if the server does not know the
+/// address (see [`bounded_get`]), given up after `idle` without an answer.
+#[cfg(target_family = "wasm")]
+async fn open_get(
+    client: &Client,
+    url: Url,
+    authenticated: bool,
+    limit: u64,
+    idle: Duration,
+) -> Result<Option<Answer>, Refused> {
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen_futures::JsFuture;
 
     let window = web_sys::window().ok_or(Refused::Failed)?;
     let mut refreshed = false;
-    let (response, mut guard) = loop {
+    let (response, transfer) = loop {
         let controller = web_sys::AbortController::new().map_err(|_| Refused::Failed)?;
         let signal = controller.signal();
-        let guard = AbortOnDrop {
+        let transfer = AbortOnDrop {
             controller,
             done: false,
         };
@@ -2271,7 +2294,7 @@ async fn bounded_get_idle(
         }
         let request = web_sys::Request::new_with_str_and_init(url.as_str(), &init)
             .map_err(|_| Refused::Failed)?;
-        // The guard aborts the request if it stalls here.
+        // Dropping `transfer` aborts the request if it stalls here.
         let raw = rt::timeout(idle, JsFuture::from(window.fetch_with_request(&request)))
             .await
             .map_err(|_| stalled())?
@@ -2291,7 +2314,7 @@ async fn bounded_get_idle(
             refreshed = true;
             continue;
         }
-        break (response, guard);
+        break (response, transfer);
     };
 
     let status = response.status();
@@ -2302,18 +2325,138 @@ async fn bounded_get_idle(
         tracing::debug!(status, "media download refused");
         return Err(Refused::Failed);
     }
-    let content_length = response
+    let length = response
         .headers()
         .get("content-length")
         .ok()
         .flatten()
         .and_then(|value| value.trim().parse::<u64>().ok());
-    if let Some(length) = content_length.filter(|length| *length > limit) {
+    if let Some(length) = length.filter(|length| *length > limit) {
         return Err(Refused::TooLarge(Some(length)));
     }
+    Ok(Some(Answer {
+        response,
+        length,
+        transfer,
+    }))
+}
 
+/// The body of an [`Answer`] as the browser gives it out.
+#[cfg(target_family = "wasm")]
+enum Body {
+    /// There is none.
+    Empty,
+    /// Its pieces, as they come.
+    Stream(BodyStream),
+    /// A `Response` without a `ReadableStream` reader: only the whole at once.
+    Whole,
+}
+
+#[cfg(target_family = "wasm")]
+impl Body {
+    fn of(response: &web_sys::Response) -> Self {
+        use js_sys::{Function, Reflect};
+        use wasm_bindgen::{JsCast, JsValue};
+
+        let body = Reflect::get(response, &JsValue::from_str("body")).unwrap_or(JsValue::NULL);
+        if body.is_null() || body.is_undefined() {
+            return Self::Empty;
+        }
+        let function = |of: &JsValue, name: &str| {
+            Reflect::get(of, &JsValue::from_str(name))
+                .ok()
+                .and_then(|value| value.dyn_into::<Function>().ok())
+        };
+        function(&body, "getReader")
+            .and_then(|get_reader| get_reader.call0(&body).ok())
+            .and_then(|reader| {
+                let read = function(&reader, "read")?;
+                Some(Self::Stream(BodyStream { reader, read }))
+            })
+            .unwrap_or(Self::Whole)
+    }
+}
+
+/// The reader of a body's `ReadableStream`.
+#[cfg(target_family = "wasm")]
+struct BodyStream {
+    reader: wasm_bindgen::JsValue,
+    read: js_sys::Function,
+}
+
+#[cfg(target_family = "wasm")]
+impl BodyStream {
+    /// The next piece, `None` after the last one. One that does not come by `deadline`
+    /// ends the stream: the download stalled.
+    async fn next(
+        &self,
+        deadline: crate::time::Instant,
+    ) -> Result<Option<js_sys::Uint8Array>, Refused> {
+        use js_sys::{Promise, Reflect};
+        use wasm_bindgen::{JsCast, JsValue};
+        use wasm_bindgen_futures::JsFuture;
+
+        loop {
+            let promise: Promise = self
+                .read
+                .call0(&self.reader)
+                .map_err(|_| Refused::Failed)?
+                .dyn_into()
+                .map_err(|_| Refused::Failed)?;
+            let step = match rt::timeout_at(deadline, JsFuture::from(promise)).await {
+                Ok(step) => step.map_err(|_| {
+                    tracing::debug!("could not read media stream");
+                    Refused::Failed
+                })?,
+                Err(_) => {
+                    self.cancel();
+                    return Err(stalled());
+                }
+            };
+            let done = Reflect::get(&step, &JsValue::from_str("done"))
+                .ok()
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if done {
+                return Ok(None);
+            }
+            let value = Reflect::get(&step, &JsValue::from_str("value")).unwrap_or(JsValue::NULL);
+            if !value.is_null() && !value.is_undefined() {
+                return value.dyn_into().map(Some).map_err(|_| Refused::Failed);
+            }
+        }
+    }
+
+    /// Tells the browser that the rest is not wanted.
+    fn cancel(&self) {
+        use js_sys::{Function, Promise, Reflect};
+        use wasm_bindgen::{JsCast, JsValue};
+        use wasm_bindgen_futures::JsFuture;
+
+        if let Ok(cancel) = Reflect::get(&self.reader, &JsValue::from_str("cancel"))
+            && let Ok(func) = cancel.dyn_into::<Function>()
+            && let Ok(promise) = func.call0(&self.reader)
+            && let Ok(promise) = promise.dyn_into::<Promise>()
+        {
+            wasm_bindgen_futures::spawn_local(async move {
+                let _ = JsFuture::from(promise).await;
+            });
+        }
+    }
+}
+
+/// The body of `answer`, read piece by piece, so that one without `Content-Length` stops
+/// at `limit` and no second copy of the whole is made in JavaScript; dropped as soon as it
+/// passes `limit`, or when it made no progress for `idle`.
+#[cfg(target_family = "wasm")]
+async fn read_body(
+    mut answer: Answer,
+    limit: u64,
+    size_hint: Option<u64>,
+    idle: Duration,
+) -> Result<Vec<u8>, Refused> {
     let mut out = Vec::new();
-    if let Some(length) = content_length.and_then(|n| usize::try_from(n).ok()) {
+    if let Some(length) = answer.length.and_then(|n| usize::try_from(n).ok()) {
         if out.try_reserve_exact(length).is_err() {
             tracing::debug!("could not allocate media buffer");
             return Err(Refused::Failed);
@@ -2327,88 +2470,54 @@ async fn bounded_get_idle(
         let _ = out.try_reserve_exact(hint);
     }
 
-    let body = Reflect::get(&response, &JsValue::from_str("body")).unwrap_or(JsValue::NULL);
-    if body.is_null() || body.is_undefined() {
-        guard.done = true;
-        return Ok(Some(out));
-    }
-
-    let reader = Reflect::get(&body, &JsValue::from_str("getReader"))
-        .ok()
-        .and_then(|v| v.dyn_into::<Function>().ok())
-        .and_then(|get_reader| get_reader.call0(&body).ok());
-    if let Some(reader) = reader
-        && let Some(read_fn) = Reflect::get(&reader, &JsValue::from_str("read"))
-            .ok()
-            .and_then(|v| v.dyn_into::<Function>().ok())
-    {
-        let mut progress = Progress::new(idle);
-        loop {
-            let promise: Promise = read_fn
-                .call0(&reader)
-                .map_err(|_| Refused::Failed)?
-                .dyn_into()
-                .map_err(|_| Refused::Failed)?;
-            // A stream that stalls (or only sends empty pieces) is cancelled, and the
-            // guard aborts the request.
-            let step = match rt::timeout_at(progress.deadline(), JsFuture::from(promise)).await {
-                Ok(step) => step.map_err(|_| {
-                    tracing::debug!("could not read media stream");
-                    Refused::Failed
-                })?,
-                Err(_) => {
-                    cancel_reader(&reader);
-                    return Err(stalled());
+    match Body::of(&answer.response) {
+        Body::Empty => {}
+        Body::Stream(stream) => {
+            let mut progress = Progress::new(idle);
+            // A stream that stalls (or only sends empty pieces) is cancelled, and dropping
+            // `answer` aborts the request.
+            while let Some(chunk) = stream.next(progress.deadline()).await? {
+                let len = chunk.byte_length() as usize;
+                progress.came(len, crate::time::Instant::now());
+                if len > 0 {
+                    if let Err(refused) = grow_bounded(&mut out, len, limit) {
+                        stream.cancel();
+                        return Err(refused);
+                    }
+                    let start = out.len();
+                    out.resize(start + len, 0);
+                    chunk.copy_to(&mut out[start..]);
                 }
-            };
-            let done = Reflect::get(&step, &JsValue::from_str("done"))
-                .ok()
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            if done {
-                break;
-            }
-            let value = Reflect::get(&step, &JsValue::from_str("value")).unwrap_or(JsValue::NULL);
-            if value.is_null() || value.is_undefined() {
-                continue;
-            }
-            let chunk: Uint8Array = value.dyn_into().map_err(|_| Refused::Failed)?;
-            let len = chunk.byte_length() as usize;
-            progress.came(len, crate::time::Instant::now());
-            if len > 0 {
-                if let Err(refused) = grow_bounded(&mut out, len, limit) {
-                    cancel_reader(&reader);
-                    return Err(refused);
-                }
-                let start = out.len();
-                out.resize(start + len, 0);
-                chunk.copy_to(&mut out[start..]);
             }
         }
-        guard.done = true;
-        return Ok(Some(out));
+        Body::Whole => {
+            let view = whole_body(&answer.response).await?;
+            let len = view.byte_length() as usize;
+            if len as u64 > limit {
+                return Err(Refused::TooLarge(None));
+            }
+            if out.try_reserve_exact(len).is_err() {
+                tracing::debug!("could not allocate media buffer");
+                return Err(Refused::Failed);
+            }
+            out.resize(len, 0);
+            view.copy_to(&mut out);
+        }
     }
+    answer.all_came();
+    Ok(out)
+}
 
-    // Fallback when a Response implementation exposes no ReadableStream reader. Its
-    // progress cannot be seen: the whole body within one idle bound.
+/// The body of a `Response` that exposes no `ReadableStream` reader. Its progress cannot
+/// be seen: the whole body within one idle bound.
+#[cfg(target_family = "wasm")]
+async fn whole_body(response: &web_sys::Response) -> Result<js_sys::Uint8Array, Refused> {
     let promise = response.array_buffer().map_err(|_| Refused::Failed)?;
-    let ab = rt::timeout(IDLE, JsFuture::from(promise))
+    let buffer = rt::timeout(IDLE, wasm_bindgen_futures::JsFuture::from(promise))
         .await
         .map_err(|_| stalled())?
         .map_err(|_| Refused::Failed)?;
-    let view = Uint8Array::new(&ab);
-    let len = view.byte_length() as usize;
-    if len as u64 > limit {
-        return Err(Refused::TooLarge(None));
-    }
-    if out.try_reserve_exact(len).is_err() {
-        tracing::debug!("could not allocate media buffer");
-        return Err(Refused::Failed);
-    }
-    out.resize(len, 0);
-    view.copy_to(&mut out);
-    guard.done = true;
-    Ok(Some(out))
+    Ok(js_sys::Uint8Array::new(&buffer))
 }
 
 /// The address of a file or its thumbnail on the homeserver.
