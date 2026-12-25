@@ -353,9 +353,80 @@ pub fn verify_reauth_identity(
     ReauthDecision::KeepStore
 }
 
+/// Rejects obvious typos in a typed homeserver address before hitting the network,
+/// without echoing the address itself.
+pub(crate) fn homeserver_syntax_error(raw: &str) -> Option<&'static str> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.chars().any(char::is_whitespace) {
+        return Some("That does not look like a homeserver address (remove spaces).");
+    }
+    if s.contains(":/") {
+        let has_http = s
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+            || s.get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("http://"));
+        if !has_http {
+            return Some(
+                "That does not look like a homeserver address (check http:// or https://).",
+            );
+        }
+        let Ok(url) = url::Url::parse(s) else {
+            return Some("That does not look like a homeserver address.");
+        };
+        if url.host_str().is_none_or(str::is_empty) {
+            return Some("That does not look like a homeserver address.");
+        }
+        return None;
+    }
+    if matrix_sdk::sanitize_server_name(s).is_err() {
+        return Some("That does not look like a homeserver address (for example, matrix.org).");
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn homeserver_syntax_error_catches_typos_and_accepts_valid_addresses() {
+        for bad in [
+            "htp:/",
+            "htp://example.org",
+            "https:/example.org",
+            "http:/example.org",
+            "ftp://example.org",
+            "https://",
+            "bad host",
+            "foo:bar",
+            "htp:",
+            "example.org/path",
+        ] {
+            assert!(
+                homeserver_syntax_error(bad).is_some(),
+                "expected syntax error for {bad:?}"
+            );
+        }
+        for ok in [
+            "",
+            "matrix.org",
+            "matrix.org/",
+            "example.org:8448",
+            "example.org:8448/",
+            "localhost:6167",
+            "127.0.0.1:6167",
+            "[::1]:8448",
+            "https://example.org",
+            "http://127.0.0.1:6167",
+            "HTTPS://example.org",
+        ] {
+            assert_eq!(homeserver_syntax_error(ok), None, "{ok:?}");
+        }
+    }
 
     /// The access token goes there from then on: never to an address where anybody on the
     /// way could read it. Such an answer does not cost the user the login.

@@ -250,7 +250,7 @@ impl Known {
 
 #[rustfmt::skip]
 const KNOWN: &[Known] = &{
-    use Rule::{FocusShown, InsideTheWindow, OnTheScreen, QuestionShown};
+    use Rule::{FocusShown, InsideTheWindow, OnTheScreen};
     [
         // What has the focus has no room in narrow windows.
         Known::new(FocusShown, "Settings", "the field ", (32, 0), "0e009a000a5d2b"),
@@ -263,9 +263,6 @@ const KNOWN: &[Known] = &{
         Known::new(FocusShown, "RoomInfo EncryptConfirm", "Do(Manage(SettingSlot(", (36, 0), "18004600000000"),
         Known::new(FocusShown, "RoomInfo Picture", "Do(Manage(SettingSlot(", (28, 0), "6000be00050000"),
         Known::new(FocusShown, "RoomInfo Permissions", "Do(Manage(SettingSlot(", (28, 0), "5900b200000000"),
-        // The end of a question is cut that has one line and is wider than the window.
-        Known::new(QuestionShown, "Keywords", "Del again removes", (35, 0), "4b000a00"),
-        Known::new(QuestionShown, "RoomInfo Addresses", "Del or click again", (36, 0), "62000a00"),
         // The label in front of a field reaches past the window it is in.
         Known::new(OnTheScreen, "Settings", "InputLabel(", (30, 0), "0e0022000ac803"),
         Known::new(InsideTheWindow, "Settings", "InputLabel(", (30, 0), "0e0016000a7200"),

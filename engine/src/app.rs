@@ -6646,10 +6646,10 @@ impl App {
             return;
         }
         if !connected {
-            form.error = Some(offline_reason.to_owned());
+            form.set_attempt_error(offline_reason.to_owned());
             return;
         }
-        form.error = None;
+        form.clear_error();
         form.browser_url = None;
         form.logout_offered = false;
         // In the browser the page itself goes to the account service.
@@ -6698,14 +6698,14 @@ impl App {
             return;
         }
         if !connected {
-            form.error = Some(offline_reason.to_owned());
+            form.set_attempt_error(offline_reason.to_owned());
             return;
         }
         if !form.ask_logout() {
             return;
         }
         form.logout_offered = false;
-        form.error = None;
+        form.clear_error();
         form.busy = Some("Logging out…".to_owned());
         self.send_matrix(MatrixCmd::Logout);
         // At once: a quit before the worker is done must not leave them.
@@ -6724,10 +6724,10 @@ impl App {
             return;
         }
         if !connected {
-            form.error = Some(offline_reason.to_owned());
+            form.set_attempt_error(offline_reason.to_owned());
             return;
         }
-        form.error = None;
+        form.clear_error();
         form.busy = Some(LoginForm::TRYING_AGAIN.to_owned());
         self.send_matrix(MatrixCmd::RetryRestore);
     }
@@ -7006,8 +7006,10 @@ impl App {
                         }
                     },
                     _ => {
-                        if let Some(field) = form.field_mut() {
-                            field.handle_key(code, mods, EditKeys::FULL);
+                        if let Some(field) = form.field_mut()
+                            && field.handle_key(code, mods, EditKeys::FULL).changed()
+                        {
+                            form.clear_attempt_error();
                         }
                     }
                 }
@@ -7142,9 +7144,23 @@ impl App {
                     KeyCode::F(2) => self.close_modal(),
                     KeyCode::Up | KeyCode::BackTab => menu.step(-1),
                     KeyCode::Down | KeyCode::Tab => menu.step(1),
-                    KeyCode::Left => self.change_setting(setting, -1),
-                    KeyCode::Right => self.change_setting(setting, 1),
-                    KeyCode::Enter | KeyCode::Char(' ') => self.change_setting(setting, 0),
+                    KeyCode::Left | KeyCode::Right | KeyCode::Enter | KeyCode::Char(' ')
+                        if !menu.selected_visible =>
+                    {
+                        menu.reveal = true;
+                    }
+                    KeyCode::Left => {
+                        menu.reveal = true;
+                        self.change_setting(setting, -1);
+                    }
+                    KeyCode::Right => {
+                        menu.reveal = true;
+                        self.change_setting(setting, 1);
+                    }
+                    KeyCode::Enter | KeyCode::Char(' ') => {
+                        menu.reveal = true;
+                        self.change_setting(setting, 0);
+                    }
                     _ => {}
                 }
             }
@@ -7273,7 +7289,7 @@ impl App {
                 if let Some(Modal::Login(form)) = &mut self.modal {
                     form.leave_code();
                     form.browser_url = None;
-                    form.error = Some(error);
+                    form.set_attempt_error(error);
                 }
             }
             MatrixEvent::LoginTooLateToStop => {
@@ -8874,8 +8890,9 @@ impl App {
                     }
                 } else if form.busy.is_none()
                     && let Some(field) = form.field_mut()
+                    && field.paste(first_line).changed()
                 {
-                    field.paste(first_line);
+                    form.clear_attempt_error();
                 }
                 return;
             }
@@ -9425,10 +9442,10 @@ impl App {
                 Some(Modal::Collect(_)) => self.scroll_collect(delta),
                 Some(Modal::Gallery(_)) => self.scroll_gallery(delta),
                 Some(Modal::Toast(popup)) => popup.scroll_by(delta),
-                // Row by row: the list follows the selected row. Not while a
-                // value is being typed.
+                // Visual lines, clamped at top and bottom without wrapping around.
+                // Not while a value is being typed.
                 Some(Modal::Settings(menu)) if menu.editing.is_none() => {
-                    menu.step(delta.signum());
+                    menu.scroll_by(delta);
                 }
                 _ => {}
             }
@@ -17653,6 +17670,235 @@ mod tests {
             for private in PRIVATE {
                 assert!(!text.contains(private), "{private} in {text}");
             }
+        }
+    }
+
+    #[test]
+    fn login_typing_and_pasting_clear_error() {
+        let mut app = App::demo();
+        let mut form = LoginForm::new(None);
+        form.set_attempt_error("Could not find or reach that homeserver.".to_owned());
+        app.modal = Some(Modal::Login(form));
+        app.on_event(key(KeyCode::Char('m')));
+        assert!(
+            matches!(&app.modal, Some(Modal::Login(form)) if form.error.is_none()),
+            "typing did not clear login attempt error"
+        );
+        app.on_matrix(MatrixEvent::LoginFailed(
+            "Could not find or reach that homeserver.".to_owned(),
+        ));
+        app.on_event(InputEvent::Paste("matrix.org".to_owned()));
+        assert!(
+            matches!(&app.modal, Some(Modal::Login(form)) if form.error.is_none()),
+            "pasting did not clear login attempt error"
+        );
+
+        // NeedLogin and blocked errors remain visible when typing or pasting.
+        for form in [
+            LoginForm::new(Some("Session ended.".to_owned())),
+            LoginForm::blocked(crate::matrix::Hold::Keyring, "Keyring locked.".to_owned()),
+        ] {
+            let expected = form.error.clone();
+            app.modal = Some(Modal::Login(form));
+            app.on_event(key(KeyCode::Char('x')));
+            assert!(
+                matches!(&app.modal, Some(Modal::Login(f)) if f.error == expected),
+                "typing cleared non-attempt login error {expected:?}"
+            );
+            app.on_event(InputEvent::Paste("example.org".to_owned()));
+            assert!(
+                matches!(&app.modal, Some(Modal::Login(f)) if f.error == expected),
+                "pasting cleared non-attempt login error {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn settings_enter_while_selected_offscreen_only_reveals_it() {
+        let mut app = App::demo();
+        app.set_platform(crate::platform::Platform::Browser);
+        app.set_key_bar(true);
+        app.modal = Some(Modal::Settings(SettingsMenu::for_platform(
+            false,
+            crate::platform::Platform::Browser,
+        )));
+        let mut terminal = Terminal::new(TestBackend::new(41, 23)).unwrap();
+        let initial_theme = app.theme.name.clone();
+        redraw(&mut app, &mut terminal);
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Settings(menu)) if menu.current() == Setting::Theme && menu.selected_visible
+        ));
+
+        // Swipe down so Theme scrolls out of view; Enter only reveals it without changing it.
+        app.on_event(InputEvent::Scroll {
+            column: 20,
+            row: 10,
+            lines: 20,
+        });
+        redraw(&mut app, &mut terminal);
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Settings(menu)) if !menu.selected_visible
+        ));
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(app.theme.name, initial_theme);
+        redraw(&mut app, &mut terminal);
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Settings(menu)) if menu.selected_visible
+        ));
+
+        // Same for Right: first press reveals, second press changes.
+        app.on_event(InputEvent::Scroll {
+            column: 20,
+            row: 10,
+            lines: 20,
+        });
+        redraw(&mut app, &mut terminal);
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Settings(menu)) if !menu.selected_visible
+        ));
+        app.on_event(key(KeyCode::Right));
+        assert_eq!(app.theme.name, initial_theme);
+        redraw(&mut app, &mut terminal);
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Settings(menu)) if menu.selected_visible
+        ));
+        app.on_event(key(KeyCode::Right));
+        assert_ne!(app.theme.name, initial_theme);
+
+        // Log out offscreen: first Enter only reveals it, second arms confirm_logout, third logs out.
+        let (handle, mut rx) = MatrixHandle::for_test();
+        let mut app = App::new(&Config::default(), PathBuf::new(), Some(handle));
+        app.set_platform(crate::platform::Platform::Browser);
+        app.set_key_bar(true);
+        app.modal = Some(Modal::Settings(SettingsMenu::select_on(
+            Setting::Logout,
+            false,
+            crate::platform::Platform::Browser,
+        )));
+        redraw(&mut app, &mut terminal);
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Settings(menu)) if menu.current() == Setting::Logout && menu.selected_visible
+        ));
+        app.on_event(InputEvent::Scroll {
+            column: 20,
+            row: 10,
+            lines: -200,
+        });
+        redraw(&mut app, &mut terminal);
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Settings(menu)) if !menu.selected_visible
+        ));
+        app.on_event(key(KeyCode::Enter));
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Settings(menu)) if !menu.confirm_logout
+        ));
+        assert!(rx.try_recv().is_err());
+        redraw(&mut app, &mut terminal);
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Settings(menu)) if menu.selected_visible && !menu.confirm_logout
+        ));
+        app.on_event(key(KeyCode::Enter));
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Settings(menu)) if menu.confirm_logout
+        ));
+        let mut sent_logout = false;
+        while let Ok(cmd) = rx.try_recv() {
+            if matches!(cmd, MatrixCmd::Logout) {
+                sent_logout = true;
+            }
+        }
+        assert!(
+            !sent_logout,
+            "first visible Enter must only arm confirm_logout"
+        );
+        redraw(&mut app, &mut terminal);
+        app.on_event(key(KeyCode::Enter));
+        while let Ok(cmd) = rx.try_recv() {
+            if matches!(cmd, MatrixCmd::Logout) {
+                sent_logout = true;
+            }
+        }
+        assert!(sent_logout, "second visible Enter did not send Logout");
+    }
+
+    #[test]
+    fn settings_swipe_scrolls_by_visual_row_without_wrapping() {
+        let mut app = App::demo();
+        app.set_platform(crate::platform::Platform::Browser);
+        app.set_key_bar(true);
+        app.modal = Some(Modal::Settings(SettingsMenu::for_platform(
+            false,
+            crate::platform::Platform::Browser,
+        )));
+        let mut terminal = Terminal::new(TestBackend::new(41, 23)).unwrap();
+        let draw_text = |app: &mut App, terminal: &mut Terminal<TestBackend>| {
+            redraw(app, terminal);
+            let buf = terminal.backend().buffer();
+            (0..23)
+                .map(|y| (0..41).map(|x| buf[(x, y)].symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let initial = draw_text(&mut app, &mut terminal);
+        assert!(initial.contains("Theme"), "{initial}");
+
+        app.on_event(InputEvent::Scroll {
+            column: 20,
+            row: 10,
+            lines: 1,
+        });
+        let _ = draw_text(&mut app, &mut terminal);
+        match &app.modal {
+            Some(Modal::Settings(menu)) => assert_eq!(menu.scroll, 1),
+            other => panic!("expected settings modal: {other:?}"),
+        }
+
+        // Swiping far down clamps at the bottom and never wraps back to Theme.
+        app.on_event(InputEvent::Scroll {
+            column: 20,
+            row: 10,
+            lines: 200,
+        });
+        let bottom = draw_text(&mut app, &mut terminal);
+        assert!(bottom.contains("Log out"), "{bottom}");
+        assert!(!bottom.contains("Appearance"), "{bottom}");
+
+        // Pressing Down reveals the selected setting again.
+        app.on_event(key(KeyCode::Down));
+        let after_down = draw_text(&mut app, &mut terminal);
+        let selected_label = match &app.modal {
+            Some(Modal::Settings(menu)) => {
+                assert!(
+                    menu.scroll < 10,
+                    "expected scroll near top, got {}",
+                    menu.scroll
+                );
+                menu.current().label()
+            }
+            other => panic!("expected settings modal: {other:?}"),
+        };
+        assert!(after_down.contains(selected_label), "{after_down}");
+
+        // Swiping far up clamps cleanly at 0.
+        app.on_event(InputEvent::Scroll {
+            column: 20,
+            row: 10,
+            lines: -200,
+        });
+        let _ = draw_text(&mut app, &mut terminal);
+        match &app.modal {
+            Some(Modal::Settings(menu)) => assert_eq!(menu.scroll, 0),
+            other => panic!("expected settings modal: {other:?}"),
         }
     }
 

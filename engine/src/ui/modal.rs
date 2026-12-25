@@ -931,9 +931,25 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
     } else {
         inner.height.saturating_sub(hint_lines) as usize
     };
-    let mut scroll = (selected_last + 1)
-        .saturating_sub(visible)
-        .min(selected_first);
+    let max_scroll = lines.len().saturating_sub(visible);
+    let mut scroll = if fits {
+        menu.scroll = 0;
+        menu.reveal = false;
+        0
+    } else {
+        if menu.reveal || menu.editing.is_some() {
+            menu.reveal = false;
+            if selected_first < menu.scroll {
+                menu.scroll = selected_first;
+            } else if selected_last >= menu.scroll + visible {
+                menu.scroll = (selected_last + 1)
+                    .saturating_sub(visible)
+                    .min(selected_first);
+            }
+        }
+        menu.scroll = menu.scroll.min(max_scroll);
+        menu.scroll
+    };
     // Where asking takes more, or the hint of the row before took less, the rows stay as
     // they were, and the words stand over some of them.
     let mut blank = 0;
@@ -942,6 +958,7 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
         && let Some(stay) = Drawn::stay(menu.drawn, inner, Some(selected_first))
     {
         scroll = stay.first;
+        menu.scroll = scroll;
         blank = stay.blank;
         visible = last.rows;
     }
@@ -956,6 +973,9 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
         drawn.asked = drawn.row_of(selected_first);
     }
     let visible = visible.saturating_sub(usize::from(blank));
+    menu.selected_visible = visible > 0
+        && selected_first >= scroll
+        && (selected_last < scroll + visible || selected_first == scroll);
     let listed = blank + visible.min(lines.len().saturating_sub(scroll)) as u16;
     // (Pressed at the lower edge, the row may have its label in sight and not the lines
     // below it.)
