@@ -8,6 +8,8 @@ cd "$(dirname "$0")/.."
 # the lock, and nothing here noticed). First: cargo deny, trunk and every cargo command
 # without --locked would write the missing lines and hide it.
 cargo metadata --locked --format-version 1 >/dev/null
+# fuzz/ has its own workspace and Cargo.lock, so check it here too before a release's fuzzing hits it.
+cargo metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 >/dev/null
 # Every crate of the workspace (Cargo.toml): the app, its engine and the browser's shell
 # (natively, the web crate's pure modules and their tests).
 cargo fmt --all --check
