@@ -2751,6 +2751,13 @@ async fn the_members_of_a_room_are_looked_at_once() {
     let mut people = Identities::new(pair.client.clone(), tx);
     assert_eq!(people.still_to_look_at(&chat).await, 0, "not verified");
     pair.knows_our_own().await;
+    // Its signature of our own identity goes to the server and comes back from there: later
+    // than this device looks at anybody, everybody would count anew once more.
+    let began = std::time::Instant::now();
+    while !people.own_is_signed_by(&chat, "OURS").await {
+        assert!(began.elapsed() < Duration::from_secs(20), "not signed");
+        pair.round().await;
+    }
     let everybody = people.still_to_look_at(&chat).await;
     assert!(everybody > 0);
 
