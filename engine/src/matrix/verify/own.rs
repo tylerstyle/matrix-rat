@@ -1958,8 +1958,7 @@ struct Folder(std::path::PathBuf);
 
 impl Folder {
     fn new(name: &str) -> Self {
-        let name = format!("matrix-rat-test-{name}-{}", std::process::id());
-        let path = std::env::temp_dir().join(name);
+        let path = crate::matrix::test_folder(&format!("test-{name}"));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
         Self(path)
@@ -1970,6 +1969,14 @@ impl Drop for Folder {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// A round of a loop does not open its stores where those of the round before may still be
+/// closing.
+#[test]
+fn a_folder_is_never_the_one_of_the_round_before() {
+    let before = Folder::new("round").0.clone();
+    assert_ne!(Folder::new("round").0, before);
 }
 
 /// A client whose stores are in `dir`: the next one there goes on with what this one had.

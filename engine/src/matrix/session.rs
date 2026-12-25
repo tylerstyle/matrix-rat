@@ -571,7 +571,7 @@ async fn open_client(opening: Opening<'_>) -> Result<(Client, CryptoHandle)> {
 #[cfg(test)]
 pub(super) async fn test_profile(homeserver: &str, tag: &str) -> (Paths, Client, CryptoHandle) {
     use matrix_sdk::authentication::matrix::MatrixSession;
-    let root = std::env::temp_dir().join(format!("matrix-rat-{tag}-{}", std::process::id()));
+    let root = super::test_folder(tag);
     let _ = std::fs::remove_dir_all(&root);
     let paths = Paths {
         config_dir: root.join("config"),
@@ -2948,8 +2948,7 @@ mod tests {
     }
 
     pub(super) fn temp_paths(tag: &str) -> Paths {
-        let root =
-            std::env::temp_dir().join(format!("matrix-rat-sess-{tag}-{}", std::process::id()));
+        let root = crate::matrix::test_folder(&format!("sess-{tag}"));
         let _ = std::fs::remove_dir_all(&root);
         let paths = Paths {
             config_dir: root.join("config"),

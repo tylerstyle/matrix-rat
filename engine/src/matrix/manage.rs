@@ -6051,8 +6051,7 @@ pub(super) mod tests {
             username: &str,
             password: &str,
         ) -> Self {
-            let root =
-                std::env::temp_dir().join(format!("matrix-rat-srv-{tag}-{}", std::process::id()));
+            let root = crate::matrix::test_folder(&format!("srv-{tag}"));
             let _ = std::fs::remove_dir_all(&root);
             let paths = Paths {
                 config_dir: root.join("config"),

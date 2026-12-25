@@ -2029,8 +2029,7 @@ mod tests {
 
         /// A profile in a temp folder.
         pub(super) fn profile(tag: &str) -> (PathBuf, Paths) {
-            let root =
-                std::env::temp_dir().join(format!("matrix-rat-{tag}-{}", std::process::id()));
+            let root = crate::matrix::test_folder(tag);
             let _ = std::fs::remove_dir_all(&root);
             let paths = Paths {
                 config_dir: root.join("config"),

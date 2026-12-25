@@ -216,6 +216,17 @@ const SYNC_STOP_AGAIN: Duration = Duration::from_millis(50);
 /// or twice the `retry_after` of a 429 (20 minutes for 600 s): a stall caps that wait.
 pub const SYNC_STALL: Duration = Duration::from_secs(90);
 
+/// The path of a folder for a test, with `name` in it: another one with each call. A store
+/// that was let go of closes its files a moment later, and one that is opened in the same
+/// folder meanwhile reads what the other is just writing (a round of a loop after another).
+#[cfg(test)]
+pub(crate) fn test_folder(name: &str) -> std::path::PathBuf {
+    static NUMBER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let number = NUMBER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = format!("matrix-rat-{name}-{}-{number}", std::process::id());
+    std::env::temp_dir().join(name)
+}
+
 fn should_restart_running_sync(since_last_response: Duration, stale: Duration) -> bool {
     since_last_response >= stale
 }
