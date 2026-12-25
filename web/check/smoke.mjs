@@ -15561,7 +15561,7 @@ if (sessionUrl && part("download-memory")) {
       const url = typeof input === "string" ? input : (input && input.url) || "";
       const signal = (init && init.signal) || (input && typeof input === "object" && input.signal) || null;
       if (/\\/media\\/(?:v3\\/)?download\\//.test(url)) {
-        const one = { aborted: false };
+        const one = { aborted: !!signal && signal.aborted };
         log.fetches.push(one);
         if (signal) signal.addEventListener("abort", () => { one.aborted = true; }, { once: true });
       }
@@ -15596,6 +15596,8 @@ if (sessionUrl && part("download-memory")) {
   let taker = null;
   const genPage = await Page.open("dm-gen", "about:blank", 640, 480, "dark");
   const page = await Page.open("download-memory", null, 1280, 900, "dark");
+  const throttle = (bytes) => page.cmd("Network.emulateNetworkConditions",
+    { offline: false, latency: 0, downloadThroughput: bytes, uploadThroughput: -1 });
   try {
     const clipB64 = await genPage.eval(`(async () => {
       const c = document.createElement("canvas");
@@ -15843,16 +15845,14 @@ if (sessionUrl && part("download-memory")) {
     if (opened) {
       // One bit is wrong, in the last piece.
       const before = await state();
-      let downloaded = false;
-      finished(8000).then((d) => { downloaded = !!d; });
       const asked = await askToSave(names.wrong);
       const said = asked && (await page.waitText("Could not save: the download failed", 30000));
       await sleep(1500);
       const after = await state();
+      const downloaded = !!downloadsDir && savedHash(names.wrong) !== null;
       ok("download-memory: a file whose check sum does not fit is not put together, gets no address, and says so",
         said && after.pieces > before.pieces && after.wholes.length === before.wholes.length &&
-          after.urls.filter((u) => u.size >= 1e6).length === before.urls.filter((u) => u.size >= 1e6).length &&
-          !downloaded,
+          !after.urls.slice(before.urls.length).some((u) => u.size >= 1e6) && !downloaded,
         JSON.stringify({ asked, said, pieces: after.pieces - before.pieces,
           wholes: after.wholes.slice(before.wholes.length), downloaded }));
 
@@ -15863,7 +15863,7 @@ if (sessionUrl && part("download-memory")) {
       ok("download-memory: nor is a video, and the player says it could not be decrypted",
         failed.met && failed.message.includes("Could not download or decrypt this video") &&
           afterClip.pieces > beforeClip.pieces && afterClip.wholes.length === beforeClip.wholes.length &&
-          !afterClip.urls.slice(beforeClip.urls.length).some((u) => u.type.startsWith("video/")),
+          !afterClip.urls.slice(beforeClip.urls.length).some((u) => u.size >= 1e6 || u.type.startsWith("video/")),
         JSON.stringify({ message: failed.message, pieces: afterClip.pieces - beforeClip.pieces,
           wholes: afterClip.wholes.slice(beforeClip.wholes.length) }));
       await closeVideo();
@@ -15900,16 +15900,19 @@ if (sessionUrl && part("download-memory")) {
       info(`download-memory: the page's Blobs before the slow video: ${mb(await living())}`);
 
       // Halfway through a slow video.
-      const throttle = (bytes) => page.cmd("Network.emulateNetworkConditions",
-        { offline: false, latency: 0, downloadThroughput: bytes, uploadThroughput: -1 });
       const underWay = async () => {
         const base = await living();
         const start = await state();
         await throttle(2_000_000);
         await click(names.slow);
         const half = await waitState((s) => s.pieces >= start.pieces + 6, 30000);
+        // The rest would take minutes now: it is still under way when what ends it comes,
+        // however busy the machine is that starts another tab for it.
+        await throttle(100_000);
         return { base, start, half };
       };
+      // The pieces that came were there, or nothing would be proved by their going.
+      const wasHeld = (one) => one.half.met && one.half.living - one.start.living >= 5 * 512 * 1024;
       const nothingLeft = (start, end) => end.fetches.length === start.fetches.length + 1 &&
         end.fetches.at(-1).aborted && end.wholes.length === start.wholes.length &&
         !end.urls.slice(start.urls.length).some((u) => u.size >= 1e6);
@@ -15927,7 +15930,7 @@ if (sessionUrl && part("download-memory")) {
       const leftOver = await living();
       const afterGiven = await state();
       ok("download-memory: a video given up halfway leaves no request, no address and no piece behind",
-        given.half.met && given.half.living - given.start.living >= 5 * 512 * 1024 && closed && aborted.met &&
+        wasHeld(given) && closed && aborted.met &&
           nothingLeft(given.start, afterGiven) && leftOver - given.base < 512 * 1024,
         summary(given, afterGiven, leftOver));
 
@@ -15942,11 +15945,12 @@ if (sessionUrl && part("download-memory")) {
       const leftAfter = await living();
       const afterTaken = await state();
       ok("download-memory: nor does one that is under way when another tab takes the session over",
-        taken.half.met && !!elsewhere?.shown && !!stopped?.shown && nothingLeft(taken.start, afterTaken) &&
+        wasHeld(taken) && !!elsewhere?.shown && !!stopped?.shown && nothingLeft(taken.start, afterTaken) &&
           leftAfter - taken.base < 512 * 1024,
         summary(taken, afterTaken, leftAfter));
     }
   } finally {
+    await throttle(-1).catch(() => {});
     await genPage.close().catch(() => {});
     await taker?.close().catch(() => {});
     await page.close().catch(() => {});
