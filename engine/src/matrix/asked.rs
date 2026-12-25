@@ -91,11 +91,13 @@ impl Became {
 }
 
 /// A request in the timeline.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct Request {
     id: OwnedEventId,
     asker: OwnedUserId,
     asked: OwnedUserId,
+    /// Which time it is that it is among the newest ([`Looks::want`]).
+    time: u64,
 }
 
 impl Request {
@@ -109,6 +111,7 @@ impl Request {
             id: event.event_id()?.to_owned(),
             asker: event.sender().to_owned(),
             asked: request.to.clone(),
+            time: 0,
         })
     }
 
@@ -217,16 +220,8 @@ impl Requests {
             self.looks = None;
             return;
         }
-        match &self.looks {
-            Some(looks) => {
-                looks.requests.send_if_modified(|now| {
-                    let other = *now != requests;
-                    if other {
-                        *now = requests;
-                    }
-                    other
-                });
-            }
+        match &mut self.looks {
+            Some(looks) => looks.want(requests),
             None => self.looks = Some(Looks::start(room.clone(), requests)),
         }
     }
@@ -270,6 +265,8 @@ impl Requests {
 struct Looks {
     /// Those to look for.
     requests: watch::Sender<Vec<Request>>,
+    /// How often they have changed.
+    changes: u64,
     found: UnboundedReceiver<Vec<(OwnedEventId, Became)>>,
     _looking: rt::JoinSet<()>,
 }
@@ -282,9 +279,27 @@ impl Looks {
         looking.spawn(look(room, wanted, tell));
         Self {
             requests,
+            changes: 0,
             found,
             _looking: looking,
         }
+    }
+
+    /// Has it look for `requests` from now on. One that was not among them in between (the
+    /// timeline was loaded anew) is another one to it: what was known of it is forgotten, and
+    /// is looked for once more.
+    fn want(&mut self, mut requests: Vec<Request>) {
+        self.changes += 1;
+        let time = self.changes;
+        self.requests.send_if_modified(|now| {
+            for request in &mut requests {
+                let before = now.iter().find(|before| before.id == request.id);
+                request.time = before.map_or(time, |before| before.time);
+            }
+            let other = *now != requests;
+            *now = requests;
+            other
+        });
     }
 }
 
@@ -305,21 +320,21 @@ async fn look(
     };
     drop(loaded);
     let client = room.client();
-    let mut looked: HashSet<OwnedEventId> = HashSet::new();
+    let mut looked: HashSet<Request> = HashSet::new();
     let mut again = 0;
     loop {
         let wanted = requests.borrow_and_update().clone();
-        looked.retain(|id| wanted.iter().any(|request| request.id == *id));
+        looked.retain(|request| wanted.contains(request));
         let mut told = Instant::now();
         let mut found = Vec::new();
         let mut missed = false;
         for request in &wanted {
-            if looked.contains(&request.id) {
+            if looked.contains(request) {
                 continue;
             }
             match rt::timeout(LOOK, became(&client, &room, request)).await {
                 Ok(Some(became)) => {
-                    looked.insert(request.id.clone());
+                    looked.insert(request.clone());
                     found.extend(became.map(|became| (request.id.clone(), became)));
                 }
                 Ok(None) | Err(_) => missed = true,
@@ -350,11 +365,13 @@ async fn look(
                         }
                         Ok(_) => continue,
                         // Too much came in at once to say what.
-                        Err(RecvError::Lagged(_)) => looked.iter().cloned().collect(),
+                        Err(RecvError::Lagged(_)) => {
+                            wanted.iter().map(|request| request.id.clone()).collect()
+                        }
                         Err(RecvError::Closed) => return,
                     };
                     if !over.is_empty() {
-                        looked.retain(|id| !over.contains(id));
+                        looked.retain(|request| !over.contains(&request.id));
                         again = 0;
                         break;
                     }
@@ -480,6 +497,7 @@ mod tests {
             id: owned_event_id!("$request"),
             asker,
             asked,
+            time: 0,
         }
     }
 
@@ -555,6 +573,34 @@ mod tests {
         }
         requests.say(&[], &mut []);
         assert!(requests.known.is_empty());
+    }
+
+    /// The timeline of a room may be loaded anew, with a request gone from it for a moment:
+    /// what became of it is not lost with that, a warning least of all.
+    #[test]
+    fn a_request_that_was_gone_in_between_is_looked_for_again() {
+        let ann = owned_user_id!("@ann:example.org");
+        let stays = request(ann.clone(), ann.clone());
+        let goes = Request {
+            id: owned_event_id!("$goes"),
+            ..stays.clone()
+        };
+        let both = vec![stays.clone(), goes.clone()];
+        let (requests, mut wanted) = watch::channel(both.clone());
+        let mut looks = Looks {
+            requests,
+            changes: 0,
+            found: unbounded_channel().1,
+            _looking: rt::JoinSet::new(),
+        };
+        looks.want(both.clone());
+        assert!(!wanted.has_changed().unwrap());
+        // It does not see each change, only what is wanted when it is through.
+        looks.want(vec![stays.clone()]);
+        looks.want(both);
+        let now = wanted.borrow_and_update().clone();
+        assert!(now[0] == stays, "looked for again without need");
+        assert!(now[1].id == goes.id && now[1] != goes, "taken for known");
     }
 
     /// One and the same person cannot be the two who say that it is done.
