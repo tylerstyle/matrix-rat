@@ -21893,12 +21893,15 @@ if (sessionUrl && part("session-end")) {
     const roomOpen = await openRoom(tabA, roomName, marker);
 
     // 9a. A message is refused for a token that ran out, the refresh is under way, and
-    //     the page freezes; the answer comes as it wakes.
+    //     the page freezes; the answer comes as it wakes, before its worker lock is back. If
+    //     the SDK wants to store something by then, that is refused, and the page loads
+    //     again. Either way the record has the new tokens, and the message is sent once.
     const refreshOf = (page) => page.eval("JSON.parse(localStorage.getItem('mr.session') || '{}').tokens?.refresh ?? null");
     const refreshBefore = await refreshOf(tabA);
     await tabA.key("3", "Digit3", 51, 1); // Alt-3 focus composer
     await sleep(100);
-    await tabA.type("a message with an old token");
+    const oldTokenText = "a message with an old token";
+    await tabA.type(oldTokenText);
     await tabA.eval("window.__endTokens.arm = true");
     await tabA.key("Enter", "Enter", 13);
     let refreshing = false;
@@ -21908,33 +21911,49 @@ if (sessionUrl && part("session-end")) {
     }
     const frozenBefore = linesWith("page frozen: paused sync and released worker lock");
     const resumedBefore = linesWith("page resumed: re-acquired worker lock and resumed sync");
+    const LOADS = "a write was refused while the page was frozen: this page loads again";
+    const loadsBefore = linesWith(LOADS);
     await tabA.cmd("Emulation.setFocusEmulationEnabled", { enabled: false });
     spacer = await Page.open("end-spacer", "about:blank", 1280, 800, "dark", tabA.browserContextId, false);
     await sleep(200);
     await tabA.cmd("Page.setWebLifecycleState", { state: "frozen" });
     await sleep(500);
     await tabA.cmd("Page.setWebLifecycleState", { state: "active" });
-    let resumed = false;
-    for (let i = 0; i < 100 && !resumed; i++) {
+    let [resumed, loadsAgain] = [false, false];
+    for (let i = 0; i < 100 && !resumed && !loadsAgain; i++) {
       await sleep(100);
       resumed = linesWith("page resumed: re-acquired worker lock and resumed sync") > resumedBefore;
+      loadsAgain = linesWith(LOADS) > loadsBefore;
     }
     let refreshAfter = null;
     // Well inside the 30 s after which a save that failed is tried again.
     for (let i = 0; i < 50 && refreshAfter !== "smoke-refresh-two"; i++) {
       await sleep(100);
-      refreshAfter = await refreshOf(tabA);
+      refreshAfter = await refreshOf(tabA).catch(() => null);
     }
-    const tokens = await tabA.eval("(({ refused, asked, answered }) => ({ refused, asked, answered }))(window.__endTokens)");
-    ok("session-end: tokens refreshed while the page was frozen are in the record once it runs again",
-      loggedIn && roomOpen && refreshBefore === "smoke-refresh-one" && refreshing &&
-        linesWith("page frozen: paused sync and released worker lock") > frozenBefore && resumed &&
-        tokens.answered === 1 && refreshAfter === "smoke-refresh-two",
-      JSON.stringify({ loggedIn, roomOpen, refreshing, resumed, ...tokens,
-        before: refreshBefore === "smoke-refresh-one", after: refreshAfter === "smoke-refresh-two" }));
+    const inRoom = async () => {
+      const res = await fetch(`${homeserver}/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/messages?dir=b&limit=20`,
+        { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(10000) }).catch(() => null);
+      const { chunk = [] } = res?.ok ? await res.json() : {};
+      return chunk.filter((event) => event.content?.body === oldTokenText).length;
+    };
+    for (let i = 0; i < 60 && (await inRoom()) === 0; i++) await sleep(250);
+    // A page in the background that loaded again draws nothing.
     await spacer.close();
     spacer = null;
     await tabA.cmd("Page.bringToFront");
+    const back = await tabA.waitFor((t) => isSyncedScreen(t) && t.includes(oldTokenText), "the page after its sleep", 30000);
+    await sleep(1000);
+    const sent = await inRoom();
+    // The counts of a page that loaded again went with it.
+    const tokens = await tabA.eval("(({ refused, asked, answered }) => ({ refused, asked, answered }))(window.__endTokens)");
+    ok("session-end: tokens refreshed while the page was frozen are in the record once it runs again",
+      loggedIn && roomOpen && refreshBefore === "smoke-refresh-one" && refreshing &&
+        linesWith("page frozen: paused sync and released worker lock") > frozenBefore &&
+        resumed !== loadsAgain && (loadsAgain || tokens.answered === 1) && back && sent === 1 &&
+        refreshAfter === "smoke-refresh-two",
+      JSON.stringify({ loggedIn, roomOpen, refreshing, resumed, loadsAgain, back, sent, ...tokens,
+        before: refreshBefore === "smoke-refresh-one", after: refreshAfter === "smoke-refresh-two" }));
     await tabA.cmd("Emulation.setFocusEmulationEnabled", { enabled: true });
 
     // 9b. The notifications stay while the login does: at another start, at one that
@@ -22099,19 +22118,42 @@ if (sessionUrl && part("session-end")) {
         afterStopC.term === 0 && !afterStopC.marker && afterStopC.draft,
       JSON.stringify({ loggedInAgain, roomThere, typedAgain, runsInB, sameC, text: stoppedC?.text, ...afterStopC }));
 
-    // 9g. The server ends that login (its device is logged out from elsewhere): the same as
-    //     a logout for the stopped tab.
+    // 9g. The server ends that login (its device is logged out from elsewhere). A server may
+    //     refuse the refresh of its tokens with a 403 then, as Tuwunel does: the app cannot
+    //     tell that from a login that only has to be confirmed, and asks for the password of
+    //     the same device. That login may live, so the stopped tab stays as it is, with its
+    //     draft; logged out there, it is over for both.
     // (Whatever the app asks for just then is refused, with the sync.)
-    expectedFailures.push({ under: "/_matrix/client/", status: 401,
-      after: "session-end: a tab that saw a logout and was logged in to again keeps its unsent draft at a later takeover" });
+    const TAKEN_LATER = "session-end: a tab that saw a logout and was logged in to again keeps its unsent draft at a later takeover";
+    expectedFailures.push({ under: "/_matrix/client/", status: 401, after: TAKEN_LATER });
     await api("POST", "logout", {}, laterToken);
+    await tabB.waitFor((t) => t.includes("Log in to Matrix") || t.includes("Re-authenticate session"), "the login's end", 60000);
+    const asksAgain = (await tabB.text()).includes("Re-authenticate session");
+    if (asksAgain) {
+      expectedFailures.push({ path: "/_matrix/client/v3/refresh", status: 403, after: TAKEN_LATER });
+      const soft = await tabB.eval("(({ soft_logout: soft, tokens }) => ({ soft, tokens: !!tokens }))(JSON.parse(localStorage.getItem('mr.session')))");
+      await sleep(3000);
+      const [stillC, overlayC, leftC] = [await tabC.eval(inOldDocument), await tabC.overlay(), await tabC.eval(left)];
+      ok("session-end: while a login the server ended waits for its password, the stopped tab stays and keeps its unsent draft",
+        soft.soft === true && !soft.tokens && stillC === true && overlayC.text === stoppedC?.text && overlayC.linkText === "Reload" &&
+          leftC.term === 0 && !leftC.marker && leftC.draft,
+        JSON.stringify({ ...soft, same: stillC, text: overlayC.text, ...leftC }));
+      expectedFailures.push({ under: "/_matrix/client/", status: 401,
+        after: "session-end: while a login the server ended waits for its password, the stopped tab stays and keeps its unsent draft" });
+      // Tab to "Log out" (its footer says so), then Enter.
+      for (let i = 0; i < 4 && !(await tabB.text()).includes("Enter log out"); i++) {
+        await tabB.key("Tab", "Tab", 9);
+        await sleep(200);
+      }
+      if ((await tabB.text()).includes("Enter log out")) await tabB.key("Enter", "Enter", 13);
+    }
     const endedInB = await tabB.waitText("Log in to Matrix", 60000);
     const tabCReloaded = await reloaded(tabC, 10000);
     const saidC = await tabC.waitOverlay((o) => o.shown && o.text.includes("logged out in another tab"), "the end's word", 10000);
     const afterEndC = await tabC.eval(left);
     ok("session-end: a login that the server ended loads the stopped tab again, too",
       sameC === true && endedInB && tabCReloaded && !!saidC?.shown && afterEndC.term === 0 && !afterEndC.marker && !afterEndC.draft,
-      JSON.stringify({ endedInB, tabCReloaded, text: saidC?.text, ...afterEndC }));
+      JSON.stringify({ asksAgain, endedInB, tabCReloaded, text: saidC?.text, ...afterEndC }));
   } finally {
     if (spacer) await spacer.close().catch(() => {});
     if (tabC) await tabC.close().catch(() => {});
