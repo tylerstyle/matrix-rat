@@ -36,6 +36,7 @@ mod left;
 mod manage;
 mod media;
 pub(crate) use media::BUSY_DOWNLOAD;
+pub(crate) use media::Checked;
 // The browser's media store; built natively for its tests.
 #[cfg(any(target_family = "wasm", test))]
 mod media_store;
@@ -483,9 +484,9 @@ pub enum MatrixCmd {
     },
     /// Give up the download of [`MatrixCmd::FetchAudio`]; it is not answered.
     CancelAudio,
-    /// Download and decrypt a video message into memory for browser playback (at most
+    /// Download and decrypt a video message for browser playback (at most
     /// `max_bytes`), replacing any earlier in-flight video download and skipping cache
-    /// insertion so large videos are not duplicated in memory/IndexedDB. Answered with
+    /// insertion so large videos are not duplicated in IndexedDB. Answered with
     /// [`MatrixEvent::VideoFetched`].
     FetchVideo {
         /// The app's number for the video overlay attempt.
@@ -1410,11 +1411,11 @@ pub enum MatrixEvent {
         id: u64,
         result: Result<crate::audio::Fetched, String>,
     },
-    /// Outcome of [`MatrixCmd::FetchVideo`]: decrypted bytes for the browser `<video>`
+    /// Outcome of [`MatrixCmd::FetchVideo`]: the decrypted file for the browser `<video>`
     /// overlay, or a bounded [`crate::video::FetchError`].
     VideoFetched {
         id: u64,
-        result: Result<Vec<u8>, crate::video::FetchError>,
+        result: Result<crate::files::Content, crate::video::FetchError>,
     },
     /// Outcome of [`MatrixCmd::FetchSpeech`]: the private copy to transcribe (removed
     /// when dropped), or a short reason for the user.
@@ -8619,12 +8620,21 @@ mod tests {
         assert_eq!(format!("{:?}", MatrixCmd::CancelVideo), "CancelVideo");
         let video_fetched = MatrixEvent::VideoFetched {
             id: 9,
-            result: Ok(b"classified-video".to_vec()),
+            result: Ok(b"classified-video".to_vec().into()),
         };
         assert_eq!(
             format!("{video_fetched:?}"),
             "VideoFetched(video 9, ok: true)"
         );
+        let held = crate::files::Content::Held(crate::files::HeldDownload::new(Checked::of(
+            b"classified-video",
+        )));
+        assert_eq!(format!("{held:?}"), "Held(16 bytes)");
+        let video_held = MatrixEvent::VideoFetched {
+            id: 9,
+            result: Ok(held),
+        };
+        assert_eq!(format!("{video_held:?}"), "VideoFetched(video 9, ok: true)");
         let video_err = MatrixEvent::VideoFetched {
             id: 9,
             result: Err(crate::video::FetchError::TooLarge),
@@ -8636,7 +8646,7 @@ mod tests {
             result: Ok(crate::files::Saved::Bytes {
                 name: "secret-plan.pdf".into(),
                 mime: "application/pdf".into(),
-                data: b"classified".to_vec(),
+                data: b"classified".to_vec().into(),
             }),
         };
         assert_eq!(format!("{saved_bytes_event:?}"), "FileSaved(ok: true)");
@@ -8752,7 +8762,7 @@ mod tests {
                         saved: crate::files::Saved::Bytes {
                             name: "Plans-of-example.md".into(),
                             mime: "text/markdown".into(),
-                            data: b"# Plans of example.org".to_vec(),
+                            data: b"# Plans of example.org".to_vec().into(),
                         },
                         messages: 3,
                         cut: None,

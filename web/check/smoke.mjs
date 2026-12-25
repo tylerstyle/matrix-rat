@@ -316,9 +316,9 @@ const workerLog = [];
 // SMOKE_ONLY=<part[,part...]>: one or more comma-separated parts (plain, leftovers, demo,
 // gif-browser, touch, keybar, viewport, field, kb, doctor, framed, scheme, session,
 // leftovers-live, avatars, decode, playback, video-poster, send-memory, big-upload,
-// picture-metadata, video, emoji-web, voice, links, files, push, worker, olm-unwedge,
-// crash-note, browser-crash-safety, session-end, wake, phone-live, new-chat, first-room;
-// opt-in oauth, store-race, store-race-ungated, wake-count, wake-again and
+// download-memory, picture-metadata, video, emoji-web, voice, links, files, push, worker,
+// olm-unwedge, crash-note, browser-crash-safety, session-end, wake, phone-live, new-chat,
+// first-room; opt-in oauth, store-race, store-race-ungated, wake-count, wake-again and
 // crash-note-panic).
 const onlyList = process.env.SMOKE_ONLY
   ? process.env.SMOKE_ONLY.split(",").map((s) => s.trim()).filter(Boolean)
@@ -15514,6 +15514,494 @@ if (sessionUrl && part("big-upload")) {
   }
 } else if (part("big-upload")) {
   info("the big-upload check (part 5a-5c) needs a session page URL: skipped");
+}
+
+// --- 5a-5c2. A file from the server passes the app in pieces (download-memory) -------
+
+// A file to save or to play is not held whole in the app's memory, which never shrinks:
+// it goes through it in pieces, and those wait in Blobs until all came and the check sum
+// of an encrypted one fitted. Bob's session here, in a room of its own with files a setup
+// device sent. Checked:
+// a 50 MB encrypted file is saved byte for byte while the wasm memory hardly grows, and
+// an unencrypted one whose last piece is short too; of a file, and of a video, with one
+// bit wrong nothing gets an address or is put together, and the user reads what went
+// wrong; a video given up in the middle, and one under way when another tab takes the session
+// over, leave no request, no address and no piece behind; a video that came in pieces
+// plays, and is saved from the player byte for byte; and a page a sender dressed up as a
+// file or a video gets no type a browser would run. SMOKE_MEMORY_MB: another size.
+if (sessionUrl && part("download-memory")) {
+  const homeserver = new URL(sessionUrl).origin;
+  const b64url = (buf) => buf.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  const b64std = (buf) => buf.toString("base64").replace(/=+$/, "");
+  const sha256 = (buf) => createHash("sha256").update(buf).digest();
+  const mb = (bytes) => `${(bytes / 1e6).toFixed(1)} MB`;
+  const cs = async (method, path, token, body, type = "application/json") => {
+    const headers = {};
+    if (token) headers.Authorization = `Bearer ${token}`;
+    if (body !== undefined) headers["Content-Type"] = type;
+    const res = await fetch(`${homeserver}${path}`, {
+      method,
+      headers,
+      body: body === undefined || Buffer.isBuffer(body) ? body : JSON.stringify(body),
+    });
+    const json = await res.json().catch(() => null);
+    return { ok: res.ok, status: res.status, json };
+  };
+  // The page's wasm memories; every Blob made, whether it still lives and whether it was
+  // put together from others; the downloads from the server, and whether they were
+  // aborted; every address given to a Blob.
+  const MEMORY_WATCH = `(() => {
+    const log = window.__mrMem = { wasmPeak: 0, fetches: [], urls: [] };
+    const memories = [];
+    const OrigMemory = WebAssembly.Memory;
+    function TrackedMemory(desc) {
+      const mem = new OrigMemory(desc);
+      memories.push(mem);
+      return mem;
+    }
+    TrackedMemory.prototype = OrigMemory.prototype;
+    WebAssembly.Memory = TrackedMemory;
+    const keep = (res) => {
+      const inst = res && res.instance ? res.instance : res;
+      const mem = inst && inst.exports && inst.exports.memory;
+      if (mem instanceof OrigMemory && !memories.includes(mem)) memories.push(mem);
+      return res;
+    };
+    const origInst = WebAssembly.instantiate;
+    WebAssembly.instantiate = function () { return origInst.apply(this, arguments).then(keep); };
+    const origStreaming = WebAssembly.instantiateStreaming;
+    if (origStreaming) {
+      WebAssembly.instantiateStreaming = function () { return origStreaming.apply(this, arguments).then(keep); };
+    }
+    log.wasm = () => memories.reduce((m, mem) => Math.max(m, mem.buffer.byteLength), 0);
+    setInterval(() => { log.wasmPeak = Math.max(log.wasmPeak, log.wasm()); }, 20);
+
+    const blobs = [];
+    const OrigBlob = window.Blob;
+    function TrackedBlob(parts, options) {
+      const blob = new OrigBlob(parts || [], options || {});
+      const whole = !!parts && parts.length > 0 && Array.from(parts).every((part) => part instanceof OrigBlob);
+      blobs.push({ ref: new WeakRef(blob), size: blob.size, type: blob.type, whole });
+      return blob;
+    }
+    TrackedBlob.prototype = OrigBlob.prototype;
+    window.Blob = TrackedBlob;
+    // Those of a megabyte at least together count: pictures of the page are smaller.
+    log.living = () => blobs.filter((b) => b.ref.deref()).reduce((sum, b) => sum + b.size, 0);
+    log.made = () => ({
+      pieces: blobs.filter((b) => !b.whole && b.size > 0 && b.type === "").length,
+      largest: blobs.filter((b) => !b.whole && b.type === "").reduce((m, b) => Math.max(m, b.size), 0),
+      wholes: blobs.filter((b) => b.whole).map((b) => ({ size: b.size, type: b.type })),
+    });
+
+    const origFetch = window.fetch.bind(window);
+    window.fetch = function (input, init) {
+      const url = typeof input === "string" ? input : (input && input.url) || "";
+      const signal = (init && init.signal) || (input && typeof input === "object" && input.signal) || null;
+      if (/\\/media\\/(?:v3\\/)?download\\//.test(url)) {
+        const one = { aborted: !!signal && signal.aborted };
+        log.fetches.push(one);
+        if (signal) signal.addEventListener("abort", () => { one.aborted = true; }, { once: true });
+      }
+      return origFetch(input, init);
+    };
+    const create = URL.createObjectURL;
+    URL.createObjectURL = function (object) {
+      const url = create.call(URL, object);
+      log.urls.push({ type: (object && object.type) || "", size: (object && object.size) || 0 });
+      return url;
+    };
+  })();`;
+  const SIZE = Math.round(Number(process.env.SMOKE_MEMORY_MB || 50) * 1e6);
+  const big = randomBytes(SIZE);
+  // Some pieces of 512 KiB and a short one.
+  const plain = randomBytes(3 * 512 * 1024 + 4321);
+  const wrong = randomBytes(2_000_000);
+  const slow = Buffer.concat([
+    Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x82, 0x84]),
+    Buffer.from("webm"),
+    randomBytes(20_000_000),
+  ]);
+  const html = Buffer.from("<html><script>document.title = 'ran'</script></html>");
+  const names = {
+    big: "dm-big.bin", plain: "dm-plain.bin", wrong: "dm-wrong.bin", page: "dm-page.html",
+    clip: "dm-clip.webm", wrongClip: "dm-wrong.webm", slow: "dm-slow.webm", dressed: "dm-dressed.webm",
+  };
+  secrets.push(...Object.values(names), "Download Memory Room");
+
+  let bobToken = null;
+  let roomId = null;
+  let taker = null;
+  const genPage = await Page.open("dm-gen", "about:blank", 640, 480, "dark");
+  const page = await Page.open("download-memory", null, 1280, 900, "dark");
+  const throttle = (bytes) => page.cmd("Network.emulateNetworkConditions",
+    { offline: false, latency: 0, downloadThroughput: bytes, uploadThroughput: -1 });
+  try {
+    const clipB64 = await genPage.eval(`(async () => {
+      const c = document.createElement("canvas");
+      c.width = 320;
+      c.height = 240;
+      const ctx = c.getContext("2d");
+      const rec = new MediaRecorder(c.captureStream(15), { mimeType: "video/webm;codecs=vp8" });
+      const chunks = [];
+      rec.ondataavailable = (e) => { if (e.data && e.data.size > 0) chunks.push(e.data); };
+      const stopped = new Promise((resolve) => { rec.onstop = resolve; });
+      rec.start();
+      for (let i = 0; i < 20; i++) {
+        ctx.fillStyle = i % 2 === 0 ? "#24476b" : "#c85a32";
+        ctx.fillRect(0, 0, c.width, c.height);
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      rec.stop();
+      await stopped;
+      const buf = new Uint8Array(await new Blob(chunks).arrayBuffer());
+      let bin = "";
+      for (let i = 0; i < buf.length; i++) bin += String.fromCharCode(buf[i]);
+      return btoa(bin);
+    })()`);
+    await genPage.close().catch(() => {});
+    // The clip, with an element players skip (EBML's Void) behind it: 6 MB, so many pieces.
+    const padding = Buffer.alloc(6_000_000, 0x5a);
+    const voidHead = Buffer.from([0xec, 0x01, 0, 0, 0, 0, 0, 0, 0]);
+    voidHead.writeUIntBE(padding.length, 3, 6);
+    const clip = Buffer.concat([Buffer.from(clipB64 || "", "base64"), voidHead, padding]);
+
+    secret("bobpass");
+    const auth = (await cs("POST", "/_matrix/client/v3/login", null, {
+      type: "m.login.password",
+      identifier: { type: "m.id.user", user: "bob" },
+      password: "bobpass",
+      initial_device_display_name: "smoke download-memory setup",
+    })).json;
+    bobToken = auth?.access_token ?? null;
+    if (bobToken) secret(bobToken);
+    if (auth?.device_id) secrets.push(auth.device_id);
+    if (auth?.user_id) secrets.push(auth.user_id);
+    roomId = (await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
+      name: "Download Memory Room",
+      preset: "private_chat",
+    })).json?.room_id ?? null;
+    if (roomId) secrets.push(roomId);
+    // `spoil`: one bit of what the server has is not what the check sum is over.
+    const post = async (name, bytes, { mime, encrypted = true, spoil = false }) => {
+      let file = null;
+      let body = bytes;
+      if (encrypted) {
+        const key = randomBytes(32);
+        const iv = Buffer.concat([randomBytes(8), Buffer.alloc(8)]);
+        const cipher = createCipheriv("aes-256-ctr", key, iv);
+        body = Buffer.concat([cipher.update(bytes), cipher.final()]);
+        secret(b64url(key));
+        file = {
+          key: { kty: "oct", key_ops: ["encrypt", "decrypt"], alg: "A256CTR", k: b64url(key), ext: true },
+          iv: b64std(iv),
+          hashes: { sha256: b64std(sha256(body)) },
+          v: "v2",
+        };
+        if (spoil) body[body.length - 1] ^= 1;
+      }
+      const url = (await cs("POST", `/_matrix/media/v3/upload?filename=${encodeURIComponent(name)}`,
+        bobToken, body, "application/octet-stream")).json?.content_uri;
+      if (!url) return false;
+      secrets.push(url.replace(/^mxc:\/\/[^/]+\//, ""));
+      return (await cs("PUT",
+        `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/send/m.room.message/${encodeURIComponent(name)}`,
+        bobToken, {
+          msgtype: name.endsWith(".webm") ? "m.video" : "m.file",
+          body: name,
+          ...(file ? { file: { ...file, url } } : { url }),
+          info: { mimetype: mime, size: bytes.length },
+        })).ok;
+    };
+    const posted = !!roomId && clip.length > padding.length + 1000 && [
+      await post(names.big, big, { mime: "application/octet-stream" }),
+      await post(names.plain, plain, { mime: "application/octet-stream", encrypted: false }),
+      await post(names.wrong, wrong, { mime: "application/octet-stream", spoil: true }),
+      await post(names.page, html, { mime: "text/html" }),
+      await post(names.clip, clip, { mime: "video/webm" }),
+      await post(names.wrongClip, clip, { mime: "video/webm", spoil: true }),
+      await post(names.slow, slow, { mime: "video/webm" }),
+      await post(names.dressed, html, { mime: "text/html" }),
+    ].every(Boolean);
+
+    await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: MEMORY_WATCH });
+    await page.navigate(sessionUrl);
+    await page.waitText("Log in to Matrix", 60000);
+    await page.clearField();
+    await page.type(homeserver);
+    await page.key("Tab", "Tab", 9);
+    await page.type("bob");
+    await page.key("Tab", "Tab", 9);
+    await page.type("bobpass");
+    await page.key("Enter", "Enter", 13);
+    const synced = await page.waitFor((t) => isSyncedScreen(t), "synced session for download-memory", 60000) &&
+      (await afterLogin(page, "bob"));
+    const kept = await page.eval(`(() => {
+      let r = null; try { r = JSON.parse(localStorage.getItem('mr.session')); } catch (e) {}
+      return { r, p: localStorage.getItem('mr.passphrase') };
+    })()`);
+    if (kept?.r) {
+      secret(kept.r.store, kept.r.tokens?.access, kept.r.tokens?.refresh);
+      secrets.push(kept.r.user, kept.r.device);
+    }
+    if (kept?.p) secret(kept.p);
+    await page.key("k", "KeyK", 75, 2);
+    await page.type("download memory");
+    await page.waitFor(
+      (t) => t.split("\n").slice(3).some((l) => l.slice(0, 26).toLowerCase().includes("download me")),
+      "filtered download memory room",
+      30000,
+    );
+    await page.key("Enter", "Enter", 13);
+    const opened = synced && (await page.waitText(names.dressed, 30000));
+    ok("download-memory: the files are in the room", posted && opened, `posted=${posted} opened=${opened}`);
+    if (downloadsDir) {
+      await send("Browser.setDownloadBehavior", {
+        behavior: "allow",
+        browserContextId: page.browserContextId,
+        downloadPath: downloadsDir,
+        eventsEnabled: true,
+      });
+    } else {
+      info("download-memory: no SMOKE_DOWNLOADS folder: what is saved is not compared");
+    }
+
+    const state = () => page.eval(`(() => {
+      const log = window.__mrMem;
+      return { wasm: log.wasm(), wasmPeak: log.wasmPeak, fetches: log.fetches.slice(), urls: log.urls.slice(),
+        living: log.living(), ...log.made() };
+    })()`);
+    const waitState = async (pred, timeout) => {
+      const end = Date.now() + timeout;
+      let s = null;
+      while (Date.now() < end) {
+        s = await state().catch(() => null);
+        if (s && pred(s)) return { ...s, met: true };
+        await sleep(50);
+      }
+      return { ...(s ?? {}), met: false };
+    };
+    // What of the page's Blobs nothing refers to any more is let go of now. (Those of more
+    // than a megabyte in all are files; the page's pictures are far smaller.)
+    const living = async () => {
+      let left = -1;
+      for (let i = 0; i < 20; i++) {
+        await page.cmd("HeapProfiler.collectGarbage");
+        await sleep(100);
+        left = (await state()).living;
+        if (left < 1e6) break;
+      }
+      return left;
+    };
+    const video = () => page.eval(`(() => {
+      const overlay = document.getElementById("video-overlay");
+      const player = document.getElementById("video-player");
+      return {
+        shown: !overlay.hidden,
+        failed: overlay.classList.contains("mr-video-failed"),
+        message: document.getElementById("video-message").textContent,
+        width: player.videoWidth,
+        at: player.currentTime,
+        ended: player.ended,
+      };
+    })()`);
+    const waitVideo = async (pred, timeout) => {
+      const end = Date.now() + timeout;
+      let v = null;
+      while (Date.now() < end) {
+        v = await video().catch(() => null);
+        if (v && pred(v)) return { ...v, met: true };
+        await sleep(100);
+      }
+      return { ...(v ?? {}), met: false };
+    };
+    const closeVideo = async () => {
+      await page.key("Escape", "Escape", 27);
+      return (await waitVideo((v) => !v.shown, 8000)).met;
+    };
+    const click = async (name) => {
+      const at = await page.find(name, 26);
+      if (at) await page.click(at[0], at[1]);
+      return !!at;
+    };
+    const finished = (timeout) => waitEvent(
+      "Browser.downloadProgress",
+      (d) => d.params.state === "completed" || d.params.state === "canceled",
+      timeout,
+    ).catch(() => null);
+    const savedHash = (name) => {
+      const path = join(downloadsDir, name);
+      const hash = existsSync(path) ? sha256(readFileSync(path)).toString("hex") : null;
+      rmSync(path, { force: true });
+      return hash;
+    };
+    const askToSave = async (name) => {
+      if (!(await click(name))) return false;
+      await sleep(100);
+      await page.key("m", "KeyM", 77, 0, "m");
+      if (!(await page.waitText("Download original", 5000))) return false;
+      const entry = await page.find("Download original", 26);
+      if (entry) await page.click(entry[0], entry[1]);
+      return !!entry;
+    };
+    const save = async (name, timeout = 180000) => {
+      const done = finished(timeout);
+      if (!(await askToSave(name))) return { asked: false };
+      const end = await done;
+      return { asked: true, end: end?.state ?? null, hash: end ? savedHash(name) : null };
+    };
+
+    if (opened && downloadsDir) {
+      await sleep(3000);
+      const before = await state();
+      const began = Date.now();
+      const saved = await save(names.big);
+      const took = ((Date.now() - began) / 1000).toFixed(1);
+      const after = await state();
+      const growth = Math.max(after.wasm, after.wasmPeak) - before.wasm;
+      info(`download-memory: ${mb(SIZE)} encrypted saved in ${took} s; wasm memory ${mb(before.wasm)} before, ` +
+        `${mb(after.wasm)} after; ${after.pieces - before.pieces} pieces, the largest ${after.largest} bytes`);
+      ok(`download-memory: a ${mb(SIZE)} encrypted file is saved byte for byte`,
+        saved.end === "completed" && saved.hash === sha256(big).toString("hex"),
+        JSON.stringify({ asked: saved.asked, end: saved.end, same: saved.hash === sha256(big).toString("hex") }));
+      ok("download-memory: the wasm memory grows by 3 MB at most for it", growth <= 3e6, `+${mb(growth)}`);
+
+      const savedPlain = await save(names.plain, 30000);
+      ok("download-memory: an unencrypted file with a short last piece is saved byte for byte",
+        savedPlain.end === "completed" && savedPlain.hash === sha256(plain).toString("hex"),
+        JSON.stringify({ end: savedPlain.end, same: savedPlain.hash === sha256(plain).toString("hex") }));
+
+      const urls = (await state()).urls.length;
+      const savedPage = await save(names.page, 30000);
+      const pageUrls = (await state()).urls.slice(urls).filter((u) => u.size === html.length);
+      ok("download-memory: a page sent as a file is saved without a type a browser would run",
+        savedPage.end === "completed" && savedPage.hash === sha256(html).toString("hex") &&
+          pageUrls.length === 1 && pageUrls[0].type === "application/octet-stream",
+        JSON.stringify({ end: savedPage.end, urls: pageUrls }));
+    }
+
+    if (opened) {
+      // One bit is wrong, in the last piece.
+      const before = await state();
+      const asked = await askToSave(names.wrong);
+      const said = asked && (await page.waitText("Could not save: the download failed", 30000));
+      await sleep(1500);
+      const after = await state();
+      const downloaded = !!downloadsDir && savedHash(names.wrong) !== null;
+      ok("download-memory: a file whose check sum does not fit is not put together, gets no address, and says so",
+        said && after.pieces > before.pieces && after.wholes.length === before.wholes.length &&
+          !after.urls.slice(before.urls.length).some((u) => u.size >= 1e6) && !downloaded,
+        JSON.stringify({ asked, said, pieces: after.pieces - before.pieces,
+          wholes: after.wholes.slice(before.wholes.length), downloaded }));
+
+      const beforeClip = await state();
+      await click(names.wrongClip);
+      const failed = await waitVideo((v) => v.shown && v.failed, 30000);
+      const afterClip = await state();
+      ok("download-memory: nor is a video, and the player says it could not be decrypted",
+        failed.met && failed.message.includes("Could not download or decrypt this video") &&
+          afterClip.pieces > beforeClip.pieces && afterClip.wholes.length === beforeClip.wholes.length &&
+          !afterClip.urls.slice(beforeClip.urls.length).some((u) => u.size >= 1e6 || u.type.startsWith("video/")),
+        JSON.stringify({ message: failed.message, pieces: afterClip.pieces - beforeClip.pieces,
+          wholes: afterClip.wholes.slice(beforeClip.wholes.length) }));
+      await closeVideo();
+
+      const beforePlay = await state();
+      await click(names.clip);
+      const playing = await waitVideo((v) => v.shown && !v.failed && v.width === 320 && (v.at > 0 || v.ended), 30000);
+      const afterPlay = await state();
+      const played = afterPlay.urls.slice(beforePlay.urls.length).filter((u) => u.type.startsWith("video/"));
+      ok("download-memory: a video that came in many pieces plays",
+        playing.met && afterPlay.pieces - beforePlay.pieces >= 12 &&
+          played.length === 1 && played[0].type === "video/webm" && played[0].size === clip.length,
+        JSON.stringify({ playing, pieces: afterPlay.pieces - beforePlay.pieces, played }));
+      if (downloadsDir) {
+        const done = finished(30000);
+        await page.key("s", "KeyS", 83);
+        const end = (await done)?.state ?? null;
+        const hash = savedHash(names.clip);
+        ok("download-memory: and is saved from the player byte for byte, without another request",
+          end === "completed" && hash === sha256(clip).toString("hex") &&
+            (await state()).fetches.length === afterPlay.fetches.length,
+          JSON.stringify({ end, same: hash === sha256(clip).toString("hex") }));
+      }
+      await closeVideo();
+
+      const beforeDressed = await state();
+      await click(names.dressed);
+      const refused = await waitVideo((v) => v.shown && v.failed, 30000);
+      const dressed = (await state()).urls.slice(beforeDressed.urls.length).filter((u) => u.size === html.length);
+      ok("download-memory: a page sent as a video reaches the player without a type of its sender's",
+        refused.met && dressed.length === 1 && dressed[0].type === "",
+        JSON.stringify({ message: refused.message, dressed }));
+      await closeVideo();
+      info(`download-memory: the page's Blobs before the slow video: ${mb(await living())}`);
+
+      // In the middle of a slow video.
+      const underWay = async () => {
+        const base = await living();
+        const start = await state();
+        // Its 20 MB take over a minute so. The waits for the other tab are over before, or
+        // have failed by themselves: it is still under way when what ends it comes, however
+        // busy the machine is.
+        await throttle(300_000);
+        await click(names.slow);
+        const half = await waitState((s) => s.pieces >= start.pieces + 4, 40000);
+        return { base, start, half };
+      };
+      // The pieces that came were there, or nothing would be proved by their going.
+      const wasHeld = (one) => one.half.met && one.half.living - one.start.living >= 3 * 512 * 1024;
+      const nothingLeft = (start, end) => end.fetches.length === start.fetches.length + 1 &&
+        end.fetches.at(-1).aborted && end.wholes.length === start.wholes.length &&
+        !end.urls.slice(start.urls.length).some((u) => u.size >= 1e6);
+      const summary = (one, end, left) => JSON.stringify({
+        half: one.half.met, pieces: end.pieces - one.start.pieces, held: one.half.living - one.start.living,
+        fetches: end.fetches.slice(one.start.fetches.length), wholes: end.wholes.length - one.start.wholes.length,
+        left, before: one.base,
+      });
+
+      const given = await underWay();
+      const closed = await closeVideo();
+      const aborted = await waitState((s) => s.fetches.at(-1)?.aborted === true, 5000);
+      await throttle(-1);
+      await sleep(1000);
+      const leftOver = await living();
+      const afterGiven = await state();
+      ok("download-memory: a video given up in the middle leaves no request, no address and no piece behind",
+        wasHeld(given) && closed && aborted.met &&
+          nothingLeft(given.start, afterGiven) && leftOver - given.base < 512 * 1024,
+        summary(given, afterGiven, leftOver));
+
+      // Another tab takes the session over, and this page stops.
+      const taken = await underWay();
+      taker = await Page.open("dm-taker", sessionUrl, 1280, 800, "dark", page.context);
+      const elsewhere = await taker.waitOverlay((o) => o.shown && o.button !== null, "Use here");
+      await taker.clickOverlayButton();
+      const stopped = await page.waitOverlay((o) => o.shown, "the page's stop");
+      await waitState((s) => s.fetches.at(-1)?.aborted === true, 5000);
+      await throttle(-1);
+      const leftAfter = await living();
+      const afterTaken = await state();
+      ok("download-memory: nor does one that is under way when another tab takes the session over",
+        wasHeld(taken) && !!elsewhere?.shown && !!stopped?.shown && nothingLeft(taken.start, afterTaken) &&
+          leftAfter - taken.base < 512 * 1024,
+        summary(taken, afterTaken, leftAfter));
+    }
+  } finally {
+    await throttle(-1).catch(() => {});
+    await genPage.close().catch(() => {});
+    await taker?.close().catch(() => {});
+    await page.close().catch(() => {});
+    if (bobToken) {
+      if (roomId) {
+        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/leave`, bobToken, {}).catch(() => {});
+        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/forget`, bobToken, {}).catch(() => {});
+      }
+      await cs("POST", "/_matrix/client/v3/logout", bobToken, {}).catch(() => {});
+    }
+  }
+} else if (part("download-memory")) {
+  info("the download-memory check (part 5a-5c2) needs a session page URL: skipped");
 }
 
 // --- 5a-5d. Pictures without their metadata (SMOKE_ONLY=picture-metadata) -----------
