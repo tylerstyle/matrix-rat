@@ -77,8 +77,7 @@ pub(crate) const LOGGED_OUT_UNTOLD: &str = "Logged out here. The server could no
 pub(crate) const LOGGED_OUT_EXPIRED: &str = "Logged out here. The session had expired, so its \
      device may still be listed on your account.";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SecretStoreMode {
     /// Use the OS secret service when it answers quickly (not over SSH); fall back to the
     /// session file otherwise.

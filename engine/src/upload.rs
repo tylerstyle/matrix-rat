@@ -989,10 +989,8 @@ fn picture(bytes: &[u8], format: image::ImageFormat, small: bool) -> Option<Pict
     picture.blurhash = BlurHash::of(&small);
     let mut out = Vec::new();
     let (encoded, mime) = if small.color().has_alpha() {
-        (
-            small.write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png),
-            "image/png",
-        )
+        let encoder = image::codecs::png::PngEncoder::new(&mut out);
+        (small.write_with_encoder(encoder), "image/png")
     } else {
         let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 80);
         (small.to_rgb8().write_with_encoder(encoder), "image/jpeg")

@@ -18764,6 +18764,91 @@ if (part("worker")) {
     await server("__default_headers");
   }
 
+  // The page the worker keeps has no preload of the wasm (sw.js, WASM_PRELOAD): the loader's
+  // own fetch gets the wasm's answer, and with it the compiled code Chromium has kept. From
+  // a host that sends the build as the live one does (its headers, compressed) and from one
+  // that sends it as it is, with an ETag. A first visit is the network's, preload included.
+  const builtPage = readFileSync(`${dist}/index.html`, "utf8");
+  const wasmPreload = JSON.parse(
+    readFileSync(`${dist}/sw.js`, "utf8").match(/^const WASM_PRELOAD = (".*");$/m)?.[1] ?? '""');
+  const LOADED = `(() => {
+    const askedBy = (end) => performance.getEntriesByType("resource")
+      .filter((e) => new URL(e.name).pathname.endsWith(end)).map((e) => e.initiatorType);
+    const links = (which) => document.querySelectorAll("link" + which).length;
+    return { wasm: askedBy("_bg.wasm"), fonts: askedBy(".woff2"), wasmPreloads: links("[rel=preload][as=fetch]"),
+      fontPreloads: links("[rel=preload][as=font]"), modulePreloads: links("[rel=modulepreload]") }; })()`;
+  const KEPT_PAGE = `(async () => { const cache = await caches.open(${JSON.stringify(prefix + built.build)});
+    const kept = await cache.match(${JSON.stringify(new URL("./index.html", pageUrl).href)});
+    return kept ? { headers: Object.fromEntries(kept.headers), text: await kept.text() } : null; })()`;
+  // One start of the app: what the page loaded, and the answer it came with.
+  const start = async (tab) => {
+    const answer = waitEvent("Network.responseReceived",
+      (d) => d.sessionId === tab.sessionId && d.params.type === "Document", 20000)
+      .then(({ response }) => response, () => null);
+    await tab.navigate(demoUrl);
+    const drawn = await tab.waitText("Rooms");
+    const response = await answer;
+    const headers = Object.fromEntries(Object.entries(response?.headers ?? {}).map(([name, value]) => [name.toLowerCase(), value]));
+    return { drawn, fromWorker: response?.fromServiceWorker === true, headers, ...(await tab.eval(LOADED)) };
+  };
+  for (const encoding of ["br", "gzip", null]) {
+    const host = encoding ? `sent as the live host does, with ${encoding}` : "sent as it is, with an ETag";
+    if (encoding) {
+      await server("__live_headers");
+      await server(`__encode/${encoding}`);
+    }
+    const tab = await Page.open(`worker-kept-${encoding ?? "plain"}`, null);
+    try {
+      await tab.cmd("ServiceWorker.enable");
+      const first = await start(tab);
+      let ready = null;
+      for (let i = 0; i < 150 && ready?.active !== "activated"; i++) {
+        await sleep(100);
+        ready = await tab.eval(REGISTRATION);
+      }
+      ok(`${host}: a first visit gets the page from the network, with its preload of the wasm`,
+        first.drawn && !first.fromWorker && !!first.headers["content-type"] && (first.headers["content-encoding"] ?? null) === encoding &&
+          !!first.headers.etag === (encoding === null) && !!first.headers["last-modified"] === (encoding === null) &&
+          first.wasmPreloads === 1 && same(first.wasm, ["link"]),
+        JSON.stringify({ ...first, headers: undefined, encoding: first.headers["content-encoding"] ?? null }));
+      const again = await start(tab);
+      ok(`${host}: started again, the worker's page asks for the wasm once, by the loader's fetch, and preloads the rest as before`,
+        again.drawn && again.fromWorker && again.wasmPreloads === 0 && same(again.wasm, ["fetch"]) &&
+          again.fontPreloads === 2 && same(again.fonts, ["link", "link"]) && again.modulePreloads === 1,
+        JSON.stringify({ ...again, headers: undefined }));
+      const keptPage = await tab.eval(KEPT_PAGE);
+      const about = ["content-encoding", "content-length", "content-range", "accept-ranges", "etag", "last-modified",
+        "content-digest", "repr-digest", "digest", "content-md5", "link"];
+      const stale = [...new Set([again.headers, keptPage?.headers ?? {}].flatMap((all) => about.filter((name) => name in all)))];
+      const lost = Object.keys(first.headers).filter((name) => !about.includes(name) &&
+        (name === "date" ? !again.headers.date : first.headers[name] !== again.headers[name]));
+      const secure = encoding === null || (/frame-ancestors 'none'/.test(again.headers["content-security-policy"] ?? "") &&
+        again.headers["referrer-policy"] === "no-referrer" && again.headers["x-content-type-options"] === "nosniff" &&
+        again.headers["x-robots-tag"] === "noindex");
+      ok(`${host}: the worker's page has every header of the host's, but none about the bytes it sent`,
+        again.fromWorker && secure && stale.length === 0 && same(lost, []) &&
+          /^text\/html/.test(again.headers["content-type"] ?? ""),
+        `about the old bytes: ${stale.join(" ") || "none"}; lost: ${lost.join(" ") || "none"}; kept: ${Object.keys(again.headers).join(" ")}`);
+      ok(`${host}: the kept page is the build's, without that one tag`,
+        wasmPreload !== "" && builtPage.split(wasmPreload).length === 2 &&
+          keptPage?.text === builtPage.replace(wasmPreload, ""),
+        `${keptPage?.text.length} of ${builtPage.length} characters, the tag has ${wasmPreload.length}`);
+      await server("__requests");
+      cut = true;
+      await tab.cmd("Network.emulateNetworkConditions", { offline: true, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+      const offline = await start(tab);
+      const askedOffline = (await requests()).filter((path) => path !== "/sw.js");
+      await tab.cmd("Network.emulateNetworkConditions", { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+      cut = false;
+      ok(`${host}: it starts without the network`, offline.drawn && offline.fromWorker && askedOffline.length === 0,
+        `reached the server: ${askedOffline.join(" ") || "nothing"}`);
+    } finally {
+      cut = false;
+      await tab.close().catch(() => {});
+      await server("__default_headers");
+    }
+  }
+
   const page = await Page.open("worker", demoUrl);
   await page.cmd("ServiceWorker.enable");
   await page.waitText("Rooms");

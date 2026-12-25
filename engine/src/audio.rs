@@ -164,60 +164,6 @@ impl PlaybackSpeed {
     }
 }
 
-impl<'de> serde::Deserialize<'de> for PlaybackSpeed {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct Visitor;
-
-        impl serde::de::Visitor<'_> for Visitor {
-            type Value = PlaybackSpeed;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("one of \"1x\", \"1.25x\", \"1.5x\", \"2x\"")
-            }
-
-            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                PlaybackSpeed::parse(v)
-                    .ok_or_else(|| E::invalid_value(serde::de::Unexpected::Str(v), &self))
-            }
-
-            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
-                match v {
-                    1 => Ok(PlaybackSpeed::X1),
-                    2 => Ok(PlaybackSpeed::X2),
-                    _ => Err(E::invalid_value(serde::de::Unexpected::Signed(v), &self)),
-                }
-            }
-
-            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
-                match v {
-                    1 => Ok(PlaybackSpeed::X1),
-                    2 => Ok(PlaybackSpeed::X2),
-                    _ => Err(E::invalid_value(serde::de::Unexpected::Unsigned(v), &self)),
-                }
-            }
-
-            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
-                if v == 1.0 {
-                    Ok(PlaybackSpeed::X1)
-                } else if v == 1.25 {
-                    Ok(PlaybackSpeed::X1_25)
-                } else if v == 1.5 {
-                    Ok(PlaybackSpeed::X1_5)
-                } else if v == 2.0 {
-                    Ok(PlaybackSpeed::X2)
-                } else {
-                    Err(E::invalid_value(serde::de::Unexpected::Float(v), &self))
-                }
-            }
-        }
-
-        deserializer.deserialize_any(Visitor)
-    }
-}
-
 /// How (or whether) a player applies playback speed changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpeedSupport {

@@ -9,8 +9,8 @@ use std::str::FromStr;
 
 use anyhow::{Context, Result, anyhow};
 use ratatui::style::{Color, Modifier, Style};
-use serde::Deserialize;
 
+use crate::config::{edit_item_type, edit_value_type};
 use crate::storage::{Key, Listing, Storage};
 
 const BUILTIN: &[(&str, &str)] = &[
@@ -127,7 +127,7 @@ roles! {
     Spoiler => "spoiler",
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Palette {
     bg: Color,
     surface: Color,
@@ -197,41 +197,165 @@ impl std::fmt::Debug for Theme {
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct ThemeFile {
-    name: Option<String>,
-    #[serde(default)]
-    palette: BTreeMap<String, String>,
-    #[serde(default)]
-    ui: BTreeMap<String, StyleDef>,
-    #[serde(default)]
-    users: Users,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct Users {
-    #[serde(default)]
-    colors: Vec<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
 enum StyleDef {
     Fg(String),
     Full {
         fg: Option<String>,
         bg: Option<String>,
-        #[serde(default)]
         bold: bool,
-        #[serde(default)]
         italic: bool,
-        #[serde(default)]
         dim: bool,
-        #[serde(default)]
         underline: bool,
-        #[serde(default)]
         reversed: bool,
     },
+}
+
+struct ThemeFile {
+    name: Option<String>,
+    palette: BTreeMap<String, String>,
+    ui: BTreeMap<String, StyleDef>,
+    user_colors: Vec<String>,
+}
+
+/// Type mismatch in a theme TOML file. `Display` names the place for the user's own
+/// screen; hand-written `Debug` and [`crate::logsafe::kind`] keep all file contents out
+/// of logs.
+pub(crate) struct ThemeFormatError(String);
+
+impl std::fmt::Debug for ThemeFormatError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ThemeFormatError")
+    }
+}
+
+impl std::fmt::Display for ThemeFormatError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ThemeFormatError {}
+
+fn theme_err(msg: String) -> anyhow::Error {
+    ThemeFormatError(msg).into()
+}
+
+fn parse_theme_file(source: &str) -> Result<ThemeFile> {
+    let doc: toml_edit::DocumentMut = source.parse().context("invalid theme file")?;
+    let name = match doc.get("name") {
+        None => None,
+        Some(item) => {
+            let Some(s) = item.as_str() else {
+                return Err(theme_err(format!(
+                    "name: expected text, got {}",
+                    edit_item_type(item)
+                )));
+            };
+            Some(s.to_owned())
+        }
+    };
+    let mut palette = BTreeMap::new();
+    if let Some(item) = doc.get("palette") {
+        let Some(table) = item.as_table_like() else {
+            return Err(theme_err(format!(
+                "palette: expected table, got {}",
+                edit_item_type(item)
+            )));
+        };
+        for (k, v) in table.iter() {
+            let Some(s) = v.as_str() else {
+                return Err(theme_err(format!(
+                    "palette.{k}: expected text, got {}",
+                    edit_item_type(v)
+                )));
+            };
+            palette.insert(k.to_owned(), s.to_owned());
+        }
+    }
+    let mut ui = BTreeMap::new();
+    if let Some(item) = doc.get("ui") {
+        let Some(table) = item.as_table_like() else {
+            return Err(theme_err(format!(
+                "ui: expected table, got {}",
+                edit_item_type(item)
+            )));
+        };
+        for (k, v) in table.iter() {
+            let def = if let Some(s) = v.as_str() {
+                StyleDef::Fg(s.to_owned())
+            } else if let Some(sub) = v.as_table_like() {
+                let opt_str = |field: &str| -> Result<Option<String>> {
+                    match sub.get(field) {
+                        None => Ok(None),
+                        Some(fv) => fv.as_str().map(|s| Some(s.to_owned())).ok_or_else(|| {
+                            theme_err(format!(
+                                "ui.{k}.{field}: expected text, got {}",
+                                edit_item_type(fv)
+                            ))
+                        }),
+                    }
+                };
+                let opt_bool = |field: &str| -> Result<bool> {
+                    match sub.get(field) {
+                        None => Ok(false),
+                        Some(fv) => fv.as_bool().ok_or_else(|| {
+                            theme_err(format!(
+                                "ui.{k}.{field}: expected boolean, got {}",
+                                edit_item_type(fv)
+                            ))
+                        }),
+                    }
+                };
+                StyleDef::Full {
+                    fg: opt_str("fg")?,
+                    bg: opt_str("bg")?,
+                    bold: opt_bool("bold")?,
+                    italic: opt_bool("italic")?,
+                    dim: opt_bool("dim")?,
+                    underline: opt_bool("underline")?,
+                    reversed: opt_bool("reversed")?,
+                }
+            } else {
+                return Err(theme_err(format!(
+                    "ui.{k}: expected text or table, got {}",
+                    edit_item_type(v)
+                )));
+            };
+            ui.insert(k.to_owned(), def);
+        }
+    }
+    let mut user_colors = Vec::new();
+    if let Some(item) = doc.get("users") {
+        let Some(table) = item.as_table_like() else {
+            return Err(theme_err(format!(
+                "users: expected table, got {}",
+                edit_item_type(item)
+            )));
+        };
+        if let Some(colors_item) = table.get("colors") {
+            let Some(arr) = colors_item.as_array() else {
+                return Err(theme_err(format!(
+                    "users.colors: expected array, got {}",
+                    edit_item_type(colors_item)
+                )));
+            };
+            for (idx, elem) in arr.iter().enumerate() {
+                let Some(s) = elem.as_str() else {
+                    return Err(theme_err(format!(
+                        "users.colors[{idx}]: expected text, got {}",
+                        edit_value_type(elem)
+                    )));
+                };
+                user_colors.push(s.to_owned());
+            }
+        }
+    }
+    Ok(ThemeFile {
+        name,
+        palette,
+        ui,
+        user_colors,
+    })
 }
 
 impl Theme {
@@ -322,7 +446,7 @@ impl Theme {
     }
 
     pub fn parse(source: &str, fallback_name: &str) -> Result<Theme> {
-        let file: ThemeFile = toml::from_str(source).context("invalid theme file")?;
+        let file = parse_theme_file(source)?;
         let mut warnings = Vec::new();
 
         let mut color = |key: &str, default: Color| -> Color {
@@ -457,7 +581,7 @@ impl Theme {
         }
 
         let mut users: Vec<Color> = Vec::new();
-        for value in &file.users.colors {
+        for value in &file.user_colors {
             match lookup(value) {
                 Some(c) => users.push(c),
                 None => warnings.push(format!("users.colors: unknown colour {value:?}")),
@@ -1295,5 +1419,109 @@ hover = "primary"
         assert_eq!(term.fg, None);
         assert_eq!(term.is_light(), None);
         assert!(term.primary.is_some());
+    }
+
+    #[test]
+    fn parse_supports_subtables_inline_tables_and_rejects_bad_field_types() {
+        let src = r##"
+name = "custom-subtable"
+
+[palette]
+bg = "#101010"
+fg = "#eeeeee"
+primary = "#00aaff"
+
+[ui]
+link = "#ff00aa"
+border = { fg = "primary", dim = true }
+
+[ui.room_active]
+fg = "bg"
+bg = "primary"
+bold = true
+underline = true
+
+[users]
+colors = ["primary", "#112233"]
+"##;
+        let theme = Theme::parse(src, "fallback").unwrap();
+        assert_eq!(theme.name, "custom-subtable");
+        assert!(theme.warnings.is_empty(), "{:?}", theme.warnings);
+        assert_eq!(
+            theme.style(Role::Link).fg,
+            Some(Color::Rgb(0xff, 0x00, 0xaa))
+        );
+        assert_eq!(
+            theme.style(Role::Border),
+            Style::new()
+                .fg(Color::Rgb(0x00, 0xaa, 0xff))
+                .add_modifier(Modifier::DIM)
+        );
+        assert_eq!(
+            theme.style(Role::RoomActive),
+            Style::new()
+                .fg(Color::Rgb(0x10, 0x10, 0x10))
+                .bg(Color::Rgb(0x00, 0xaa, 0xff))
+                .add_modifier(Modifier::BOLD)
+                .add_modifier(Modifier::UNDERLINED)
+        );
+        assert_eq!(
+            theme.users,
+            vec![Color::Rgb(0x00, 0xaa, 0xff), Color::Rgb(0x11, 0x22, 0x33)]
+        );
+
+        // Wrong field types name the place for the user's screen, while the log word
+        // (`logsafe::kind_any`) and `Debug` keep everything from the file out of logs.
+        for (bad, expected_place, expected_got) in [
+            ("name = 123\n", "name", "got integer"),
+            ("palette = \"secret-val\"\n", "palette", "got string"),
+            (
+                "[palette]\nsecret_key = 42\n",
+                "palette.secret_key",
+                "got integer",
+            ),
+            ("ui = 7\n", "ui", "got integer"),
+            ("[ui]\nsecret_role = 7\n", "ui.secret_role", "got integer"),
+            (
+                "[ui.secret_role]\nbold = \"secret-yes\"\n",
+                "ui.secret_role.bold",
+                "got string",
+            ),
+            (
+                "[ui.secret_role]\nfg = 99\n",
+                "ui.secret_role.fg",
+                "got integer",
+            ),
+            ("users = 3\n", "users", "got integer"),
+            (
+                "[users]\ncolors = \"secret-red\"\n",
+                "users.colors",
+                "got string",
+            ),
+            (
+                "[users]\ncolors = [123]\n",
+                "users.colors[0]",
+                "got integer",
+            ),
+        ] {
+            let err = Theme::parse(bad, "x").unwrap_err();
+            let shown = format!("{err:#}");
+            assert!(
+                shown.contains(expected_place) && shown.contains(expected_got),
+                "{bad:?} -> {shown}"
+            );
+            let why = crate::logsafe::kind_any(&err);
+            assert_eq!(why, crate::logsafe::Why::Word("invalid TOML"), "{bad:?}");
+            let why_text = why.to_string();
+            assert!(!why_text.contains("secret"), "{bad:?} leaked: {why_text}");
+            let dbg = format!("{:?}", err.downcast_ref::<ThemeFormatError>().unwrap());
+            assert!(!dbg.contains("secret"), "{bad:?} Debug leaked: {dbg}");
+        }
+
+        let syntax_err = Theme::parse("[palette\nsecret_key = \"val\"\n", "x").unwrap_err();
+        assert_eq!(
+            crate::logsafe::kind_any(&syntax_err),
+            crate::logsafe::Why::Word("invalid TOML")
+        );
     }
 }
