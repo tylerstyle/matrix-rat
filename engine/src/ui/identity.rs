@@ -689,7 +689,7 @@ mod tests {
 
     #[test]
     fn empty_identity_changes_popup_omits_intro_header() {
-        use crate::modal::{IdentitiesPopup, Modal};
+        use crate::modal::Modal;
         use ratatui::Terminal;
         use ratatui::backend::TestBackend;
 

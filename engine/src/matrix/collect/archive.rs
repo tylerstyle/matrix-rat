@@ -3296,7 +3296,7 @@ fn convert_agg_item(
                 (name.clone(), name)
             };
             message.subject = Some((name, user_id.to_string()));
-            let what = convert::membership_change_text(change, is_invite, &shown);
+            let what = convert::membership_change_text(*change, *is_invite, &shown);
             message.kind = MsgKind::System;
             message.body = format!("{who} {what}");
         }
