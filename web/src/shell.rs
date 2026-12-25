@@ -2121,7 +2121,7 @@ impl Shell {
         self.cancel_recording();
         self.cancel_composition_state();
         self.clear_badge();
-        files_dom::revoke_pending_downloads();
+        files_dom::let_go_of_downloads();
         self.files.clear_pending();
         crate::encode_dom::terminate();
         notify_dom::clear_notice_key_cache();
@@ -3028,15 +3028,19 @@ impl Shell {
                     images_only,
                     multiple,
                 } => self.files.pick(images_only, multiple, self.file_place()),
-                // A `Blob` of the bytes with their type, an `<a download>` with the already
+                // A `Blob` of the content with its type, an `<a download>` with the already
                 // cleaned name, clicked now and its object URL revoked after a delay.
-                OsRequest::Download { name, mime, bytes } => {
-                    files_dom::download(&name, &mime, &bytes);
+                OsRequest::Download {
+                    name,
+                    mime,
+                    content,
+                } => {
+                    files_dom::download(&name, &mime, content);
                 }
                 // The recovery key's file: its text is wiped here once the `Blob` has it
                 // (the browser's own copy is beyond reach).
                 OsRequest::DownloadSecret { name, text } => {
-                    files_dom::download(&name, "text/plain", text.as_bytes());
+                    files_dom::download_text(&name, &text);
                 }
                 // Composer menu "Paste" fallback on mobile: read plain text inside the
                 // user's tap gesture via `navigator.clipboard.readText()`.
@@ -3259,12 +3263,12 @@ impl Shell {
                 }
                 OsRequest::PlayVideo {
                     id,
-                    bytes,
+                    content,
                     mime,
                     gif_loop,
                 } => {
                     let update = match self.video() {
-                        Some(out) => out.play(self, id, bytes, mime, gif_loop),
+                        Some(out) => out.play(self, id, content, mime, gif_loop),
                         None => Some(VideoUpdate {
                             id,
                             event: VideoEvent::Unsupported,
@@ -3646,7 +3650,7 @@ impl Shell {
         self.viewer_repaint_pending.set(false);
         self.cancel_glide();
         self.clear_badge();
-        files_dom::revoke_pending_downloads();
+        files_dom::let_go_of_downloads();
         self.files.clear_pending();
         crate::encode_dom::terminate();
         service_worker::set_listener(None);

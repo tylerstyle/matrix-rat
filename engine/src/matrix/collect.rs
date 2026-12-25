@@ -2833,7 +2833,7 @@ pub(super) mod tests {
             saved: crate::files::Saved::Bytes {
                 name: "Secret-Room-2026-11-28.md".into(),
                 mime: "text/markdown".into(),
-                data: b"# Secret Room\nclassified text".to_vec(),
+                data: b"# Secret Room\nclassified text".to_vec().into(),
             },
             messages: 2,
             cut: Some(Cut::Limit),
@@ -4174,7 +4174,7 @@ pub(super) mod tests {
         };
         assert!(name.ends_with(".md"), "{name}");
         assert_eq!(mime, "text/markdown");
-        let text = String::from_utf8(data).expect("archive is UTF-8 Markdown");
+        let text = String::from_utf8(data.to_vec()).expect("archive is UTF-8 Markdown");
         assert!(text.contains(&room_name), "{text}");
         for body in &sent {
             assert!(text.contains(body.as_str()), "{body} is not in the archive");
@@ -4813,7 +4813,7 @@ pub(super) mod tests {
                     crate::files::Saved::Bytes {
                         name: crate::files::safe_name(&name),
                         mime: "text/markdown".to_owned(),
-                        data,
+                        data: data.into(),
                     },
                     count,
                     cut,
@@ -4882,7 +4882,7 @@ pub(super) mod tests {
         let crate::files::Saved::Bytes { data, .. } = &archived.saved else {
             panic!("expected Saved::Bytes");
         };
-        String::from_utf8(data.clone()).expect("UTF-8 Markdown")
+        String::from_utf8(data.to_vec()).expect("UTF-8 Markdown")
     }
 
     fn first_diff(old: &str, new: &str) -> String {

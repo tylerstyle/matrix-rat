@@ -218,7 +218,7 @@ pub enum OsRequest {
     Download {
         name: String,
         mime: String,
-        bytes: Vec<u8>,
+        content: crate::files::Content,
     },
     /// [`OsRequest::Download`] of a text that is secret (the recovery key, from the key
     /// backup popup): a `text/plain` file under `name`. The text is wiped from memory
@@ -327,12 +327,12 @@ pub enum OsRequest {
     /// (cancelled, failed, over cap, or unsupported sniffed container); drop any silent
     /// unlock clip unless a newer video plays. The terminal never gets it.
     ReleaseVideo,
-    /// The browser's: load `bytes` into the `<video>` overlay as a `Blob` of static type
+    /// The browser's: load `content` into the `<video>` overlay as a `Blob` of static type
     /// `mime` (empty: let the browser probe) for attempt `id` and start playback. Outcomes
     /// come back through [`App::on_video`]. The terminal never gets it.
     PlayVideo {
         id: u64,
-        bytes: Vec<u8>,
+        content: crate::files::Content,
         mime: &'static str,
         gif_loop: bool,
     },
@@ -439,8 +439,8 @@ impl std::fmt::Debug for OsRequest {
                     .field("multiple", multiple)
                     .finish();
             }
-            Self::Download { bytes, .. } => {
-                return write!(f, "Download({} bytes)", bytes.len());
+            Self::Download { content, .. } => {
+                return write!(f, "Download({} bytes)", content.size());
             }
             Self::DownloadSecret { .. } => "DownloadSecret",
             Self::ReadClipboard { .. } => "ReadClipboard",
@@ -553,14 +553,14 @@ impl std::fmt::Debug for OsRequest {
             Self::ReleaseVideo => "ReleaseVideo",
             Self::PlayVideo {
                 id,
-                bytes,
+                content,
                 mime,
                 gif_loop,
             } => {
                 return f
                     .debug_struct("PlayVideo")
                     .field("id", id)
-                    .field("bytes_len", &bytes.len())
+                    .field("bytes_len", &content.size())
                     .field("mime", mime)
                     .field("gif_loop", gif_loop)
                     .finish();
