@@ -50,6 +50,11 @@ pub(crate) fn log_kind(kind: &'static str) {
     web_sys::console::log_1(&JsValue::from_str(&format!("matrix-rat: {kind}")));
 }
 
+/// As [`log_kind`], with a number: how many there were of that kind.
+pub(crate) fn log_count(kind: &'static str, count: usize) {
+    web_sys::console::log_1(&JsValue::from_str(&format!("matrix-rat: {kind}: {count}")));
+}
+
 /// `N` random bytes from the browser (`crypto.getRandomValues`).
 pub(crate) fn random<const N: usize>() -> Option<[u8; N]> {
     let mut bytes = [0u8; N];
