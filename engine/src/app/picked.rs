@@ -32,8 +32,14 @@ enum Place {
     OwnAvatar(u64),
     /// The picture for this room, in its picture view, as it was opened then.
     RoomAvatar(String, u64),
-    /// The files waiting in the composer of this conversation, if one is open.
-    Composer(Option<Scope>),
+    /// The files waiting in the composer of this conversation, if one is open, along with
+    /// whether the room list already had focus when they were handed over (a paste or drop
+    /// while in the room list brings focus to the composer; moving to the room list while a
+    /// picked file is still reading keeps focus in the room list).
+    Composer {
+        scope: Option<Scope>,
+        from_sidebar: bool,
+    },
     /// Something without a field for files is open.
     Nowhere,
 }
@@ -57,7 +63,7 @@ impl std::fmt::Debug for FilePlace {
         f.write_str(match self.place {
             Place::OwnAvatar(_) => "FilePlace(own avatar)",
             Place::RoomAvatar(..) => "FilePlace(room avatar)",
-            Place::Composer(_) => "FilePlace(composer)",
+            Place::Composer { .. } => "FilePlace(composer)",
             Place::Nowhere => "FilePlace(nowhere)",
         })
     }
@@ -91,7 +97,10 @@ impl App {
                 Place::RoomAvatar(info.room_id.clone(), self.modal_gen)
             }
             _ if self.composer_covered() => Place::Nowhere,
-            _ => Place::Composer(self.attach_scope()),
+            _ => Place::Composer {
+                scope: self.attach_scope(),
+                from_sidebar: self.focus == Pane::Sidebar,
+            },
         };
         FilePlace {
             place,
@@ -138,7 +147,10 @@ impl App {
         match &place.place {
             Place::OwnAvatar(_) => self.own_avatar_picked(given, taken, refusal),
             Place::RoomAvatar(..) => self.room_avatar_picked(given, taken, refusal),
-            Place::Composer(scope) => self.attach_picked(scope.as_ref(), taken, refusal),
+            Place::Composer {
+                scope,
+                from_sidebar,
+            } => self.attach_picked(scope.as_ref(), *from_sidebar, taken, refusal),
             Place::Nowhere => {}
         }
     }
@@ -238,12 +250,13 @@ impl App {
     fn attach_picked(
         &mut self,
         scope: Option<&Scope>,
+        from_sidebar: bool,
         taken: Vec<Chosen>,
         refusal: Option<String>,
     ) {
         let open = scope.is_some() && self.attach_scope().as_ref() == scope;
-        let in_sidebar = self.focus == Pane::Sidebar;
-        if open && !self.composer_covered() && !in_sidebar {
+        let moved_to_sidebar = self.focus == Pane::Sidebar && !from_sidebar;
+        if open && !self.composer_covered() && !moved_to_sidebar {
             self.cancel_pending_jump();
         }
         let refused = refusal.is_some();
@@ -260,7 +273,7 @@ impl App {
         if open && !self.can_attach() {
             return;
         }
-        if !open || self.composer_covered() || in_sidebar {
+        if !open || self.composer_covered() || moved_to_sidebar {
             self.attach_behind(scope, open, taken, refused);
             return;
         }
@@ -1572,5 +1585,16 @@ mod tests {
         app.on_files_for(&place, vec![bytes("pic.png", &png(8, 8))]);
         assert_eq!(app.focus, Pane::Composer);
         assert_eq!(names(&app), ["pic.png"]);
+
+        // 5. Pasting or dropping while Sidebar ALREADY had focus focuses Composer (as in 1.9.1)
+        // so Enter sends the file instead of opening the room under the sidebar cursor.
+        let (mut app, _receiver) = connected(Platform::Browser);
+        let _ = screen(&mut app, 100, 30);
+        app.set_focus(Pane::Sidebar);
+        let place = app.file_place();
+        app.on_files_for(&place, vec![bytes("dropped.png", &png(8, 8))]);
+        assert_eq!(app.focus, Pane::Composer);
+        assert_eq!(names(&app), ["dropped.png"]);
+        assert_eq!(toast(&app), "");
     }
 }

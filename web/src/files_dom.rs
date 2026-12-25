@@ -25,7 +25,9 @@ use web_sys::{
 
 use crate::audio_dom::blob_from_bytes;
 use crate::dom;
-use crate::files::{self, BatchMemoryBudget, HeaderProbe, PendingDownloadUrls, SizeDecision};
+use crate::files::{
+    self, BatchMemoryBudget, HeaderProbe, PendingDownloadUrls, ReadingCounter, SizeDecision,
+};
 use crate::shell::{Shell, Work};
 use crate::{picture_small_dom, video_poster, video_poster_dom};
 
@@ -36,9 +38,9 @@ pub(crate) struct Files {
     picker: HtmlInputElement,
     /// Where the files go that the open picker is for.
     picking: RefCell<Option<FilePlace>>,
-    pending: RefCell<VecDeque<(FilePlace, Vec<File>)>>,
+    pending: RefCell<VecDeque<(FilePlace, Vec<File>, u64)>>,
     reading: Cell<bool>,
-    remaining: Cell<usize>,
+    counter: Cell<ReadingCounter>,
 }
 
 impl Files {
@@ -52,23 +54,24 @@ impl Files {
             picking: RefCell::new(None),
             pending: RefCell::new(VecDeque::new()),
             reading: Cell::new(false),
-            remaining: Cell::new(0),
+            counter: Cell::new(ReadingCounter::default()),
         })
     }
 
-    fn add_remaining(&self, shell: &Rc<Shell>, count: usize) {
-        let next = self.remaining.get().saturating_add(count);
-        self.remaining.set(next);
-        if !shell.stopped() {
-            shell.run(Work::ReadingFiles(next));
-        }
+    fn add_remaining(&self, count: usize) -> (u64, usize) {
+        let mut counter = self.counter.get();
+        let res = counter.add(count);
+        self.counter.set(counter);
+        res
     }
 
-    fn sub_remaining(&self, shell: &Rc<Shell>, count: usize) {
-        let prev = self.remaining.get();
-        let next = prev.saturating_sub(count);
-        self.remaining.set(next);
-        if next != prev && !shell.stopped() {
+    fn sub_remaining(&self, shell: &Rc<Shell>, generation: u64, count: usize) {
+        let mut counter = self.counter.get();
+        let changed = counter.sub(generation, count);
+        self.counter.set(counter);
+        if let Some(next) = changed
+            && !shell.stopped()
+        {
             shell.run(Work::ReadingFiles(next));
         }
     }
@@ -76,7 +79,9 @@ impl Files {
     pub(crate) fn clear_pending(&self) {
         self.picking.take();
         self.pending.borrow_mut().clear();
-        self.remaining.set(0);
+        let mut counter = self.counter.get();
+        counter.clear();
+        self.counter.set(counter);
     }
 
     fn clear_remaining(&self, shell: &Rc<Shell>) {
@@ -126,8 +131,13 @@ impl Files {
             return;
         }
         let count = batch.len();
-        self.pending.borrow_mut().push_back((place, batch));
-        self.add_remaining(shell, count);
+        let (generation, next) = self.add_remaining(count);
+        self.pending
+            .borrow_mut()
+            .push_back((place, batch, generation));
+        if !shell.stopped() {
+            shell.run(Work::ReadingFiles(next));
+        }
         if self.reading.replace(true) {
             return;
         }
@@ -153,17 +163,19 @@ async fn drain_batches(weak: &Weak<Shell>) {
             let next = shell.files().pending.borrow_mut().pop_front();
             if next.is_none() {
                 shell.files().reading.set(false);
-                let prev = shell.files().remaining.replace(0);
-                if prev != 0 {
+                let mut counter = shell.files().counter.get();
+                let reset = counter.finish_idle();
+                shell.files().counter.set(counter);
+                if let Some(0) = reset {
                     shell.run(Work::ReadingFiles(0));
                 }
             }
             next
         };
-        let Some((place, batch)) = next else {
+        let Some((place, batch, generation)) = next else {
             return;
         };
-        let picked = read_batch(weak, batch, place.is_avatar()).await;
+        let picked = read_batch(weak, batch, place.is_avatar(), generation).await;
         if picked.is_empty() {
             continue;
         }
@@ -212,15 +224,11 @@ async fn extract_image_small(file: &File, size: u64) -> (Option<BrowserThumbnail
     }
 }
 
-/// Reads one batch of `File` handles sequentially, checking size against what the app
-/// sends of one file (`App::send_limit`: 100 MiB, or the server's limit where that is
-/// smaller) BEFORE calling `arrayBuffer()` and re-checking the returned buffer length
-/// before copying into WASM memory. A file larger than `BIG_FILE` (20 MB), or one that
-/// would push cumulative in-memory attachments past [`files::MAX_WHOLE_BATCH_BYTES`], is
-/// kept as `Source::Picked` and read in 2 MiB slices as it is sent. A single picture for an
-/// avatar field (`for_avatar`) is read whole.
+/// Decrements the active reading count as each file in a batch completes (or on early
+/// exit), guarded by `generation` so a stale batch after logout cannot affect a new one.
 struct BatchRemainingGuard<'a> {
     weak: &'a Weak<Shell>,
+    generation: u64,
     left: usize,
 }
 
@@ -231,7 +239,7 @@ impl BatchRemainingGuard<'_> {
         }
         self.left -= 1;
         if let Some(shell) = self.weak.upgrade() {
-            shell.files().sub_remaining(&shell, 1);
+            shell.files().sub_remaining(&shell, self.generation, 1);
         }
     }
 }
@@ -244,14 +252,27 @@ impl Drop for BatchRemainingGuard<'_> {
         let left = self.left;
         self.left = 0;
         if let Some(shell) = self.weak.upgrade() {
-            shell.files().sub_remaining(&shell, left);
+            shell.files().sub_remaining(&shell, self.generation, left);
         }
     }
 }
 
-async fn read_batch(weak: &Weak<Shell>, batch: Vec<File>, for_avatar: bool) -> Vec<Picked> {
+/// Reads one batch of `File` handles sequentially, checking size against what the app
+/// sends of one file (`App::send_limit`: 100 MiB, or the server's limit where that is
+/// smaller) BEFORE calling `arrayBuffer()` and re-checking the returned buffer length
+/// before copying into WASM memory. A file larger than `BIG_FILE` (20 MB), or one that
+/// would push cumulative in-memory attachments past [`files::MAX_WHOLE_BATCH_BYTES`], is
+/// kept as `Source::Picked` and read in 2 MiB slices as it is sent. A single picture for an
+/// avatar field (`for_avatar`) is read whole.
+async fn read_batch(
+    weak: &Weak<Shell>,
+    batch: Vec<File>,
+    for_avatar: bool,
+    generation: u64,
+) -> Vec<Picked> {
     let mut remaining = BatchRemainingGuard {
         weak,
+        generation,
         left: batch.len(),
     };
     let Some(existing_bytes) = weak

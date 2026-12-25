@@ -54,6 +54,7 @@ struct EncoderPool {
     next_id: u64,
     pending: HashMap<u64, Function>,
     idle_gen: u64,
+    terminate_gen: u64,
 }
 
 thread_local! {
@@ -62,8 +63,40 @@ thread_local! {
 
 enum WorkerAttempt {
     Reply(WorkerReply),
-    /// Terminated deliberately (`stop_inner` / `pagehide`) or timed out: do not fall back.
+    /// Terminated deliberately (`stop_inner` / `pagehide`) or job `deadline` exhausted:
+    /// do not fall back to `toDataURL`.
     Stop,
+}
+
+/// Restarts the idle shutdown timer if `encode_via_worker` exits or is cancelled between
+/// `ensure_worker` (which cancels the previous idle timer) and registering the job in
+/// `pending`. Disarmed once [`PendingJobGuard`] takes over.
+struct IdleRearmGuard {
+    worker_gen: Option<u64>,
+}
+
+impl Drop for IdleRearmGuard {
+    fn drop(&mut self) {
+        let Some(worker_gen) = self.worker_gen.take() else {
+            return;
+        };
+        let idle_gen = POOL.with(|slot| {
+            let mut pool = slot.borrow_mut();
+            if pool
+                .worker
+                .as_ref()
+                .is_some_and(|w| w.generation == worker_gen)
+                && pool.pending.is_empty()
+            {
+                Some(bump_idle_gen(&mut pool))
+            } else {
+                None
+            }
+        });
+        if let Some(idle_gen) = idle_gen {
+            spawn_idle_shutdown(idle_gen);
+        }
+    }
 }
 
 /// Ensures a cancelled or dropped job removes its entry from `pending` and restarts the
@@ -264,21 +297,22 @@ fn spawn_worker(generation: u64) -> Option<LiveWorker> {
     })
 }
 
-fn ensure_worker() -> Result<(Worker, u64), WorkerReply> {
+fn ensure_worker() -> Result<(Worker, u64, u64), WorkerReply> {
     let existing = POOL.with(|slot| {
         let mut pool = slot.borrow_mut();
         if !pool.health.can_use_worker() {
             return Err(WorkerReply::Unsupported);
         }
         bump_idle_gen(&mut pool);
+        let term_gen = pool.terminate_gen;
         if let Some(live) = &pool.worker {
-            return Ok(Some((live.worker.clone(), live.generation)));
+            return Ok(Some((live.worker.clone(), live.generation, term_gen)));
         }
         pool.next_worker_gen = pool.next_worker_gen.wrapping_add(1);
         Ok(None)
     });
     let generation = match existing {
-        Ok(Some(pair)) => return Ok(pair),
+        Ok(Some(triple)) => return Ok(triple),
         Ok(None) => POOL.with(|slot| slot.borrow().next_worker_gen),
         Err(reply) => return Err(reply),
     };
@@ -296,19 +330,25 @@ fn ensure_worker() -> Result<(Worker, u64), WorkerReply> {
         if !pool.health.can_use_worker() {
             return Err(live);
         }
+        let term_gen = pool.terminate_gen;
         if let Some(current) = &pool.worker {
-            return Ok((current.worker.clone(), current.generation, Some(live)));
+            return Ok((
+                current.worker.clone(),
+                current.generation,
+                term_gen,
+                Some(live),
+            ));
         }
         bump_idle_gen(&mut pool);
         pool.worker = Some(live);
-        Ok((handle.clone(), generation, None))
+        Ok((handle.clone(), generation, term_gen, None))
     });
     match displaced {
-        Ok((worker, cur_gen, extra)) => {
+        Ok((worker, cur_gen, term_gen, extra)) => {
             if let Some(extra) = extra {
                 extra.shutdown();
             }
-            Ok((worker, cur_gen))
+            Ok((worker, cur_gen, term_gen))
         }
         Err(extra) => {
             extra.shutdown();
@@ -372,13 +412,31 @@ async fn encode_via_worker(
     quality: f64,
     deadline: Instant,
 ) -> WorkerAttempt {
-    let (worker, worker_gen) = match ensure_worker() {
-        Ok(pair) => pair,
+    let now = Instant::now();
+    if now >= deadline {
+        return WorkerAttempt::Stop;
+    }
+    let worker_deadline =
+        now + canvas_encode::worker_budget(deadline.saturating_duration_since(now));
+    let (worker, worker_gen, term_gen) = match ensure_worker() {
+        Ok(triple) => triple,
         Err(reply) => return WorkerAttempt::Reply(reply),
     };
-    let Some(bitmap) = create_canvas_bitmap(canvas, deadline).await else {
-        if Instant::now() >= deadline {
+    let mut idle_rearm = IdleRearmGuard {
+        worker_gen: Some(worker_gen),
+    };
+    let Some(bitmap) = create_canvas_bitmap(canvas, worker_deadline).await else {
+        if POOL.with(|slot| slot.borrow().terminate_gen != term_gen) {
             return WorkerAttempt::Stop;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return WorkerAttempt::Stop;
+        }
+        if now >= worker_deadline {
+            idle_rearm.worker_gen = None;
+            handle_worker_failure(worker_gen);
+            return WorkerAttempt::Reply(WorkerReply::TimedOut);
         }
         return WorkerAttempt::Reply(WorkerReply::Error);
     };
@@ -387,7 +445,13 @@ async fn encode_via_worker(
         bitmap.close();
         return WorkerAttempt::Stop;
     }
-    let remaining = deadline.saturating_duration_since(now);
+    if now >= worker_deadline {
+        bitmap.close();
+        idle_rearm.worker_gen = None;
+        handle_worker_failure(worker_gen);
+        return WorkerAttempt::Reply(WorkerReply::TimedOut);
+    }
+    let wait = worker_deadline.saturating_duration_since(now);
     let mut resolve_fn: Option<Function> = None;
     let promise = Promise::new(&mut |resolve, _reject| {
         resolve_fn = Some(resolve);
@@ -396,24 +460,31 @@ async fn encode_via_worker(
         bitmap.close();
         return WorkerAttempt::Reply(WorkerReply::Error);
     };
-    let id = POOL.with(|slot| {
+    let registered = POOL.with(|slot| {
         let mut pool = slot.borrow_mut();
+        if pool.terminate_gen != term_gen {
+            return Err(WorkerAttempt::Stop);
+        }
         if pool
             .worker
             .as_ref()
             .is_none_or(|w| w.generation != worker_gen)
         {
-            return None;
+            return Err(WorkerAttempt::Reply(WorkerReply::Error));
         }
         bump_idle_gen(&mut pool);
         let id = alloc_job_id(&mut pool);
         pool.pending.insert(id, resolve);
-        Some(id)
+        Ok(id)
     });
-    let Some(id) = id else {
-        bitmap.close();
-        return WorkerAttempt::Reply(WorkerReply::Error);
+    let id = match registered {
+        Ok(id) => id,
+        Err(attempt) => {
+            bitmap.close();
+            return attempt;
+        }
     };
+    idle_rearm.worker_gen = None;
     let mut guard = PendingJobGuard {
         id: Some(id),
         worker_gen,
@@ -442,7 +513,7 @@ async fn encode_via_worker(
         drop(guard);
         return WorkerAttempt::Reply(WorkerReply::Error);
     }
-    match timeout(remaining, JsFuture::from(promise)).await {
+    match timeout(wait, JsFuture::from(promise)).await {
         Ok(Ok(val)) => {
             guard.id = None;
             let attempt = decode_worker_message(&val);
@@ -452,13 +523,13 @@ async fn encode_via_worker(
             attempt
         }
         Ok(Err(_)) => {
-            guard.id = None;
+            drop(guard);
             WorkerAttempt::Reply(WorkerReply::Error)
         }
         Err(_) => {
             guard.id = None;
-            terminate_worker_if_gen(worker_gen, "error");
-            WorkerAttempt::Stop
+            handle_worker_failure(worker_gen);
+            WorkerAttempt::Reply(WorkerReply::TimedOut)
         }
     }
 }
@@ -519,6 +590,7 @@ pub(crate) async fn canvas_to_bytes(
 pub(crate) fn terminate() {
     let action = POOL.with(|slot| {
         let mut pool = slot.borrow_mut();
+        pool.terminate_gen = pool.terminate_gen.wrapping_add(1);
         let live = pool.worker.take();
         let pending: Vec<Function> = pool.pending.drain().map(|(_, f)| f).collect();
         bump_idle_gen(&mut pool);

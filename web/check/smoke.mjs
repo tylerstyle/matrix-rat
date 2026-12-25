@@ -14302,6 +14302,8 @@ if (sessionUrl && part("video-poster")) {
     const photoPath = join(posterDir, "photo.png");
     writeFileSync(photoPath, photoBytes);
     const fallbackBytes = makeGradientPng(1600, 1200, true);
+    const hungPath = join(posterDir, "hung.png");
+    writeFileSync(hungPath, fallbackBytes);
     const fallbackPath = join(posterDir, "fallback.png");
     writeFileSync(fallbackPath, fallbackBytes);
     ok("video-poster: synthetic 960x540 WebM fixture created in Chromium",
@@ -14569,7 +14571,64 @@ if (sessionUrl && part("video-poster")) {
       memBefore > 0 && memAfter - memBefore < (PHOTO[0] * PHOTO[1] * 4) / 2,
       `${(memBefore / 1e6).toFixed(1)} MB -> ${(memAfter / 1e6).toFixed(1)} MB`);
 
-    // 4. Worker replies `unsupported` -> falls back cleanly to bounded toDataURL (still zero toBlob calls).
+    // 4. Worker never answers -> 1 s worker timeout fires, falls back to toDataURL in < 2 s (zero toBlob calls).
+    const beforeHung = await videoWatchState(videoPage);
+    await videoPage.eval(`(() => {
+      window.__origPostForHung = Worker.prototype.postMessage;
+      Worker.prototype.postMessage = function (msg) {
+        if (msg && typeof msg.id === "number" && msg.bitmap) {
+          try { msg.bitmap.close(); } catch (_) {}
+          return;
+        }
+        return window.__origPostForHung.apply(this, arguments);
+      };
+      return true;
+    })()`);
+    let hungChip = false;
+    let hungElapsedMs = -1;
+    let hungEv = null;
+    try {
+      const chooserHungP = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === videoPage.sessionId);
+      await videoPage.key("a", "KeyA", 65, 1); // Alt-A
+      const chooserHung = await chooserHungP.catch(() => null);
+      const hungStart = Date.now();
+      if (chooserHung) {
+        await videoPage.cmd("DOM.setFileInputFiles", {
+          backendNodeId: chooserHung.backendNodeId,
+          files: [hungPath],
+        });
+      }
+      hungChip = opened && !!chooserHung && (await videoPage.waitFor(
+        (t) => t.includes("hung.png") && t.includes("✕"),
+        "hung.png attached",
+        10000,
+      ));
+      hungElapsedMs = Date.now() - hungStart;
+      await videoPage.key("Enter", "Enter", 13);
+      await videoPage.waitGone("✕", 20000);
+      hungEv = roomId ? await waitEventInRoom("hung.png", 30000) : null;
+    } finally {
+      await videoPage.eval(`(() => {
+        if (window.__origPostForHung) {
+          Worker.prototype.postMessage = window.__origPostForHung;
+          delete window.__origPostForHung;
+        }
+        return true;
+      })()`).catch(() => {});
+    }
+    const afterHung = await videoWatchState(videoPage);
+    const hungThumb = hungEv?.content?.info?.thumbnail_info || {};
+    ok("video-poster: when Worker never answers, 1 s timeout falls back to toDataURL under 2 s with zero toBlob calls",
+      hungChip && hungElapsedMs >= 0 && hungElapsedMs < 2000 &&
+        hungEv?.content?.msgtype === "m.image" &&
+        hungThumb.mimetype === "image/jpeg" && hungThumb.w === 800 && hungThumb.h === 600 &&
+        afterHung.toDataUrlCalls > beforeHung.toDataUrlCalls &&
+        afterHung.toBlobCalls === 0,
+      `chip=${hungChip} elapsed=${hungElapsedMs}ms thumb=${hungThumb.w}x${hungThumb.h} ${hungThumb.mimetype} ` +
+        `toDataUrl=${beforeHung.toDataUrlCalls}->${afterHung.toDataUrlCalls} ` +
+        `toBlob=${afterHung.toBlobCalls}`);
+
+    // 5. Worker replies `unsupported` -> falls back cleanly to bounded toDataURL (still zero toBlob calls).
     const beforeFallback = await videoWatchState(videoPage);
     await videoPage.eval(`(() => {
       window.__origPostForFallback = Worker.prototype.postMessage;

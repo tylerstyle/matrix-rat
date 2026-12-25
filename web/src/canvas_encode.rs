@@ -3,6 +3,20 @@
 //! and worker reply / fallback state transitions. Tested natively in
 //! `cargo test -p matrix-rat-web`.
 
+use std::time::Duration;
+
+/// Per-job time limit for the off-thread encode worker before terminating it and falling
+/// back to `HTMLCanvasElement.toDataURL` (if the caller's overall deadline still has time
+/// left). Protects against a slow first fetch of `encode_worker.js` or a stalled worker
+/// consuming the entire 3 s poster / 5 s photo budget.
+pub const WORKER_JOB_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Caps a single worker attempt at [`WORKER_JOB_TIMEOUT`] while never exceeding the
+/// caller's `remaining` time before `deadline`.
+pub fn worker_budget(remaining: Duration) -> Duration {
+    remaining.min(WORKER_JOB_TIMEOUT)
+}
+
 /// Validates `<meta name="encode-worker" content="encode-worker-<16hex>.js" />`.
 pub fn parse_encode_worker_meta(raw: &str) -> Option<&str> {
     let hex = raw.strip_prefix("encode-worker-")?.strip_suffix(".js")?;
@@ -183,6 +197,7 @@ pub enum WorkerReply {
     Oversized,
     Unsupported,
     Error,
+    TimedOut,
 }
 
 /// Next step after a worker encode request finishes.
@@ -197,7 +212,8 @@ pub enum EncodeOutcome {
 }
 
 /// Applies `reply` to `health` and decides whether to return bytes, stop, or fall back to
-/// `toDataURL`. Never falls back on [`WorkerReply::Oversized`].
+/// `toDataURL`. Never falls back on [`WorkerReply::Oversized`]. A timeout before any
+/// worker success marks the backend unsupported, matching [`WorkerHealth::on_worker_error`].
 pub fn classify_worker_reply(
     reply: WorkerReply,
     health: &mut WorkerHealth,
@@ -211,6 +227,14 @@ pub fn classify_worker_reply(
         WorkerReply::Oversized => EncodeOutcome::Stop,
         WorkerReply::Unsupported => {
             health.on_unsupported();
+            if has_time_left {
+                EncodeOutcome::FallbackDataUrl
+            } else {
+                EncodeOutcome::Stop
+            }
+        }
+        WorkerReply::TimedOut => {
+            health.on_worker_error();
             if has_time_left {
                 EncodeOutcome::FallbackDataUrl
             } else {
@@ -467,5 +491,43 @@ mod tests {
             classify_worker_reply(WorkerReply::Unsupported, &mut unsup, false),
             EncodeOutcome::Stop
         );
+
+        // Worker budget caps each attempt at WORKER_JOB_TIMEOUT without exceeding remaining.
+        assert_eq!(worker_budget(Duration::from_secs(5)), WORKER_JOB_TIMEOUT);
+        assert_eq!(worker_budget(Duration::from_secs(3)), WORKER_JOB_TIMEOUT);
+        assert_eq!(
+            worker_budget(Duration::from_millis(400)),
+            Duration::from_millis(400)
+        );
+        assert_eq!(worker_budget(Duration::ZERO), Duration::ZERO);
+
+        // TimedOut before any success marks Unsupported and falls back while time remains.
+        let mut hung_fresh = WorkerHealth::default();
+        assert_eq!(
+            classify_worker_reply(WorkerReply::TimedOut, &mut hung_fresh, true),
+            EncodeOutcome::FallbackDataUrl
+        );
+        assert_eq!(hung_fresh.backend(), EncodeBackend::Unsupported);
+        assert!(!hung_fresh.can_use_worker());
+
+        // TimedOut with no time left stops, still latching Unsupported on a fresh worker.
+        let mut hung_late = WorkerHealth::default();
+        assert_eq!(
+            classify_worker_reply(WorkerReply::TimedOut, &mut hung_late, false),
+            EncodeOutcome::Stop
+        );
+        assert!(!hung_late.can_use_worker());
+
+        // TimedOut AFTER a prior success falls back to toDataURL without latching Unsupported.
+        let mut hung_warm = WorkerHealth::default();
+        assert_eq!(
+            classify_worker_reply(WorkerReply::Ok(vec![4, 5]), &mut hung_warm, true),
+            EncodeOutcome::Bytes(vec![4, 5])
+        );
+        assert_eq!(
+            classify_worker_reply(WorkerReply::TimedOut, &mut hung_warm, true),
+            EncodeOutcome::FallbackDataUrl
+        );
+        assert!(hung_warm.can_use_worker());
     }
 }
