@@ -298,7 +298,7 @@ const workerLog = [];
 // gif-browser, touch, keybar, viewport, field, kb, doctor, framed, scheme, session,
 // leftovers-live, avatars, decode, playback, video-poster, send-memory, big-upload,
 // picture-metadata, video, emoji-web, voice, links, files, push, worker, olm-unwedge,
-// crash-note, browser-crash-safety, session-end, phone-live; opt-in oauth, store-race,
+// crash-note, browser-crash-safety, session-end, wake, phone-live; opt-in oauth, store-race,
 // store-race-ungated, wake-count, wake-again and crash-note-panic).
 const onlyList = process.env.SMOKE_ONLY
   ? process.env.SMOKE_ONLY.split(",").map((s) => s.trim()).filter(Boolean)
@@ -22074,6 +22074,90 @@ const isWritten = (screen, said) => {
   const [above, below] = screen.split("3 Message");
   return below !== undefined && below.includes(said) && !above.includes(said);
 };
+
+// --- 9b. A tab that the browser froze, and that wakes: it runs on, it loads again, or it has stopped ---
+if (sessionUrl && part("wake")) {
+  const run = Math.random().toString(36).slice(2, 8);
+  const password = `wake-${run}-pass`;
+  const user = `wake_tab_${run}`;
+  const own = await newAccount(user, password);
+  const sender = await newAccount(`wake_by_${run}`, password);
+  const room = (await askServer(sender.token, "POST", "createRoom", { name: "Wake", preset: "private_chat", invite: [own.id] })).json?.room_id ?? "";
+  secrets.push(room);
+  await askServer(own.token, "POST", `join/${encodeURIComponent(room)}`, {});
+  const tab = await Page.open("wake", null);
+  let over = null;
+  try {
+    await tab.cmd("Runtime.addBinding", { name: "__raceNow" });
+    await tab.cmd("Page.addScriptToEvaluateOnNewDocument", { source: RACE });
+    await tab.navigate(sessionUrl);
+    const { loggedIn, record } = await logInOn(tab, user, password);
+    const opened = await openRoomBy(tab, "Wake");
+    await useUpSpareKeys(sender.token, record);
+    let sent = 0;
+    const news = async () => {
+      await claimKey(sender.token, record);
+      sent += 1;
+      await askServer(sender.token, "PUT", `rooms/${encodeURIComponent(room)}/send/m.room.message/wake_${run}_${sent}`, { msgtype: "m.text", body: `news-${sent}` });
+    };
+    // In the background as a real tab: another one of its window lies over it.
+    over = await Page.open("wake-over", new URL("manifest.webmanifest", sessionUrl).href, 1280, 800, "dark", tab.browserContextId, false);
+    await tab.cmd("Emulation.setFocusEmulationEnabled", { enabled: false });
+    const freeze = async () => {
+      await over.cmd("Page.bringToFront");
+      await sleep(300);
+      await tab.cmd("Page.setWebLifecycleState", { state: "frozen" });
+      await sleep(500);
+    };
+    // As when its user comes back: shown, which wakes it.
+    const wake = async (said) => {
+      const before = linesOf(said);
+      await tab.cmd("Page.bringToFront");
+      await tab.cmd("Page.setWebLifecycleState", { state: "active" });
+      for (let n = 0; n < 50 && linesOf(said) === before; n++) await sleep(100);
+      return linesOf(said) - before;
+    };
+    await tab.eval("window.__sameDocument = true");
+
+    await freeze();
+    const ranOn = await wake(RUNS_ON);
+    await news();
+    const syncsOn = await tab.waitText("news-1", 15000);
+    const same = await tab.eval("window.__sameDocument === true");
+    ok("wake: a tab that was frozen while nothing was written runs on, and syncs, without loading again",
+      loggedIn && opened && ranOn === 1 && syncsOn && same && !(await tab.overlay()).shown,
+      `ran on=${ranOn}, synced=${syncsOn}, same document=${same}`);
+
+    await tab.type("half a sentence");
+    await sleep(2500);
+    const startsBefore = linesOf("session restored");
+    await freeze();
+    const refused = await tab.eval(`(() => { try { indexedDB.open("mr-check"); return ""; } catch (err) { return err.name; } })()`);
+    const again = await wake(LOADS_AGAIN);
+    const back = await tab.waitFor((t) => isSyncedScreen(t) && t.split("\n")[0].includes("Wake") && isWritten(t, "half a sentence"),
+      "the room and its draft after the reload", 30000);
+    const starts = linesOf("session restored") - startsBefore;
+    const anew = await tab.eval("window.__sameDocument === undefined");
+    ok("wake: a tab that was refused a write while it was frozen loads again once, with the same room and its draft",
+      refused === "AbortError" && again === 1 && back && starts === 1 && anew,
+      `refused=${refused}, said=${again}, back=${back}, starts=${starts}, new document=${anew}`);
+
+    await afterStart(tab, user);
+    await over.cmd("Page.bringToFront");
+    await sleep(1000);
+    const race = await raceOnce({ tabA: tab, reader: over, record, mode: "put", news, user, settle: 1000 });
+    ok("wake: a tab frozen in a write of its keys leaves those of the tab that took over as they are, and stops",
+      race.missed === "" && !race.over && race.late.length === 0 && race.stopped,
+      `missed=${race.missed}, written over=${race.over}, writes after waking=${race.late.length}, stopped=${race.stopped}`);
+  } finally {
+    if (over) await over.close().catch(() => {});
+    await tab.close().catch(() => {});
+    for (const { token } of [own, sender]) {
+      await askServer(token, "POST", `rooms/${encodeURIComponent(room)}/leave`, {}).catch(() => {});
+      await askServer(token, "POST", "logout/all", {}).catch(() => {});
+    }
+  }
+}
 
 // --- 10. Opt-in (SMOKE_ONLY=store-race, or store-race-<moment> for one): a tab that wakes, and the account in the store ---
 // Tab A is frozen while it handles a sync's answer; tab B takes the session over, moves
