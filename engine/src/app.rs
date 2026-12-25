@@ -4624,17 +4624,7 @@ impl App {
                 typing: false,
             });
         }
-        // An edit belongs to its room; any aside draft whose command became plain text
-        // returns to the composer before the draft is saved to the store.
-        self.cancel_compose();
-        self.reclaim_aside_if_plain();
-        self.save_draft();
-        // If the carried command was cleared to empty, put its aside draft (and marks)
-        // back onto the room; if a command is still typed, its own marks stay with it
-        // while the aside draft and its marks stay together in `drafts.aside`.
-        if self.composer.text().trim().is_empty() {
-            self.restore_aside_draft();
-        }
+        self.settle_draft();
         let draft = self.composer.take();
         if let Some(room) = self.open_index().and_then(|open| self.rooms.get_mut(open)) {
             let old_id = room.id.clone();
@@ -6036,6 +6026,20 @@ impl App {
             if self.timeline.selected.is_none() {
                 self.set_focus(Pane::Composer);
             }
+        }
+    }
+
+    /// Before the open conversation is left, for another one or for none: an edit is given up,
+    /// as it belongs to the messages there, and the unsent text goes to the store while it
+    /// still is the open draft. A draft kept aside for a command that has become plain text, or
+    /// was deleted, is in the composer again after that, with its marks: else it would be
+    /// hidden there at the return. One whose command is still typed stays aside.
+    fn settle_draft(&mut self) {
+        self.cancel_compose();
+        self.reclaim_aside_if_plain();
+        self.save_draft();
+        if self.composer.text().trim().is_empty() {
+            self.restore_aside_draft();
         }
     }
 

@@ -273,10 +273,8 @@ impl App {
         self.fs_queries.pending_send = None;
         self.stop_recording();
         self.stop_draft_audio();
-        // The room's unsent text goes to the store while it still is the open draft.
-        self.save_draft();
-        // An edit belongs to the room's messages; the room's draft waits for the return.
-        self.cancel_compose();
+        // (An edit belongs to the room's messages; the room's draft waits for the return.)
+        self.settle_draft();
         let room_draft = self.composer.take();
         self.save_room_marks(&room_id);
         let key = root.clone().unwrap_or_else(|| format!("demo:{index}"));
@@ -340,8 +338,7 @@ impl App {
         self.fs_queries.pending_send = None;
         self.stop_recording();
         self.stop_draft_audio();
-        self.save_draft();
-        self.cancel_compose();
+        self.settle_draft();
         let room_draft = self.composer.take();
         self.save_room_marks(&room_id);
         let draft = self
@@ -404,14 +401,7 @@ impl App {
             self.close_timeline_viewer();
             self.stop_recording();
             self.stop_draft_audio();
-            // The thread's unsent text goes to the store while it still is the open draft. A
-            // draft that waits for a command there is back if the command is gone
-            // (`leave_open_room`).
-            self.cancel_compose();
-            self.save_draft();
-            if self.composer.text().trim().is_empty() {
-                self.restore_aside_draft();
-            }
+            self.settle_draft();
         }
         let Some(view) = self.threads.open.take() else {
             return false;
