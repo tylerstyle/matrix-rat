@@ -13,39 +13,26 @@ use serde::Deserialize;
 
 use crate::storage::{Key, Listing, Storage};
 
-const BUILTIN: &[(&str, &str)] = &[
-    ("rat-dark", include_str!("../../themes/rat-dark.toml")),
-    ("rat-light", include_str!("../../themes/rat-light.toml")),
-    (
-        "catppuccin-mocha",
-        include_str!("../../themes/catppuccin-mocha.toml"),
-    ),
-    (
-        "catppuccin-latte",
-        include_str!("../../themes/catppuccin-latte.toml"),
-    ),
-    (
-        "gruvbox-dark",
-        include_str!("../../themes/gruvbox-dark.toml"),
-    ),
-    (
-        "gruvbox-light",
-        include_str!("../../themes/gruvbox-light.toml"),
-    ),
-    ("tokyo-night", include_str!("../../themes/tokyo-night.toml")),
-    ("nord", include_str!("../../themes/nord.toml")),
-    ("dracula", include_str!("../../themes/dracula.toml")),
-    ("rose-pine", include_str!("../../themes/rose-pine.toml")),
-    (
-        "solarized-light",
-        include_str!("../../themes/solarized-light.toml"),
-    ),
-    (
-        "high-contrast",
-        include_str!("../../themes/high-contrast.toml"),
-    ),
-    ("terminal", include_str!("../../themes/terminal.toml")),
-];
+struct BuiltinStyleOverride {
+    role: Role,
+    fg: Option<Color>,
+    bg: Option<Color>,
+    bold: bool,
+    italic: bool,
+    dim: bool,
+    underline: bool,
+    reversed: bool,
+}
+
+struct BuiltinTheme {
+    slug: &'static str,
+    name: &'static str,
+    palette: Palette,
+    ui_overrides: &'static [BuiltinStyleOverride],
+    users: &'static [Color],
+}
+
+include!(concat!(env!("OUT_DIR"), "/builtin_themes.rs"));
 
 pub const DEFAULT_THEME: &str = "rat-dark";
 /// The default theme's light partner: while the theme is `rat-dark` and `theme_light` names
@@ -127,7 +114,7 @@ roles! {
     Spoiler => "spoiler",
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Palette {
     bg: Color,
     surface: Color,
@@ -277,16 +264,48 @@ impl Theme {
     }
 
     pub fn builtin_names() -> Vec<String> {
-        BUILTIN.iter().map(|(name, _)| (*name).to_owned()).collect()
+        BUILTIN_THEMES
+            .iter()
+            .map(|theme| theme.slug.to_owned())
+            .collect()
     }
 
-    #[expect(
-        clippy::expect_used,
-        reason = "the built-in themes are compiled in, and tests parse every one"
-    )]
     pub fn builtin(name: &str) -> Option<Theme> {
-        let (_, source) = BUILTIN.iter().find(|(n, _)| *n == name)?;
-        Some(Self::parse(source, name).expect("built-in themes are valid"))
+        let spec = BUILTIN_THEMES.iter().find(|theme| theme.slug == name)?;
+        let mut styles: Vec<Style> = Role::ALL
+            .iter()
+            .map(|role| default_style(*role, &spec.palette))
+            .collect();
+        for ov in spec.ui_overrides {
+            let mut style = Style::new();
+            if let Some(fg) = ov.fg {
+                style = style.fg(fg);
+            }
+            if let Some(bg) = ov.bg {
+                style = style.bg(bg);
+            }
+            for (on, modifier) in [
+                (ov.bold, Modifier::BOLD),
+                (ov.italic, Modifier::ITALIC),
+                (ov.dim, Modifier::DIM),
+                (ov.underline, Modifier::UNDERLINED),
+                (ov.reversed, Modifier::REVERSED),
+            ] {
+                if on {
+                    style = style.add_modifier(modifier);
+                }
+            }
+            styles[ov.role as usize] = style;
+        }
+        Some(Theme {
+            name: spec.name.to_owned(),
+            palette: spec.palette,
+            styles,
+            users: spec.users.to_vec(),
+            low_color: false,
+            no_color: false,
+            warnings: Vec::new(),
+        })
     }
 
     /// The user's theme `name`, as `storage` keeps it.
@@ -1295,5 +1314,59 @@ hover = "primary"
         assert_eq!(term.fg, None);
         assert_eq!(term.is_light(), None);
         assert!(term.primary.is_some());
+    }
+
+    #[test]
+    fn prebuilt_builtin_themes_match_parsed_toml_sources() {
+        const SOURCES: &[(&str, &str)] = &[
+            ("rat-dark", include_str!("../../themes/rat-dark.toml")),
+            ("rat-light", include_str!("../../themes/rat-light.toml")),
+            (
+                "catppuccin-mocha",
+                include_str!("../../themes/catppuccin-mocha.toml"),
+            ),
+            (
+                "catppuccin-latte",
+                include_str!("../../themes/catppuccin-latte.toml"),
+            ),
+            (
+                "gruvbox-dark",
+                include_str!("../../themes/gruvbox-dark.toml"),
+            ),
+            (
+                "gruvbox-light",
+                include_str!("../../themes/gruvbox-light.toml"),
+            ),
+            ("tokyo-night", include_str!("../../themes/tokyo-night.toml")),
+            ("nord", include_str!("../../themes/nord.toml")),
+            ("dracula", include_str!("../../themes/dracula.toml")),
+            ("rose-pine", include_str!("../../themes/rose-pine.toml")),
+            (
+                "solarized-light",
+                include_str!("../../themes/solarized-light.toml"),
+            ),
+            (
+                "high-contrast",
+                include_str!("../../themes/high-contrast.toml"),
+            ),
+            ("terminal", include_str!("../../themes/terminal.toml")),
+        ];
+        let names: Vec<String> = SOURCES.iter().map(|(n, _)| (*n).to_owned()).collect();
+        assert_eq!(Theme::builtin_names(), names);
+        for &(slug, source) in SOURCES {
+            let prebuilt = Theme::builtin(slug).unwrap();
+            let parsed = Theme::parse(source, slug).unwrap();
+            assert!(parsed.warnings.is_empty(), "{slug}: {:?}", parsed.warnings);
+            assert!(
+                prebuilt.warnings.is_empty(),
+                "{slug}: {:?}",
+                prebuilt.warnings
+            );
+            assert_eq!(prebuilt.name, parsed.name, "{slug}");
+            assert_eq!(prebuilt.palette, parsed.palette, "{slug}");
+            assert_eq!(prebuilt.styles, parsed.styles, "{slug}");
+            assert_eq!(prebuilt.users, parsed.users, "{slug}");
+            assert_eq!(prebuilt.page_colors(), parsed.page_colors(), "{slug}");
+        }
     }
 }

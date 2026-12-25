@@ -14,6 +14,8 @@ use std::process::Command;
 
 #[path = "build_git.rs"]
 mod build_git;
+#[path = "build_themes.rs"]
+mod build_themes;
 
 fn main() {
     println!("cargo:rerun-if-env-changed=MATRIX_RAT_BUILD_COMMIT");
@@ -24,6 +26,10 @@ fn main() {
 
     if let Some(root) = repo_root.as_deref() {
         watch_git_head(root);
+        let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap_or_default());
+        if let Err(err) = build_themes::generate(root, &out_dir) {
+            panic!("failed to compile built-in themes: {err}");
+        }
     }
 
     let commit = resolve_commit(repo_root.as_deref());
