@@ -19,8 +19,8 @@ type. No new features.
 - **The first visit loads @SIZE@** (@SIZE 1.9.1@ with 1.9.1).
 - **Saving and playing big files in the browser** goes in small pieces: saving 50 MB takes about 1 MB
   of the app's memory instead of 50. @iPhone round, if there was one@
-- **The terminal app gives memory back** after a busy start (Linux with glibc): on an account with 200
-  rooms 102 MB a minute later, instead of 165.
+- **The terminal app keeps less memory** after a busy start (Linux with glibc): on an account with 200
+  rooms about 102 MB a minute later, instead of 165.
 - **Photos on Android**: getting one ready takes about 0.3 seconds. In Chrome it could take 5 seconds
   for each photo.
 
@@ -33,25 +33,27 @@ type. No new features.
 - **A draft from last time never gets lost behind what you type now.** If it comes a moment later, it
   goes above your text, and `Enter` does not send it before you could see it.
 - **Terminal: what you wrote without a connection** is there after the next start, also when you have
-  already begun to write something else, when you had to log in again, or when the disk was full. If
-  matrix-rat cannot tell whether it already has a text, it shows it twice rather than lose it.
-- **A command with a text below it**, such as `/upload` above a draft, says what to do instead of taking
-  the text for a file's name.
+  already begun to write something else, when you had to log in again, or when the store could not take
+  it for a while. If matrix-rat cannot tell whether it already has a text, it shows it twice rather than
+  lose it.
+- **`/upload` with a text below it** says what to do instead of taking the text for a file's name.
 
 ### In the browser
 
 - **Two tabs:** a page the browser froze in the middle of saving no longer writes over what another tab
   did meanwhile. It loads itself again if nothing is lost by that, and otherwise asks. This was the
-  point still open in 1.9.1.
+  point still open in 1.9.1. A page you come back to with the browser's **Back** loads itself again.
+- **"Later" right after a login**, when matrix-rat asks for the recovery key, opens the topmost room on slow
+  devices too.
 
 ### Logging in and verifying
 
-- **A login the server gave to another device is not kept.** matrix-rat logs it out again, says so, and
-  leaves the session you had as it was.
+- **Terminal: a login in the browser or by QR code that the server gave to another device** is not kept.
+  matrix-rat logs it out again, says so, and leaves the session you had as it was.
 - **A login by QR code that is not kept leaves nothing behind** on the disk.
 - **Verifying two of your own devices** also ends well if the other one is done a moment sooner.
 - **A request to verify in a chat** shows what became of it: completed, timed out, cancelled, or the
-  emoji did not match.
+  emoji or the keys did not match.
 - **"synced" means that the server has answered.** After 40 seconds of silence the status line says
   "no answer", and the browser shows "offline" as soon as the device has no network.
 - **A message that cannot be read** offers the recovery key where that is what may help.
@@ -62,13 +64,16 @@ type. No new features.
   more, and the mouse wheel or a swipe goes through them.
 - **A key or a click only acts on the entry you saw.** If somebody takes back a request to join in the
   moment you press `Enter`, the next person is not let in instead: nothing is highlighted until you
-  choose again. It is the same for pinned and saved messages, ignored users and a room's addresses,
-  also after you removed an entry yourself: to remove several, press `↓` before the next `Del`.
+  choose again. It is the same for a space's rooms, image packs, pinned and saved messages, ignored users
+  and a room's addresses, also after you removed an entry yourself: to remove several, press `↓` before
+  the next `Del`.
 - **Terminal: a tiny file that says it is a huge picture** no longer keeps a processor busy for seconds.
 - **Buttons, questions and notes** fit narrow phone screens and say "tap" where you tap. Requests to join
   show the whole reason.
 - **A new recovery key is asked about twice**, because the old one stops working. `Enter` alone keeps the
-  old key.
+  old key. If matrix-rat was closed before you confirmed that you saved a new one, the page says so.
+- **On phones the key bar rests for a moment** (0.7 seconds) when matrix-rat itself closes the text field and
+  the keyboard goes away, so that a tap meant for a letter does not hit a key of the bar.
 - **A mistyped server address** is named before anything is asked of it.
 
 ## Good to know
