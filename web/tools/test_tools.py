@@ -1441,6 +1441,13 @@ class SmokeScriptTests(unittest.TestCase):
             f"missing={sorted(all_parts - shard_set)} extra={sorted(shard_set - all_parts)}",
         )
 
+    def test_the_parts_of_the_firefox_round_are_the_ones_its_script_names(self) -> None:
+        check = REPO_ROOT / "web" / "check"
+        parts = re.findall(r"^parts\.(\w+) = async", (check / "firefox.mjs").read_text(encoding="utf-8"), re.MULTILINE)
+        said = re.search(r"^# The parts, in this order: ([^.]+)\.", (check / "firefox.sh").read_text(encoding="utf-8"), re.MULTILINE)
+        self.assertIsNotNone(said, "check/firefox.sh does not name the parts")
+        self.assertEqual(said.group(1).replace("\n#", " ").split(), parts)
+
     def test_smoke_parallel_runs_disjoint_shards_and_aggregates_failures(self) -> None:
         if shutil.which("bash") is None:
             self.skipTest("bash not in PATH")
