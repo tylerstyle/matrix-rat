@@ -1357,12 +1357,14 @@ fn decode_with_limits_within(
             } else if let Some(info) = probe.info() {
                 let (w, h) = (u32::from(info.width), u32::from(info.height));
                 check_jpeg_scans(bytes, w, h).map_err(reason)?;
-                // Also one that the other decoder would keep too much of: this one needs less
-                // where the components come one after the other.
+                // This decoder needs less than the other for a picture whose components come
+                // one after the other. (Not one of four: its colours come out wrong here.)
+                let kept_too_much = info.pixel_format != jpeg_decoder::PixelFormat::CMYK32
+                    && jpeg_kept_bytes(bytes, w, h) > decode_limits.max_alloc;
                 let large = w > max.0.saturating_mul(2)
                     || h > max.1.saturating_mul(2)
                     || decode_limits.exceeds_dimensions(w, h)
-                    || jpeg_kept_bytes(bytes, w, h) > decode_limits.max_alloc;
+                    || kept_too_much;
                 if large && jpeg_may_be_whole(scan_bytes, w, h) {
                     match decode_jpeg_scaled(bytes, max, decode_limits, deadline) {
                         Ok(decoded) => return Ok(decoded),
@@ -2995,6 +2997,12 @@ mod tests {
             (decoded.pixels.width(), decoded.pixels.height()),
             (256, 256)
         );
+        // But not one of four components, which it gives other colours.
+        let four: &[&[u8]] = &[&[1], &[2], &[3], &[4]];
+        let four = made_up_jpeg(0xC0, (256, 256), &[0x11; 4], four, 32 * 32 * 2 / 8);
+        let refused = decode_with_limits(&four, FULL_PIXELS, limits(max_alloc));
+        assert_eq!(refused.err().as_deref(), Some("too large to show"));
+        assert!(decode_with_limits(&four, FULL_PIXELS, limits(max_alloc / 3 * 4)).is_ok());
     }
 
     #[test]
