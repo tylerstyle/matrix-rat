@@ -875,9 +875,9 @@ pub struct App {
     typing_from: Option<(u64, u64)>,
     /// Where the user's last input left the keys (`typed`).
     keys_went: Option<typed::KeysWent>,
-    /// An edit went nowhere, and where the keys went when [`Self::take_field_stale`] was asked
-    /// last.
-    edit_dropped: bool,
+    /// An edit went nowhere, or the app changed the text in the message box by itself; and
+    /// where the keys went when [`Self::take_field_stale`] was asked last.
+    field_stale: bool,
     field_place: Option<typed::Place>,
     pub(crate) typing_notices: bool,
     pub(crate) read_receipts: bool,
@@ -1528,7 +1528,7 @@ impl App {
             typing_sent: None,
             typing_from: None,
             keys_went: None,
-            edit_dropped: false,
+            field_stale: false,
             field_place: None,
             typing_notices: true,
             read_receipts: true,

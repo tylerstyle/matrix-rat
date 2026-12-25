@@ -528,6 +528,24 @@ fn emptying_the_composer_as_the_stored_draft_comes_leaves_that() {
     assert_eq!(run.held(), "");
 }
 
+/// A browser's text field in which a word is being composed holds the text without the
+/// draft that came, and brings that with the next letter: it is written anew.
+#[test]
+fn a_field_of_the_shells_own_is_written_anew_when_a_stored_draft_comes() {
+    let mut run = Run::new(false);
+    run.app.on_event(InputEvent::Edit {
+        text: "hel".to_owned(),
+        cursor: 3,
+    });
+    let _ = run.app.take_field_stale();
+    run.app
+        .on_matrix(MatrixEvent::Sync(crate::matrix::SyncStatus::Synced));
+    assert!(!run.app.take_field_stale(), "nothing changed there");
+    run.answer();
+    assert!(run.app.take_field_stale());
+    assert!(!run.app.take_field_stale(), "once");
+}
+
 /// The worker goes before it has answered, and with it what it was asked to store. Started
 /// again it tells the draft, with or without what went below it, and it is there once.
 #[test]

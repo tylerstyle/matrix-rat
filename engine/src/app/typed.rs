@@ -340,11 +340,16 @@ impl App {
     }
 
     /// Does `what`, which the user has not asked for just now (an event of the worker, or its
-    /// end, or the clock): when it moves the keys, [`Self::drops_typed`] knows.
+    /// end, or the clock): when it moves the keys, [`Self::drops_typed`] knows. When it
+    /// changes the text of the message box, so does a shell with a field of its own
+    /// ([`Self::take_field_stale`]): the next letter of a word that is being composed there
+    /// brings the text as the field has it, without what came.
     pub(super) fn by_itself<T>(&mut self, what: impl FnOnce(&mut Self) -> T) -> T {
         // However long ago the last input was: the next may be on its way.
         let before = self.keys_went.is_some().then(|| self.keys_place());
+        let (_, text) = self.composer_mark();
         let done = what(self);
+        self.field_stale |= self.composer_mark().1 != text;
         if before.is_some_and(|before| before != self.keys_place())
             && let Some(went) = &mut self.keys_went
         {
@@ -377,7 +382,7 @@ impl App {
             InputEvent::Paste(mut text) => zeroize::Zeroize::zeroize(&mut text),
             InputEvent::Edit { mut text, .. } => {
                 zeroize::Zeroize::zeroize(&mut text);
-                self.edit_dropped = true;
+                self.field_stale = true;
             }
             InputEvent::Key(_)
             | InputEvent::Mouse(_)
@@ -402,15 +407,16 @@ impl App {
     }
 
     /// Whether a shell with a text field of its own is to write it anew, asked each time it
-    /// shows there what the app has: it holds an [`InputEvent::Edit`] that went nowhere, or what
-    /// was typed for the place where the keys went before.
+    /// shows there what the app has: it holds an [`InputEvent::Edit`] that went nowhere, what
+    /// was typed for the place where the keys went before, or the message box without what the
+    /// app put there by itself.
     pub fn take_field_stale(&mut self) -> bool {
         let place = self.keys_place();
         let moved = self.field_place.as_ref() != Some(&place);
         if moved {
             self.field_place = Some(place);
         }
-        std::mem::take(&mut self.edit_dropped) || moved
+        std::mem::take(&mut self.field_stale) || moved
     }
 }
 
