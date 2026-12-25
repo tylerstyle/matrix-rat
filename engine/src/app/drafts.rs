@@ -2695,9 +2695,16 @@ mod tests {
             assert!(!app.drafts_stored(), "an edit: {text:?}");
         }
 
+        // Begun before the rooms were there, a command has the saved draft wait beside it.
         for command in ["/upload photo", "/me waves"] {
-            let (mut app, _commands) = connected();
+            let mut app = App::demo();
+            let (handle, _commands) = MatrixHandle::for_test();
+            app.matrix = Some(handle);
+            app.rooms.clear();
+            app.screen = ratatui::layout::Rect::new(0, 0, 100, 30);
+            app.perform(Action::Focus(Pane::Composer));
             type_text(&mut app, command);
+            app.on_matrix(MatrixEvent::Rooms(vec![listed("!a")]));
             let draft = format!("a draft with {command} in it");
             app.on_matrix(stored("!a", &draft));
             app.save_idle_draft(Duration::ZERO);
