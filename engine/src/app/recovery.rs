@@ -166,6 +166,7 @@ impl App {
                         return;
                     }
                     self.modal = None;
+                    self.devices.key_unsaved = false;
                     self.send_matrix(MatrixCmd::Devices(DevicesCmd::KeyConfirmed));
                     self.show_toast("Keep your recovery key safe.");
                 }
@@ -238,8 +239,8 @@ impl App {
         }
     }
 
-    /// Sends the step that is shown: set up (or a new key), with the password if it
-    /// was asked for. The password leaves the form as it is sent.
+    /// Sends the step that is shown: set up (or a new key, once that was asked twice), with
+    /// the password if it was asked for. The password leaves the form as it is sent.
     fn recovery_submit(&mut self) {
         if self.devices.recovery_request.is_some() {
             return;
@@ -268,10 +269,16 @@ impl App {
         let KeysStage::SetUp(form) = &mut popup.stage else {
             return;
         };
+        // Nothing takes the place of a key before it is asked twice.
+        if form.reset && matches!(form.step, SetUpStep::Ask) {
+            form.show(SetUpStep::Sure);
+            return;
+        }
         let password = match &mut form.step {
             SetUpStep::Password { field, .. } if field.is_empty() => return,
             SetUpStep::Password { field, .. } => Some(field.take_secret()),
             SetUpStep::Ask
+            | SetUpStep::Sure
             | SetUpStep::Web { .. }
             | SetUpStep::BackupExists
             | SetUpStep::LosesCaught
@@ -445,6 +452,7 @@ impl App {
         }
         self.show_toast(text);
         // No start offers a new key any more.
+        self.devices.key_unsaved = false;
         self.send_matrix(MatrixCmd::Devices(DevicesCmd::KeyConfirmed));
     }
 
@@ -641,10 +649,7 @@ impl App {
         match self.waiting_form(request) {
             Some(form) => {
                 form.request = None;
-                // What cannot be undone is not the button an Enter falls on.
-                form.focus = usize::from(matches!(step, SetUpStep::LosesCaught));
-                form.step = step;
-                form.rearm();
+                form.show(step);
             }
             None => self.show_toast(gone),
         }

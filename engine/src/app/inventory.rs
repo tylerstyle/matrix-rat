@@ -2752,7 +2752,70 @@ pub(super) fn extra_sweep_fixtures() -> Vec<Fixture> {
             has_esc_footer: true,
             backdrop_ignored: true,
         },
+        Fixture {
+            name: "extra: keys new recovery key",
+            setup: |app| {
+                app.modal = Some(Modal::Keys(Box::new(KeysPopup {
+                    stage: KeysStage::SetUp(crate::recovery::SetUpForm::new(true, false)),
+                    focus: None,
+                })));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "extra: keys new recovery key asked again",
+            setup: |app| {
+                let mut form = crate::recovery::SetUpForm::new(true, false);
+                form.show(crate::recovery::SetUpStep::Sure);
+                app.modal = Some(Modal::Keys(Box::new(KeysPopup {
+                    stage: KeysStage::SetUp(form),
+                    focus: None,
+                })));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "extra: new chat starting",
+            setup: |app| {
+                let mut popup = first_message("Hello Bob,\nare you there?");
+                popup.busy = Some("Starting the chat…");
+                app.modal = Some(Modal::New(Box::new(popup)));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "extra: new chat starting asked again",
+            setup: |app| {
+                let mut popup = first_message("Hello Bob,\nare you there?");
+                popup.busy = Some("Starting the chat…");
+                popup.drop_asked = true;
+                app.modal = Some(Modal::New(Box::new(popup)));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "extra: new chat not started",
+            setup: |app| {
+                let mut popup = first_message("Hello Bob,\nare you there?");
+                popup.error = Some("Could not start the chat: the server took too long".into());
+                app.modal = Some(Modal::New(Box::new(popup)));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
     ]
+}
+
+/// "New chat" with somebody, and the first message to them, begun already.
+fn first_message(text: &str) -> NewPopup {
+    let mut popup = NewPopup::new(NewStage::Direct);
+    popup.user.set("@bob:example.org");
+    popup.message.set(text);
+    popup
 }
 
 pub(super) fn is_bordered_popup(term: &Terminal<TestBackend>, rect: ratatui::layout::Rect) -> bool {
@@ -3066,6 +3129,11 @@ fn key_interactive_popups_keep_controls_visible_on_narrow_phones() {
         "extra: room info addresses confirm populated",
         "extra: room info permissions",
         "extra: room info upgrade confirm",
+        "extra: keys new recovery key",
+        "extra: keys new recovery key asked again",
+        "extra: new chat starting",
+        "extra: new chat starting asked again",
+        "extra: new chat not started",
     ];
     let mut all_fixtures = fixtures();
     all_fixtures.extend(extra_sweep_fixtures());

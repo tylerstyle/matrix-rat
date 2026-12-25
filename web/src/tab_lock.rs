@@ -445,11 +445,51 @@ pub fn has_fresh_peer_owner(own_id: &str, stored: Option<&str>, now_ms: f64) -> 
 }
 
 /// Whether a peer-lock owner waking from `freeze` has been replaced by another tab
-/// (checked via `localStorage` `mr.tab_owner` when `BroadcastChannel` missed `steal`).
+/// (checked via `localStorage` `mr.tab_owner` when `BroadcastChannel` missed `steal`): the
+/// session is this tab's only while the entry still names it. Nobody named is what a tab
+/// leaves that took the session over and was closed.
 pub fn peer_owner_stolen(own_id: &str, stored_owner: Option<&str>) -> bool {
-    stored_owner
-        .and_then(parse_peer_owner)
-        .is_some_and(|(owner, _)| owner != own_id)
+    !is_own_peer_owner(own_id, stored_owner)
+}
+
+/// What a peer-lock owner does when its heartbeat is due, and when another tab asks
+/// whether it is there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Heartbeat {
+    /// The session is its own: it writes its entry, and answers.
+    Write,
+    /// It cannot say: it writes nothing and answers nobody.
+    Skip,
+    /// Another tab has the session: it stops.
+    TakenOver,
+}
+
+/// What the owner does with the entry it finds. Its own it renews; it also writes one where
+/// there is none, while it could not write one yet (`written`: whether it ever could; a full
+/// storage refuses it). Its entry gone, it was taken over, as in [`peer_owner_stolen`].
+///
+/// While its write fence is up (`fenced`: the page is frozen, or its module ended) it leaves
+/// the entry alone, whosever it is. An overdue timer or a tab's question can come before the
+/// page hears that it is awake: an entry written then would name this tab, and the wake-up
+/// would take the session for its own.
+pub fn heartbeat(
+    own_id: &str,
+    stored_owner: Option<&str>,
+    written: bool,
+    fenced: bool,
+) -> Heartbeat {
+    if fenced {
+        return Heartbeat::Skip;
+    }
+    let own = match stored_owner.and_then(parse_peer_owner) {
+        Some((owner, _)) => owner == own_id,
+        None => !written,
+    };
+    if own {
+        Heartbeat::Write
+    } else {
+        Heartbeat::TakenOver
+    }
 }
 
 /// Whether an unacknowledged `steal` (no `stopping`/`stopped` within `PEER_STEAL_ACK_MS`)
@@ -708,7 +748,6 @@ mod tests {
 
         // Peer owner check detects takeover after unfreeze when mr.tab_owner changed.
         assert!(!peer_owner_stolen(&tab_a, Some(&tab_a)));
-        assert!(!peer_owner_stolen(&tab_a, None));
         assert!(peer_owner_stolen(&tab_a, Some(&tab_b)));
 
         // L1 heartbeat format/parse, fresh-owner probe, unacked-steal retry, and Nit 5 own-owner check.
@@ -752,6 +791,60 @@ mod tests {
         assert!(peer_owner_stolen(&tab_a, Some(&hb_b_stale)));
         assert!(!peer_owner_stolen(&tab_b, Some(&hb_b_fresh)));
         assert!(!peer_owner_stolen(&tab_b, Some(&hb_b_stale)));
-        assert!(!peer_owner_stolen(&tab_a, None));
+        let beat = |stored, written| heartbeat(&tab_a, stored, written, false);
+        assert_eq!(beat(Some(&hb_b_fresh), true), Heartbeat::TakenOver);
+        assert_eq!(beat(Some(&hb_b_stale), false), Heartbeat::TakenOver);
+    }
+
+    #[test]
+    fn a_waking_tab_counts_as_taken_over_when_the_storage_names_nobody() {
+        let own = format_tab_id([1; 8]);
+        // The tab that took over was closed since, and took its entry along.
+        assert!(peer_owner_stolen(&own, None));
+        // Nor does an entry that names no tab prove anything.
+        assert!(peer_owner_stolen(&own, Some("")));
+        assert!(peer_owner_stolen(&own, Some("corrupt")));
+        // Its own entry is there, however old: nobody took over.
+        assert!(!peer_owner_stolen(
+            &own,
+            Some(&format_peer_owner(&own, 1.0))
+        ));
+    }
+
+    #[test]
+    fn a_heartbeat_is_not_written_again_once_its_entry_is_gone() {
+        let own = format_tab_id([1; 8]);
+        let entry = format_peer_owner(&own, 100_000.0);
+        let beat = |stored, written| heartbeat(&own, stored, written, false);
+        assert_eq!(beat(Some(&entry), true), Heartbeat::Write);
+        assert_eq!(beat(None, true), Heartbeat::TakenOver);
+        // A tab that could never write its entry (a full storage) goes on trying.
+        assert_eq!(beat(None, false), Heartbeat::Write);
+        assert_eq!(beat(Some("corrupt"), false), Heartbeat::Write);
+    }
+
+    /// A frozen tab's overdue timer, or another tab's question, can come before the page
+    /// hears that it is awake. Whatever the storage names then, it writes nothing, answers
+    /// nobody and does not stop by itself: its wake-up finds the storage as it was left.
+    #[test]
+    fn a_frozen_tab_leaves_the_entry_alone_until_it_knows_whose_the_session_is() {
+        let own = format_tab_id([1; 8]);
+        let ours = format_peer_owner(&own, 100_000.0);
+        let theirs = format_peer_owner(&format_tab_id([2; 8]), 100_000.0);
+        for stored in [None, Some("corrupt"), Some(ours.as_str()), Some(&theirs)] {
+            for written in [false, true] {
+                assert_eq!(heartbeat(&own, stored, written, true), Heartbeat::Skip);
+            }
+        }
+        // The tab that took over was closed: this one, which never had an entry, must not
+        // look like the owner to its own wake-up.
+        assert!(peer_owner_stolen(&own, None));
+    }
+
+    #[test]
+    fn a_first_start_with_nothing_stored_is_offered_no_other_tab() {
+        let own = format_tab_id([1; 8]);
+        assert!(!has_fresh_peer_owner(&own, None, 100_000.0));
+        assert!(!peer_unacked_steal_should_retry(&own, None, 100_000.0));
     }
 }

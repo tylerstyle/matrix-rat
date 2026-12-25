@@ -12,7 +12,9 @@ use crate::action::{Action, Pane};
 use crate::complete::MentionMark;
 use crate::format::Outgoing;
 use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
-use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle, ReauthKind, ReauthTarget, below_stored};
+use crate::matrix::{
+    ManageEvent, MatrixCmd, MatrixEvent, MatrixHandle, ReauthKind, ReauthTarget, below_stored,
+};
 use crate::model::{ItemRef, Message};
 use crate::platform::Platform;
 
@@ -286,6 +288,9 @@ impl Run {
         let mut store = self.store;
         store.first.clear();
         let mut next = Self::on(store, self.scope);
+        if next.scope.0 != "!a:x" {
+            next.app.perform(Action::OpenRoom(1));
+        }
         next.answer();
         next.composer().to_owned()
     }
@@ -1473,4 +1478,229 @@ fn a_text_holds_the_drafts_it_was_put_together_from() {
         assert!(!holds(all, other), "{other}");
     }
     assert!(holds("", ""));
+}
+
+/// `text` is written in the "New chat" window, and the conversation this is about opens with
+/// it: the chat with that person is there already.
+fn begun_for_the_chat(run: &mut Run, text: &str) {
+    run.app.perform(Action::Manage(crate::manage::Click::Stage(
+        crate::manage::Stage::Direct,
+    )));
+    run.type_text("@ann:x");
+    run.key(KeyCode::Enter);
+    run.type_text(text);
+    run.app.on_matrix(MatrixEvent::Manage(ManageEvent::Opened {
+        request: run.app.manage.requests_for_test(),
+        result: Ok(run.scope.0.clone()),
+    }));
+    assert!(run.app.modal.is_none(), "{:?}", run.app.modal);
+    assert_eq!(run.app.open_room_id(), Some(run.scope.0.as_str()));
+    // An Enter in the moment in which it opens still breaks the line.
+    run.app.time_passes(Duration::from_secs(1));
+}
+
+/// Room `!b:x`, for which the store holds `OLD`, is the chat that will be opened; the room
+/// open now is another one.
+fn another_room() -> Run {
+    let scope = ("!b:x".to_owned(), None);
+    let store = Store {
+        held: [(scope.clone(), OLD.to_owned())].into(),
+        ..Store::default()
+    };
+    Run::on(store, scope)
+}
+
+/// A message begun in the "New chat" window goes alone with an Enter pressed as the chat
+/// opens, also where that has a draft: one that is known, or one that comes from the store a
+/// moment later. The draft is above it, stays when the message went, and is in the store all
+/// the time.
+#[test]
+fn a_message_begun_for_a_chat_goes_without_the_draft_the_chat_has() {
+    for known in [true, false] {
+        let begun = |looked: bool| {
+            let mut run = another_room();
+            if known {
+                run.app.perform(Action::OpenRoom(1));
+                run.answer();
+                assert_eq!(run.composer(), OLD);
+                run.app.perform(Action::OpenRoom(0));
+                run.pause();
+            }
+            begun_for_the_chat(&mut run, "hello ann");
+            if !known {
+                assert_eq!(run.composer(), "hello ann");
+                run.app.save_idle_draft(Duration::ZERO);
+                run.work();
+                assert_eq!(run.held(), format!("{OLD}\n\nhello ann"));
+                run.answer();
+            }
+            assert_eq!(run.composer(), format!("{OLD}\n\nhello ann"), "{known}");
+            if looked {
+                run.pause();
+                assert_eq!(run.held(), format!("{OLD}\n\nhello ann"));
+            }
+            run.key(KeyCode::Enter);
+            run.work();
+            run
+        };
+        let mut run = begun(false);
+        assert_eq!(run.sent, ["hello ann"], "{known}");
+        assert_eq!(run.composer(), OLD, "{known}");
+        run.key(KeyCode::Enter);
+        run.work();
+        assert_eq!(
+            run.sent,
+            ["hello ann"],
+            "{known}: the key was held too long"
+        );
+        run.pause();
+        assert_eq!(run.held(), OLD);
+        assert_eq!(run.after_a_restart(), OLD);
+
+        let run = begun(true);
+        assert_eq!(run.sent, [format!("{OLD}\n\nhello ann")], "{known}");
+        assert_eq!(run.composer(), "");
+        assert_eq!(run.after_a_restart(), "");
+    }
+}
+
+/// The same where a message is being changed in that chat: what was written before waits
+/// behind the change with what was begun, and the user sees both only after it.
+#[test]
+fn a_message_begun_during_an_edit_goes_without_the_draft_that_waits_there() {
+    let edited = |written: &str| {
+        let mut run = Run::new(false);
+        run.answer();
+        run.pause();
+        run.clear();
+        run.type_text(written);
+        run.app.timeline.selected = Some(1);
+        run.app.perform(Action::Edit);
+        begun_for_the_chat(&mut run, "hello ann");
+        run.app.after_a_pause();
+        assert_eq!(run.composer(), "line 1");
+        assert_eq!(run.app.compose_mode, ComposeMode::Edit(1));
+        run.type_text("!");
+        run.key(KeyCode::Enter);
+        run.work();
+        assert_eq!(run.sent, ["line 1!"]);
+        assert_eq!(run.composer(), below_stored(written, "hello ann"));
+        run
+    };
+    let mut run = edited("mine");
+    run.key(KeyCode::Enter);
+    run.work();
+    assert_eq!(run.sent, ["line 1!", "hello ann"]);
+    assert_eq!(run.composer(), "mine");
+    assert_eq!(run.after_a_restart(), "mine");
+
+    let mut run = edited("mine");
+    run.pause();
+    run.key(KeyCode::Enter);
+    run.work();
+    assert_eq!(run.sent, ["line 1!", "mine\n\nhello ann"]);
+    assert_eq!(run.after_a_restart(), "");
+
+    // Nothing waited there.
+    let mut run = edited("");
+    run.key(KeyCode::Enter);
+    run.work();
+    assert_eq!(run.sent, ["line 1!", "hello ann"]);
+    assert_eq!(run.after_a_restart(), "");
+}
+
+/// The chat is open and an answer to one of its messages is half written: that stays an
+/// answer. What was begun does not go alone in its place; both go once they were seen.
+#[test]
+fn a_message_begun_during_a_reply_does_not_become_the_reply() {
+    let mut run = Run::new(false);
+    run.answer();
+    run.pause();
+    run.clear();
+    run.app.timeline.selected = Some(0);
+    run.app.perform(Action::Reply);
+    assert_eq!(run.app.compose_mode, ComposeMode::Reply(0));
+    run.type_text("I think");
+    begun_for_the_chat(&mut run, "hello ann");
+    let both = "I think\n\nhello ann";
+    assert_eq!(run.composer(), both);
+    run.key(KeyCode::Enter);
+    run.work();
+    assert_eq!(run.sent, Vec::<String>::new());
+    assert_eq!(run.composer(), both);
+    assert_eq!(run.app.compose_mode, ComposeMode::Reply(0));
+    assert_eq!(run.toast(), Some("Press Enter again to send the reply"));
+    run.pause();
+    run.key(KeyCode::Enter);
+    run.work();
+    assert_eq!(run.sent, [both]);
+    assert_eq!(run.composer(), "");
+}
+
+/// A command that waits in the chat is a draft as any other: it is not run by an Enter for
+/// what was begun, takes nothing of it, and is there again after it.
+#[test]
+fn a_message_begun_for_a_chat_goes_without_the_command_that_waits_there() {
+    for command in ["/poll Lunch?", "/upload photo", "/me waves"] {
+        let mut run = another_room();
+        run.app.perform(Action::OpenRoom(1));
+        run.answer();
+        run.pause();
+        run.clear();
+        run.type_text(command);
+        run.app.perform(Action::OpenRoom(0));
+        run.pause();
+        begun_for_the_chat(&mut run, "hello ann");
+        assert_eq!(run.composer(), format!("{command}\n\nhello ann"));
+        run.key(KeyCode::Enter);
+        run.work();
+        assert_eq!(run.sent, ["hello ann"], "{command}");
+        assert!(run.app.modal.is_none(), "{command}: {:?}", run.app.modal);
+        assert_eq!(run.composer(), command);
+    }
+}
+
+/// The browser's page loads again by itself only where its new start finds what is written:
+/// a stored draft that has not come yet is above it there, and one that has just come is
+/// stored with it before that counts.
+#[test]
+fn a_page_that_loads_again_loses_neither_the_stored_draft_nor_what_is_written() {
+    let both = format!("{OLD}\n\nmine");
+    // Not come yet.
+    let mut run = Run::new(false);
+    assert!(run.app.drafts_stored(), "the store has all there is");
+    run.type_text("mine");
+    assert!(!run.app.drafts_stored(), "typed, not saved yet");
+    run.app.save_idle_draft(Duration::ZERO);
+    run.work();
+    assert!(run.app.drafts_stored());
+    assert_eq!(run.held(), both);
+    assert_eq!(run.after_a_restart(), both);
+
+    // It comes before what was typed is saved.
+    let mut run = Run::new(false);
+    run.type_text("mine");
+    run.answer();
+    assert_eq!(run.composer(), both);
+    assert!(!run.app.drafts_stored(), "the store has only the old one");
+    run.app.save_idle_draft(Duration::ZERO);
+    run.work();
+    assert!(run.app.drafts_stored());
+    assert_eq!(run.held(), both);
+
+    // It waits behind a command, which is no draft; or a message went without it.
+    let mut run = Run::new(false);
+    run.type_text("/me waves");
+    run.answer();
+    run.app.save_idle_draft(Duration::ZERO);
+    run.work();
+    assert!(!run.app.drafts_stored(), "the command is stored nowhere");
+    run.clear();
+    let mut run = Run::new(false);
+    run.type_text("mine");
+    run.answer();
+    run.key(KeyCode::Enter);
+    run.work();
+    assert_eq!((run.composer(), run.held()), (OLD, OLD));
+    assert!(run.app.drafts_stored());
 }

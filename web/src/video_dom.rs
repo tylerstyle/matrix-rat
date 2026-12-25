@@ -14,15 +14,17 @@ use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
 use js_sys::Reflect;
-use matrix_rat_engine::engine::{VideoEvent, VideoFormats, VideoOverlay, VideoPhase, VideoUpdate};
+use matrix_rat_engine::engine::{
+    Content, VideoEvent, VideoFormats, VideoOverlay, VideoPhase, VideoUpdate,
+};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{Blob, EventTarget, HtmlButtonElement, HtmlElement, HtmlVideoElement, Node, Url};
 
 use crate::audio_dom::{
-    self, SessionAct, blob_from_bytes, clear_position, object_url, set_metadata_title,
-    set_playback_state, set_position, silent_wav,
+    self, SessionAct, clear_position, object_url, set_metadata_title, set_playback_state,
+    set_position, silent_wav,
 };
 use crate::shell::{Shell, Work};
 use crate::video::{self, Element, Event, Out};
@@ -572,18 +574,18 @@ impl VideoOut {
         }
     }
 
-    /// Loads decrypted `bytes` into `#video-player` using a static `mime` (`""` lets the
-    /// browser probe) and attempts playback. Drops `bytes` as soon as the `Blob` holds them.
+    /// Loads a decrypted video into `#video-player` using a static `mime` (`""` lets the
+    /// browser probe) and attempts playback. Drops `content` as soon as the player's `Blob`
+    /// has it.
     pub(crate) fn play(
         &self,
         shell: &Rc<Shell>,
         id: u64,
-        bytes: Vec<u8>,
+        content: Content,
         mime: &str,
         gif_loop: bool,
     ) -> Option<VideoUpdate> {
-        let blob = blob_from_bytes(&bytes, mime);
-        drop(bytes);
+        let blob = files_dom::blob_of(content, mime);
         let loaded = blob.and_then(|blob| {
             Url::create_object_url_with_blob(&blob)
                 .ok()

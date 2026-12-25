@@ -12,13 +12,15 @@
 use std::time::Duration;
 
 use super::App;
-use crate::input::{InputEvent, KeyEventKind, MouseEventKind};
+use crate::input::{InputEvent, KeyEventKind, MouseEventKind, ShellCommand};
 use crate::modal::Modal;
 use crate::time::Instant;
 
 /// A room that has been open this long stays, also if the server's first answer takes
-/// longer: it may well be read by now.
-const FIRST_ROOM_MOST: Duration = Duration::from_secs(5);
+/// longer: it may well be read by now. (A browser slowed down to about a phone's speed took
+/// up to 6 seconds from the first rooms of an answer to its end. With less than that, a room
+/// stayed that was only the first to come in.)
+const FIRST_ROOM_MOST: Duration = Duration::from_secs(15);
 
 /// Whether the topmost room may still take the place of the first one the app picked.
 #[derive(Clone, Copy, Default)]
@@ -97,20 +99,28 @@ impl App {
 
     /// The user did something: the room on screen is the one it was done with. (A mouse
     /// that only moves, a key or button that comes up, and the terminal's or browser's
-    /// window say nothing.)
+    /// window say nothing. Nor does the page's own text field where it gets the focus, or says
+    /// what is in it already: a page does both by itself as a window goes. A tap on it comes
+    /// from [`App::field_tapped`].)
     pub(super) fn first_room_used(&mut self, event: &InputEvent) {
         let used = match event {
             InputEvent::Key(key) => key.kind != KeyEventKind::Release,
             InputEvent::Mouse(mouse) => {
                 !matches!(mouse.kind, MouseEventKind::Moved | MouseEventKind::Up(_))
             }
-            InputEvent::Paste(_)
-            | InputEvent::Edit { .. }
-            | InputEvent::Shell(_)
-            | InputEvent::Scroll { .. } => true,
+            InputEvent::Edit { text, .. } => !self.active_text_matches(text),
+            InputEvent::Shell(command) => *command != ShellCommand::FocusText,
+            InputEvent::Paste(_) | InputEvent::Scroll { .. } => true,
             InputEvent::Resize(..) | InputEvent::FocusGained | InputEvent::FocusLost => false,
         };
-        if used && !self.first_room_covered() {
+        if used {
+            self.first_room_touched();
+        }
+    }
+
+    /// The user did something with what is on screen.
+    pub(super) fn first_room_touched(&mut self) {
+        if !self.first_room_covered() {
             self.keep_first_room();
         }
     }
@@ -540,7 +550,7 @@ mod tests {
                 text: "h".to_owned(),
                 cursor: 1,
             },
-            InputEvent::Shell(ShellCommand::FocusText),
+            InputEvent::Shell(ShellCommand::Palette),
         ] {
             let what = format!("{event:?}");
             assert_eq!(opened_after(event), "!a", "{what}");
@@ -553,10 +563,25 @@ mod tests {
             InputEvent::Resize(100, 30),
             InputEvent::FocusLost,
             InputEvent::FocusGained,
+            // The page's own field, by itself: it gets the focus as another one goes, and
+            // says what is in it.
+            InputEvent::Shell(ShellCommand::FocusText),
+            InputEvent::Edit {
+                text: String::new(),
+                cursor: 0,
+            },
         ] {
             let what = format!("{event:?}");
             assert_eq!(opened_after(event), "!b", "{what}");
         }
+        // A tap on that field is the user's.
+        let (mut app, _commands) = logged_in();
+        list(&mut app, &["!a"]);
+        app.field_tapped();
+        app.on_event(InputEvent::Shell(ShellCommand::FocusText));
+        caught_up(&mut app);
+        list(&mut app, &["!b", "!a"]);
+        assert_eq!(app.open_room_id(), Some("!a"));
     }
 
     /// The app asks for the recovery key by itself, before the room behind the window is
@@ -637,6 +662,17 @@ mod tests {
         app.first_room = FirstRoom::Open(long_ago());
         app.on_tick();
         app.on_event(press(KeyCode::Esc));
+        app.on_tick();
+        caught_up(&mut app);
+        list(&mut app, &["!b", "!a"]);
+        assert_eq!(app.open_room_id(), Some("!b"));
+
+        // Closed at once with "Later", and nothing else done, on a phone that is slow to take
+        // the answer in.
+        let (mut app, _commands) = asked_for_the_key();
+        app.on_event(press(KeyCode::Esc));
+        let while_ago = Instant::now().checked_sub(Duration::from_secs(8));
+        app.first_room = FirstRoom::Open(while_ago.unwrap());
         app.on_tick();
         caught_up(&mut app);
         list(&mut app, &["!b", "!a"]);

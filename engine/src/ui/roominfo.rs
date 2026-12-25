@@ -9,7 +9,7 @@ use ratatui::widgets::{Paragraph, Wrap};
 
 use super::hit::{HitId, InputTarget};
 use super::image::{Avatar, avatar_tile, draw_avatar};
-use super::modal::{button, centered, field, popup, row};
+use super::modal::{button, centered, field, popup, register_popup_escape, row};
 use crate::action::Action;
 use crate::app::App;
 use crate::manage::{
@@ -298,7 +298,9 @@ fn message(frame: &mut Frame, theme: &Theme, form: &NewPopup, inner: Rect, top: 
 }
 
 fn footer(form: &NewPopup) -> &'static str {
-    if form.busy.is_some() {
+    if form.takes_message() {
+        "Enter new line · Esc close"
+    } else if form.busy.is_some() {
         "Esc close"
     } else if form.stage == Stage::Browse {
         if form.single {
@@ -345,7 +347,108 @@ fn footer(form: &NewPopup) -> &'static str {
     }
 }
 
+/// What the last line of the window says once Esc was pressed with a message written, in
+/// `room` columns: that the next one drops it. `touch`: the user taps, there or on Esc.
+pub(super) fn drop_words(touch: bool, room: usize) -> &'static str {
+    let (whole, short) = if touch {
+        ("Tap again to drop your message", "Tap again drops")
+    } else {
+        ("Esc again drops your message", "Esc again drops")
+    };
+    if width(whole) <= room { whole } else { short }
+}
+
+/// [`popup`] for the window that takes a message. The question whether the message goes
+/// stands where the way out stood, in the colour of the other questions, and is it still.
+fn message_popup(
+    frame: &mut Frame,
+    app: &mut App,
+    area: Rect,
+    rect: Rect,
+    form: &NewPopup,
+    (title, keys): (&str, &str),
+) -> Rect {
+    if !form.drop_asked {
+        return popup(frame, app, area, rect, title, keys);
+    }
+    let words = drop_words(app.key_bar, usize::from(rect.width.saturating_sub(4)));
+    let inner = popup(frame, app, area, rect, title, words);
+    if app.hits.rect_of(HitId::PopupEscape).is_none() {
+        // (Without the key's name in it, it is no way out to `popup`.)
+        let line = format!(" {words} ");
+        register_popup_escape(app, rect, &line, Some((0, width(&line))));
+    }
+    if let Some(at) = app.hits.rect_of(HitId::PopupEscape) {
+        let style = app.theme.style(Role::Error).add_modifier(Modifier::BOLD);
+        frame.buffer_mut().set_style(at, style);
+    }
+    inner
+}
+
+const DIRECT_HINT: &str =
+    "Search by name or enter a user ID like @name:server. Any existing chat is opened.";
+const MESSAGE_HINT: &str =
+    "What you write goes into the chat's message box as it opens. Nothing is sent yet.";
+
+/// The chat is being made: what is waited for, and under it the first message to them, which
+/// can be written meanwhile. In the place of the form with the address, and as high.
+fn starting_chat(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
+    let inner_w = usize::from(
+        66u16
+            .min(area.width.saturating_sub(2))
+            .saturating_sub(4)
+            .max(1),
+    );
+    let lines = |text: &str| crate::text::wrap_at_spaces(text, inner_w);
+    let hint = lines(MESSAGE_HINT);
+    let slot = hint.len().max(lines(DIRECT_HINT).len()).max(2) + 1;
+    let slot = u16::try_from(slot).unwrap_or(u16::MAX);
+    let Some(rect) = centered(area, 66, slot.saturating_add(8)) else {
+        return;
+    };
+    let words = (form.stage.title(), footer(form));
+    let inner = message_popup(frame, app, area, rect, form, words);
+    let theme = app.theme.clone();
+    // On a low screen the explanation gives way first, then the empty row, whom the chat is
+    // with, and what is waited for: the field is there as long as the window is.
+    let hint_h = hint.len() as u16;
+    let (hint_h, person) = if inner.height >= slot.saturating_add(4) {
+        (hint_h, slot)
+    } else if inner.height > hint_h.saturating_add(4) {
+        (hint_h, hint_h + 1)
+    } else {
+        (0, 0)
+    };
+    let below = inner.height.saturating_sub(person);
+    let message = person + below.saturating_sub(1).min(3);
+    for (i, line) in hint.into_iter().take(usize::from(hint_h)).enumerate() {
+        let line = Line::from(Span::styled(line, theme.style(Role::Muted)));
+        frame.render_widget(line, row(inner, i as u16));
+    }
+    if below >= 3 {
+        let at = row(inner, person);
+        field(frame, &theme, at, "User ID", &mut form.user, false, false);
+    }
+    if below >= 2
+        && let Some((text, role)) = message_text(form)
+    {
+        let line = Line::from(Span::styled(text, theme.style(role)));
+        crate::ui::draw_line(frame.buffer_mut(), row(inner, message - 1), &line);
+    }
+    let target = InputTarget::NewField(NewPopup::MESSAGE);
+    let at = row(inner, message);
+    let (cursor, value_rect) = field(frame, &theme, at, "Message", &mut form.message, false, true);
+    app.hits.add(at, HitId::InputLabel(target));
+    app.hits.add(value_rect, HitId::Input(target));
+    if let Some(cursor) = cursor {
+        frame.set_cursor_position(cursor);
+    }
+}
+
 fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
+    if form.takes_message() {
+        return starting_chat(frame, app, area, form);
+    }
     let show_search = matches!(form.stage, Stage::Direct | Stage::Invite)
         && form.busy.is_none()
         && (!form.user_results.is_empty() || form.user_searching);
@@ -377,12 +480,7 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
         | Stage::Create
         | Stage::CreateSpace
         | Stage::Browse
-        | Stage::Preview => (
-            "Search by name or enter a user ID like @name:server. Any existing chat is opened."
-                .to_owned(),
-            "User ID",
-            " Start chat ",
-        ),
+        | Stage::Preview => (DIRECT_HINT.to_owned(), "User ID", " Start chat "),
     };
     let box_w = 66u16.min(area.width.saturating_sub(2));
     let inner_w = box_w.saturating_sub(4).max(1) as usize;
@@ -400,8 +498,14 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
         crate::text::wrap_at_spaces(note, inner_w.saturating_sub(note_indent).max(1))
     });
     let note_rows = u16::try_from(note_lines.len()).unwrap_or(u16::MAX);
+    // What was written while the chat was being made, and it was not: it goes along with the
+    // next try. (Never in an invitation: the row is that of its switch.)
+    let kept = form.stage == Stage::Direct && form.message_written();
+    let switch_row = switch_row + u16::from(kept);
     // Two rows from the start: the popup does not jump when the switch comes.
-    let past_rows = if note_rows == 0 {
+    let past_rows = if kept {
+        2
+    } else if note_rows == 0 {
         0
     } else {
         switch_row
@@ -451,8 +555,11 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
             "Enter invite · Esc close"
         };
     }
-    let inner = popup(frame, app, area, rect, &title, keys);
+    let inner = message_popup(frame, app, area, rect, form, (&title, keys));
     let theme = app.theme.clone();
+    // It gives way to the button and the error.
+    let kept = kept && inner.height > 3;
+    let switch_row = u16::from(offered || kept);
 
     let (hint_h, input_y, shown_list_rows, past_y, note_h, btn_row, msg_row) = if inner.height
         >= hint_slot.saturating_add(controls_full)
@@ -537,6 +644,18 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
             input_y + 1,
             usize::from(shown_list_rows),
             form,
+        );
+    }
+    if kept {
+        let at = row(inner, past_y);
+        field(
+            frame,
+            &theme,
+            at,
+            "Message",
+            &mut form.message,
+            false,
+            false,
         );
     }
     if offered {

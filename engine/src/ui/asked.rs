@@ -1,6 +1,7 @@
 //! The questions of the windows, for the rules that hold for every window
 //! (`crate::app::random`).
 
+use super::hit::HitId;
 use super::{modal, roominfo};
 use crate::app::App;
 use crate::keywords;
@@ -37,6 +38,12 @@ pub(crate) fn question_words(app: &App) -> Option<String> {
             let question = roominfo::confirm_prompt(popup, app.key_bar).map(keys);
             question.or_else(|| last_admin(&popup.role_chooser))
         }
+        Modal::New(form) => form.drop_asked.then(|| {
+            // As many columns as the words have where they stand.
+            let at = app.hits.rect_of(HitId::PopupEscape);
+            let room = at.map_or(0, |at| usize::from(at.width).saturating_sub(2));
+            roominfo::drop_words(app.key_bar, room).to_owned()
+        }),
         _ => None,
     }
 }

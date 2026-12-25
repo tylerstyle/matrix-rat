@@ -388,7 +388,7 @@ async fn archive_with_name_at(
                             crate::files::Saved::Bytes {
                                 name,
                                 mime: "text/markdown".to_owned(),
-                                data,
+                                data: data.into(),
                             },
                             count,
                             cut,
@@ -438,7 +438,7 @@ async fn archive_with_name_at(
                     crate::files::Saved::Bytes {
                         name,
                         mime: "text/markdown".to_owned(),
-                        data,
+                        data: data.into(),
                     },
                     count,
                     cut,
