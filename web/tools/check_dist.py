@@ -127,9 +127,15 @@ STATIC_FORBIDDEN_PATH_PREFIXES = (
 
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 WASM_MAGIC = b"\x00asm"
-# Binaryen's `--low-memory-unused` folds `(i32.load (i32.add $p K))` for 0 < K < 1024 assuming
-# linear addresses [0, 1024) are never valid stack or static data addresses. LLVM's wasm32
-# layout puts __stack_pointer and active data at 1 MiB; verify both stay >= 1024.
+# Binaryen 133 `-Oz --low-memory-unused` only enables `optimize-added-constants-propagate`
+# (`pass.cpp`, `OptimizeAddedConstants.cpp`), folding non-negative `0 <= k < 1024` (with
+# `offset + k < 1024`) from `(i32.add base k)` into load/store immediate offsets.
+# Rust's default wasm32 layout grows the 1 MiB shadow stack downward toward 0, so `[0, 1024)`
+# is reachable stack space rather than an unmapped guard page; the rewrite stays sound because
+# every non-wrapping address `base < 2^32 - k` (including stack addresses in `[0, 1024)`)
+# computes the exact same effective address, while a wrapping `base >= 2^32 - k` traps
+# out-of-bounds instead of wrapping into `[0, 1024)`. We verify static data never starts in
+# `[0, 1024)` and `__stack_pointer` still starts at >= 1024 (re-audit if Binaryen is upgraded).
 LOW_MEMORY_GUARD_BYTES = 1024
 BUILD_TIME_RE = re.compile(r"^20\d{2}-\d{2}-\d{2}T\d{2}:\d{2}Z$")
 SHA256_LINE_RE = re.compile(r"^([0-9a-f]{64})  ([^\x00\r\n]+)$")
@@ -220,8 +226,15 @@ def _skip_limits(data: bytes, pos: int, end: int) -> int:
 
 
 def wasm_low_memory_layout(wasm_bytes: bytes) -> tuple[int, int]:
-    """Verifies the Wasm preconditions for `wasm-opt --low-memory-unused` and returns
+    """Checks the Wasm linker layout alongside `wasm-opt --low-memory-unused` and returns
     `(stack_pointer_init, min_active_data_offset)`.
+
+    Rust's wasm32 shadow stack grows downward from `stack_pointer_init` toward 0, so
+    `[0, 1024)` is the bottom of the stack rather than an unmapped guard page; soundness of
+    `--low-memory-unused` under Binaryen 133 `-Oz` rests on `optimize-added-constants-propagate`
+    only folding non-negative `0 <= k < 1024` additions (which only changes behaviour on 32-bit
+    pointer wrap-around `base + k >= 2^32`, turning wrap into a trap). This check guards that
+    the linker layout stays stack-first with no active data segment in `[0, 1024)`.
 
     Requires:
     - No imported globals (so global 0 is the LLVM `__stack_pointer`).

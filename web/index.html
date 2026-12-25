@@ -50,10 +50,17 @@
     <meta name="apple-mobile-web-app-title" content="matrix-rat" />
     <link data-trunk rel="copy-dir" href="assets/fonts" />
     <link data-trunk rel="copy-dir" href="assets/icons" />
-    <!-- wasm-opt extra flags: --converge repeats size passes to a fixed point,
-         --reorder-functions-by-name improves brotli/zstd compression across function bodies,
-         and --low-memory-unused relies on LLVM's 1 MiB stack/data offset (>= 1024 B guard,
-         enforced on every built module by web/tools/check_dist.py::wasm_low_memory_layout). -->
+    <!-- wasm-opt extra flags: --converge repeats size passes to a fixed point;
+         --reorder-functions-by-name improves brotli/zstd compression across function bodies;
+         --low-memory-unused enables Binaryen's optimize-added-constants-propagate pass under
+         -Oz (Binaryen 133: pass.cpp, OptimizeAddedConstants.cpp), which folds non-negative
+         0 <= k < 1024 (with offset + k < 1024) from `(i32.add base k)` into load/store
+         immediate offsets. For every non-wrapping pointer — including Rust's downward-growing
+         1 MiB shadow stack all the way down to 0 — the effective address is identical; only a
+         wrapping 32-bit pointer `base >= 2^32 - k` differs, trapping out-of-bounds instead of
+         wrapping into [0, 1024). check_dist.py::wasm_low_memory_layout verifies no active data
+         segment lives in [0, 1024) and `__stack_pointer` starts at >= 1024 (re-audit if
+         Binaryen is upgraded). -->
     <link data-trunk rel="rust" data-wasm-opt="z" data-wasm-opt-params="--converge --low-memory-unused --reorder-functions-by-name" />
   </head>
   <body>
