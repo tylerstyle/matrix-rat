@@ -498,7 +498,8 @@ async fn with_login_page(page: Option<&str>) -> fake::Server {
     server
 }
 
-/// What the browser does with the page of a login: it comes back with a code.
+/// What the browser does with the page of a login: it comes back with a code, which has the
+/// device in it that was asked for.
 async fn approve(mut told: UnboundedReceiver<MatrixEvent>) {
     let Some(MatrixEvent::BrowserLoginUrl(page)) = told.recv().await else {
         panic!("no page is opened");
@@ -512,8 +513,10 @@ pub(super) async fn approve_page(page: &str) {
     let page = Url::parse(page).unwrap();
     let asked: HashMap<_, _> = page.query_pairs().into_owned().collect();
     let mut back = Url::parse(&asked["redirect_uri"]).unwrap();
+    let mut scopes = asked["scope"].split(' ');
+    let device = scopes.find_map(|scope| scope.strip_prefix("urn:matrix:client:device:"));
     back.query_pairs_mut()
-        .append_pair("code", "approved")
+        .append_pair("code", &format!("approved-{}", device.unwrap()))
         .append_pair("state", &asked["state"]);
     reqwest::get(back).await.unwrap();
 }

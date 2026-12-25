@@ -3,6 +3,7 @@
 use std::io::Read;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -2548,8 +2549,21 @@ fn browser_metadata(redirect_uri: &Url) -> Result<Raw<ClientMetadata>> {
 const BAD_LOGIN_PAGE: &str = "the login page this homeserver names is not a web address \
      that is safe to open, so it was not opened";
 
+/// Said on the form of a login again whose tokens are of another device than the one its
+/// store was made for.
+const OTHER_DEVICE: &str = "Server issued a new device ID: the local store here is not for \
+     that device, so it was left as it is";
+/// The same where the server does not say which device they are of.
+const NOT_CONFIRMED: &str = "the homeserver did not confirm the new login; try again here";
+
+/// The device `whoami` names for the tokens of a login again, once it is asked. The SDK
+/// does not compare it: it takes the device it asked for as the one it got.
+type Named = Arc<OnceLock<String>>;
+
 /// The login of `client` at `at`, up to its tokens. The page to approve it on is told to
 /// the app, which opens it, only if it is one to open ([`super::grant::approval_address`]).
+/// A login again, for `reauth`, ends well only with tokens of that very device (or of
+/// another account, which [`finish_reauth_tracked`] refuses).
 async fn run_oauth_login(
     client: &Client,
     at: LoginAt<'_>,
@@ -2593,23 +2607,58 @@ async fn run_oauth_login(
 
     let query = redirect.await;
     let query = query.ok_or_else(|| anyhow!("the browser did not complete the login"))?;
-    let finishing = async move { oauth.finish_login(query.into()).await };
+    let named = Named::default();
+    let finishing = {
+        let (client, named, again) = (client.clone(), named.clone(), reauth.is_some());
+        async move {
+            oauth.finish_login(query.into()).await?;
+            if again && let Some(device) = client.whoami().await?.device_id {
+                let _ = named.set(device.to_string());
+            }
+            Ok(())
+        }
+    };
     let renewed = reauth.map(|target| (target.user_id.clone(), target.device_id.clone()));
+    let undo = undo_browser_login(client.clone(), renewed, named.clone());
     saving
-        .see(finishing, undo_browser_login(client.clone(), renewed))
+        .see(finishing, undo)
         .await
         .map_err(|err| at.failed(&err, format!("login was refused: {err}")))?;
-    Ok(())
+    let Some(target) = reauth else {
+        return Ok(());
+    };
+    let of_the_account = client
+        .user_id()
+        .is_some_and(|user| same_account(&target.user_id, user.as_str()));
+    match named.get() {
+        _ if !of_the_account => Ok(()),
+        Some(device) if *device == target.device_id => Ok(()),
+        Some(_) => {
+            tracing::warn!("logged in again as another device: not kept");
+            bail!(OTHER_DEVICE)
+        }
+        None => {
+            tracing::warn!("the server names no device for a login again: not kept");
+            bail!(NOT_CONFIRMED)
+        }
+    }
 }
 
 /// Logs the login by the browser of `client` out again: what became of it, `None`
 /// where there is none to log out. `renewed` is the user and the device of a login again:
 /// that device stays, as with a password ([`Saving::ask`]); so does one whose user the
-/// server did not get to say, for it was asked to be that device.
-async fn undo_browser_login(client: Client, renewed: Option<(String, String)>) -> Option<NotKept> {
+/// server did not get to say, for it was asked to be that device. `named`: which device it
+/// is by the server's word; without, it is taken for the one asked for.
+async fn undo_browser_login(
+    client: Client,
+    renewed: Option<(String, String)>,
+    named: Named,
+) -> Option<NotKept> {
     let session = session_of(&client);
     let stays = match (&renewed, &session) {
-        (Some((of, old)), Some((user, device))) => renews((of, old), (user, device)),
+        (Some((of, old)), Some((user, asked))) => {
+            renews((of, old), (user, named.get().unwrap_or(asked)))
+        }
         (Some(_), None) => true,
         (None, _) => false,
     };

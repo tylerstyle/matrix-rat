@@ -42,12 +42,16 @@ fn then(keeps: bool, account: &str) -> String {
 struct Does {
     /// Who logs in; `fake::ME` without.
     user: Mutex<Option<&'static str>>,
-    /// The device a login by password gets, whatever it asks for.
+    /// The device a login gets, whatever it asks for.
     device: Mutex<Option<&'static str>>,
+    /// The device the last login by the browser asked for.
+    asked: Mutex<Option<String>>,
     /// It refuses to log out.
     keeps: AtomicBool,
     /// It does not say who logged in by the browser.
     silent: AtomicBool,
+    /// It does not say as which device.
+    unnamed: AtomicBool,
     /// Its answer to a login takes a moment.
     slow: AtomicBool,
 }
@@ -79,6 +83,11 @@ impl Does {
                 Some(in_time(session.to_string()))
             }
             TOKEN => {
+                let mut form = url::form_urlencoded::parse(request.body.as_bytes());
+                let code = form.find_map(|(name, code)| (name == "code").then_some(code));
+                let device =
+                    code.and_then(|code| code.strip_prefix("approved-").map(str::to_owned));
+                *self.asked.lock().unwrap() = device;
                 let tokens = json!({
                     "access_token": "token",
                     "refresh_token": "refresh-secret",
@@ -88,7 +97,15 @@ impl Does {
                 Some(in_time(tokens.to_string()))
             }
             WHOAMI if on(&self.silent) => Some(refused()),
-            WHOAMI => Some(Reply::Json(json!({ "user_id": user }).to_string())),
+            WHOAMI if on(&self.unnamed) => {
+                Some(Reply::Json(json!({ "user_id": user }).to_string()))
+            }
+            WHOAMI => {
+                let asked = self.asked.lock().unwrap().clone();
+                let device = self.device.lock().unwrap().map(str::to_owned).or(asked);
+                let who = json!({ "user_id": user, "device_id": device });
+                Some(Reply::Json(who.to_string()))
+            }
             LOGOUT | REVOKE if on(&self.keeps) => Some(refused()),
             _ => None,
         }
@@ -332,6 +349,60 @@ async fn a_login_again_as_a_new_device_of_the_account_is_kept_with_a_new_store()
     assert!(paths.data_dir.join("store.previous.1/store").is_dir());
     end(&paths, active).await;
     not_logged_out(&server);
+    remove(&paths);
+}
+
+/// The store here is of the device before: the tokens of another one do not go into it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_browser_login_again_that_got_another_device_leaves_the_session_as_it_was() {
+    let kind = ReauthKind::Browser;
+    for keeps in [false, true] {
+        let (server, does) = server().await;
+        let (paths, waits) = profile("other-device", kind, &server, &does).await;
+        let before = files(&paths.data_dir);
+        *does.device.lock().unwrap() = Some("NEWER");
+        does.keeps.store(keeps, Ordering::SeqCst);
+        let Err(said) = ends(&paths, Some(waits.clone()), again(kind)).await else {
+            panic!("another device took the store");
+        };
+        let why = "Server issued a new device ID: the local store here is not for that \
+             device, so it was left as it is.";
+        assert_eq!(said, format!("{why}{}", then(keeps, fake::ME)));
+        logged_out_once(kind, &server);
+        assert!(files(&paths.data_dir) == before, "the profile changed");
+
+        // Its own device gets in then, with the store it has.
+        *does.device.lock().unwrap() = None;
+        let (active, notice) = ends(&paths, Some(waits.clone()), again(kind))
+            .await
+            .unwrap();
+        assert_eq!(notice, None);
+        assert!(active.target == waits.0);
+        assert!(active.passphrase == waits.1);
+        end(&paths, active).await;
+        logged_out_once(kind, &server);
+        remove(&paths);
+    }
+}
+
+/// It may be the device whose keys are here, so it is not logged out either.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_browser_login_again_whose_device_the_server_does_not_name_is_not_used() {
+    let kind = ReauthKind::Browser;
+    let (server, does) = server().await;
+    let (paths, waits) = profile("no-device", kind, &server, &does).await;
+    let before = files(&paths.data_dir);
+    does.unnamed.store(true, Ordering::SeqCst);
+    let Err(said) = ends(&paths, Some(waits), again(kind)).await else {
+        panic!("a device without a name took the store");
+    };
+    assert_eq!(
+        said,
+        "the homeserver did not confirm the new login; try again here"
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    not_logged_out(&server);
+    assert!(files(&paths.data_dir) == before, "the profile changed");
     remove(&paths);
 }
 
