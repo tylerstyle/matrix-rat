@@ -2349,6 +2349,9 @@ pub struct WorkerOptions {
     /// How long it may before the bar says that no answer comes
     /// ([`sync_retry::PATIENCE`]; shorter in tests).
     pub sync_patience: Duration,
+    /// How much longer the worker takes from the start of the sync until it listens to it.
+    #[cfg(test)]
+    pub start_takes: Duration,
     /// What becomes of the metadata of pictures a client of the agent channel sends: for
     /// `serve`, whose clients have no say in it (the `remove_picture_metadata` setting).
     /// The app says it with each of its files.
@@ -2367,6 +2370,8 @@ impl WorkerOptions {
             catch_messages: true,
             sync_stall: SYNC_STALL,
             sync_patience: sync_retry::PATIENCE,
+            #[cfg(test)]
+            start_takes: Duration::ZERO,
             metadata: Metadata::Keep,
         }
     }
@@ -2383,6 +2388,8 @@ impl WorkerOptions {
             catch_messages: false,
             sync_stall: SYNC_STALL,
             sync_patience: sync_retry::PATIENCE,
+            #[cfg(test)]
+            start_takes: Duration::ZERO,
             metadata: Metadata::Keep,
         }
     }
@@ -3688,7 +3695,17 @@ impl Worker {
         // Before `sync.start()` so to-device decryption failures in the very first sync
         // response are observed and can repair a wedged 1-to-1 Olm session.
         let unwedge = unwedge::Unwedge::start(client.clone()).await;
+        // An answer of the server taken in. One listener for the whole session, made anew
+        // only once it has heard one: a new one each time round the loop would miss an answer
+        // that comes while another branch is at work (and the first answer after a start comes
+        // with the room list's changes it brought), which `sync_retry` waits for. It listens
+        // from its first poll on, so from before the start: the first answer can be in before
+        // the loop is reached, and the next may take as long as a long poll.
+        let mut beat = std::pin::pin!(client.wait_for_sync());
+        let _ = crate::wakers::now(beat.as_mut()).await;
         start_sync(&sync, &sync_started).await;
+        #[cfg(test)]
+        rt::sleep(self.options.start_takes).await;
         let mut last_sync_response = crate::time::Instant::now();
         let mut sync_paused = false;
 
@@ -4013,11 +4030,6 @@ impl Worker {
         let mut looked_at_signature = false;
         // The doctor's measuring of the stores, which a newer request replaces.
         let mut measuring: Option<rt::AbortHandle> = None;
-        // An answer of the server taken in. One listener for the whole loop, made anew
-        // only once it has heard one: a new one each time round would miss an answer that
-        // comes while another branch is at work (and the first answer after a start comes
-        // with the room list's changes it brought), which `sync_retry` waits for.
-        let mut beat = std::pin::pin!(client.wait_for_sync());
         // When the room list's summary is due.
         let mut rooms_due = RoomsDue::default();
         // Commands arriving during a plain freeze (before `ResumeSync` or `Abandon`) are
@@ -11229,6 +11241,57 @@ mod tests {
             assert_eq!(trouble.in_a_row, u32::try_from(n + 1).unwrap());
             assert!(!trouble.reload, "{trouble:?}");
         }
+
+        handle.send(MatrixCmd::Shutdown);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A big profile takes a while from the start of the sync until the worker listens to it,
+    /// and a server nearby answers before that: that answer counts, as the next one may be a
+    /// long poll away.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_answer_that_comes_while_the_worker_starts_is_heard() {
+        use std::sync::atomic::Ordering;
+
+        let server = MockMatrixServer::start(false).await;
+        let root = std::env::temp_dir().join(format!("matrix-rat-early-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            log_dir: root.join("log"),
+            runtime_dir: root.join("run"),
+            profile: "earlytest".into(),
+        };
+        paths.create_dirs().unwrap();
+        let options = WorkerOptions {
+            sync_patience: Duration::from_secs(2),
+            start_takes: Duration::from_secs(2),
+            ..WorkerOptions::agent(SecretStoreMode::File)
+        };
+        let (handle, mut events) = spawn_with(paths.clone(), options);
+        handle.send(MatrixCmd::LoginPassword {
+            homeserver: server.base_url.clone(),
+            username: "alice".into(),
+            password: String::from("pw").into(),
+        });
+        let said = tokio::time::timeout(Duration::from_secs(20), async {
+            // The sync has had its first answers by the fourth request; from then on there are
+            // none.
+            while server.syncs.load(Ordering::SeqCst) < 4 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            server.stall_sync.store(true, Ordering::SeqCst);
+            loop {
+                match events.recv().await.expect("worker stopped") {
+                    MatrixEvent::LoginFailed(e) | MatrixEvent::Error(e) => panic!("{e}"),
+                    MatrixEvent::Sync(SyncStatus::Connecting) => {}
+                    MatrixEvent::Sync(status) => return status,
+                    _ => {}
+                }
+            }
+        });
+        assert_eq!(said.await.expect("no word of the sync"), SyncStatus::Synced);
 
         handle.send(MatrixCmd::Shutdown);
         let _ = std::fs::remove_dir_all(&root);
