@@ -639,6 +639,97 @@ async fn a_login_that_got_another_device_is_logged_out_whatever_the_other_device
     }
 }
 
+/// The SDK's progress keeps its last step only, so the step that begins the question may be
+/// seen after the end, or never.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_device_is_compared_also_where_the_exchange_ends_before_its_steps_are_seen() {
+    // The server names `PHONE`, as no login by a code has asked it for a device.
+    let (got, other) = ("PHONE", "ASKED");
+    let another = Err((QrLoginEnd::OtherDevice, false));
+    let failed = Err((QrLoginEnd::CancelledThere, false));
+    for (device, ends_well, expected) in [
+        (other, true, another),
+        (other, false, another),
+        (got, true, Ok(())),
+        (got, false, failed),
+    ] {
+        for seen in [LoginProgress::SyncingSecrets, LoginProgress::Done] {
+            let when = format!("{device}, ends well: {ends_well}, {seen:?}");
+            let (server, _state) = server().await;
+            let paths = temp_paths("code-unseen");
+            let start = Url::parse(&server.url).unwrap();
+            let stores = Stores::open(&paths, start, None).await.unwrap();
+            let tokens = matrix_sdk::authentication::SessionTokens {
+                access_token: "token".to_owned(),
+                refresh_token: None,
+            };
+            let meta = matrix_sdk::SessionMeta {
+                user_id: fake::ME.try_into().unwrap(),
+                device_id: device.into(),
+            };
+            let session = OAuthSession {
+                client_id: ClientId::new("rat".to_owned()),
+                user: UserSession { meta, tokens },
+            };
+            stores.client.restore_session(session).await.unwrap();
+            let ended = if ends_well {
+                Ok(())
+            } else {
+                Err(QRCodeLoginError::LoginFailure {
+                    reason: LoginFailureReason::UserCancelled,
+                    homeserver: None,
+                })
+            };
+            let (_typed, digits) = unbounded_channel();
+            let (_stop, mut stopping) = watch::channel(Stop::No);
+            let times = Times {
+                named: LONG,
+                ..Times::default()
+            };
+            let over = see_through(
+                &stores,
+                futures::stream::iter([seen]),
+                std::future::ready(ended),
+                digits,
+                &mut stopping,
+                &times,
+                &|_| {},
+            );
+            assert_eq!(over.await, expected, "{when}");
+            assert_eq!(asked(&server, "/account/whoami"), 1, "{when}");
+            stores
+                .abandon(QrLoginEnd::Cancelled, false, &mut stopping, &times)
+                .await;
+            remove(&paths);
+        }
+    }
+}
+
+/// The SDK asks who logged in before there is a session. Where the server does not say, there
+/// is no device to compare, and the failed login does not wait for a second answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_nobody_confirms_is_logged_out_without_a_question_for_its_device() {
+    let (server, state) = server().await;
+    let keyring = Arc::new(TestKeyring::default());
+    let paths = temp_paths("code-not-confirmed");
+    let phone = phone(&server).await;
+    let mode = SecretStoreMode::File;
+    let mut run = Run::start(&paths, &server, mode, &keyring, Times::default());
+    run.scanned(&phone).await;
+    {
+        let refused = json!({ "errcode": "M_FORBIDDEN", "error": "x" });
+        let mut state = state.lock().unwrap();
+        state.said = true;
+        state.then = Some(fake::Reply::Status(403, refused.to_string()));
+    }
+    Run::approve(&server, &state, &[]).await;
+    assert_eq!(run.failed().await, QrLoginEnd::Failed.into());
+    assert_eq!(asked(&server, "/account/whoami"), 1);
+    assert_eq!(asked(&server, REVOKED), 1);
+    assert!(!paths.login_store_dir().exists());
+    remove(&paths);
+}
+
 /// Only the server's word that it is another device counts: not that it names none, refuses
 /// to say or does not answer.
 #[tokio::test(flavor = "multi_thread")]

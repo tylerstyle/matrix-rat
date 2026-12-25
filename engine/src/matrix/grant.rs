@@ -425,7 +425,7 @@ pub(super) mod tests {
         /// The device the last login by a code asked for, which its tokens are of.
         device: Option<String>,
         /// Who that is was asked, as the SDK does before it tells anybody of the tokens.
-        said: bool,
+        pub said: bool,
         /// The answer to that question from then on, if not the device that was asked for.
         pub then: Option<fake::Reply>,
         /// The keys of the new device are not taken, as of another device than the one the
