@@ -312,7 +312,7 @@ impl App {
                 form.avatar_path.set(&file.name);
                 form.avatar_file = Some(file.source);
                 form.set_focus(OwnProfilePopup::SET_AVATAR);
-                form.notice = Some("Picture ready: Set avatar uploads it.".to_owned());
+                form.notice = Some("Picture ready — Set avatar.".to_owned());
             }
             Err(err) => form.error = Some(err),
         }
@@ -343,7 +343,7 @@ impl App {
                 *picked = Some(file.source);
                 // The Set picture button.
                 *focus = 1;
-                *notice = Some("Picture ready: Set picture uploads it.".to_owned());
+                *notice = Some("Picture ready — Set picture.".to_owned());
             }
             Err(err) => *error = Some(err),
         }
@@ -1093,10 +1093,14 @@ mod tests {
         app.on_files(vec![bytes("crest.png", &crest)]);
         assert_eq!(picked(&mut app), ("crest.png".into(), true, None));
         let shown = screen(&mut app, 100, 30);
-        assert!(
-            shown.contains("Picture ready: Set picture uploads it."),
-            "{shown}"
-        );
+        assert!(shown.contains("Picture ready — Set picture."), "{shown}");
+        for (w, h) in [(41u16, 23u16), (36, 23)] {
+            let narrow = screen(&mut app, w, h);
+            assert!(
+                narrow.contains("Picture ready — Set picture."),
+                "{w}x{h}:\n{narrow}"
+            );
+        }
         // Pasted text is not a path here.
         app.on_event(InputEvent::Paste("/etc/passwd".into()));
         assert_eq!(picked(&mut app), ("crest.png".into(), true, None));
@@ -1491,6 +1495,20 @@ mod tests {
                     "{sent:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn own_avatar_ready_notice_fits_narrow_phone_widths() {
+        let (mut app, _receiver) = connected(Platform::Browser);
+        own_profile(&mut app);
+        app.on_files(vec![bytes("face.png", &png(16, 10))]);
+        for (w, h) in [(41u16, 23u16), (36, 23)] {
+            let shown = screen(&mut app, w, h);
+            assert!(
+                shown.contains("Picture ready — Set avatar."),
+                "{w}x{h}:\n{shown}"
+            );
         }
     }
 }

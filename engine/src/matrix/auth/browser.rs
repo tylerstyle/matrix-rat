@@ -386,6 +386,10 @@ fn encryption_settings() -> EncryptionSettings {
 /// For logging in before any store is made: failed attempts and logins again of
 /// another device never touch the stores.
 async fn memory_client(homeserver: &str) -> Result<Client> {
+    if let Some(msg) = super::homeserver_syntax_error(homeserver) {
+        page::log_kind("the homeserver address is not valid");
+        bail!("{msg}");
+    }
     Client::builder()
         .server_name_or_homeserver_url(homeserver)
         .with_encryption_settings(encryption_settings())

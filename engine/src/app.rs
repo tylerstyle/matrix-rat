@@ -6993,8 +6993,10 @@ impl App {
                         }
                     },
                     _ => {
-                        if let Some(field) = form.field_mut() {
-                            field.handle_key(code, mods, EditKeys::FULL);
+                        if let Some(field) = form.field_mut()
+                            && field.handle_key(code, mods, EditKeys::FULL).changed()
+                        {
+                            form.error = None;
                         }
                     }
                 }
@@ -8861,8 +8863,9 @@ impl App {
                     }
                 } else if form.busy.is_none()
                     && let Some(field) = form.field_mut()
+                    && field.paste(first_line).changed()
                 {
-                    field.paste(first_line);
+                    form.error = None;
                 }
                 return;
             }
@@ -9412,10 +9415,10 @@ impl App {
                 Some(Modal::Collect(_)) => self.scroll_collect(delta),
                 Some(Modal::Gallery(_)) => self.scroll_gallery(delta),
                 Some(Modal::Toast(popup)) => popup.scroll_by(delta),
-                // Row by row: the list follows the selected row. Not while a
-                // value is being typed.
+                // Visual lines, clamped at top and bottom without wrapping around.
+                // Not while a value is being typed.
                 Some(Modal::Settings(menu)) if menu.editing.is_none() => {
-                    menu.step(delta.signum());
+                    menu.scroll_by(delta);
                 }
                 _ => {}
             }
@@ -17640,6 +17643,98 @@ mod tests {
             for private in PRIVATE {
                 assert!(!text.contains(private), "{private} in {text}");
             }
+        }
+    }
+
+    #[test]
+    fn login_typing_and_pasting_clear_error() {
+        let mut app = App::demo();
+        app.modal = Some(Modal::Login(LoginForm::new(Some(
+            "Could not find or reach that homeserver.".to_owned(),
+        ))));
+        app.on_event(key(KeyCode::Char('m')));
+        assert!(
+            matches!(&app.modal, Some(Modal::Login(form)) if form.error.is_none()),
+            "typing did not clear login error"
+        );
+        if let Some(Modal::Login(form)) = &mut app.modal {
+            form.error = Some("Could not find or reach that homeserver.".to_owned());
+        }
+        app.on_event(InputEvent::Paste("matrix.org".to_owned()));
+        assert!(
+            matches!(&app.modal, Some(Modal::Login(form)) if form.error.is_none()),
+            "pasting did not clear login error"
+        );
+    }
+
+    #[test]
+    fn settings_swipe_scrolls_by_visual_row_without_wrapping() {
+        let mut app = App::demo();
+        app.set_platform(crate::platform::Platform::Browser);
+        app.set_key_bar(true);
+        app.modal = Some(Modal::Settings(SettingsMenu::for_platform(
+            false,
+            crate::platform::Platform::Browser,
+        )));
+        let mut terminal = Terminal::new(TestBackend::new(41, 23)).unwrap();
+        let draw_text = |app: &mut App, terminal: &mut Terminal<TestBackend>| {
+            redraw(app, terminal);
+            let buf = terminal.backend().buffer();
+            (0..23)
+                .map(|y| (0..41).map(|x| buf[(x, y)].symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let initial = draw_text(&mut app, &mut terminal);
+        assert!(initial.contains("Theme"), "{initial}");
+
+        app.on_event(InputEvent::Scroll {
+            column: 20,
+            row: 10,
+            lines: 1,
+        });
+        let _ = draw_text(&mut app, &mut terminal);
+        match &app.modal {
+            Some(Modal::Settings(menu)) => assert_eq!(menu.scroll, 1),
+            other => panic!("expected settings modal: {other:?}"),
+        }
+
+        // Swiping far down clamps at the bottom and never wraps back to Theme.
+        app.on_event(InputEvent::Scroll {
+            column: 20,
+            row: 10,
+            lines: 200,
+        });
+        let bottom = draw_text(&mut app, &mut terminal);
+        assert!(bottom.contains("Log out"), "{bottom}");
+        assert!(!bottom.contains("Appearance"), "{bottom}");
+
+        // Pressing Down reveals the selected setting again.
+        app.on_event(key(KeyCode::Down));
+        let after_down = draw_text(&mut app, &mut terminal);
+        let selected_label = match &app.modal {
+            Some(Modal::Settings(menu)) => {
+                assert!(
+                    menu.scroll < 10,
+                    "expected scroll near top, got {}",
+                    menu.scroll
+                );
+                menu.current().label()
+            }
+            other => panic!("expected settings modal: {other:?}"),
+        };
+        assert!(after_down.contains(selected_label), "{after_down}");
+
+        // Swiping far up clamps cleanly at 0.
+        app.on_event(InputEvent::Scroll {
+            column: 20,
+            row: 10,
+            lines: -200,
+        });
+        let _ = draw_text(&mut app, &mut terminal);
+        match &app.modal {
+            Some(Modal::Settings(menu)) => assert_eq!(menu.scroll, 0),
+            other => panic!("expected settings modal: {other:?}"),
         }
     }
 

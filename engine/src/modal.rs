@@ -2113,6 +2113,10 @@ pub struct SettingsMenu {
     pub platform: crate::platform::Platform,
     /// How it was drawn last: the row that asks before a logout stays where it was.
     pub drawn: Option<crate::scroll::Drawn>,
+    /// First visual line drawn when the settings list scrolls.
+    pub scroll: usize,
+    /// Whether the next draw should scroll the selected setting into view.
+    pub reveal: bool,
 }
 
 impl SettingsMenu {
@@ -2143,6 +2147,7 @@ impl SettingsMenu {
             selected,
             show_theme_pair,
             platform,
+            reveal: true,
             ..Self::default()
         }
     }
@@ -2174,8 +2179,16 @@ impl SettingsMenu {
                 }
             }
         }
+        self.reveal = true;
         self.stay_logged_in();
         self.editing = None;
+    }
+
+    pub fn scroll_by(&mut self, delta: isize) {
+        self.scroll = self.scroll.saturating_add_signed(delta);
+        self.reveal = false;
+        self.stay_logged_in();
+        self.drawn = None;
     }
 
     /// Asks before a logout; `request` asks the worker what goes with the question.
