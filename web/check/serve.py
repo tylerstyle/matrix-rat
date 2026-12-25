@@ -18,16 +18,22 @@ a few addresses of its own for the checks. On 127.0.0.1 only.
   call, each with its answer's status ("/sw.js 200"), as JSON. /__swap: from now on the
   next build (another version) is served at the same address. /__hold_wasm: the build's
   .wasm is not answered until /__release_wasm (at most 20 seconds), so a new worker is
-  still installing for as long as the check wants.
+  still installing for as long as the check wants. /__live_headers: from now on the files
+  as the live host sends them: its caching without an ETag, and its security headers
+  (frame-ancestors, which the page's meta element cannot say, nosniff, the referrer
+  policy). /__encode/br and /__encode/gzip: those files compressed, for a browser that
+  takes it. /__default_headers ends both.
 - On the other port, /other: an answer for any origin (CORS), never cached.
 """
 
+import gzip
 import hashlib
 import http.client
 import http.server
 import json
 import mimetypes
 import os
+import subprocess
 import sys
 import threading
 import urllib.parse
@@ -79,6 +85,22 @@ state = {
     # Paths whose very next GET returns corrupted bytes with max-age=600 (no ETag) to test
     # sw.js's one-shot cache:"reload" retry on SRI failure.
     "corrupt_once": set(),
+    # "br" or "gzip": with the live headers, the files are sent compressed.
+    "encoding": None,
+}
+# What the live host adds to every file of the app.
+LIVE_HEADERS = {
+    "Content-Security-Policy": (
+        "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; "
+        "connect-src 'self' https:; img-src 'self' data: blob:; media-src blob:; "
+        "style-src 'self'; font-src 'self'; manifest-src 'self'; base-uri 'self'; "
+        "form-action 'none'; object-src 'none'; frame-ancestors 'none'"
+    ),
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
+    "X-Robots-Tag": "noindex",
+    "Accept-Ranges": "bytes",
+    "Vary": "Accept-Encoding",
 }
 MUTABLE_PATHS = {"/", "/index.html", "/manifest.webmanifest", "/sw.js"}
 lock = threading.Lock()
@@ -89,6 +111,25 @@ lock = threading.Lock()
 wasm_open = threading.Event()
 wasm_open.set()
 WASM_WAIT = 20.0
+# Pictures and woff2 are compressed already; the live host has no copies of them either.
+COMPRESSED_ALREADY = {".png", ".woff2"}
+compressed = {}
+compress_lock = threading.Lock()
+
+
+def compress(body, encoding):
+    """`body` in this encoding, made once for each content: fast rather than small."""
+    key = (hashlib.sha256(body).digest(), encoding)
+    with compress_lock:
+        if key not in compressed:
+            compressed[key] = (
+                gzip.compress(body, 1)
+                if encoding == "gzip"
+                else subprocess.run(
+                    ["brotli", "-q", "3", "-c"], input=body, capture_output=True, check=True
+                ).stdout
+            )
+        return compressed[key]
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -104,17 +145,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "/__release_wasm",
             "/__live_headers",
             "/__default_headers",
-        ) and not path.startswith("/__corrupt_once/"):
+        ) and not path.startswith(("/__corrupt_once/", "/__encode/")):
             with lock:
                 state["requests"].append(f"{path} {getattr(code, 'value', code)}")
 
-    def answer(self, body, kind, cache="no-store", status=200, etag=None):
+    def answer(self, body, kind, cache="no-store", status=200, etag=None, more=None):
         self.send_response(status)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", cache)
         if etag:
             self.send_header("ETag", etag)
+        for name, value in (more or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
 
@@ -123,6 +166,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if base is None:
                 base = state["root"]
             live_headers = state["live_headers"]
+            encoding = state["encoding"]
             corrupt = path in state["corrupt_once"]
             if corrupt:
                 state["corrupt_once"].discard(path)
@@ -144,7 +188,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if req_path in MUTABLE_PATHS or path in MUTABLE_PATHS
                 else "public, max-age=31536000, immutable"
             )
-            return self.answer(body, kind, cache, 200, None)
+            more = dict(LIVE_HEADERS)
+            takes = [e.split(";")[0].strip() for e in self.headers.get("Accept-Encoding", "").split(",")]
+            if encoding in takes and file.suffix not in COMPRESSED_ALREADY:
+                body = compress(body, encoding)
+                more["Content-Encoding"] = encoding
+            return self.answer(body, kind, cache, 200, None, more)
         etag = f'"{hashlib.sha256(body).hexdigest()[:20]}"'
         if self.headers.get("If-None-Match") == etag:
             return self.answer(b"", TYPES.get(file.suffix, "application/octet-stream"),
@@ -174,7 +223,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/__default_headers":
             with lock:
                 state["live_headers"] = False
+                state["encoding"] = None
                 state["corrupt_once"].clear()
+            return self.answer(b"{}", "application/json")
+        if path in ("/__encode/br", "/__encode/gzip"):
+            with lock:
+                state["encoding"] = path.rsplit("/", 1)[1]
             return self.answer(b"{}", "application/json")
         if path.startswith("/__corrupt_once/"):
             target = "/" + path[len("/__corrupt_once/"):].lstrip("/")
