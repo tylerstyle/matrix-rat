@@ -1025,6 +1025,48 @@ async fn a_device_that_takes_its_request_back_expects_no_keys() {
     pair.verifier.abandon().await;
 }
 
+/// Both say at the same moment that the emoji match: the other one gets our confirmation while
+/// its own is on the way, and the word that it is done overtakes that. Nobody has to verify
+/// again for it, whichever of the two is the verified one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_done_that_overtakes_the_confirmation_of_another_device_still_verifies() {
+    for (owner, command, verifies) in [
+        (OTHER, VerifyCmd::Request, THIS),
+        (OURS, the_other(), THE_OTHER),
+    ] {
+        let mut pair = Pair::new(owner).await;
+        let theirs = pair.we_ask(command).await;
+        let ours = pair.client.encryption();
+        let ours = ours.get_verification_request(me(), theirs.flow_id().as_str());
+        let ours = ours.await.unwrap();
+        let (confirmation, signature) = theirs.confirm().await.unwrap();
+        assert!(signature.is_none());
+        pair.answers(Answer::Match).await;
+        pair.until("the word that it is done", |_| ours.is_done())
+            .await;
+        // As long as the confirmation is on its way nobody is verified.
+        for _ in 0..30 {
+            pair.round().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(pair.stage(), Some(&VerifyStage::Confirmed), "{owner}");
+        assert_eq!(pair.was_verified(), owner == OURS);
+        for request in confirmation {
+            pair.sends_this(request).await;
+        }
+        pair.until("the end", |pair| {
+            pair.stage().is_some_and(VerifyStage::is_final)
+        })
+        .await;
+        assert_eq!(pair.ended(), (verifies, "Done".to_owned()));
+        assert_eq!(pair.in_the_end().await, DeviceTrust::Verified);
+        let encryption = pair.client.encryption();
+        let other = encryption.get_device(me(), OTHER.into()).await;
+        assert!(other.unwrap().unwrap().is_verified());
+        pair.verifier.abandon().await;
+    }
+}
+
 /// The same when the other one asks.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_verified_device_that_asks_verifies_this_one() {

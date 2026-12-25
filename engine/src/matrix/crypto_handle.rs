@@ -16,21 +16,23 @@
 //! nothing here may keep them open past it. [`CryptoHandle::open`] therefore borrows the
 //! client for as long as the store is used.
 
+use std::collections::BTreeMap;
 use std::marker::PhantomData;
 use std::ops::Deref;
 use std::sync::{Arc, Weak};
 
 use matrix_sdk::config::StoreConfig;
 use matrix_sdk::encryption::verification::VerificationRequest;
+use matrix_sdk::ruma::api::client::sync::sync_events::DeviceLists;
 use matrix_sdk::ruma::events::key::verification::done::ToDeviceKeyVerificationDoneEvent;
 use matrix_sdk::ruma::events::room::encrypted::OriginalSyncRoomEncryptedEvent;
-use matrix_sdk::ruma::events::{AnyMessageLikeEvent, AnyTimelineEvent};
+use matrix_sdk::ruma::events::{AnyMessageLikeEvent, AnyTimelineEvent, AnyToDeviceEvent};
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{MilliSecondsSinceUnixEpoch, RoomId, UserId};
 use matrix_sdk::{Client, ClientBuildError, ClientBuilder};
 use matrix_sdk_base::cross_process_lock::CrossProcessLockConfig;
-use matrix_sdk_base::crypto::RoomEventDecryptionResult;
 use matrix_sdk_base::crypto::store::{DynCryptoStore, IntoCryptoStore};
+use matrix_sdk_base::crypto::{EncryptionSyncChanges, RoomEventDecryptionResult};
 use matrix_sdk_base::{BaseClient, DmRoomDefinition};
 
 #[derive(Clone, Default)]
@@ -101,16 +103,43 @@ impl CryptoHandle {
     ///
     /// It is the SDK that decides what follows: this does nothing before the other side's
     /// confirmation has come and fits the keys that were compared. `false` where there is
-    /// no way to say it: a verification of two devices of one account goes from device to
-    /// device, not through a room.
+    /// nothing to say again, or no way to.
     pub(super) async fn done_again(&self, request: &VerificationRequest) -> bool {
-        match request.room_id().filter(|_| request.is_done()) {
-            Some(room) => {
-                self.say_done(room, request.other_user_id(), request.flow_id())
-                    .await
-            }
-            None => false,
+        if !request.is_done() {
+            return false;
         }
+        let (user, flow) = (request.other_user_id(), request.flow_id());
+        match request.room_id() {
+            Some(room) => self.say_done(room, user, flow).await,
+            None => self.device_says_done(user, flow).await,
+        }
+    }
+
+    /// The same between two devices of one account, whose messages go from device to device
+    /// and not through a room. The SDK takes those in only as part of a sync's answer, so it
+    /// gets one with nothing else in it, by its way for a sync that tells changes only (MSC4186,
+    /// as ours is): that no one-time keys are counted there means that nothing is new of them,
+    /// and not that they are used up.
+    async fn device_says_done(&self, user: &UserId, flow: &str) -> bool {
+        let Some(inner) = self.inner.as_ref().and_then(Weak::upgrade) else {
+            return false;
+        };
+        let machine = inner.olm_machine().await;
+        let (Some(machine), Some(done)) = (machine.as_ref(), device_done(user, flow)) else {
+            return false;
+        };
+        let changes = EncryptionSyncChanges {
+            to_device_events: vec![done],
+            changed_devices: &DeviceLists::new(),
+            one_time_keys_counts: &BTreeMap::new(),
+            unused_fallback_keys: None,
+            next_batch_token: None,
+        };
+        let taken = machine.receive_sync_changes_msc4186(changes, &inner.decryption_settings);
+        if let Err(err) = taken.await {
+            tracing::warn!(why = %crate::logsafe::kind_any(&err.into()), "could not take in a step of a verification");
+        }
+        true
     }
 
     async fn say_done(&self, room: &RoomId, user: &UserId, flow: &str) -> bool {
@@ -248,6 +277,16 @@ fn done(room: &RoomId, user: &UserId, flow: &str) -> Option<AnyMessageLikeEvent>
         "content": { "m.relates_to": { "rel_type": "m.reference", "event_id": flow } },
     }))
     .ok()
+}
+
+/// The same from device to device, for the verification `flow`.
+fn device_done(user: &UserId, flow: &str) -> Option<Raw<AnyToDeviceEvent>> {
+    let done = serde_json::json!({
+        "type": "m.key.verification.done",
+        "sender": user,
+        "content": { "transaction_id": flow },
+    });
+    Raw::from_json_string(done.to_string()).ok()
 }
 
 /// The crypto store while it is in use.
