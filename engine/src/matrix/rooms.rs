@@ -5253,7 +5253,6 @@ impl ForwardHooks for RoomForwardHooks {
             return false;
         }
         self.bridge = next;
-        self.requests.look_again();
         self.emit_snapshot(items, pending_flush, events).await
     }
 
@@ -9694,16 +9693,15 @@ mod tests {
         let client = fake_client_with_cache(&server.url).await;
         let (events, mut received) = crate::matrix::matrix_event_channel();
         let (_ignored, ignored) = tokio::sync::watch::channel(super::IgnoredSet::default());
-        let refresh = std::sync::Arc::new(tokio::sync::watch::Sender::new(0u64));
+        let (_refresh, refresh) = tokio::sync::watch::channel(0u64);
         let mut timelines = super::Timelines::new(
             client.clone(),
             events,
             ignored,
-            refresh.subscribe(),
+            refresh,
             crate::matrix::people::OwnRoomNames::default(),
             crate::matrix::left::LeftRooms::default(),
         );
-        let _ends = crate::matrix::asked::Ends::follow(&client, refresh);
         timelines
             .handle(MatrixCmd::OpenRoom {
                 room_id: ROOM.to_owned(),
@@ -9728,6 +9726,113 @@ mod tests {
         client.sync_once(settings).await.unwrap();
         let over = shown(completed, "Asked to verify · ⚠ the emoji did not match");
         timeline_where(&mut received, ROOM, 1, over).await;
+        drop(server);
+    }
+
+    /// What ends requests in other rooms, however much of it, does not touch the open room,
+    /// and what ends its own is not lost among it. Nor does a third person hide a warning
+    /// behind what they send.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_ends_a_request_is_heard_in_its_own_room_and_among_much_else() {
+        use crate::matrix::spaces::fake;
+        use crate::matrix::{MatrixCmd, MatrixEvent};
+        use matrix_sdk::config::SyncSettings;
+        use serde_json::{Value, json};
+
+        const ROOM: &str = "!chat:localhost";
+        let (bob, eve) = ("@bob:localhost", "@eve:localhost");
+        let event = |room: &str, kind: &str, id: String, sender: &str, content: Value| {
+            json!({
+                "type": kind, "room_id": room, "event_id": id, "sender": sender,
+                "origin_server_ts": 1_000, "content": content,
+            })
+        };
+        let step = |room: &str, kind: &str, id: String, sender: &str| {
+            let content = json!({
+                "code": "m.mismatched_sas", "reason": "",
+                "m.relates_to": { "rel_type": "m.reference", "event_id": "$asked:localhost" },
+            });
+            let kind = format!("m.key.verification.{kind}");
+            event(room, &kind, id, sender, content)
+        };
+        let with = |events: Vec<Value>| {
+            let mut chat = fake::joined(false, vec![]);
+            chat["timeline"]["events"] = events.into();
+            chat
+        };
+        let asked = json!({
+            "msgtype": "m.key.verification.request", "from_device": "THEIRS", "to": fake::ME,
+            "body": "", "methods": ["m.sas.v1"],
+        });
+        let asked = event(
+            ROOM,
+            "m.room.message",
+            "$asked:localhost".into(),
+            bob,
+            asked,
+        );
+        let elsewhere = |batch: u32| {
+            let rooms = (0..60).map(|n| {
+                let room = format!("!other{n}:localhost");
+                let end = step(&room, "cancel", format!("$end{batch}.{n}:localhost"), bob);
+                (room, with(vec![end]))
+            });
+            rooms.collect::<serde_json::Map<_, _>>()
+        };
+        // First the other rooms alone, then all of them with the open one.
+        let others = elsewhere(1);
+        let mut all = elsewhere(2);
+        let mut said = vec![step(ROOM, "cancel", "$over:localhost".into(), bob)];
+        said.extend((0..1500).map(|n| step(ROOM, "done", format!("$eve{n}:localhost"), eve)));
+        all.insert(ROOM.to_owned(), with(said));
+        let answer = |next: &str, rooms: serde_json::Map<String, Value>| {
+            json!({ "next_batch": next, "rooms": { "join": rooms } }).to_string()
+        };
+        let (others, all) = (answer("s2", others), answer("s3", all));
+        let server = fake::Server::answering(
+            json!({ "join": { ROOM: with(vec![asked]) } }),
+            Box::new(move |request| {
+                let since =
+                    |token: &str| request.path.ends_with("/sync") && request.query.contains(token);
+                if since("since=s1") {
+                    Some(fake::Reply::Json(others.clone()))
+                } else {
+                    since("since=s2").then(|| fake::Reply::Json(all.clone()))
+                }
+            }),
+        )
+        .await;
+        let client = fake_client_with_cache(&server.url).await;
+        let left = crate::matrix::left::LeftRooms::default();
+        let (mut timelines, mut events, _watches) = live_timelines_of(client.clone(), &left);
+        timelines
+            .handle(MatrixCmd::OpenRoom {
+                room_id: ROOM.to_owned(),
+                generation: 1,
+            })
+            .await;
+        let says = |words: &'static str| {
+            move |messages: &[crate::model::Message]| {
+                message_of(messages, "$asked:localhost").is_some_and(|m| m.body == words)
+            }
+        };
+        timeline_where(&mut events, ROOM, 1, says("Asked to verify")).await;
+        // What opening the room brings settles.
+        let quiet = Duration::from_millis(1500);
+        while let Ok(Some(_)) = tokio::time::timeout(quiet, events.recv()).await {}
+
+        let sync = |since: &str| client.sync_once(SyncSettings::default().token(since));
+        sync("s1").await.unwrap();
+        while let Ok(event) = tokio::time::timeout(quiet, events.recv()).await {
+            let event = event.expect("the worker stopped");
+            assert!(
+                !matches!(event, MatrixEvent::Timeline { .. }),
+                "the open room was sent again for the others"
+            );
+        }
+        sync("s2").await.unwrap();
+        let warned = says("Asked to verify · ⚠ the emoji did not match");
+        timeline_where(&mut events, ROOM, 1, warned).await;
         drop(server);
     }
 

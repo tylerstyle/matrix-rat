@@ -1,22 +1,29 @@
 //! Requests to verify, as the chat they were made in shows them: that somebody asked, and what
 //! became of it, as far as the chat itself tells. Their sender puts words into them for apps
 //! that know nothing of verifying ("your client does not support …"); those are not shown.
+//!
+//! The timeline does not wait for the store to say what became of them, and shows it once it
+//! is known ([`Looks`]). What anybody in the room sends costs the looks of that room alone.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use matrix_sdk::event_handler::EventHandlerDropGuard;
+use matrix_sdk::deserialized_responses::TimelineEvent;
+use matrix_sdk::event_cache::{RoomEventCacheUpdate, TimelineVectorDiffs};
 use matrix_sdk::ruma::events::key::verification::cancel::CancelCode;
 use matrix_sdk::ruma::events::relation::RelationType;
 use matrix_sdk::ruma::events::room::message::MessageType;
 use matrix_sdk::ruma::events::{
-    AnySyncMessageLikeEvent, AnySyncTimelineEvent, MessageLikeEventType, SyncMessageLikeEvent,
+    AnySyncMessageLikeEvent, AnySyncTimelineEvent, SyncMessageLikeEvent,
 };
-use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedUserId, UserId};
+use matrix_sdk::ruma::serde::Raw;
+use matrix_sdk::ruma::{OwnedEventId, OwnedUserId, UserId};
 use matrix_sdk::{Client, Room};
-use matrix_sdk_ui::eyeball_im::Vector;
+use matrix_sdk_base::event_cache::store::EventCacheStoreLockState;
+use matrix_sdk_ui::eyeball_im::{Vector, VectorDiff};
 use matrix_sdk_ui::timeline::{EventTimelineItem, TimelineItem};
+use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
 
@@ -27,18 +34,25 @@ use crate::time::Instant;
 /// What stands in the chat for a request.
 pub(super) const ASKED: &str = "Asked to verify";
 
-/// How many requests of a timeline, the newest ones, say what became of them, and how many
-/// events that refer to one are looked at.
+/// How many requests of a timeline, the newest ones, say what became of them.
 const MOST: usize = 50;
-const MOST_STEPS: usize = 200;
 
-/// How long the store may take to say it of one. The timeline does not wait for it
-/// ([`Looks`]).
+/// How long it may take to say it of one: the store, and going through what it gives.
 const LOOK: Duration = Duration::from_secs(1);
 
-/// What the store has said is told this often while there is more to look for: each time the
-/// whole timeline is sent anew.
+/// Where one of them took too long, all that are left are looked for again after this pause,
+/// this often in a row.
+const AGAIN: Duration = Duration::from_secs(5);
+const AGAIN_MOST: u32 = 3;
+
+/// What is found is told this often while there is more to look for: each time the whole
+/// timeline is sent anew.
 const TELL: Duration = Duration::from_millis(250);
+
+/// After so many events that refer to a request, others get their turn. (All of them are
+/// looked at: the stores give them in no order, so that behind a limit a third person could
+/// hide what counts, and who may say something is seen only then. [`LOOK`] is the limit.)
+const STEPS_A_TURN: usize = 500;
 
 /// One line saying what a message is, for the kinds that need no words of ours but this one.
 pub(super) fn body(message: &MessageType) -> String {
@@ -71,49 +85,109 @@ impl Became {
         format!("{ASKED} · {words}")
     }
 
-    /// As `steps` tell, the events that refer to the request of `asker` to `asked`: nobody
-    /// else has a say in it. `None` while it is open, and for one that nobody answered.
-    fn told_by(steps: &[AnySyncMessageLikeEvent], asker: &UserId, asked: &UserId) -> Option<Self> {
-        let mut done = (false, false);
-        let mut ended = None;
-        for step in steps {
-            let sender = step.sender();
-            if sender != asker && sender != asked {
-                continue;
+    fn warns(self) -> bool {
+        matches!(self, Self::EmojiDiffered | Self::KeysDiffered)
+    }
+}
+
+/// A request in the timeline.
+#[derive(Clone, PartialEq, Eq)]
+struct Request {
+    id: OwnedEventId,
+    asker: OwnedUserId,
+    asked: OwnedUserId,
+}
+
+impl Request {
+    /// The one `event` is, if it is one.
+    fn of(event: &EventTimelineItem) -> Option<Self> {
+        let MessageType::VerificationRequest(request) = event.content().as_message()?.msgtype()
+        else {
+            return None;
+        };
+        Some(Self {
+            id: event.event_id()?.to_owned(),
+            asker: event.sender().to_owned(),
+            asked: request.to.clone(),
+        })
+    }
+
+    /// Whether `user` has a say in it.
+    fn is_of(&self, user: &UserId) -> bool {
+        user == self.asker || user == self.asked
+    }
+}
+
+/// `event`, if it can end a verification in a chat.
+fn end(event: &Raw<AnySyncTimelineEvent>) -> Option<AnySyncMessageLikeEvent> {
+    let kind = event.get_field::<String>("type").ok()??;
+    if !matches!(
+        kind.as_str(),
+        "m.key.verification.done" | "m.key.verification.cancel"
+    ) {
+        return None;
+    }
+    match event.deserialize().ok()? {
+        AnySyncTimelineEvent::MessageLike(end) => Some(end),
+        AnySyncTimelineEvent::State(_) => None,
+    }
+}
+
+/// What the events that refer to a request say of it.
+#[derive(Default)]
+struct Told {
+    done_by_asker: bool,
+    done_by_asked: bool,
+    ended: Option<Became>,
+}
+
+impl Told {
+    /// Takes in one of them. Nobody but the two whom `request` is about has a say in it.
+    fn hear(&mut self, step: &Raw<AnySyncTimelineEvent>, request: &Request) {
+        let sender = step.get_field::<OwnedUserId>("sender").ok().flatten();
+        let Some(sender) = sender.filter(|sender| request.is_of(sender)) else {
+            return;
+        };
+        #[expect(
+            clippy::wildcard_enum_match_arm,
+            reason = "foreign ruma AnySyncMessageLikeEvent and CancelCode"
+        )]
+        match end(step) {
+            Some(AnySyncMessageLikeEvent::KeyVerificationDone(SyncMessageLikeEvent::Original(
+                _,
+            ))) => {
+                self.done_by_asker |= sender == request.asker;
+                self.done_by_asked |= sender == request.asked;
             }
-            #[expect(
-                clippy::wildcard_enum_match_arm,
-                reason = "foreign ruma AnySyncMessageLikeEvent and CancelCode"
-            )]
-            match step {
-                AnySyncMessageLikeEvent::KeyVerificationDone(SyncMessageLikeEvent::Original(_)) => {
-                    done.0 |= sender == asker;
-                    done.1 |= sender == asked;
+            Some(AnySyncMessageLikeEvent::KeyVerificationCancel(
+                SyncMessageLikeEvent::Original(cancel),
+            )) => {
+                let why = match &cancel.content.code {
+                    CancelCode::MismatchedSas => Became::EmojiDiffered,
+                    CancelCode::KeyMismatch
+                    | CancelCode::UserMismatch
+                    | CancelCode::MismatchedCommitment => Became::KeysDiffered,
+                    CancelCode::Timeout => Became::TimedOut,
+                    _ => Became::Cancelled,
+                };
+                // A warning stays, whatever else is said.
+                if self.ended.is_none() || why.warns() {
+                    self.ended = Some(why);
                 }
-                AnySyncMessageLikeEvent::KeyVerificationCancel(SyncMessageLikeEvent::Original(
-                    cancel,
-                )) => {
-                    let why = match &cancel.content.code {
-                        CancelCode::MismatchedSas => Self::EmojiDiffered,
-                        CancelCode::KeyMismatch
-                        | CancelCode::UserMismatch
-                        | CancelCode::MismatchedCommitment => Self::KeysDiffered,
-                        CancelCode::Timeout => Self::TimedOut,
-                        _ => Self::Cancelled,
-                    };
-                    // A warning stays, whatever else is said.
-                    if ended.is_none() || matches!(why, Self::EmojiDiffered | Self::KeysDiffered) {
-                        ended = Some(why);
-                    }
-                }
-                _ => {}
             }
+            _ => {}
         }
-        let warned = matches!(ended, Some(Self::EmojiDiffered | Self::KeysDiffered));
-        if done == (true, true) && !warned {
-            Some(Self::Completed)
+    }
+
+    /// What became of `request`: `None` while it is open, and for one that nobody answered.
+    fn became(&self, request: &Request) -> Option<Became> {
+        let warned = self.ended.is_some_and(Became::warns);
+        // Who asks themselves is the only one to say that it is done.
+        let two = request.asker != request.asked;
+        if two && self.done_by_asker && self.done_by_asked && !warned {
+            Some(Became::Completed)
         } else {
-            ended
+            self.ended
         }
     }
 }
@@ -121,20 +195,13 @@ impl Became {
 /// The requests in the timeline of a room, and what is known of them.
 #[derive(Default)]
 pub(super) struct Requests {
-    /// `None`: it is open, or still looked for.
-    known: HashMap<OwnedEventId, Option<Became>>,
-    /// From the first request on.
+    /// Of the newest [`MOST`] alone.
+    known: HashMap<OwnedEventId, Became>,
+    /// While there are any.
     looks: Option<Looks>,
 }
 
 impl Requests {
-    /// One of them may be over by now.
-    pub(super) fn look_again(&mut self) {
-        self.known.retain(|_, became| became.is_some());
-        // What it is about to say of an open one may be out of date.
-        self.looks = None;
-    }
-
     /// Has the requests among `messages`, which `items` were made into, say what became of
     /// them, as far as that is known. The rest is looked for meanwhile ([`Self::found`]).
     pub(super) fn annotate(
@@ -143,22 +210,33 @@ impl Requests {
         items: &Vector<Arc<TimelineItem>>,
         messages: &mut [Message],
     ) {
-        let requests = items.iter().rev().filter_map(|item| {
-            let event = item.as_event()?;
-            Some((event, asks(event)?, event.event_id()?))
-        });
-        for (event, asked, id) in requests.take(MOST) {
-            let Some(became) = self.known.get(id) else {
-                let looks = self.looks.get_or_insert_with(|| Looks::of(room.clone()));
-                let _ = looks.wanted.send(Wanted {
-                    id: id.to_owned(),
-                    asker: event.sender().to_owned(),
-                    asked: asked.to_owned(),
+        let newest = items.iter().rev().filter_map(|item| item.as_event());
+        let requests: Vec<_> = newest.filter_map(Request::of).take(MOST).collect();
+        self.say(&requests, messages);
+        if requests.is_empty() {
+            self.looks = None;
+            return;
+        }
+        match &self.looks {
+            Some(looks) => {
+                looks.requests.send_if_modified(|now| {
+                    let other = *now != requests;
+                    if other {
+                        *now = requests;
+                    }
+                    other
                 });
-                self.known.insert(id.to_owned(), None);
-                continue;
-            };
-            let Some(became) = became else { continue };
+            }
+            None => self.looks = Some(Looks::start(room.clone(), requests)),
+        }
+    }
+
+    /// Has the `messages` that are one of `requests` say what is known of it, and keeps what
+    /// is known of no other.
+    fn say(&mut self, requests: &[Request], messages: &mut [Message]) {
+        self.known
+            .retain(|id, _| requests.iter().any(|request| request.id == *id));
+        for (id, became) in &self.known {
             let message = messages
                 .iter_mut()
                 .find(|message| message.event_id() == Some(id.as_str()));
@@ -174,154 +252,212 @@ impl Requests {
         let Some(looks) = &mut self.looks else {
             return std::future::pending().await;
         };
-        let Some(found) = looks.found.recv().await else {
-            return std::future::pending().await;
-        };
-        for (id, became) in found {
-            self.known.insert(id, Some(became));
+        while let Some(found) = looks.found.recv().await {
+            let mut news = false;
+            for (id, became) in found {
+                news |= self.known.insert(id, became) != Some(became);
+            }
+            if news {
+                return;
+            }
         }
+        std::future::pending().await
     }
 }
 
-/// A request to look for.
-struct Wanted {
-    id: OwnedEventId,
-    asker: OwnedUserId,
-    asked: OwnedUserId,
-}
-
-/// Asks the store what became of requests, one after the other, beside the timeline: with
-/// many of them, or a store that is slow, the open room would wait for that long.
+/// Looks for what became of the requests of a room, beside its timeline: with many of them,
+/// or a store that is slow, the open room would wait for that long. It ends with this.
 struct Looks {
-    wanted: UnboundedSender<Wanted>,
+    /// Those to look for.
+    requests: watch::Sender<Vec<Request>>,
     found: UnboundedReceiver<Vec<(OwnedEventId, Became)>>,
     _looking: rt::JoinSet<()>,
 }
 
 impl Looks {
-    fn of(room: Room) -> Self {
-        let (wanted, mut requests) = unbounded_channel::<Wanted>();
+    fn start(room: Room, requests: Vec<Request>) -> Self {
+        let (requests, wanted) = watch::channel(requests);
         let (tell, found) = unbounded_channel();
         let mut looking = rt::JoinSet::new();
-        looking.spawn(async move {
-            let mut told = Instant::now();
-            let mut over = Vec::new();
-            while let Some(request) = requests.recv().await {
-                let look = became(&room, &request.id, &request.asker, &request.asked);
-                if let Ok(Some(became)) = rt::timeout(LOOK, look).await {
-                    over.push((request.id, became));
-                }
-                if !over.is_empty() && (requests.is_empty() || told.elapsed() >= TELL) {
-                    told = Instant::now();
-                    if tell.send(std::mem::take(&mut over)).is_err() {
-                        return;
-                    }
-                }
-            }
-        });
+        looking.spawn(look(room, wanted, tell));
         Self {
-            wanted,
+            requests,
             found,
             _looking: looking,
         }
     }
 }
 
+/// Looks for each of the `requests` that is new among them, and again for one that an event
+/// ends which comes into the room meanwhile. The timeline does not show such an event, so
+/// nothing else tells of it; the room's cache does, once it has stored it.
+async fn look(
+    room: Room,
+    mut requests: watch::Receiver<Vec<Request>>,
+    tell: UnboundedSender<Vec<(OwnedEventId, Became)>>,
+) {
+    let Some((cache, _tasks)) = super::cache::room(&room).await else {
+        return;
+    };
+    // Before the first look, so that nothing comes in between unnoticed.
+    let Ok((loaded, mut updates)) = cache.subscribe().await else {
+        return;
+    };
+    drop(loaded);
+    let client = room.client();
+    let mut looked: HashSet<OwnedEventId> = HashSet::new();
+    let mut again = 0;
+    loop {
+        let wanted = requests.borrow_and_update().clone();
+        looked.retain(|id| wanted.iter().any(|request| request.id == *id));
+        let mut told = Instant::now();
+        let mut found = Vec::new();
+        let mut missed = false;
+        for request in &wanted {
+            if looked.contains(&request.id) {
+                continue;
+            }
+            match rt::timeout(LOOK, became(&client, &room, request)).await {
+                Ok(Some(became)) => {
+                    looked.insert(request.id.clone());
+                    found.extend(became.map(|became| (request.id.clone(), became)));
+                }
+                Ok(None) | Err(_) => missed = true,
+            }
+            if !found.is_empty() && told.elapsed() >= TELL {
+                told = Instant::now();
+                let _ = tell.send(std::mem::take(&mut found));
+            }
+        }
+        if !found.is_empty() {
+            let _ = tell.send(found);
+        }
+        let retry = (missed && again < AGAIN_MOST).then(|| Instant::now() + AGAIN);
+        // Until there is something to look for.
+        loop {
+            tokio::select! {
+                changed = requests.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    again = 0;
+                    break;
+                }
+                update = updates.recv() => {
+                    let over = match update {
+                        Ok(RoomEventCacheUpdate::UpdateTimelineEvents(diffs)) => {
+                            ended_by(&diffs, &wanted)
+                        }
+                        Ok(_) => continue,
+                        // Too much came in at once to say what.
+                        Err(RecvError::Lagged(_)) => looked.iter().cloned().collect(),
+                        Err(RecvError::Closed) => return,
+                    };
+                    if !over.is_empty() {
+                        looked.retain(|id| !over.contains(id));
+                        again = 0;
+                        break;
+                    }
+                }
+                () = async {
+                    match retry {
+                        Some(at) => rt::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    again += 1;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Those of `requests` that an event in `diffs` ends.
+fn ended_by(diffs: &TimelineVectorDiffs, requests: &[Request]) -> Vec<OwnedEventId> {
+    let mut over = Vec::new();
+    let mut see = |event: &TimelineEvent| {
+        #[expect(
+            clippy::wildcard_enum_match_arm,
+            reason = "foreign ruma AnySyncMessageLikeEvent"
+        )]
+        let ends = match end(event.raw()) {
+            Some(AnySyncMessageLikeEvent::KeyVerificationDone(SyncMessageLikeEvent::Original(
+                done,
+            ))) => (done.sender, done.content.relates_to.event_id),
+            Some(AnySyncMessageLikeEvent::KeyVerificationCancel(
+                SyncMessageLikeEvent::Original(cancel),
+            )) => (cancel.sender, cancel.content.relates_to.event_id),
+            _ => return,
+        };
+        let (sender, id) = ends;
+        if requests
+            .iter()
+            .any(|request| request.id == id && request.is_of(&sender))
+        {
+            over.push(id);
+        }
+    };
+    for diff in &diffs.diffs {
+        match diff {
+            VectorDiff::Append { values } | VectorDiff::Reset { values } => {
+                values.iter().for_each(&mut see);
+            }
+            VectorDiff::PushFront { value }
+            | VectorDiff::PushBack { value }
+            | VectorDiff::Insert { value, .. }
+            | VectorDiff::Set { value, .. } => see(value),
+            VectorDiff::Clear
+            | VectorDiff::PopFront
+            | VectorDiff::PopBack
+            | VectorDiff::Remove { .. }
+            | VectorDiff::Truncate { .. } => {}
+        }
+    }
+    over
+}
+
 /// The room whose store takes its time, for the tests.
 #[cfg(test)]
 pub(super) const SLOW: &str = "!slow-store:localhost";
 
-/// Who is asked in `event`, if that is a request.
-fn asks(event: &EventTimelineItem) -> Option<&UserId> {
-    let MessageType::VerificationRequest(request) = event.content().as_message()?.msgtype() else {
-        return None;
-    };
-    Some(&request.to)
-}
-
-async fn became(room: &Room, id: &EventId, asker: &UserId, asked: &UserId) -> Option<Became> {
+/// What became of `request`, as the store has it; `None` if the store does not say.
+///
+/// Asked for what refers to the request itself, and no further: the cache's own search goes
+/// on to what refers to that, event by event, and a third person could make that last.
+async fn became(client: &Client, room: &Room, request: &Request) -> Option<Option<Became>> {
     #[cfg(test)]
     if room.room_id() == SLOW {
         rt::sleep(LOOK / 2).await;
     }
-    let (cache, _tasks) = super::cache::room(room).await?;
-    let steps = cache.find_event_relations(id, Some(vec![RelationType::Reference]));
-    let steps: Vec<_> = steps
-        .await
-        .ok()?
-        .iter()
-        .rev()
-        .take(MOST_STEPS)
-        .filter_map(|step| match step.raw().deserialize() {
-            Ok(AnySyncTimelineEvent::MessageLike(step)) => Some(step),
-            Ok(AnySyncTimelineEvent::State(_)) | Err(_) => None,
-        })
-        .collect();
-    Became::told_by(&steps, asker, asked)
-}
-
-/// Has the open room look again when a verification in a chat is over: that comes with an
-/// event the timeline does not show, so nothing else tells it.
-pub(super) struct Ends {
-    _handler: EventHandlerDropGuard,
-    _teller: rt::JoinSet<()>,
-}
-
-impl Ends {
-    /// `refresh`: what the open room listens to.
-    pub(super) fn follow(client: &Client, refresh: Arc<watch::Sender<u64>>) -> Self {
-        let (tell, mut ends) = unbounded_channel();
-        let handler =
-            client.add_event_handler(move |event: AnySyncMessageLikeEvent, room: Room| {
-                if matches!(
-                    event.event_type(),
-                    MessageLikeEventType::KeyVerificationDone
-                        | MessageLikeEventType::KeyVerificationCancel
-                ) {
-                    let _ = tell.send((room, event.event_id().to_owned()));
-                }
-                async {}
-            });
-        let mut teller = rt::JoinSet::new();
-        teller.spawn(async move {
-            while let Some(mut end) = ends.recv().await {
-                // Many at once are one reason to look.
-                while let Ok(next) = ends.try_recv() {
-                    end = next;
-                }
-                is_stored(&end.0, &end.1).await;
-                refresh.send_modify(|n| *n = n.wrapping_add(1));
-            }
-        });
-        Self {
-            _handler: client.event_handler_drop_guard(handler),
-            _teller: teller,
+    let store = client.event_cache_store().lock().await.ok()?;
+    let (EventCacheStoreLockState::Clean(store) | EventCacheStoreLockState::Dirty(store)) = store;
+    let steps = store.find_event_relations(
+        room.room_id(),
+        &request.id,
+        Some(&[RelationType::Reference]),
+    );
+    let steps = steps.await.ok()?;
+    let mut told = Told::default();
+    for (n, (step, _)) in steps.iter().enumerate() {
+        if n % STEPS_A_TURN == STEPS_A_TURN - 1 {
+            rt::yield_turn().await;
         }
+        told.hear(step.raw(), request);
     }
-}
-
-/// Waits until the event cache has `event`, but not for long: it takes the events of a sync in
-/// by itself, beside the handlers.
-async fn is_stored(room: &Room, event: &EventId) {
-    let Some((cache, _tasks)) = super::cache::room(room).await else {
-        return;
-    };
-    for delay in [0, 50, 100, 200, 400, 800] {
-        rt::sleep(Duration::from_millis(delay)).await;
-        if matches!(cache.find_event(event).await, Ok(Some(_))) {
-            return;
-        }
-    }
+    Some(told.became(request))
 }
 
 #[cfg(test)]
 mod tests {
-    use matrix_sdk::ruma::user_id;
+    use matrix_sdk::ruma::{owned_event_id, owned_user_id, user_id};
     use serde_json::json;
 
     use super::*;
 
-    fn step(kind: &str, sender: &UserId, code: &str) -> AnySyncMessageLikeEvent {
+    type Step = Raw<AnySyncTimelineEvent>;
+
+    fn step(kind: &str, sender: &UserId, code: &str) -> Step {
         let mut content = json!({
             "m.relates_to": { "rel_type": "m.reference", "event_id": "$request" },
         });
@@ -329,11 +465,30 @@ mod tests {
             content["code"] = code.into();
             content["reason"] = "words of theirs".into();
         }
-        serde_json::from_value(json!({
-            "type": format!("m.key.verification.{kind}"), "event_id": "$step",
-            "sender": sender, "origin_server_ts": 1_000, "content": content,
-        }))
+        Raw::from_json_string(
+            json!({
+                "type": format!("m.key.verification.{kind}"), "event_id": "$step",
+                "sender": sender, "origin_server_ts": 1_000, "content": content,
+            })
+            .to_string(),
+        )
         .unwrap()
+    }
+
+    fn request(asker: OwnedUserId, asked: OwnedUserId) -> Request {
+        Request {
+            id: owned_event_id!("$request"),
+            asker,
+            asked,
+        }
+    }
+
+    fn told_by(steps: &[Step], request: &Request) -> Option<Became> {
+        let mut told = Told::default();
+        for step in steps {
+            told.hear(step, request);
+        }
+        told.became(request)
     }
 
     /// Only the two whom it is about have a say, a verification is completed once both of them
@@ -345,6 +500,7 @@ mod tests {
             user_id!("@bob:example.org"),
             user_id!("@eve:example.org"),
         );
+        let request = request(ann.to_owned(), bob.to_owned());
         let done = |who: &UserId| step("done", who, "");
         let cancel = |who: &UserId, code: &str| step("cancel", who, code);
         for (steps, became) in [
@@ -372,9 +528,44 @@ mod tests {
                 Some(Became::KeysDiffered),
             ),
         ] {
-            assert_eq!(Became::told_by(&steps, ann, bob), became, "{steps:?}");
+            assert_eq!(told_by(&steps, &request), became, "{steps:?}");
         }
         assert_eq!(Became::Completed.line(), "Asked to verify · completed");
         assert!(Became::EmojiDiffered.line().contains("⚠"));
+    }
+
+    /// However many requests go through a room while it is open, only those that can say
+    /// something are remembered.
+    #[test]
+    fn nothing_is_kept_of_a_request_that_is_no_longer_among_the_newest() {
+        let ann = owned_user_id!("@ann:example.org");
+        let all: Vec<_> = (0..500)
+            .map(|n| Request {
+                id: matrix_sdk::ruma::EventId::parse(format!("$request{n}")).unwrap(),
+                ..request(ann.clone(), ann.clone())
+            })
+            .collect();
+        let mut requests = Requests::default();
+        for newest in all.windows(MOST) {
+            for request in newest {
+                requests.known.insert(request.id.clone(), Became::Cancelled);
+            }
+            requests.say(newest, &mut []);
+            assert_eq!(requests.known.len(), MOST);
+        }
+        requests.say(&[], &mut []);
+        assert!(requests.known.is_empty());
+    }
+
+    /// One and the same person cannot be the two who say that it is done.
+    #[test]
+    fn who_asks_themselves_never_completes_it() {
+        let eve = owned_user_id!("@eve:example.org");
+        let request = request(eve.clone(), eve.clone());
+        let done = step("done", &eve, "");
+        assert_eq!(told_by(&[done.clone(), done.clone()], &request), None);
+        let warned = step("cancel", &eve, "m.mismatched_sas");
+        let became = told_by(&[warned, done], &request);
+        assert_eq!(became, Some(Became::EmojiDiffered));
     }
 }

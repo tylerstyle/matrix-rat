@@ -168,8 +168,8 @@ pub use upload::OutgoingFile;
 // For the app, which does not record yet: so far only tests make one.
 pub use upload::VoiceMeta;
 pub use verify::{
-    Answer, BackupStatus, DeviceTrust, Identity, OTHER_DEVICES, SET_UP_ELSEWHERE, SasEmoji,
-    Security, SetUpOutcome, THIS_DEVICE_FIRST, VerifyCmd, VerifyStage, VerifyUpdate,
+    Answer, BackupStatus, DeviceTrust, Identity, OTHER_DEVICES, SET_UP_ELSEWHERE, SasEmoji, Security,
+    SetUpOutcome, THIS_DEVICE_FIRST, VerifyCmd, VerifyStage, VerifyUpdate,
 };
 
 use std::time::Duration;
@@ -3882,7 +3882,6 @@ impl Worker {
             notification_settings.clone(),
         );
         let rtc_notify_handler = calls.register_handler();
-        let verifications_end = asked::Ends::follow(client, own_refresh.clone());
         let call_relist = relist.clone();
         let call_member_handler = client.event_handler_drop_guard(client.add_event_handler(
             move |ev: matrix_sdk::ruma::serde::Raw<matrix_sdk::ruma::events::AnySyncStateEvent>| {
@@ -4804,7 +4803,6 @@ impl Worker {
         }
         drop(power_handler);
         drop(space_child_handler);
-        drop(verifications_end);
         drop(rtc_notify_handler);
         drop(call_member_handler);
         member_follower.abort_all();
