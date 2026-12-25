@@ -427,6 +427,7 @@ mod tests {
             room_id: room_id.clone(),
             text: "unsent words\nsecond line".to_owned(),
             below_stored: false,
+            tell: false,
         });
         shut_down(handle, events).await;
 
@@ -439,6 +440,7 @@ mod tests {
             room_id: room_id.clone(),
             text: String::new(),
             below_stored: false,
+            tell: false,
         });
         shut_down(handle, events).await;
 

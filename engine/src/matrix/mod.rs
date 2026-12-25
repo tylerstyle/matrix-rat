@@ -617,6 +617,9 @@ pub enum MatrixCmd {
         /// The UI has not been told yet what is stored there, so the user has not seen
         /// it: it stays, and `text` goes below it.
         below_stored: bool,
+        /// Say [`MatrixEvent::DraftSaved`] once it is stored: until then `text` is kept
+        /// elsewhere too.
+        tell: bool,
     },
     /// The room is gone from the room list: remove its stored draft and those of
     /// these threads (by the event they start at), unless the account is still in
@@ -1547,6 +1550,11 @@ pub enum MatrixEvent {
         room_id: String,
         thread: Option<String>,
     },
+    /// A [`MatrixCmd::SaveDraft`] that asked for it (`tell`) is stored, on the disk.
+    DraftSaved {
+        room_id: String,
+        thread: Option<String>,
+    },
     /// Current sorted list of ignored Matrix user IDs from `m.ignored_user_list`.
     IgnoredUsers(Vec<String>),
     /// Outcome of [`MatrixCmd::IgnoreUser`] or [`MatrixCmd::UnignoreUser`].
@@ -2006,6 +2014,16 @@ impl MatrixEvent {
             ),
             Self::DraftNotSaved { room_id, thread } => (
                 "DraftNotSaved",
+                vec![
+                    id(room_id),
+                    match thread {
+                        Some(root) => id(root).or_else(|| Some("in a thread".to_owned())),
+                        None => None,
+                    },
+                ],
+            ),
+            Self::DraftSaved { room_id, thread } => (
+                "DraftSaved",
                 vec![
                     id(room_id),
                     match thread {
@@ -8099,6 +8117,11 @@ mod tests {
             thread: Some("$root:example.org".into()),
         };
         assert_eq!(format!("{event:?}"), "DraftNotSaved(in a thread)");
+        let saved = MatrixEvent::DraftSaved {
+            room_id: "!room:example.org".into(),
+            thread: None,
+        };
+        assert_eq!(format!("{saved:?}"), "DraftSaved");
         assert_eq!(
             event.describe(),
             "DraftNotSaved(!room:example.org, $root:example.org)"
@@ -12697,6 +12720,7 @@ mod tests {
             room_id: "!room:localhost".to_owned(),
             text: "kept before freeze".to_owned(),
             below_stored: false,
+            tell: false,
         });
         handle.send(MatrixCmd::Paginate {
             room_id: "!none:localhost".to_owned(),
@@ -12735,6 +12759,7 @@ mod tests {
             room_id: "!room:localhost".to_owned(),
             text: "late fenced draft".to_owned(),
             below_stored: false,
+            tell: false,
         });
         handle.send(MatrixCmd::ResumeSync);
         tokio::time::sleep(Duration::from_millis(200)).await;

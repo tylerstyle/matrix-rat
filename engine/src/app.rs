@@ -70,8 +70,8 @@ pub use attach::AttachState;
 pub(crate) use attach::Scope;
 #[cfg(not(target_family = "wasm"))]
 pub use drafts::{
-    PendingDraftsLoad, empty_pending_drafts_in_place, load_pending_drafts_for_user,
-    write_pending_drafts,
+    PendingDraftsFile, PendingDraftsLoad, empty_pending_drafts_in_place,
+    load_pending_drafts_for_user, write_pending_drafts,
 };
 pub use emoji_browser::{
     BrowserEmojiEntry, BrowserEmojiSection, BrowserEmojiState, BrowserQuickReact,
@@ -7421,6 +7421,7 @@ impl App {
                 #[cfg(not(target_family = "wasm"))]
                 if !self.is_demo() && !self.offline_drafts.is_file_applied_for(&user_id) {
                     self.pending_drafts_load_user = Some(user_id.clone());
+                    self.offline_drafts.file_due_for(&user_id);
                 }
                 self.user_id = Some(user_id);
                 self.send_matrix(MatrixCmd::Previews(self.room_previews));
@@ -7786,6 +7787,7 @@ impl App {
                     self.on_stored_draft(room_id, thread, text);
                 }
             }
+            MatrixEvent::DraftSaved { room_id, thread } => self.on_draft_saved(room_id, thread),
             MatrixEvent::DraftNotSaved { room_id, thread } => {
                 self.on_draft_not_saved(room_id, thread);
             }

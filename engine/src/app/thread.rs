@@ -512,6 +512,25 @@ impl App {
         Some(self.with_aside(scope, text))
     }
 
+    /// What waits to be written on in a conversation that is not the one being written in: a
+    /// text, or a command. `None` where its room is not listed.
+    pub(super) fn waiting_text(&mut self, scope: &super::attach::Scope) -> Option<&mut String> {
+        match &scope.1 {
+            Some(root) => Some(
+                self.threads
+                    .drafts
+                    .entry((scope.0.clone(), root.clone()))
+                    .or_default(),
+            ),
+            None => {
+                let index = self.rooms.iter().position(|room| room.id == scope.0)?;
+                // The open room's draft is put aside while one of its threads is shown.
+                let open = self.open_index();
+                Some(self.room_draft_mut(index, open))
+            }
+        }
+    }
+
     /// The text of a message that was never sent, or a stored draft, goes back to a
     /// conversation that is not the one being written in: above the unsent text waiting
     /// there (it was written first), or as the caption an `/upload` command waiting there
@@ -522,23 +541,11 @@ impl App {
         thread: Option<String>,
         text: &str,
     ) -> String {
-        let waiting = match &thread {
-            Some(root) => self
-                .threads
-                .drafts
-                .entry((room_id.clone(), root.clone()))
-                .or_default(),
-            None => {
-                let Some(index) = self.rooms.iter().position(|room| room.id == room_id) else {
-                    return text.to_owned();
-                };
-                // The open room's draft is put aside while one of its threads is shown.
-                let open = self.open_index();
-                self.room_draft_mut(index, open)
-            }
+        let scope = (room_id, thread);
+        let Some(waiting) = self.waiting_text(&scope) else {
+            return text.to_owned();
         };
         if crate::upload::command_argument(waiting).is_some() {
-            let scope = (room_id, thread);
             self.attach
                 .merge_stashed_draft(scope.clone(), text.to_owned());
             return self.attach.stashed(&scope).to_owned();
@@ -546,7 +553,6 @@ impl App {
         // A command is being written there: the text waits aside, as in the open one.
         if super::drafts::starts_with_slash(waiting) {
             let command = waiting.clone();
-            let scope = (room_id, thread);
             self.put_aside_above(&scope, text, Vec::new());
             return self.with_aside(&scope, &command);
         }
@@ -557,7 +563,7 @@ impl App {
             format!("{text}\n\n{below}")
         };
         waiting.clone_from(&merged);
-        self.anchor_waiting_marks(&(room_id, thread), &below, text.len() + 2);
+        self.anchor_waiting_marks(&scope, &below, text.len() + 2);
         merged
     }
 

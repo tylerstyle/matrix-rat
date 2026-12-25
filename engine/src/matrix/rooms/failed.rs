@@ -1047,30 +1047,37 @@ async fn every_message_is_answered_queued_or_not_sent() {
 
 /// A draft the store does not take (a room it does not know, a thread root that
 /// is no event id) is told to the UI, which keeps the text and tries again. Before, the
-/// failure was only logged.
+/// failure was only logged. So is one that is stored, where the UI asked for that.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_draft_that_cannot_be_stored_is_told() {
     let mut stage = Stage::new(Refused::Message("never said"), 0).await;
-    let save = |room_id: &str, text: &str| MatrixCmd::SaveDraft {
+    let save = |room_id: &str, tell: bool| MatrixCmd::SaveDraft {
         room_id: room_id.to_owned(),
-        text: text.to_owned(),
+        text: "kept".to_owned(),
         below_stored: false,
+        tell,
     };
-    stage.handle(save("!nowhere:localhost", "kept")).await;
-    stage
-        .handle(MatrixCmd::InThread {
-            root: "no event id".to_owned(),
-            command: Box::new(save(ROOM, "kept")),
-        })
-        .await;
-    stage.handle(save(ROOM, "stored")).await;
+    let in_thread = |root: &str| MatrixCmd::InThread {
+        root: root.to_owned(),
+        command: Box::new(save(ROOM, true)),
+    };
+    stage.handle(save("!nowhere:localhost", true)).await;
+    stage.handle(in_thread("no event id")).await;
+    stage.handle(in_thread("$root:localhost")).await;
+    stage.handle(save(ROOM, true)).await;
+    stage.handle(save(ROOM, false)).await;
     // Drafts are written in place: the answers are there once the commands return.
     let mut refused = Vec::new();
+    let mut stored = Vec::new();
     while let Ok(event) = stage.events.try_recv() {
-        if let MatrixEvent::DraftNotSaved { room_id, thread } = event {
-            refused.push((room_id, thread));
+        match event {
+            MatrixEvent::DraftNotSaved { room_id, thread } => refused.push((room_id, thread)),
+            MatrixEvent::DraftSaved { room_id, thread } => stored.push((room_id, thread)),
+            _ => {}
         }
     }
+    let root = Some("$root:localhost".to_owned());
+    assert_eq!(stored, [(ROOM.to_owned(), root), (ROOM.to_owned(), None)]);
     assert_eq!(
         refused,
         [
@@ -1112,6 +1119,7 @@ impl Stage {
             room_id: ROOM.to_owned(),
             text: text.to_owned(),
             below_stored: true,
+            tell: false,
         })
         .await;
     }
