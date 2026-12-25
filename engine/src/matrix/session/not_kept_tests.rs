@@ -394,7 +394,8 @@ async fn a_browser_login_again_that_got_another_device_leaves_the_session_as_it_
     let kind = ReauthKind::Browser;
     for keeps in [false, true] {
         let (server, does) = server().await;
-        let (paths, waits) = profile("other-device", kind, &server, &does).await;
+        let (paths, waits) =
+            at_an_earlier_start(async || profile("other-device", kind, &server, &does).await);
         let before = files(&paths.data_dir);
         *does.device.lock().unwrap() = Some("NEWER");
         does.keeps.store(keeps, Ordering::SeqCst);
@@ -426,7 +427,8 @@ async fn a_browser_login_again_that_got_another_device_leaves_the_session_as_it_
 async fn a_browser_login_again_whose_device_the_server_does_not_name_is_not_used() {
     let kind = ReauthKind::Browser;
     let (server, does) = server().await;
-    let (paths, waits) = profile("no-device", kind, &server, &does).await;
+    let (paths, waits) =
+        at_an_earlier_start(async || profile("no-device", kind, &server, &does).await);
     let before = files(&paths.data_dir);
     does.unnamed.store(true, Ordering::SeqCst);
     let Err(said) = ends(&paths, Some(waits), again(kind)).await else {
