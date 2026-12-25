@@ -485,6 +485,7 @@ impl App {
 
     /// The text field that a shell has of its own was tapped: the user looked at it.
     pub fn field_tapped(&mut self) {
+        self.first_room_touched();
         self.keys_moved_by_user();
     }
 

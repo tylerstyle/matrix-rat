@@ -298,8 +298,8 @@ const workerLog = [];
 // gif-browser, touch, keybar, viewport, field, kb, doctor, framed, scheme, session,
 // leftovers-live, avatars, decode, playback, video-poster, send-memory, big-upload,
 // picture-metadata, video, emoji-web, voice, links, files, push, worker, olm-unwedge,
-// crash-note, browser-crash-safety, session-end, phone-live, new-chat; opt-in oauth and
-// crash-note-panic).
+// crash-note, browser-crash-safety, session-end, phone-live, new-chat, first-room; opt-in
+// oauth and crash-note-panic).
 const onlyList = process.env.SMOKE_ONLY
   ? process.env.SMOKE_ONLY.split(",").map((s) => s.trim()).filter(Boolean)
   : [];
@@ -23639,6 +23639,89 @@ if (sessionUrl && part("new-chat")) {
   }
 } else if (part("new-chat")) {
   info("the new chat check needs a session page URL: skipped");
+}
+
+// --- The first room ---------------------------------------------------------------
+// After a login on a slow phone, the window that asks for the recovery key is put away while
+// the server's first answer is still being taken in, and nothing else is done: the topmost
+// room opens then, not the one that happened to come first.
+if (sessionUrl && part("first-room")) {
+  const its = throwaway("fr");
+  const a = await its.register("a");
+  let touchId = 950;
+  try {
+    // As many rooms as an answer holds, each with some messages; the last one has the newest.
+    const ids = [];
+    for (let i = 0; i < 24; i++) {
+      const made = await its.api("POST", "createRoom", a.access_token, { name: `Chip ${i}`, preset: "private_chat" });
+      ids.push(made.json?.room_id);
+    }
+    secrets.push(...ids);
+    const say = (id, n) => its.api("PUT", `rooms/${encodeURIComponent(id)}/send/m.room.message/m${n}`, a.access_token,
+      { msgtype: "m.text", body: `message ${n}, with a few more words, so that it takes two lines on a phone` });
+    for (let n = 0; n < 12; n++) await Promise.all(ids.map((id) => say(id, n)));
+    const top = ids.at(-1);
+    await say(top, 99);
+
+    // Another device sets up recovery, so that a login asks for the key.
+    const first = await Page.open("first-room-setup", null, 390, 844);
+    await its.loginOnPhone(first, a);
+    const seen = { offered: await first.waitText("Set up recovery", 60000) };
+    await sleep(1000);
+    await first.key("Enter", "Enter", 13);
+    await first.waitFor((t) => t.includes("Your recovery key") || t.includes("account password"), "password or key", 30000);
+    if ((await first.text()).includes("account password")) {
+      await sleep(900);
+      await first.type(its.pass);
+      await first.key("Enter", "Enter", 13);
+    }
+    seen.made = await first.waitText("Your recovery key", 30000);
+    await sleep(1300);
+    const saved = await first.find("I've saved it");
+    if (saved) await first.tap(saved[0], saved[1], touchId++);
+    seen.saved = await first.waitGone("Your recovery key", 10000);
+    await its.keepSecrets(first);
+    await first.close();
+    ok("first-room: recovery is set up", Object.values(seen).every(Boolean), JSON.stringify(seen));
+
+    const ways = {
+      "“Later” tapped at once": async (page) => {
+        const later = await page.find("Later");
+        if (later) await page.tap(later[0], later[1], touchId++);
+      },
+      // The page moves the focus from the key's field to the message box by itself.
+      "the key's field tapped, and Esc on the key bar": async (page) => {
+        const label = await page.find("Recovery key");
+        if (label) await page.tap(label[0], label[1], touchId++);
+        await until(() => page.eval("document.activeElement?.id === 'field-secret'"), 3000);
+        // The key bar rests for 700 ms, as the window took the message box away by itself.
+        await sleep(1000);
+        await page.pressBar("esc", touchId++);
+      },
+    };
+    for (const [way, putAway] of Object.entries(ways)) {
+      const page = await Page.open("first-room", null, 390, 844);
+      await page.cmd("Emulation.setCPUThrottlingRate", { rate: 9 });
+      await its.loginOnPhone(page, a);
+      const asked = await page.waitText("Unlock encrypted history", 90000);
+      await putAway(page);
+      const gone = await page.waitGone("Unlock encrypted history", 10000);
+      // The page remembers the room once it is settled which one it is.
+      const opened = () => page.eval("sessionStorage.getItem('mr.open_room')");
+      const early = (await opened()) !== null;
+      await until(opened, 60000);
+      const at = ids.indexOf(await opened());
+      await page.cmd("Emulation.setCPUThrottlingRate", { rate: 1 });
+      ok(`first-room: ${way}: the topmost room opens`, asked && gone && at === ids.length - 1,
+        JSON.stringify({ asked, gone, early, room: at, of: ids.length }));
+      await its.keepSecrets(page);
+      await page.close();
+    }
+  } finally {
+    await its.close();
+  }
+} else if (part("first-room")) {
+  info("the first room check needs a session page URL: skipped");
 }
 
 // --- The console -----------------------------------------------------------------
