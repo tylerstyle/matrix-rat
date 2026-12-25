@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 
+use super::big_upload::WaitsFor;
 use super::{App, ComposeMode};
 use crate::action::Pane;
 use crate::clipboard::TempPicture;
@@ -22,6 +23,18 @@ use crate::upload::{self, Chosen, Source};
 /// against this cap.
 pub(crate) const BROWSER_MAX_PENDING_BYTES: u64 = 32 * 1024 * 1024;
 
+/// How many sends with files on this machine's disk the worker is handed at a time: as many as
+/// it reads files at a time (`user_fs::MAX_WORKER_USER_FS`, for memory and threads). A further
+/// one waits for its turn ([`App::pump_turns`]).
+const SENDS_READ: usize = 4;
+#[cfg(not(target_family = "wasm"))]
+const _: () = assert!(SENDS_READ == crate::user_fs::MAX_WORKER_USER_FS);
+
+/// How many sends may wait for their turn. One more is refused, and stays in the composer.
+const MAX_WAITING_SENDS: usize = 16;
+const TOO_MANY_SENDS: &str =
+    "Too many files are waiting to be sent; your files and message are kept";
+
 /// Where files wait: a room, or one thread of it (room id and what names the thread).
 /// Like drafts, they belong to the conversation they were attached in.
 pub type Scope = (String, Option<String>);
@@ -31,8 +44,11 @@ pub type Scope = (String, Option<String>);
 struct Handed {
     scope: Scope,
     files: Vec<Chosen>,
-    /// The first of `files` that a send stopped part-way did not send (0 until then).
+    /// The first of `files` that the worker has not told of yet: those before it are in the
+    /// send queue, or were refused and are back in the composer.
     from: usize,
+    /// How many were refused, and why the first of them was.
+    refused: Option<(usize, String)>,
 }
 
 /// Hand-written: which room and which files stay out of logs.
@@ -40,6 +56,35 @@ impl std::fmt::Debug for Handed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Handed({} files)", self.files.len())
     }
+}
+
+impl Handed {
+    fn new(scope: Scope, files: Vec<Chosen>) -> Self {
+        Self {
+            scope,
+            files,
+            from: 0,
+            refused: None,
+        }
+    }
+
+    /// The worker reads files of it from the disk.
+    fn reads_disk(&self) -> bool {
+        on_disk(&self.files)
+    }
+}
+
+/// Whether any of `files` is read from this machine's disk.
+fn on_disk(files: &[Chosen]) -> bool {
+    files.iter().any(|file| file.path().is_some())
+}
+
+/// Files that came back into the composer by themselves, one of a send that goes on without
+/// them, before the user has had a look at them ([`App::look_at_files_back`]).
+struct FilesBack {
+    scope: Scope,
+    since: crate::time::Instant,
+    files: Vec<Source>,
 }
 
 /// What loading the browser's page again now would lose ([`App::reload_loses`]).
@@ -76,6 +121,8 @@ pub struct AttachState {
     /// only some time after it was handed them, so no picture of ours goes while one
     /// is out; and each answer finds its own files, whichever comes first.
     handed: HashMap<u64, Handed>,
+    /// Files that have just come back into the open conversation's composer.
+    back: Option<FilesBack>,
     /// Sends numbered so far; kept by `clear`, so that an answer from before a logout is
     /// never taken for that of new files (their caption is held under the number too).
     sends: u64,
@@ -131,6 +178,7 @@ impl std::fmt::Debug for AttachState {
             )
             .field("stash", &self.stash.len())
             .field("handed", &self.handed)
+            .field("back", &self.back.as_ref().map(|back| back.files.len()))
             .field("sends", &self.sends)
             .field("limit", &self.limit)
             .field("hidden", &self.hidden)
@@ -159,6 +207,12 @@ impl AttachState {
     #[cfg(test)]
     pub(super) fn last_send(&self) -> u64 {
         self.sends
+    }
+
+    /// For the tests: since when the files that came back by themselves are there.
+    #[cfg(test)]
+    pub(super) fn back_since(&mut self) -> Option<&mut crate::time::Instant> {
+        self.back.as_mut().map(|back| &mut back.since)
     }
 
     /// Whether files wait to be sent in a conversation of room `room_id` (a voice
@@ -300,6 +354,15 @@ impl AttachState {
     fn waiting(&self) -> usize {
         let waiting = self.pending.values().flatten();
         waiting.filter(|file| self.voice(file).is_none()).count() + self.reading_files
+    }
+
+    /// Whether the worker may be handed one more send with files on the disk.
+    fn may_read_more(&self) -> bool {
+        self.handed
+            .values()
+            .filter(|send| send.reads_disk())
+            .count()
+            < SENDS_READ
     }
 
     /// A send was handed to the worker and not answered yet.
@@ -997,6 +1060,16 @@ impl App {
         if self.conversion_refuses_send() {
             return true;
         }
+        // Nor files that came back in this very moment, with what was being written: that
+        // goes alone.
+        if let Some(back) = self.files_back_unseen() {
+            let written = !self.composer.text().trim().is_empty();
+            if written && files.iter().all(|file| back.contains(&file.source)) {
+                return false;
+            }
+            self.show_toast("Press Enter again to send the files");
+            return true;
+        }
         // Never send what is not on the screen.
         if self.attach.hidden {
             self.show_toast("Make the window taller to see the attached files first");
@@ -1123,8 +1196,9 @@ impl App {
         let Some(pending) = self.fs_queries.pending_send.take() else {
             return;
         };
+        // (A file that came back from another send meanwhile is behind them, and stays.)
         if self.attach_scope().as_ref() != Some(&pending.scope)
-            || self.attachments() != pending.files.as_slice()
+            || !self.attachments().starts_with(&pending.files)
             || self.conversion_refuses_send()
             || self.attach.hidden
         {
@@ -1190,6 +1264,11 @@ impl App {
     ) {
         if !self.is_demo() && !self.worker_live() {
             self.show_toast("Not connected; your files and message are kept");
+            return;
+        }
+        // Before any of it leaves the composer.
+        if on_disk(&files) && self.big_uploads.waiting_turns() >= MAX_WAITING_SENDS {
+            self.show_toast(TOO_MANY_SENDS);
             return;
         }
         // Send files in exact pick order (`H3-1`, `H3-2`): contiguous in-memory runs go
@@ -1274,15 +1353,21 @@ impl App {
                         scope.clone(),
                         handed_text,
                     );
-                    if let Some(after_upload) = last_upload {
+                    // Behind the sends that wait already, or while as many are being read
+                    // as may be at a time, one with files on the disk waits for its turn.
+                    let waits_for = match last_upload {
+                        Some(upload) => Some(WaitsFor::Upload(upload)),
+                        None if on_disk(&group)
+                            && (self.big_uploads.waiting_turns() > 0
+                                || !self.attach.may_read_more()) =>
+                        {
+                            Some(WaitsFor::Turn)
+                        }
+                        None => None,
+                    };
+                    if let Some(waits_for) = waits_for {
                         self.defer_small_send(
-                            after_upload,
-                            send_id,
-                            &scope,
-                            group,
-                            outgoing,
-                            cap,
-                            rep,
+                            waits_for, send_id, &scope, group, outgoing, cap, rep,
                         );
                     } else {
                         self.send_matrix(MatrixCmd::SendFiles {
@@ -1294,14 +1379,9 @@ impl App {
                             metadata: self.picture_metadata(),
                             noted: Vec::new(),
                         });
-                        self.attach.handed.insert(
-                            send_id,
-                            Handed {
-                                scope: scope.clone(),
-                                files: group,
-                                from: 0,
-                            },
-                        );
+                        self.attach
+                            .handed
+                            .insert(send_id, Handed::new(scope.clone(), group));
                     }
                 }
             }
@@ -1340,7 +1420,13 @@ impl App {
             }
         }
         self.stop_draft_audio();
-        self.attach.pending.remove(&scope);
+        if let Some(waiting) = self.attach.pending.get_mut(&scope) {
+            // All but a file that came back while these were looked at.
+            waiting.drain(..files.len().min(waiting.len()));
+            if waiting.is_empty() {
+                self.attach.pending.remove(&scope);
+            }
+        }
         // In the demo a pasted picture has been "sent" now; else it waits for the answer
         // (or in a deferred send behind a preceding big upload).
         self.sweep_attachments();
@@ -1358,9 +1444,23 @@ impl App {
         }
     }
 
-    /// Dispatches a deferred in-memory `SendFiles` batch once its preceding big upload
-    /// settles (`H3-2`, `uploads N1`). Sends directly on `self.matrix` without passing
-    /// through `send_matrix` -> `in_thread` so the batch always lands in the room or
+    /// Hands the worker the sends that wait for their turn, in the order they were sent, as
+    /// long as it may be handed one. Called wherever a send is settled or cancelled.
+    pub(super) fn pump_turns(&mut self) {
+        // What it was handed while it crashes would only come back.
+        if self.worker_crashing {
+            return;
+        }
+        while self.attach.may_read_more()
+            && let Some(item) = self.big_uploads.take_next_turn()
+        {
+            self.dispatch_deferred_send(item);
+        }
+    }
+
+    /// Dispatches a deferred `SendFiles` batch once its preceding big upload settles
+    /// (`H3-2`, `uploads N1`), or its turn has come. Sends directly on `self.matrix` without
+    /// passing through `send_matrix` -> `in_thread` so the batch always lands in the room or
     /// thread it was originally picked in.
     pub(super) fn dispatch_deferred_send(&mut self, item: super::big_upload::DeferredSend) {
         if self.logged_out
@@ -1383,6 +1483,7 @@ impl App {
         // them (it forgets each note then): a page closed while they are read and
         // encrypted has them told at the next start.
         let noted = self.big_uploads.noted_until_answered(&item);
+        self.big_uploads.show_as_read(&item);
         let mut files = Vec::with_capacity(item.files.len());
         let mut outgoing = Vec::with_capacity(item.files.len());
         for entry in item.files {
@@ -1408,14 +1509,103 @@ impl App {
         if let Some(matrix) = &self.matrix {
             matrix.send(command);
         }
-        self.attach.handed.insert(
-            item.send_id,
-            Handed {
-                scope: item.scope,
-                files,
-                from: 0,
-            },
-        );
+        self.attach
+            .handed
+            .insert(item.send_id, Handed::new(item.scope, files));
+    }
+
+    /// How it went with the file at `at` of a send that goes on: it is in the send queue, or
+    /// it was refused. That one is back in the composer it was sent from, behind whatever was
+    /// attached there since, whose caption stays its own; the text there is left alone. The
+    /// caption it was sent with went with the first file. One line names the first that was
+    /// refused, with the reason, and counts the others.
+    pub(super) fn on_file_of_send(&mut self, send: u64, at: usize, result: Result<(), String>) {
+        // An answer from before a logout, or a restart that gave the files back.
+        let Some(handed) = self.attach.handed.get_mut(&send) else {
+            return;
+        };
+        handed.from = handed.from.max(at.saturating_add(1));
+        if self.big_uploads.read_file_of(send, at) {
+            self.show_big_uploads();
+        }
+        let Err(reason) = result else {
+            return;
+        };
+        let Some(handed) = self.attach.handed.get_mut(&send) else {
+            return;
+        };
+        let (count, first) = handed.refused.get_or_insert((0, reason));
+        *count += 1;
+        let (count, first) = (*count, first.clone());
+        let scope = handed.scope.clone();
+        let Some(file) = handed.files.get(at).cloned() else {
+            return;
+        };
+        if self.logged_out {
+            return;
+        }
+        // A room that was left meanwhile has no composer for it.
+        if !self.rooms.iter().any(|room| room.id == scope.0) {
+            self.show_toast(match count {
+                1 => format!("{first}. It was not sent"),
+                n => format!("{n} files were not sent. {first}"),
+            });
+            return;
+        }
+        self.attach.leaving_anyway = false;
+        let open = self.attach_scope().as_ref() == Some(&scope);
+        let waiting = self.attach.pending.entry(scope.clone()).or_default();
+        // (Attached again by the user meanwhile, it is a file of theirs, and there once.)
+        if !waiting.iter().any(|other| other.source == file.source) {
+            waiting.push(file.clone());
+            if open {
+                self.note_file_back(scope, file.source);
+            }
+        }
+        self.show_toast(match (count, open) {
+            (1, true) => format!("{first}. It is back in the composer"),
+            (1, false) => format!("{first}. It is back in its conversation"),
+            // (Short, so that a phone's two lines hold the name and the reason as well.)
+            (n, true) => format!("{n} files came back. {first}"),
+            (n, false) => format!("{n} files are back in their conversation. {first}"),
+        });
+    }
+
+    /// `file` has just come back into the composer of `scope`, the open conversation.
+    fn note_file_back(&mut self, scope: Scope, file: Source) {
+        let since = crate::time::Instant::now();
+        match &mut self.attach.back {
+            Some(back) if back.scope == scope => {
+                back.since = since;
+                back.files.push(file);
+            }
+            other => {
+                *other = Some(FilesBack {
+                    scope,
+                    since,
+                    files: vec![file],
+                });
+            }
+        }
+    }
+
+    /// Before an input is dealt with: whether the user has seen by now the files that came
+    /// back into the composer by themselves. Once their conversation was left they are files
+    /// like any others, seen when that is opened again.
+    pub(super) fn look_at_files_back(&mut self, input: super::typed::Input) {
+        let Some(back) = &self.attach.back else {
+            return;
+        };
+        if self.attach_scope().as_ref() != Some(&back.scope) || self.has_looked(back.since, input) {
+            self.attach.back = None;
+        }
+    }
+
+    /// The files that came back into the open conversation's composer by themselves, if the
+    /// user has not had a look at them yet.
+    fn files_back_unseen(&self) -> Option<&[Source]> {
+        let back = self.attach.back.as_ref()?;
+        (self.attach_scope().as_ref() == Some(&back.scope)).then_some(back.files.as_slice())
     }
 
     /// The worker could not send the first of a send's files, the one the caption (and a
@@ -1466,28 +1656,26 @@ impl App {
     /// send come back; its caption went with the first.
     pub(super) fn return_handed_files_on_restart(&mut self) -> bool {
         let mut entries: Vec<(u64, Handed)> = self.attach.handed.drain().collect();
+        // The stand-ins of those that waited go.
+        let had_deferred = self.big_uploads.shows_deferred();
         let deferred = self.big_uploads.take_deferred();
-        let had_deferred = !deferred.is_empty();
         entries.extend(deferred.into_iter().map(|item| {
-            (
-                item.send_id,
-                Handed {
-                    scope: item.scope,
-                    files: item.files.into_iter().map(|file| file.chosen).collect(),
-                    from: 0,
-                },
-            )
+            // Noted as waiting, as those are that waited and went to the worker.
+            self.big_uploads.noted_until_answered(&item);
+            let files = item.files.into_iter().map(|file| file.chosen).collect();
+            (item.send_id, Handed::new(item.scope, files))
         }));
         if entries.is_empty() {
             return false;
         }
         entries.sort_by_key(|(id, _)| *id);
         let mut returned = false;
-        for (_, handed) in entries {
+        for (send, handed) in entries {
             if self.rooms.iter().any(|room| room.id == handed.scope.0) {
                 self.attach.leaving_anyway = false;
                 let waiting = self.attach.pending.entry(handed.scope.clone()).or_default();
                 for file in handed.files.into_iter().skip(handed.from) {
+                    self.big_uploads.gave_back(send, &handed.scope, &file);
                     if !waiting.iter().any(|other| other.source == file.source) {
                         waiting.push(file);
                         returned = true;
@@ -1495,9 +1683,9 @@ impl App {
                 }
             }
         }
+        self.big_uploads.forget_answers();
         self.sweep_attachments();
         if had_deferred {
-            // Their "waiting" stand-ins go.
             self.show_big_uploads();
         }
         returned
@@ -1539,7 +1727,7 @@ impl App {
         // Their files are let go, pasted pictures among them.
         self.sweep_attachments();
         // How many were not sent, not how many went: one before `from` that could not be
-        // sent was reported on its own, and did not go either.
+        // sent was told of on its own, and is back in the composer already.
         let unsent = count.saturating_sub(from);
         if tell {
             self.show_toast(if unsent == 1 {
@@ -2596,6 +2784,433 @@ mod tests {
         assert_eq!(paths(&app), std::slice::from_ref(&first));
         app.open_room(1);
         assert!(app.attachments().is_empty());
+    }
+
+    /// Pastes `names`, each made in `scratch`, and sends them with `caption`. The number of
+    /// the send.
+    fn send_files(app: &mut App, scratch: &Scratch, names: &[&str], caption: &str) -> u64 {
+        let pasted: Vec<String> = names
+            .iter()
+            .map(|name| scratch.file(name, b"hello").display().to_string())
+            .collect();
+        app.on_event(InputEvent::Paste(pasted.join("\n")));
+        type_text(app, caption);
+        app.on_event(key(KeyCode::Enter));
+        app.attach.last_send()
+    }
+
+    /// The worker's word on the file at `at` of `send`: refused, or in the send queue.
+    fn told_of(app: &mut App, send: u64, at: usize, refused: Option<&str>) {
+        app.on_matrix(MatrixEvent::FileOfSend {
+            send,
+            at,
+            result: refused.map_or(Ok(()), |reason| Err(reason.to_owned())),
+        });
+    }
+
+    fn names(app: &App) -> Vec<&str> {
+        let files = app.attachments().iter();
+        files.map(|file| file.name.as_str()).collect()
+    }
+
+    /// The texts sent so far, each with its room; anything else sent is forgotten.
+    fn texts(commands: &mut UnboundedReceiver<MatrixCmd>) -> Vec<(String, String)> {
+        std::iter::from_fn(|| commands.try_recv().ok())
+            .filter_map(|command| match command {
+                MatrixCmd::Send {
+                    room_id,
+                    message: Outgoing::Text { plain, .. },
+                    ..
+                } => Some((room_id, plain)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The stand-ins of the open conversation: what each says of its file, and its label.
+    fn stand_ins(app: &App) -> Vec<(String, String)> {
+        app.messages()
+            .iter()
+            .filter(|message| message.local.is_some())
+            .map(|message| (message.body.clone(), message.sending_label()))
+            .collect()
+    }
+
+    /// A file of several that is refused comes back into the composer, with the reason, and
+    /// what was begun there is as it was. Enter in that moment sends what was written alone,
+    /// not as the file's caption.
+    #[test]
+    fn a_refused_file_of_several_comes_back_beside_what_was_begun() {
+        let scratch = Scratch::new("app-refused-one");
+        let (mut app, mut commands) = connected();
+        let send = send_files(&mut app, &scratch, &["1.txt", "2.txt", "3.txt"], "caption");
+        assert_eq!(sent(&mut commands).len(), 1);
+        type_text(&mut app, "something new");
+        told_of(&mut app, send, 0, None);
+        assert!(names(&app).is_empty());
+        told_of(&mut app, send, 1, Some("2.txt does not exist"));
+        assert_eq!(names(&app), ["2.txt"]);
+        assert_eq!(
+            toast(&app),
+            "2.txt does not exist. It is back in the composer"
+        );
+        assert_eq!(app.composer.text(), "something new");
+        type_text(&mut app, "!");
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(
+            texts(&mut commands),
+            [("!a".to_owned(), "something new!".to_owned())]
+        );
+        assert_eq!(names(&app), ["2.txt"]);
+        assert!(app.composer.is_empty());
+        // The rest went, and the file still waits.
+        told_of(&mut app, send, 2, None);
+        app.on_matrix(MatrixEvent::FilesSent(send));
+        assert_eq!(names(&app), ["2.txt"]);
+        // Once the user has seen it, it goes as any other does.
+        app.after_a_pause();
+        type_text(&mut app, "again");
+        app.on_event(key(KeyCode::Enter));
+        let again = sent(&mut commands);
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].1, [scratch.0.join("2.txt")]);
+        assert!(again[0].2.is_some());
+        assert!(names(&app).is_empty());
+    }
+
+    /// More than one refused: all of them are back, in their order, and one line names the
+    /// first and counts them. On a phone it says so with the reason, however long the name.
+    #[test]
+    fn several_refused_files_come_back_with_one_line_for_all() {
+        let scratch = Scratch::new("app-refused-more");
+        let (mut app, mut commands) = connected();
+        let send = send_files(
+            &mut app,
+            &scratch,
+            &["1.txt", "2.txt", "3.txt", "4.txt"],
+            "",
+        );
+        assert_eq!(sent(&mut commands).len(), 1);
+        let long = format!("{}.mp4", "holiday-at-the-sea-".repeat(8));
+        let reason = upload::too_large(&long, 250_000_000, Some(100_000_000)).unwrap();
+        told_of(&mut app, send, 0, None);
+        told_of(&mut app, send, 1, Some(&reason));
+        // What the last two lines say, where a toast is.
+        let said = |app: &mut App, width, height| {
+            let shown = screen(app, width, height).replace('"', " ");
+            let lines: Vec<&str> = shown.lines().collect();
+            let last = lines[lines.len() - 2..].join(" ");
+            last.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        let phone = said(&mut app, 41, 20);
+        assert!(phone.contains("holiday-at-the-sea-"), "{phone}");
+        assert!(phone.contains("is too large: 250 MB"), "{phone}");
+        told_of(&mut app, send, 2, None);
+        told_of(&mut app, send, 3, Some("4.txt does not exist"));
+        app.on_matrix(MatrixEvent::FilesSent(send));
+        assert_eq!(names(&app), ["2.txt", "4.txt"]);
+        assert_eq!(toast(&app), format!("2 files came back. {reason}"));
+        let phone = said(&mut app, 41, 20);
+        assert!(phone.contains("2 files came back"), "{phone}");
+        assert!(phone.contains("holiday-at-the-sea-"), "{phone}");
+        assert!(phone.contains("is too large: 250 MB"), "{phone}");
+        let terminal = said(&mut app, 80, 24);
+        assert!(terminal.ends_with(&reason), "{terminal}");
+    }
+
+    /// New files with a caption of their own are being got ready as a refused one comes back:
+    /// it stands behind them, and Enter waits until the user has seen it.
+    #[test]
+    fn a_refused_file_stands_behind_the_files_attached_since() {
+        let scratch = Scratch::new("app-refused-behind");
+        let (mut app, mut commands) = connected();
+        let send = send_files(&mut app, &scratch, &["1.txt", "2.txt"], "");
+        let new = scratch.file("new.txt", b"new");
+        app.on_event(InputEvent::Paste(new.display().to_string()));
+        type_text(&mut app, "of the new one");
+        assert_eq!(sent(&mut commands).len(), 1);
+        told_of(&mut app, send, 1, Some("2.txt does not exist"));
+        assert_eq!(names(&app), ["new.txt", "2.txt"]);
+        app.on_event(key(KeyCode::Enter));
+        assert!(sent(&mut commands).is_empty());
+        assert_eq!(toast(&app), "Press Enter again to send the files");
+        assert_eq!(names(&app), ["new.txt", "2.txt"]);
+        assert_eq!(app.composer.text(), "of the new one");
+        app.after_a_pause();
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(sent(&mut commands).len(), 1);
+    }
+
+    /// The user went on in another room: the file is back where it was sent from, and what
+    /// is open stays as it is.
+    #[test]
+    fn a_refused_file_comes_back_where_it_was_sent_from() {
+        let scratch = Scratch::new("app-refused-elsewhere");
+        let (mut app, _commands) = connected();
+        let send = send_files(&mut app, &scratch, &["1.txt", "2.txt"], "");
+        app.open_room(1);
+        type_text(&mut app, "to Beta");
+        told_of(&mut app, send, 1, Some("2.txt does not exist"));
+        app.on_matrix(MatrixEvent::FilesSent(send));
+        assert!(names(&app).is_empty());
+        assert_eq!(app.composer.text(), "to Beta");
+        assert_eq!(
+            toast(&app),
+            "2.txt does not exist. It is back in its conversation"
+        );
+        app.open_room(0);
+        assert_eq!(names(&app), ["2.txt"]);
+        // Its room is gone by the time the next is refused: told, and nothing else.
+        let send = send_files(&mut app, &scratch, &["3.txt", "4.txt"], "");
+        app.rooms.remove(0);
+        app.active = 0;
+        told_of(&mut app, send, 1, Some("4.txt does not exist"));
+        assert_eq!(toast(&app), "4.txt does not exist. It was not sent");
+        assert!(names(&app).is_empty());
+    }
+
+    /// The connection crashes after a file was refused: only what the worker had not told of
+    /// comes back with the restart, and what the user took off stays away.
+    #[test]
+    fn a_restart_gives_back_only_the_files_not_told_of() {
+        let scratch = Scratch::new("app-refused-restart");
+        let (mut app, _commands) = connected();
+        let send = send_files(&mut app, &scratch, &["1.txt", "2.txt", "3.txt"], "");
+        told_of(&mut app, send, 0, None);
+        told_of(&mut app, send, 1, Some("2.txt does not exist"));
+        app.remove_attachment(0);
+        assert!(app.return_handed_files_on_restart());
+        assert_eq!(names(&app), ["3.txt"]);
+    }
+
+    /// Four sends are being read from the disk: the fifth waits for its turn, and is not
+    /// handed to the worker, which would refuse it. Those that wait go in the order they were
+    /// sent, whatever room they are from, each as soon as one before it is through.
+    #[test]
+    fn a_fifth_send_is_not_handed_over_while_four_are_read() {
+        let scratch = Scratch::new("app-fifth-send");
+        let (mut app, mut commands) = connected();
+        let sends: Vec<u64> = (1..=5)
+            .map(|n| send_files(&mut app, &scratch, &[&format!("clip-{n}.bin")], ""))
+            .collect();
+        assert_eq!(sent(&mut commands).len(), 4);
+        assert_eq!(
+            stand_ins(&app),
+            [("📎 clip-5.bin · 5 B".to_owned(), "◌ waiting".to_owned())]
+        );
+        let shown = screen(&mut app, 80, 24);
+        assert!(shown.contains("◌ waiting"), "{shown}");
+        // A sixth, in another room, with two files, and a caption.
+        app.open_room(1);
+        let sixth = send_files(&mut app, &scratch, &["one.txt", "two.txt"], "both");
+        assert_eq!(stand_ins(&app).len(), 2);
+        assert!(app.composer.is_empty() && names(&app).is_empty());
+        assert!(sent(&mut commands).is_empty());
+        // The third is through: the fifth goes, to its own room.
+        app.on_matrix(MatrixEvent::FilesSent(sends[2]));
+        let gone = sent(&mut commands);
+        assert_eq!(gone.len(), 1);
+        assert_eq!(gone[0].0, "!a");
+        assert_eq!(gone[0].1, [scratch.0.join("clip-5.bin")]);
+        // The first is refused, and so through as well: the sixth goes.
+        app.on_matrix(MatrixEvent::FilesNotSent {
+            send: sends[0],
+            reason: "clip-1.bin does not exist".to_owned(),
+        });
+        let gone = sent(&mut commands);
+        assert_eq!(gone.len(), 1);
+        assert_eq!(gone[0].0, "!b");
+        assert!(gone[0].2.is_some());
+        // Being read now, each is shown until it is in the send queue.
+        let label = |app: &App| -> Vec<String> {
+            stand_ins(app).into_iter().map(|(_, label)| label).collect()
+        };
+        assert_eq!(label(&app), ["◌ sending", "◌ sending"]);
+        app.timeline.selected = Some(app.messages().len() - 1);
+        assert!(!app.selected_big_upload_running());
+        let facts = crate::menu::MessageFacts {
+            connected: true,
+            ..Default::default()
+        };
+        let read = app.messages().last().unwrap();
+        assert!(crate::menu::message_items(read, facts, &app.keymap).is_empty());
+        app.perform(Action::Delete);
+        assert_eq!(
+            toast(&app),
+            "This file is being read; it can be cancelled after that"
+        );
+        told_of(&mut app, sixth, 0, None);
+        assert_eq!(
+            stand_ins(&app),
+            [("📎 two.txt · 5 B".to_owned(), "◌ sending".to_owned())]
+        );
+        told_of(&mut app, sixth, 1, Some("two.txt does not exist"));
+        assert!(stand_ins(&app).is_empty());
+        assert_eq!(names(&app), ["two.txt"]);
+        app.on_matrix(MatrixEvent::FilesSent(sixth));
+        assert!(sent(&mut commands).is_empty());
+    }
+
+    /// Del on a file that waits for its turn takes it out of its send, and with the last one
+    /// the caption is back in the composer. The sends behind it keep their order.
+    #[test]
+    fn a_send_that_waits_for_its_turn_can_be_cancelled() {
+        let scratch = Scratch::new("app-turn-cancel");
+        let (mut app, mut commands) = connected();
+        let first = send_files(&mut app, &scratch, &["1.txt"], "");
+        for n in 2..=4 {
+            send_files(&mut app, &scratch, &[&format!("{n}.txt")], "");
+        }
+        send_files(&mut app, &scratch, &["5a.txt", "5b.txt"], "the fifth");
+        send_files(&mut app, &scratch, &["6.txt"], "");
+        assert_eq!(sent(&mut commands).len(), 4);
+        for left in [2, 1] {
+            let at = app.messages().iter().position(|m| m.local.is_some());
+            app.timeline.selected = at;
+            assert!(app.selected_big_upload_running());
+            app.perform(Action::Delete);
+            assert_eq!(stand_ins(&app).len(), left);
+        }
+        assert_eq!(app.composer.text(), "the fifth");
+        assert!(toast(&app).starts_with("5b.txt: upload cancelled"));
+        app.on_matrix(MatrixEvent::FilesSent(first));
+        let gone = sent(&mut commands);
+        assert_eq!(gone.len(), 1);
+        assert_eq!(gone[0].1, [scratch.0.join("6.txt")]);
+    }
+
+    /// Only so many sends may wait. One more is refused, and stays in the composer.
+    #[test]
+    fn a_send_too_many_stays_in_the_composer() {
+        let scratch = Scratch::new("app-turns-full");
+        let (mut app, mut commands) = connected();
+        for n in 0..SENDS_READ + MAX_WAITING_SENDS {
+            send_files(&mut app, &scratch, &[&format!("{n}.txt")], "");
+        }
+        assert!(names(&app).is_empty());
+        assert_eq!(app.big_uploads.waiting_turns(), MAX_WAITING_SENDS);
+        send_files(&mut app, &scratch, &["more.txt"], "and this");
+        assert_eq!(names(&app), ["more.txt"]);
+        assert_eq!(app.composer.text(), "and this");
+        assert_eq!(toast(&app), TOO_MANY_SENDS);
+        assert_eq!(sent(&mut commands).len(), SENDS_READ);
+    }
+
+    /// The connection restarts while a send waits: it is back in the composer with its
+    /// caption, and the next session, which finds it noted, does not tell of it as lost. Of
+    /// another file it does.
+    #[test]
+    fn a_waiting_send_is_back_after_a_restart_and_not_told_as_lost() {
+        let scratch = Scratch::new("app-turn-restart");
+        let (mut app, mut commands) = connected();
+        app.is_demo = false;
+        app.user_id = Some("@me:example.org".into());
+        for n in 1..=4 {
+            send_files(&mut app, &scratch, &[&format!("{n}.txt")], "");
+        }
+        send_files(&mut app, &scratch, &["5.txt"], "the fifth");
+        app.on_worker_crashed(true);
+        assert_eq!(names(&app).len(), 5);
+        assert_eq!(app.composer.text(), "the fifth");
+        assert!(stand_ins(&app).is_empty());
+        let (handle, mut next) = MatrixHandle::for_test();
+        app.matrix = Some(handle);
+        let cut = |name: &str| crate::matrix::Interrupted {
+            room_id: "!a".into(),
+            name: name.into(),
+            size: 5,
+            waiting: true,
+        };
+        while commands.try_recv().is_ok() {}
+        app.toast = None;
+        app.on_big_uploads_interrupted(vec![cut("5.txt")], 0);
+        assert_eq!(toast(&app), "");
+        let told = |commands: &mut UnboundedReceiver<MatrixCmd>| {
+            std::iter::from_fn(|| commands.try_recv().ok()).any(|command| {
+                matches!(
+                    command,
+                    MatrixCmd::BigUpload(crate::matrix::BigUploadCmd::Told)
+                )
+            })
+        };
+        assert!(told(&mut next));
+        // Not twice: what a later start finds is another matter.
+        app.on_big_uploads_interrupted(vec![cut("5.txt")], 0);
+        assert!(toast(&app).contains("5.txt (5 B)"), "{}", toast(&app));
+    }
+
+    /// A room is left while a send to it waits: nothing of it goes, and those behind do.
+    #[test]
+    fn a_waiting_send_goes_with_its_room() {
+        let scratch = Scratch::new("app-turn-room-gone");
+        let (mut app, mut commands) = connected();
+        app.open_room(1);
+        let first = send_files(&mut app, &scratch, &["1.txt"], "");
+        for n in 2..=4 {
+            send_files(&mut app, &scratch, &[&format!("{n}.txt")], "");
+        }
+        app.open_room(0);
+        send_files(&mut app, &scratch, &["alpha.txt"], "");
+        app.open_room(1);
+        send_files(&mut app, &scratch, &["beta.txt"], "");
+        assert_eq!(sent(&mut commands).len(), 4);
+        app.forget_big_uploads("!a");
+        app.on_matrix(MatrixEvent::FilesSent(first));
+        let gone = sent(&mut commands);
+        assert_eq!(gone.len(), 1);
+        assert_eq!(gone[0].1, [scratch.0.join("beta.txt")]);
+    }
+
+    /// Files that were refused, that wait, are being read or came back after a restart leave
+    /// their number in the app's `Debug` output, not their names, their caption or the reason.
+    #[test]
+    fn the_debug_output_names_no_file_that_was_refused_or_waits() {
+        let scratch = Scratch::new("app-turns-debug");
+        let (mut app, _commands) = connected();
+        let first = send_files(&mut app, &scratch, &["1.txt", "private-a.txt"], "");
+        for _ in 2..=6 {
+            send_files(&mut app, &scratch, &["private-b.txt"], "private words");
+        }
+        told_of(&mut app, first, 1, Some("private-a.txt does not exist"));
+        let check = |app: &App| {
+            // (The rooms' messages and the toast are what is on the screen.)
+            for told in [
+                format!("{:?}", app.attach),
+                format!("{:?}", app.big_uploads),
+            ] {
+                assert!(!told.contains("private"), "{told}");
+            }
+        };
+        assert!(app.attach.back.is_some());
+        check(&app);
+        app.on_matrix(MatrixEvent::FilesSent(first));
+        assert_eq!(app.big_uploads.waiting_turns(), 1);
+        assert!(format!("{:?}", app.big_uploads).contains("read_now: 1"));
+        check(&app);
+        app.return_handed_files_on_restart();
+        assert!(format!("{:?}", app.big_uploads).contains("given_back: 2"));
+        check(&app);
+    }
+
+    /// Enter was pressed, and the files are being looked at on the disk, as a refused one of
+    /// another send comes back: those go, and it stays.
+    #[test]
+    fn files_being_checked_go_without_one_that_comes_back() {
+        let scratch = Scratch::new("app-refused-checked");
+        let (mut app, mut commands) = connected();
+        let send = send_files(&mut app, &scratch, &["1.txt", "2.txt"], "");
+        assert_eq!(sent(&mut commands).len(), 1);
+        app.set_async_fs_queries(true);
+        let new = scratch.file("new.txt", b"new");
+        app.attach_files(vec![upload::check(&new).unwrap()]);
+        app.on_event(key(KeyCode::Enter));
+        let id = app.fs_queries.pending_send.as_ref().expect("a check").id;
+        told_of(&mut app, send, 1, Some("2.txt does not exist"));
+        app.finish_send_attachments_check(id, vec![upload::check(&new)]);
+        let gone = sent(&mut commands);
+        assert_eq!(gone.len(), 1);
+        assert_eq!(gone[0].1, [new]);
+        assert_eq!(names(&app), ["2.txt"]);
     }
 
     #[test]

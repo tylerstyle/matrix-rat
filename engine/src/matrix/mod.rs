@@ -143,6 +143,7 @@ pub use notify::Notice;
 pub use push::{PushCmd, PushEvent};
 pub use qr_login::{Left, QrLoginEnd, QrLoginStep};
 // For `crate::logsafe` too.
+pub(crate) use big_upload::noted_name;
 pub use big_upload::{BigUploadCmd, BigUploadState, BigUploadUpdate, Interrupted, WaitingFile};
 pub(crate) use paging::PageError;
 pub use people::{
@@ -589,11 +590,11 @@ pub enum MatrixCmd {
         /// Whether pictures among them go without their metadata, as the setting is when
         /// they are handed over.
         metadata: Metadata,
-        /// The numbers the files are noted under as waiting their turn behind a big
-        /// upload ([`BigUploadCmd::Waiting`]), in the order of `files`; empty for files
-        /// that did not wait. The worker forgets each note as its file reaches the send
-        /// queue or is refused, and those left once it answers, also where the session
-        /// ends first: what the app said back then would come too late.
+        /// The numbers the files are noted under as waiting their turn, behind a big
+        /// upload or to be read from the disk ([`BigUploadCmd::Waiting`]), in the order of
+        /// `files`; empty for files that did not wait. The worker forgets each note as its
+        /// file reaches the send queue or is refused, and those left once it answers, also
+        /// where the session ends first: what the app said back then would come too late.
         noted: Vec<u64>,
     },
     /// A file larger than `files::BIG_FILE` that the browser holds: sent in slices,
@@ -1498,9 +1499,19 @@ pub enum MatrixEvent {
         send: u64,
         reason: String,
     },
+    /// How it went with one file of a [`MatrixCmd::SendFiles`], the one at `at` in the order
+    /// they were given: it is in the send queue, or it cannot be sent, and the reason names
+    /// it. The others go on, and the answer to the whole comes after this. The first that
+    /// cannot be sent is told by [`MatrixEvent::FilesNotSent`] instead.
+    FileOfSend {
+        send: u64,
+        at: usize,
+        result: Result<(), String>,
+    },
     /// The files of a [`MatrixCmd::SendFiles`] were read and handed to the send queue,
-    /// which keeps its own copy (a later file that could not be was reported on its
-    /// own): none of them is needed on disk any more. Every `SendFiles` is answered by
+    /// which keeps its own copy (a later file that could not be was told of by
+    /// [`MatrixEvent::FileOfSend`]): none of them is needed on disk any more. Every
+    /// `SendFiles` is answered by
     /// this, by [`MatrixEvent::FilesNotSent`] or by [`MatrixEvent::FilesPartlySent`].
     FilesSent(u64),
     /// A [`MatrixCmd::SendFiles`] stopped part-way (the session ended) after its first
@@ -1959,6 +1970,11 @@ impl MatrixEvent {
             Self::UploadLimit(bytes) => ("UploadLimit", vec![Some(bytes.to_string())]),
             // The reason names a file.
             Self::FilesNotSent { .. } => ("FilesNotSent", vec![]),
+            // So does this one: only whether it goes.
+            Self::FileOfSend { at, result, .. } => (
+                "FileOfSend",
+                vec![Some(format!("file {at}")), ok(result.is_ok())],
+            ),
             Self::FilesSent(_) => ("FilesSent", vec![]),
             Self::FilesPartlySent { from, .. } => {
                 ("FilesPartlySent", vec![Some(format!("from {from}"))])
@@ -8275,6 +8291,20 @@ mod tests {
             reason: "notes.txt: stopped".into(),
         };
         assert_eq!(format!("{event:?}"), "FilesPartlySent(from 1)");
+        // One file of a send: which place, and whether it goes, never its name.
+        for (result, told) in [
+            (Ok(()), "ok: true"),
+            (Err("notes.txt is gone".to_owned()), "ok: false"),
+        ] {
+            let event = MatrixEvent::FileOfSend {
+                send: 3,
+                at: 1,
+                result,
+            };
+            for said in [format!("{event:?}"), event.describe()] {
+                assert_eq!(said, format!("FileOfSend(file 1, {told})"));
+            }
+        }
         // Big uploads cut off: how many, never the room or the name.
         let event = MatrixEvent::BigUploadsInterrupted {
             uploads: vec![Interrupted {

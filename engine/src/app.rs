@@ -7793,6 +7793,9 @@ impl App {
             MatrixEvent::CrossSigningSetUp(result) => self.on_cross_signing_set_up(result),
             MatrixEvent::UploadLimit(bytes) => self.attach.limit = Some(bytes),
             MatrixEvent::FilesNotSent { send, reason } => self.on_files_not_sent(send, reason),
+            MatrixEvent::FileOfSend { send, at, result } => {
+                self.on_file_of_send(send, at, result);
+            }
             MatrixEvent::FilesSent(send) => self.on_files_sent(send),
             MatrixEvent::FilesPartlySent { send, from, reason } => {
                 self.on_files_partly_sent(send, from, &reason);
@@ -8309,6 +8312,7 @@ impl App {
         }
         let before = self.keys_place();
         self.look_at_unseen_draft(input);
+        self.look_at_files_back(input);
         // (Esc held down asks nothing and answers nothing: `on_modal_key`.)
         let esc_held = matches!(
             &event,

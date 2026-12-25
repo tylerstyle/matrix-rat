@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use super::{
     Chosen, Completion, FALLBACK_LIMIT, NotReady, Prepared, Small, Source, display_name, prepared,
-    shell_words, too_large, unreadable,
+    shell_words, told_name, too_large, unreadable,
 };
 use crate::picture_metadata::{self, Metadata, What};
 
@@ -50,10 +50,10 @@ pub fn check(path: &Path) -> Result<Chosen, String> {
     let name = display_name(path);
     let meta = std::fs::metadata(path).map_err(|err| unreadable(&name, &err))?;
     if meta.is_dir() {
-        return Err(format!("{name} is a folder; only files can be sent"));
+        return Err(is_a_folder(&name));
     }
     if !meta.is_file() {
-        return Err(format!("{name} is not a regular file"));
+        return Err(not_regular(&name));
     }
     open(path).map_err(|err| unreadable(&name, &err))?;
     Ok(Chosen {
@@ -465,10 +465,10 @@ fn read(
         return Err(stopped(name));
     }
     if meta.is_dir() {
-        return Err(format!("{name} is a folder; only files can be sent"));
+        return Err(is_a_folder(name));
     }
     if !meta.is_file() {
-        return Err(format!("{name} is not a regular file"));
+        return Err(not_regular(name));
     }
     if let Some(reason) = too_large(name, meta.len(), limit) {
         return Err(reason);
@@ -504,7 +504,15 @@ fn read(
 
 /// Why a read stopped half-way: whoever waited for it gave up (and told the user why).
 fn stopped(name: &str) -> String {
-    format!("Stopped reading {name}")
+    format!("Stopped reading {}", told_name(name))
+}
+
+fn is_a_folder(name: &str) -> String {
+    format!("{} is a folder; only files can be sent", told_name(name))
+}
+
+fn not_regular(name: &str) -> String {
+    format!("{} is not a regular file", told_name(name))
 }
 
 /// How much of a picture the avatar field's check reads: its type, and for nearly every
@@ -528,10 +536,10 @@ pub fn avatar_header_check(
     let meta = file.metadata().map_err(|err| unreadable(&name, &err))?;
     on_opened();
     if meta.is_dir() {
-        return Err(format!("{name} is a folder; only files can be sent"));
+        return Err(is_a_folder(&name));
     }
     if !meta.is_file() {
-        return Err(format!("{name} is not a regular file"));
+        return Err(not_regular(&name));
     }
     if let Some(reason) = too_large(&name, meta.len(), limit) {
         return Err(reason);

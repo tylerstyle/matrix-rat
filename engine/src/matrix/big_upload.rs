@@ -121,7 +121,7 @@ pub enum BigUploadCmd {
 /// A file noted as waiting its turn (see [`BigUploadCmd::Waiting`]).
 pub struct WaitingFile {
     /// The app's number for it: an upload's, or one of its own for a file waiting behind
-    /// an upload.
+    /// an upload or to be read from the disk.
     pub upload: u64,
     pub name: String,
     pub size: u64,
@@ -439,7 +439,7 @@ impl BigUploads {
 /// A file's name as it is noted, and told at the next start: what the browser says
 /// may carry a path or control characters, and is of any length (in columns, and in
 /// bytes: characters of no width take none).
-fn noted_name(name: &str) -> String {
+pub(crate) fn noted_name(name: &str) -> String {
     let mut name = truncate(&upload::bytes_name(name), MAX_NOTED_NAME);
     if name.len() > MAX_NOTED_NAME_BYTES {
         let cut = name.floor_char_boundary(MAX_NOTED_NAME_BYTES - '…'.len_utf8());

@@ -12611,6 +12611,120 @@ mod tests {
         );
     }
 
+    /// An app, signed in as the client of [`fake_client_with_cache`], with `room` open, and
+    /// what it asks of its worker.
+    fn app_in(
+        room: &str,
+    ) -> (
+        crate::app::App,
+        tokio::sync::mpsc::UnboundedReceiver<crate::matrix::MatrixCmd>,
+    ) {
+        use crate::matrix::spaces::fake;
+        use crate::matrix::{MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
+
+        let (handle, asked) = MatrixHandle::for_test();
+        let mut app = crate::app::App::new_in_scheme(
+            &crate::config::Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(handle),
+            crate::theme::ColorScheme::Dark,
+        );
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: fake::ME.to_owned(),
+        });
+        app.on_matrix(MatrixEvent::Rooms(vec![RoomSummary {
+            id: room.to_owned(),
+            name: "Alpha".to_owned(),
+            category: RoomCategory::Room,
+            notifications: 0,
+            preview: None,
+            server_notifications: 0,
+            mention: false,
+            mentions: 0,
+            unread: false,
+            marked_unread: false,
+            avatar: None,
+            alias: None,
+            direct: false,
+            muted: false,
+            encrypted: false,
+            call_participants: 0,
+            lineage: crate::replaced::Lineage::default(),
+        }]));
+        (app, asked)
+    }
+
+    /// Of three files sent together the second is gone by the time its turn comes: the
+    /// others go, with the caption, and the user is told which one did not and why. It is
+    /// back in the composer, and what was begun there meanwhile is as it was.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_later_file_that_is_refused_is_named_and_back_in_the_composer() {
+        use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
+        use crate::matrix::left::LeftRooms;
+        use crate::matrix::spaces::fake;
+        use crate::matrix::{MatrixCmd, MatrixEvent};
+
+        const ROOM: &str = "!refused:localhost";
+        let server = fake::Server::start(
+            serde_json::json!({ "join": { ROOM: fake::joined(false, vec![]) } }),
+        )
+        .await;
+        let client = fake_client_with_cache(&server.url).await;
+        let (mut timelines, mut events, _watches) =
+            live_timelines_of(client.clone(), &LeftRooms::default());
+        let (mut app, mut asked) = app_in(ROOM);
+        let scratch = crate::upload::tests::Scratch::new("refused-later");
+        let paths = ["one.txt", "two.txt", "three.txt"].map(|name| scratch.file(name, b"notes"));
+        let pasted = paths.each_ref().map(|path| path.display().to_string());
+        let typed = |app: &mut crate::app::App, text: &str| {
+            for c in text.chars() {
+                app.on_event(InputEvent::Key(KeyEvent::new(
+                    KeyCode::Char(c),
+                    KeyModifiers::NONE,
+                )));
+            }
+        };
+        app.on_event(InputEvent::Paste(pasted.join("\n")));
+        assert_eq!(app.attachments().len(), 3);
+        typed(&mut app, "the caption");
+        app.on_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert!(app.attachments().is_empty());
+        std::fs::remove_file(&paths[1]).unwrap();
+        while let Ok(command) = asked.try_recv() {
+            if matches!(command, MatrixCmd::SendFiles { .. }) {
+                timelines.handle(command).await;
+            }
+        }
+        typed(&mut app, "something new");
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let event = events.recv().await.expect("an answer");
+                let done = matches!(event, MatrixEvent::FilesSent(_));
+                assert!(!matches!(event, MatrixEvent::FilesNotSent { .. }));
+                app.on_matrix(event);
+                if done {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("an answer in time");
+        timelines.stop().await;
+        let back: Vec<&str> = app
+            .attachments()
+            .iter()
+            .map(|file| file.name.as_str())
+            .collect();
+        assert_eq!(back, ["two.txt"]);
+        let told = app.toast.as_ref().map_or("", |(text, _)| text.as_str());
+        assert_eq!(told, "two.txt does not exist. It is back in the composer");
+        assert_eq!(app.composer.text(), "something new");
+    }
+
     /// With the setting on none of several files goes if one is a picture whose metadata
     /// cannot be removed, wherever it stands among them: all of them and the caption come
     /// back. Pictures that can be cleaned go clean, from the disk as from memory; with the
@@ -12700,7 +12814,7 @@ mod tests {
                     match events.recv().await.expect("an answer") {
                         MatrixEvent::FilesNotSent { send, reason } => return (send, reason),
                         MatrixEvent::FilesSent(_) => panic!("something was sent"),
-                        MatrixEvent::ActionFailed(why) => panic!("only a part was sent: {why}"),
+                        MatrixEvent::FileOfSend { .. } => panic!("only a part was sent"),
                         _ => {}
                     }
                 }
@@ -12737,7 +12851,10 @@ mod tests {
                     match events.recv().await.expect("an answer") {
                         MatrixEvent::FilesSent(send) => return assert_eq!(send, sends + n),
                         MatrixEvent::FilesNotSent { reason, .. }
-                        | MatrixEvent::ActionFailed(reason) => panic!("{reason}"),
+                        | MatrixEvent::FileOfSend {
+                            result: Err(reason),
+                            ..
+                        } => panic!("{reason}"),
                         _ => {}
                     }
                 }

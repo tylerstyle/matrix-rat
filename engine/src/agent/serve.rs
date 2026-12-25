@@ -775,6 +775,7 @@ impl Hub {
             | MatrixEvent::EmoteBytes { .. }
             | MatrixEvent::UploadLimit(_)
             | MatrixEvent::FilesNotSent { .. }
+            | MatrixEvent::FileOfSend { .. }
             | MatrixEvent::FilesSent(_)
             | MatrixEvent::FilesPartlySent { .. }
             | MatrixEvent::TextQueued(_)

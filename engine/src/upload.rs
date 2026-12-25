@@ -170,9 +170,26 @@ fn display_name(path: &Path) -> String {
     }
 }
 
+/// A file's name where the user is told why it was refused: a long one is cut, so that on a
+/// phone the reason after it is seen as well (two lines of 41 columns).
+pub(crate) fn told_name(name: &str) -> String {
+    truncate(name, 30)
+}
+
+/// [`told_name`] of `source`.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn told_name_of(source: &Source) -> String {
+    told_name(&match source {
+        Source::Path(path) => display_name(path),
+        Source::Bytes { name, .. } => bytes_name(name),
+        Source::Picked(file) => bytes_name(file.name()),
+    })
+}
+
 #[cfg(any(not(target_family = "wasm"), test))]
 fn unreadable(name: &str, err: &std::io::Error) -> String {
     use std::io::ErrorKind::{NotFound, PermissionDenied};
+    let name = told_name(name);
     #[expect(clippy::wildcard_enum_match_arm, reason = "foreign std::io::ErrorKind")]
     match err.kind() {
         NotFound => format!("{name} does not exist"),
@@ -212,6 +229,7 @@ pub fn too_large_to_send(name: &str, size: u64) -> Option<String> {
 
 /// Why a file of `size` bytes is refused, if it is. `limit` is the server's, if known.
 pub fn too_large(name: &str, size: u64, limit: Option<u64>) -> Option<String> {
+    let name = told_name(name);
     match limit {
         Some(limit) if size > limit => Some(format!(
             "{name} is too large: {}, the server takes up to {}",
