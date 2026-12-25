@@ -569,7 +569,7 @@ room, or in their details.)
   leaves anyway, without the key. If matrix-rat ends some other way before
   **I've saved it** (killed, or a phone that drops the page), its next start says so
   and offers **Make a new key**, **I have it**, or **Later** (asked again at the next
-  start). Both are in the
+  start; until then this page says that the key may not be saved). Both are in the
   command palette too ("Set up key backup and recovery…", "Reset recovery key…"), greyed
   with the reason where they cannot be done. `e` exports all message keys of this device to a file protected
   by a passphrase, `i` imports such a file (from matrix-rat or Element); drop the file
@@ -840,7 +840,9 @@ There is no command that lists or removes profiles; a profile is its two folders
   `sessionStorage`, its ID), so that a reload opens it again; closing the tab or a logout
   forgets it. A tab that had stopped and loads itself again because its login ended in another
   tab keeps a mark for that moment there, too (`mr.logged_out_elsewhere`, nothing of the
-  account). A profile last used by a newer
+  account). A tab that loaded itself again because the browser had put it to sleep in the
+  middle of its work keeps the times of that there (`mr.load_again`), so that it does not do
+  so again and again. A profile last used by a newer
   matrix-rat (it marks the profile's form in a `format` file beside `session.json`, in
   the browser under `mr.format`) is left alone: nothing of it is opened or changed, the
   login screen offers only **Try again** and names the version to use, and `serve`

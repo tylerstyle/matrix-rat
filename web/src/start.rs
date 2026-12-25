@@ -75,11 +75,23 @@ pub fn start() {
 /// still record the note and release all Web Locks.
 static PANICKED: AtomicBool = AtomicBool::new(false);
 
+/// Whether this page has stopped as it should and says so on its overlay: its session went
+/// to another tab, or the app was closed. Not [`STOPPED`], which a failed start and a trap
+/// set as well: a panic after those is a crash like any other.
+static ENDED_WELL: AtomicBool = AtomicBool::new(false);
+
+/// Called once the overlay says why the page has stopped as it should. A task of the SDK's
+/// can still run then; a panic of it is no crash of a page that had already stopped.
+pub(crate) fn note_ended_well() {
+    ENDED_WELL.store(true, Ordering::SeqCst);
+}
+
 /// A panic ends the module: on wasm32 there is no unwinding, so nothing catches it (not
 /// even the `catch_unwind` around matrix-sdk #5416, `matrix::paging`). The hook says
 /// where it happened, never what (its message can quote the text it failed on), and the
 /// page says that the app stopped and how to start it again. Drafts are in the storage
-/// already.
+/// already. A page that had ended well keeps its overlay's words and records nothing, and one
+/// that was refused a write while it was frozen loads again.
 fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         // Always arm the permanent panic fence so any still-running worker task wakes,
@@ -87,6 +99,8 @@ fn install_panic_hook() {
         // released, and run safe DOM/media/secret teardown before any first-note-wins
         // early return.
         STOPPED.store(true, Ordering::SeqCst);
+        // Asked before anything shuts the gate for good.
+        let refused = dom::db_gate_refused();
         matrix_rat_engine::engine::abandon_browser_on_panic();
         dom::unregister_crash_stop();
         if matrix_rat_engine::engine::has_active_worker() {
@@ -105,18 +119,23 @@ fn install_panic_hook() {
         // Rust panic nor a panic after an earlier JS trap may overwrite `mr.crash_note`,
         // `#overlay-note`, or emit a duplicate panic console line.
         let already_recorded = dom::is_crash_recorded();
-        if !page::should_record_rust_panic(&PANICKED, already_recorded) {
-            return;
-        }
+        let ended_well = ENDED_WELL.load(Ordering::SeqCst);
         let file = info.location().map(std::panic::Location::file);
         let line = info.location().map(std::panic::Location::line);
-        match (file, line) {
-            (Some(file), Some(line)) => dom::log_kind(&format!(
-                "stopped by a panic at {}:{}",
-                page::place(file),
-                line
-            )),
-            _ => dom::log_kind("stopped by a panic"),
+        let report = page::panic_report(&PANICKED, already_recorded, ended_well, refused);
+        if let Some(said) = page::panic_line(report, file, line) {
+            dom::log_kind(&said);
+        }
+        match report {
+            page::PanicReport::Record => {}
+            page::PanicReport::LoadAgain => {
+                if let Some(by_hand) = lock::load_again_or_say(0, lock::reload_by_hand()) {
+                    dom::show_stopped(&by_hand);
+                    service_worker::on_panicked();
+                }
+                return;
+            }
+            page::PanicReport::LeftOver | page::PanicReport::Ignore => return,
         }
         let now = crash::now_utc_secs();
         let demo = page::wants_demo(&dom::search());
