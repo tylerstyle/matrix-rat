@@ -21936,7 +21936,9 @@ const UNGATED = `(() => {
 //   answer  the answer is read, and nothing of it is handled yet but what needs no store;
 //   upload  the answer to its upload of keys is read, which the account has yet to take in.
 // store-race-ungated (or store-race-ungated-<moment>) is the check of this check: with the
-// gate of tab A's page out of the way its older account must be found over B's.
+// gate of tab A's page out of the way its older account must be found over B's. Not at
+// "upload": there nothing was seen to be written after waking without the gate either (the
+// app ends its sync as it freezes), and the count alone is told.
 const RACE_MOMENTS = ["put", "answer", "upload"];
 const raceRuns = ["store-race", "store-race-ungated"].flatMap((part) => {
   for (const name of [part, ...RACE_MOMENTS.map((m) => `${part}-${m}`)]) knownParts.add(name);
@@ -22118,6 +22120,8 @@ if (sessionUrl && raceRuns.length > 0) {
       ok(`${label}: a tab that wakes leaves the other tab's account as it is, and stops`,
         loggedIn && tried >= 5 && over === 0 && late === 0 && noticed === tried,
         `written over in ${over} of ${tried}, written at all in ${late}, stopped in ${noticed}`);
+    } else if (mode === "upload") {
+      ok(`${label}: counted without the gate`, loggedIn && tried >= 5, `written over in ${over} of ${tried}`);
     } else {
       ok(`${label}: without the gate the check sees the older account written over the other tab's`,
         loggedIn && over > 0, `${over} of ${tried}`);
@@ -22215,7 +22219,7 @@ if (sessionUrl && wakeRuns.some((names) => names.length > 0)) {
         const names = typeof stores === "string" ? [stores] : [...stores];
         const what = "write " + kind(this.name) + "(" + names.join("+") + ")";
         note(what);
-        writes.set(tx, { what, requests: [] });
+        writes.set(tx, { what, requests: [], committed: false });
         const ended = () => {
           writes.delete(tx);
           st.last = now();
@@ -22242,6 +22246,14 @@ if (sessionUrl && wakeRuns.some((names) => names.length > 0)) {
         };
       }
     }
+    // The SDK commits by itself: from then on nothing can undo the write, though its requests
+    // still wait for their answers.
+    const commit = IDBTransaction.prototype.commit;
+    IDBTransaction.prototype.commit = function () {
+      const write = writes.get(this);
+      if (write) write.committed = true;
+      return commit.apply(this, arguments);
+    };
     for (const method of ["open", "deleteDatabase"]) {
       const real = IDBFactory.prototype[method];
       IDBFactory.prototype[method] = function (name) {
@@ -22295,8 +22307,8 @@ if (sessionUrl && wakeRuns.some((names) => names.length > 0)) {
       st.froze = now();
       st.woke = st.settled = st.syncsEnded = st.endedLate = st.ranFrozen = st.answersLate = 0;
       st.begun = [];
-      st.open = [...writes.values()].map(({ what, requests }) =>
-        [what, requests.filter((r) => r.readyState === "pending").length]);
+      st.open = [...writes.values()].map(({ what, requests, committed }) =>
+        [what, committed ? 0 : requests.filter((r) => r.readyState === "pending").length]);
       st.syncsOpen = syncs.size;
       for (const sync of [...syncs]) if (sync.end) sync.end();
       // A task of its own: it runs only after the wake, unless the page is not quite asleep.
