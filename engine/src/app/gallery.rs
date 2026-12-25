@@ -1223,7 +1223,7 @@ mod tests {
     fn plays(app: &mut App, id: u64) {
         app.on_matrix(MatrixEvent::VideoFetched {
             id,
-            result: Ok(b"\0\0\0\x18ftypisom\0\0\x02\0".to_vec()),
+            result: Ok(b"\0\0\0\x18ftypisom\0\0\x02\0".to_vec().into()),
         });
         app.on_video(Update {
             id,

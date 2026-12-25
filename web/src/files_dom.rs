@@ -13,8 +13,8 @@ use std::sync::Arc;
 
 use js_sys::Uint8Array;
 use matrix_rat_engine::engine::{
-    BrowserThumbnail, FilePlace, Instant, Picked, PickedFile, Source, probe_small_version_box,
-    sleep_until, small_version_box,
+    BrowserThumbnail, Content, FilePlace, Instant, Picked, PickedFile, Source,
+    let_go_of_held_downloads, probe_small_version_box, sleep_until, small_version_box,
 };
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
@@ -548,24 +548,43 @@ thread_local! {
         RefCell::new(PendingDownloadUrls::default());
 }
 
-/// Revokes every pending download `blob:` URL immediately (called on logout and shell stop).
-pub(crate) fn revoke_pending_downloads() {
+/// Lets go of every downloaded file at once (called on logout and shell stop): those on
+/// their way to a download or the player, and the `blob:` URLs of downloads that began.
+pub(crate) fn let_go_of_downloads() {
+    let_go_of_held_downloads();
     let urls = PENDING_DOWNLOADS.with(|slot| slot.borrow_mut().drain_all());
     for url in urls {
         let _ = Url::revoke_object_url(&url);
     }
 }
 
+/// A `Blob` of `content` with the type `mime`: made of its bytes, or of the one it is held
+/// in, which is not copied for it. `None` if the browser refuses, or a held one was let
+/// go of.
+pub(crate) fn blob_of(content: Content, mime: &str) -> Option<web_sys::Blob> {
+    match content {
+        Content::Bytes(bytes) => blob_from_bytes(&bytes, mime),
+        Content::Held(held) => held.blob(mime),
+    }
+}
+
 /// Triggers a browser download (`OsRequest::Download`) using a `Blob`, an object URL and a
 /// temporary `<a download>` element, revoking the URL after [`files::REVOKE_DELAY`] (or
 /// earlier if more than [`files::MAX_PENDING_DOWNLOAD_URLS`] downloads overlap).
-pub(crate) fn download(name: &str, mime: &str, bytes: &[u8]) {
-    let mime = files::download_mime(mime);
-    let Some(blob) = blob_from_bytes(bytes, mime) else {
-        dom::log_kind("a download could not be started");
-        return;
-    };
-    download_blob(name, &blob);
+pub(crate) fn download(name: &str, mime: &str, content: Content) {
+    start_download(name, blob_of(content, files::download_mime(mime)));
+}
+
+/// As [`download`], a text that is the caller's to wipe.
+pub(crate) fn download_text(name: &str, text: &str) {
+    start_download(name, blob_from_bytes(text.as_bytes(), "text/plain"));
+}
+
+fn start_download(name: &str, blob: Option<web_sys::Blob>) {
+    match blob {
+        Some(blob) => download_blob(name, &blob),
+        None => dom::log_kind("a download could not be started"),
+    }
 }
 
 /// Triggers a browser download from an existing `Blob` without copying its bytes, minting

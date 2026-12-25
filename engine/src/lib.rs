@@ -202,6 +202,11 @@ pub mod engine {
         BIG_FILE, BROWSER_SEND_LIMIT, BrowserThumbnail, LARGE_FILE, Picked, PickedFile, Source,
         VideoMeta, browser_download_limit,
     };
+    // What `OsRequest::Download` and `OsRequest::PlayVideo` bring: bytes, or a file that a
+    // `Blob` of the page holds, which it lets go of when a login ends or the page stops.
+    #[cfg(target_family = "wasm")]
+    pub use crate::files::let_go_of_held_downloads;
+    pub use crate::files::{Content, HeldDownload};
     #[cfg(feature = "bench-pictures")]
     pub use crate::images::bench as bench_pictures;
     pub use crate::images::{

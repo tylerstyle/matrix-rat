@@ -3138,10 +3138,12 @@ impl App {
     ///
     /// The chat that a "New chat" window waits for is another matter than a room that was
     /// asked for before it (an old room's new one, say): that one opens behind the window.
+    /// Listed together, only the chat opens. The other one, opened first and left at once,
+    /// would count as read, and as a room that the user was in.
     pub(super) fn open_pending_room(&mut self) {
         self.follow_room_list();
-        self.open_asked_room();
         self.open_made_chat();
+        self.open_asked_room();
     }
 
     /// The room asked for last, but for the chat of a window that waits.

@@ -1279,7 +1279,7 @@ mod tests {
     /// The room in which the rats' room goes on.
     const NEXT: &str = "!next:example.org";
 
-    /// The room list, where that room is or is not yet, and so is the chat with bob.
+    /// The room list, where that room (unread) is or is not yet, and so is the chat with bob.
     fn lists(app: &mut App, next: bool, bob: bool) {
         let mut rats = room(RATS, "Rats");
         rats.lineage.tombstoned = true;
@@ -1288,6 +1288,8 @@ mod tests {
         if next {
             let mut next = room(NEXT, "Rats again");
             next.lineage.predecessor = Some(RATS.into());
+            next.notifications = 3;
+            next.marked_unread = true;
             rooms.push(next);
         }
         if bob {
@@ -1373,6 +1375,28 @@ mod tests {
                 assert_eq!(app.composer.text(), "hello bob", "{upgrade} {at_once}");
                 assert_eq!(sent(&mut commands), Vec::<String>::new());
             }
+        }
+    }
+
+    /// Listed together, only the chat opens: nobody was in the other room, which stays unread.
+    #[test]
+    fn a_room_that_comes_together_with_the_chat_is_not_opened() {
+        for (upgrade, first) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (mut app, mut commands) = next_room_and_chat(upgrade, first);
+            let _ = sent(&mut commands);
+            lists(&mut app, true, true);
+            assert_eq!(app.open_room_id(), Some(BOB), "{upgrade} {first}");
+            assert_eq!(app.composer.text(), "hello", "{upgrade} {first}");
+            assert_eq!(app.room_history, [RATS], "{upgrade} {first}");
+            let next = app.rooms.iter().find(|room| room.id == NEXT).unwrap();
+            assert!(next.unread == 3 && next.marked_unread, "{upgrade} {first}");
+            let mut asked = Vec::new();
+            while let Ok(command) = commands.try_recv() {
+                if let MatrixCmd::OpenRoom { room_id, .. } = command {
+                    asked.push(room_id);
+                }
+            }
+            assert_eq!(asked, [BOB], "{upgrade} {first}");
         }
     }
 
@@ -1571,6 +1595,9 @@ mod tests {
             }
         };
         let field = |app: &App| app.text_focus().map(|focus| focus.label());
+        // Esc on this form offers the logout, or takes the offer back.
+        let offers_logout =
+            |app: &App| matches!(&app.modal, Some(Modal::Login(form)) if form.logout_offered);
         for begin in typing {
             for on_the_grid in [false, true] {
                 let (mut app, _commands) = connected();
@@ -1595,6 +1622,7 @@ mod tests {
                 assert_eq!(field(&app), first, "Tab and the arrow move nothing on");
                 assert!(matches!(app.modal, Some(Modal::Login(_))));
                 assert!(app.take_os_requests().is_empty(), "nothing is pasted");
+                assert!(!offers_logout(&app), "Esc does nothing either");
                 assert!(!app.should_quit());
                 assert_eq!(app.key_bar_latch().ctrl, LatchState::Off);
                 assert_eq!(app.key_bar_latch().alt, LatchState::Off);
@@ -1603,6 +1631,13 @@ mod tests {
                 tap(&mut app, BarKey::Ctrl, on_the_grid);
                 assert_eq!(app.key_bar_latch().ctrl, LatchState::Latched);
                 tap(&mut app, BarKey::Ctrl, on_the_grid);
+                assert_eq!(app.key_bar_latch().ctrl, LatchState::Off);
+                // (Typed words rest longer than the bar.)
+                app.after_a_pause();
+                tap(&mut app, BarKey::Esc, on_the_grid);
+                assert!(offers_logout(&app), "Esc is one that does something here");
+                tap(&mut app, BarKey::Esc, on_the_grid);
+                assert!(!offers_logout(&app));
                 app.long_press_bar_key(BarKey::Alt);
                 assert_eq!(app.key_bar_latch().alt, LatchState::Locked);
             }
