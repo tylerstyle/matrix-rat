@@ -23059,10 +23059,18 @@ async function raceOnce({ tabA, reader, record, mode, news, user, settle }) {
     if (choice?.button === "Use here") await tabB.clickOverlayButton();
     running = (await tabB.waitFor((t) => isSyncedScreen(t), "the session in tab B", 60000)) && (await afterStart(tabB, user));
     const uploadsBefore = await tabB.eval("window.__race.uploads");
-    await news();
-    for (let n = 0; n < 100 && !uploaded; n++) {
-      await sleep(100);
-      uploaded = (await tabB.eval("window.__race.uploads")) > uploadsBefore;
+    // Tab B has to write its account, which it does when it puts a new one-time key at the
+    // server. The use of one key need not lead there. How many are left comes with the answer
+    // to a sync, and Continuwuity answers a request that waits when a key is used up, but not
+    // one asked just after that: it waits for the next event, up to 30 s. The read receipt of
+    // the message is one, and with a popup over the room there is none. And where more than 50
+    // are left, no new key is wanted. So the next one is used up, until tab B did it.
+    for (let tries = 0; tries < 8 && !uploaded; tries++) {
+      await news();
+      for (let n = 0; n < 20 && !uploaded; n++) {
+        await sleep(100);
+        uploaded = (await tabB.eval("window.__race.uploads")) > uploadsBefore;
+      }
     }
     await sleep(1000);
   } finally {
