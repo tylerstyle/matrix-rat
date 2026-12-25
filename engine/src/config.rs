@@ -4,7 +4,6 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use serde::Deserialize;
 
 #[cfg(not(target_family = "wasm"))]
 use crate::storage::FsStorage;
@@ -22,44 +21,27 @@ pub const TEXT_SIZE_MAX: u8 = 24;
 /// Default browser font size in CSS pixels (`Setting::TextSize`).
 pub const TEXT_SIZE_DEFAULT: u8 = 15;
 
-fn deserialize_text_size<'de, D>(deserializer: D) -> std::result::Result<u8, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = u8::deserialize(deserializer)?;
-    if (TEXT_SIZE_MIN..=TEXT_SIZE_MAX).contains(&value) {
-        Ok(value)
-    } else {
-        Err(serde::de::Error::custom("text_size out of range"))
+fn parse_quick_reactions(item: &toml_edit::Item) -> Option<Vec<String>> {
+    let arr = item.as_array()?;
+    if arr.is_empty() || arr.len() > crate::emoji::MAX_QUICK_REACTIONS {
+        return None;
     }
-}
-
-fn deserialize_quick_reactions<'de, D>(
-    deserializer: D,
-) -> std::result::Result<Option<Vec<String>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let values = Vec::<String>::deserialize(deserializer)?;
-    if values.is_empty() || values.len() > crate::emoji::MAX_QUICK_REACTIONS {
-        return Err(serde::de::Error::custom("quick_reactions out of range"));
-    }
-    let mut seen: Vec<&'static emojis::Emoji> = Vec::with_capacity(values.len());
-    for entry in &values {
-        let Some(emoji) = crate::emoji::resolve_quick_reaction(entry) else {
-            return Err(serde::de::Error::custom("invalid quick_reactions entry"));
-        };
+    let mut values = Vec::with_capacity(arr.len());
+    let mut seen: Vec<&'static emojis::Emoji> = Vec::with_capacity(arr.len());
+    for elem in arr.iter() {
+        let entry = elem.as_str()?;
+        let emoji = crate::emoji::resolve_quick_reaction(entry)?;
         let base = crate::emoji::apply_skin_tone(emoji, crate::emoji::SkinTone::Default);
         if seen.contains(&base) {
-            return Err(serde::de::Error::custom("duplicate quick_reactions entry"));
+            return None;
         }
         seen.push(base);
+        values.push(entry.to_owned());
     }
-    Ok(Some(values))
+    Some(values)
 }
 
-#[derive(Clone, Deserialize)]
-#[serde(default)]
+#[derive(Clone)]
 pub struct Config {
     /// Name of a built-in theme or of a file in `themes/` (without `.toml`).
     pub theme: String,
@@ -128,7 +110,6 @@ pub struct Config {
     pub animated_images: AnimatedImages,
     /// Optional custom quick-reaction list (1..=7 valid Unicode emoji or `:shortcode:`
     /// entries). `None` uses [`crate::emoji::DEFAULT_QUICK_REACTIONS`].
-    #[serde(default, deserialize_with = "deserialize_quick_reactions")]
     pub quick_reactions: Option<Vec<String>>,
     /// What Enter on a phone's own keyboard, and the key bar's `↵`, do in the browser's
     /// message box: "newline" (the default) or "send". The terminal app reads and ignores
@@ -136,7 +117,6 @@ pub struct Config {
     pub phone_enter: PhoneEnter,
     /// Font size in pixels in the browser (10 to 24, default 15). The terminal app reads
     /// and ignores it.
-    #[serde(deserialize_with = "deserialize_text_size")]
     pub text_size: u8,
     /// Whether voice message recording is offered in the browser (off by default, so the
     /// microphone is never requested unless wanted). The terminal app reads and ignores it.
@@ -180,17 +160,11 @@ pub struct Config {
     pub images: ImageMode,
     /// Where the local store passphrase is kept: "auto", "keyring" or "file".
     pub secret_store: crate::matrix::SecretStoreMode,
-    /// Optional key-binding preset (`"default"` or `"vim"`). Validated by `keymap`.
-    pub preset: Option<toml::Value>,
-    /// Key-binding overrides (`[keys]` / `[keys.<context>]`). Validated by `keymap`.
-    pub keys: Option<toml::Value>,
-    /// Order-preserving raw `[keys]` data parsed via `toml_edit` in `Config::parse`.
-    #[serde(skip)]
+    /// Order-preserving raw `[keys]` and `preset` data parsed via `toml_edit` in `Config::parse`.
     pub raw_keys: Option<RawKeyConfig>,
     /// Settings of the file whose value was not understood. They keep their defaults
     /// (but [`REMOVE_PICTURE_METADATA`]); the rest of the file counts. Names only: they are
     /// our own setting names.
-    #[serde(skip)]
     pub ignored: Vec<String>,
 }
 
@@ -256,8 +230,22 @@ impl std::fmt::Debug for Config {
             .field("summary_command", &!self.summary_command.trim().is_empty())
             .field("images", &self.images)
             .field("secret_store", &self.secret_store)
-            .field("preset", &self.preset.is_some())
-            .field("keys", &self.keys.is_some())
+            .field(
+                "preset",
+                &self
+                    .raw_keys
+                    .as_ref()
+                    .is_some_and(|raw| raw.top_preset.is_some()),
+            )
+            .field(
+                "keys",
+                &self.raw_keys.as_ref().is_some_and(|raw| {
+                    raw.keys_preset.is_some()
+                        || !raw.root_entries.is_empty()
+                        || !raw.sections.is_empty()
+                        || !raw.syntax_warnings.is_empty()
+                }),
+            )
             .field("ignored", &self.ignored)
             .finish_non_exhaustive()
     }
@@ -290,8 +278,7 @@ pub struct KeyOverrideEdit<'a> {
     pub keys: Option<&'a [String]>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ImageMode {
     /// Real graphics where the terminal supports them well, coloured blocks elsewhere.
     #[default]
@@ -303,8 +290,7 @@ pub enum ImageMode {
 }
 
 /// Which pictures that move play (the setting "Animated pictures").
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AnimatedImages {
     /// Those on screen.
     #[default]
@@ -344,8 +330,7 @@ impl AnimatedImages {
 }
 
 /// In which rooms the homeserver is asked to preview links.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LinkPreviews {
     /// Never.
     #[default]
@@ -398,8 +383,7 @@ impl LinkPreviews {
 /// What Enter on a phone's own keyboard, and the key bar's `↵`, do in the browser's
 /// message box (the setting "Enter on phones"). A hardware keyboard's Enter always sends,
 /// Shift-Enter always breaks the line.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PhoneEnter {
     /// A line break; only the Send button sends.
     #[default]
@@ -479,8 +463,6 @@ impl Default for Config {
             summary_command: String::new(),
             images: ImageMode::Auto,
             secret_store: crate::matrix::SecretStoreMode::File,
-            preset: None,
-            keys: None,
             raw_keys: None,
             ignored: Vec::new(),
         }
@@ -513,28 +495,202 @@ impl Config {
     /// as on then: whoever wrote it wanted it, and a photo that goes out with its place for
     /// a slip of the pen cannot be taken back.
     pub fn parse(source: &str) -> Result<Config> {
-        let mut table: toml::Table = toml::from_str(source)?;
+        let document: toml_edit::DocumentMut = source.parse()?;
+        let mut config = Config::default();
         let mut ignored = Vec::new();
-        if toml::Value::Table(table.clone())
-            .try_into::<Config>()
-            .is_err()
-        {
-            // Each setting on its own tells which ones are at fault.
-            let names: Vec<String> = table.keys().cloned().collect();
-            for name in names {
-                let Some(value) = table.get(&name) else {
-                    continue;
-                };
-                let mut alone = toml::Table::new();
-                alone.insert(name.clone(), value.clone());
-                if toml::Value::Table(alone).try_into::<Config>().is_err() {
-                    table.remove(&name);
-                    ignored.push(name);
-                }
+        for (name, item) in document.as_table().iter() {
+            let valid = match name {
+                "theme" => item.as_str().map(|s| config.theme = s.to_owned()).is_some(),
+                "theme_dark" => item
+                    .as_str()
+                    .map(|s| config.theme_dark = Some(s.to_owned()))
+                    .is_some(),
+                "theme_light" => item
+                    .as_str()
+                    .map(|s| config.theme_light = Some(s.to_owned()))
+                    .is_some(),
+                "sidebar_width" => item
+                    .as_integer()
+                    .and_then(|v| u16::try_from(v).ok())
+                    .map(|v| config.sidebar_width = v)
+                    .is_some(),
+                "sidebar_hidden" => item.as_bool().map(|v| config.sidebar_hidden = v).is_some(),
+                "mouse" => item.as_bool().map(|v| config.mouse = v).is_some(),
+                "esc_closes_chat" => item.as_bool().map(|v| config.esc_closes_chat = v).is_some(),
+                "rooms_bar" => item.as_bool().map(|v| config.rooms_bar = v).is_some(),
+                "typing_notices" => item.as_bool().map(|v| config.typing_notices = v).is_some(),
+                "read_receipts" => item.as_bool().map(|v| config.read_receipts = v).is_some(),
+                "do_not_disturb" => item.as_bool().map(|v| config.do_not_disturb = v).is_some(),
+                "window_title" => item.as_bool().map(|v| config.window_title = v).is_some(),
+                "read_markers" => item.as_bool().map(|v| config.read_markers = v).is_some(),
+                REMOVE_PICTURE_METADATA => item
+                    .as_bool()
+                    .map(|v| config.remove_picture_metadata = v)
+                    .is_some(),
+                "search_history" => item.as_bool().map(|v| config.search_history = v).is_some(),
+                "notifications" => item
+                    .as_str()
+                    .and_then(|s| match s {
+                        "auto" => Some(crate::notify::NotifyMode::Auto),
+                        "desktop" => Some(crate::notify::NotifyMode::Desktop),
+                        "terminal" => Some(crate::notify::NotifyMode::Terminal),
+                        "off" => Some(crate::notify::NotifyMode::Off),
+                        _ => None,
+                    })
+                    .map(|v| config.notifications = v)
+                    .is_some(),
+                "notification_icon" => item
+                    .as_str()
+                    .and_then(|s| match s {
+                        "color" => Some(crate::notify::AppIcon::Color),
+                        "outline" => Some(crate::notify::AppIcon::Outline),
+                        "generic" => Some(crate::notify::AppIcon::Generic),
+                        _ => None,
+                    })
+                    .map(|v| config.notification_icon = v)
+                    .is_some(),
+                "notification_preview" => item
+                    .as_bool()
+                    .map(|v| config.notification_preview = v)
+                    .is_some(),
+                "notification_click_command" => item
+                    .as_str()
+                    .map(|s| config.notification_click_command = s.to_owned())
+                    .is_some(),
+                "room_previews" => item.as_bool().map(|v| config.room_previews = v).is_some(),
+                "link_previews" => item
+                    .as_str()
+                    .and_then(|s| match s {
+                        "off" => Some(LinkPreviews::Off),
+                        "unencrypted" => Some(LinkPreviews::Unencrypted),
+                        "all" => Some(LinkPreviews::All),
+                        _ => None,
+                    })
+                    .map(|v| config.link_previews = v)
+                    .is_some(),
+                "date_style" => item
+                    .as_str()
+                    .and_then(|s| match s {
+                        "off" => Some(crate::dates::DateStyle::Off),
+                        "day-month" => Some(crate::dates::DateStyle::DayMonth),
+                        "dd.mm.yy" => Some(crate::dates::DateStyle::Dotted),
+                        "iso" => Some(crate::dates::DateStyle::Iso),
+                        "us" => Some(crate::dates::DateStyle::Us),
+                        _ => None,
+                    })
+                    .map(|v| config.date_style = v)
+                    .is_some(),
+                "skin_tone" => item
+                    .as_str()
+                    .and_then(|s| match s {
+                        "default" => Some(crate::emoji::SkinTone::Default),
+                        "light" => Some(crate::emoji::SkinTone::Light),
+                        "medium-light" => Some(crate::emoji::SkinTone::MediumLight),
+                        "medium" => Some(crate::emoji::SkinTone::Medium),
+                        "medium-dark" => Some(crate::emoji::SkinTone::MediumDark),
+                        "dark" => Some(crate::emoji::SkinTone::Dark),
+                        _ => None,
+                    })
+                    .map(|v| config.skin_tone = v)
+                    .is_some(),
+                "big_emoji" => item.as_bool().map(|v| config.big_emoji = v).is_some(),
+                "animated_images" => item
+                    .as_str()
+                    .and_then(|s| match s {
+                        "auto" => Some(AnimatedImages::Auto),
+                        "click" => Some(AnimatedImages::Click),
+                        "off" => Some(AnimatedImages::Off),
+                        _ => None,
+                    })
+                    .map(|v| config.animated_images = v)
+                    .is_some(),
+                "quick_reactions" => parse_quick_reactions(item)
+                    .map(|v| config.quick_reactions = Some(v))
+                    .is_some(),
+                "phone_enter" => item
+                    .as_str()
+                    .and_then(|s| match s {
+                        "newline" => Some(PhoneEnter::Newline),
+                        "send" => Some(PhoneEnter::Send),
+                        _ => None,
+                    })
+                    .map(|v| config.phone_enter = v)
+                    .is_some(),
+                "text_size" => item
+                    .as_integer()
+                    .and_then(|v| u8::try_from(v).ok())
+                    .filter(|v| (TEXT_SIZE_MIN..=TEXT_SIZE_MAX).contains(v))
+                    .map(|v| config.text_size = v)
+                    .is_some(),
+                "record_voice" => item.as_bool().map(|v| config.record_voice = v).is_some(),
+                "push_when_closed" => item
+                    .as_bool()
+                    .map(|v| config.push_when_closed = v)
+                    .is_some(),
+                "download_dir" => item
+                    .as_str()
+                    .map(|s| config.download_dir = s.to_owned())
+                    .is_some(),
+                "audio_player" => item
+                    .as_str()
+                    .map(|s| config.audio_player = s.to_owned())
+                    .is_some(),
+                "audio_speed" => parse_audio_speed(item)
+                    .map(|v| config.audio_speed = v)
+                    .is_some(),
+                "audio_recorder" => item
+                    .as_str()
+                    .map(|s| config.audio_recorder = s.to_owned())
+                    .is_some(),
+                "transcribe_command" => item
+                    .as_str()
+                    .map(|s| config.transcribe_command = s.to_owned())
+                    .is_some(),
+                "transcribe_model" => item
+                    .as_str()
+                    .map(|s| config.transcribe_model = s.to_owned())
+                    .is_some(),
+                "translate_command" => item
+                    .as_str()
+                    .map(|s| config.translate_command = s.to_owned())
+                    .is_some(),
+                "translate_language" => item
+                    .as_str()
+                    .map(|s| config.translate_language = s.to_owned())
+                    .is_some(),
+                "keep_notes" => item.as_bool().map(|v| config.keep_notes = v).is_some(),
+                "summary_command" => item
+                    .as_str()
+                    .map(|s| config.summary_command = s.to_owned())
+                    .is_some(),
+                "images" => item
+                    .as_str()
+                    .and_then(|s| match s {
+                        "auto" => Some(ImageMode::Auto),
+                        "halfblocks" => Some(ImageMode::Halfblocks),
+                        "off" => Some(ImageMode::Off),
+                        _ => None,
+                    })
+                    .map(|v| config.images = v)
+                    .is_some(),
+                "secret_store" => item
+                    .as_str()
+                    .and_then(|s| match s {
+                        "auto" => Some(crate::matrix::SecretStoreMode::Auto),
+                        "keyring" => Some(crate::matrix::SecretStoreMode::Keyring),
+                        "file" => Some(crate::matrix::SecretStoreMode::File),
+                        _ => None,
+                    })
+                    .map(|v| config.secret_store = v)
+                    .is_some(),
+                // `preset`, `[keys]`, and unknown future keys are handled separately or ignored.
+                _ => true,
+            };
+            if !valid {
+                ignored.push(name.to_owned());
             }
         }
-        let mut config: Config = toml::Value::Table(table).try_into()?;
-        let document: toml_edit::DocumentMut = source.parse()?;
+        ignored.sort();
         config.raw_keys = Some(extract_raw_keys(&document));
         if ignored.iter().any(|name| name == REMOVE_PICTURE_METADATA) {
             config.remove_picture_metadata = true;
@@ -574,26 +730,39 @@ impl Config {
         }
     }
 
-    /// Returns order-preserved raw key configuration, falling back to `serde`-decoded values
-    /// if `Config` was constructed directly via `toml::from_str`.
+    /// Returns order-preserved raw key configuration parsed via `toml_edit`.
     pub fn raw_key_config(&self) -> RawKeyConfig {
-        if let Some(raw) = &self.raw_keys {
-            return raw.clone();
-        }
-        raw_from_serde(self.preset.as_ref(), self.keys.as_ref())
+        self.raw_keys.clone().unwrap_or_default()
     }
 }
 
-fn toml_value_type(v: &toml::Value) -> &'static str {
-    match v {
-        toml::Value::String(_) => "string",
-        toml::Value::Integer(_) => "integer",
-        toml::Value::Float(_) => "float",
-        toml::Value::Boolean(_) => "boolean",
-        toml::Value::Datetime(_) => "datetime",
-        toml::Value::Array(_) => "array",
-        toml::Value::Table(_) => "table",
+fn parse_audio_speed(item: &toml_edit::Item) -> Option<crate::audio::PlaybackSpeed> {
+    use crate::audio::PlaybackSpeed;
+    if let Some(s) = item.as_str() {
+        return PlaybackSpeed::parse(s);
     }
+    if let Some(v) = item.as_integer() {
+        return match v {
+            1 => Some(PlaybackSpeed::X1),
+            2 => Some(PlaybackSpeed::X2),
+            _ => None,
+        };
+    }
+    if let Some(v) = item.as_float() {
+        if v == 1.0 {
+            return Some(PlaybackSpeed::X1);
+        }
+        if v == 1.25 {
+            return Some(PlaybackSpeed::X1_25);
+        }
+        if v == 1.5 {
+            return Some(PlaybackSpeed::X1_5);
+        }
+        if v == 2.0 {
+            return Some(PlaybackSpeed::X2);
+        }
+    }
+    None
 }
 
 fn edit_item_type(item: &toml_edit::Item) -> &'static str {
@@ -632,33 +801,6 @@ fn parse_edit_key_value(item: &toml_edit::Item) -> RawKeyValue {
         other => RawKeyValue::Invalid(format!(
             "expected key string or list of strings, got {}",
             edit_item_type(other)
-        )),
-    }
-}
-
-fn parse_serde_key_value(val: &toml::Value) -> RawKeyValue {
-    #[expect(clippy::wildcard_enum_match_arm, reason = "foreign toml::Value")]
-    match val {
-        toml::Value::String(s) => RawKeyValue::Str(s.clone()),
-        toml::Value::Array(arr) => {
-            let items = arr
-                .iter()
-                .map(|elem| {
-                    if let toml::Value::String(s) = elem {
-                        Ok(s.clone())
-                    } else {
-                        Err(format!(
-                            "expected key string, got {}",
-                            toml_value_type(elem)
-                        ))
-                    }
-                })
-                .collect();
-            RawKeyValue::List(items)
-        }
-        other => RawKeyValue::Invalid(format!(
-            "expected key string or list of strings, got {}",
-            toml_value_type(other)
         )),
     }
 }
@@ -704,52 +846,6 @@ fn extract_raw_keys(doc: &toml_edit::DocumentMut) -> RawKeyConfig {
         } else {
             raw.root_entries
                 .push((key.to_owned(), parse_edit_key_value(item)));
-        }
-    }
-    raw
-}
-
-fn raw_from_serde(preset: Option<&toml::Value>, keys: Option<&toml::Value>) -> RawKeyConfig {
-    let mut raw = RawKeyConfig::default();
-    if let Some(val) = preset {
-        raw.top_preset = Some(match val.as_str() {
-            Some(s) => Ok(s.to_owned()),
-            None => Err(format!(
-                "preset: expected string, got {}",
-                toml_value_type(val)
-            )),
-        });
-    }
-    let Some(keys_val) = keys else {
-        return raw;
-    };
-    let Some(table) = keys_val.as_table() else {
-        raw.syntax_warnings.push(format!(
-            "[keys]: expected table, got {}",
-            toml_value_type(keys_val)
-        ));
-        return raw;
-    };
-    for (key, val) in table {
-        if key == "preset" {
-            raw.keys_preset = Some(match val.as_str() {
-                Some(s) => Ok(s.to_owned()),
-                None => Err(format!(
-                    "[keys].preset: expected string, got {}",
-                    toml_value_type(val)
-                )),
-            });
-            continue;
-        }
-        if let Some(sub) = val.as_table() {
-            let mut entries = Vec::new();
-            for (action, item_val) in sub {
-                entries.push((action.to_owned(), parse_serde_key_value(item_val)));
-            }
-            raw.sections.push((key.to_owned(), entries));
-        } else {
-            raw.root_entries
-                .push((key.to_owned(), parse_serde_key_value(val)));
         }
     }
     raw
@@ -1053,7 +1149,7 @@ mod tests {
 
     #[test]
     fn partial_config_keeps_defaults() {
-        let config: Config = toml::from_str("theme = \"terminal\"").unwrap();
+        let config = Config::parse("theme = \"terminal\"").unwrap();
         assert_eq!(config.theme, "terminal");
         assert_eq!(config.audio_player, "auto");
         assert_eq!(config.audio_recorder, "auto");
@@ -1068,23 +1164,25 @@ mod tests {
         assert!(config.mouse);
         assert!(config.read_receipts);
         assert!(config.read_markers);
-        let config: Config = toml::from_str("read_markers = false").unwrap();
+        let config = Config::parse("read_markers = false").unwrap();
         assert!(!config.read_markers);
         // On unless switched off (the user's choice for 1.1).
         assert!(config.search_history);
-        let config: Config = toml::from_str("search_history = false").unwrap();
+        let config = Config::parse("search_history = false").unwrap();
         assert!(!config.search_history);
-        assert!(toml::from_str::<Config>("search_history = \"3 months\"").is_err());
+        let bad_search = Config::parse("search_history = \"3 months\"").unwrap();
+        assert!(bad_search.search_history);
+        assert_eq!(bad_search.ignored, ["search_history"]);
         assert!(config.esc_closes_chat);
-        let config: Config = toml::from_str("esc_closes_chat = false").unwrap();
+        let config = Config::parse("esc_closes_chat = false").unwrap();
         assert!(!config.esc_closes_chat);
         assert!(config.read_receipts);
         assert!(config.window_title);
-        let config: Config = toml::from_str("window_title = false").unwrap();
+        let config = Config::parse("window_title = false").unwrap();
         assert!(!config.window_title);
         assert!(config.esc_closes_chat);
         assert!(config.rooms_bar);
-        let config: Config = toml::from_str("rooms_bar = false").unwrap();
+        let config = Config::parse("rooms_bar = false").unwrap();
         assert!(!config.rooms_bar);
         assert!(config.window_title);
         assert_eq!(config.images, ImageMode::Auto);
@@ -1193,23 +1291,28 @@ mod tests {
             ("halfblocks", ImageMode::Halfblocks),
             ("off", ImageMode::Off),
         ] {
-            let config: Config = toml::from_str(&format!("images = \"{text}\"")).unwrap();
+            let config = Config::parse(&format!("images = \"{text}\"")).unwrap();
             assert_eq!(config.images, mode);
+            assert!(config.ignored.is_empty());
         }
-        assert!(toml::from_str::<Config>("images = \"sixel\"").is_err());
+        let bad = Config::parse("images = \"sixel\"").unwrap();
+        assert_eq!(bad.images, ImageMode::Auto);
+        assert_eq!(bad.ignored, ["images"]);
     }
 
     #[test]
     fn phone_enter_is_a_new_line_unless_asked_for() {
         assert_eq!(Config::default().phone_enter, PhoneEnter::Newline);
         for mode in PhoneEnter::ALL {
-            let config: Config =
-                toml::from_str(&format!("phone_enter = \"{}\"", mode.name())).unwrap();
+            let config = Config::parse(&format!("phone_enter = \"{}\"", mode.name())).unwrap();
             assert_eq!(config.phone_enter, mode);
+            assert!(config.ignored.is_empty());
             assert_eq!(mode.step(1).step(1), mode);
             assert_ne!(mode.step(-1), mode);
         }
-        assert!(toml::from_str::<Config>("phone_enter = \"yes\"").is_err());
+        let bad = Config::parse("phone_enter = \"yes\"").unwrap();
+        assert_eq!(bad.phone_enter, PhoneEnter::Newline);
+        assert_eq!(bad.ignored, ["phone_enter"]);
         // A value that is not understood keeps the default and is named.
         let config = Config::parse("phone_enter = \"maybe\"\nmouse = false").unwrap();
         assert_eq!(config.phone_enter, PhoneEnter::Newline);
@@ -1262,18 +1365,19 @@ mod tests {
     fn link_previews_are_off_unless_asked_for() {
         assert_eq!(Config::default().link_previews, LinkPreviews::Off);
         assert_eq!(
-            toml::from_str::<Config>("theme = \"x\"")
-                .unwrap()
-                .link_previews,
+            Config::parse("theme = \"x\"").unwrap().link_previews,
             LinkPreviews::Off
         );
         for mode in LinkPreviews::ALL {
-            let config: Config =
-                toml::from_str(&format!("link_previews = \"{}\"", mode.name())).unwrap();
+            let config = Config::parse(&format!("link_previews = \"{}\"", mode.name())).unwrap();
             assert_eq!(config.link_previews, mode);
+            assert!(config.ignored.is_empty());
         }
-        assert!(toml::from_str::<Config>("link_previews = \"yes\"").is_err());
-        assert!(toml::from_str::<Config>("link_previews = true").is_err());
+        for bad in ["link_previews = \"yes\"", "link_previews = true"] {
+            let cfg = Config::parse(bad).unwrap();
+            assert_eq!(cfg.link_previews, LinkPreviews::Off, "{bad}");
+            assert_eq!(cfg.ignored, ["link_previews"], "{bad}");
+        }
     }
 
     #[test]
@@ -1515,17 +1619,20 @@ mod tests {
             ("keyring", SecretStoreMode::Keyring),
             ("file", SecretStoreMode::File),
         ] {
-            let config: Config = toml::from_str(&format!("secret_store = \"{text}\"")).unwrap();
+            let config = Config::parse(&format!("secret_store = \"{text}\"")).unwrap();
             assert_eq!(config.secret_store, mode);
+            assert!(config.ignored.is_empty());
         }
-        assert!(toml::from_str::<Config>("secret_store = \"tpm\"").is_err());
+        let bad = Config::parse("secret_store = \"tpm\"").unwrap();
+        assert_eq!(bad.secret_store, SecretStoreMode::File);
+        assert_eq!(bad.ignored, ["secret_store"]);
     }
 
     #[test]
     fn paired_themes_resolve_per_scheme_and_remove_cleanly() {
         use crate::theme::ColorScheme;
 
-        let config: Config = toml::from_str(
+        let config = Config::parse(
             "theme = \"terminal\"\ntheme_dark = \"gruvbox-dark\"\ntheme_light = \"catppuccin-latte\"\n",
         )
         .unwrap();
@@ -1533,7 +1640,7 @@ mod tests {
         assert_eq!(config.theme_for(ColorScheme::Light), "catppuccin-latte");
 
         // Unset or whitespace-only slots fall back to `theme`.
-        let partial: Config = toml::from_str(
+        let partial = Config::parse(
             "theme = \"noctalia\"\ntheme_light = \"solarized-light\"\ntheme_dark = \" \"\n",
         )
         .unwrap();
@@ -1587,5 +1694,139 @@ mod tests {
         assert_eq!(bad.audio_speed, PlaybackSpeed::X1);
         assert!(!bad.mouse);
         assert_eq!(bad.ignored, ["audio_speed"]);
+    }
+
+    #[test]
+    fn all_fields_round_trip_through_toml_edit_parser() {
+        use crate::audio::PlaybackSpeed;
+        use crate::dates::DateStyle;
+        use crate::emoji::SkinTone;
+        use crate::matrix::SecretStoreMode;
+        use crate::notify::{AppIcon, NotifyMode};
+
+        let toml = r#"
+theme = "nord"
+theme_dark = "dracula"
+theme_light = "rat-light"
+sidebar_width = 32
+sidebar_hidden = true
+mouse = false
+esc_closes_chat = false
+rooms_bar = false
+typing_notices = false
+read_receipts = false
+do_not_disturb = true
+window_title = false
+read_markers = false
+remove_picture_metadata = true
+search_history = false
+notifications = "desktop"
+notification_icon = "outline"
+notification_preview = false
+notification_click_command = "raise-win"
+room_previews = false
+link_previews = "all"
+date_style = "iso"
+skin_tone = "medium-dark"
+big_emoji = false
+animated_images = "click"
+quick_reactions = ["👍", ":fire:"]
+phone_enter = "send"
+text_size = 18
+record_voice = true
+push_when_closed = true
+download_dir = "/tmp/dl"
+audio_player = "mpv"
+audio_speed = "1.25x"
+audio_recorder = "pw-record"
+transcribe_command = "whisper"
+transcribe_model = "base.bin"
+translate_command = "trans"
+translate_language = "de"
+keep_notes = true
+summary_command = "sum"
+images = "halfblocks"
+secret_store = "keyring"
+preset = "vim"
+[keys.global]
+help = "f8"
+"#;
+        let cfg = Config::parse(toml).unwrap();
+        assert!(cfg.ignored.is_empty(), "{:?}", cfg.ignored);
+        assert_eq!(cfg.theme, "nord");
+        assert_eq!(cfg.theme_dark.as_deref(), Some("dracula"));
+        assert_eq!(cfg.theme_light.as_deref(), Some("rat-light"));
+        assert_eq!(cfg.sidebar_width, 32);
+        assert!(cfg.sidebar_hidden);
+        assert!(!cfg.mouse);
+        assert!(!cfg.esc_closes_chat);
+        assert!(!cfg.rooms_bar);
+        assert!(!cfg.typing_notices);
+        assert!(!cfg.read_receipts);
+        assert!(cfg.do_not_disturb);
+        assert!(!cfg.window_title);
+        assert!(!cfg.read_markers);
+        assert!(cfg.remove_picture_metadata);
+        assert!(!cfg.search_history);
+        assert_eq!(cfg.notifications, NotifyMode::Desktop);
+        assert_eq!(cfg.notification_icon, AppIcon::Outline);
+        assert!(!cfg.notification_preview);
+        assert_eq!(cfg.notification_click_command, "raise-win");
+        assert!(!cfg.room_previews);
+        assert_eq!(cfg.link_previews, LinkPreviews::All);
+        assert_eq!(cfg.date_style, DateStyle::Iso);
+        assert_eq!(cfg.skin_tone, SkinTone::MediumDark);
+        assert!(!cfg.big_emoji);
+        assert_eq!(cfg.animated_images, AnimatedImages::Click);
+        assert_eq!(
+            cfg.quick_reactions,
+            Some(vec!["👍".to_owned(), ":fire:".to_owned()])
+        );
+        assert_eq!(cfg.phone_enter, PhoneEnter::Send);
+        assert_eq!(cfg.text_size, 18);
+        assert!(cfg.record_voice);
+        assert!(cfg.push_when_closed);
+        assert_eq!(cfg.download_dir, "/tmp/dl");
+        assert_eq!(cfg.audio_player, "mpv");
+        assert_eq!(cfg.audio_speed, PlaybackSpeed::X1_25);
+        assert_eq!(cfg.audio_recorder, "pw-record");
+        assert_eq!(cfg.transcribe_command, "whisper");
+        assert_eq!(cfg.transcribe_model, "base.bin");
+        assert_eq!(cfg.translate_command, "trans");
+        assert_eq!(cfg.translate_language, "de");
+        assert!(cfg.keep_notes);
+        assert_eq!(cfg.summary_command, "sum");
+        assert_eq!(cfg.images, ImageMode::Halfblocks);
+        assert_eq!(cfg.secret_store, SecretStoreMode::Keyring);
+        let raw = cfg.raw_key_config();
+        assert_eq!(raw.top_preset, Some(Ok("vim".to_owned())));
+        assert_eq!(raw.sections.len(), 1);
+        let dbg = format!("{cfg:?}");
+        assert!(
+            dbg.contains("preset: true") && dbg.contains("keys: true"),
+            "{dbg}"
+        );
+
+        // Boundary validation for integers, option strings, and quick_reactions.
+        let bad = Config::parse(
+            "sidebar_width = -1\n\
+             theme_dark = 123\n\
+             quick_reactions = [\"👍\", \"👍🏻\"]\n\
+             remove_picture_metadata = \"yes\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            bad.ignored,
+            [
+                "quick_reactions",
+                "remove_picture_metadata",
+                "sidebar_width",
+                "theme_dark"
+            ]
+        );
+        assert_eq!(bad.sidebar_width, 24);
+        assert_eq!(bad.theme_dark, None);
+        assert_eq!(bad.quick_reactions, None);
+        assert!(bad.remove_picture_metadata);
     }
 }

@@ -285,7 +285,7 @@ fn recognise(err: &(dyn Error + 'static)) -> Option<Why> {
             Why::Word("image")
         });
     }
-    if find::<toml::de::Error>(err).is_some() || find::<toml_edit::TomlError>(err).is_some() {
+    if find::<toml_edit::TomlError>(err).is_some() {
         return Some(Why::Word("invalid TOML"));
     }
     None

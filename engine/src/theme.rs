@@ -7,9 +7,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::str::FromStr;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use ratatui::style::{Color, Modifier, Style};
-use serde::Deserialize;
 
 use crate::storage::{Key, Listing, Storage};
 
@@ -184,41 +183,111 @@ impl std::fmt::Debug for Theme {
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct ThemeFile {
-    name: Option<String>,
-    #[serde(default)]
-    palette: BTreeMap<String, String>,
-    #[serde(default)]
-    ui: BTreeMap<String, StyleDef>,
-    #[serde(default)]
-    users: Users,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct Users {
-    #[serde(default)]
-    colors: Vec<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
 enum StyleDef {
     Fg(String),
     Full {
         fg: Option<String>,
         bg: Option<String>,
-        #[serde(default)]
         bold: bool,
-        #[serde(default)]
         italic: bool,
-        #[serde(default)]
         dim: bool,
-        #[serde(default)]
         underline: bool,
-        #[serde(default)]
         reversed: bool,
     },
+}
+
+struct ThemeFile {
+    name: Option<String>,
+    palette: BTreeMap<String, String>,
+    ui: BTreeMap<String, StyleDef>,
+    user_colors: Vec<String>,
+}
+
+fn parse_theme_file(source: &str) -> Result<ThemeFile> {
+    let doc: toml_edit::DocumentMut = source.parse().context("invalid theme file")?;
+    let name = match doc.get("name") {
+        None => None,
+        Some(item) => {
+            let Some(s) = item.as_str() else {
+                bail!("invalid theme file");
+            };
+            Some(s.to_owned())
+        }
+    };
+    let mut palette = BTreeMap::new();
+    if let Some(item) = doc.get("palette") {
+        let Some(table) = item.as_table_like() else {
+            bail!("invalid theme file");
+        };
+        for (k, v) in table.iter() {
+            let Some(s) = v.as_str() else {
+                bail!("invalid theme file");
+            };
+            palette.insert(k.to_owned(), s.to_owned());
+        }
+    }
+    let mut ui = BTreeMap::new();
+    if let Some(item) = doc.get("ui") {
+        let Some(table) = item.as_table_like() else {
+            bail!("invalid theme file");
+        };
+        for (k, v) in table.iter() {
+            let def = if let Some(s) = v.as_str() {
+                StyleDef::Fg(s.to_owned())
+            } else if let Some(sub) = v.as_table_like() {
+                let opt_str = |field: &str| -> Result<Option<String>> {
+                    match sub.get(field) {
+                        None => Ok(None),
+                        Some(fv) => fv
+                            .as_str()
+                            .map(|s| Some(s.to_owned()))
+                            .ok_or_else(|| anyhow!("invalid theme file")),
+                    }
+                };
+                let opt_bool = |field: &str| -> Result<bool> {
+                    match sub.get(field) {
+                        None => Ok(false),
+                        Some(fv) => fv.as_bool().ok_or_else(|| anyhow!("invalid theme file")),
+                    }
+                };
+                StyleDef::Full {
+                    fg: opt_str("fg")?,
+                    bg: opt_str("bg")?,
+                    bold: opt_bool("bold")?,
+                    italic: opt_bool("italic")?,
+                    dim: opt_bool("dim")?,
+                    underline: opt_bool("underline")?,
+                    reversed: opt_bool("reversed")?,
+                }
+            } else {
+                bail!("invalid theme file");
+            };
+            ui.insert(k.to_owned(), def);
+        }
+    }
+    let mut user_colors = Vec::new();
+    if let Some(item) = doc.get("users") {
+        let Some(table) = item.as_table_like() else {
+            bail!("invalid theme file");
+        };
+        if let Some(colors_item) = table.get("colors") {
+            let Some(arr) = colors_item.as_array() else {
+                bail!("invalid theme file");
+            };
+            for elem in arr.iter() {
+                let Some(s) = elem.as_str() else {
+                    bail!("invalid theme file");
+                };
+                user_colors.push(s.to_owned());
+            }
+        }
+    }
+    Ok(ThemeFile {
+        name,
+        palette,
+        ui,
+        user_colors,
+    })
 }
 
 impl Theme {
@@ -341,7 +410,7 @@ impl Theme {
     }
 
     pub fn parse(source: &str, fallback_name: &str) -> Result<Theme> {
-        let file: ThemeFile = toml::from_str(source).context("invalid theme file")?;
+        let file = parse_theme_file(source)?;
         let mut warnings = Vec::new();
 
         let mut color = |key: &str, default: Color| -> Color {
@@ -476,7 +545,7 @@ impl Theme {
         }
 
         let mut users: Vec<Color> = Vec::new();
-        for value in &file.users.colors {
+        for value in &file.user_colors {
             match lookup(value) {
                 Some(c) => users.push(c),
                 None => warnings.push(format!("users.colors: unknown colour {value:?}")),
@@ -1367,6 +1436,74 @@ hover = "primary"
             assert_eq!(prebuilt.styles, parsed.styles, "{slug}");
             assert_eq!(prebuilt.users, parsed.users, "{slug}");
             assert_eq!(prebuilt.page_colors(), parsed.page_colors(), "{slug}");
+        }
+    }
+
+    #[test]
+    fn parse_supports_subtables_inline_tables_and_rejects_bad_field_types() {
+        let src = r##"
+name = "custom-subtable"
+
+[palette]
+bg = "#101010"
+fg = "#eeeeee"
+primary = "#00aaff"
+
+[ui]
+link = "#ff00aa"
+border = { fg = "primary", dim = true }
+
+[ui.room_active]
+fg = "bg"
+bg = "primary"
+bold = true
+underline = true
+
+[users]
+colors = ["primary", "#112233"]
+"##;
+        let theme = Theme::parse(src, "fallback").unwrap();
+        assert_eq!(theme.name, "custom-subtable");
+        assert!(theme.warnings.is_empty(), "{:?}", theme.warnings);
+        assert_eq!(
+            theme.style(Role::Link).fg,
+            Some(Color::Rgb(0xff, 0x00, 0xaa))
+        );
+        assert_eq!(
+            theme.style(Role::Border),
+            Style::new()
+                .fg(Color::Rgb(0x00, 0xaa, 0xff))
+                .add_modifier(Modifier::DIM)
+        );
+        assert_eq!(
+            theme.style(Role::RoomActive),
+            Style::new()
+                .fg(Color::Rgb(0x10, 0x10, 0x10))
+                .bg(Color::Rgb(0x00, 0xaa, 0xff))
+                .add_modifier(Modifier::BOLD)
+                .add_modifier(Modifier::UNDERLINED)
+        );
+        assert_eq!(
+            theme.users,
+            vec![Color::Rgb(0x00, 0xaa, 0xff), Color::Rgb(0x11, 0x22, 0x33)]
+        );
+
+        // Wrong field types fail without echoing secret user key names.
+        for bad in [
+            "name = 123\n",
+            "palette = \"not-a-table\"\n",
+            "[palette]\nsecret_key = 42\n",
+            "ui = 7\n",
+            "[ui]\nsecret_role = 7\n",
+            "[ui.secret_role]\nbold = \"yes\"\n",
+            "[ui.secret_role]\nfg = 99\n",
+            "users = 3\n",
+            "[users]\ncolors = \"red\"\n",
+            "[users]\ncolors = [123]\n",
+        ] {
+            let err = Theme::parse(bad, "x").unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(!msg.contains("secret"), "{bad:?} leaked key: {msg}");
         }
     }
 }

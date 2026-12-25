@@ -26,10 +26,13 @@ fn main() {
 
     if let Some(root) = repo_root.as_deref() {
         watch_git_head(root);
-        let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap_or_default());
-        if let Err(err) = build_themes::generate(root, &out_dir) {
-            panic!("failed to compile built-in themes: {err}");
-        }
+    }
+    let Some(root) = repo_root.as_deref() else {
+        panic!("CARGO_MANIFEST_DIR has no parent repository root");
+    };
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap_or_default());
+    if let Err(err) = build_themes::generate(root, &out_dir) {
+        panic!("failed to compile built-in themes: {err}");
     }
 
     let commit = resolve_commit(repo_root.as_deref());

@@ -590,15 +590,18 @@ pub(crate) mod tests {
             ("outline", AppIcon::Outline),
             ("generic", AppIcon::Generic),
         ] {
-            let config: crate::config::Config =
-                toml::from_str(&format!("notification_icon = \"{text}\"")).unwrap();
+            let config =
+                crate::config::Config::parse(&format!("notification_icon = \"{text}\"")).unwrap();
             assert_eq!(config.notification_icon, icon);
+            assert!(config.ignored.is_empty());
         }
         assert_eq!(
             crate::config::Config::default().notification_icon,
             AppIcon::Color
         );
-        assert!(toml::from_str::<crate::config::Config>("notification_icon = \"big\"").is_err());
+        let bad = crate::config::Config::parse("notification_icon = \"big\"").unwrap();
+        assert_eq!(bad.notification_icon, AppIcon::Color);
+        assert_eq!(bad.ignored, ["notification_icon"]);
     }
 
     pub(super) fn notice(room: &str, sender: &str, body: &str, highlight: bool) -> Notice {
