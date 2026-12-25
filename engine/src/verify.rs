@@ -237,9 +237,8 @@ pub fn stuck(security: &Security) -> bool {
         && security.recovery != RecoveryStatus::NeedsKey
 }
 
-/// This device is verified, but it did not get the signing keys (matrix-sdk 0.20 can
-/// lose them when this device confirms first, and the other device may never send
-/// them), so it cannot verify others.
+/// This device is verified, but it did not get the signing keys (for example when the
+/// other device went offline or never sends them), so it cannot verify others.
 pub fn keys_missing(security: &Security) -> bool {
     security.identity == Identity::Present
         && security.device == DeviceTrust::Verified
