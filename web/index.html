@@ -50,7 +50,11 @@
     <meta name="apple-mobile-web-app-title" content="matrix-rat" />
     <link data-trunk rel="copy-dir" href="assets/fonts" />
     <link data-trunk rel="copy-dir" href="assets/icons" />
-    <link data-trunk rel="rust" data-wasm-opt="z" />
+    <!-- wasm-opt extra flags: --converge repeats size passes to a fixed point,
+         --reorder-functions-by-name improves brotli/zstd compression across function bodies,
+         and --low-memory-unused relies on LLVM's 1 MiB stack/data offset (>= 1024 B guard,
+         enforced on every built module by web/tools/check_dist.py::wasm_low_memory_layout). -->
+    <link data-trunk rel="rust" data-wasm-opt="z" data-wasm-opt-params="--converge --low-memory-unused --reorder-functions-by-name" />
   </head>
   <body>
     <!-- A thin bar of fixed height above #overlay when the app is stopped or blocked: the

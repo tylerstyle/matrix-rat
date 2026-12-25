@@ -127,6 +127,10 @@ STATIC_FORBIDDEN_PATH_PREFIXES = (
 
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 WASM_MAGIC = b"\x00asm"
+# Binaryen's `--low-memory-unused` folds `(i32.load (i32.add $p K))` for 0 < K < 1024 assuming
+# linear addresses [0, 1024) are never valid stack or static data addresses. LLVM's wasm32
+# layout puts __stack_pointer and active data at 1 MiB; verify both stay >= 1024.
+LOW_MEMORY_GUARD_BYTES = 1024
 BUILD_TIME_RE = re.compile(r"^20\d{2}-\d{2}-\d{2}T\d{2}:\d{2}Z$")
 SHA256_LINE_RE = re.compile(r"^([0-9a-f]{64})  ([^\x00\r\n]+)$")
 SW_BUILD_RE = re.compile(r"^const BUILD = (\".*?\");$", re.M)
@@ -175,6 +179,144 @@ def _read_uleb128(data: bytes, pos: int, end: int) -> tuple[int, int]:
         if (b & 0x80) == 0:
             return val, pos
         shift += 7
+
+
+def _read_sleb128_i32(data: bytes, pos: int, end: int) -> tuple[int, int]:
+    """Reads a signed 32-bit LEB128 integer within `data[pos:end]`."""
+    val = 0
+    shift = 0
+    while True:
+        if pos >= end or shift >= 35:
+            raise ValueError("truncated or oversized signed LEB128")
+        b = data[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        shift += 7
+        if (b & 0x80) == 0:
+            if shift < 32 and (b & 0x40):
+                val |= -(1 << shift)
+            return val, pos
+
+
+def _read_const_i32_expr(data: bytes, pos: int, end: int) -> tuple[int, int]:
+    """Reads a constant `i32.const N; end` Wasm init expression as unsigned u32."""
+    if pos >= end or data[pos] != 0x41:
+        raise ValueError("expected i32.const init expression")
+    val, pos = _read_sleb128_i32(data, pos + 1, end)
+    if pos >= end or data[pos] != 0x0B:
+        raise ValueError("expected end opcode after i32.const")
+    return val & 0xFFFFFFFF, pos + 1
+
+
+def _skip_limits(data: bytes, pos: int, end: int) -> int:
+    if pos >= end:
+        raise ValueError("truncated wasm limits")
+    flags = data[pos]
+    pos += 1
+    _, pos = _read_uleb128(data, pos, end)
+    if flags & 0x01:
+        _, pos = _read_uleb128(data, pos, end)
+    return pos
+
+
+def wasm_low_memory_layout(wasm_bytes: bytes) -> tuple[int, int]:
+    """Verifies the Wasm preconditions for `wasm-opt --low-memory-unused` and returns
+    `(stack_pointer_init, min_active_data_offset)`.
+
+    Requires:
+    - No imported globals (so global 0 is the LLVM `__stack_pointer`).
+    - Global 0 is a mutable `i32` initialized to a constant `i32.const` address.
+    - At least one active data segment exists for memory 0, and every active data segment
+      uses a constant `i32.const` offset.
+    Raises `ValueError` on malformed framing or violated structural preconditions.
+    """
+    if len(wasm_bytes) < 8 or not wasm_bytes.startswith(WASM_MAGIC):
+        raise ValueError("invalid wasm header")
+    pos = 8
+    total = len(wasm_bytes)
+    stack_pointer: int | None = None
+    min_active_offset: int | None = None
+
+    while pos < total:
+        sec_id = wasm_bytes[pos]
+        pos += 1
+        sec_len, pos = _read_uleb128(wasm_bytes, pos, total)
+        sec_end = pos + sec_len
+        if sec_end > total:
+            raise ValueError("truncated wasm section")
+
+        if sec_id == 2:
+            # Import section: ensure no imported globals shift index 0.
+            count, ipos = _read_uleb128(wasm_bytes, pos, sec_end)
+            for _ in range(count):
+                mod_len, ipos = _read_uleb128(wasm_bytes, ipos, sec_end)
+                ipos += mod_len
+                name_len, ipos = _read_uleb128(wasm_bytes, ipos, sec_end)
+                ipos += name_len
+                if ipos >= sec_end:
+                    raise ValueError("truncated wasm import entry")
+                kind = wasm_bytes[ipos]
+                ipos += 1
+                if kind == 0x00:  # func
+                    _, ipos = _read_uleb128(wasm_bytes, ipos, sec_end)
+                elif kind == 0x01:  # table
+                    ipos = _skip_limits(wasm_bytes, ipos + 1, sec_end)
+                elif kind == 0x02:  # mem
+                    ipos = _skip_limits(wasm_bytes, ipos, sec_end)
+                elif kind == 0x03:  # global
+                    raise ValueError("imported global shifts stack pointer index")
+                elif kind == 0x04:  # tag
+                    _, ipos = _read_uleb128(wasm_bytes, ipos + 1, sec_end)
+                else:
+                    raise ValueError(f"unknown wasm import kind {kind}")
+            if ipos > sec_end:
+                raise ValueError("truncated wasm import section")
+
+        elif sec_id == 6:
+            # Global section: global 0 must be mutable i32 (`__stack_pointer`).
+            count, gpos = _read_uleb128(wasm_bytes, pos, sec_end)
+            if count < 1 or gpos + 2 > sec_end:
+                raise ValueError("global section has no stack pointer")
+            valtype = wasm_bytes[gpos]
+            mutability = wasm_bytes[gpos + 1]
+            if valtype != 0x7F or mutability != 0x01:
+                raise ValueError("global 0 is not a mutable i32 stack pointer")
+            stack_pointer, _ = _read_const_i32_expr(wasm_bytes, gpos + 2, sec_end)
+
+        elif sec_id == 11:
+            # Data section: every active segment for memory 0 must start >= 1024.
+            count, dpos = _read_uleb128(wasm_bytes, pos, sec_end)
+            for _ in range(count):
+                flags, dpos = _read_uleb128(wasm_bytes, dpos, sec_end)
+                if flags == 0:
+                    offset, dpos = _read_const_i32_expr(wasm_bytes, dpos, sec_end)
+                    if min_active_offset is None or offset < min_active_offset:
+                        min_active_offset = offset
+                    seg_len, dpos = _read_uleb128(wasm_bytes, dpos, sec_end)
+                    dpos += seg_len
+                elif flags == 1:
+                    # Passive segment (no linear memory offset).
+                    seg_len, dpos = _read_uleb128(wasm_bytes, dpos, sec_end)
+                    dpos += seg_len
+                elif flags == 2:
+                    memidx, dpos = _read_uleb128(wasm_bytes, dpos, sec_end)
+                    offset, dpos = _read_const_i32_expr(wasm_bytes, dpos, sec_end)
+                    if memidx == 0 and (min_active_offset is None or offset < min_active_offset):
+                        min_active_offset = offset
+                    seg_len, dpos = _read_uleb128(wasm_bytes, dpos, sec_end)
+                    dpos += seg_len
+                else:
+                    raise ValueError(f"unsupported wasm data segment flags {flags}")
+                if dpos > sec_end:
+                    raise ValueError("truncated wasm data segment")
+
+        pos = sec_end
+
+    if stack_pointer is None:
+        raise ValueError("missing wasm global section")
+    if min_active_offset is None:
+        raise ValueError("missing active wasm data segment")
+    return stack_pointer, min_active_offset
 
 
 def wasm_target_features(wasm_bytes: bytes) -> set[str]:
@@ -706,6 +848,19 @@ def check_dist(
                 if "simd128" not in features:
                     errors.append(
                         f"wasm target_features section is missing simd128: {wasm_rel}"
+                    )
+            try:
+                stack_ptr, min_data_offset = wasm_low_memory_layout(wasm_bytes)
+            except ValueError as exc:
+                errors.append(f"wasm low-memory layout invalid ({exc}): {wasm_rel}")
+            else:
+                if stack_ptr < LOW_MEMORY_GUARD_BYTES:
+                    errors.append(
+                        f"wasm stack pointer starts in low memory ({stack_ptr} < {LOW_MEMORY_GUARD_BYTES}): {wasm_rel}"
+                    )
+                if min_data_offset < LOW_MEMORY_GUARD_BYTES:
+                    errors.append(
+                        f"wasm active data segment starts in low memory ({min_data_offset} < {LOW_MEMORY_GUARD_BYTES}): {wasm_rel}"
                     )
         wasm_mib = len(wasm_bytes) / (1024 * 1024)
         if len(wasm_bytes) < int(min_wasm_kib * 1024):

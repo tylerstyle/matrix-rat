@@ -43,19 +43,50 @@ def _uleb128(n: int) -> bytes:
             return bytes(out)
 
 
+def _sleb128_i32(n: int) -> bytes:
+    out = bytearray()
+    while True:
+        byte = n & 0x7F
+        n >>= 7
+        if (n == 0 and (byte & 0x40) == 0) or (n == -1 and (byte & 0x40) != 0):
+            out.append(byte)
+            return bytes(out)
+        out.append(byte | 0x80)
+
+
+def _wasm_section(sec_id: int, body: bytes) -> bytes:
+    return bytes([sec_id]) + _uleb128(len(body)) + body
+
+
 def _wasm_custom_section(name: bytes, payload: bytes) -> bytes:
     body = _uleb128(len(name)) + name + payload
-    return b"\x00" + _uleb128(len(body)) + body
+    return _wasm_section(0, body)
 
 
 def make_wasm(
     *,
     features: tuple[tuple[str, str], ...] = (("+", "simd128"),),
     payload: bytes = b"\x00" * (120 * 1024),
+    stack_pointer: int | None = 1_048_576,
+    data_offsets: tuple[int, ...] | None = (1_048_576,),
+    imported_global: bool = False,
 ) -> bytes:
-    """Builds a minimal valid Wasm module with a `data` custom section and optional
-    `target_features` custom section."""
+    """Builds a minimal valid Wasm module with standard sections for `check_dist` tests."""
     out = bytearray(check_dist.WASM_MAGIC + b"\x01\x00\x00\x00")
+    if imported_global:
+        # Import section (id 2): 1 imported global `env.g` (i32 const)
+        imp = _uleb128(1) + b"\x03env\x01g\x03\x7f\x00"
+        out += _wasm_section(2, imp)
+    if stack_pointer is not None:
+        # Global section (id 6): global 0 = mutable i32 (`__stack_pointer`)
+        glob = _uleb128(1) + b"\x7f\x01\x41" + _sleb128_i32(stack_pointer) + b"\x0b"
+        out += _wasm_section(6, glob)
+    if data_offsets is not None:
+        # Data section (id 11): active segments (flags=0) at each offset
+        seg = bytearray(_uleb128(len(data_offsets)))
+        for off in data_offsets:
+            seg += _uleb128(0) + b"\x41" + _sleb128_i32(off) + b"\x0b" + _uleb128(1) + b"\x01"
+        out += _wasm_section(11, bytes(seg))
     if payload:
         out += _wasm_custom_section(b"pad", payload)
     if features:
@@ -2994,6 +3025,43 @@ async function runLoaderCatch(err) {
                     self.assertTrue(
                         any("missing simd128" in e for e in errors),
                         msg="\n".join(errors),
+                    )
+
+    def test_check_dist_enforces_low_memory_unused_invariants(self) -> None:
+        cases = [
+            ("default_1mib", make_wasm(), True, ""),
+            ("exact_1024_boundary", make_wasm(stack_pointer=1024, data_offsets=(1024, 2048)), True, ""),
+            ("stack_below_1024", make_wasm(stack_pointer=1023), False, "stack pointer starts in low memory"),
+            ("stack_zero", make_wasm(stack_pointer=0), False, "stack pointer starts in low memory"),
+            ("data_below_1024", make_wasm(data_offsets=(2048, 1023)), False, "active data segment starts in low memory"),
+            ("missing_globals", make_wasm(stack_pointer=None), False, "missing wasm global section"),
+            ("missing_data", make_wasm(data_offsets=None), False, "missing active wasm data segment"),
+            ("empty_data", make_wasm(data_offsets=()), False, "missing active wasm data segment"),
+            ("imported_global", make_wasm(imported_global=True), False, "imported global shifts stack pointer"),
+        ]
+        for label, wasm_bytes, expect_ok, expected_err in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as td:
+                root = Path(td) / "repo"
+                stage = Path(td) / "dist"
+                make_fake_repo(root)
+                make_staged_site(stage)
+                wasm_file = stage / "matrix-rat-web-12345678_bg.wasm"
+                wasm_file.write_bytes(wasm_bytes)
+                html_file = stage / "index.html"
+                html_file.write_text(
+                    html_file.read_text(encoding="utf-8").replace(
+                        post_build.sri(VALID_WASM), post_build.sri(wasm_bytes)
+                    ),
+                    encoding="utf-8",
+                )
+                post_build.run_post_build(stage, root, fake_build_env(root))
+                check_dist.write_sums(stage)
+                ok, errors, _ = check_dist.check_dist(stage, require_sums=True)
+                self.assertEqual(ok, expect_ok, msg="\n".join(errors))
+                if not expect_ok:
+                    self.assertTrue(
+                        any(expected_err in e for e in errors),
+                        msg=f"expected {expected_err!r} in {errors}",
                     )
 
     def test_lazy_syntaxes_excluded_from_sw_files_and_verified_on_demand(self) -> None:
