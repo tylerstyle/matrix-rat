@@ -193,7 +193,8 @@ pub struct OfflineDrafts {
     file_due: Option<String>,
     /// While that is so: what the store held for the conversations the user was shown its
     /// draft of. A text of the file that is in there was stored by an earlier run, which
-    /// ended before it could remove the file.
+    /// ended before it could remove the file. Empty where only this run is known to have
+    /// written.
     first_told: HashMap<Scope, String>,
     /// The app was quit without a session, and the file is written: what an earlier one
     /// still says of its store changes nothing in it.
@@ -263,6 +264,16 @@ impl OfflineDrafts {
         if self.file_due.as_deref() != Some(user_id) {
             self.first_told.clear();
             self.file_due = Some(user_id.to_owned());
+        }
+    }
+
+    /// The session ends, and this run has written the drafts of `scopes`: what the next one
+    /// tells of them is no draft from before, unless this one was told that already.
+    fn written_before_the_file<'a>(&mut self, scopes: impl Iterator<Item = &'a Scope>) {
+        if self.file_due.is_some() {
+            for scope in scopes {
+                self.first_told.entry(scope.clone()).or_default();
+            }
         }
     }
 
@@ -955,18 +966,21 @@ impl App {
             if let Some(scope) = scope {
                 // (One in the store may be on its way: `on_stored_draft`.)
                 if !draft.trim().is_empty() {
-                    let stored = self.drafts.unseen.as_ref();
-                    let stored = stored.filter(|it| draft.starts_with(&it.text));
+                    // (Taken first: what is begun may start with the same words.)
+                    let before = self.drafts.unseen.take();
+                    let before =
+                        before.filter(|it| it.scope == scope && draft.starts_with(&it.text));
                     let as_stored = self.drafts.stored.get(&scope) == Some(&draft)
                         && !self.drafts.sent_by_us.contains_key(&scope);
-                    let stored = match stored {
-                        Some(unseen) => unseen.stored,
-                        None if as_stored => draft.len(),
-                        None => 0,
+                    let (stored, reply) = match before {
+                        Some(unseen) => (unseen.stored, unseen.reply),
+                        None if as_stored => (draft.len(), false),
+                        None => (0, false),
                     };
                     self.merge_saved_draft(&scope, &draft, true);
                     if let Some(unseen) = &mut self.drafts.unseen {
-                        unseen.reply |= matches!(self.compose_mode, ComposeMode::Reply(_));
+                        let replies = matches!(self.compose_mode, ComposeMode::Reply(_));
+                        unseen.reply = reply || replies;
                         unseen.stored = stored;
                     }
                 }
@@ -1857,6 +1871,8 @@ impl App {
         if owner.is_none() {
             return;
         }
+        self.offline_drafts
+            .written_before_the_file(self.drafts.sent_by_us.keys());
         for (scope, sent_at) in std::mem::take(&mut self.drafts.sent_by_us) {
             if let Some(text) = self.drafts.stored.remove(&scope) {
                 if !keep_empty && text.is_empty() {
@@ -1902,6 +1918,8 @@ impl App {
             let text = self.draft_text(&scope);
             let same_as_stored = match self.drafts.stored.get(&scope) {
                 Some(stored) => *stored == text,
+                // Refused: it holds something else.
+                None if self.drafts.unsaved.contains_key(&scope) => false,
                 None if !self.drafts.told.contains(&scope) => text.is_empty(),
                 None => text.is_empty() && !self.drafts.touched,
             };
@@ -2127,7 +2145,9 @@ impl App {
         // Written on right behind it, it is the user's. (What else is unseen below it stays.)
         let len = std::mem::take(&mut unseen.stored);
         let below = &text[len..];
-        if len == 0 || !(below.is_empty() || below.starts_with("\n\n")) {
+        // (Nor does a command below it become one that stands alone.)
+        if len == 0 || !(below.is_empty() || below.starts_with("\n\n")) || starts_with_slash(below)
+        {
             return String::new();
         }
         let older = text[..len].to_owned();

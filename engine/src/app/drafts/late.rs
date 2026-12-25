@@ -1471,6 +1471,19 @@ fn a_text_holds_the_drafts_it_was_put_together_from() {
         assert!(!holds(all, other), "{other}");
     }
     assert!(holds("", ""));
+    // Blanks at the ends of a part stay in the whole, and make no difference.
+    for (upper, lower) in [
+        ("a word ", "mine"),
+        ("mine", " a word"),
+        ("mine", "a word \n"),
+    ] {
+        let all = above(upper, lower);
+        assert!(holds(&all, upper) && holds(&all, lower), "{all:?}");
+        assert!(holds(&all, "a word"), "{all:?}");
+        assert!(!holds(&all, "word"), "{all:?}");
+    }
+    // Nothing is no part of anything, whatever empty lines there are.
+    assert!(!holds("a\n\n\n\nb", ""));
 }
 
 /// `text` is written in the "New chat" window, and the conversation this is about opens with
@@ -1696,4 +1709,481 @@ fn a_page_that_loads_again_loses_neither_the_stored_draft_nor_what_is_written() 
     run.work();
     assert_eq!((run.composer(), run.held()), (OLD, OLD));
     assert!(run.app.drafts_stored());
+}
+
+/// Written before the drafts file was read, and the session has to be confirmed again
+/// meanwhile: what the login brings back is the user's own, not a copy of the store. It stays
+/// below the text of the file.
+#[test]
+fn what_was_written_before_the_drafts_file_came_outlives_a_new_login() {
+    let both = "from yesterday\n\nwritten today";
+    let mut run = Run::new(false);
+    run.store.held.clear();
+    run.answer();
+    run.type_text("written today");
+    run.soft_logout();
+    assert_eq!(run.composer(), "written today");
+    run.read_file("from yesterday", false);
+    run.pause();
+    assert_eq!(run.composer(), both);
+    assert_eq!(run.held(), both);
+    assert_eq!(run.after_a_restart(), both);
+
+    // Stored long before that, so that only the store knows it.
+    for told in [false, true] {
+        let mut run = Run::new(false);
+        run.store.held.clear();
+        if told {
+            run.answer();
+        }
+        run.type_text("written today");
+        run.pause();
+        run.app
+            .age_sent_draft_for_test("!a:x", Duration::from_secs(60));
+        run.soft_logout();
+        run.answer();
+        run.read_file("from yesterday", false);
+        run.pause();
+        assert_eq!(run.composer(), both, "told: {told}");
+        assert_eq!(run.after_a_restart(), both, "told: {told}");
+    }
+}
+
+/// A change of the drafts file was due, and the app is quit before it began: what the quit
+/// writes is what the file holds from then on. Nor does another account's end change it.
+#[test]
+fn a_change_of_the_drafts_file_that_was_due_does_not_undo_what_a_quit_wrote() {
+    let mut run = Run::new(false);
+    run.read_file(KEPT, false);
+    run.work();
+    run.crash();
+    run.app.after_a_pause();
+    run.type_text(" and more");
+    let kept = run.quit_file().expect("the store has only a part");
+    assert_eq!(kept.text, format!("{KEPT} and more"));
+    assert!(run.app.take_pending_drafts_left().is_none());
+
+    for refused in [false, true] {
+        let mut run = Run::new(false);
+        run.store.full = refused;
+        run.read_file(KEPT, false);
+        run.work();
+        run.app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+        run.app.modal = None;
+        let bob = "@bob:x".to_owned();
+        run.app.on_matrix(MatrixEvent::LoggedIn { user_id: bob });
+        run.app.on_matrix(MatrixEvent::Rooms(vec![listed("!a:x")]));
+        run.app.perform(Action::OpenRoom(0));
+        run.app.perform(Action::Focus(Pane::Composer));
+        run.app.after_a_pause();
+        run.crash();
+        run.type_text("bob's");
+        let file = run.app.take_unsaved_drafts_for_quit().expect("bob's");
+        assert_eq!(file.owner, "@bob:x");
+        assert_eq!(file.drafts.len(), 1);
+        assert!(file.drafts[0].text.ends_with("bob's"));
+        // (The worker of before says its last.)
+        run.app.on_matrix(MatrixEvent::DraftSaved {
+            room_id: "!a:x".to_owned(),
+            thread: None,
+        });
+        assert!(run.app.take_pending_drafts_left().is_none(), "{refused}");
+    }
+}
+
+/// Nothing is written down for a thread whose room is not listed, or that has no draft.
+#[test]
+fn a_thread_without_a_draft_gets_no_empty_one_from_the_drafts_file() {
+    let mut run = Run::new(false);
+    let nowhere = ("!nowhere:x".to_owned(), Some("$e0".to_owned()));
+    assert!(run.app.waiting_text(&nowhere).is_none());
+    let thread = ("!b:x".to_owned(), Some("$e0".to_owned()));
+    assert_eq!(run.app.take_untouched(&nowhere, false), "");
+    assert_eq!(run.app.take_untouched(&thread, false), "");
+    assert!(run.app.threads.drafts.is_empty());
+}
+
+/// An answer to a message is half written, a message begun for this chat is below it, and the
+/// text of the drafts file comes above both: the answer is one still, and does not go out as
+/// a message, nor does what was begun go in its place.
+#[test]
+fn a_half_written_reply_stays_one_below_the_text_of_the_drafts_file() {
+    let mut run = Run::new(false);
+    run.store.held.clear();
+    run.answer();
+    run.app.timeline.selected = Some(0);
+    run.app.perform(Action::Reply);
+    run.type_text("I think");
+    begun_for_the_chat(&mut run, "hello ann");
+    run.read_file("from the file", false);
+    let all = "from the file\n\nI think\n\nhello ann";
+    assert_eq!(run.composer(), all);
+    run.key(KeyCode::Enter);
+    run.work();
+    assert_eq!(run.sent, Vec::<String>::new());
+    assert_eq!(run.composer(), all);
+    assert_eq!(run.toast(), Some("Press Enter again to send the reply"));
+}
+
+/// The store refuses a draft (a full disk) of a conversation that is not open any more: it is
+/// there after a new login, in the file of a quit, and also where the refusal comes only as
+/// the app closes.
+#[test]
+fn a_draft_the_store_has_refused_is_kept_for_the_next_session() {
+    let written = format!("{OLD}!");
+    let refused = |heard: bool| {
+        let mut run = Run::new(false);
+        run.answer();
+        run.pause();
+        run.type_text("!");
+        run.store.full = true;
+        run.app.perform(Action::OpenRoom(1));
+        if heard {
+            run.work();
+        }
+        run
+    };
+    let mut run = refused(true);
+    run.app
+        .age_sent_draft_for_test("!a:x", Duration::from_secs(60));
+    run.store.full = false;
+    run.soft_logout();
+    assert_eq!(run.held(), written);
+
+    // Refused in the open conversation, and there is nothing left of it: the store still
+    // holds what the user has deleted.
+    let mut run = Run::new(false);
+    run.answer();
+    run.pause();
+    run.store.full = true;
+    run.key(KeyCode::Left);
+    run.clear();
+    run.pause();
+    run.store.full = false;
+    run.soft_logout();
+    assert_eq!(run.held(), "");
+
+    let mut run = refused(true);
+    let kept = run.quit_file().expect("the store does not have it");
+    assert_eq!((kept.text, kept.below_stored), (written.clone(), false));
+
+    let mut run = refused(false);
+    assert!(run.quit_file().is_none(), "it is on its way to the store");
+    run.app.shut_down_worker();
+    run.work();
+    let file = run.app.take_pending_drafts_at_close().expect("refused");
+    assert_eq!(file.drafts.len(), 1);
+    assert_eq!(file.drafts[0].text, written);
+}
+
+/// The drafts file was read while there was no worker, and the app is quit right after that
+/// is back, with a store that takes nothing: both what was in the file and what was written
+/// are in it afterwards.
+#[test]
+fn a_quit_right_after_the_worker_is_back_loses_nothing_of_the_drafts_file() {
+    let mut run = Run::new(false);
+    run.answer();
+    run.pause();
+    run.crash();
+    let draft = || PendingDraft {
+        room_id: "!b:x".to_owned(),
+        thread: None,
+        text: "from the file".to_owned(),
+        below_stored: false,
+    };
+    let merged = run.app.restore_and_flush_pending_drafts(ME, vec![draft()]);
+    assert!(!merged, "there is no worker");
+    run.type_text("!");
+    run.store.full = true;
+    run.worker_is_back();
+    let mut texts = Vec::new();
+    let mut now = |file: Option<super::PendingDraftsFile>| {
+        if let Some(file) = file {
+            texts = file.drafts.into_iter().map(|draft| draft.text).collect();
+        }
+    };
+    // (As `PendingDraftsIo::finish_at_quit` does.)
+    if run.app.pending_drafts_to_read_before_quit().is_some() {
+        run.app.keep_unmerged_pending_drafts(ME, vec![draft()]);
+    }
+    now(run.app.take_unsaved_drafts_for_quit());
+    run.app.shut_down_worker();
+    run.work();
+    now(run.app.take_pending_drafts_at_close());
+    texts.sort();
+    assert_eq!(texts, ["from the file".to_owned(), format!("{OLD}!")]);
+}
+
+/// Typed without a connection and deleted again: the draft of before is left, with nothing
+/// kept of what was typed.
+#[test]
+fn a_draft_written_on_and_put_right_without_a_connection_is_as_before() {
+    let mut run = Run::new(false);
+    run.answer();
+    run.pause();
+    run.crash();
+    run.type_text("x");
+    run.app.save_idle_draft(Duration::ZERO);
+    run.key(KeyCode::Backspace);
+    run.app.save_idle_draft(Duration::ZERO);
+    run.worker_is_back();
+    assert_eq!(run.held(), OLD);
+    assert_eq!(run.after_a_restart(), OLD);
+}
+
+/// After a new login a room is listed later than others, and the worker goes once more before
+/// that: what was written there waits for it.
+#[test]
+fn a_draft_waits_for_its_room_though_other_rooms_are_listed() {
+    let mut run = Run::new(false);
+    run.scope.0 = "!b:x".to_owned();
+    run.app.perform(Action::OpenRoom(1));
+    run.answer();
+    run.pause();
+    run.type_text("mine");
+    run.must_log_in_again();
+    run.store.full = true;
+    let user_id = ME.to_owned();
+    run.app.on_matrix(MatrixEvent::LoggedIn { user_id });
+    run.app.on_matrix(MatrixEvent::Rooms(vec![listed("!a:x")]));
+    run.work();
+    run.crash();
+    run.worker_is_back();
+    run.app
+        .on_matrix(MatrixEvent::Rooms(vec![listed("!a:x"), listed("!b:x")]));
+    run.app.perform(Action::OpenRoom(1));
+    assert_eq!(run.composer(), "mine");
+}
+
+/// A draft comes from the store behind a command, or for a conversation that was left with
+/// one: opened again, that shows the command, and an Enter pressed as the draft comes back
+/// does not send it.
+#[test]
+fn a_draft_behind_a_command_is_not_seen_by_opening_its_conversation() {
+    for left_first in [false, true] {
+        let mut run = Run::new(false);
+        run.type_text("/poll Lunch?");
+        if !left_first {
+            run.answer();
+        }
+        run.app.perform(Action::OpenRoom(1));
+        run.pause();
+        if left_first {
+            run.answer();
+        }
+        run.app.perform(Action::OpenRoom(0));
+        run.app.perform(Action::Focus(Pane::Composer));
+        run.app.after_a_pause();
+        assert_eq!(run.composer(), "/poll Lunch?");
+        run.key(KeyCode::Enter);
+        run.app.modal = None;
+        assert_eq!(run.composer(), OLD, "left first: {left_first}");
+        run.key(KeyCode::Enter);
+        run.work();
+        assert_eq!(run.sent, Vec::<String>::new(), "left first: {left_first}");
+        run.pause();
+        run.key(KeyCode::Enter);
+        run.work();
+        assert_eq!(run.sent, [OLD], "left first: {left_first}");
+    }
+}
+
+/// A draft was put aside for a command, and the conversation left with that. The stored one,
+/// or that of the drafts file, comes above what is aside.
+#[test]
+fn a_draft_for_a_conversation_left_with_a_command_goes_above_what_is_aside_there() {
+    for of_the_file in [false, true] {
+        for command in ["/poll ", "/upload "] {
+            let mut run = Run::new(false);
+            if of_the_file {
+                run.store.held.clear();
+                run.answer();
+            }
+            run.type_text("mine");
+            run.app.stash_draft_for_command(command);
+            run.type_text("x");
+            run.app.perform(Action::OpenRoom(1));
+            run.pause();
+            match of_the_file {
+                true => run.read_file(OLD, false),
+                false => run.answer(),
+            }
+            run.app.perform(Action::OpenRoom(0));
+            run.app.perform(Action::Focus(Pane::Composer));
+            run.app.after_a_pause();
+            assert_eq!(run.composer(), format!("{command}x"));
+            run.key(KeyCode::Esc);
+            let said = format!("{command}, of the file: {of_the_file}");
+            assert_eq!(run.composer(), format!("{OLD}\n\nmine"), "{said}");
+        }
+    }
+}
+
+/// A message could not be sent, and comes back above a stored draft that has just come: that
+/// was not seen yet, and an Enter pressed as it comes sends neither.
+#[test]
+fn a_message_that_comes_back_above_an_unseen_draft_is_not_sent_with_it() {
+    let mut run = Run::new(false);
+    run.type_text("hello");
+    run.key(KeyCode::Enter);
+    let mut sent = None;
+    while let Ok(command) = run.commands.try_recv() {
+        if let MatrixCmd::Send { send, .. } = command {
+            sent = Some(send);
+        }
+    }
+    let send = sent.expect("it is on its way");
+    run.answer();
+    assert_eq!(run.composer(), OLD);
+    run.app.on_matrix(MatrixEvent::TextNotSent {
+        send,
+        reason: "no".to_owned(),
+    });
+    let both = format!("hello\n\n{OLD}");
+    assert_eq!(run.composer(), both);
+    run.key(KeyCode::Enter);
+    run.work();
+    assert_eq!(run.sent, Vec::<String>::new());
+    assert_eq!(run.composer(), both);
+    run.pause();
+    run.key(KeyCode::Enter);
+    run.work();
+    assert_eq!(run.sent, [both]);
+}
+
+/// The chat opens with what was begun while a command is written there, for which a draft is
+/// aside: all of it is there, the message goes alone, and the rest stays.
+#[test]
+fn a_message_begun_over_a_command_keeps_the_draft_that_is_aside_for_it() {
+    for edited in [false, true] {
+        for command in ["/poll ", "/upload "] {
+            let mut run = Run::new(false);
+            run.store.held.clear();
+            run.answer();
+            run.type_text("mine");
+            run.app.stash_draft_for_command(command);
+            run.type_text("x");
+            if edited {
+                run.app.timeline.selected = Some(1);
+                run.app.perform(Action::Edit);
+            }
+            begun_for_the_chat(&mut run, "hello ann");
+            if edited {
+                run.app.after_a_pause();
+                run.type_text("!");
+                run.key(KeyCode::Enter);
+                run.work();
+                assert_eq!(run.sent, ["line 1!"]);
+                run.sent.clear();
+            }
+            let rest = format!("mine\n\n{command}x");
+            let said = format!("{command}, edited: {edited}");
+            assert_eq!(run.composer(), format!("{rest}\n\nhello ann"), "{said}");
+            run.key(KeyCode::Enter);
+            run.work();
+            assert_eq!(run.sent, ["hello ann"], "{said}");
+            assert_eq!(run.composer(), rest, "{said}");
+            run.pause();
+            assert_eq!(run.held(), rest, "{said}");
+        }
+    }
+}
+
+/// The stored draft comes as the caption of an `/upload` that is being written, and the key
+/// that empties the composer is pressed in that moment: the draft was not meant.
+#[test]
+fn emptying_an_upload_command_as_the_stored_draft_comes_leaves_that() {
+    let mut run = Run::new(false);
+    run.type_text("/upload photo");
+    run.answer();
+    run.clear();
+    assert_eq!(run.composer(), OLD);
+    run.pause();
+    assert_eq!(run.held(), OLD);
+
+    // In view now, it goes with the next one.
+    run.clear();
+    assert_eq!(run.composer(), "");
+    run.pause();
+    assert_eq!(run.held(), "");
+}
+
+/// With a text below it a command is not run: what to do is said, and nothing is taken away.
+#[test]
+fn an_upload_command_with_a_text_below_it_says_why_it_does_not_run() {
+    let mut run = another_room();
+    run.app.perform(Action::OpenRoom(1));
+    run.answer();
+    run.pause();
+    run.clear();
+    run.type_text("/upload photo");
+    run.app.perform(Action::OpenRoom(0));
+    run.pause();
+    begun_for_the_chat(&mut run, "hello ann");
+    run.pause();
+    run.key(KeyCode::Enter);
+    run.work();
+    assert_eq!(run.composer(), "/upload photo\n\nhello ann");
+    assert_eq!((run.sent.len(), run.captions.len()), (0, 0));
+    let said = run.toast().unwrap_or_default();
+    assert!(said.contains("the text below it"), "{said}");
+}
+
+/// Written on in the stored draft and put right again, it is as it came: the text of the
+/// drafts file replaces it, and does not stand above it.
+#[test]
+fn a_stored_draft_put_right_again_is_replaced_by_the_text_of_the_drafts_file() {
+    let mut run = Run::new(false);
+    run.answer();
+    run.pause();
+    run.type_text("x");
+    run.pause();
+    run.key(KeyCode::Backspace);
+    run.pause();
+    assert_eq!(run.held(), OLD);
+    run.read_file("from the file", false);
+    assert_eq!(run.composer(), "from the file");
+    run.work();
+    assert_eq!(run.after_a_restart(), "from the file");
+}
+
+/// What is begun starts with the same words as the draft the chat has just got: the draft is
+/// still that alone, and the whole message goes.
+#[test]
+fn a_message_begun_with_the_words_of_the_draft_goes_whole() {
+    let mut run = another_room();
+    run.store.held.insert(run.scope.clone(), "Hi".to_owned());
+    run.app.perform(Action::OpenRoom(1));
+    run.answer();
+    assert_eq!(run.composer(), "Hi");
+    begun_for_the_chat(&mut run, "Hi ann");
+    assert_eq!(run.composer(), "Hi\n\nHi ann");
+    run.key(KeyCode::Enter);
+    run.work();
+    assert_eq!(run.sent, ["Hi ann"]);
+    assert_eq!(run.composer(), "Hi");
+}
+
+/// The stored draft stands above a command that was written on after it went aside for a
+/// message. Were it taken away for the text of the drafts file, that command would be all
+/// there is, and no draft.
+#[test]
+fn a_text_with_a_command_in_it_stays_whole_as_the_drafts_file_comes() {
+    let mut run = Run::new(false);
+    run.answer();
+    run.app.after_a_pause();
+    run.app.stash_draft_for_command("/poll ");
+    run.type_text("Lunch?");
+    begun_for_the_chat(&mut run, "hello ann");
+    run.key(KeyCode::Enter);
+    run.work();
+    assert_eq!(run.sent, ["hello ann"]);
+    run.type_text(" Today");
+    let written = format!("{OLD}\n\n/poll Lunch? Today");
+    assert_eq!(run.composer(), written);
+    run.read_file("from the file", false);
+    let all = format!("from the file\n\n{written}");
+    assert_eq!(run.composer(), all);
+    run.work();
+    assert_eq!(run.after_a_restart(), all);
 }
