@@ -61,6 +61,25 @@ impl Wanted {
     }
 }
 
+/// The attributes of the field on a computer. The browser and its extensions change nothing of
+/// what is typed, underline nothing in a text that nobody sees there, remember nothing of it
+/// (Firefox keeps a page's fields on the disk for its next start and for a reload, unless
+/// `autocomplete` is off) and offer nothing over it. Tab never gets there.
+pub const ATTRIBUTES: [(&str, &str); 5] = [
+    ("autocomplete", "off"),
+    ("autocorrect", "off"),
+    ("autocapitalize", "off"),
+    ("spellcheck", "false"),
+    ("tabindex", "-1"),
+];
+/// Those a phone's field has not: they are taken off again when a touch makes it one.
+pub const ATTRIBUTES_HERE_ONLY: [(&str, &str); 4] = [
+    ("writingsuggestions", "false"),
+    ("data-gramm", "false"),
+    ("data-lt-active", "false"),
+    ("data-ms-editor", "false"),
+];
+
 /// What on the page has the browser's focus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Holder {

@@ -301,7 +301,7 @@ impl TextField {
         self.active_kind.get()
     }
 
-    /// Updates `#field`'s presentation (`Hidden`, `Overlay`, or visible `Bar`) for
+    /// Updates `#field`'s presentation (`Hidden`, `Overlay`, `Desktop`, or visible `Bar`) for
     /// `modality` and `keybar_suppressed` (`mr.keybar=never`). Returns `true` when `#field`
     /// entered or left flex layout height (caller should dispatch `window` `resize`).
     pub(crate) fn update_visibility(
@@ -321,6 +321,7 @@ impl TextField {
             // Each begins with no control in the page and nothing focused.
             self.leave_controls();
             let _ = classes.toggle_with_force(dom::DESKTOP_FIELD, desktop(next));
+            self.set_desktop_attributes(desktop(next));
         }
         match next {
             FieldPresentation::Hidden => {
@@ -853,6 +854,27 @@ impl TextField {
         let dropping = self.dropping.get();
         self.dropping.set(dropping && !ended);
         dropping
+    }
+
+    /// The attributes of a computer's field, or without those a phone's sync does not set.
+    fn set_desktop_attributes(&self, desktop: bool) {
+        let controls: [&Element; 2] = [self.textarea.as_ref(), self.line.as_ref()];
+        for control in controls {
+            if desktop {
+                for (name, value) in typing::ATTRIBUTES {
+                    set_attr_if_changed(control, name, value);
+                }
+            } else {
+                let _ = control.remove_attribute("tabindex");
+            }
+            for (name, value) in typing::ATTRIBUTES_HERE_ONLY {
+                set_or_remove_attr(control, name, if desktop { value } else { "" });
+            }
+        }
+        if desktop {
+            // Only of a text field can the selection be read and set.
+            self.line.set_type("text");
+        }
     }
 
     /// Takes every control out of the page and the focus from it.
