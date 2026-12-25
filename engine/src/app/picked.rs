@@ -5,6 +5,7 @@
 
 use super::attach::Scope;
 use super::{App, OsRequest};
+use crate::action::Pane;
 use crate::files::{Picked, Source};
 use crate::manage::SettingSubview;
 use crate::modal::Modal;
@@ -31,8 +32,14 @@ enum Place {
     OwnAvatar(u64),
     /// The picture for this room, in its picture view, as it was opened then.
     RoomAvatar(String, u64),
-    /// The files waiting in the composer of this conversation, if one is open.
-    Composer(Option<Scope>),
+    /// The files waiting in the composer of this conversation, if one is open, along with
+    /// whether the room list already had focus when they were handed over (a paste or drop
+    /// while in the room list brings focus to the composer; moving to the room list while a
+    /// picked file is still reading keeps focus in the room list).
+    Composer {
+        scope: Option<Scope>,
+        from_sidebar: bool,
+    },
     /// Something without a field for files is open.
     Nowhere,
 }
@@ -56,7 +63,7 @@ impl std::fmt::Debug for FilePlace {
         f.write_str(match self.place {
             Place::OwnAvatar(_) => "FilePlace(own avatar)",
             Place::RoomAvatar(..) => "FilePlace(room avatar)",
-            Place::Composer(_) => "FilePlace(composer)",
+            Place::Composer { .. } => "FilePlace(composer)",
             Place::Nowhere => "FilePlace(nowhere)",
         })
     }
@@ -90,7 +97,10 @@ impl App {
                 Place::RoomAvatar(info.room_id.clone(), self.modal_gen)
             }
             _ if self.composer_covered() => Place::Nowhere,
-            _ => Place::Composer(self.attach_scope()),
+            _ => Place::Composer {
+                scope: self.attach_scope(),
+                from_sidebar: self.focus == Pane::Sidebar,
+            },
         };
         FilePlace {
             place,
@@ -137,7 +147,10 @@ impl App {
         match &place.place {
             Place::OwnAvatar(_) => self.own_avatar_picked(given, taken, refusal),
             Place::RoomAvatar(..) => self.room_avatar_picked(given, taken, refusal),
-            Place::Composer(scope) => self.attach_picked(scope.as_ref(), taken, refusal),
+            Place::Composer {
+                scope,
+                from_sidebar,
+            } => self.attach_picked(scope.as_ref(), *from_sidebar, taken, refusal),
             Place::Nowhere => {}
         }
     }
@@ -237,11 +250,13 @@ impl App {
     fn attach_picked(
         &mut self,
         scope: Option<&Scope>,
+        from_sidebar: bool,
         taken: Vec<Chosen>,
         refusal: Option<String>,
     ) {
         let open = scope.is_some() && self.attach_scope().as_ref() == scope;
-        if open && !self.composer_covered() {
+        let moved_to_sidebar = self.focus == Pane::Sidebar && !from_sidebar;
+        if open && !self.composer_covered() && !moved_to_sidebar {
             self.cancel_pending_jump();
         }
         let refused = refusal.is_some();
@@ -258,7 +273,7 @@ impl App {
         if open && !self.can_attach() {
             return;
         }
-        if !open || self.composer_covered() {
+        if !open || self.composer_covered() || moved_to_sidebar {
             self.attach_behind(scope, open, taken, refused);
             return;
         }
@@ -287,9 +302,15 @@ impl App {
         if taken == 0 {
             return;
         }
+        let sidebar_hides_composer = open
+            && self.focus == Pane::Sidebar
+            && !self.composer_covered()
+            && self.screen.width > 0
+            && self.screen.width < crate::ui::NARROW_WIDTH;
         if open {
             self.fs_queries.pending_send = None;
-        } else if taken == given && !refused {
+        }
+        if (!open || sidebar_hides_composer) && taken == given && !refused {
             self.show_toast(if taken == 1 {
                 "The file waits in the chat you left"
             } else {
@@ -1203,9 +1224,18 @@ mod tests {
     fn a_thread_and_its_room_are_two_places() {
         let (mut app, _receiver) = connected(Platform::Browser);
         let room = app.file_place();
-        assert!(room.place == Place::Composer(Some(("!a".to_owned(), None))));
+        assert!(
+            room.place
+                == Place::Composer {
+                    scope: Some(("!a".to_owned(), None)),
+                    from_sidebar: false,
+                }
+        );
         let thread = FilePlace {
-            place: Place::Composer(Some(("!a".to_owned(), Some("$root".to_owned())))),
+            place: Place::Composer {
+                scope: Some(("!a".to_owned(), Some("$root".to_owned()))),
+                from_sidebar: false,
+            },
             ..room.clone()
         };
         app.on_files_for(&thread, vec![bytes("a.txt", b"a")]);
@@ -1492,5 +1522,88 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn reading_files_indicator_shows_counts_narrows_and_clears() {
+        let (mut app, _receiver) = connected(Platform::Browser);
+        assert_eq!(app.reading_files(), 0);
+
+        app.set_reading_files(1);
+        assert_eq!(app.reading_files(), 1);
+        assert!(format!("{:?}", app.attach).contains("reading_files: 1"));
+        let wide_one = screen(&mut app, 100, 30);
+        assert!(wide_one.contains("Reading file…"), "{wide_one}");
+
+        app.set_reading_files(2);
+        let wide_two = screen(&mut app, 100, 30);
+        assert!(wide_two.contains("Reading 2 files…"), "{wide_two}");
+
+        app.key_bar = true;
+        let narrow = screen(&mut app, 41, 23);
+        assert!(narrow.contains("Reading…"), "{narrow}");
+        assert!(!narrow.contains("Reading 2 files…"), "{narrow}");
+
+        app.attach.clear();
+        assert_eq!(app.reading_files(), 0);
+        assert!(format!("{:?}", app.attach).contains("reading_files: 0"));
+        let cleared = screen(&mut app, 100, 30);
+        assert!(!cleared.contains("Reading"), "{cleared}");
+    }
+
+    #[test]
+    fn late_files_keep_sidebar_focus_and_toast_only_when_composer_is_hidden() {
+        // 1. Phone width (41x23): focus stays in Sidebar and toast tells the user it waits.
+        let (mut app, _receiver) = connected(Platform::Browser);
+        app.key_bar = true;
+        let _ = screen(&mut app, 41, 23);
+        let place = app.file_place();
+        app.set_focus(Pane::Sidebar);
+        app.on_files_for(&place, vec![bytes("photo.png", &png(8, 8))]);
+        assert_eq!(app.focus, Pane::Sidebar);
+        assert_eq!(names(&app), ["photo.png"]);
+        assert_eq!(toast(&app), "The file waits in the chat you left");
+
+        app.toast = None;
+        app.on_files_for(&place, vec![bytes("one.txt", b"1"), bytes("two.txt", b"2")]);
+        assert_eq!(app.focus, Pane::Sidebar);
+        assert_eq!(names(&app), ["photo.png", "one.txt", "two.txt"]);
+        assert_eq!(toast(&app), "The files wait in the chat you left");
+
+        // 2. Desktop width (100x30): focus stays in Sidebar quietly (composer is visible).
+        let (mut app, _receiver) = connected(Platform::Browser);
+        let _ = screen(&mut app, 100, 30);
+        let place = app.file_place();
+        app.set_focus(Pane::Sidebar);
+        app.on_files_for(&place, vec![bytes("note.txt", b"hello")]);
+        assert_eq!(app.focus, Pane::Sidebar);
+        assert_eq!(names(&app), ["note.txt"]);
+        assert_eq!(toast(&app), "");
+
+        // 3. Edit mode is still rejected even when focus is in Sidebar.
+        app.compose_mode = ComposeMode::Edit(0);
+        app.on_files_for(&place, vec![bytes("blocked.txt", b"nope")]);
+        assert_eq!(toast(&app), "Finish editing before attaching a file");
+        assert_eq!(names(&app), ["note.txt"]);
+
+        // 4. Staying in Timeline still attaches and focuses Composer as before.
+        let (mut app, _receiver) = connected(Platform::Browser);
+        let _ = screen(&mut app, 100, 30);
+        let place = app.file_place();
+        app.set_focus(Pane::Timeline);
+        app.on_files_for(&place, vec![bytes("pic.png", &png(8, 8))]);
+        assert_eq!(app.focus, Pane::Composer);
+        assert_eq!(names(&app), ["pic.png"]);
+
+        // 5. Pasting or dropping while Sidebar ALREADY had focus focuses Composer (as in 1.9.1)
+        // so Enter sends the file instead of opening the room under the sidebar cursor.
+        let (mut app, _receiver) = connected(Platform::Browser);
+        let _ = screen(&mut app, 100, 30);
+        app.set_focus(Pane::Sidebar);
+        let place = app.file_place();
+        app.on_files_for(&place, vec![bytes("dropped.png", &png(8, 8))]);
+        assert_eq!(app.focus, Pane::Composer);
+        assert_eq!(names(&app), ["dropped.png"]);
+        assert_eq!(toast(&app), "");
     }
 }

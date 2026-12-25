@@ -35,6 +35,7 @@ from pathlib import Path
 
 WORKER = "sw.js"
 EARLY = "early.js"
+ENCODE_WORKER = "encode_worker.js"
 SYNTAXES_RE = re.compile(r"^syntaxes-[0-9a-f]{16}\.packdump$")
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 COMMIT_RE = re.compile(r"^[0-9a-f]{7,40}(\+dirty)?$")
@@ -1482,6 +1483,19 @@ def place_early_script(html: str, stage: Path, repo_root: Path, public_url: str)
     return html.replace("<title>", f"{tag}\n    <title>", 1)
 
 
+def stage_encode_worker(stage: Path, repo_root: Path) -> str:
+    """Stages web/encode_worker.js under a hashed filename so sw.js precaches it."""
+    try:
+        code = (repo_root / "web" / ENCODE_WORKER).read_bytes()
+    except OSError as exc:
+        raise PostBuildError("encode_worker.js could not be read") from exc
+    if not code:
+        raise PostBuildError("encode_worker.js is empty")
+    name = f"encode-worker-{hashlib.sha256(code).hexdigest()[:16]}.js"
+    (stage / name).write_bytes(code)
+    return name
+
+
 def run_post_build(stage: Path, repo_root: Path, env: dict[str, str]) -> None:
     public_url = normalize_public_url(env.get("TRUNK_PUBLIC_URL"))
     html_file = stage / "index.html"
@@ -1511,11 +1525,13 @@ def run_post_build(stage: Path, repo_root: Path, env: dict[str, str]) -> None:
         raise PostBuildError("an inline style element is left")
 
     # 2. Stage the lazy-loaded syntect syntax pack (fetched on first code block, never
-    #    precached on install) and fill in build metadata.
+    #    precached on install), the off-thread canvas encode worker (precached by sw.js),
+    #    and fill in build metadata.
     syntaxes_bytes = resolve_syntaxes_packdump(repo_root, env)
     syntaxes_name = f"syntaxes-{hashlib.sha256(syntaxes_bytes).hexdigest()[:16]}.packdump"
     (stage / syntaxes_name).write_bytes(syntaxes_bytes)
     syntaxes_sri = sri(syntaxes_bytes)
+    encode_worker_name = stage_encode_worker(stage, repo_root)
 
     version = workspace_version(repo_root)
     commit = resolve_commit(repo_root, env)
@@ -1525,6 +1541,7 @@ def run_post_build(stage: Path, repo_root: Path, env: dict[str, str]) -> None:
     html = replace_meta_placeholder(html, "build-time", built)
     html = replace_meta_placeholder(html, "preview", preview)
     html = replace_meta_placeholder(html, "syntaxes", f"{syntaxes_name} {syntaxes_sri}")
+    html = replace_meta_placeholder(html, "encode-worker", encode_worker_name)
     html_file.write_text(html, encoding="utf-8")
 
     # 3. Verify that trunk copied the committed home-screen icons.

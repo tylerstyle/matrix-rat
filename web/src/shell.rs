@@ -320,6 +320,8 @@ pub(crate) enum Work {
     Matrix(MatrixEvent),
     /// Files from the picker, a paste or a drop: `App::on_files_for`.
     Files(FilePlace, Vec<Picked>),
+    /// Count of queued and in-flight picked/pasted/dropped files being read.
+    ReadingFiles(usize),
     /// A link could not be opened: the app says so.
     OpenRefused,
     /// `OsRequest::ClearCrashNote` finished (`true` = removed from `localStorage`).
@@ -2096,6 +2098,8 @@ impl Shell {
         self.cancel_composition_state();
         self.clear_badge();
         files_dom::revoke_pending_downloads();
+        self.files.clear_pending();
+        crate::encode_dom::terminate();
         notify_dom::clear_notice_key_cache();
         if page::nobody_logged_in(event) {
             dom::note_own_login(false);
@@ -2356,6 +2360,7 @@ impl Shell {
                 }
                 Work::Matrix(event) => app.on_matrix(event),
                 Work::Files(place, files) => app.on_files_for(&place, files),
+                Work::ReadingFiles(count) => app.set_reading_files(count),
                 Work::OpenRefused => app.on_open_refused(),
                 Work::CrashNoteCleared(cleared) => app.finish_clear_crash_note(cleared),
                 Work::CopyFailed => app.on_copy_failed(),
@@ -3600,6 +3605,8 @@ impl Shell {
         self.cancel_glide();
         self.clear_badge();
         files_dom::revoke_pending_downloads();
+        self.files.clear_pending();
+        crate::encode_dom::terminate();
         service_worker::set_listener(None);
         dom::show_bar(true);
         self.pointer_held.set(false);
