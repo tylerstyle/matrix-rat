@@ -9490,6 +9490,12 @@ impl App {
             self.dirty = true;
             return;
         }
+        if let Some(Modal::New(popup)) = &mut self.modal {
+            // The other windows of this kind list nothing but the people found.
+            popup.scroll_user_search(amount.delta(1));
+            self.dirty = true;
+            return;
+        }
         // In the find bar the wheel goes from match to match, wherever the pointer
         // is: the bar owns the keyboard in the same way.
         if matches!(self.modal, Some(Modal::Search(_))) {

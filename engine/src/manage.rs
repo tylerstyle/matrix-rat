@@ -692,6 +692,13 @@ pub struct NewPopup {
     pub user_more: bool,
     /// Highlighted row inside `user_results`, if the user stepped into the dropdown.
     pub user_selected: Option<usize>,
+    /// The first of `user_results` that is shown.
+    pub user_scroll: usize,
+    /// How many of them the last draw had room for: none where it did not show them.
+    pub user_page: usize,
+    /// The highlighted row that a draw has brought into view already: the wheel may take it
+    /// out of view since.
+    pub user_in_view: Option<usize>,
     /// True while a debounced/worker user directory lookup is pending for this input.
     pub user_searching: bool,
     /// Generation of the most recent user search started from this popup.
@@ -798,6 +805,9 @@ impl NewPopup {
             user_results: Vec::new(),
             user_more: false,
             user_selected: None,
+            user_scroll: 0,
+            user_page: 0,
+            user_in_view: None,
             user_searching: false,
             user_search_gen: None,
             dir_query: LineEdit::new().with_max_bytes(FIELD_MAX),
@@ -1140,6 +1150,7 @@ impl NewPopup {
         self.user_results.clear();
         self.user_more = false;
         self.user_selected = None;
+        self.user_scroll = 0;
         self.user_searching = false;
         self.user_search_gen = None;
     }
@@ -1158,6 +1169,16 @@ impl NewPopup {
             Some(i) if delta < 0 => Some(i - 1),
             other => other,
         };
+        self.user_in_view = None;
+    }
+
+    /// The wheel and a swipe go through the people found, down with `lines` above 0. What is
+    /// highlighted and what is in the field stay as they are, as in Browse.
+    pub fn scroll_user_search(&mut self, lines: isize) {
+        if self.user_page > 0 {
+            let last = self.user_results.len().saturating_sub(self.user_page);
+            self.user_scroll = self.user_scroll.saturating_add_signed(lines).min(last);
+        }
     }
 
     /// The search field holds an address or a link instead of words to search for: a

@@ -375,6 +375,7 @@ impl super::App {
         popup.user_results = results;
         popup.user_more = more;
         popup.user_selected = None;
+        popup.user_scroll = 0;
     }
 
     pub(super) fn pick_user_search(&mut self, index: usize) {
@@ -1142,6 +1143,182 @@ mod tests {
             }
             assert!(!screen(&mut app, &mut terminal).contains(HINT), "{stage:?}");
         }
+    }
+
+    /// Five of the people found are in view at a time, fewer on a low screen. The wheel and a
+    /// swipe go through the others, and marks say on which side there are more; whom the keys
+    /// are on and what is in the field stay as they are. Before, only the arrow keys got to
+    /// the sixth person, and nothing said that there is one.
+    #[test]
+    fn the_wheel_and_a_swipe_go_through_the_people_found() {
+        let turn = |kind| {
+            InputEvent::Mouse(MouseEvent {
+                kind,
+                column: 20,
+                row: 6,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        let swipe = |lines| InputEvent::Scroll {
+            column: 20,
+            row: 6,
+            lines,
+        };
+        let id = |n: usize| format!("@p{n}:example.org");
+        let marks = |view: &str| (view.contains('▲'), view.contains('▼'));
+        for stage in [Stage::Direct, Stage::Invite] {
+            for (width, height) in [(100, 30), (41, 30), (36, 12), (41, 9)] {
+                let (mut app, _, mut commands) = connected();
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                app.perform(Action::Manage(Click::Stage(stage)));
+                type_text(&mut app, "p");
+                app.on_matrix(MatrixEvent::UserSearchResults {
+                    generation: app.user_search_gen,
+                    results: (0..10)
+                        .map(|n| UserMatch {
+                            user_id: id(n),
+                            display_name: None,
+                            avatar: None,
+                        })
+                        .collect(),
+                    more: true,
+                });
+                drain_cmds(&mut commands);
+                let popup = |app: &App| match &app.modal {
+                    Some(Modal::New(popup)) => {
+                        (popup.user_selected, popup.user.as_str().to_owned())
+                    }
+                    _ => panic!("the window is gone"),
+                };
+                // Who is in view: the first of them, and how many.
+                let shown = |view: &str| {
+                    let all: Vec<_> = (0..10).filter(|n| view.contains(&id(*n))).collect();
+                    assert!(all.windows(2).all(|two| two[0] + 1 == two[1]), "{view}");
+                    (*all.first().expect("somebody"), all.len())
+                };
+                let size = format!("{stage:?}, {width}x{height}");
+                let top = screen(&mut app, &mut terminal);
+                let (first, page) = shown(&top);
+                assert_eq!((first, marks(&top)), (0, (false, true)), "{size}:\n{top}");
+                if height == 30 {
+                    assert_eq!(page, 5, "{size}:\n{top}");
+                }
+
+                // One at a time, down to the tenth and up again; no further.
+                let ways = [
+                    (
+                        turn(MouseEventKind::ScrollDown),
+                        turn(MouseEventKind::ScrollUp),
+                    ),
+                    (swipe(1), swipe(-1)),
+                ];
+                for (down, up) in ways {
+                    for at in 1..=10 - page {
+                        app.on_event(down.clone());
+                        let view = screen(&mut app, &mut terminal);
+                        assert_eq!(shown(&view), (at, page), "{size}:\n{view}");
+                        assert_eq!(marks(&view), (true, at + page < 10), "{size}:\n{view}");
+                    }
+                    app.on_event(down);
+                    let end = screen(&mut app, &mut terminal);
+                    assert_eq!(shown(&end), (10 - page, page), "{size}:\n{end}");
+                    for _ in 0..10 {
+                        app.on_event(up.clone());
+                    }
+                    assert_eq!(screen(&mut app, &mut terminal), top, "{size}");
+                }
+                assert_eq!(popup(&app), (None, "p".into()), "{size}");
+
+                // With the first person highlighted: upwards they stay, and out of sight too.
+                app.on_event(key(KeyCode::Down));
+                let first = screen(&mut app, &mut terminal);
+                app.on_event(turn(MouseEventKind::ScrollUp));
+                app.on_event(swipe(-3));
+                assert_eq!(popup(&app), (Some(0), "p".into()), "{size}");
+                assert_eq!(screen(&mut app, &mut terminal), first, "{size}");
+                app.on_event(swipe(20));
+                let end = screen(&mut app, &mut terminal);
+                assert_eq!(shown(&end), (10 - page, page), "{size}:\n{end}");
+                assert_eq!(popup(&app), (Some(0), "p".into()), "{size}");
+                // The keys go on from there, in sight.
+                app.on_event(key(KeyCode::Down));
+                assert_eq!(popup(&app).0, Some(1), "{size}");
+                let view = screen(&mut app, &mut terminal);
+                assert!(view.contains(&id(1)), "{size}:\n{view}");
+                // So they do where they cannot go further.
+                app.on_event(key(KeyCode::Up));
+                app.on_event(key(KeyCode::Up));
+                app.on_event(key(KeyCode::Up));
+                assert_eq!(popup(&app).0, Some(9), "{size}");
+                screen(&mut app, &mut terminal);
+                app.on_event(swipe(-20));
+                app.on_event(key(KeyCode::Down));
+                assert_eq!(popup(&app).0, Some(9), "{size}");
+                let view = screen(&mut app, &mut terminal);
+                assert!(view.contains(&id(9)), "{size}:\n{view}");
+                assert!(drain_cmds(&mut commands).is_empty(), "{size}");
+
+                // A click is on whom it shows.
+                app.on_event(swipe(-20));
+                app.on_event(swipe(20));
+                let (column, row) = find(&screen(&mut app, &mut terminal), &id(9));
+                app.on_event(click(column, row));
+                let picked = match &app.modal {
+                    Some(Modal::UserInfo(popup)) => popup.user_id.clone(),
+                    Some(Modal::New(popup)) => popup.user.as_str().to_owned(),
+                    _ => panic!("{size}: the window is gone"),
+                };
+                assert_eq!(picked, id(9), "{size}");
+                let profile = matches!(app.modal, Some(Modal::UserInfo(_)));
+                assert_eq!(profile, stage == Stage::Direct, "{size}");
+            }
+        }
+    }
+
+    /// The highlighted person stays in view when the window gets lower, as it does when a
+    /// phone's keyboard comes up, and new people are shown from the first.
+    #[test]
+    fn the_highlighted_person_stays_in_view_in_a_lower_window() {
+        let (mut app, _, _commands) = connected();
+        let mut high = Terminal::new(TestBackend::new(41, 30)).unwrap();
+        let mut low = Terminal::new(TestBackend::new(41, 9)).unwrap();
+        app.perform(Action::Manage(Click::Stage(Stage::Direct)));
+        let answer = |app: &mut App| {
+            app.on_user_search_input_changed();
+            app.on_matrix(MatrixEvent::UserSearchResults {
+                generation: app.user_search_gen,
+                results: (0..10)
+                    .map(|n| UserMatch {
+                        user_id: format!("@p{n}:example.org"),
+                        display_name: Some(format!("Person {n}")),
+                        avatar: None,
+                    })
+                    .collect(),
+                more: true,
+            });
+        };
+        let highlighted = |view: &str| {
+            let row = view.lines().find(|line| line.contains('›'));
+            row.is_some_and(|row| row.contains("@p3:example.org"))
+        };
+        type_text(&mut app, "p");
+        answer(&mut app);
+        screen(&mut app, &mut high);
+        for _ in 0..4 {
+            app.on_event(key(KeyCode::Down));
+        }
+        let view = screen(&mut app, &mut high);
+        assert!(highlighted(&view), "{view}");
+        let view = screen(&mut app, &mut low);
+        assert!(highlighted(&view), "{view}");
+        insta::assert_snapshot!("user_search_scrolled_low", view);
+        let view = screen(&mut app, &mut high);
+        assert!(highlighted(&view), "{view}");
+        insta::assert_snapshot!("user_search_scrolled", view);
+
+        answer(&mut app);
+        let view = screen(&mut app, &mut high);
+        assert!(view.contains("@p0:") && !view.contains('▲'), "{view}");
     }
 
     #[test]

@@ -5227,7 +5227,8 @@ mod tests {
                 app.set_key_bar(true);
             }
             app.modal = Some(Modal::New(Box::new(popup)));
-            render(&mut app, width, height)
+            let view = render(&mut app, width, height);
+            (app, view)
         };
         let people = |view: &str| view.matches("@bob").count();
         for (stage, past) in [
@@ -5237,7 +5238,7 @@ mod tests {
             (Stage::Invite, Some(PastMessages::FromInvite)),
         ] {
             for (width, height) in [(80, 24), (41, 30), (36, 30)] {
-                let view = shown(stage, past, 10, true, width, height);
+                let (_, view) = shown(stage, past, 10, true, width, height);
                 let at = format!("{stage:?}, {past:?}, {width}x{height}:\n{view}");
                 assert!(view.contains(HINT), "{at}");
                 assert_eq!(people(&view), 5, "{at}");
@@ -5247,8 +5248,8 @@ mod tests {
             for width in [36, 41, 80, 100] {
                 for height in 3..=30 {
                     for found in [0, 1, 2, 10] {
-                        let before = shown(stage, past, found, false, width, height);
-                        let view = shown(stage, past, found, true, width, height);
+                        let (_, before) = shown(stage, past, found, false, width, height);
+                        let (mut app, view) = shown(stage, past, found, true, width, height);
                         let at = format!(
                             "{stage:?}, {past:?}, {found} found, {width}x{height}:\n{view}"
                         );
@@ -5263,7 +5264,33 @@ mod tests {
                         }
                         // Said whole or not at all.
                         assert_eq!(view.contains(HINT), view.contains("More people"), "{at}");
-                        assert!(people(&view) >= people(&before).min(2), "{at}");
+                        let page = people(&view);
+                        assert!(page >= people(&before).min(2), "{at}");
+
+                        // Marks beside the people say where there are more of them, and change
+                        // nothing else.
+                        let marks = |view: &str| (view.contains('▲'), view.contains('▼'));
+                        assert_eq!(marks(&view), (false, 0 < page && page < found), "{at}");
+                        if page == 0 || page == found {
+                            continue;
+                        }
+                        for (lines, up, down) in
+                            [(1, true, page + 1 < found), (found as i16, true, false)]
+                        {
+                            app.on_event(crate::input::InputEvent::Scroll {
+                                column: 0,
+                                row: 0,
+                                lines,
+                            });
+                            let gone = render(&mut app, width, height);
+                            let at = format!("{at}\n{lines} on:\n{gone}");
+                            assert_eq!(marks(&gone), (up, down), "{at}");
+                            assert_eq!(people(&gone), page, "{at}");
+                            assert_eq!(gone.contains(HINT), view.contains(HINT), "{at}");
+                            let last = format!("@bob{}", found - 1);
+                            assert_eq!(gone.contains(&last), !down, "{at}");
+                            assert!(!gone.contains("@bob0"), "{at}");
+                        }
                     }
                 }
             }

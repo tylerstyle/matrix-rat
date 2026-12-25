@@ -1,0 +1,13 @@
+---
+source: engine/src/app/safety.rs
+expression: view
+---
+"╭╭ Start a direct chat ────────────────╮╮"
+"││ User ID      p____________________  ││"
+"││   P  Person 1  @p1:example.org    ▲ ││"
+"││   P  Person 2  @p2:example.org      ││"
+"╰│ › P  Per…  @p3:example.org  info  ▼ │╯"
+"╭│   More people match: type more      │╮"
+"││  Start chat                         ││"
+"╰╰──────── ↑↓ pick · Enter · Esc close ╯╯"
+" ◌ connecting…  ☰ rooms     F3 rat-dark " Hidden by multi-width symbols: [(17, " ")]
