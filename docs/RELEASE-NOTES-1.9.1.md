@@ -1,11 +1,11 @@
 # matrix-rat 1.9.1
 
 No new features, only fixes. After 1.9.0 we went through the whole app: a check of its security,
-two real apps that verify each other, a test that presses random keys in windows of any size, and
-an iPhone.
+two real apps that verify each other, a test that presses random keys in windows of any size, an
+iPhone and an Android phone.
 
 **Please update.** Several fixes concern security: what counts as verified, where past messages
-go, what happens to text you are typing when the screen changes, and what a message, a link or a
+go, where your text and photos end up when the screen changes, and what a message, a link or a
 file from somebody else can do. We found these ourselves and know of nobody who used one. 1.9.0 has
 all of them, and older versions most.
 
@@ -64,6 +64,8 @@ all of them, and older versions most.
 
 - **A link shows where it really leads** if its text names another address. The real one stands
   behind it on the same line.
+- **In the browser, photos and files go to the chat you chose them for.** One that takes a while to
+  load waits there, even if you have opened another chat by then, and a note says so.
 - **Messages with formatting have limits** on their size and depth. One that goes beyond them is
   shown as plain text.
 - **Files from encrypted chats are checked** against their message each time, also when they come
@@ -116,8 +118,8 @@ All of it is described in [docs/AUTOMATION.md](AUTOMATION.md).
   We have seen it only in a test that forces it. One tab at a time avoids it.
 - **Size of the browser app:** the first visit loads 5.23 MiB (5.18 MiB with 1.9.0), or 7.45
   MiB from a server that compresses on the fly (7.38 MiB).
-- **Tests:** 4,556 unit tests, 134 tests against a real homeserver, all of them on
-  Continuwuity and on Tuwunel, 530 checks in a headless browser, 18 fuzz targets for 30
+- **Tests:** 4,560 unit tests, 134 tests against a real homeserver, all of them on
+  Continuwuity and on Tuwunel, 531 checks in a headless browser, 18 fuzz targets for 30
   minutes each, and a round on an Android phone.
 
 ## For packagers and server operators
