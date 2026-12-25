@@ -391,9 +391,11 @@ fn connection_visual_parts(app: &App) -> (&'static str, Role, String, Role) {
     let (dot, dot_role, _) = super::status::sync_status_label(app.sync.as_ref());
     let text = app.connection_text();
     let text_role = match app.sync.as_ref() {
-        Some(crate::matrix::SyncStatus::Offline | crate::matrix::SyncStatus::Error(_)) => {
-            Role::Error
-        }
+        Some(
+            crate::matrix::SyncStatus::NoAnswer
+            | crate::matrix::SyncStatus::Offline
+            | crate::matrix::SyncStatus::Error(_),
+        ) => Role::Error,
         Some(crate::matrix::SyncStatus::Connecting | crate::matrix::SyncStatus::Stopped) => {
             Role::Muted
         }

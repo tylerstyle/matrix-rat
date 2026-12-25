@@ -193,8 +193,9 @@ mod tests {
     ) -> (Outcome, bool, Duration, libc::pid_t) {
         let pid = dir.0.join("pid");
         let stop = if stopped { "kill -STOP $$" } else { "" };
+        // It runs for as long as this test program is there, should that be killed meanwhile.
         let script = format!(
-            "{script}\necho $$ > '{}'\n{stop}\nwhile :; do sleep 0.05; done",
+            "{script}\necho $$ > '{}'\n{stop}\nwhile kill -0 $PPID 2> /dev/null; do sleep 0.05; done",
             pid.display()
         );
         let request = Request {

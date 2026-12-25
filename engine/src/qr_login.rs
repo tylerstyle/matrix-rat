@@ -184,6 +184,11 @@ pub fn end_words(end: QrLoginEnd) -> &'static str {
             "The login could not be kept on this machine: the disk or the keyring did not \
              take it. matrix-rat's log says more."
         }
+        QrLoginEnd::OtherDevice => {
+            "The homeserver logged you in as another device than the one asked for, and \
+             encrypted messages would not work with that. Nothing was kept here, even if \
+             the other device says that the login worked."
+        }
         QrLoginEnd::Failed => grant::end_words(GrantEnd::Failed),
     }
 }
@@ -214,6 +219,7 @@ pub fn left_words(end: QrLoginEnd, left: Left) -> Option<&'static str> {
             | QrLoginEnd::Unreachable
             | QrLoginEnd::TooManyRequests
             | QrLoginEnd::NotSaved
+            | QrLoginEnd::OtherDevice
             | QrLoginEnd::Failed,
         ) => Some(grant::NO_DEVICE),
     }
@@ -237,7 +243,7 @@ pub fn may_try_again(end: QrLoginEnd) -> bool {
 mod tests {
     use super::*;
 
-    const ENDS: [QrLoginEnd; 16] = [
+    const ENDS: [QrLoginEnd; 17] = [
         QrLoginEnd::Cancelled,
         QrLoginEnd::Expired,
         QrLoginEnd::WrongDigits,
@@ -253,6 +259,7 @@ mod tests {
         QrLoginEnd::StoreInUse,
         QrLoginEnd::NoRoomAside,
         QrLoginEnd::NotSaved,
+        QrLoginEnd::OtherDevice,
         QrLoginEnd::Failed,
     ];
 

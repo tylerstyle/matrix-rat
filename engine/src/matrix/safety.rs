@@ -324,6 +324,7 @@ impl UserSearcher {
             let _ = self.events.send(MatrixEvent::UserSearchResults {
                 generation,
                 results: Vec::new(),
+                more: false,
             });
             return;
         }
@@ -336,20 +337,28 @@ impl UserSearcher {
             events.clone(),
             async move {
                 let search = client.search_users(&trimmed, USER_SEARCH_LIMIT);
+                let mut more = false;
                 let results = match rt::timeout(budget, search).await {
-                    Ok(Ok(response)) => response
-                        .results
-                        .into_iter()
-                        .filter(|user| !is_ignored_in(&ignored, &user.user_id))
-                        .map(|user| UserMatch {
-                            user_id: user.user_id.to_string(),
-                            display_name: user
-                                .display_name
-                                .map(|name| sanitize_line(&name))
-                                .filter(|name| !is_blank(name)),
-                            avatar: user.avatar_url.as_deref().and_then(safe_mxc),
-                        })
-                        .collect(),
+                    Ok(Ok(response)) => {
+                        // By what the server gave, not by what is left of it below: it was
+                        // asked for no more than that. (Some servers fill the list and do
+                        // not say that it was cut.)
+                        more =
+                            response.limited || response.results.len() as u64 >= USER_SEARCH_LIMIT;
+                        response
+                            .results
+                            .into_iter()
+                            .filter(|user| !is_ignored_in(&ignored, &user.user_id))
+                            .map(|user| UserMatch {
+                                user_id: user.user_id.to_string(),
+                                display_name: user
+                                    .display_name
+                                    .map(|name| sanitize_line(&name))
+                                    .filter(|name| !is_blank(name)),
+                                avatar: user.avatar_url.as_deref().and_then(safe_mxc),
+                            })
+                            .collect()
+                    }
                     Ok(Err(err)) => {
                         // User directory may be disabled on the homeserver; degrade silently.
                         tracing::debug!(why = %crate::logsafe::kind(&err), generation, "user directory search failed");
@@ -369,6 +378,7 @@ impl UserSearcher {
                 let _ = events.send(MatrixEvent::UserSearchResults {
                     generation,
                     results,
+                    more,
                 });
             },
         )));
@@ -396,6 +406,7 @@ async fn run_guarded_user_search(
         let _ = events.send(MatrixEvent::UserSearchResults {
             generation,
             results: Vec::new(),
+            more: false,
         });
     })
     .await;
@@ -518,6 +529,7 @@ mod tests {
         let Some(MatrixEvent::UserSearchResults {
             generation: 7,
             results,
+            more: false,
         }) = answer
         else {
             panic!("not answered");
@@ -530,6 +542,60 @@ mod tests {
                 .any(|request| request.path.contains("/user_directory/")),
             "the server was asked"
         );
+    }
+
+    /// The server says that it has more people than it was asked for, or gives just as many
+    /// as were asked for: the answer says so, also when the ones given are all ignored.
+    /// Before, nobody was told that the list is not all there is.
+    #[tokio::test]
+    async fn a_user_search_says_when_the_server_has_more_people() {
+        use crate::matrix::spaces::fake;
+        for (given, limited, more) in [
+            (0, false, false),
+            (3, false, false),
+            (3, true, true),
+            (9, false, false),
+            (10, false, true),
+            (10, true, true),
+        ] {
+            let people: Vec<_> = (0..given)
+                .map(|n| serde_json::json!({ "user_id": format!("@bob{n}:localhost") }))
+                .collect();
+            let found = serde_json::json!({ "results": people, "limited": limited }).to_string();
+            let server = fake::Server::answering(
+                serde_json::json!({ "join": {} }),
+                Box::new(move |request| {
+                    request
+                        .path
+                        .contains("/user_directory/")
+                        .then(|| fake::Reply::Json(found.clone()))
+                }),
+            )
+            .await;
+            let client = fake::client(&server).await;
+            let everyone: HashSet<OwnedUserId> = (0..given)
+                .map(|n| UserId::parse(format!("@bob{n}:localhost")).unwrap())
+                .collect();
+            for (ignored, left) in [(HashSet::new(), given), (everyone, 0)] {
+                let (events, mut shown) = crate::matrix::matrix_event_channel();
+                let (_ignored, watched) = watch::channel(Arc::new(ignored));
+                let mut searcher = UserSearcher::new(client.clone(), events, watched);
+                searcher.start(7, "bob".to_owned());
+                let answer = tokio::time::timeout(Duration::from_secs(10), shown.recv())
+                    .await
+                    .expect("the search waited on");
+                let Some(MatrixEvent::UserSearchResults {
+                    generation: 7,
+                    results,
+                    more: said,
+                }) = answer
+                else {
+                    panic!("not answered");
+                };
+                assert_eq!(results.len(), left, "{given} given, limited: {limited}");
+                assert_eq!(said, more, "{given} given, limited: {limited}");
+            }
+        }
     }
 
     #[test]
@@ -832,6 +898,7 @@ mod tests {
                     MatrixEvent::UserSearchResults {
                         generation: 1,
                         results,
+                        ..
                     } => break results.iter().any(|u| u.user_id == bob_id),
                     MatrixEvent::Error(err) => panic!("{err}"),
                     _ => {}
@@ -919,6 +986,7 @@ mod tests {
                     MatrixEvent::UserSearchResults {
                         generation: 2,
                         results,
+                        ..
                     } => break results.iter().any(|u| u.user_id == bob_id),
                     MatrixEvent::Error(err) => panic!("{err}"),
                     _ => {}
@@ -1129,6 +1197,7 @@ mod tests {
             Ok(MatrixEvent::UserSearchResults {
                 generation: 9,
                 ref results,
+                more: false,
             }) if results.is_empty()
         ));
     }

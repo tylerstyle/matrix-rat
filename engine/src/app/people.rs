@@ -1838,6 +1838,7 @@ mod tests {
                 display_name: Some("Bob".into()),
                 avatar: None,
             }],
+            more: false,
         });
         app.on_event(key(KeyCode::Down));
         click_on(&mut app, &mut terminal, " info ");
@@ -2033,6 +2034,7 @@ mod tests {
             flow: 1,
             peer: CAROL.into(),
             own: false,
+            one_device: false,
             this_device: false,
             peer_verified: false,
             stage: VerifyStage::Waiting,

@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use matrix_sdk::authentication::oauth::qrcode::{
     GrantLoginProgress, QRCodeGrantLoginError, QrAuthMessage, QrCodeData, QrProgress,
 };
+use serde_json::json;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -441,14 +442,15 @@ async fn stopped_at_any_step_it_leaves_no_device_and_no_folder_and_the_session_a
 #[tokio::test]
 async fn a_folder_that_cannot_go_while_a_file_in_it_is_open_goes_once_that_is_closed() {
     use std::os::unix::fs::PermissionsExt;
+    // Before the folder is made: nobody would take it away.
+    if !Path::new("/proc/self/fd").exists() {
+        return eprintln!("skipped: without /proc what is open cannot be told");
+    }
     let paths = temp_paths("code-delete-again");
     let dir = paths.login_store_dir();
     let inner = dir.join("inner");
     std::fs::create_dir_all(&inner).unwrap();
     std::fs::write(inner.join("file"), b"x").unwrap();
-    if !Path::new("/proc/self/fd").exists() {
-        return eprintln!("skipped: without /proc what is open cannot be told");
-    }
     let open = std::fs::File::open(inner.join("file")).unwrap();
     let mode = |mode| std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(mode));
     mode(0o500).unwrap();
@@ -577,6 +579,185 @@ async fn a_login_refused_where_it_is_approved_leaves_nothing() {
     assert_eq!(run.failed().await, QrLoginEnd::NotApproved.into());
     assert!(!paths.login_store_dir().exists());
     remove(&paths);
+}
+
+/// The answer of a server that logged in `device`.
+fn who(device: Option<&str>) -> fake::Reply {
+    let mut who = json!({ "user_id": fake::ME });
+    if let Some(device) = device {
+        who["device_id"] = device.into();
+    }
+    fake::Reply::Json(who.to_string())
+}
+
+/// The keys here would be of the device asked for, and the tokens of another.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_that_got_another_device_is_logged_out_whatever_the_other_device_shows() {
+    let keyring = Arc::new(TestKeyring::default());
+    let times = Times {
+        named: LONG,
+        ..Times::default()
+    };
+    for (silent, keys_first, failing, left) in [
+        // The other device lets this one in and sends the account's keys.
+        (None, false, None, Left::Nothing),
+        // They are not waited for.
+        (Some("/devices/"), false, None, Left::Nothing),
+        // The server first refuses the keys made here, without saying why.
+        (None, true, None, Left::Nothing),
+        (None, false, Some(REVOKED), Left::Device),
+    ] {
+        let (server, state) = server().await;
+        let (paths, _) =
+            profile_with_a_session("code-other-device", SecretStoreMode::File, &keyring).await;
+        let before = everything_in(&paths.data_dir);
+        let phone = phone(&server).await;
+        let mode = SecretStoreMode::File;
+        let short = Times {
+            log_out: Duration::from_millis(300),
+            ..times
+        };
+        let times = if failing.is_some() { short } else { times };
+        let mut run = Run::start(&paths, &server, mode, &keyring, times);
+        run.scanned(&phone).await;
+        {
+            let mut state = state.lock().unwrap();
+            state.then = Some(who(Some("ANOTHER")));
+            state.keys_first = keys_first;
+            state.failing = failing;
+        }
+        Run::approve(&server, &state, silent.as_slice()).await;
+        assert_eq!(run.step().await, QrLoginStep::Keys);
+        let end = QrLoginEnd::OtherDevice;
+        assert_eq!(run.failed().await, NotLoggedIn { end, left });
+        assert_ne!(asked(&server, REVOKED), 0);
+        if failing.is_none() {
+            assert_eq!(asked(&server, REVOKED), 1);
+        }
+        let when = format!("{silent:?}, {keys_first}, {failing:?}");
+        assert_as_it_was(&paths.data_dir, &before, &when);
+        remove(&paths);
+    }
+}
+
+/// The SDK's progress keeps its last step only, so the step that begins the question may be
+/// seen after the end, or never.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_device_is_compared_also_where_the_exchange_ends_before_its_steps_are_seen() {
+    // The server names `PHONE`, as no login by a code has asked it for a device.
+    let (got, other) = ("PHONE", "ASKED");
+    let another = Err((QrLoginEnd::OtherDevice, false));
+    let failed = Err((QrLoginEnd::CancelledThere, false));
+    for (device, ends_well, expected) in [
+        (other, true, another),
+        (other, false, another),
+        (got, true, Ok(())),
+        (got, false, failed),
+    ] {
+        for seen in [LoginProgress::SyncingSecrets, LoginProgress::Done] {
+            let when = format!("{device}, ends well: {ends_well}, {seen:?}");
+            let (server, _state) = server().await;
+            let paths = temp_paths("code-unseen");
+            let start = Url::parse(&server.url).unwrap();
+            let stores = Stores::open(&paths, start, None).await.unwrap();
+            let tokens = matrix_sdk::authentication::SessionTokens {
+                access_token: "token".to_owned(),
+                refresh_token: None,
+            };
+            let meta = matrix_sdk::SessionMeta {
+                user_id: fake::ME.try_into().unwrap(),
+                device_id: device.into(),
+            };
+            let session = OAuthSession {
+                client_id: ClientId::new("rat".to_owned()),
+                user: UserSession { meta, tokens },
+            };
+            stores.client.restore_session(session).await.unwrap();
+            let ended = if ends_well {
+                Ok(())
+            } else {
+                Err(QRCodeLoginError::LoginFailure {
+                    reason: LoginFailureReason::UserCancelled,
+                    homeserver: None,
+                })
+            };
+            let (_typed, digits) = unbounded_channel();
+            let (_stop, mut stopping) = watch::channel(Stop::No);
+            let times = Times {
+                named: LONG,
+                ..Times::default()
+            };
+            let over = see_through(
+                &stores,
+                futures::stream::iter([seen]),
+                std::future::ready(ended),
+                digits,
+                &mut stopping,
+                &times,
+                &|_| {},
+            );
+            assert_eq!(over.await, expected, "{when}");
+            assert_eq!(asked(&server, "/account/whoami"), 1, "{when}");
+            stores
+                .abandon(QrLoginEnd::Cancelled, false, &mut stopping, &times)
+                .await;
+            remove(&paths);
+        }
+    }
+}
+
+/// The SDK asks who logged in before there is a session. Where the server does not say, there
+/// is no device to compare, and the failed login does not wait for a second answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_nobody_confirms_is_logged_out_without_a_question_for_its_device() {
+    let (server, state) = server().await;
+    let keyring = Arc::new(TestKeyring::default());
+    let paths = temp_paths("code-not-confirmed");
+    let phone = phone(&server).await;
+    let mode = SecretStoreMode::File;
+    let mut run = Run::start(&paths, &server, mode, &keyring, Times::default());
+    run.scanned(&phone).await;
+    {
+        let refused = json!({ "errcode": "M_FORBIDDEN", "error": "x" });
+        let mut state = state.lock().unwrap();
+        state.said = true;
+        state.then = Some(fake::Reply::Status(403, refused.to_string()));
+    }
+    Run::approve(&server, &state, &[]).await;
+    assert_eq!(run.failed().await, QrLoginEnd::Failed.into());
+    assert_eq!(asked(&server, "/account/whoami"), 1);
+    assert_eq!(asked(&server, REVOKED), 1);
+    assert!(!paths.login_store_dir().exists());
+    remove(&paths);
+}
+
+/// Only the server's word that it is another device counts: not that it names none, refuses
+/// to say or does not answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_is_kept_unless_the_server_names_another_device() {
+    let refused = json!({ "errcode": "M_FORBIDDEN", "error": "x" });
+    let keyring = Arc::new(TestKeyring::default());
+    for then in [
+        who(None),
+        fake::Reply::Status(403, refused.to_string()),
+        fake::Reply::Never,
+    ] {
+        let (server, state) = server().await;
+        let paths = temp_paths("code-named");
+        let phone = phone(&server).await;
+        let mode = SecretStoreMode::File;
+        let mut run = Run::start(&paths, &server, mode, &keyring, Times::default());
+        run.scanned(&phone).await;
+        state.lock().unwrap().then = Some(then);
+        Run::approve(&server, &state, &[]).await;
+        assert_eq!(run.step().await, QrLoginStep::Keys);
+        let active = run.ended().await.unwrap_or_else(|end| panic!("{end:?}"));
+        assert_eq!(asked(&server, "/account/whoami"), 2);
+        assert_eq!(asked(&server, REVOKED), 0);
+        assert!(paths.session_file().exists());
+        end(&paths, active).await;
+        remove(&paths);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -748,7 +929,7 @@ async fn a_login_that_began_over_https_sends_nothing_over_plain_http() {
 async fn a_server_that_leads_to_plain_http_is_told_and_not_asked_there() {
     const WELL_KNOWN: &str = "/.well-known/matrix/client";
     let (plain, _state) = server().await;
-    let settings = serde_json::json!({ "m.homeserver": { "base_url": plain.url } });
+    let settings = json!({ "m.homeserver": { "base_url": plain.url } });
     let elsewhere = format!("{}{WELL_KNOWN}", plain.url);
     let named = move || fake::Reply::Json(settings.to_string());
     let moved = move || fake::Reply::Moved(elsewhere.clone());
@@ -761,7 +942,7 @@ async fn a_server_that_leads_to_plain_http_is_told_and_not_asked_there() {
                 _ => fake::Reply::Status(404, "{}".to_owned()),
             })
         };
-        let server = fake::Server::answering(serde_json::json!({}), Box::new(answer)).await;
+        let server = fake::Server::answering(json!({}), Box::new(answer)).await;
         let front = Front::of(&server).await;
         let offered = offered(&front.url, Times::default().request).await;
         assert_eq!(offered, Err(QrLoginEnd::NeedsHttps));
@@ -1255,10 +1436,7 @@ fn what_the_other_device_sent_never_gets_into_what_is_said_or_logged() {
 #[test]
 fn the_app_registers_for_the_device_code_and_for_the_browser_that_renews_the_login() {
     let metadata: serde_json::Value = metadata().unwrap().deserialize_as_unchecked().unwrap();
-    assert_eq!(
-        metadata["redirect_uris"],
-        serde_json::json!(["http://127.0.0.1/"])
-    );
+    assert_eq!(metadata["redirect_uris"], json!(["http://127.0.0.1/"]));
     let grants = metadata["grant_types"].as_array().unwrap();
     for grant in [
         "authorization_code",

@@ -2651,6 +2651,7 @@ mod tests {
             flow: 1,
             peer: "a phone with a long device name".into(),
             own: true,
+            one_device: false,
             this_device: true,
             peer_verified: false,
             stage: VerifyStage::Compare {
@@ -5192,6 +5193,108 @@ mod tests {
                 scrolled_v.contains(btn) && scrolled_v.contains("User not found"),
                 "button and error must remain visible while scrolled ({stage:?}):\n{scrolled_v}"
             );
+        }
+    }
+
+    /// The line that says that the server has more people is in the window on a normal
+    /// screen and on a phone, below all the people that are shown, and takes nothing from a
+    /// low one: the button, the switch and the keys stay, and so do two of the people.
+    #[test]
+    fn the_line_about_more_people_pushes_nothing_out_of_the_window() {
+        use crate::manage::{NewPopup, Stage};
+        use crate::matrix::{PastMessages, UserMatch};
+        use crate::modal::Modal;
+
+        const HINT: &str = "More people match: type more";
+        let shown = |stage, past, found: usize, more, width, height| {
+            let mut popup = NewPopup::new(stage);
+            if stage == Stage::Invite {
+                popup.room = Some(("!rats:example.org".into(), "Rats".into()));
+            }
+            popup.user = crate::lineedit::LineEdit::from("bob");
+            popup.past = past;
+            popup.user_results = (0..found)
+                .map(|n| UserMatch {
+                    user_id: format!("@bob{n}:example.org"),
+                    display_name: None,
+                    avatar: None,
+                })
+                .collect();
+            popup.user_more = more;
+            let mut app = App::demo();
+            if width < 80 {
+                app.set_platform(crate::platform::Platform::Browser);
+                app.set_coarse_pointer(true);
+                app.set_key_bar(true);
+            }
+            app.modal = Some(Modal::New(Box::new(popup)));
+            let view = render(&mut app, width, height);
+            (app, view)
+        };
+        let people = |view: &str| view.matches("@bob").count();
+        for (stage, past) in [
+            (Stage::Direct, None),
+            (Stage::Invite, None),
+            (Stage::Invite, Some(PastMessages::Shareable)),
+            (Stage::Invite, Some(PastMessages::FromInvite)),
+        ] {
+            for (width, height) in [(80, 24), (41, 30), (36, 30)] {
+                let (_, view) = shown(stage, past, 10, true, width, height);
+                let at = format!("{stage:?}, {past:?}, {width}x{height}:\n{view}");
+                assert!(view.contains(HINT), "{at}");
+                assert_eq!(people(&view), 5, "{at}");
+                let last = view.find("@bob4").unwrap();
+                assert!(view.find(HINT).unwrap() > last, "{at}");
+            }
+            for width in [36, 41, 80, 100] {
+                for height in 3..=30 {
+                    for found in [0, 1, 2, 10] {
+                        let (_, before) = shown(stage, past, found, false, width, height);
+                        let (mut app, view) = shown(stage, past, found, true, width, height);
+                        let at = format!(
+                            "{stage:?}, {past:?}, {found} found, {width}x{height}:\n{view}"
+                        );
+                        for word in [
+                            " Start chat ",
+                            " Invite ",
+                            "Share past messages",
+                            "User ID",
+                            "Esc close",
+                        ] {
+                            assert_eq!(view.contains(word), before.contains(word), "{word}: {at}");
+                        }
+                        // Said whole or not at all.
+                        assert_eq!(view.contains(HINT), view.contains("More people"), "{at}");
+                        let page = people(&view);
+                        assert!(page >= people(&before).min(2), "{at}");
+
+                        // Marks beside the people say where there are more of them, and change
+                        // nothing else.
+                        let marks = |view: &str| (view.contains('▲'), view.contains('▼'));
+                        assert_eq!(marks(&view), (false, 0 < page && page < found), "{at}");
+                        if page == 0 || page == found {
+                            continue;
+                        }
+                        for (lines, up, down) in
+                            [(1, true, page + 1 < found), (found as i16, true, false)]
+                        {
+                            app.on_event(crate::input::InputEvent::Scroll {
+                                column: 0,
+                                row: 0,
+                                lines,
+                            });
+                            let gone = render(&mut app, width, height);
+                            let at = format!("{at}\n{lines} on:\n{gone}");
+                            assert_eq!(marks(&gone), (up, down), "{at}");
+                            assert_eq!(people(&gone), page, "{at}");
+                            assert_eq!(gone.contains(HINT), view.contains(HINT), "{at}");
+                            let last = format!("@bob{}", found - 1);
+                            assert_eq!(gone.contains(&last), !down, "{at}");
+                            assert!(!gone.contains("@bob0"), "{at}");
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -7785,6 +7888,7 @@ mod tests {
             (None, "● demo data"),
             (Some(SyncStatus::Synced), "● synced"),
             (Some(SyncStatus::Connecting), "◌ connecting…"),
+            (Some(SyncStatus::NoAnswer), "○ no answer"),
             (Some(SyncStatus::Offline), "○ offline"),
             (Some(SyncStatus::Stopped), "○ stopped"),
             (Some(SyncStatus::Error("err".into())), "✕ sync error"),

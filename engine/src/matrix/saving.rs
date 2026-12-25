@@ -13,13 +13,17 @@
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::Result;
-use matrix_sdk::{Client, SendOutsideWasm};
+use matrix_sdk::config::RequestConfig;
+use matrix_sdk::ruma::api::client::session::login;
+use matrix_sdk::ruma::api::client::uiaa::{MatrixUserIdentifier, UserIdentifier};
+use matrix_sdk::{Client, SendOutsideWasm, reqwest};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::oneshot;
+use url::Url;
 
 use super::auth::renews;
 use super::{
@@ -27,6 +31,7 @@ use super::{
     wait_panic_abandon,
 };
 use crate::locks::lock_or_recover;
+use crate::logsafe::Why;
 use crate::rt;
 use crate::time::Instant;
 
@@ -41,6 +46,9 @@ pub(super) const LOGOUT_MOST: Duration = Duration::from_secs(30);
 
 /// The same while the app closes and nothing is changed here yet.
 pub(super) const LOGOUT_CLOSING: Duration = Duration::from_millis(1500);
+
+/// The pause before a session that the server could not log out is tried once more.
+const LOGOUT_AGAIN: Duration = Duration::from_secs(1);
 
 /// Said after why a login was not kept, where its session was logged out again.
 const NOT_KEPT: &str = "The login was not kept: its new session was logged out again.";
@@ -95,37 +103,54 @@ impl Saving {
         self.begun.load(Ordering::SeqCst)
     }
 
-    /// Sends the login by password `request` of `client` ([`Self::see`]). `renewed` is the
-    /// user and the device of a login again: that device's session is left alone, for
-    /// logging it out would delete the device with its keys.
-    pub(super) async fn ask<T>(
+    /// Sends the login by password `request` by way of `client` ([`Self::see`]): the
+    /// server's answer. `renewed` is the user and the device of a login again: that
+    /// device's session is left alone, for logging it out would delete the device with
+    /// its keys.
+    ///
+    /// `client` is not logged in by it, and that is why the SDK's own login is not used:
+    /// it begins at once to look after the account's encryption, in a task that nothing
+    /// ends, and what that asks for would reach the server after a session that is not
+    /// kept was logged out.
+    pub(super) async fn ask(
         &self,
         client: &Client,
         renewed: Option<(&str, &str)>,
-        request: impl Future<Output = matrix_sdk::Result<T>> + SendOutsideWasm + 'static,
-    ) -> matrix_sdk::Result<()> {
-        let client = client.clone();
+        request: login::v3::Request,
+    ) -> matrix_sdk::Result<login::v3::Response> {
+        let made: Arc<OnceLock<login::v3::Response>> = Arc::default();
+        let sending = {
+            let (client, made) = (client.clone(), made.clone());
+            async move {
+                let request = client.send(request);
+                let sent = request.with_request_config(RequestConfig::short_retry());
+                let _ = made.set(sent.await?);
+                Ok(())
+            }
+        };
+        let homeserver = client.homeserver();
         let renewed = renewed.map(|(user, device)| (user.to_owned(), device.to_owned()));
-        self.see(request, async move {
-            let (user, device) = session_of(&client)?;
-            if renewed.is_some_and(|(of, old)| renews((&of, &old), (&user, &device))) {
+        let session = made.clone();
+        let undo = async move {
+            let made = session.get()?;
+            let new = (made.user_id.as_str(), made.device_id.as_str());
+            if renewed.is_some_and(|(of, old)| renews((&of, &old), new)) {
                 return None;
             }
-            let stays = |why: crate::logsafe::Why| {
-                tracing::warn!(%why, "could not log out a session that was not saved");
-                Left::Device
-            };
-            let left = match rt::timeout(LOGOUT_MOST, client.matrix_auth().logout()).await {
-                Ok(Ok(_)) => Left::Nothing,
-                Ok(Err(err)) => stays(crate::logsafe::kind(&err)),
+            let logout = log_out(&homeserver, &made.access_token);
+            let left = match rt::timeout(LOGOUT_MOST, logout).await {
+                Ok(Ok(())) => Left::Nothing,
+                Ok(Err(why)) => stays(why),
                 Err(_) => stays(crate::logsafe::TIMED_OUT),
             };
             Some(NotKept {
                 left,
-                account: Some(user),
+                account: Some(made.user_id.to_string()),
             })
-        })
-        .await
+        };
+        self.see(sending, undo).await?;
+        let made = made.get().cloned();
+        made.ok_or(matrix_sdk::Error::AuthenticationRequired)
     }
 
     /// Sends the login `request` in a task of its own: stopped while the answer is on its
@@ -200,7 +225,71 @@ impl Saving {
     }
 }
 
+/// The request of a login by password: of a new device named `name`, or of `device`
+/// again. `user` is a name at that server or a whole user id.
+pub(super) fn password_login(
+    user: &str,
+    password: &str,
+    device: Option<&str>,
+    name: &str,
+) -> login::v3::Request {
+    let user = UserIdentifier::Matrix(MatrixUserIdentifier::new(user.to_owned()));
+    let password = login::v3::Password::new(user, password.to_owned());
+    let mut request = login::v3::Request::new(login::v3::LoginInfo::Password(password));
+    request.device_id = device.map(Into::into);
+    request.initial_device_display_name = Some(name.to_owned());
+    request.refresh_token = true;
+    request
+}
+
+fn stays(why: Why) -> Left {
+    tracing::warn!(%why, "could not log out a session that was not saved");
+    Left::Device
+}
+
+/// Ends the session of `access_token` at `homeserver`, where it was made by password. The
+/// client that asked for it is not logged in ([`Saving::ask`]), so this is a request of
+/// its own. As the client's requests, it is sent once more where the server could not take
+/// it.
+async fn log_out(homeserver: &Url, access_token: &str) -> Result<(), Why> {
+    #[cfg(not(target_family = "wasm"))]
+    let http = super::session::http_client(homeserver.scheme() != "http")
+        .build()
+        .map_err(|err| crate::logsafe::kind(&err))?;
+    #[cfg(target_family = "wasm")]
+    let http = reqwest::Client::new();
+    let at = format!(
+        "{}/_matrix/client/v3/logout",
+        homeserver.as_str().trim_end_matches('/')
+    );
+    let mut tried = false;
+    loop {
+        let request = http
+            .post(&at)
+            .bearer_auth(access_token)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body("{}");
+        let (why, again) = match request.send().await.map(|answer| answer.status()) {
+            Ok(status) if status.is_success() => return Ok(()),
+            Ok(status) => {
+                let why = Why::Http {
+                    status: status.as_u16(),
+                    code: None,
+                };
+                (why, status.as_u16() == 429 || status.is_server_error())
+            }
+            Err(err) => (crate::logsafe::kind(&err), true),
+        };
+        if tried || !again {
+            return Err(why);
+        }
+        tried = true;
+        rt::sleep(LOGOUT_AGAIN).await;
+    }
+}
+
 /// The user and the device `client` is logged in as.
+#[cfg(not(target_family = "wasm"))]
 pub(super) fn session_of(client: &Client) -> Option<(String, String)> {
     let (user, device) = client.user_id().zip(client.device_id())?;
     Some((user.to_string(), device.to_string()))

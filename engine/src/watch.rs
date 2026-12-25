@@ -436,7 +436,9 @@ mod tests {
         let mut instance = std::process::Command::new(&named)
             .args([
                 "-c",
-                "trap 'exit 7' USR1; : > \"$1\"; while :; do sleep 0.05; done",
+                // For as long as this test program is there, should it be killed meanwhile.
+                "trap 'exit 7' USR1; : > \"$1\"; \
+                 while kill -0 $PPID 2> /dev/null; do sleep 0.05; done",
                 "sh",
             ])
             .arg(&ready)

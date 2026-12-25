@@ -2803,6 +2803,13 @@ impl App {
         }
     }
 
+    /// The browser has lost its network: the bar says so at once.
+    pub fn network_gone(&mut self) {
+        if !self.logged_out {
+            self.send_matrix(MatrixCmd::NetworkGone);
+        }
+    }
+
     /// Asks the Matrix worker to pause sync and the send queue before the browser freezes
     /// the tab (`A1-8`, `A1-9`).
     pub fn pause_sync(&mut self) {
@@ -5738,6 +5745,11 @@ impl App {
         if let Some(room_id) = self.room_id() {
             self.complete.mark_namesakes(&room_id, &mut messages);
         }
+        if let Some(security) = &self.verify.security {
+            for message in &mut messages {
+                message.say_what_helps(security);
+            }
+        }
         let selected_id = same_timeline
             .then(|| {
                 self.timeline
@@ -6571,6 +6583,7 @@ impl App {
                     _,
                     crate::devices::Click::SetUpRecovery
                     | crate::devices::Click::ResetRecoveryKey
+                    | crate::devices::Click::RecoveryKey
                     | crate::devices::Click::Catch,
                 ) => self.open_recovery_at(click),
                 _ => {}
@@ -7854,7 +7867,8 @@ impl App {
             MatrixEvent::UserSearchResults {
                 generation,
                 results,
-            } => self.on_user_search_results(generation, results),
+                more,
+            } => self.on_user_search_results(generation, results, more),
             MatrixEvent::DirectoryResults(page) => self.on_directory_results(page),
             MatrixEvent::DirectoryError {
                 generation,
@@ -9502,6 +9516,12 @@ impl App {
             Some(Modal::New(ref popup)) if popup.stage == crate::manage::Stage::Browse
         ) {
             self.scroll_dir_browse(amount.delta(1).signum());
+            self.dirty = true;
+            return;
+        }
+        if let Some(Modal::New(popup)) = &mut self.modal {
+            // The other windows of this kind list nothing but the people found.
+            popup.scroll_user_search(amount.delta(1));
             self.dirty = true;
             return;
         }

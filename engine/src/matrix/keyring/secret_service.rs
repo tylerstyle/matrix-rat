@@ -387,8 +387,6 @@ fn map_zbus_error(err: ZbusError) -> KeyringError {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::io::{BufRead, BufReader};
-    use std::process::{Child, Command, Stdio};
     use std::sync::{Arc, Mutex};
 
     use futures::StreamExt;
@@ -396,6 +394,7 @@ mod tests {
 
     use super::*;
     use crate::matrix::keyring::write_and_verify_keyring;
+    use crate::testbus::TestBus;
 
     #[tokio::test]
     async fn a_test_never_reaches_the_keyring_of_the_session() {
@@ -406,6 +405,10 @@ mod tests {
             keyring.connect().await,
             Err(KeyringError::Unavailable(_))
         ));
+    }
+
+    fn private_bus(name: &str) -> TestBus {
+        TestBus::start(name).expect("dbus-daemon must be installed to run secret service test")
     }
 
     fn sample_key() -> KeyringKey {
@@ -420,39 +423,6 @@ mod tests {
             !shown.contains("/run") && shown.contains("address: true"),
             "{shown}"
         );
-    }
-
-    struct DbusDaemonGuard {
-        child: Child,
-        address: String,
-    }
-
-    impl Drop for DbusDaemonGuard {
-        fn drop(&mut self) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
-
-    fn start_private_dbus_daemon() -> DbusDaemonGuard {
-        let mut child = Command::new("dbus-daemon")
-            // Not `--session`: that could start the desktop's own keyring.
-            .args([
-                crate::testbus::config_arg().as_str(),
-                "--print-address=1",
-                "--nofork",
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("dbus-daemon must be installed to run secret service test");
-        let stdout = child.stdout.take().unwrap();
-        let mut reader = BufReader::new(stdout);
-        let mut address = String::new();
-        reader.read_line(&mut address).unwrap();
-        let address = address.trim().to_owned();
-        assert!(!address.is_empty(), "dbus-daemon did not print address");
-        DbusDaemonGuard { child, address }
     }
 
     type StoredSecretItem = (HashMap<String, String>, String, Vec<u8>);
@@ -684,7 +654,7 @@ mod tests {
 
     #[tokio::test]
     async fn dbus_secret_service_roundtrip_over_private_bus() {
-        let daemon = start_private_dbus_daemon();
+        let daemon = private_bus("keyring");
         let state = Arc::new(Mutex::new(FakeSecretDaemonState::default()));
         let service_task = spawn_fake_secret_service(&daemon.address, state.clone()).await;
 
@@ -732,7 +702,7 @@ mod tests {
 
     #[tokio::test]
     async fn dbus_missing_service_returns_unavailable() {
-        let daemon = start_private_dbus_daemon();
+        let daemon = private_bus("keyring-none");
         let client = SecretServiceKeyring::with_address(&daemon.address);
         let err = client.read(&sample_key()).await.unwrap_err();
         assert!(matches!(err, KeyringError::Unavailable(_)), "{err:?}");

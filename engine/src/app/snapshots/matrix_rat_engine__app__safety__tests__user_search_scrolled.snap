@@ -1,0 +1,34 @@
+---
+source: engine/src/app/safety.rs
+expression: view
+---
+" ☰ Rooms                                " Hidden by multi-width symbols: [(2, " ")]
+"╭ 2 #Rats ──────────────────────────────╮"
+"│                                       │"
+"│                                       │"
+"│                                       │"
+"│╭ Start a direct chat ────────────────╮│"
+"││ Search by name or enter a user ID   ││"
+"││ like @name:server. Any existing     ││"
+"││ chat is opened.                     ││"
+"││                                     ││"
+"││ User ID      p____________________  ││"
+"││   P  Person 1  @p1:example.org    ▲ ││"
+"││   P  Person 2  @p2:example.org      ││"
+"││ › P  Perso…  @p3:example.org  info  ││"
+"││   P  Person 4  @p4:example.org      ││"
+"││   P  Person 5  @p5:example.org    ▼ ││"
+"││   More people match: type more      ││"
+"││                                     ││"
+"││  Start chat                         ││"
+"││                                     ││"
+"││                                     ││"
+"││                                     ││"
+"││                                     ││"
+"│╰──────── ↑↓ pick · Enter · Esc close ╯│"
+"│  hello from bob                       │"
+"╰───────────────────────────────────────╯"
+"╭ 3 Message ───────────────── A  alice ─╮"
+"│ Type a message…                 📎 🙂 │" Hidden by multi-width symbols: [(35, " "), (38, " ")]
+"╰───────────────────────────────────────╯"
+" ◌ connecting…  ☰ rooms     F3 rat-dark " Hidden by multi-width symbols: [(17, " ")]

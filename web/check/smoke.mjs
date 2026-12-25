@@ -1089,6 +1089,9 @@ async function putAwayOffers(page, wait = 20000) {
     await page.key("Escape", "Escape", 27);
     free = await page.waitGone(offer, 5000);
   }
+  // The offer took the message box away by itself: for 0.7 s after that a tap on the key bar
+  // does nothing (`BAR_RESTS` in engine/src/app/typed.rs). Nobody is that quick, a check is.
+  await sleep(700);
   return { offer, free };
 }
 // What each test account's starts offered, as last seen: "" for nothing.
@@ -1155,7 +1158,7 @@ function isSyncedScreen(t, requireRooms = true) {
     && (!requireRooms || !t.includes("no rooms yet"))
     && !t.includes("Log in to Matrix")
     && !t.includes("Re-authenticate")
-    && !/connecting…|offline|stopped|sync error/.test(bottom);
+    && !/connecting…|no answer|offline|stopped|sync error/.test(bottom);
 }
 
 // --- 1. Without ?demo: the login screen; answers of a login by the browser --------
@@ -7199,6 +7202,15 @@ if (sessionUrl && part("session")) {
   cut = true;
   const offline = (value) => page.cmd("Network.emulateNetworkConditions",
     { offline: value, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+  // The status line says so as soon as the browser knows, not when a request fails; and it
+  // did not say so before.
+  const bottomSays = (t, word) => t.split("\n").slice(-2).join("\n").includes(word);
+  const wasSynced = await page.waitFor((t) => synced(t) && !bottomSays(t, "offline"), "synced before", 60000);
+  await offline(true);
+  const saidOffline = await page.waitFor((t) => bottomSays(t, "offline"), "offline without a network", 2000);
+  await offline(false);
+  ok("without a network the status line says offline at once, and synced again once it is back",
+    wasSynced && saidOffline && await page.waitFor(synced, "the sync with the network back", 20000));
   await offline(true);
   await page.navigate(sessionUrl);
   const offlineRooms = await page.waitFor((t) => t.includes("Rooms") && !t.includes("no rooms yet") &&
@@ -7732,7 +7744,7 @@ if (sessionUrl && part("session")) {
             if (!t) return "empty";
             if (t.includes("Log in to Matrix") || t.includes("Re-authenticate")) return "login";
             const bottom = t.split("\n").slice(-2).join("\n");
-            for (const marker of ["sync error", "connecting…", "offline", "stopped"]) {
+            for (const marker of ["sync error", "connecting…", "no answer", "offline", "stopped"]) {
               if (bottom.includes(marker)) return marker;
             }
             return isSyncedScreen(t) ? "synced" : "unsynced";
@@ -24893,19 +24905,8 @@ if (sessionUrl && part("phone-live")) {
         5000,
       );
       if (r3PausedId) {
-        // After cancelling in-flight login, matrix-sdk's background secret-storage probe
-        // can race with saving.rs's automatic logout and receive 401; scoped to R3 only.
-        expectedFailures.push({
-          path: "/_matrix/client/v3/user/…/account_data/m.secret_storage.default_key",
-          status: 401,
-          after: "phone-live setup: three throwaway accounts and isolated rooms created",
-        });
-        // The SDK then asks for new tokens, which Tuwunel refuses with a 403.
-        expectedFailures.push({
-          path: "/_matrix/client/v3/refresh",
-          status: 403,
-          after: "phone-live setup: three throwaway accounts and isolated rooms created",
-        });
+        // Nothing is asked for an account whose login is not kept: a request that the server
+        // refuses after the logout would be a failure of this suite.
         await r3Page.cmd("Fetch.continueRequest", { requestId: r3PausedId }).catch(() => {});
       }
       await r3Page.cmd("Fetch.disable").catch(() => {});
@@ -26128,6 +26129,78 @@ if (sessionUrl && part("new-chat")) {
     return { id: el?.id ?? "", value: el?.value ?? null, name: el?.getAttribute?.("placeholder") ?? "" };
   })()`);
 
+  // Ten people are found, half of them in view: a swipe brings the others, and picks nobody.
+  // The answer to the search is made here, the tenth in it is `b`: ten accounts that can find
+  // each other are slow to make.
+  const people = async (page, b, openDirect) => {
+    const server = b.user_id.split(":").slice(1).join(":");
+    const results = Array.from({ length: 10 }, (_, n) => ({
+      user_id: n < 9 ? `@rat${n}:${server}` : b.user_id, display_name: `Rat ${n}`,
+    }));
+    const search = {
+      method: "Fetch.requestPaused",
+      predicate: (data) => data.sessionId === page.sessionId,
+      resolve: (params) => {
+        eventListeners.push(search);
+        page.cmd("Fetch.fulfillRequest", {
+          requestId: params.requestId,
+          responseCode: 200,
+          responseHeaders: [
+            { name: "Content-Type", value: "application/json" },
+            { name: "Access-Control-Allow-Origin", value: "*" },
+          ],
+          body: Buffer.from(JSON.stringify({ results, limited: true })).toString("base64"),
+        }).catch(() => {});
+      },
+    };
+    const seen = {};
+    // Whom the list shows, and the signs in it: the marks for more, the highlight.
+    const list = (t) => {
+      const rows = t.split("\n").filter((row) => /Rat \d/.test(row)).join("\n");
+      return [...rows.matchAll(/Rat (\d)|[▲▼›]/g)].map((m) => m[1] ?? m[0]).join("");
+    };
+    // From one name on the screen to `rows` rows above it (below it, if negative).
+    const swipe = async (name, rows, id) => {
+      const [at, g] = [await page.find(name), await page.geometry()];
+      if (!at) throw new Error(`${name} is not on the screen`);
+      await page.swipe(at[0], at[1], at[1] - rows * g.cellH, 10, id);
+    };
+    const inWindow = async (people) =>
+      (await page.waitFor((t) => list(t) === people, `the people ${people}`, 5000)) &&
+      (await field(page)).value === "rat";
+    eventListeners.push(search);
+    try {
+      await page.cmd("Fetch.enable", { patterns: [{ urlPattern: "*/user_directory/search*", requestStage: "Request" }] });
+      seen.window = await openDirect();
+      await page.cmd("Input.insertText", { text: "rat" });
+      seen.five = await inWindow("01234▼");
+      seen.more = (await page.text()).includes("More people match: type more");
+      await swipe("Rat 4", 8, 880);
+      seen.last = await inWindow("5▲6789");
+      await page.screenshot("new-chat-people.png");
+      await swipe("Rat 5", -8, 881);
+      seen.first = await inWindow("01234▼");
+      await swipe("Rat 4", 8, 882);
+      seen.lastAgain = await inWindow("5▲6789");
+      // (Not while the list still glides.)
+      await sleep(1500);
+      const at = await page.find("Rat 9");
+      if (at) await page.tap(at[0], at[1], 883);
+      seen.tenth = await page.waitFor((t) => t.includes("User info") && t.includes("@nc_b_"), "the tenth person's profile", 5000);
+      for (let i = 0; i < 3 && /User info|Start a direct chat/.test(await page.text()); i++) {
+        await page.key("Escape", "Escape", 27);
+        await sleep(500);
+      }
+      seen.closed = !/User info|Start a direct chat/.test(await page.text());
+    } finally {
+      await page.cmd("Fetch.disable").catch(() => {});
+      const at = eventListeners.indexOf(search);
+      if (at >= 0) eventListeners.splice(at, 1);
+    }
+    ok("new-chat: a swipe goes through the people found to the tenth, who is picked with a tap",
+      Object.values(seen).every(Boolean), JSON.stringify(seen));
+  };
+
   const talk = async (page, a, b) => {
     let touchId = 900;
     // The window that asks for a person's address.
@@ -26169,6 +26242,7 @@ if (sessionUrl && part("new-chat")) {
       await its.loginOnPhone(page, a);
       seen.synced = (await page.waitFor((t) => isSyncedScreen(t, true), "the new-chat login", 60000)) &&
         (await afterLogin(page, a.username));
+      await people(page, b, openDirect);
 
       eventListeners.push(createEntry);
       await page.cmd("Fetch.enable", { patterns: [{ urlPattern: "*/createRoom*", requestStage: "Request" }] });

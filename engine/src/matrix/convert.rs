@@ -495,7 +495,7 @@ pub(super) fn preview(content: &TimelineItemContent) -> String {
                 }
                 MessageType::Location(loc) => format!("📍 {}", location_label(loc)),
                 MessageType::File(file) => format!("📎 {}", file.filename()),
-                other => other.body().to_owned(),
+                other => super::asked::body(other),
             },
             MsgLikeKind::Sticker(_) => "sent a sticker".to_owned(),
             MsgLikeKind::Poll(poll) => {
@@ -696,7 +696,7 @@ pub(super) fn event_message(
                         original
                             .content
                             .as_message()
-                            .map(|m| m.body().to_owned())
+                            .map(|m| super::asked::body(m.msgtype()))
                             .unwrap_or_else(|| "a message".to_owned()),
                     ),
                     _ => (String::new(), "an earlier message".to_owned()),
@@ -844,6 +844,10 @@ pub(super) fn event_message(
                             summary
                         }
                         MessageType::Location(c) => format_location(c),
+                        MessageType::VerificationRequest(_) => {
+                            message.kind = MsgKind::Notice;
+                            super::asked::ASKED.to_owned()
+                        }
                         other => other.body().to_owned(),
                     };
                 }

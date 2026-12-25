@@ -35,8 +35,7 @@ impl Drop for App {
 
 impl App {
     fn new(name: &str) -> Self {
-        let name = format!("matrix-rat-start-{name}-{}", std::process::id());
-        let root = std::env::temp_dir().join(name);
+        let root = crate::matrix::test_folder(&format!("start-{name}"));
         let _ = std::fs::remove_dir_all(&root);
         Self { root }
     }

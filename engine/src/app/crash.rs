@@ -973,6 +973,7 @@ mod tests {
             flow: 1,
             peer: "Other device".to_owned(),
             own: true,
+            one_device: false,
             this_device: false,
             peer_verified: false,
             stage: VerifyStage::Requested,

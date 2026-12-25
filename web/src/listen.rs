@@ -1049,6 +1049,12 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
         let shell = shell.clone();
         move |_| shell.nudge_sync()
     })?;
+    // That there is no network can be relied on, unlike that there is one: the server need not
+    // be reachable for `online`.
+    on(&window, "offline", {
+        let shell = shell.clone();
+        move |_| shell.network_gone()
+    })?;
     on(&window, "pageshow", {
         let shell = shell.clone();
         move |event| {
