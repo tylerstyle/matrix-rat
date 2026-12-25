@@ -715,6 +715,10 @@ mod tests {
                 !text.contains("These people have a new encryption identity"),
                 "{w}x{h}:\n{text}"
             );
+            assert!(
+                !text.contains("You had verified these people"),
+                "{w}x{h}:\n{text}"
+            );
         }
     }
 }
