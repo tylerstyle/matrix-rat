@@ -149,6 +149,7 @@ fn install_trap_stop_handler_peer(peer: &Rc<PeerSession>) {
             return JsValue::UNDEFINED;
         };
         peer.lost.set(true);
+        dom::shut_db_gate_for_good();
         peer.cleanup_storage_keys();
         let shell = peer.shell.try_borrow_mut().ok().and_then(|mut s| s.take());
         peer.transport.close();
@@ -195,6 +196,7 @@ fn untrack_granted(release: &Function) {
 /// one, reloaded) can run the session. The module runs nothing more after a panic.
 pub(crate) fn let_go_of_all() {
     clear_trap_stop_handler();
+    dom::shut_db_gate_for_good();
     GRANTED.with(|granted| {
         if let Ok(mut granted) = granted.try_borrow_mut() {
             for release in granted.drain(..) {
@@ -522,6 +524,7 @@ impl Here {
                 service_worker::on_stopped();
             }
         }
+        dom::shut_db_gate_for_good();
         let worker = self.worker.borrow_mut().take();
         if let Some(worker) = worker {
             worker.release();
@@ -529,16 +532,59 @@ impl Here {
     }
 }
 
+/// Stops a page that is still the session's, but was refused a write while it was frozen
+/// (the gate, [`dom::shut_db_gate`]): what the SDK has in memory is ahead of its stores, and
+/// going on with that would lose keys. A new start reads what is stored.
+async fn stop_after_refusal(shell: Rc<Shell>, active: Option<ActiveLock>) {
+    let stopped_before = match &active {
+        Some(ActiveLock::WebLocks(here)) => {
+            here.shell.borrow_mut().take();
+            here.lose_started.replace(true)
+        }
+        Some(ActiveLock::Peer(peer)) => {
+            peer.shell.borrow_mut().take();
+            peer.lost.replace(true)
+        }
+        None => false,
+    };
+    if stopped_before {
+        return;
+    }
+    clear_trap_stop_handler();
+    dom::shut_db_gate_for_good();
+    dom::log_kind("a write was refused while the page was frozen: this page stopped");
+    // The login's record is apart from the stores, and this page's: tokens refreshed
+    // meanwhile are saved as the worker ends.
+    shell.disarm_write_fence();
+    shell.lose(page::RELOAD_TO_CONTINUE);
+    shell.worker_stopped().await;
+    match active {
+        Some(ActiveLock::WebLocks(here)) => {
+            let worker = here.worker.borrow_mut().take();
+            if let Some(worker) = worker {
+                worker.release();
+            }
+            here.let_go_of_page();
+        }
+        Some(ActiveLock::Peer(peer)) => {
+            peer.cleanup_storage_keys();
+            peer.transport.close();
+        }
+        None => {}
+    }
+}
+
 /// Called synchronously from `document`'s `"freeze"` listener (`A1-8`, `A1-9`, `H1`).
 /// Arms the session write fence synchronously (preventing `token_saver`, `SaveDraft`,
-/// `UnknownToken`, or shutdown from mutating shared `mr.session`/IndexedDB), pauses sync,
-/// and releases `mr.worker` while keeping `mr.page` so another tab's `"Use here"` never
+/// `UnknownToken`, or shutdown from mutating shared `mr.session`/IndexedDB), shuts the gate
+/// before the SDK's own writes, pauses sync, and releases `mr.worker` while keeping `mr.page` so another tab's `"Use here"` never
 /// deadlocks. (Drafts were already flushed on `visibilitychange:hidden` before freeze.)
 pub(crate) fn on_freeze(shell: &Rc<Shell>) {
     if shell.stopped() {
         return;
     }
     shell.arm_write_fence();
+    dom::shut_db_gate();
     shell.run(Work::PauseSync);
     let active = ACTIVE_SESSION.with(|slot| {
         slot.try_borrow().ok().and_then(|slot| {
@@ -642,6 +688,11 @@ pub(crate) fn on_resume(shell: &Rc<Shell>) {
                                         worker.release();
                                     } else {
                                         *here.worker.borrow_mut() = Some(worker);
+                                        if !dom::reopen_db_gate() {
+                                            let active = Some(ActiveLock::WebLocks(here));
+                                            stop_after_refusal(shell, active).await;
+                                            return;
+                                        }
                                         shell.disarm_write_fence();
                                         dom::log_kind(
                                             "page resumed: re-acquired worker lock and resumed sync",
@@ -676,11 +727,17 @@ pub(crate) fn on_resume(shell: &Rc<Shell>) {
                 wasm_bindgen_futures::spawn_local(async move {
                     peer.stop_taken_over(false, true).await;
                 });
-            } else {
+            } else if dom::reopen_db_gate() {
                 shell.disarm_write_fence();
                 shell.run(Work::ResumeSync);
                 shell.nudge_sync();
+            } else {
+                let active = Some(ActiveLock::Peer(peer));
+                wasm_bindgen_futures::spawn_local(stop_after_refusal(shell.clone(), active));
             }
+        }
+        None if !dom::reopen_db_gate() => {
+            wasm_bindgen_futures::spawn_local(stop_after_refusal(shell.clone(), None));
         }
         None => {
             // `?demo` or unsupported single-tab mode: safe to resume/nudge sync directly.
@@ -1082,6 +1139,7 @@ impl PeerSession {
                 service_worker::on_stopped();
             }
         }
+        dom::shut_db_gate_for_good();
         self.cleanup_storage_keys();
         if notify_stealer {
             self.transport.send(&PeerMsg::Stopped(self.tab_id.clone()));

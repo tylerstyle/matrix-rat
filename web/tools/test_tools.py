@@ -1768,6 +1768,7 @@ class PrecompressTests(unittest.TestCase):
             "cb.writeText",
             "localStorage.removeItem",
             "window.__mrCrashOverlay",
+            "window.__mrDbGate",
             "isValidNote",
             "trapNote",
             "recordTrap",
@@ -2038,9 +2039,22 @@ function runScaffold({
       serviceWorker: swObj,
     },
   };
+  // Stand-ins for the browser's databases, for the gate before them.
+  ctx.IDBDatabase = class { transaction() { return { addEventListener() {}, abort() {} }; } };
+  ctx.IDBFactory = class { open() {} deleteDatabase() {} };
+  ctx.DOMException = DOMException;
   vm.runInNewContext(process.env.SCAFFOLD_JS, ctx);
   return {
     api: windowObj.__mrCrashOverlay,
+    gate: windowObj.__mrDbGate,
+    mayWrite: () => {
+      try {
+        new ctx.IDBDatabase().transaction("a", "readwrite");
+        return true;
+      } catch (_) {
+        return false;
+      }
+    },
     windowObj,
     byId: (id) => attrsMap.get(id),
     localStorage,
@@ -2205,6 +2219,19 @@ const validNote = [
   noSessStore.byId("overlay-reset-cache").click();
   assert.strictEqual(noSessStore.getReloadCount(), 0);
   assert.strictEqual(noSessStore.byId("overlay-reset-cache").hidden, true);
+}
+
+// 2b-gate. A page that stops writes no more from the moment its locks go: whoever gets them
+// may write.
+{
+  const { api, gate, mayWrite } = runScaffold();
+  gate.arm();
+  const atRelease = [];
+  api.registerLock(() => { atRelease.push(mayWrite()); });
+  assert.strictEqual(mayWrite(), true);
+  api.teardown();
+  assert.deepStrictEqual(atRelease, [false]);
+  assert.strictEqual(gate.reopen(), false);
 }
 
 // 2c. Nit 2 (repeated teardown skips redundant DOM/SW queries) & Nit 3 (throwing err.name getter)
@@ -2717,6 +2744,200 @@ Promise.all([checkBarReload(), checkRegisterStop()]).catch((err) => { console.er
             env=env,
             check=False,
         )
+        self.assertEqual(res.returncode, 0, msg=f"stdout={res.stdout}\nstderr={res.stderr}")
+
+    def test_the_gate_before_the_stores_refuses_writes_only_while_it_is_shut(self) -> None:
+        """DB_GATE_JS in Node, on stand-ins for the browser's databases: nothing is wrapped
+        before `arm`, a shut gate refuses at once and lets reading through, writes under way
+        are undone, and after a refusal it does not open again."""
+        node = shutil.which("node")
+        self.assertIsNotNone(node, "node must be on PATH")
+        harness = r"""
+const assert = require("assert");
+const vm = require("vm");
+
+function page() {
+  class Target {
+    constructor() { this.on = new Map(); }
+    addEventListener(type, fn) {
+      if (!this.on.has(type)) this.on.set(type, []);
+      this.on.get(type).push(fn);
+    }
+    fire(type) {
+      let stopped = false;
+      const ev = { type, target: this, stopImmediatePropagation() { stopped = true; } };
+      for (const fn of this.on.get(type) || []) {
+        if (stopped) return;
+        fn(ev);
+      }
+    }
+  }
+  class Tx extends Target {
+    constructor(mode) { super(); this.mode = mode; this.aborted = 0; this.committing = false; }
+    abort() {
+      if (this.committing) throw new Error("InvalidStateError");
+      this.aborted += 1;
+    }
+  }
+  const made = [];
+  class IDBDatabase {
+    transaction(stores, mode, options) {
+      const tx = new Tx(mode === undefined ? "readonly" : mode);
+      tx.asked = [this, stores, mode, options];
+      made.push(tx);
+      return tx;
+    }
+  }
+  class IDBFactory {
+    open(name, version) {
+      const request = new Target();
+      request.asked = [this, name, version];
+      request.transaction = null;
+      return request;
+    }
+    deleteDatabase(name) { return { asked: [this, name] }; }
+  }
+  const window = {};
+  const ctx = { window, IDBDatabase, IDBFactory, DOMException, Reflect };
+  const plain = {
+    transaction: IDBDatabase.prototype.transaction,
+    open: IDBFactory.prototype.open,
+    deleteDatabase: IDBFactory.prototype.deleteDatabase,
+  };
+  vm.runInNewContext(process.env.GATE_JS, ctx);
+  return { gate: window.__mrDbGate, db: new IDBDatabase(), factory: new IDBFactory(), Tx, IDBDatabase, IDBFactory, plain, made };
+}
+const refusedWith = (fn) => assert.throws(fn, (err) => err.name === "AbortError");
+
+// Not armed (the demo, a page without the app): the browser's own functions, whatever is called.
+{
+  const { gate, db, IDBDatabase, IDBFactory, plain } = page();
+  assert.strictEqual(Object.isFrozen(gate), true);
+  gate.shutForNew();
+  gate.shut();
+  assert.strictEqual(IDBDatabase.prototype.transaction, plain.transaction);
+  assert.strictEqual(IDBFactory.prototype.open, plain.open);
+  assert.strictEqual(IDBFactory.prototype.deleteDatabase, plain.deleteDatabase);
+  assert.strictEqual(db.transaction("a", "readwrite").mode, "readwrite");
+  assert.strictEqual(gate.reopen(), true);
+  assert.strictEqual(gate.refused(), false);
+}
+// Armed and open: the calls go through as they were made. Armed again, it is wrapped once.
+{
+  const { gate, db, factory, IDBDatabase } = page();
+  gate.arm();
+  const once = IDBDatabase.prototype.transaction;
+  gate.arm();
+  assert.strictEqual(IDBDatabase.prototype.transaction, once);
+  const options = { durability: "relaxed" };
+  assert.deepStrictEqual(db.transaction(["a", "b"], "readwrite", options).asked, [db, ["a", "b"], "readwrite", options]);
+  assert.strictEqual(db.transaction("a").mode, "readonly");
+  assert.deepStrictEqual(factory.open("x", 3).asked, [factory, "x", 3]);
+  assert.deepStrictEqual(factory.deleteDatabase("x").asked, [factory, "x"]);
+}
+// Shut and nothing asked for: it opens again, and writes go through.
+{
+  const { gate, db } = page();
+  gate.arm();
+  gate.shut();
+  assert.strictEqual(db.transaction("a").mode, "readonly");
+  assert.strictEqual(db.transaction("a", "readonly").mode, "readonly");
+  assert.strictEqual(gate.refused(), false);
+  assert.strictEqual(gate.reopen(), true);
+  assert.strictEqual(db.transaction("a", "readwrite").mode, "readwrite");
+}
+// Shut: a write, an open and a delete are refused at once, before the browser hears of them;
+// it stays shut, also after another freeze.
+for (const ask of [
+  ({ db }) => db.transaction("a", "readwrite"),
+  ({ factory }) => factory.open("x"),
+  ({ factory }) => factory.deleteDatabase("x"),
+]) {
+  const it = page();
+  it.gate.arm();
+  it.gate.shut();
+  refusedWith(() => ask(it));
+  assert.strictEqual(it.made.length, 0);
+  assert.strictEqual(it.gate.refused(), true);
+  assert.strictEqual(it.gate.reopen(), false);
+  it.gate.shut();
+  assert.strictEqual(it.gate.reopen(), false);
+  refusedWith(() => ask(it));
+}
+// A write under way is undone and counts as refused; one that ended before does not.
+{
+  const { gate, db } = page();
+  gate.arm();
+  const [done, undone, reading, under] = [
+    db.transaction("a", "readwrite"), db.transaction("a", "readwrite"),
+    db.transaction("a"), db.transaction("a", "readwrite"),
+  ];
+  done.fire("complete");
+  undone.fire("abort");
+  gate.shut();
+  assert.deepStrictEqual([done, undone, reading, under].map((tx) => tx.aborted), [0, 0, 0, 1]);
+  assert.strictEqual(gate.refused(), true);
+  assert.strictEqual(gate.reopen(), false);
+}
+// One the browser is finishing already is stored: nothing was refused.
+{
+  const { gate, db } = page();
+  gate.arm();
+  db.transaction("a", "readwrite").committing = true;
+  gate.shut();
+  assert.strictEqual(gate.refused(), false);
+  assert.strictEqual(gate.reopen(), true);
+}
+// Going into the back-forward cache: what is under way may finish, nothing new begins.
+{
+  const { gate, db } = page();
+  gate.arm();
+  const draft = db.transaction("a", "readwrite");
+  gate.shutForNew();
+  assert.strictEqual(draft.aborted, 0);
+  refusedWith(() => db.transaction("a", "readwrite"));
+}
+// An upgrade that comes up after it shut is undone, and the caller's own is not run; one
+// under way as it shuts is undone too.
+{
+  const { gate, factory, Tx } = page();
+  gate.arm();
+  const request = factory.open("x", 2);
+  let upgraded = 0;
+  request.addEventListener("upgradeneeded", () => { upgraded += 1; });
+  gate.shut();
+  assert.strictEqual(gate.refused(), false);
+  request.transaction = new Tx("versionchange");
+  request.fire("upgradeneeded");
+  assert.deepStrictEqual([request.transaction.aborted, upgraded], [1, 0]);
+  assert.strictEqual(gate.refused(), true);
+}
+{
+  const { gate, factory, Tx } = page();
+  gate.arm();
+  const request = factory.open("x", 2);
+  let upgraded = 0;
+  request.addEventListener("upgradeneeded", () => { upgraded += 1; });
+  request.transaction = new Tx("versionchange");
+  request.fire("upgradeneeded");
+  assert.deepStrictEqual([request.transaction.aborted, upgraded], [0, 1]);
+  gate.shut();
+  assert.strictEqual(request.transaction.aborted, 1);
+}
+// Shut for good: it opens no more, and what it refuses an ended page is of no account.
+{
+  const { gate, db } = page();
+  gate.arm();
+  const under = db.transaction("a", "readwrite");
+  gate.shutForGood();
+  assert.strictEqual(under.aborted, 1);
+  refusedWith(() => db.transaction("a", "readwrite"));
+  assert.strictEqual(gate.refused(), false);
+  assert.strictEqual(gate.reopen(), false);
+}
+"""
+        env = dict(os.environ, GATE_JS=post_build.DB_GATE_JS)
+        res = subprocess.run([node, "-e", harness], capture_output=True, text=True, env=env, check=False)
         self.assertEqual(res.returncode, 0, msg=f"stdout={res.stdout}\nstderr={res.stderr}")
 
     def test_the_loader_starts_nothing_after_a_logout_in_another_tab(self) -> None:

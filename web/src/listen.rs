@@ -1018,6 +1018,16 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
             lock::on_pagehide();
         }
     })?;
+    // After the handler above, whose save of the draft has begun by now: a page that goes
+    // into the back-forward cache begins no other write.
+    on(&window, "pagehide", |event| {
+        if event
+            .dyn_ref::<PageTransitionEvent>()
+            .is_some_and(PageTransitionEvent::persisted)
+        {
+            dom::shut_db_gate_for_new();
+        }
+    })?;
 
     // Android Back button: clear any stale sentinel from a reload-while-overlay-open,
     // then dismiss the topmost overlay when our single history sentinel is popped.

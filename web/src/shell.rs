@@ -671,6 +671,7 @@ impl Shell {
             // As the terminal's: the back-pagination queue always, the search history
             // as the setting says. The passphrase's place is the browser's own.
             let options = WorkerOptions::app(SecretStoreMode::default(), config.search_history);
+            dom::arm_db_gate();
             let (handle, events) = spawn_with(paths, options);
             (Some(handle), Some(events))
         };

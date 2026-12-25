@@ -219,6 +219,48 @@ fn call_crash_overlay(method: &str, arg: Option<&JsValue>) -> Option<JsValue> {
     }
 }
 
+/// Calls the gate before this page's writes to its databases (`DB_GATE_JS` in
+/// `tools/post_build.py`, where its rules are).
+fn call_db_gate(method: &str) -> Option<JsValue> {
+    let window = window()?;
+    let gate = Reflect::get(&window, &JsValue::from_str("__mrDbGate")).ok()?;
+    let func = Reflect::get(&gate, &JsValue::from_str(method))
+        .ok()?
+        .dyn_into::<Function>()
+        .ok()?;
+    func.call0(&gate).ok()
+}
+
+/// From here on the gate can be shut: before the worker opens its stores.
+pub(crate) fn arm_db_gate() {
+    if call_db_gate("arm").is_none() {
+        log_kind("no gate before the stores in this page");
+    }
+}
+
+/// The page is about to be frozen: nothing is written from here on, and writes under way
+/// are undone.
+pub(crate) fn shut_db_gate() {
+    let _ = call_db_gate("shut");
+}
+
+/// The page is about to go into the back-forward cache: nothing new is written.
+pub(crate) fn shut_db_gate_for_new() {
+    let _ = call_db_gate("shutForNew");
+}
+
+/// This page writes no more, whatever comes: before another one may.
+pub(crate) fn shut_db_gate_for_good() {
+    let _ = call_db_gate("shutForGood");
+}
+
+/// Opens the gate again for a page that still has the session. `false` if something was
+/// refused meanwhile: it stays shut then, for the SDK's memory is ahead of its stores.
+#[must_use]
+pub(crate) fn reopen_db_gate() -> bool {
+    call_db_gate("reopen").is_none_or(|open| open.as_bool() != Some(false))
+}
+
 /// Whether a crash note was already recorded for this page run (either by a prior JS trap
 /// or by Rust's panic hook), checked symmetrically before recording a new note (Browser N4).
 pub(crate) fn is_crash_recorded() -> bool {
@@ -474,7 +516,8 @@ pub(crate) fn hide_overlay() {
     show_bar(false);
 }
 
-/// A page shown again from the back-forward cache (`pageshow`, persisted) loads anew.
+/// A page shown again from the back-forward cache (`pageshow`, persisted) loads anew, and
+/// writes nothing until then.
 pub(crate) fn reload_when_shown_again() {
     let Some(window) = window() else {
         return;
@@ -484,6 +527,7 @@ pub(crate) fn reload_when_shown_again() {
             .dyn_ref::<PageTransitionEvent>()
             .is_some_and(PageTransitionEvent::persisted)
         {
+            shut_db_gate_for_good();
             reload();
         }
     });

@@ -299,7 +299,7 @@ const workerLog = [];
 // leftovers-live, avatars, decode, playback, video-poster, send-memory, big-upload,
 // picture-metadata, video, emoji-web, voice, links, files, push, worker, olm-unwedge,
 // crash-note, browser-crash-safety, session-end, phone-live; opt-in oauth, store-race,
-// wake-count and crash-note-panic).
+// store-race-ungated, wake-count and crash-note-panic).
 const onlyList = process.env.SMOKE_ONLY
   ? process.env.SMOKE_ONLY.split(",").map((s) => s.trim()).filter(Boolean)
   : [];
@@ -21916,6 +21916,16 @@ async function useUpSpareKeys(by, record) {
   for (let n = json?.one_time_key_counts?.signed_curve25519 ?? 0; n > 50; n--) await claimKey(by, record);
 }
 
+// Put before a page's own scripts: its gate before the stores (`DB_GATE_JS` in
+// tools/post_build.py) is never armed, so that nothing is refused.
+const UNGATED = `(() => {
+  let gate = null;
+  Object.defineProperty(window, "__mrDbGate", {
+    get: () => gate,
+    set: (real) => { gate = Object.freeze({ ...real, arm() {} }); },
+  });
+})();`;
+
 // --- 10. Opt-in (SMOKE_ONLY=store-race, or store-race-<moment> for one): a tab that wakes, and the account in the store ---
 // Tab A is frozen while it handles a sync's answer; tab B takes the session over, moves
 // the account on (a one-time key is claimed, so it uploads a new one) and is closed; A
@@ -21925,11 +21935,16 @@ async function useUpSpareKeys(by, record) {
 //   put     its write of the account has begun;
 //   answer  the answer is read, and nothing of it is handled yet but what needs no store;
 //   upload  the answer to its upload of keys is read, which the account has yet to take in.
+// store-race-ungated (or store-race-ungated-<moment>) is the check of this check: with the
+// gate of tab A's page out of the way its older account must be found over B's.
 const RACE_MOMENTS = ["put", "answer", "upload"];
-const raceMoments = RACE_MOMENTS.filter((m) => only?.has("store-race") || only?.has(`store-race-${m}`));
-for (const name of ["store-race", ...RACE_MOMENTS.map((m) => `store-race-${m}`)]) knownParts.add(name);
-if (sessionUrl && raceMoments.length > 0) {
-  const TRIES = 20;
+const raceRuns = ["store-race", "store-race-ungated"].flatMap((part) => {
+  for (const name of [part, ...RACE_MOMENTS.map((m) => `${part}-${m}`)]) knownParts.add(name);
+  return RACE_MOMENTS.filter((m) => only?.has(part) || only?.has(`${part}-${m}`))
+    .map((mode) => ({ mode, gated: part === "store-race" }));
+});
+if (sessionUrl && raceRuns.length > 0) {
+  const TRIES = 10;
   const homeserver = new URL(sessionUrl).origin;
   const call = async (...asked) => (await askServer(...asked)).json;
   const loginOf = async (user) => {
@@ -21978,7 +21993,17 @@ if (sessionUrl && raceMoments.length > 0) {
   const context = tabA.browserContextId;
   await tabA.cmd("Runtime.addBinding", { name: "__raceNow" });
   await tabA.cmd("Page.addScriptToEvaluateOnNewDocument", { source: RACE });
-  await tabA.navigate(sessionUrl);
+  let ungated = null;
+  const loadA = async (gated) => {
+    if (!gated && !ungated) {
+      ungated = (await tabA.cmd("Page.addScriptToEvaluateOnNewDocument", { source: UNGATED })).identifier;
+    } else if (gated && ungated) {
+      await tabA.cmd("Page.removeScriptToEvaluateOnNewDocument", { identifier: ungated });
+      ungated = null;
+    }
+    await tabA.navigate(sessionUrl);
+  };
+  await loadA(raceRuns[0].gated);
   await tabA.waitText("Log in to Matrix", 60000);
   await tabA.clearField();
   await tabA.type(homeserver);
@@ -22024,7 +22049,18 @@ if (sessionUrl && raceMoments.length > 0) {
   await tabA.cmd("Emulation.setFocusEmulationEnabled", { enabled: false });
   await reader.cmd("Page.bringToFront");
   const restored = () => consoleLines.filter((line) => line.includes("matrix-rat: session restored")).length;
-  for (const mode of raceMoments) {
+  // Tab A stays in the background, where a page draws nothing: its own line says that it runs.
+  const startA = async (gated) => {
+    const before = restored();
+    await loadA(gated);
+    for (let n = 0; n < 300 && restored() === before; n++) await sleep(100);
+    await sleep(3000);
+  };
+  let gatedNow = raceRuns[0].gated;
+  for (const { mode, gated } of raceRuns) {
+    const label = `store-race${gated ? "" : "-ungated"} "${mode}"`;
+    if (gated !== gatedNow) await startA(gated);
+    gatedNow = gated;
     let tried = 0;
     let over = 0;
     let late = 0;
@@ -22032,7 +22068,7 @@ if (sessionUrl && raceMoments.length > 0) {
     let lateMost = 0;
     const missed = [];
     for (let i = 0; i < TRIES && over < 3; i++) {
-      watch(`store-race, "${mode}", ${i + 1}`);
+      watch(`${label}, ${i + 1}`);
       const signalled = waitEvent("Runtime.bindingCalled", (e) => e.sessionId === tabA.sessionId, 45000).catch(() => null);
       await tabA.eval(`window.__race.mode = ${JSON.stringify(mode)}; window.__race.marks = []; window.__race.puts = []; true`);
       await news();
@@ -22068,22 +22104,24 @@ if (sessionUrl && raceMoments.length > 0) {
         missed.push(`seen=${!!seen},froze=${!!froze},running=${running},uploaded=${uploaded}`);
       } else {
         tried += 1;
-        info(`store-race "${mode}" ${tried}: ${after === ofB ? "as tab B left it" : "written over"}, ${putsLate.length} write(s) after waking`);
+        info(`${label} ${tried}: ${after === ofB ? "as tab B left it" : "written over"}, ${putsLate.length} write(s) after waking`);
         if (after !== ofB) over += 1;
         if (putsLate.length > 0) late += 1;
         for (const at of putsLate) lateMost = Math.max(lateMost, at - woke);
         if (stop?.shown) noticed += 1;
       }
-      // Tab A stays in the background, where a page draws nothing: its own line says so.
-      const before = restored();
-      await tabA.navigate(sessionUrl);
-      for (let n = 0; n < 300 && restored() === before; n++) await sleep(100);
-      await sleep(3000);
+      await startA(gated);
     }
-    info(`store-race "${mode}": ${tried} tries, the account written over in ${over}, tab A wrote it after waking in ${late}` +
+    info(`${label}: ${tried} tries, the account written over in ${over}, tab A wrote it after waking in ${late}` +
       ` (at most ${lateMost} ms after), tab A stopped in ${noticed}${missed.length ? `; not counted: ${missed.join(" | ")}` : ""}`);
-    ok(`store-race "${mode}": a tab that wakes leaves the other tab's account as it is`, loggedIn && tried > 0 && over === 0,
-      `${over} of ${tried}`);
+    if (gated) {
+      ok(`${label}: a tab that wakes leaves the other tab's account as it is, and stops`,
+        loggedIn && tried >= 5 && over === 0 && late === 0 && noticed === tried,
+        `written over in ${over} of ${tried}, written at all in ${late}, stopped in ${noticed}`);
+    } else {
+      ok(`${label}: without the gate the check sees the older account written over the other tab's`,
+        loggedIn && over > 0, `${over} of ${tried}`);
+    }
   }
   watch("store-race, the end");
   await tabA.close().catch(() => {});
@@ -22093,14 +22131,14 @@ if (sessionUrl && raceMoments.length > 0) {
   for (const token of [bob, alice]) await call(token, "POST", "logout", {});
 }
 
-// --- 11. Opt-in (SMOKE_ONLY=wake-count, or wake-count-<case> for one): what a gate at the database would refuse ---
-// Planned: a script of the loader's shuts the databases to writing while the page is frozen
-// and until it knows, awake again, that the session is still its own (`on_resume`). A write
-// refused then costs a reload. This counts, on a page nobody takes the session from, how
-// often that would be: the script below stands where that gate will, refuses nothing, and
+// --- 11. Opt-in (SMOKE_ONLY=wake-count, or wake-count-<case> for one): what the gate at the database has to refuse ---
+// The page's gate shuts the databases to writing while the page is frozen and until it knows,
+// awake again, that the session is still its own (`on_resume`). A write refused then costs a
+// reload. This counts, on a page nobody takes the session from, how often that is: the page's
+// own gate is out of the way, the script below stands in its place, refuses nothing, and
 // notes from `freeze` until `on_resume` has settled each write transaction begun, each
 // database opened or deleted, and the write transactions still open at the freeze. Of those
-// the gate would abort the ones with a request still waiting; Chromium refuses to abort one
+// the gate aborts the ones with a request still waiting; Chromium refuses to abort one
 // whose requests are all answered, as it is being written already. Each case freezes and
 // wakes its page TRIES times:
 //   idle       nothing happens meanwhile;
@@ -22300,7 +22338,7 @@ if (sessionUrl && wakeRuns.some((names) => names.length > 0)) {
     let spacer = null;
     try {
       await page.cmd("Runtime.addBinding", { name: "__gateNow" });
-      await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: GATE(ended) });
+      await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: UNGATED + GATE(ended) });
       await page.navigate(sessionUrl);
       await page.waitText("Log in to Matrix", 60000);
       await page.clearField();
