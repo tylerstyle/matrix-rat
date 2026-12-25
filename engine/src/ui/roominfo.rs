@@ -1354,15 +1354,6 @@ fn user_search_rows(
     form.user_page = visible;
     let start = form.user_scroll.min(found - visible);
     form.user_scroll = start;
-    // Columns kept free for the marks that say there are more, apart from the addresses: on
-    // a single row both marks may stand.
-    let kept = if visible == found {
-        0
-    } else if visible == 1 {
-        3
-    } else {
-        2
-    };
     for (offset, (i, person)) in form
         .user_results
         .iter()
@@ -1375,7 +1366,17 @@ fn user_search_rows(
         if whole.width == 0 {
             continue;
         }
-        let r = Rect::new(whole.x, whole.y, whole.width.saturating_sub(kept), 1);
+        // At the end of the first and the last row: that there are more. (On a single row both.)
+        let above = offset == 0 && start > 0;
+        let below = offset + 1 == visible && start + visible < found;
+        let marks = match (above, below) {
+            (true, true) => "▲▼",
+            (true, false) => "▲",
+            (false, true) => "▼",
+            (false, false) => "",
+        };
+        let marks_w = width(marks) as u16;
+        let r = Rect::new(whole.x, whole.y, whole.width.saturating_sub(marks_w), 1);
         let selected = form.user_selected == Some(i);
         let marker = if selected { "› " } else { "  " };
         let clean_name = person
@@ -1393,7 +1394,13 @@ fn user_search_rows(
             used += 3;
         }
         let show_info = selected && (r.width as usize) > used + 12;
-        let info_w: usize = if show_info { 7 } else { 0 };
+        // With the blank before it; before the marks alone there is one as well, or they would
+        // read as a part of the address.
+        let info_w = if show_info {
+            7
+        } else {
+            usize::from(!marks.is_empty())
+        };
         let avail = (r.width as usize).saturating_sub(used + info_w);
         let text_style = if selected {
             theme.style(Role::TitleFocused)
@@ -1418,15 +1425,6 @@ fn user_search_rows(
         }
         crate::ui::draw_line(frame.buffer_mut(), r, &Line::from(spans));
         app.hits.add(whole, HitId::UserSearchRow(i));
-        let above = offset == 0 && start > 0;
-        let below = offset + 1 == visible && start + visible < found;
-        let marks = match (above, below) {
-            (true, true) => "▲▼",
-            (true, false) => "▲",
-            (false, true) => "▼",
-            (false, false) => "",
-        };
-        let marks_w = width(marks) as u16;
         frame.render_widget(
             Line::from(Span::styled(marks, theme.style(Role::Muted))),
             Rect::new(whole.right().saturating_sub(marks_w), whole.y, marks_w, 1),

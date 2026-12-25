@@ -1321,6 +1321,57 @@ mod tests {
         assert!(view.contains("@p0:") && !view.contains('▲'), "{view}");
     }
 
+    /// The marks take their columns only from the rows they stand on, and never read as a part
+    /// of an address.
+    #[test]
+    fn a_mark_for_more_people_stands_apart_from_a_long_address() {
+        for height in 6..=30 {
+            for highlighted in [false, true] {
+                let (mut app, _, _commands) = connected();
+                let mut terminal = Terminal::new(TestBackend::new(41, height)).unwrap();
+                app.perform(Action::Manage(Click::Stage(Stage::Direct)));
+                type_text(&mut app, "p");
+                app.on_matrix(MatrixEvent::UserSearchResults {
+                    generation: app.user_search_gen,
+                    results: (0..10)
+                        .map(|n| UserMatch {
+                            user_id: format!("@p{n}_who_has_a_long_name:example.org"),
+                            display_name: None,
+                            avatar: None,
+                        })
+                        .collect(),
+                    more: false,
+                });
+                screen(&mut app, &mut terminal);
+                for _ in 0..3 {
+                    if highlighted {
+                        app.on_event(key(KeyCode::Down));
+                    } else {
+                        app.on_event(InputEvent::Scroll {
+                            column: 20,
+                            row: 6,
+                            lines: 1,
+                        });
+                    }
+                }
+                let view = screen(&mut app, &mut terminal);
+                let rows: Vec<&str> = view.lines().filter(|row| row.contains("@p")).collect();
+                assert!(height < 10 || !rows.is_empty(), "{height}:\n{view}");
+                for row in rows {
+                    let marked = row.split(['▲', '▼']).next().unwrap_or_default();
+                    if marked != row {
+                        assert!(marked.ends_with(' '), "{height}:\n{view}");
+                    } else if !row.contains('›') {
+                        assert!(
+                            row.contains("@p") && row.contains("name:exa"),
+                            "{height}:\n{view}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn reset_session_clears_safety_state() {
         let (mut app, _terminal, _commands) = connected();

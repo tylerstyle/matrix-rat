@@ -15,7 +15,7 @@ expression: view
 "││ User ID      p____________________  ││"
 "││   P  Person 1  @p1:example.org    ▲ ││"
 "││   P  Person 2  @p2:example.org      ││"
-"││ › P  Per…  @p3:example.org  info    ││"
+"││ › P  Perso…  @p3:example.org  info  ││"
 "││   P  Person 4  @p4:example.org      ││"
 "││   P  Person 5  @p5:example.org    ▼ ││"
 "││   More people match: type more      ││"
