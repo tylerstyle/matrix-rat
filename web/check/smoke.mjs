@@ -22850,12 +22850,20 @@ if (sessionUrl && part("wake")) {
     await tab.key("Escape", "Escape", 27);
     await tab.waitGone("Make a new key", 5000);
     const notGood = await onKeyBackup("Reset recovery key…", (t) => t.includes("you have not said") && !t.includes("your recovery key unlocks"));
-    await tab.waitText("Make a new key", 10000);
-    await sleep(1200);
-    await tab.key("Enter", "Enter", 13);
+    // It takes the place of another key: that is asked twice, and Enter falls on the button
+    // that changes nothing.
+    const makeNew = async (page) => {
+      const there = await tab.waitText(page, 10000);
+      await sleep(1200);
+      const at = await tab.find("Make a new key");
+      if (at) await tab.click(at[0], at[1]);
+      return there && !!at;
+    };
+    const askedTwice = (await makeNew("takes the place of the one you have")) && (await makeNew("Keep the old key"));
     const shownAnew = await keyShown("Your new recovery key");
     ok("wake: the start after it offers a new recovery key, the key backup does not call the lost one good, and a new one can be made there",
-      keyBack && offered && notGood && shownAnew, `back=${keyBack}, offered=${offered}, not called good=${notGood}, made=${shownAnew}`);
+      keyBack && offered && notGood && askedTwice && shownAnew,
+      `back=${keyBack}, offered=${offered}, not called good=${notGood}, asked twice=${askedTwice}, made=${shownAnew}`);
     const savedAt = await tab.find("I've saved it");
     await sleep(1200);
     if (savedAt) await tab.click(savedAt[0], savedAt[1]);
