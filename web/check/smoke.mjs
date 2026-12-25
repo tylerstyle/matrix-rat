@@ -17990,6 +17990,52 @@ if (fixturesDir && part("files")) {
   await page.key("Backspace", "Backspace", 8);
   await page.waitGone("✕", 5000);
 
+  // 6b2. The browser takes its time to read a file, and another room is opened meanwhile:
+  // the file waits in the room it was chosen for.
+  const chosenIn = (await page.text()).split("\n")[0];
+  await page.eval(`(() => {
+    const orig = Blob.prototype.arrayBuffer;
+    const gate = new Promise((open) => { window.__openReads = open; });
+    Blob.prototype.arrayBuffer = function () {
+      return gate.then(() => orig.apply(this, arguments));
+    };
+    window.__restoreReads = () => { Blob.prototype.arrayBuffer = orig; };
+    return true;
+  })()`);
+  const lateChooserP = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === page.sessionId);
+  await page.key("a", "KeyA", 65, 1); // Alt-A
+  const lateChooser = await lateChooserP.catch(() => null);
+  if (lateChooser) {
+    await page.cmd("DOM.setFileInputFiles", {
+      backendNodeId: lateChooser.backendNodeId,
+      files: [secondPath],
+    });
+  }
+  await sleep(200);
+  const goTo = async (name) => {
+    const at = await page.find(name, 0, 25);
+    if (at) await page.click(at[0], at[1]);
+    return !!at && (await page.waitFor((t) => t.split("\n")[0].includes(name.trim()), `${name} open`, 5000));
+  };
+  const home = [" rust", " design"].find((name) => chosenIn.includes(name.trim()));
+  const elsewhere = home === " rust" ? " design" : " rust";
+  const wentOn = await goTo(elsewhere);
+  await page.eval("window.__openReads(), window.__restoreReads(), true");
+  const waitsThere = await page.waitText("The file waits in the chat you left", 5000);
+  const notHere = !(await page.text()).includes("second.txt");
+  const wentBack = home ? await goTo(home) : false;
+  const lateChip = wentBack && (await page.waitFor(
+    (t) => t.includes("second.txt") && t.includes("✕"), "the chip where it was chosen", 5000,
+  ));
+  ok("file picker: a file that is read late waits in the room it was chosen for",
+    !!lateChooser && wentOn && waitsThere && notHere && lateChip,
+    JSON.stringify({ chosenIn: chosenIn.trim().slice(0, 40), wentOn, waitsThere, notHere, wentBack, lateChip }));
+  await page.screenshot("12b-file-read-late.png");
+  const composerPt = await page.find("Message", 26);
+  if (composerPt) await page.click(composerPt[0], composerPt[1]);
+  await page.key("Backspace", "Backspace", 8);
+  await page.waitGone("✕", 5000);
+
   // 6c. Avatar picker: opens with accept="image/*" and multiple=false inside the gesture.
   await page.key("F2", "F2", 113);
   const profileRow = (await page.waitText("Profile")) ? await page.find("Profile") : null;

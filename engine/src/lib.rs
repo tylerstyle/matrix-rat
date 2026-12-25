@@ -143,8 +143,8 @@ mod watch;
 pub mod engine {
     pub use crate::app::{
         App, BrowserEmojiEntry, BrowserEmojiSection, BrowserEmojiState, BrowserQuickReact,
-        CursorHint, EnterHint, LineKind, OsRequest, ReadyNotices, SecretKind, TextFocus, TextKind,
-        UpdateBanner,
+        CursorHint, EnterHint, FilePlace, LineKind, OsRequest, ReadyNotices, SecretKind, TextFocus,
+        TextKind, UpdateBanner,
     };
     pub use crate::emoji::{EmojiCategory, SkinTone};
     // The browser's page plays sounds itself: what it is asked (`OsRequest::PlayAudio`,
@@ -194,7 +194,7 @@ pub mod engine {
         Phase as VideoPhase, Update as VideoUpdate, max_file as video_max_file,
     };
     // Files the shell was given (the browser's picker, a paste, a drop), for
-    // `App::on_files`; the browser reads none larger than it sends (`App::send_limit`),
+    // `App::on_files_for`; the browser reads none larger than it sends (`App::send_limit`),
     // and none whole larger than `BIG_FILE` (the page holds those: `PickedFile`).
     pub use crate::files::{
         BIG_FILE, BROWSER_SEND_LIMIT, BrowserThumbnail, LARGE_FILE, Picked, PickedFile, Source,
