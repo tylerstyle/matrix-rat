@@ -998,6 +998,39 @@ mod tests {
         }
     }
 
+    /// Three messages are unpinned one after the other, a tenth of a second for a key: they go
+    /// at once, or later, when the user has gone on already.
+    #[test]
+    fn del_and_down_take_one_message_after_the_other_however_late_they_go() {
+        for late in 0..5 {
+            let mut seat = Seat::take(SIZES[0]);
+            let mut listed = vec!["$a", "$b", "$c", "$d"];
+            seat.open_pinned(&listed, 0);
+            let mut going = Vec::new();
+            for (n, key) in [
+                KeyCode::Delete,
+                KeyCode::Down,
+                KeyCode::Delete,
+                KeyCode::Down,
+                KeyCode::Delete,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                seat.press(key);
+                going.extend(seat.unpinned().into_iter().map(|id| (n + late, id)));
+                for (_, id) in going.iter().filter(|(when, _)| *when == n) {
+                    listed.retain(|listed| listed != id);
+                    seat.pinned(&listed);
+                }
+                seat.look();
+                seat.clock.pass(std::time::Duration::from_millis(100));
+            }
+            let all: Vec<&str> = going.iter().map(|(_, id)| id.as_str()).collect();
+            assert_eq!(all, ["$a", "$b", "$c"], "{late}: {}", seat.toast());
+        }
+    }
+
     #[test]
     fn a_click_on_unpin_means_no_other_message_when_the_list_has_just_changed() {
         for size in SIZES {

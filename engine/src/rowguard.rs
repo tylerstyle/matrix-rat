@@ -8,6 +8,8 @@
 //! a moment after ([`GUARD`]) one on a line where another entry stood is not either, nor is a
 //! key after a step that was meant for the list as it was.
 
+use std::ops::Range;
+
 use ratatui::layout::Rect;
 
 use crate::time::Instant;
@@ -28,10 +30,11 @@ const GONE: usize = usize::MAX;
 const NEAR: usize = 200;
 
 /// A change of the list in the last moment.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Change {
-    /// The first row that a step can have gone to by mistake since.
-    from: usize,
+    /// The rows around the highlight that were its neighbours before: a step to one of them
+    /// goes where it is meant to, and any other may go to a row that has just come there.
+    near: Range<usize>,
     /// When it was drawn.
     seen_at: Option<Instant>,
 }
@@ -64,7 +67,7 @@ pub struct RowGuard {
     places: Vec<(u16, usize)>,
     /// Where other ones stood a moment ago.
     were: Vec<Stood>,
-    /// The latest one last. None is there that says less than a later one.
+    /// The latest one last, and one for each drawing at most.
     changes: Vec<Change>,
     /// The change that the step or the typing did not know of yet that brought the highlight
     /// to where it is.
@@ -86,7 +89,6 @@ impl RowGuard {
             // The list has just been filled: there was nothing to see, or to click on.
             return at.min(last);
         }
-        let same = before.iter().zip(after).take_while(|(a, b)| a == b).count();
         let place = self.gap.unwrap_or(at).min(before.len());
         let entry = match self.gap {
             None => before.get(place),
@@ -99,38 +101,53 @@ impl RowGuard {
         for row in places.chain(self.were.iter_mut().map(|stood| &mut stood.row)) {
             *row = before.get(*row).and_then(row_of).unwrap_or(GONE);
         }
-        // Where nothing but the highlighted entry has gone, a step goes where it is meant to.
-        let only_it_went = entry.is_some()
-            && now.is_none()
-            && same == place
-            && before.get(place + 1..) == after.get(place..);
-        // The rows that are as they were can still be counted on, if the user was there.
-        let from = match (only_it_went, place < same) {
-            (true, _) => GONE,
-            (false, true) => same,
-            (false, false) => 0,
-        };
-        if only_it_went {
-            for change in &mut self.changes {
-                if change.from > place && change.from != GONE {
-                    change.from -= 1;
-                }
-            }
+        if now.is_none() {
+            // Behind the nearest one above that is still there.
+            let above = before[..place].iter().rev().take(NEAR).find_map(row_of);
+            self.gap = Some(above.map_or(0, |row| row + 1));
         }
-        self.changes
-            .retain(|change| change.from < from && fresh(change.seen_at));
-        self.changes.push(Change {
-            from,
-            seen_at: None,
-        });
-        if let Some(row) = now {
-            return row;
+        let to = now.or(self.gap).unwrap_or(0);
+        self.neighbours(
+            place..place + usize::from(entry.is_some()),
+            to..to + usize::from(now.is_some()),
+            before,
+            after,
+        );
+        to.min(last)
+    }
+
+    /// Notes which rows around the highlight have stayed next to it. It was at `was` and is at
+    /// `is`: the one row, or, where nobody is highlighted, none, at its place.
+    fn neighbours<T: PartialEq>(
+        &mut self,
+        was: Range<usize>,
+        is: Range<usize>,
+        before: &[T],
+        after: &[T],
+    ) {
+        let above = before[..was.start].iter().rev();
+        let above = above.zip(after[..is.start].iter().rev());
+        let above = above.take_while(|(a, b)| a == b).count();
+        let below = before[was.end..].iter().zip(&after[is.end..]);
+        let below = below.take_while(|(a, b)| a == b).count();
+        self.changes.retain(|change| fresh(change.seen_at));
+        for Change { near, .. } in &mut self.changes {
+            // What came before holds for its own moment, under the numbers of now. Further
+            // out than this the later change says enough.
+            *near = if near.start <= was.start && was.end <= near.end {
+                let above = above.min(was.start - near.start);
+                is.start - above..is.end + below.min(near.end - was.end)
+            } else {
+                0..0
+            };
         }
-        // Behind the nearest one above that is still there.
-        let above = before[..place].iter().rev().take(NEAR).find_map(row_of);
-        let gap = above.map_or(0, |row| row + 1);
-        self.gap = Some(gap);
-        gap.min(last)
+        // Of two that are drawn together, the first one has the last word by now.
+        if (self.changes.last()).is_none_or(|change| change.seen_at.is_some()) {
+            self.changes.push(Change {
+                near: is.start - above..is.end + below,
+                seen_at: None,
+            });
+        }
     }
 
     /// The change of before was the list being loaded, into one that was open already: what
@@ -154,8 +171,8 @@ impl RowGuard {
             None => at.saturating_add_signed(delta),
         };
         let to = to.min(last);
-        let missed = self.changes.iter().rev().find(|change| change.from <= to);
-        self.doubt = missed.copied();
+        let missed = (self.changes.iter().rev()).find(|change| !change.near.contains(&to));
+        self.doubt = missed.cloned();
         to
     }
 
@@ -168,7 +185,7 @@ impl RowGuard {
     /// The user has narrowed the list by typing, and somebody else may be highlighted.
     pub fn narrowed(&mut self) {
         self.gap = None;
-        self.doubt = self.changes.last().copied();
+        self.doubt = self.changes.last().cloned();
         self.renumbered();
     }
 
@@ -233,7 +250,7 @@ impl RowGuard {
 
     /// Whether a key may act at once on the highlighted row.
     pub fn key_counts(&self) -> bool {
-        !self.nobody() && self.doubt.is_none_or(|change| !fresh(change.seen_at))
+        !self.nobody() && (self.doubt.as_ref()).is_none_or(|change| !fresh(change.seen_at))
     }
 
     /// Whether a click may act at once on `row`: not where another one stood a moment ago.
@@ -415,7 +432,7 @@ mod tests {
             change(&mut guard, before, after, 0);
             draw(&mut guard, 5, 2);
             assert!(taking(&guard, 2).is_empty());
-            assert!(guard.were.len() <= 4 && guard.changes.len() == 1);
+            assert!(guard.were.len() <= 4);
         }
         // An update that changes nothing makes no key wait that has waited already.
         clock.pass(GUARD);
@@ -433,12 +450,12 @@ mod tests {
         let mut guard = RowGuard::default();
         draw(&mut guard, 5, 5);
         // The highlighted one goes and somebody comes.
-        change(&mut guard, "abcxy", "bdcxy", 0);
+        change(&mut guard, "abcxy", "dbcxy", 0);
         assert_eq!(guard.step(0, 1, 5), 0);
         draw(&mut guard, 5, 5);
         assert!(!guard.key_counts());
-        assert_eq!(taking(&guard, 5), [2, 3, 4]);
-        for (before, after) in [("bdcxy", "bdcxyz"), ("bdcxyz", "bdcxyzw")] {
+        assert_eq!(taking(&guard, 5), [1, 2, 3, 4]);
+        for (before, after) in [("dbcxy", "dbcxyz"), ("dbcxyz", "dbcxyzw")] {
             clock.pass(GUARD / 4);
             change(&mut guard, before, before, 0);
             draw(&mut guard, 5, before.len());
@@ -457,7 +474,7 @@ mod tests {
         // The highlight that follows its entry is the user's own, whatever comes now.
         clock.pass(GUARD);
         assert!(guard.key_counts());
-        let at = change(&mut guard, "bdcxyzw", "abdcxyzw", 6);
+        let at = change(&mut guard, "dbcxyzw", "adbcxyzw", 6);
         assert_eq!(at, 7);
         assert!(guard.key_counts());
     }
@@ -488,11 +505,11 @@ mod tests {
     #[test]
     fn a_step_into_rows_that_have_just_changed_waits_for_the_user_to_see_them() {
         let clock = GivenClock::start();
-        // Into what has changed; or from there, wherever it goes.
+        // To one that was no neighbour, or further on, behind it.
         for (after, at, delta) in [
             ("axbc", 0, 1),
-            ("xabc", 0, 1),
-            ("xabc", 2, -1),
+            ("axbc", 0, 2),
+            ("axbc", 2, -2),
             ("xbc", 1, -1),
         ] {
             let mut guard = RowGuard::default();
@@ -505,7 +522,18 @@ mod tests {
             clock.pass(GUARD);
             assert!(guard.key_counts(), "{after}: {to}");
         }
-        // Not where nothing has changed between the two rows.
+        // Not to one that is next to it as before, wherever the two are now.
+        for (after, at, delta) in [
+            ("xabc", 0, 1),
+            ("xabc", 2, -2),
+            ("bc", 1, 1),
+            ("bca", 2, -1),
+        ] {
+            let mut guard = RowGuard::default();
+            let now = change(&mut guard, "abc", after, at);
+            guard.step(now, delta, after.len());
+            assert!(guard.key_counts(), "{after}");
+        }
         let mut guard = RowGuard::default();
         change(&mut guard, "abcd", "abdx", 0);
         assert_eq!(guard.step(0, 1, 4), 1);
