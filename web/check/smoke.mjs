@@ -1088,6 +1088,35 @@ async function afterStart(page, account, wait = 20000) {
   const everyStart = offersSeen.get(account) === OFFERS[1];
   return (await putAwayOffers(page, everyStart ? wait : 0)).free;
 }
+// What "I've saved it" of a new recovery key leads to: the state of the key backup, or
+// first an offer, where the server has a place for a device that catches messages while
+// the account is logged out everywhere (MSC3814: Tuwunel has it, Continuwuity 26.11 has
+// not). The offer takes every key until it is answered; "Not now" (Esc) turns nothing on.
+const CATCH_OFFER = "Catch messages while logged out";
+let catchPlace = null;
+async function serverHasCatchPlace(server) {
+  if (catchPlace === null) {
+    const answer = await fetch(`${server}/_matrix/client/unstable/org.matrix.msc3814.v1/dehydrated_device`,
+      { signal: AbortSignal.timeout(10000) });
+    // Without a token: 401 where the address is known.
+    catchPlace = (await answer.json()).errcode !== "M_UNRECOGNIZED";
+  }
+  return catchPlace;
+}
+// Puts away what follows a saved recovery key. "ok" when the offer came where the server
+// has the place, and only there, and is gone.
+async function putAwayKeyPages(page, server) {
+  const has = await serverHasCatchPlace(server);
+  const offered = has ? await page.waitText(CATCH_OFFER, 5000) : (await page.text()).includes(CATCH_OFFER);
+  for (let i = 0; i < 4; i++) {
+    const text = await page.text();
+    if (![CATCH_OFFER, "Key backup", "Set up recovery"].some((title) => text.includes(title))) break;
+    await page.key("Escape", "Escape", 27);
+    await sleep(300);
+  }
+  if (offered !== has) return `"${CATCH_OFFER}" offered: ${offered}, the server has the place: ${has}`;
+  return (await page.text()).includes(CATCH_OFFER) ? `"${CATCH_OFFER}" stayed open` : "ok";
+}
 
 // How often the screen `text` says `said`, over the breaks of its lines and the frame.
 function timesSaid(text, said) {
@@ -19292,13 +19321,8 @@ if (sessionUrl && part("olm-unwedge")) {
       await page.key("Enter", "Enter", 13);
     }
     const closedKey = await page.waitGone("Your recovery key", 10000);
-    for (let i = 0; i < 3; i++) {
-      const cur = await page.text();
-      if (!cur.includes("Key backup") && !cur.includes("Set up recovery")) break;
-      await page.key("Escape", "Escape", 27);
-      await sleep(300);
-    }
-    return { ok: !!key && closedKey, key, why: key ? (closedKey ? "ok" : "key dialog stayed open") : "key not parsed" };
+    const after = await putAwayKeyPages(page, homeserver);
+    return { ok: !!key && closedKey && after === "ok", key, why: key ? (closedKey ? after : "key dialog stayed open") : "key not parsed" };
   };
   const unlockHistoryOn = async (page, recoveryKey) => {
     const offered = await page.waitText("Unlock encrypted history", 25000);
@@ -19556,7 +19580,7 @@ if (sessionUrl && part("olm-unwedge")) {
     ok("olm-unwedge setup: S, R1 (backup) and R2 established a working Olm link",
       !!warmId && !!lostId && !!awayId && s.synced && sRec.ok && r1.synced && r1Rec.ok &&
       r2Init.synced && r2Unlock.ok && warmSt.visible && !warmSt.unconfirmed,
-      `warmUnconf=${warmSt.unconfirmed}`);
+      `warmUnconf=${warmSt.unconfirmed}, recovery S: ${sRec.why}, R1: ${r1Rec.why}, R2: ${r2Unlock.why}`);
 
     // 2. Close R2 and clear its IndexedDB `session` store (simulating lost Olm session).
     await openRoomOn(r2Page, R_AWAY);
@@ -22257,13 +22281,8 @@ if (sessionUrl && part("phone-live")) {
       await page.key("Enter", "Enter", 13);
     }
     const closedKey = await page.waitGone("Your recovery key", 10000);
-    for (let i = 0; i < 3; i++) {
-      const cur = await page.text();
-      if (!cur.includes("Key backup") && !cur.includes("Set up recovery")) break;
-      await page.key("Escape", "Escape", 27);
-      await sleep(300);
-    }
-    return { ok: !!key && closedKey, key, why: key ? (closedKey ? "ok" : "key dialog stayed open") : "key not parsed" };
+    const after = await putAwayKeyPages(page, homeserver);
+    return { ok: !!key && closedKey && after === "ok", key, why: key ? (closedKey ? after : "key dialog stayed open") : "key not parsed" };
   };
 
   const hasRoomHeader = (t, roomName) =>
