@@ -839,7 +839,9 @@ There is no command that lists or removes profiles; a profile is its two folders
   `sessionStorage`, its ID), so that a reload opens it again; closing the tab or a logout
   forgets it. A tab that had stopped and loads itself again because its login ended in another
   tab keeps a mark for that moment there, too (`mr.logged_out_elsewhere`, nothing of the
-  account). A profile last used by a newer
+  account). A tab that loaded itself again because the browser had put it to sleep in the
+  middle of its work keeps the times of that there (`mr.load_again`), so that it does not do
+  so again and again. A profile last used by a newer
   matrix-rat (it marks the profile's form in a `format` file beside `session.json`, in
   the browser under `mr.format`) is left alone: nothing of it is opened or changed, the
   login screen offers only **Try again** and names the version to use, and `serve`
