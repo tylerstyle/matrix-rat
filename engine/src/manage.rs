@@ -3085,6 +3085,15 @@ impl InfoPopup {
         }
     }
 
+    /// The user opens or closes "Room settings". What stands below has other numbers then.
+    pub fn show_settings(&mut self, open: bool) {
+        let mut rows = self.rows().into_iter();
+        let toggle = rows.position(|row| row == InfoRow::SettingsToggle);
+        self.settings_open = open;
+        self.guard.renumbered(toggle.map_or(0, |row| row + 1));
+        self.reveal = true;
+    }
+
     /// The room list's view of the room changed (an invitation was accepted, say).
     /// Returns whether the details have to be asked for again.
     pub fn set_kind(&mut self, kind: RoomKind) -> bool {

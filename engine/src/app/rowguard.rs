@@ -652,6 +652,71 @@ mod tests {
         );
     }
 
+    /// The settings are opened, and before that is drawn an update of the room comes in.
+    #[test]
+    fn opening_the_settings_holds_back_no_click_on_what_stands_above_them() {
+        let mut seat = Seat::take((80, 50));
+        seat.open_info(packs(&["ants", "bees"]), InfoRow::SettingsToggle);
+        let ants = seat.spot("ants");
+        seat.press(KeyCode::Right);
+        seat.details(packs(&["ants", "bees"]));
+        assert_eq!(seat.spot("ants"), ants);
+        seat.click(ants);
+        let sent = seat.sent();
+        assert!(
+            sent.iter().any(|command| matches!(
+                command,
+                MatrixCmd::SetImagePackEnabledGlobally { state_key, .. } if state_key == "ants"
+            )),
+            "{sent:?}, {}",
+            seat.toast()
+        );
+    }
+
+    /// The same, and with the update the list has moved as well: "Direct chat", which is
+    /// switched at once, stands where a member stood when the user last looked.
+    #[test]
+    fn a_click_where_a_member_stood_switches_no_setting_that_has_just_come_there() {
+        let with_packs = |count: usize| {
+            let names: Vec<String> = (0..count).map(|n| format!("pack{n}")).collect();
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            RoomDetails {
+                members: (0..14)
+                    .map(|n| crate::matrix::RoomMember {
+                        user_id: format!("@m{n:02}:example.org"),
+                        name: format!("m{n:02}"),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..packs(&names)
+            }
+        };
+        let mut met = 0;
+        for more in 0..8 {
+            let mut seat = Seat::take((80, 60));
+            seat.open_info(with_packs(1), InfoRow::SettingsToggle);
+            let members: Vec<u16> = (0..14).map(|n| seat.spot(&format!("m{n:02}")).1).collect();
+            seat.press(KeyCode::Right);
+            seat.details(with_packs(1 + more));
+            let direct = seat.spot("Direct chat");
+            if !members.contains(&direct.1) {
+                continue;
+            }
+            met += 1;
+            let switched = |seat: &mut Seat| {
+                (seat.sent().iter())
+                    .any(|sent| matches!(sent, MatrixCmd::Manage(ManageCmd::SetDirect { .. })))
+            };
+            seat.click(direct);
+            assert!(!switched(&mut seat), "{more} more");
+            seat.clock.pass(GUARD);
+            let direct = seat.spot("Direct chat");
+            seat.click(direct);
+            assert!(switched(&mut seat), "{more} more: {}", seat.toast());
+        }
+        assert!(met > 1, "{met}");
+    }
+
     // ----- the addresses of a room -------------------------------------------------------
 
     /// A room with this main address and these other ones, which may all be changed.

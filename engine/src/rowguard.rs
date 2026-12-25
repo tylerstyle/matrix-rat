@@ -186,14 +186,16 @@ impl RowGuard {
     pub fn narrowed(&mut self) {
         self.gap = None;
         self.doubt = self.changes.last().cloned();
-        self.renumbered();
+        self.renumbered(0);
     }
 
-    /// The rows have other numbers by something the user did.
-    pub fn renumbered(&mut self) {
+    /// The rows from this one on have other numbers by something the user did.
+    pub fn renumbered(&mut self, from: usize) {
         let places = self.places.iter_mut().map(|(_, row)| row);
         for row in places.chain(self.were.iter_mut().map(|stood| &mut stood.row)) {
-            *row = GONE;
+            if *row >= from {
+                *row = GONE;
+            }
         }
     }
 
