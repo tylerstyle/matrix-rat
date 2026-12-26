@@ -112,8 +112,9 @@ type. No new features.
 - **Known: some very large photos are sent without a small version**, for example a progressive JPEG of more
   than about 42 megapixels. The photo itself goes out as it is.
 - **Tests:** @UNIT@ unit tests, @SERVER@ tests against a real homeserver, all of them on Continuwuity and
-  on Tuwunel, @BROWSER@ checks in a headless browser, 18 fuzz targets for 30 minutes each, and a round on
-  an Android phone.
+  on Tuwunel, @BROWSER@ checks in a headless Chromium, @FIREFOX@ in Firefox on Linux with real key presses,
+  18 fuzz targets for 30 minutes each, and a round on an Android phone. From now on a round in Firefox
+  comes before every release.
 
 ## For packagers and server operators
 
