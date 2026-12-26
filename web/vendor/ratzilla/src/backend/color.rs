@@ -1,6 +1,4 @@
 use ratatui::prelude::Color;
-#[cfg(feature = "canvas")]
-use ratatui::{buffer::Cell, prelude::Modifier};
 
 /// Converts a [`Color`] to an 24-bit RGB value, with a fallback for reset colors.
 pub(super) fn to_rgb(color: Color, reset_fallback_rgb: u32) -> u32 {
@@ -34,26 +32,6 @@ pub(super) fn ansi_to_rgb(color: Color) -> Option<(u8, u8, u8)> {
     } else {
         let rgb = to_rgb(color, 0x000000).to_ne_bytes();
         Some((rgb[2], rgb[1], rgb[0]))
-    }
-}
-
-/// Returns the actual foreground color of a cell, considering the `REVERSED` modifier.
-#[cfg(feature = "canvas")]
-pub(super) fn actual_fg_color(cell: &Cell) -> Color {
-    if cell.modifier.contains(Modifier::REVERSED) {
-        cell.bg
-    } else {
-        cell.fg
-    }
-}
-
-/// Returns the actual background color of a cell, considering the `REVERSED` modifier.
-#[cfg(feature = "canvas")]
-pub(super) fn actual_bg_color(cell: &Cell) -> Color {
-    if cell.modifier.contains(Modifier::REVERSED) {
-        cell.fg
-    } else {
-        cell.bg
     }
 }
 

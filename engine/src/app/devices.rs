@@ -16,6 +16,26 @@ use crate::modal::{Modal, RecoveryForm};
 use crate::model::{ItemRef, MsgKind};
 use crate::verify::{VerifyPopup, keys_missing};
 
+/// A pasted recovery key as its field, which has one line, takes it. Copied from where it
+/// was wrapped it comes in several, and the space between its groups means nothing: they
+/// are put together. One that came on a single line stays as it is. The copy is wiped, and
+/// its buffer never grows (that would leave part of the key behind).
+fn key_on_one_line(raw: &str) -> zeroize::Zeroizing<String> {
+    let lines = || {
+        raw.split(['\n', '\r'])
+            .filter(|line| !line.trim().is_empty())
+    };
+    let wrapped = lines().nth(1).is_some();
+    let mut key = zeroize::Zeroizing::new(String::with_capacity(raw.len()));
+    for line in lines() {
+        if !key.is_empty() {
+            key.push(' ');
+        }
+        key.push_str(if wrapped { line.trim() } else { line });
+    }
+    key
+}
+
 impl App {
     /// There is an account to ask; says so if not.
     fn devices_usable(&mut self) -> bool {
@@ -923,22 +943,24 @@ impl App {
 
     /// A paste into the secret field that has the focus, if one has: a password, a
     /// passphrase, the recovery key, in whichever popup. It goes in as it came (its
-    /// first line, with every space), not by the way of other pastes, which trim and
-    /// copy. True if it was taken; the caller then wipes its copy of the text.
+    /// first line that is not empty, with every space; of a recovery key all lines, see
+    /// [`key_on_one_line`]), not by the way of other pastes, which trim and copy. True if
+    /// it was taken; the caller then wipes its copy of the text.
     pub(super) fn paste_secret(&mut self, raw: &str) -> bool {
+        let mut recovery_key = false;
         let field = match &mut self.modal {
             Some(Modal::Login(form)) if form.busy.is_none() => {
                 form.field_mut().filter(|field| field.is_secret())
             }
-            Some(Modal::Recovery(form)) if !form.busy => Some(&mut form.key),
+            Some(Modal::Recovery(form)) if !form.busy => {
+                recovery_key = true;
+                Some(&mut form.key)
+            }
             Some(Modal::Verify(popup)) if popup.field_focused && popup.has_field(&self.verify) => {
                 popup.password.as_mut()
             }
             Some(Modal::Sessions(popup)) => match &mut popup.stage {
-                SessionStage::SignOut(sign_out) if sign_out.typing() => {
-                    sign_out.error = None;
-                    sign_out.password.as_mut()
-                }
+                SessionStage::SignOut(sign_out) if sign_out.typing() => sign_out.password.as_mut(),
                 SessionStage::List
                 | SessionStage::Rename(_)
                 | SessionStage::SignOut(_)
@@ -950,7 +972,6 @@ impl App {
                         && self.fs_queries.export_stat.is_none()
                         && form.focus > 0 =>
                 {
-                    form.error = None;
                     let slot = form.focus;
                     form.field_mut(slot)
                 }
@@ -959,12 +980,11 @@ impl App {
                         && self.fs_queries.import_stat.is_none()
                         && form.focus == 1 =>
                 {
-                    form.error = None;
                     Some(&mut form.passphrase)
                 }
                 KeysStage::SetUp(form) => form.password_mut(),
                 KeysStage::Catch(form) => {
-                    form.typed();
+                    recovery_key = true;
                     form.field_mut()
                 }
                 KeysStage::Status
@@ -977,7 +997,37 @@ impl App {
         let Some(field) = field.filter(|field| field.is_secret()) else {
             return false;
         };
-        field.paste(raw);
+        let outcome = if recovery_key {
+            field.paste(&key_on_one_line(raw))
+        } else {
+            // One copied with an empty line before it is what was meant, not nothing.
+            field.paste(raw.trim_start_matches(['\n', '\r']))
+        };
+        // What was said of the last try goes, as with typing: not where nothing was put in.
+        if outcome.changed() {
+            match &mut self.modal {
+                Some(Modal::Login(form)) => form.clear_attempt_error(),
+                Some(Modal::Sessions(popup)) => {
+                    if let SessionStage::SignOut(sign_out) = &mut popup.stage {
+                        sign_out.error = None;
+                    }
+                }
+                Some(Modal::Keys(popup)) => match &mut popup.stage {
+                    KeysStage::Export(form) => form.error = None,
+                    KeysStage::Import(form) => form.error = None,
+                    KeysStage::SetUp(form) => {
+                        if let crate::recovery::SetUpStep::Password { rejected, .. } =
+                            &mut form.step
+                        {
+                            *rejected = false;
+                        }
+                    }
+                    KeysStage::Catch(form) => form.typed(),
+                    KeysStage::Status | KeysStage::Key(_) => {}
+                },
+                _ => {}
+            }
+        }
         self.dirty = true;
         true
     }
@@ -991,13 +1041,6 @@ impl App {
                 SessionStage::Rename(rename) if rename.request.is_none() => {
                     if rename.name.paste(first_line).changed() {
                         rename.error = None;
-                    }
-                }
-                SessionStage::SignOut(sign_out) if sign_out.typing() => {
-                    if let Some(password) = &mut sign_out.password
-                        && password.paste(first_line).changed()
-                    {
-                        sign_out.error = None;
                     }
                 }
                 SessionStage::Grant(grant) => {
@@ -2407,6 +2450,54 @@ pub(super) mod tests {
 
     /// What a made-up recovery key looks like.
     const RECOVERY_KEY: &str = "EsTx Test Key1 2345 6789 abcd efgh ijkm nopq rstu vwxy zABC";
+
+    /// A recovery key that was wrapped where it was copied from comes in several lines:
+    /// all of it is the key, wherever one is asked for. What is not one keeps to its first
+    /// line.
+    #[test]
+    fn a_recovery_key_pasted_over_several_lines_is_put_together() {
+        let (one, two) = RECOVERY_KEY.split_at(30);
+        let (one, two) = (one.trim(), two.trim());
+        let wrapped = [
+            format!("{one}\n{two}"),
+            format!("  {one}\r\n  {two}\r\n"),
+            format!("{one}\r{two}"),
+            format!("\n{RECOVERY_KEY}\n"),
+            format!(" \r\n\r\n{one}\n\n\t{two}\n \n"),
+        ];
+        let mut wrong = Vec::new();
+        for (at, text) in wrapped.iter().enumerate() {
+            let (mut app, _terminal, mut commands) = connected();
+            drain(&mut commands);
+            app.modal = Some(Modal::Recovery(crate::modal::RecoveryForm::default()));
+            app.on_event(InputEvent::Paste(text.clone()));
+            app.on_event(key(KeyCode::Enter));
+            let sent = drain(&mut commands);
+            if !matches!(sent.as_slice(), [MatrixCmd::Recover { key }] if key.as_str() == RECOVERY_KEY)
+            {
+                wrong.push(("the recovery key", at));
+            }
+
+            let form = crate::catching::CatchForm::open(Some(crate::matrix::Catching::Off));
+            app.modal = Some(Modal::Keys(Box::new(crate::devices::KeysPopup {
+                stage: KeysStage::Catch(form),
+                focus: None,
+            })));
+            app.on_event(InputEvent::Paste(text.clone()));
+            app.on_event(key(KeyCode::Enter));
+            let sent = drain(&mut commands);
+            if !matches!(
+                sent.as_slice(),
+                [MatrixCmd::Devices(DevicesCmd::Catch {
+                    command: crate::matrix::CatchCmd::On { key, .. },
+                    ..
+                })] if key.as_str() == RECOVERY_KEY
+            ) {
+                wrong.push(("the key to catch messages with", at));
+            }
+        }
+        assert!(wrong.is_empty(), "not the whole key: {wrong:?}");
+    }
 
     fn set_up_form(app: &mut App) -> Option<&mut crate::recovery::SetUpForm> {
         match &mut app.modal {
@@ -4142,6 +4233,132 @@ pub(super) mod tests {
         // Another identity took the place of the one made here: verifying helps again.
         app.on_matrix(status(DeviceTrust::Unverified, RecoveryStatus::NeedsKey));
         assert_eq!(shown(&app), format!("{old} Verify this device to read it"));
+    }
+
+    /// The labels in the menu of the message that could not be decrypted, which is the newest.
+    /// The menu is closed again.
+    fn menu_of_the_locked_one(app: &mut App) -> Vec<String> {
+        app.timeline.selected = None;
+        app.perform(Action::SelectOlder);
+        app.perform(Action::ContextMenu);
+        let Some(Modal::Menu(menu)) = &app.modal else {
+            panic!("no menu: {:?}", app.modal);
+        };
+        let labels = menu.items.iter().map(|item| item.label.clone()).collect();
+        app.on_event(key(KeyCode::Esc));
+        labels
+    }
+
+    const TRY_AGAIN: &str = "Try decrypting again";
+    const ENTER_KEY: &str = "Enter recovery key…";
+
+    /// The recovery key verifies a device as another device does, and opens the backup: the
+    /// message goes on asking for the one, and its menu leads to the other.
+    #[test]
+    fn a_device_that_is_not_verified_gets_to_the_recovery_key_from_an_unreadable_message() {
+        for why in [
+            UtdWhy::HistoryNeedsVerification,
+            UtdWhy::NoKey,
+            UtdWhy::WithheldUnverified,
+        ] {
+            let (mut app, mut terminal, mut commands) = connected();
+            app.on_matrix(MatrixEvent::Security(security(
+                DeviceTrust::Unverified,
+                BackupStatus::Inactive,
+                RecoveryStatus::NeedsKey,
+            )));
+            app.on_matrix(locked(&app, why));
+            assert_eq!(app.messages()[1].body, why.text());
+            let labels = menu_of_the_locked_one(&mut app);
+            let at = labels.iter().position(|label| label == TRY_AGAIN);
+            assert_eq!(
+                at.and_then(|at| labels.get(at + 1)).map(String::as_str),
+                Some(ENTER_KEY),
+                "{why:?}: {labels:?}"
+            );
+            app.perform(Action::ContextMenu);
+            let (col, row) = find(&screen(&mut app, &mut terminal), ENTER_KEY);
+            drain(&mut commands);
+            app.on_event(click(col, row));
+            assert!(matches!(app.modal, Some(Modal::Recovery(_))), "{why:?}");
+        }
+    }
+
+    #[test]
+    fn the_recovery_key_is_not_offered_at_a_message_it_cannot_help_with() {
+        let (mut app, _terminal, _commands) = connected();
+        let status = |recovery| {
+            let device = DeviceTrust::Unverified;
+            MatrixEvent::Security(security(device, BackupStatus::Inactive, recovery))
+        };
+        // Without a recovery key there is none to enter, and none is asked for where that is
+        // not known yet, or where everything is open already.
+        for recovery in [
+            RecoveryStatus::NotSetUp,
+            RecoveryStatus::Unknown,
+            RecoveryStatus::Ready,
+        ] {
+            app.on_matrix(status(recovery));
+            app.on_matrix(locked(&app, UtdWhy::HistoryNeedsVerification));
+            let labels = menu_of_the_locked_one(&mut app);
+            assert!(labels.iter().any(|label| label == TRY_AGAIN), "{labels:?}");
+            assert!(
+                !labels.iter().any(|label| label == ENTER_KEY),
+                "{recovery:?}: {labels:?}"
+            );
+        }
+        app.on_matrix(status(RecoveryStatus::NeedsKey));
+        for why in [
+            UtdWhy::SentBeforeJoin,
+            UtdWhy::HistoryNoBackup,
+            UtdWhy::Withheld,
+            UtdWhy::SenderIdentityChanged,
+            UtdWhy::SenderDeviceUnsigned,
+            UtdWhy::SenderDeviceUnknown,
+            UtdWhy::Unsupported,
+            UtdWhy::Malformed,
+        ] {
+            app.on_matrix(locked(&app, why));
+            let labels = menu_of_the_locked_one(&mut app);
+            assert!(labels.iter().any(|label| label == TRY_AGAIN), "{labels:?}");
+            assert!(
+                !labels.iter().any(|label| label == ENTER_KEY),
+                "{why:?}: {labels:?}"
+            );
+        }
+    }
+
+    /// Its window can be closed while a key is at work: another one is not asked for until the
+    /// worker has said how it went, or can say it no more.
+    #[test]
+    fn the_recovery_key_is_not_offered_while_one_is_at_work() {
+        let ends: [fn() -> MatrixEvent; 2] = [
+            || MatrixEvent::RecoverResult(Err("bad key".into())),
+            || MatrixEvent::SessionRestarting,
+        ];
+        for end in ends {
+            let (mut app, _terminal, mut commands) = connected();
+            app.on_matrix(MatrixEvent::Security(security(
+                DeviceTrust::Unverified,
+                BackupStatus::Inactive,
+                RecoveryStatus::NeedsKey,
+            )));
+            app.on_matrix(locked(&app, UtdWhy::HistoryNeedsVerification));
+            let offered = |app: &mut App| {
+                let labels = menu_of_the_locked_one(app);
+                labels.iter().any(|label| label == ENTER_KEY)
+            };
+            assert!(offered(&mut app));
+            app.open_modal(Modal::Recovery(crate::modal::RecoveryForm::default()));
+            type_text(&mut app, "EsTx 1234");
+            app.on_event(key(KeyCode::Enter));
+            app.on_event(key(KeyCode::Esc));
+            assert!(app.modal.is_none(), "{:?}", app.modal);
+            drain(&mut commands);
+            assert!(!offered(&mut app));
+            app.on_matrix(end());
+            assert!(offered(&mut app));
+        }
     }
 
     #[test]

@@ -326,20 +326,6 @@ impl App {
         }
     }
 
-    pub(super) fn on_verify_paste(&mut self, text: &str) {
-        let Some(Modal::Verify(popup)) = &mut self.modal else {
-            return;
-        };
-        if popup.field_focused
-            && popup.has_field(&self.verify)
-            && let Some(password) = &mut popup.password
-        {
-            password.paste(text);
-        } else {
-            popup.still_typed();
-        }
-    }
-
     /// Esc on the popup, from wherever it comes.
     pub(super) fn verify_escape(&mut self) {
         if let Some(Modal::Verify(popup)) = &self.modal {
@@ -1686,7 +1672,7 @@ mod tests {
         for c in "hunter".chars() {
             app.on_event(key(KeyCode::Char(c)));
         }
-        app.on_paste("2");
+        app.on_event(InputEvent::Paste("2".into()));
         let screen = redraw(&mut app, &mut terminal);
         find(&screen, "asks for your account password");
         find(&screen, "•••••••");

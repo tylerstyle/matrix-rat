@@ -4656,9 +4656,10 @@ mod tests {
         p_app.toast = None;
         p_app.on_clipboard_paste(dbl_1, "EsTx 1111 ".into());
         assert!(p_app.toast.is_none());
+        // (Each as it came: the space at the end of the first is still there.)
         p_app.on_clipboard_paste(dbl_2, "2222".into());
         assert!(p_app.toast.is_none());
-        assert_eq!(p_app.text_focus().unwrap().text(), "EsTx 11112222");
+        assert_eq!(p_app.text_focus().unwrap().text(), "EsTx 1111 2222");
 
         // Tap on Password -> move to Username -> tap on Username: read 1 cancels, read 2 pastes.
         let mut login = make_phone();

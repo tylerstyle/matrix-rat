@@ -188,10 +188,12 @@ impl App {
                 .image
                 .as_ref()
                 .is_some_and(|image| self.images.plays_on_click(image)),
-            wants_recovery_key: message
-                .utd
-                .zip(self.verify.security.as_ref())
-                .is_some_and(|(why, security)| why.here(security).wants_recovery_key()),
+            // (Not a second one while a key is at work.)
+            wants_recovery_key: !self.devices.key_at_work
+                && message
+                    .utd
+                    .zip(self.verify.security.as_ref())
+                    .is_some_and(|(why, security)| why.recovery_key_helps(security)),
             browser: self.platform.is_browser(),
         };
         let items = menu::message_items(message, facts, &self.keymap);

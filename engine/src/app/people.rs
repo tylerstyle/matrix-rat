@@ -596,6 +596,9 @@ impl App {
                     }
                     return;
                 }
+                // Nothing can be sent now: what sends something says why instead, once its
+                // question is answered, and is not busy waiting for an answer.
+                let offline = (!self.worker_live()).then(|| self.offline_or_demo_reason());
 
                 match action {
                     UserAction::DirectChat => {
@@ -606,6 +609,10 @@ impl App {
                         popup.notice = None;
                         let user_id = popup.user_id.clone();
                         let confirmed = std::mem::take(&mut popup.confirm);
+                        if let Some(reason) = offline {
+                            popup.error = Some(reason.to_owned());
+                            return;
+                        }
                         if confirmed == Some(Confirm::NewChat(user_id.clone())) {
                             return self.start_chat_with(&user_id);
                         }
@@ -717,6 +724,10 @@ impl App {
                                 return;
                             }
                             popup.confirm = None;
+                            if let Some(reason) = offline {
+                                popup.error = Some(reason.to_owned());
+                                return;
+                            }
                             popup.wait_for(
                                 UserPending::Ignore(ignore_target),
                                 if ignore_target {
@@ -756,6 +767,10 @@ impl App {
                                 return;
                             }
                             popup.confirm = None;
+                            if let Some(reason) = offline {
+                                popup.error = Some(reason.to_owned());
+                                return;
+                            }
                             let Some(room_id) = popup.room_id.clone() else {
                                 popup.error = Some("No room context is active.".to_owned());
                                 return;
@@ -806,6 +821,10 @@ impl App {
                                 return;
                             }
                             popup.confirm = None;
+                            if let Some(reason) = offline {
+                                popup.error = Some(reason.to_owned());
+                                return;
+                            }
                             let Some(room_id) = popup.room_id.clone() else {
                                 popup.error = Some("No room context is active.".to_owned());
                                 return;
@@ -2187,6 +2206,114 @@ mod tests {
             [MatrixCmd::Manage(ManageCmd::Ban { user_id, reason: Some(reason), .. })]
                 if user_id == BOB && reason == "Spammer"
         ));
+    }
+
+    /// While the connection is down nothing can be sent, and nothing may look as if it had
+    /// been: the window says why, as the room info does, and is not busy with it for good.
+    #[test]
+    fn user_info_says_when_it_is_not_connected_and_waits_for_nothing() {
+        let member = |banned: bool| RoomMember {
+            banned,
+            unbannable: banned,
+            removable: !banned,
+            bannable: !banned,
+            ..sample_details().members.remove(1)
+        };
+        let person = |banned: bool| {
+            let (mut app, _terminal, mut commands) = connected();
+            app.open_user_info(BOB.into(), Some(ROOM.into()), Some("Bob".into()));
+            let request = match drain_cmds(&mut commands).pop() {
+                Some(MatrixCmd::FetchUserProfile { request, .. }) => request,
+                other => panic!("expected FetchUserProfile, got {other:?}"),
+            };
+            app.on_matrix(MatrixEvent::UserProfile {
+                request,
+                result: Ok(Box::new(UserProfile {
+                    user_id: BOB.into(),
+                    display_name: Some("Bob".into()),
+                    room_member: Some(member(banned)),
+                    room_name: Some("Rats".into()),
+                    own_power_level: 100,
+                    admin_count: 2,
+                    ..UserProfile::default()
+                })),
+            });
+            (app, commands)
+        };
+        // Each action, and whether it asks before it is done.
+        let actions = [
+            ("direct chat", UserAction::DirectChat, false, false),
+            ("ignore", UserAction::IgnoreToggle, true, false),
+            ("stop ignoring", UserAction::IgnoreToggle, true, false),
+            ("remove", UserAction::Kick, true, false),
+            ("unban", UserAction::Unban, true, true),
+        ];
+        let mut wrong = Vec::new();
+        for (what, action, asks, banned) in actions {
+            let (mut app, mut commands) = person(banned);
+            if what == "stop ignoring" {
+                app.on_matrix(MatrixEvent::IgnoredUsers(vec![BOB.into()]));
+            }
+            app.on_matrix(MatrixEvent::SessionRestarting);
+            assert!(!app.worker_live());
+            drain_cmds(&mut commands);
+            let act = |app: &mut App| {
+                app.activate_user_info_row(UserInfoRow::Action(action));
+                if asks {
+                    assert!(user_info(app).confirm.is_some(), "{what}: it did not ask");
+                    app.activate_user_info_row(UserInfoRow::Action(action));
+                }
+            };
+            act(&mut app);
+            assert!(drain_cmds(&mut commands).is_empty(), "{what}");
+            let popup = user_info(&app);
+            if popup.busy.is_some()
+                || popup.pending.is_some()
+                || popup.error.as_deref() != Some("Not connected; try again once reconnected.")
+            {
+                wrong.push((what, popup.busy, popup.error.clone()));
+                continue;
+            }
+            // The question was answered: it does not stay for the next press.
+            assert!(popup.confirm.is_none(), "{what}");
+
+            // The connection is back: the same press does it.
+            app.on_matrix(MatrixEvent::LoggedIn {
+                user_id: "@alice:example.org".into(),
+            });
+            drain_cmds(&mut commands);
+            act(&mut app);
+            assert_eq!(drain_cmds(&mut commands).len(), 1, "{what}");
+            let popup = user_info(&app);
+            assert!(popup.busy.is_some() && popup.error.is_none(), "{what}");
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// "Enter again to start one" was answered while the connection was down: the window
+    /// for the new chat, which could not make it either, does not open.
+    #[test]
+    fn a_new_chat_is_not_begun_from_user_info_while_not_connected() {
+        let (mut app, _terminal, mut commands) = connected();
+        app.open_user_info(BOB.into(), Some(ROOM.into()), Some("Bob".into()));
+        app.activate_user_info_row(UserInfoRow::Action(UserAction::DirectChat));
+        let request = match user_info(&app).pending {
+            Some(UserPending::Chat(request)) => request,
+            ref other => panic!("expected UserPending::Chat, got {other:?}"),
+        };
+        app.on_matrix(MatrixEvent::Manage(ManageEvent::NoDirectChat {
+            request,
+            user_id: BOB.into(),
+        }));
+        assert!(user_info(&app).confirm.is_some());
+        app.on_matrix(MatrixEvent::SessionRestarting);
+        drain_cmds(&mut commands);
+        app.activate_user_info_row(UserInfoRow::Action(UserAction::DirectChat));
+        assert!(drain_cmds(&mut commands).is_empty());
+        assert_eq!(
+            user_info(&app).error.as_deref(),
+            Some("Not connected; try again once reconnected.")
+        );
     }
 
     #[test]

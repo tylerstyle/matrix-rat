@@ -31,6 +31,8 @@ mod keybinds;
 mod keywords;
 mod lists;
 #[cfg(test)]
+mod late_news;
+#[cfg(test)]
 mod measure;
 mod media;
 mod menu;
@@ -2707,7 +2709,10 @@ impl App {
             self.dirty = true;
             return;
         }
-        self.on_paste(&text);
+        // A secret is taken as it is, as from a paste of the terminal (`on_event`).
+        if !self.paste_secret(&text) {
+            self.on_paste(&text);
+        }
     }
 
     /// The shell could not read text from the clipboard (`OsRequest::ReadClipboard { id }`
@@ -4172,6 +4177,7 @@ impl App {
             self.timeline_rev += 1;
         }
         self.forget_collections();
+        self.devices.key_at_work = false;
         self.devices.recovery_request = None;
         self.devices.catch_request = None;
         self.devices.catch_again = false;
@@ -4411,6 +4417,8 @@ impl App {
         self.forget_collections();
         self.cancel_recording();
         self.rooms.clear();
+        // The whole list kept for a replaced room that was open would list them again.
+        self.replaced = Default::default();
         self.active = 0;
         // The next session starts as every one does: its first room opens by itself.
         self.chat_closed = false;
@@ -4444,6 +4452,10 @@ impl App {
         self.sidebar.filter_opened = false;
         self.sidebar.unread_only = false;
         self.sidebar.people_only = false;
+        // What was looked for in the list, and the place in it, are not the next one's.
+        self.sidebar.filter.clear();
+        self.sidebar.cursor = 0;
+        self.sidebar.scroll = 0;
         self.session_started = None;
         self.pending_notices.clear();
         // So do the icon files of its desktop notifications, the shell's.
@@ -6479,20 +6491,17 @@ impl App {
             Action::Newline => self.insert_composer_text("\n"),
             Action::CancelCompose => self.cancel_compose(),
 
-            Action::AcceptInvite | Action::DeclineInvite => {
+            Action::AcceptInvite => {
                 let invited = self.room().filter(|room| room.kind == RoomKind::Invite);
                 if let Some(room_id) = invited.map(|room| room.id.clone()) {
                     if !self.is_demo() && !self.worker_live() {
                         self.show_toast("Not connected; try again once reconnected");
                         return;
                     }
-                    self.send_matrix(if action == Action::AcceptInvite {
-                        MatrixCmd::Join { room_id }
-                    } else {
-                        MatrixCmd::Leave { room_id }
-                    });
+                    self.send_matrix(MatrixCmd::Join { room_id });
                 }
             }
+            Action::DeclineInvite => self.ask_to_decline(),
             Action::WithdrawKnock => {
                 let knocked = self.room().filter(|room| room.kind == RoomKind::Knock);
                 if let Some(room_id) = knocked.map(|room| room.id.clone()) {
@@ -6834,6 +6843,7 @@ impl App {
         form.error = None;
         // Not kept in the form once it is on its way.
         let key = form.key.take_secret();
+        self.devices.key_at_work = true;
         self.send_matrix(MatrixCmd::Recover { key });
     }
 
@@ -7311,7 +7321,47 @@ impl App {
         }
     }
 
+    /// What is heard between the end of a session and the next [`MatrixEvent::LoggedIn`].
+    /// The rest is of the session that has ended, whose last words come late: none of it is
+    /// kept for the next account or shown over the login form.
+    fn heard_while_logged_out(event: &MatrixEvent) -> bool {
+        matches!(
+            event,
+            // The login screen, and the login that comes.
+            MatrixEvent::NeedLogin { .. }
+                | MatrixEvent::NeedReauth { .. }
+                | MatrixEvent::Blocked { .. }
+                | MatrixEvent::BrowserLoginUrl(_)
+                | MatrixEvent::BrowserLoginBack { .. }
+                | MatrixEvent::LoginQr { .. }
+                | MatrixEvent::LoginFailed(_)
+                | MatrixEvent::LoginTooLateToStop
+                | MatrixEvent::NewLogin
+                | MatrixEvent::LoggedIn { .. }
+                // The new session's tokens can be refreshed before it says `LoggedIn`.
+                | MatrixEvent::SessionSaved(_)
+                // The logout is done; what one from the form for a login again deletes.
+                | MatrixEvent::LoggedOut
+                | MatrixEvent::EarlierStores(_)
+                // The worker's own state. (`Error`: a login went well, and its session does
+                // not start.)
+                | MatrixEvent::SessionRestarting
+                | MatrixEvent::Error(_)
+                | MatrixEvent::WorkerCrashing
+                | MatrixEvent::WorkerCrashed
+                | MatrixEvent::WorkerNeedsRestart
+                // The file of drafts need not hold this one any more.
+                | MatrixEvent::DraftSaved { .. }
+                // An archive that was written is a room in plain text: the user is told
+                // where it is, whatever became of the session (`on_archived`).
+                | MatrixEvent::Collect(crate::matrix::CollectEvent::Archived { .. })
+        )
+    }
+
     fn on_matrix_event(&mut self, event: MatrixEvent) {
+        if self.logged_out && !Self::heard_while_logged_out(&event) {
+            return;
+        }
         self.dirty = true;
         if crate::shell::held_events::HeldEvents::is_session_boundary(&event) {
             self.hear_all_late_drafts();
@@ -7548,8 +7598,6 @@ impl App {
                     self.maybe_open_startup_target();
                 }
             }
-            // News of a session that has ended must not bring its rooms back.
-            MatrixEvent::Rooms(_) if self.logged_out => {}
             MatrixEvent::Rooms(rooms) => {
                 self.rooms_received = true;
                 self.apply_rooms(rooms);
@@ -7562,8 +7610,6 @@ impl App {
                 self.follow_first_room();
                 self.tell_interrupted_uploads();
             }
-            // News of a session that has ended must not ask the next one for its key.
-            MatrixEvent::Recovery(_) if self.logged_out => {}
             MatrixEvent::Recovery(status) => {
                 // The latest word counts: a device that got its keys meanwhile (by a
                 // verification) is not asked for the key any more. Asked once a session.
@@ -7574,6 +7620,7 @@ impl App {
                 self.recovery_prompt_tick();
             }
             MatrixEvent::RecoverResult(Ok(recovered)) => {
+                self.devices.key_at_work = false;
                 if matches!(self.modal, Some(Modal::Recovery(_))) {
                     self.modal = None;
                 }
@@ -7590,13 +7637,16 @@ impl App {
                 });
                 self.maybe_open_startup_target();
             }
-            MatrixEvent::RecoverResult(Err(error)) => match &mut self.modal {
-                Some(Modal::Recovery(form)) => {
-                    form.busy = false;
-                    form.error = Some(error);
+            MatrixEvent::RecoverResult(Err(error)) => {
+                self.devices.key_at_work = false;
+                match &mut self.modal {
+                    Some(Modal::Recovery(form)) => {
+                        form.busy = false;
+                        form.error = Some(error);
+                    }
+                    _ => self.show_toast(format!("Recovery failed: {error}")),
                 }
-                _ => self.show_toast(format!("Recovery failed: {error}")),
-            },
+            }
             MatrixEvent::Timeline {
                 room_id,
                 generation,
@@ -7814,7 +7864,6 @@ impl App {
                 self.images.on_emote_bytes(&url, bytes, mime, original);
             }
             MatrixEvent::LinkPreview { url, result } => self.on_link_preview(&url, result),
-            MatrixEvent::Spaces(_) if self.logged_out => {}
             MatrixEvent::Spaces(spaces) => self.apply_spaces(spaces),
             MatrixEvent::Notice(notice) => self.on_detailed_notice(notice),
             MatrixEvent::LateNotice(notice) => self.on_late_notice(notice),
@@ -7857,28 +7906,16 @@ impl App {
                 room_id,
                 members,
                 can_mention_room,
-            } => {
-                // Not one of a session that has ended.
-                if !self.logged_out {
-                    self.on_room_members(room_id, members, can_mention_room);
-                }
-            }
+            } => self.on_room_members(room_id, members, can_mention_room),
             MatrixEvent::Draft {
                 room_id,
                 thread,
                 text,
-            } => {
-                // Not one of a session that has ended.
-                if !self.logged_out {
-                    self.draft_told((room_id, thread), text);
-                }
-            }
+            } => self.draft_told((room_id, thread), text),
             MatrixEvent::DraftSaved { room_id, thread } => self.on_draft_saved(room_id, thread),
             MatrixEvent::DraftNotSaved { room_id, thread } => {
                 self.on_draft_not_saved(room_id, thread);
             }
-            // Answers to requests of a session that has ended.
-            MatrixEvent::Manage(_) if self.logged_out => {}
             MatrixEvent::Manage(event) => self.on_manage(event),
             MatrixEvent::SearchResults {
                 generation,
@@ -7886,13 +7923,9 @@ impl App {
                 done,
                 note,
             } => self.on_search_results(generation, hits, done, note),
-            // Of a session that has ended.
-            MatrixEvent::SearchHistory(_) if self.logged_out => {}
             MatrixEvent::SearchHistory(run) => self.history_run = run,
             MatrixEvent::IgnoredUsers(users) => self.on_ignored_users_list(users),
-            MatrixEvent::EmotePacks { .. } if self.logged_out => {}
             MatrixEvent::EmotePacks { room_id, catalog } => self.on_emote_packs(room_id, catalog),
-            MatrixEvent::ImagePackGlobalResult { .. } if self.logged_out => {}
             MatrixEvent::ImagePackGlobalResult {
                 room_id,
                 state_key,
@@ -7980,12 +8013,6 @@ impl App {
             MatrixEvent::UserProfile { request, result } => {
                 self.on_user_profile(request, result.map(|p| *p));
             }
-            MatrixEvent::CallRinging(_)
-            | MatrixEvent::CallStoppedRinging { .. }
-            | MatrixEvent::CallDeclineResult { .. }
-            | MatrixEvent::CallLink { .. }
-            | MatrixEvent::DateEvent { .. }
-                if self.logged_out => {}
             MatrixEvent::CallRinging(ring) => {
                 self.ringing_call = Some(ring.clone());
                 if !self.window_focused {
@@ -9022,22 +9049,8 @@ impl App {
                 }
                 return;
             }
-            Some(Modal::Recovery(form)) => {
-                if !form.busy {
-                    // Whitespace is insignificant in recovery keys: join wrapped lines into
-                    // a zeroized buffer so multi-line copied keys are never cut off at the
-                    // first newline and leave no unzeroized copy on the heap.
-                    let mut joined = zeroize::Zeroizing::new(String::with_capacity(text.len()));
-                    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
-                        if !joined.is_empty() {
-                            joined.push(' ');
-                        }
-                        joined.push_str(line);
-                    }
-                    form.key.paste(&joined);
-                }
-                return;
-            }
+            // Its key went to its field before this (`paste_secret`), or is at work.
+            Some(Modal::Recovery(_)) => return,
             Some(Modal::Emoji(picker)) => {
                 if picker.query.paste(first_line).changed() {
                     picker.refilter();
@@ -9050,7 +9063,7 @@ impl App {
                 }
                 return;
             }
-            Some(Modal::Verify(_)) => return self.on_verify_paste(first_line),
+            Some(Modal::Verify(popup)) => return popup.still_typed(),
             Some(Modal::Palette(palette)) => {
                 if palette.query.paste(first_line).changed() {
                     palette.on_query_changed();
@@ -9168,7 +9181,8 @@ impl App {
                             // A stray tap beside Login, Recovery or Verify must not cancel
                             // a login, dismiss the recovery key, decline a running
                             // verification or stop a device that is being added; UserInfo and
-                            // OwnProfile ignore a stray tap while waiting for the server.
+                            // OwnProfile ignore a stray tap while waiting for the server,
+                            // and RoomInfo right after a button beside it opened it.
                             // Every other popup steps back or closes through the same
                             // `close_modal()` path as Esc.
                             let stray_ignored = matches!(
@@ -9180,6 +9194,9 @@ impl App {
                             ) || matches!(
                                 &self.modal,
                                 Some(Modal::OwnProfile(p)) if p.busy.is_some()
+                            ) || matches!(
+                                &self.modal,
+                                Some(Modal::RoomInfo(p)) if p.just_asked()
                             ) || self.grant_running();
                             if !stray_ignored {
                                 self.close_modal();
@@ -17056,6 +17073,55 @@ mod tests {
         let fresh = App::new(&cfg, PathBuf::new(), None);
         assert!(!fresh.sidebar.unread_only);
         assert!(!fresh.sidebar.people_only);
+    }
+
+    /// Forty rooms, for what depends on the place in a long list.
+    fn many_rooms(name: &str) -> MatrixEvent {
+        let rooms = (0..40).map(|n| {
+            let id = format!("!{name}{n}");
+            summary(&id, &format!("{name} {n:02}"), RoomCategory::Room, 0)
+        });
+        MatrixEvent::Rooms(rooms.collect())
+    }
+
+    /// What was looked for among the rooms of a session is nothing to the next one, which
+    /// would list only what it matches.
+    #[test]
+    fn the_filter_of_the_room_list_goes_with_its_session() {
+        let (mut app, mut terminal, _commands) = connected();
+        app.on_event(key_mod(KeyCode::Char('r'), KeyModifiers::ALT));
+        type_text(&mut app, "alpha");
+        assert_eq!(app.visible_rooms().len(), 1);
+        app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+        redraw(&mut app, &mut terminal);
+        let screen = screen_text(&terminal);
+        assert!(!screen.contains("alpha"), "{screen}");
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@other:example.org".into(),
+        });
+        app.on_matrix(many_rooms("Harbour"));
+        assert_eq!(app.visible_rooms().len(), 40);
+    }
+
+    /// Nor is the place in its list, far down as it may have been.
+    #[test]
+    fn the_next_session_begins_at_the_top_of_its_room_list() {
+        let (mut app, mut terminal, _commands) = connected();
+        app.on_matrix(many_rooms("Garden"));
+        app.set_focus(Pane::Sidebar);
+        for _ in 0..35 {
+            app.on_event(key(KeyCode::Down));
+        }
+        redraw(&mut app, &mut terminal);
+        assert!(app.sidebar.cursor > 0 && app.sidebar.scroll > 0);
+        app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@other:example.org".into(),
+        });
+        app.on_matrix(many_rooms("Harbour"));
+        assert_eq!(app.cursor_room(), app.open_index());
+        redraw(&mut app, &mut terminal);
+        find(&terminal, "Harbour 00");
     }
 
     #[test]
