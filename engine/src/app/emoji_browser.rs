@@ -4,7 +4,10 @@
 //! All emoji state, recent history persistence, skin-tone application, custom pack
 //! metadata, global pack toggles, and Matrix commands stay inside `engine`.
 
+use unicode_segmentation::UnicodeSegmentation;
+
 use super::App;
+use crate::composer::Composer;
 use crate::emoji::{EmojiCategory, SkinTone};
 use crate::menu::Target;
 use crate::modal::{EmojiPicker, Modal, Pick};
@@ -82,6 +85,64 @@ pub enum BrowserEmojiEntry<'a> {
     },
 }
 
+/// Most of the message shown on either side of its caret by [`BrowserEmojiState::draft`]: more
+/// than a line of the window holds, and little to go through for each frame.
+const MAX_DRAFT_SIDE_CHARS: usize = 256;
+const MAX_DRAFT_SIDE_BYTES: usize = 2048;
+
+/// The message being written, as one line around the place where the next emoji goes in. A side
+/// that is cut has `…` at its far end; a line break is a space.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct BrowserDraftLine {
+    pub before: String,
+    pub after: String,
+}
+
+/// Hand-written: what is being typed is private.
+impl std::fmt::Debug for BrowserDraftLine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrowserDraftLine")
+            .field("before_bytes", &self.before.len())
+            .field("after_bytes", &self.after.len())
+            .finish()
+    }
+}
+
+impl BrowserDraftLine {
+    fn of(composer: &Composer) -> Self {
+        let (before, after) = composer.text().split_at(composer.cursor());
+        let from = before.len() - side_len(before.graphemes(true).rev());
+        let to = side_len(after.graphemes(true));
+        let mut line = Self {
+            before: crate::text::sanitize_line(&before[from..]),
+            after: crate::text::sanitize_line(&after[..to]),
+        };
+        if from > 0 {
+            line.before.insert(0, '…');
+        }
+        if to < after.len() {
+            line.after.push('…');
+        }
+        line
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.before.is_empty() && self.after.is_empty()
+    }
+}
+
+/// The bytes of the first `graphemes` that a side of the line has room for.
+fn side_len<'a>(graphemes: impl Iterator<Item = &'a str>) -> usize {
+    let mut len = 0;
+    for grapheme in graphemes.take(MAX_DRAFT_SIDE_CHARS) {
+        if len + grapheme.len() > MAX_DRAFT_SIDE_BYTES {
+            break;
+        }
+        len += grapheme.len();
+    }
+    len
+}
+
 /// Borrowed zero-copy snapshot of the open `Modal::Emoji` picker for the browser overlay.
 pub struct BrowserEmojiState<'a> {
     pub react_mode: bool,
@@ -96,11 +157,21 @@ pub struct BrowserEmojiState<'a> {
     pub selected: usize,
     pub rev: u64,
     pub emote_rev: u64,
+    /// Counts up with each emoji that went into the message while the window stayed open:
+    /// `selected` is that emoji then.
+    pub picks: u64,
     picker: &'a EmojiPicker,
+    composer: &'a Composer,
     images: &'a crate::images::ImageStore,
 }
 
 impl<'a> BrowserEmojiState<'a> {
+    /// The message the emoji go into: what the message box holds, be it a new message, an
+    /// answer in a thread, an edit or a caption. `None` when one is picked as a reaction.
+    pub fn draft(&self) -> Option<BrowserDraftLine> {
+        (!self.react_mode).then(|| BrowserDraftLine::of(self.composer))
+    }
+
     pub fn item_len(&self) -> usize {
         self.picker.results.len()
     }
@@ -201,7 +272,9 @@ impl App {
             selected: picker.selected,
             rev: picker.browse_rev(),
             emote_rev: self.images.emote_rev,
+            picks: picker.picks(),
             picker,
+            composer: &self.composer,
             images: &self.images,
         })
     }
@@ -442,6 +515,197 @@ mod tests {
         assert!(app.composer_text().contains('🐀'));
         app.emoji_close();
         assert!(!app.browser_emoji_open());
+    }
+
+    fn in_the_browser() -> App {
+        let mut app = App::demo();
+        app.set_platform(Platform::Browser);
+        app
+    }
+
+    /// Picks the emoji `glyph` from the group `category`, as a tap in the phone's window does.
+    fn tap(app: &mut App, category: EmojiCategory, glyph: &str) -> usize {
+        let state = app.browser_emoji_state().expect("emoji state");
+        let range = state
+            .sections()
+            .into_iter()
+            .find(|sec| sec.category == category)
+            .expect("the group")
+            .range;
+        let rev = state.rev;
+        let index = range
+            .into_iter()
+            .find(|&index| {
+                matches!(
+                    state.item_at(index),
+                    Some(BrowserEmojiEntry::Unicode { glyph: at, .. }) if at == glyph
+                )
+            })
+            .expect("the emoji");
+        app.emoji_pick_at(index, rev, true);
+        index
+    }
+
+    fn draft(app: &App) -> Option<(String, String)> {
+        let line = app.browser_emoji_state()?.draft()?;
+        Some((line.before, line.after))
+    }
+
+    fn sides(before: &str, after: &str) -> Option<(String, String)> {
+        Some((before.to_owned(), after.to_owned()))
+    }
+
+    #[test]
+    fn the_selection_goes_to_the_emoji_that_was_tapped_while_the_window_stays_open() {
+        let mut app = in_the_browser();
+        app.recent_emoji.record_unicode("🐀");
+        app.recent_emoji.record_unicode("🎉");
+        app.perform(Action::OpenEmoji);
+        let state = app.browser_emoji_state().unwrap();
+        assert_eq!((state.selected, state.picks), (0, 0));
+        let (rev, len) = (state.rev, state.item_len());
+
+        // It stands among the recent ones and in its group: the one that was tapped counts.
+        let recent = tap(&mut app, EmojiCategory::Recent, "🐀");
+        let state = app.browser_emoji_state().unwrap();
+        assert_eq!((state.selected, state.picks), (recent, 1));
+        let animal = tap(&mut app, EmojiCategory::AnimalsAndNature, "🐀");
+        assert_ne!(animal, recent);
+        let state = app.browser_emoji_state().unwrap();
+        assert_eq!((state.selected, state.picks), (animal, 2));
+        // The same once more counts too, and nothing in the window has changed its place.
+        tap(&mut app, EmojiCategory::AnimalsAndNature, "🐀");
+        let state = app.browser_emoji_state().unwrap();
+        assert_eq!((state.selected, state.picks), (animal, 3));
+        assert_eq!((state.rev, state.item_len()), (rev, len));
+        assert_eq!(app.composer_text(), "🐀🐀🐀");
+
+        // A tap that comes too late is none.
+        app.emoji_pick_at(recent, rev.wrapping_add(1), true);
+        let state = app.browser_emoji_state().unwrap();
+        assert_eq!((state.selected, state.picks), (animal, 3));
+    }
+
+    #[test]
+    fn the_window_gets_the_message_as_it_grows_around_the_caret() {
+        let mut app = in_the_browser();
+        app.perform(Action::OpenEmoji);
+        assert_eq!(draft(&app), sides("", ""), "no message yet");
+        tap(&mut app, EmojiCategory::AnimalsAndNature, "🐀");
+        assert_eq!(draft(&app), sides("🐀", ""));
+        app.emoji_close();
+        assert_eq!(draft(&app), None, "the window is closed");
+
+        app.composer.set_text("first line\nab");
+        app.composer.left();
+        app.perform(Action::OpenEmoji);
+        assert_eq!(draft(&app), sides("first line a", "b"));
+        tap(&mut app, EmojiCategory::AnimalsAndNature, "🐀");
+        assert_eq!(draft(&app), sides("first line a🐀", "b"));
+        assert_eq!(app.composer_text(), "first line\na🐀b");
+    }
+
+    #[test]
+    fn a_custom_emoji_stands_in_the_window_as_in_the_message_box() {
+        let mut app = in_the_browser();
+        app.composer.set_text("hi");
+        app.perform(Action::OpenEmoji);
+        let mut catalog = crate::matrix::EmoteCatalog::default();
+        catalog.packs.push(crate::matrix::EmotePack {
+            id: "pack".into(),
+            room_id: None,
+            state_key: None,
+            name: "Cheese".into(),
+            is_enabled_globally: false,
+            emojis: vec![crate::matrix::CustomEmoji {
+                shortcode: "gouda".into(),
+                url: "mxc://example.org/gouda".into(),
+                body: None,
+                pack_name: "Cheese".into(),
+            }],
+            stickers: Vec::new(),
+        });
+        if let Some(Modal::Emoji(picker)) = &mut app.modal {
+            picker.set_custom(&catalog);
+        }
+        let state = app.browser_emoji_state().unwrap();
+        let index = state
+            .sections()
+            .iter()
+            .find(|sec| sec.category == EmojiCategory::Custom)
+            .unwrap()
+            .range
+            .start;
+        let rev = state.rev;
+        app.emoji_pick_at(index, rev, true);
+        assert_eq!(app.browser_emoji_state().unwrap().selected, index);
+        assert_eq!(app.composer_text(), "hi :gouda: ");
+        assert_eq!(draft(&app), sides("hi :gouda: ", ""));
+    }
+
+    #[test]
+    fn the_window_shows_the_box_that_the_emoji_goes_into() {
+        // A thread's own box, with what waits in the chat's left out.
+        let mut app = in_the_browser();
+        app.composer.set_text("for the chat");
+        app.perform(Action::Focus(Pane::Timeline));
+        app.timeline.selected = Some(0);
+        app.perform(Action::OpenThread);
+        assert!(app.thread_open());
+        app.perform(Action::OpenEmoji);
+        assert_eq!(draft(&app), sides("", ""));
+        tap(&mut app, EmojiCategory::AnimalsAndNature, "🐀");
+        assert_eq!(draft(&app), sides("🐀", ""));
+        assert_eq!(app.composer_text(), "🐀");
+
+        // An edit: the message as it is, to go on with.
+        let mut app = in_the_browser();
+        app.composer.set_text("mine");
+        app.perform(Action::Send);
+        app.perform(Action::EditLast);
+        assert!(matches!(app.compose_mode, crate::app::ComposeMode::Edit(_)));
+        app.perform(Action::OpenEmoji);
+        assert_eq!(draft(&app), sides("mine", ""));
+
+        // A reaction goes into no box.
+        let mut app = in_the_browser();
+        app.composer.set_text("not for the reaction");
+        app.open_emoji_picker_for_message(0, None);
+        let state = app.browser_emoji_state().unwrap();
+        assert!(state.react_mode);
+        assert_eq!(state.draft(), None);
+    }
+
+    #[test]
+    fn of_a_long_message_the_window_gets_what_stands_around_the_caret() {
+        let mut app = in_the_browser();
+        let family = "👩‍👩‍👧";
+        let long = format!("{}{}", "far away ".repeat(5_000), family.repeat(300));
+        app.composer
+            .set_text(&format!("{long}{}", "after ".repeat(5_000)));
+        app.composer.set_cursor(long.len());
+        app.perform(Action::OpenEmoji);
+        let (before, after) = draft(&app).unwrap();
+        // Cut between emoji, never within one.
+        let kept = before.strip_prefix('…').unwrap();
+        assert!(kept.len() <= MAX_DRAFT_SIDE_BYTES && kept.len() > MAX_DRAFT_SIDE_BYTES / 2);
+        assert_eq!(kept.len() % family.len(), 0);
+        assert!(kept.starts_with(family));
+        let kept = after.strip_suffix('…').unwrap();
+        assert_eq!(kept.chars().count(), MAX_DRAFT_SIDE_CHARS);
+        assert!(kept.starts_with("after after"));
+    }
+
+    #[test]
+    fn the_message_in_the_window_is_not_printed() {
+        let mut app = in_the_browser();
+        app.composer.set_text("my private draft");
+        app.perform(Action::OpenEmoji);
+        let line = app.browser_emoji_state().unwrap().draft().unwrap();
+        assert_eq!(
+            format!("{line:?}"),
+            "BrowserDraftLine { before_bytes: 16, after_bytes: 0 }"
+        );
     }
 
     #[test]

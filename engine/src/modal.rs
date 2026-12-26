@@ -715,6 +715,9 @@ pub struct EmojiPicker {
     /// skin tone, or pack global toggles change (used by the browser HTML overlay to skip
     /// DOM work on steady frames).
     rev: u64,
+    /// How many emoji were put into the message since the window opened, while it stayed
+    /// open. The browser's window answers each once, also the same emoji twice in a row.
+    picks: u64,
     /// Result indices of custom emoji currently in or near the browser picker viewport
     /// (`None` until the browser DOM reports its first layout, requesting 0 emotes).
     pub(crate) browser_visible_emotes: Option<Vec<usize>>,
@@ -797,6 +800,7 @@ impl EmojiPicker {
             reveal_header: None,
             goal: None,
             rev: 0,
+            picks: 0,
             browser_visible_emotes: None,
             #[cfg(test)]
             refilter_count: 0,
@@ -855,6 +859,18 @@ impl EmojiPicker {
             self.selected = index.min(self.results.len() - 1);
             self.goal = None;
         }
+    }
+
+    /// Result `index` went into the message and the window stays open: the selection goes to
+    /// it, and the grid stays where it is.
+    pub fn note_pick(&mut self, index: usize) {
+        self.set_selected_index(index);
+        self.picks = self.picks.wrapping_add(1);
+    }
+
+    /// Counts up with each [`Self::note_pick`].
+    pub fn picks(&self) -> u64 {
+        self.picks
     }
 
     /// Updates the highlighted category tab from browser scroll-spy without scrolling.
