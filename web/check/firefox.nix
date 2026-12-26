@@ -20,6 +20,8 @@ pkgs.mkShell {
   PLAYWRIGHT = pkgs.playwright-driver;
   PLAYWRIGHT_BROWSERS_PATH = pkgs.playwright-driver.browsers;
   PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS = "true";
+  # Playwright's Chromium has no input method, so no dead keys: real keys are pressed in this one.
+  CHROMIUM = "${pkgs.chromium}/bin/chromium";
   # Playwright's Firefox finds neither ffmpeg (H.264, AAC) nor the sound server by itself.
   FIREFOX_LIBS = pkgs.lib.makeLibraryPath [ pkgs.ffmpeg-headless pkgs.libpulseaudio ];
   # Firefox has emoji of its own. Chromium takes the machine's, and the app offers none that cannot be drawn.

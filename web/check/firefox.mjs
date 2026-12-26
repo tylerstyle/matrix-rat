@@ -1064,8 +1064,13 @@ async function realKeyboard(profile, layout) {
   };
   try {
     const options = launchOptions();
+    const everyday =
+      kind === "chromium" && process.env.CHROMIUM
+        ? { executablePath: process.env.CHROMIUM, args: [...options.args, "--ozone-platform=x11"] }
+        : {};
     context = await playwright[kind].launchPersistentContext(profile, {
       ...options,
+      ...everyday,
       headless: false,
       env: { ...options.env, ...onScreen },
       viewport: null,
@@ -1591,7 +1596,9 @@ parts.paste = async () => {
     await real.type("abc");
     ok("the keys still go into the field", await tab.wait(/Username\s+abc/, 4000));
     await real.keys("BackSpace BackSpace BackSpace");
-    // Allowed: the text comes in, once.
+    // Allowed: the text comes in, once. Firefox asks with a button beside the pointer. Chromium asks in a window
+    // of its own, where a click would hit by luck only: it has the yes before it asks.
+    if (kind === "chromium") await context.grantPermissions(["clipboard-read"], { origin });
     const before = (await reads()).length;
     await real.click(tab, button);
     await until(async () => (await reads()).length > before, 5000);
