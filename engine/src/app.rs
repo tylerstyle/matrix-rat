@@ -4655,12 +4655,14 @@ impl App {
             worker_crashing: _,
             worker_restart_requested: _,
 
-            // For the login to come. What the user named at the start of the program, and the
-            // room to open again after a reload ("Log out" forgets that one).
+            // For the login to come: what the user named at the start of the program.
             startup_target: _,
             startup_room: _,
             startup_missing_since: _,
             startup_room_wait: _,
+            // The account's, but not the session's: the room to open again after a reload. It
+            // stays where the same login goes on, and goes where that is over (`NeedLogin`,
+            // `forget_what_the_account_kept`).
             reopen_room: _,
             // Written with the first room that the next list of rooms opens.
             auto_opened: _,
@@ -7628,8 +7630,10 @@ impl App {
                 self.stash_for_session_reset(false);
                 self.reset_session();
                 self.remove_notes_file();
-                // The session ended for good: a login again is a new device.
+                // The session ended for good: a login again is a new device, and may be
+                // another account's.
                 self.forget_push();
+                self.reopen_room = None;
                 let mut form = LoginForm::new(reason)
                     .browser_login(self.browser_login)
                     .code_login(Action::LoginQr.available_on(self.platform));

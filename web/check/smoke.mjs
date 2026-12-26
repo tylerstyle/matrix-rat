@@ -24105,6 +24105,21 @@ if (sessionUrl && part("session-end")) {
         !after.text && !after.draft && after.layers === 0 && after.picker === 0 && after.open.every((id) => id === "backdrop") &&
         after.bitmaps === 0 && after.urls === 0,
       JSON.stringify({ openInB, savedInB, typedInB, before, after }));
+    // A page that is loaded with a room to open again and finds nobody logged in forgets that
+    // room. When it loaded itself again stays, or it could do that without end.
+    const loadedAt = await tabB.eval(`(() => {
+      const now = String(Math.floor(Date.now() / 1000));
+      sessionStorage.setItem("mr.open_room", ${JSON.stringify(roomId)});
+      sessionStorage.setItem("mr.load_again", now);
+      return now;
+    })()`);
+    await tabB.navigate(sessionUrl);
+    const loginAsked = await tabB.waitText("Log in to Matrix", 60000);
+    const remembered = await tabB.eval(
+      "({ room: sessionStorage.getItem('mr.open_room') !== null, times: sessionStorage.getItem('mr.load_again') })");
+    ok("session-end: a page loaded where the login is over forgets the room it had open",
+      loginAsked && !remembered.room && remembered.times === loadedAt,
+      JSON.stringify({ loginAsked, room: remembered.room, times: remembered.times === loadedAt }));
   } finally {
     if (spacer) await spacer.close().catch(() => {});
     if (tabC) await tabC.close().catch(() => {});

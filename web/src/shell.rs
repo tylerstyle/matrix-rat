@@ -2255,9 +2255,15 @@ impl Shell {
 
     /// Tears down session-owned DOM and media resources when a session ends at `event`.
     fn on_session_ended(self: &Rc<Self>, event: &MatrixEvent) {
-        if matches!(event, MatrixEvent::LoggedOut) {
+        let nobody_logged_in = page::nobody_logged_in(event);
+        if nobody_logged_in {
             // Also where no room was open since the page was loaded.
             dom::session_remove(OPEN_ROOM_KEY);
+        }
+        if matches!(event, MatrixEvent::LoggedOut) {
+            // Not where a login is needed: every start without one says that, and these
+            // times are what keeps a page from loading itself again without end. They name
+            // nobody and count for half a minute.
             dom::session_remove(LOAD_AGAIN_KEY);
         }
         // What was being written, unless the worker stopped the page.
@@ -2267,7 +2273,7 @@ impl Shell {
         self.close_video(false);
         self.cancel_composition_state();
         self.release_session_media();
-        if page::nobody_logged_in(event) {
+        if nobody_logged_in {
             dom::note_own_login(false);
             notify_dom::close_all_notifications(self);
         }

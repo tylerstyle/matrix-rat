@@ -241,6 +241,20 @@ mod tests {
         (app, commands)
     }
 
+    /// The server wants the password again, for the same login.
+    fn need_reauth() -> MatrixEvent {
+        MatrixEvent::NeedReauth {
+            target: crate::matrix::ReauthTarget {
+                homeserver: "https://example.org".to_owned(),
+                user_id: "@me:example.org".to_owned(),
+                device_id: "DEVICE".to_owned(),
+                kind: crate::matrix::ReauthKind::Password,
+                client_id: None,
+            },
+            reason: "expired".to_owned(),
+        }
+    }
+
     fn room(id: &str, name: &str) -> RoomSummary {
         RoomSummary {
             id: id.to_owned(),
@@ -442,18 +456,6 @@ mod tests {
     /// for the login, and after a login as a new device, the first room may change.
     #[test]
     fn a_login_again_keeps_the_first_room_if_one_was_open_before() {
-        fn need_reauth() -> MatrixEvent {
-            MatrixEvent::NeedReauth {
-                target: crate::matrix::ReauthTarget {
-                    homeserver: "https://example.org".to_owned(),
-                    user_id: "@me:example.org".to_owned(),
-                    device_id: "DEVICE".to_owned(),
-                    kind: crate::matrix::ReauthKind::Password,
-                    client_id: None,
-                },
-                reason: "expired".to_owned(),
-            }
-        }
         let opened_after = |mut app: App, asked: Vec<MatrixEvent>| {
             for event in asked {
                 app.on_matrix(event);
@@ -879,6 +881,31 @@ mod tests {
         caught_up(&mut app);
         list(&mut app, &["!b", "!a"]);
         assert_eq!(app.open_room_id(), Some("!b"));
+    }
+
+    /// The page was loaded with a room to open again, and its session ends before the first
+    /// list. Where the same login goes on, that room opens; where it is over, the next one,
+    /// maybe of another account that is in that room, too, starts as every login does.
+    #[test]
+    fn a_remembered_room_is_forgotten_with_the_login_it_was_open_in() {
+        let opened_after = |end: MatrixEvent| {
+            let (mut app, _commands) = new_app();
+            app.set_reopen_room("!a".to_owned());
+            session_begins(&mut app);
+            app.on_matrix(end);
+            app.on_matrix(MatrixEvent::NewLogin);
+            session_begins(&mut app);
+            list(&mut app, &["!c", "!a"]);
+            caught_up(&mut app);
+            list(&mut app, &["!b", "!c", "!a"]);
+            app.open_room_id().unwrap().to_owned()
+        };
+        let reason = "the keyring is locked".to_owned();
+        let hold = crate::matrix::Hold::Keyring;
+        assert_eq!(opened_after(need_reauth()), "!a");
+        assert_eq!(opened_after(MatrixEvent::Blocked { hold, reason }), "!a");
+        let over = MatrixEvent::NeedLogin { reason: None };
+        assert_eq!(opened_after(over), "!b", "the topmost");
     }
 
     #[test]
