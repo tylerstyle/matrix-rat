@@ -1645,10 +1645,11 @@ const KEY_WAIT: [(Duration, bool); 7] = [
 ];
 
 /// After this device was verified and signed: the other device sends it the signing keys it
-/// lacks. Because `matrix-sdk` 0.21 sends `m.key.verification.done` and `m.secret.request`
-/// concurrently, the first secret requests can overtake `done` and be dropped as untrusted by
-/// the other device. Once the other device's signature on this one is present, this asks again
-/// up to [`MAX_SECRET_RETRIES`] times if any key is still missing.
+/// lacks. When both sides confirm within one round trip, this device's `m.key.verification.done`
+/// can overtake its own `m.key.verification.mac` at the other device (or a secret request can
+/// arrive before `done`), so the other device does not trust this one yet when the first
+/// `m.secret.request`s arrive and drops them. Once the other device's signature on this one is
+/// present, this asks again up to [`MAX_SECRET_RETRIES`] times if any key is still missing.
 async fn await_signing_keys(
     client: &Client,
     crypto: &CryptoHandle,
@@ -1671,6 +1672,7 @@ async fn await_signing_keys(
         }
         if ask && retries < MAX_SECRET_RETRIES {
             if own_signature(client).await != Signature::There {
+                tracing::info!("this device is no longer signed; stopping key wait");
                 return;
             }
             if crypto.ask_for_missing_secrets(client).await {
