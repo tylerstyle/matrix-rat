@@ -2048,6 +2048,10 @@ class PrecompressTests(unittest.TestCase):
             kept.append(re.findall(r'"([^"]+)"', found[1]))
         self.assertEqual(kept[0], kept[1])
         self.assertIn("overlay", kept[0])
+        # The mark that gives them the whole page.
+        self.assertIn('class_list().add_1("mr-stopped")', rust)
+        self.assertIn('classList.add("mr-stopped")', script)
+        self.assertIn("\nbody.mr-stopped {", (REPO_ROOT / "web" / "style.css").read_text(encoding="utf-8"))
 
     def test_crash_overlay_scaffold_enforces_allowlist_first_wins_unsaved_hint_and_focus(self) -> None:
         """Findings #4, #18, #21, A7-8, A7-9, N3/N4: execute web/crash_overlay.js (with db_gate.js) in Node."""
@@ -2082,6 +2086,7 @@ function runScaffold({
     "new-search": "new-window", "new-sound": "new-window",
   };
   const partOf = (id) => PARTS[id] ?? /^(?:bar|overlay)(?=-)/.exec(id)?.[0] ?? id;
+  const bodyClasses = new Set();
   let activeElement = null;
   let lastFocusOpts = null;
   let reloadCount = 0;
@@ -2208,7 +2213,7 @@ function runScaffold({
   let refusedOnce = false;
   const document = {
     get activeElement() { return activeElement; },
-    body: { get childNodes() { return inBody; } },
+    body: { get childNodes() { return inBody; }, classList: { add(...cs) { for (const c of cs) bodyClasses.add(c); } } },
     getElementById(id) { return inBody.includes(attrsMap.get(partOf(id))) ? attrsMap.get(id) : null; },
     querySelector(sel) {
       if (sel === 'meta[name="build"]') {
@@ -2336,6 +2341,8 @@ function runScaffold({
     byId: (id) => attrsMap.get(id),
     onPage: () => inBody.map((node) => node.id ?? "text"),
     putOnPage: (node) => { inBody.push(node); },
+    // The crash window and the bar have the whole page (web/style.css).
+    wholePage: () => bodyClasses.has("mr-stopped"),
     localStorage,
     sessionStorage,
     swMessageListeners,
@@ -3056,11 +3063,12 @@ async function checkBarReload() {
       const about = name + ", " + what;
       const run = start();
       run.api.noteOwnLogin(true);
-      assert.ok(run.onPage().includes("term-wrap"), about);
+      assert.ok(run.onPage().includes("term-wrap") && !run.wholePage(), about);
       run.sessionStore.set("mr.open_room", "a room's ID");
       run.sessionStore.set("mr.load_again", "1");
       stop(run);
       assert.deepStrictEqual(run.onPage(), ["bar", "overlay"], about);
+      assert.ok(run.wholePage(), about);
       for (const other of Object.values(goesOn)) run.touch(other);
       run.windowObj.dispatchEvent("storage", { storageArea: run.localStorage, key: "mr.passphrase", newValue: null });
       assert.strictEqual(run.getReloadCount(), 0, about + ": the login lives");

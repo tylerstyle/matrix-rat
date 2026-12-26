@@ -211,10 +211,12 @@ pub fn has_skin_tone_modifier(glyph: &str) -> bool {
 
 /// Decides whether a Unicode emoji should be hidden from the browser picker.
 ///
-/// Fails open whenever probing is unavailable or the `.notdef` baseline is blank, and
-/// always preserves regional-indicator flags.
+/// One that draws nothing is hidden wherever the canvas draws at all (`canvas_draws`). One that
+/// looks like the `.notdef` box is hidden where that box has ink; there are fonts that draw
+/// nothing for it. Without a probe everything stays, and regional-indicator flags always do.
 pub fn should_hide_glyph(
     glyph: &str,
+    canvas_draws: bool,
     tofu_baseline: Option<&GlyphProbe>,
     double_tofu_baseline: Option<&GlyphProbe>,
     probe: Option<&GlyphProbe>,
@@ -224,15 +226,15 @@ pub fn should_hide_glyph(
     if is_regional_indicator_flag(glyph) {
         return false;
     }
-    let (Some(tofu), Some(sample)) = (tofu_baseline, probe) else {
+    let Some(sample) = probe else {
         return false;
     };
-    if tofu.ink_pixels == 0 {
-        return false;
-    }
     if sample.ink_pixels == 0 {
-        return true;
+        return canvas_draws;
     }
+    let Some(tofu) = tofu_baseline.filter(|tofu| tofu.ink_pixels > 0) else {
+        return false;
+    };
     if sample == tofu {
         return true;
     }
@@ -461,6 +463,7 @@ mod tests {
         // Tofu match and blank glyph are hidden.
         assert!(should_hide_glyph(
             "\u{1FAEB}",
+            true,
             Some(&tofu),
             Some(&double_tofu),
             Some(&identical),
@@ -469,6 +472,7 @@ mod tests {
         ));
         assert!(should_hide_glyph(
             "\u{1FAEB}",
+            true,
             Some(&tofu),
             Some(&double_tofu),
             Some(&blank),
@@ -479,6 +483,7 @@ mod tests {
         // Double `.notdef` box pair (`[X][X]`) is hidden even when narrower than 1.75 em.
         assert!(should_hide_glyph(
             "\u{1FAF9}\u{1F3FB}",
+            true,
             Some(&tofu),
             Some(&double_tofu),
             Some(&double_identical),
@@ -489,6 +494,7 @@ mod tests {
         // Distinct colored glyph stays visible.
         assert!(!should_hide_glyph(
             "😀",
+            true,
             Some(&tofu),
             Some(&double_tofu),
             Some(&distinct),
@@ -500,6 +506,7 @@ mod tests {
         let zwj = "👨\u{200D}🚀";
         assert!(should_hide_glyph(
             zwj,
+            true,
             Some(&tofu),
             Some(&double_tofu),
             Some(&distinct),
@@ -508,6 +515,7 @@ mod tests {
         ));
         assert!(!should_hide_glyph(
             zwj,
+            true,
             Some(&tofu),
             Some(&double_tofu),
             Some(&distinct),
@@ -521,6 +529,7 @@ mod tests {
         assert!(!has_skin_tone_modifier("😀"));
         assert!(should_hide_glyph(
             toned,
+            true,
             Some(&tofu),
             Some(&double_tofu),
             Some(&distinct),
@@ -529,6 +538,7 @@ mod tests {
         ));
         assert!(!should_hide_glyph(
             "👍🏻",
+            true,
             Some(&tofu),
             Some(&double_tofu),
             Some(&distinct),
@@ -542,6 +552,7 @@ mod tests {
         assert!(!is_regional_indicator_flag("😀"));
         assert!(!should_hide_glyph(
             "🇺🇸",
+            true,
             Some(&tofu),
             Some(&double_tofu),
             Some(&identical),
@@ -550,6 +561,7 @@ mod tests {
         ));
         assert!(!should_hide_glyph(
             "🇩🇪",
+            true,
             Some(&tofu),
             Some(&double_tofu),
             Some(&blank),
@@ -560,6 +572,7 @@ mod tests {
         // Fail-open when canvas baseline or sample is unavailable or blank.
         assert!(!should_hide_glyph(
             "\u{1FAEB}",
+            true,
             None,
             Some(&double_tofu),
             Some(&identical),
@@ -568,6 +581,7 @@ mod tests {
         ));
         assert!(!should_hide_glyph(
             "\u{1FAEB}",
+            true,
             Some(&tofu),
             Some(&double_tofu),
             None,
@@ -576,12 +590,41 @@ mod tests {
         ));
         assert!(!should_hide_glyph(
             "\u{1FAEB}",
+            true,
             Some(&blank),
             Some(&double_tofu),
             Some(&double_identical),
             20.0,
             20.0
         ));
+    }
+
+    #[test]
+    fn a_glyph_that_draws_nothing_is_hidden_also_where_the_missing_glyph_draws_nothing() {
+        let nothing = probe_from_rgba(&solid_rgba(16, 16, [0, 0, 0, 0]), 16, 16);
+        let smiley = probe_from_rgba(&solid_rgba(16, 16, [255, 200, 0, 255]), 16, 16);
+        let hidden = |glyph: &str, canvas_draws: bool, reference: Option<&GlyphProbe>, probe| {
+            should_hide_glyph(glyph, canvas_draws, reference, reference, probe, 20.0, 20.0)
+        };
+        for reference in [Some(&nothing), None] {
+            assert!(hidden("\u{1FAEB}", true, reference, Some(&nothing)));
+            assert!(!hidden("😀", true, reference, Some(&smiley)));
+            // A sequence with nothing to compare it to stays, however wide it is.
+            assert!(!should_hide_glyph(
+                "👨\u{200D}🚀",
+                true,
+                reference,
+                reference,
+                Some(&smiley),
+                20.0,
+                40.0
+            ));
+            assert!(!hidden("🇩🇪", true, reference, Some(&nothing)));
+            assert!(!hidden("\u{1FAEB}", true, reference, None));
+            // A canvas that gives nothing at all, as a browser may that guards against
+            // fingerprinting, hides nothing.
+            assert!(!hidden("😀", false, reference, Some(&nothing)));
+        }
     }
 
     #[test]

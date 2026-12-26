@@ -195,8 +195,13 @@ const crashOverlay = (() => {
   // searched for and told a screen reader, the text field, the file picker. The module may be
   // gone, and may hold on to some of it: what was typed goes from the fields as well, and what
   // plays stops. (web/src/dom.rs has the same rule, for a page without this script.)
+  // What stays has the whole page (web/style.css), also where a phone's keyboard was open: it goes
+  // with the field, and the module, which followed it, is gone or no longer looks.
   const KEPT_WHEN_STOPPED = ["bar", "overlay"];
   const emptyPage = () => {
+    try {
+      document.body.classList.add("mr-stopped");
+    } catch (_) {}
     let gone = [];
     try {
       gone = Array.from(document.body.childNodes).filter((node) => !KEPT_WHEN_STOPPED.includes(node.id));
