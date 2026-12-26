@@ -3089,11 +3089,11 @@ parts.verify = async () => {
   if (!ok("and after a reload", !after, after && word(after))) await second.dump("after the reload");
 };
 
-// "They match" is said in both browsers at the same moment. The new one then sends its `done` while its
-// own `mac` is still on the way, and the old one can get them the wrong way round: it has to take the
-// `done` once more, sign the new one at once, and the new one has to ask again for keys that it asked for
-// too early. Here the `mac` is held back for a moment, so that the order is always the wrong one. Three
-// pairs: in Firefox a single one can get its keys by luck, even if the app does none of this.
+// "They match" is said in the new browser first while its `mac` is held back in `site.slow`,
+// then in the old browser so that the new one sends its `done` before its own `mac` reaches
+// the old one: the old one has to take the `done` once more, sign the new one at once, and the
+// new one has to ask again for keys that it asked for too early. Three pairs: in Firefox a
+// single one can get its keys by luck, even if the app does none of this.
 parts.together = async () => {
   const must = (what, pass) => {
     if (!pass) throw new Error(`not reached: ${what}`);

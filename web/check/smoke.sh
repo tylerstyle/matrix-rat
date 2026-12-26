@@ -40,11 +40,12 @@ cd "$(dirname "$0")/.."
 custom_dist="${SMOKE_DIST:-}"
 
 # Disjoint full-run shards for SMOKE_PARALLEL=1 (verified against smoke.mjs in test_tools.py).
-# Live parts that share the test homeserver's alice/bob accounts stay serialized in LIVE_MAIN.
+# Live parts that share the test homeserver's alice/bob accounts stay serialized in LIVE_MAIN;
+# live parts that register their own throwaway accounts run alongside them in LIVE_PHONE.
 SMOKE_SHARD_OFFLINE_A="plain,leftovers,demo,emoji-tap,gif-browser,touch,keybar,viewport,field"
 SMOKE_SHARD_OFFLINE_B="kb,desktop-typing,framed,scheme,links,files,push,worker"
-SMOKE_SHARD_LIVE_MAIN="doctor,session,leftovers-live,avatars,decode,playback,video-poster,send-memory,big-upload,download-memory,picture-metadata,video,emoji-web,voice,olm-unwedge,crash-note,browser-crash-safety,session-end,wake"
-SMOKE_SHARD_LIVE_PHONE="old-logins,phone-live,new-chat,first-room"
+SMOKE_SHARD_LIVE_MAIN="doctor,session,leftovers-live,avatars,decode,playback,video-poster,send-memory,big-upload,download-memory,picture-metadata,video,emoji-web,voice,crash-note,browser-crash-safety,session-end"
+SMOKE_SHARD_LIVE_PHONE="old-logins,olm-unwedge,wake,phone-live,new-chat,first-room"
 
 # The part crash-note-panic needs the hooked build, which dist/ is not: asked for alone, it
 # is built into a temp dir as at the end of a full run, and check/crash-panic.sh runs it
@@ -170,11 +171,17 @@ if [ "${SMOKE_PARALLEL:-0}" = 1 ] && [ -z "${SMOKE_ONLY:-}" ] && [ -z "$custom_d
     bg_pids+=("$bpid")
     shard_browsers+=("$bpid")
     (
+      began=$SECONDS
       wait_ready "$sport" "$shttp" "$sother"
+      rc=0
       SMOKE_ONLY="$sparts" SMOKE_DIST="$dist_dir" SMOKE_NEXT="$next" \
         SMOKE_OTHER="http://127.0.0.1:$sother/" \
         SMOKE_FIXTURES="$fixtures" SMOKE_DOWNLOADS="$sdown" \
-        node check/smoke.mjs "http://127.0.0.1:$shttp/" "$sport" "$shots" "${SMOKE_SESSION_URL:-}"
+        node check/smoke.mjs "http://127.0.0.1:$shttp/" "$sport" "$shots" "${SMOKE_SESSION_URL:-}" ||
+        rc=$?
+      # The run takes as long as its slowest shard: what a new split has to be judged by.
+      echo "shard $sname took $((SECONDS - began)) s"
+      exit "$rc"
     ) >"$slog" 2>&1 &
     spid=$!
     bg_pids+=("$spid")

@@ -29,10 +29,6 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # rust-version in Cargo.toml, and the toolchain of scripts/check.sh's nix-shell.
-  RUST_VERSION: "1.99.0"
-  RUSTUP_VERSION: "1.29.3"
-  RUSTUP_SHA256: "b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55"
   CARGO_DENY_VERSION: "0.22.3"
   CARGO_DENY_SHA256: "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c"
   CARGO_TERM_COLOR: never
@@ -59,23 +55,15 @@ jobs:
       - name: Build user, Rust and cargo-deny
         run: |
           set -euo pipefail
-          sh .forgejo/as-builder.sh setup
+          sh .forgejo/install-rust.sh -c clippy -c rustfmt -t wasm32-unknown-unknown
           tools=$(mktemp -d)
-          fetch() {
-            curl -fsSL --proto '=https' --tlsv1.2 -o "$3" "$1"
-            printf '%s  %s\n' "$2" "$3" | sha256sum -c --quiet -
-          }
-          fetch "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/x86_64-unknown-linux-gnu/rustup-init" \
-            "$RUSTUP_SHA256" "$tools/rustup-init"
-          fetch "https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl.tar.gz" \
-            "$CARGO_DENY_SHA256" "$tools/cargo-deny.tar.gz"
+          trap 'rm -rf "$tools"' EXIT
+          curl -fsSL --proto '=https' --tlsv1.2 -o "$tools/cargo-deny.tar.gz" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          printf '%s  %s\n' "$CARGO_DENY_SHA256" "$tools/cargo-deny.tar.gz" | sha256sum -c --quiet -
           tar -xzf "$tools/cargo-deny.tar.gz" -C "$tools" --strip-components=1 \
             "cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl/cargo-deny"
           install -m 0755 "$tools/cargo-deny" /usr/local/bin/cargo-deny
-          install -o builder -g builder -m 0755 "$tools/rustup-init" /home/builder/rustup-init
-          rm -rf "$tools"
-          sh .forgejo/as-builder.sh /home/builder/rustup-init -y -q --no-modify-path --profile minimal \
-            --default-toolchain "$RUST_VERSION" -c clippy -c rustfmt -t wasm32-unknown-unknown
           sh .forgejo/as-builder.sh cargo --version
           sh .forgejo/as-builder.sh cargo-deny --version
 
@@ -91,10 +79,7 @@ jobs:
           # The crates' sources (builder's cargo home is empty until now). Fetching only
           # downloads and checks the lock; it runs no crate code.
           sh .forgejo/as-builder.sh cargo fetch --locked
-          sh .forgejo/as-builder.sh python3 -I -B web/tools/test_tools.py
-          sh .forgejo/as-builder.sh python3 -I -B .forgejo/test_release.py
-          sh .forgejo/as-builder.sh python3 -I -B fuzz/test_run.py
-          sh .forgejo/as-builder.sh python3 -I -B scripts/test_typing_latency.py
+          sh .forgejo/as-builder.sh sh scripts/test-tools.sh
 
       - name: cargo fmt
         if: github.event_name != 'schedule'
