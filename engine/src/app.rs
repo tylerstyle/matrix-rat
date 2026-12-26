@@ -4533,11 +4533,11 @@ impl App {
             timeline_viewer,
             ringing_call,
             os_requests,
+            audio,
+            video,
 
             // Ended above, by functions of their own. The rest of them is of the settings and
             // of what this machine or browser can do.
-            audio: _,
-            video: _,
             notes: _,
             collect: _,
 
@@ -4665,6 +4665,9 @@ impl App {
             // Written with the first room that the next list of rooms opens.
             auto_opened: _,
         } = self;
+        // What ran of them was stopped above.
+        audio.reset_session();
+        video.reset_session();
         rooms.clear();
         // The whole list kept for a replaced room that was open would list them again.
         *replaced = Default::default();
