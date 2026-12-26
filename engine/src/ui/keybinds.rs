@@ -106,7 +106,6 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, editor: &mut Editor) {
         items.push(DisplayItem::Row(idx));
     }
 
-    editor.page = list_height;
     if list_height > 0 {
         let max_scroll = items.len().saturating_sub(list_height);
         if editor.scroll > max_scroll {
@@ -130,6 +129,14 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, editor: &mut Editor) {
                 editor.scroll = (selected_item + 1 - list_height).min(max_scroll);
             }
         }
+
+        // A page is in rows that can be chosen: the headings among them are none.
+        editor.page = items
+            .iter()
+            .skip(editor.scroll)
+            .take(list_height)
+            .filter(|item| matches!(item, DisplayItem::Row(_)))
+            .count();
 
         let key_col_w = 20usize.min((inner.width as usize) / 2);
         let desc_room = (inner.width as usize).saturating_sub(key_col_w + 4);

@@ -459,3 +459,16 @@ fn a_notice_is_not_paged_by_space_with_another_key_held() {
         assert_eq!(seat.screen(), before, "{mods:?}");
     }
 }
+
+/// A page down goes to a row that was on the screen: headings are no rows of a page.
+#[test]
+fn a_page_of_the_key_settings_does_not_count_its_headings() {
+    let mut seat = opened_by_name("keybindings");
+    seat.resize(24);
+    press(&mut seat, &[key(KeyCode::Home), key(KeyCode::PageDown)]);
+    let Some(Modal::Keybinds(editor)) = &seat.app.modal else {
+        panic!("closed");
+    };
+    assert!(editor.selected > 0);
+    assert_eq!(editor.scroll, 0);
+}
