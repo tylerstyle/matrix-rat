@@ -355,10 +355,12 @@ that is `off`: the list has no day lines).
 Commands for rooms and people do what the menus and popups do, and ask the same questions
 before anything changes. The `Enter` that runs a command does not answer its question, however long
 it is held down: press it again a moment after the question is there. The same goes for every window
-that an `Enter` opens, from the palette or a menu: while that one is down it sends no sticker,
-reaction or vote there, forwards nothing, and changes no setting. Where the browser or the terminal
-tells a held key from one that is pressed again, no question at all is answered by the key that
-asked it, be it `Enter`, `Del` or another.
+that an `Enter` opens, from the palette or a menu: while that one is down it does nothing there. A
+second `Enter` right after it runs the first entry of a menu, or changes the setting, at once in the
+browser, which tells it from a held one. Most terminals do not, and there it counts after that
+moment, as it does everywhere for a question, a sticker, a reaction, a vote and the room to forward
+a message to. Where the browser or the terminal tells a held key from one that is pressed again, no question
+at all is answered by the key that asked it, be it `Enter`, `Del` or another.
 
 | Command | Does |
 |---|---|
@@ -1291,10 +1293,9 @@ There is no command that lists or removes profiles; a profile is its two folders
   thread, open `$EDITOR`, close the chat, switch to another window or press `Ctrl-Z`; the
   recording then waits in the chat it was begun in. `Esc` (with no popup open, while
   still recording) and logging out throw it away. Quitting would too, so the first Quit
-  (`Ctrl-Q`) only says so, and a second one within a few seconds leaves anyway. In the
-  browser the update's **Reload** asks the same way, an update started in another tab
-  waits until the voice message is sent or taken off, and closing the tab asks first.
-  At 5 minutes it stops by
+  (`Ctrl-Q`) only says so, and a second one within a few seconds leaves anyway. In the browser the update's **Reload** asks the same way, an update
+  started in another tab waits until the voice message is sent or taken off, and closing
+  the tab asks first. At 5 minutes it stops by
   itself and is kept. One plays nothing while recording: a sound that plays (including a
   waiting voice message) is stopped first. A recorder that stops giving sound for 5
   seconds (a microphone unplugged) ends the recording, and it is kept; so does one that

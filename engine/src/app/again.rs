@@ -55,13 +55,17 @@ struct Screen {
 }
 
 impl Screen {
-    fn new((width, height): (u16, u16)) -> Self {
+    fn new(size: (u16, u16)) -> Self {
+        Self::on(Platform::Browser, size)
+    }
+
+    fn on(platform: Platform, (width, height): (u16, u16)) -> Self {
         let (handle, commands) = MatrixHandle::for_test();
         let mut app = super::random::demo();
         app.is_demo = false;
         app.matrix = Some(handle);
         app.user_id = Some("@alice:example.org".into());
-        app.set_platform(Platform::Browser);
+        app.set_platform(platform);
         app.set_key_bar(width < 60 || height <= 12);
         let mut screen = Self {
             app,
@@ -74,7 +78,11 @@ impl Screen {
 
     /// A window as the inventory opens it, changed by `then`.
     fn open(size: (u16, u16), window: &str, then: impl FnOnce(&mut App)) -> Self {
-        let mut screen = Self::new(size);
+        Self::new(size).with(window, then)
+    }
+
+    fn with(self, window: &str, then: impl FnOnce(&mut App)) -> Self {
+        let mut screen = self;
         let window = fixtures()
             .into_iter()
             .chain(extra_sweep_fixtures())
@@ -967,9 +975,13 @@ fn a_question_stays_open_in_a_window_of_another_size() {
     assert_eq!(screen.sent().len(), 1);
 }
 
-/// What the browser and some terminals say of a key that stays down, or what looks in the
-/// others like the same key pressed again and again.
-const HELD: [KeyEventKind; 2] = [KeyEventKind::Repeat, KeyEventKind::Press];
+/// How a key that stays down comes: the browser says that it does, and so may a terminal. In
+/// most of these it looks like the same key pressed again and again.
+const HELD: [(Platform, KeyEventKind); 3] = [
+    (Platform::Browser, KeyEventKind::Repeat),
+    (Platform::Terminal, KeyEventKind::Repeat),
+    (Platform::Terminal, KeyEventKind::Press),
+];
 
 /// `key` stays down for some seconds after it was pressed: this is what comes of it then,
 /// first after a pause.
@@ -999,6 +1011,8 @@ fn acts(sent: &[MatrixCmd]) -> bool {
                 | MatrixCmd::Collect(_)
                 | MatrixCmd::SendSticker { .. }
                 | MatrixCmd::VotePoll { .. }
+                | MatrixCmd::ToggleReaction { .. }
+                | MatrixCmd::Forward { .. }
                 | MatrixCmd::Manage(
                     ManageCmd::Leave { .. }
                         | ManageCmd::Kick { .. }
@@ -1015,7 +1029,11 @@ fn acts(sent: &[MatrixCmd]) -> bool {
 /// A room where the user may do everything, and what the worker answers to the questions
 /// of the windows.
 fn moderated(size: (u16, u16)) -> Screen {
-    let mut screen = Screen::new(size);
+    moderated_on(Platform::Browser, size)
+}
+
+fn moderated_on(platform: Platform, size: (u16, u16)) -> Screen {
+    let mut screen = Screen::on(platform, size);
     screen.app.on_matrix(MatrixEvent::RoomPower {
         room_id: screen.app.rooms[screen.app.active].id.clone(),
         power: RoomPower {
@@ -1062,22 +1080,25 @@ fn an_enter_that_is_held_down_does_not_answer_what_its_command_asks() {
         "/join #party:example.org",
         "/archive",
     ] {
-        for kind in HELD {
+        for (platform, kind) in HELD {
             let clock = GivenClock::start();
-            let mut screen = moderated((80, 24));
+            let mut screen = moderated_on(platform, (80, 24));
             screen.app.composer.set_text(command);
             screen.key(KeyCode::Enter);
             answer(&mut screen);
             hold_enter(&mut screen, &clock, kind);
             let sent = screen.sent();
-            assert!(!acts(&sent), "{command}, {kind:?}: {sent:?}");
-            assert!(screen.app.modal.is_some(), "{command}, {kind:?}");
+            assert!(!acts(&sent), "{command}, {platform:?} {kind:?}: {sent:?}");
+            assert!(
+                screen.app.modal.is_some(),
+                "{command}, {platform:?} {kind:?}"
+            );
             clock.pass(GUARD);
             screen.key(KeyCode::Enter);
             let sent = screen.sent();
             assert!(
                 acts(&sent),
-                "{command}, {kind:?}: {sent:?}\n{}",
+                "{command}, {platform:?} {kind:?}: {sent:?}\n{}",
                 screen.text()
             );
         }
@@ -1106,9 +1127,9 @@ fn a_second_enter_of_an_on_screen_keyboard_does_not_answer_what_the_first_asked(
 /// An Enter in the palette or a menu opens a window, and asks there while it stays down.
 #[test]
 fn an_enter_that_is_held_down_in_the_palette_or_a_menu_answers_nothing() {
-    for kind in HELD {
+    for (platform, kind) in HELD {
         let clock = GivenClock::start();
-        let mut screen = moderated((80, 24));
+        let mut screen = moderated_on(platform, (80, 24));
         screen.app.perform(Action::OpenPalette);
         for c in "Leave ".chars() {
             screen.key(KeyCode::Char(c));
@@ -1117,9 +1138,13 @@ fn an_enter_that_is_held_down_in_the_palette_or_a_menu_answers_nothing() {
         assert!(matches!(screen.app.modal, Some(Modal::RoomInfo(_))));
         hold_enter(&mut screen, &clock, kind);
         let sent = screen.sent();
-        assert!(!acts(&sent), "{kind:?}: {sent:?}\n{}", screen.text());
+        assert!(
+            !acts(&sent),
+            "{platform:?} {kind:?}: {sent:?}\n{}",
+            screen.text()
+        );
 
-        let mut screen = moderated((80, 24));
+        let mut screen = moderated_on(platform, (80, 24));
         let room = screen.app.active;
         let messages = &mut screen.app.rooms[room].messages;
         let theirs = messages
@@ -1142,7 +1167,11 @@ fn an_enter_that_is_held_down_in_the_palette_or_a_menu_answers_nothing() {
         assert!(matches!(screen.app.modal, Some(Modal::Report(_))));
         hold_enter(&mut screen, &clock, kind);
         let sent = screen.sent();
-        assert!(!acts(&sent), "{kind:?}: {sent:?}\n{}", screen.text());
+        assert!(
+            !acts(&sent),
+            "{platform:?} {kind:?}: {sent:?}\n{}",
+            screen.text()
+        );
     }
 }
 
@@ -1270,9 +1299,9 @@ fn an_enter_that_is_held_down_does_nothing_in_the_window_it_opened() {
     let mut moved: Vec<String> = Vec::new();
     let mut windows = 0;
     for fixture in fixtures().into_iter().chain(extra_sweep_fixtures()) {
-        for kind in HELD {
+        for (platform, kind) in HELD {
             let clock = GivenClock::start();
-            let open = || Screen::open((80, 24), fixture.name, |_| ());
+            let open = || Screen::on(platform, (80, 24)).with(fixture.name, |_| ());
             let mut screen = open();
             // (Whether a message goes is asked by Esc, and any other key says no.)
             if screen.app.window_open().is_none() || screen.app.asks_to_drop() {
@@ -1297,11 +1326,14 @@ fn an_enter_that_is_held_down_does_nothing_in_the_window_it_opened() {
             let same = screen.text() == still.text() && sent.is_empty();
             let goes_on = kind == KeyEventKind::Press && GOES_ON.contains(&fixture.name);
             if same == goes_on {
-                moved.extend([format!("{} ({kind:?}): {sent:?}", fixture.name)]);
+                moved.extend([format!(
+                    "{} ({platform:?} {kind:?}): {sent:?}",
+                    fixture.name
+                )]);
             }
         }
     }
-    assert!(windows > 150, "{windows}");
+    assert!(windows > 225, "{windows}");
     assert!(moved.is_empty(), "{}", moved.join("\n"));
 }
 
@@ -1444,9 +1476,9 @@ fn del_that_is_held_down_in_a_field_deletes_on() {
 #[test]
 fn an_enter_that_is_held_down_leaves_the_help_open() {
     for palette in [false, true] {
-        for kind in HELD {
+        for (platform, kind) in HELD {
             let clock = GivenClock::start();
-            let mut screen = moderated((80, 24));
+            let mut screen = moderated_on(platform, (80, 24));
             if palette {
                 screen.app.perform(Action::OpenPalette);
                 for c in "This help".chars() {
@@ -1458,85 +1490,314 @@ fn an_enter_that_is_held_down_leaves_the_help_open() {
             screen.key(KeyCode::Enter);
             assert!(screen.app.help_open, "{}", screen.text());
             hold_enter(&mut screen, &clock, kind);
-            assert!(screen.app.help_open, "palette: {palette}, {kind:?}");
+            assert!(
+                screen.app.help_open,
+                "palette: {palette}, {platform:?} {kind:?}"
+            );
             clock.pass(GUARD);
             screen.key(KeyCode::Enter);
-            assert!(!screen.app.help_open, "palette: {palette}, {kind:?}");
+            assert!(
+                !screen.app.help_open,
+                "palette: {palette}, {platform:?} {kind:?}"
+            );
         }
     }
 }
 
-/// `/sticker` and "Vote in poll…" are run by an Enter that sends no sticker and no vote while
-/// it stays down.
+/// Whoever presses Enter again within a moment in a window that opened with the first one.
+const SOON: Duration = Duration::from_millis(150);
+
+/// Runs the entry of the palette that begins so.
+fn from_palette(screen: &mut Screen, entry: &str) {
+    screen.app.perform(Action::OpenPalette);
+    for c in entry.chars() {
+        screen.key(KeyCode::Char(c));
+    }
+    screen.key(KeyCode::Enter);
+}
+
+/// Runs the entry of the first message's menu that begins so.
+fn from_menu(screen: &mut Screen, entry: &str) {
+    let room = screen.app.active;
+    let message = &mut screen.app.rooms[room].messages[0];
+    message.item = Some(ItemRef::Event("$1:example.org".into()));
+    screen.app.open_message_menu(0, Anchor::at(10, 10));
+    let Some(Modal::Menu(menu)) = &mut screen.app.modal else {
+        panic!("{}", screen.text());
+    };
+    let wanted = |item: &crate::menu::Item| item.label.starts_with(entry);
+    menu.selected = menu.items.iter().position(wanted).unwrap();
+    screen.draw();
+    screen.key(KeyCode::Enter);
+}
+
+type Open = fn(&mut Screen);
+
+/// The windows where Enter at once sends what others see, or takes something back: what each
+/// is opened with, always by an Enter.
+fn sending_windows() -> [(&'static str, Open); 6] {
+    [
+        ("stickers", |screen| {
+            screen.app.composer.set_text("/sticker");
+            screen.key(KeyCode::Enter);
+            let room_id = Some(screen.app.rooms[screen.app.active].id.clone());
+            let catalog = EmoteCatalog {
+                packs: vec![EmotePack {
+                    id: "pack".into(),
+                    name: "Pack".into(),
+                    stickers: vec![StickerItem {
+                        shortcode: "cat".into(),
+                        name: "cat".into(),
+                        url: "mxc://example.org/cat".into(),
+                        pack_name: "Pack".into(),
+                        dimensions: None,
+                        size: None,
+                        mime: None,
+                    }],
+                    ..EmotePack::default()
+                }],
+            };
+            let packs = MatrixEvent::EmotePacks { room_id, catalog };
+            screen.app.on_matrix(packs);
+            assert!(matches!(screen.app.modal, Some(Modal::Stickers(_))));
+        }),
+        ("a vote", |screen| {
+            let room = screen.app.active;
+            screen.app.rooms[room].messages[0].poll = Some(PollInfo {
+                question: "Lunch?".into(),
+                max_selections: 1,
+                answers: vec![PollAnswer {
+                    id: "a".into(),
+                    text: "Pizza".into(),
+                    votes: 0,
+                    own: false,
+                }],
+                ..PollInfo::default()
+            });
+            from_menu(screen, "Vote in poll");
+            assert!(matches!(screen.app.modal, Some(Modal::PollVote(_))));
+        }),
+        ("an emoji as a reaction", |screen| {
+            from_menu(screen, "React");
+            assert!(matches!(screen.app.modal, Some(Modal::Emoji(_))));
+        }),
+        ("the quick reactions", |screen| {
+            let room = screen.app.active;
+            let message = &mut screen.app.rooms[room].messages[0];
+            message.item = Some(ItemRef::Event("$1:example.org".into()));
+            screen.app.focus = Pane::Timeline;
+            screen.app.timeline.selected = Some(0);
+            from_palette(screen, "React with an emoji");
+            let text = screen.text();
+            assert!(
+                matches!(screen.app.modal, Some(Modal::QuickReact(_))),
+                "{text}"
+            );
+        }),
+        ("the ignored users", |screen| {
+            let bob = vec!["@bob:example.org".to_owned()];
+            screen.app.on_matrix(MatrixEvent::IgnoredUsers(bob));
+            from_palette(screen, "Ignored users");
+            let text = screen.text();
+            assert!(
+                matches!(screen.app.modal, Some(Modal::IgnoredUsers(_))),
+                "{text}"
+            );
+        }),
+        ("a room to forward to", |screen| {
+            from_menu(screen, "Forward");
+            let picks = matches!(&screen.app.modal, Some(Modal::Palette(p)) if p.pick.is_some());
+            assert!(picks, "{}", screen.text());
+        }),
+    ]
+}
+
+/// The Enter that opened one of them sends nothing while it stays down.
 #[test]
 fn an_enter_that_is_held_down_sends_no_sticker_and_no_vote() {
-    let stickers = |screen: &mut Screen| {
-        screen.app.composer.set_text("/sticker");
-        screen.key(KeyCode::Enter);
-        let room_id = Some(screen.app.rooms[screen.app.active].id.clone());
-        let catalog = EmoteCatalog {
-            packs: vec![EmotePack {
-                id: "pack".into(),
-                name: "Pack".into(),
-                stickers: vec![StickerItem {
-                    shortcode: "cat".into(),
-                    name: "cat".into(),
-                    url: "mxc://example.org/cat".into(),
-                    pack_name: "Pack".into(),
-                    dimensions: None,
-                    size: None,
-                    mime: None,
-                }],
-                ..EmotePack::default()
-            }],
-        };
-        let packs = MatrixEvent::EmotePacks { room_id, catalog };
-        screen.app.on_matrix(packs);
-        assert!(matches!(screen.app.modal, Some(Modal::Stickers(_))));
-    };
-    let vote = |screen: &mut Screen| {
-        let room = screen.app.active;
-        let message = &mut screen.app.rooms[room].messages[0];
-        message.item = Some(ItemRef::Event("$1:example.org".into()));
-        message.poll = Some(PollInfo {
-            question: "Lunch?".into(),
-            max_selections: 1,
-            answers: vec![PollAnswer {
-                id: "a".into(),
-                text: "Pizza".into(),
-                votes: 0,
-                own: false,
-            }],
-            ..PollInfo::default()
-        });
-        screen.app.open_message_menu(0, Anchor::at(10, 10));
-        let Some(Modal::Menu(menu)) = &mut screen.app.modal else {
-            panic!("{}", screen.text());
-        };
-        let entry = |item: &crate::menu::Item| item.label.starts_with("Vote in poll");
-        menu.selected = menu.items.iter().position(entry).unwrap();
-        screen.draw();
-        screen.key(KeyCode::Enter);
-        assert!(matches!(screen.app.modal, Some(Modal::PollVote(_))));
-    };
-    let windows = [
-        ("stickers", &stickers as &dyn Fn(&mut Screen)),
-        ("vote", &vote),
-    ];
-    for (window, open) in windows {
-        for kind in HELD {
+    for (window, open) in sending_windows() {
+        for (platform, kind) in HELD {
             let clock = GivenClock::start();
-            let mut screen = moderated((80, 24));
+            let mut screen = moderated_on(platform, (80, 24));
             open(&mut screen);
             screen.sent();
             hold_enter(&mut screen, &clock, kind);
             let sent = screen.sent();
-            assert!(!acts(&sent), "{window}, {kind:?}: {sent:?}");
-            assert!(screen.app.modal.is_some(), "{window}, {kind:?}");
+            assert!(!acts(&sent), "{window}, {platform:?} {kind:?}: {sent:?}");
+            assert!(
+                screen.app.modal.is_some(),
+                "{window}, {platform:?} {kind:?}"
+            );
             clock.pass(GUARD);
             screen.key(KeyCode::Enter);
             let sent = screen.sent();
-            assert!(acts(&sent), "{window}, {kind:?}: {sent:?}");
+            assert!(acts(&sent), "{window}, {platform:?} {kind:?}: {sent:?}");
         }
     }
+}
+
+/// Enter and at once Enter again, in a menu, the settings, the palette and the room info: where
+/// a held key is said to be held the second one counts, as it was pressed. Where it is not, it
+/// does after a moment.
+#[test]
+fn a_second_enter_counts_at_once_where_a_held_one_is_told_from_it() {
+    /// What opens the window with an Enter; whether the next one has done something there.
+    type Case = (&'static str, Open, fn(&mut Screen) -> bool);
+    let cases: [Case; 4] = [
+        (
+            "menu",
+            |screen| {
+                screen.app.focus = Pane::Timeline;
+                screen.app.timeline.selected = Some(0);
+                let room = screen.app.active;
+                let message = &mut screen.app.rooms[room].messages[0];
+                message.item = Some(ItemRef::Event("$1:example.org".into()));
+                from_palette(screen, "Menu for ");
+                let Some(Modal::Menu(menu)) = &screen.app.modal else {
+                    panic!("{}", screen.text());
+                };
+                assert_eq!(menu.items[menu.selected].label, "Reply");
+            },
+            |screen| screen.app.modal.is_none(),
+        ),
+        (
+            "settings",
+            |screen| {
+                from_palette(screen, "Settings");
+                let Some(Modal::Settings(menu)) = &screen.app.modal else {
+                    panic!("{}", screen.text());
+                };
+                assert_eq!(menu.current(), Setting::Theme);
+            },
+            |screen| screen.app.setting_value(Setting::Theme) != "rat-dark",
+        ),
+        (
+            "palette",
+            |screen| {
+                screen.app.perform(Action::OpenPalette);
+                screen.draw();
+                screen.app.note_enter(None);
+            },
+            |screen| !matches!(screen.app.modal, Some(Modal::Palette(_))),
+        ),
+        (
+            "room info",
+            |screen| {
+                from_palette(screen, "Room info");
+                let Some(Modal::RoomInfo(info)) = &screen.app.modal else {
+                    panic!("{}", screen.text());
+                };
+                assert_eq!(info.current(), Some(InfoRow::Favourite));
+            },
+            |screen| {
+                screen
+                    .sent()
+                    .iter()
+                    .any(|sent| matches!(sent, MatrixCmd::Manage(ManageCmd::SetFavourite { .. })))
+            },
+        ),
+    ];
+    for (window, open, went_on) in cases {
+        for platform in [Platform::Browser, Platform::Terminal] {
+            let clock = GivenClock::start();
+            let mut screen = moderated_on(platform, (80, 24));
+            open(&mut screen);
+            assert!(!went_on(&mut screen), "{window}, {platform:?}");
+            clock.pass(SOON);
+            screen.key(KeyCode::Enter);
+            let told = platform == Platform::Browser;
+            assert_eq!(
+                went_on(&mut screen),
+                told,
+                "{window}, {platform:?}\n{}",
+                screen.text()
+            );
+            if !told {
+                clock.pass(GUARD);
+                screen.key(KeyCode::Enter);
+                assert!(went_on(&mut screen), "{window}\n{}", screen.text());
+            }
+        }
+    }
+}
+
+/// A question is not answered by the second of two quick presses, wherever it is asked, and
+/// nothing goes to others by it: nobody has read yet what it is about.
+#[test]
+fn a_second_enter_settles_nothing_that_nobody_has_read() {
+    fn ask(screen: &mut Screen, command: &str) {
+        screen.app.composer.set_text(command);
+        screen.key(KeyCode::Enter);
+        answer(screen);
+    }
+    let questions: [(&str, Open); 4] = [
+        ("ban", |screen| ask(screen, "/ban @bob:example.org spam")),
+        ("invite", |screen| ask(screen, "/invite @bob:example.org")),
+        ("join", |screen| ask(screen, "/join #party:example.org")),
+        ("archive", |screen| ask(screen, "/archive")),
+    ];
+    for (window, open) in questions.into_iter().chain(sending_windows()) {
+        for platform in [Platform::Browser, Platform::Terminal] {
+            let clock = GivenClock::start();
+            let mut screen = moderated_on(platform, (80, 24));
+            open(&mut screen);
+            screen.sent();
+            for _ in 0..2 {
+                clock.pass(SOON);
+                screen.key(KeyCode::Enter);
+                let sent = screen.sent();
+                assert!(!acts(&sent), "{window}, {platform:?}: {sent:?}");
+                assert!(screen.app.modal.is_some(), "{window}, {platform:?}");
+            }
+            clock.pass(GUARD);
+            screen.key(KeyCode::Enter);
+            let sent = screen.sent();
+            assert!(acts(&sent), "{window}, {platform:?}: {sent:?}");
+        }
+    }
+}
+
+/// An emoji for the draft is seen by nobody yet: there a second press counts at once, too,
+/// where it is known to be one.
+#[test]
+fn a_second_enter_takes_an_emoji_for_the_draft() {
+    for platform in [Platform::Browser, Platform::Terminal] {
+        let clock = GivenClock::start();
+        let mut screen = moderated_on(platform, (80, 24));
+        screen.app.focus = Pane::Composer;
+        from_palette(&mut screen, "Emoji picker");
+        assert!(
+            matches!(screen.app.modal, Some(Modal::Emoji(_))),
+            "{}",
+            screen.text()
+        );
+        clock.pass(SOON);
+        screen.key(KeyCode::Enter);
+        let told = platform == Platform::Browser;
+        assert_eq!(!screen.app.composer.is_empty(), told, "{platform:?}");
+    }
+}
+
+/// "Log out" in the palette, and Enter, Enter, Enter without looking: the settings open, they
+/// ask, and that is all.
+#[test]
+fn three_quick_enters_on_log_out_only_ask() {
+    let clock = GivenClock::start();
+    let mut screen = moderated((80, 24));
+    from_palette(&mut screen, "Log out");
+    let asks =
+        |screen: &Screen| matches!(&screen.app.modal, Some(Modal::Settings(m)) if m.confirm_logout);
+    let out = |sent: &[MatrixCmd]| sent.iter().any(|sent| matches!(sent, MatrixCmd::Logout));
+    assert!(!asks(&screen), "{}", screen.text());
+    for _ in 0..2 {
+        clock.pass(SOON);
+        screen.key(KeyCode::Enter);
+        assert!(asks(&screen), "{}", screen.text());
+    }
+    let sent = screen.sent();
+    assert!(!out(&sent), "{sent:?}");
+    clock.pass(GUARD);
+    screen.key(KeyCode::Enter);
+    let sent = screen.sent();
+    assert!(out(&sent), "{sent:?}");
 }
