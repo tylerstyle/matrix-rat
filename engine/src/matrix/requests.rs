@@ -49,6 +49,12 @@ pub(super) const STEP: Duration = Duration::from_secs(30);
 /// What a step that ran out of [`STEP`] (or its own budget) tells the user.
 pub(super) const TOO_SLOW: &str = "the server did not answer in time";
 
+/// For the user, when the time to `what` ran out. The log gets a line too.
+pub(super) fn late(what: &'static str) -> String {
+    tracing::warn!(why = %crate::logsafe::TIMED_OUT, "could not {what}");
+    format!("Could not {what}: {TOO_SLOW}")
+}
+
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use std::time::Duration;

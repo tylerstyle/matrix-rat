@@ -10,7 +10,6 @@ use std::time::Duration;
 use matrix_sdk::deserialized_responses::{
     RawAnySyncOrStrippedState, RawSyncOrStrippedState, SyncOrStrippedState,
 };
-use matrix_sdk::ruma::api::client::state::get_state_event_for_key;
 use matrix_sdk::ruma::events::image_pack::rooms::ImagePackRoomsEventContent;
 use matrix_sdk::ruma::events::room::image_pack::RoomImagePackEventContent;
 use matrix_sdk::ruma::events::{GlobalAccountDataEventType, StateEventType, SyncStateEvent};
@@ -24,6 +23,7 @@ use tokio::sync::Notify;
 use super::MatrixEvent;
 use super::left::LeftRooms;
 use super::manage::{Refresh, RoomImagePackInfo};
+use super::on_server;
 use crate::rt;
 use crate::text::{is_blank, sanitize_line, truncate};
 
@@ -1175,14 +1175,9 @@ async fn load_room_packs(
         if seen.contains(&key) || found.len() >= MAX_PACKS_PER_ROOM {
             continue;
         }
-        let request = get_state_event_for_key::v3::Request::new(
-            room_id.clone(),
-            StateEventType::from(LEGACY_ROOM_PACK_TYPE),
-            key.clone(),
-        );
-        let response = rt::timeout(STATE_FETCH_TIMEOUT, client.send(request)).await;
-        if let Ok(Ok(response)) = response
-            && let Ok(content) = serde_json::from_str::<Value>(response.event_or_content.get())
+        let kind = StateEventType::from(LEGACY_ROOM_PACK_TYPE);
+        if let Ok(content) = on_server::state(&room, kind, &key, STATE_FETCH_TIMEOUT).await
+            && let Ok(content) = content.deserialize_as_unchecked::<Value>()
         {
             seen.insert(key.clone());
             found.push((key.clone(), content));
@@ -1435,6 +1430,71 @@ mod tests {
             assert!(emoji.shortcode.len() <= MAX_SHORTCODE_LEN);
             assert!(!emoji.shortcode.contains([' ', ':']));
         }
+    }
+
+    /// The older packs of a room are asked for one by one; one that does not come leaves
+    /// the others alone.
+    #[tokio::test]
+    async fn an_older_pack_that_the_server_does_not_give_is_left_out() {
+        use crate::matrix::spaces::fake::{self, Reply};
+
+        const ROOM: &str = "!packs:localhost";
+        const ASKS: &str = "/rooms/!packs:localhost/state/im.ponies.room_emotes/";
+        let room = json!({ "join": { ROOM: fake::joined(false, Vec::new()) } });
+        let asked = |server: &fake::Server| -> Vec<String> {
+            let requests = server.requests().into_iter();
+            requests
+                .filter_map(|r| Some(r.path.split_once(ASKS)?.1.to_owned()))
+                .collect()
+        };
+        let error = |status: u16, code: &str| {
+            Reply::Status(status, json!({ "errcode": code, "error": "" }).to_string())
+        };
+        let answers = [
+            ("", error(404, "M_NOT_FOUND")),
+            ("forbidden", error(403, "M_FORBIDDEN")),
+            ("odd", Reply::Json("[7]".to_owned())),
+            (
+                "there",
+                Reply::Json(json!({ "images": { "a": { "url": "mxc://x/a" } } }).to_string()),
+            ),
+        ];
+        let listed: Vec<String> = answers[1..].iter().map(|(k, _)| (*k).to_owned()).collect();
+        let keys: Vec<String> = answers.iter().map(|(k, _)| (*k).to_owned()).collect();
+        let server = fake::Server::answering(
+            room.clone(),
+            Box::new(move |request| {
+                let (_, key) = request.path.split_once(ASKS)?;
+                let (_, answer) = answers.iter().find(|(known, _)| *known == key)?;
+                Some(answer.clone())
+            }),
+        )
+        .await;
+        let client = fake::client(&server).await;
+        let left = LeftRooms::default();
+        let packs = load_room_packs(&client, &left, ROOM, &listed).await;
+        let found: Vec<_> = packs.iter().map(|(key, _)| key.as_str()).collect();
+        assert_eq!(found, ["there"]);
+        assert_eq!(asked(&server), keys, "each once, in this order");
+
+        // A server that says nothing costs each pack its own time, no more.
+        let server = fake::Server::answering(
+            room,
+            Box::new(|request| request.path.contains(ASKS).then_some(Reply::Never)),
+        )
+        .await;
+        let client = fake::waiting_client(&server).await;
+        // Nothing answers from here on: the clock goes straight to the next limit.
+        tokio::time::pause();
+        let began = tokio::time::Instant::now();
+        assert!(
+            load_room_packs(&client, &left, ROOM, &listed)
+                .await
+                .is_empty()
+        );
+        let limits = STATE_FETCH_TIMEOUT * u32::try_from(keys.len()).unwrap();
+        assert!(began.elapsed() >= limits);
+        assert!(began.elapsed() < limits + Duration::from_secs(1));
     }
 
     #[test]

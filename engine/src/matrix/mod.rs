@@ -45,6 +45,7 @@ pub(crate) use media::Checked;
 mod media_store;
 mod moderation;
 mod notify;
+mod on_server;
 mod paging;
 mod people;
 mod previews;
