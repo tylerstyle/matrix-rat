@@ -234,7 +234,7 @@ async fn notice(
             if !is_fresh(event.origin_server_ts()) {
                 return NoticeOutcome::Ignore;
             }
-            if is_ignored_in(ignored, event.sender()) {
+            if is_ignored(client, ignored, event.sender()).await {
                 return NoticeOutcome::Suppressed(room.room_id().to_string());
             }
             if already_read(room, event.event_id(), thread.as_deref()).await {
@@ -251,9 +251,8 @@ async fn notice(
                     .ok()
                     .and_then(|value| value.get("sender")?.as_str()?.try_into().ok()),
             };
-            if inviter
-                .as_ref()
-                .is_some_and(|user| is_ignored_in(ignored, user))
+            if let Some(user) = &inviter
+                && is_ignored(client, ignored, user).await
             {
                 return NoticeOutcome::Suppressed(room.room_id().to_string());
             }
@@ -268,6 +267,13 @@ async fn notice(
         highlight,
         thread,
     })
+}
+
+/// Whether `user` is ignored: here, or as the server last said. A new list can come in the same
+/// answer as the message, and this is asked before the tracker has had its turn. (So somebody who
+/// is no longer ignored stays quiet until the server has sent that back.)
+async fn is_ignored(client: &Client, ignored: &watch::Receiver<IgnoredSet>, user: &UserId) -> bool {
+    is_ignored_in(ignored, user) || client.is_user_ignored(user).await
 }
 
 /// Whether a message sent at `sent` is news still.
@@ -2640,6 +2646,52 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(told(&mut events), [""; 0]);
         work.abort();
+    }
+
+    /// The list of who is ignored comes in the same answer, and the tracker has not taken it in.
+    #[tokio::test]
+    async fn a_message_that_comes_with_the_word_that_its_sender_is_ignored_is_kept_quiet() {
+        use super::super::spaces::fake;
+        use serde_json::json;
+
+        let bob = crate::matrix::left::testing::BOB;
+        for ignores in [false, true] {
+            let mut message = timeline_message_json("$1", now_ms(), "hello", None);
+            message["content"]["m.mentions"] = json!({ "user_ids": [fake::ME] });
+            let mut room = fake::joined(false, vec![]);
+            room["timeline"]["events"] = json!([message]);
+            let mut news = json!({
+                "next_batch": "s2",
+                "rooms": { "join": { "!r:localhost": room } },
+            });
+            if ignores {
+                let content = json!({ "ignored_users": { bob: {} } });
+                news["account_data"] =
+                    json!({ "events": [{ "type": "m.ignored_user_list", "content": content }] });
+            }
+            let news = news.to_string();
+            let syncs = std::sync::atomic::AtomicUsize::new(0);
+            let server = fake::Server::answering(
+                json!({}),
+                Box::new(move |request| {
+                    let second = request.path.ends_with("/sync")
+                        && syncs.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1;
+                    second.then(|| fake::Reply::Json(news.clone()))
+                }),
+            )
+            .await;
+            let client = fake::client(&server).await;
+            let (events, mut said) = crate::matrix::matrix_event_channel();
+            let (_nobody, ignored) = watch::channel(IgnoredSet::default());
+            let _watch = watch(&client, events, ignored, LeftRooms::default()).await;
+            client.sync_once(SyncSettings::default()).await.unwrap();
+            match said.try_recv() {
+                Ok(MatrixEvent::Notice(notice)) if !ignores => assert_eq!(notice.body, "hello"),
+                Ok(MatrixEvent::SuppressedNotice { .. }) if ignores => {}
+                other => panic!("ignores: {ignores}, {other:?}"),
+            }
+            assert!(said.try_recv().is_err());
+        }
     }
 
     /// Who has the members first is told, and then the worker's own fetch ends: the room is
