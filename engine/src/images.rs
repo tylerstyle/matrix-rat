@@ -1270,11 +1270,11 @@ fn decode_jpeg_scaled(
         }
         jpeg_decoder::PixelFormat::CMYK32 => {
             let mut rgb = Vec::with_capacity((sw as usize).saturating_mul(sh as usize) * 3);
-            for cmyk in pixels.as_chunks::<4>().0 {
-                let k = u16::from(cmyk[3]);
-                rgb.push(((u16::from(cmyk[0]) * k) / 255) as u8);
-                rgb.push(((u16::from(cmyk[1]) * k) / 255) as u8);
-                rgb.push(((u16::from(cmyk[2]) * k) / 255) as u8);
+            for inks in pixels.as_chunks::<4>().0 {
+                // 255 is all of an ink here, and none of it in the file, as Adobe writes
+                // them (`zune-jpeg` and libjpeg-turbo take every file for one of those).
+                let [c, m, y, k] = inks.map(|ink| u32::from(255 - ink));
+                rgb.extend([c, m, y].map(|light| ((light * k + 127) / 255) as u8));
             }
             RgbImage::from_raw(sw, sh, rgb).map(DynamicImage::ImageRgb8)
         }
@@ -1365,14 +1365,12 @@ fn decode_with_limits_within(
             } else if let Some(info) = probe.info() {
                 let (w, h) = (u32::from(info.width), u32::from(info.height));
                 check_jpeg_scans(bytes, w, h).map_err(reason)?;
-                // This decoder needs less than the other for a picture whose components come
-                // one after the other. (Not one of four: its colours come out wrong here.)
-                let kept_too_much = info.pixel_format != jpeg_decoder::PixelFormat::CMYK32
-                    && jpeg_kept_bytes(bytes, w, h) > decode_limits.max_alloc;
+                // Also one that the other decoder would keep too much of: this one needs less
+                // where the components come one after the other.
                 let large = w > max.0.saturating_mul(2)
                     || h > max.1.saturating_mul(2)
                     || decode_limits.exceeds_dimensions(w, h)
-                    || kept_too_much;
+                    || jpeg_kept_bytes(bytes, w, h) > decode_limits.max_alloc;
                 if large && jpeg_may_be_whole(scan_bytes, w, h) {
                     match decode_jpeg_scaled(bytes, max, decode_limits, deadline) {
                         Ok(decoded) => return Ok(decoded),
@@ -3005,12 +3003,59 @@ mod tests {
             (decoded.pixels.width(), decoded.pixels.height()),
             (256, 256)
         );
-        // But not one of four components, which it gives other colours.
         let four: &[&[u8]] = &[&[1], &[2], &[3], &[4]];
         let four = made_up_jpeg(0xC0, (256, 256), &[0x11; 4], four, 32 * 32 * 2 / 8);
-        let refused = decode_with_limits(&four, FULL_PIXELS, limits(max_alloc));
-        assert_eq!(refused.err().as_deref(), Some("too large to show"));
-        assert!(decode_with_limits(&four, FULL_PIXELS, limits(max_alloc / 3 * 4)).is_ok());
+        assert!(jpeg_kept_bytes(&four, 256, 256) > max_alloc);
+        assert!(decode_with_limits(&four, FULL_PIXELS, limits(max_alloc)).is_ok());
+    }
+
+    /// A CMYK JPEG of one colour, 272 by 272, whose components are 200, 64, 58 and 220 all
+    /// over, with or without Adobe's segment that says how they are stored.
+    fn cmyk_jpeg(transform: Option<u8>) -> Vec<u8> {
+        let mut out = vec![0xFF, 0xD8];
+        if let Some(transform) = transform {
+            out.extend(b"\xFF\xEE\0\x0EAdobe\0\x64\0\0\0\0");
+            out.extend([transform]);
+        }
+        out.extend([0xFF, 0xDB, 0, 67, 0]);
+        out.extend([8; 64]);
+        // For the first value of a block: `0` is the one before again, `10` and seven bits
+        // a difference. For the others: `0` is the end of the block.
+        out.extend([0xFF, 0xC4, 0, 21, 0x00, 1, 1]);
+        out.extend([0; 14]);
+        out.extend([0, 7]);
+        out.extend([0xFF, 0xC4, 0, 20, 0x10, 1]);
+        out.extend([0; 16]);
+        out.extend([0xFF, 0xC0, 0, 20, 8, 1, 16, 1, 16, 4]);
+        out.extend([1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0, 4, 0x11, 0]);
+        out.extend([0xFF, 0xDA, 0, 14, 4, 1, 0, 2, 0, 3, 0, 4, 0, 0, 63, 0]);
+        // The differences from 128: 72, -64, -70 and 92, then the same in all other blocks.
+        out.extend([0xA4, 0x27, 0xE9, 0xCA, 0xB8]);
+        out.extend([0; 34 * 34 - 1]);
+        out.extend([0xFF, 0xD9]);
+        out
+    }
+
+    #[test]
+    fn a_reduced_cmyk_photo_has_the_colours_of_the_whole_one() {
+        // As libjpeg-turbo has them: each ink times the black, for `YCCK` after its own
+        // conversion.
+        for (transform, colour) in [
+            (None, [173, 55, 50]),
+            (Some(0), [173, 55, 50]),
+            (Some(2), [132, 0, 145]),
+        ] {
+            let jpeg = cmyk_jpeg(transform);
+            for max in [FULL_PIXELS, EMOTE_PIXELS] {
+                let decoded = decode(&jpeg, max).unwrap();
+                assert_eq!(decoded.original, (272, 272));
+                for pixel in decoded.pixels.to_rgb8().pixels() {
+                    let near = |(is, wanted): (&u8, &u8)| is.abs_diff(*wanted) <= 1;
+                    let close = pixel.0.iter().zip(&colour).all(near);
+                    assert!(close, "{transform:?} at {max:?}: {pixel:?}");
+                }
+            }
+        }
     }
 
     #[test]
