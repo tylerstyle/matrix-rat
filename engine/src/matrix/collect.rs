@@ -6856,23 +6856,18 @@ pub(super) mod tests {
             .expect("A send encrypted msg");
 
         let (_tx, ignored_rx) = watch::channel(IgnoredSet::default());
-        let (ev_tx, mut ev_rx) = crate::matrix::matrix_event_channel();
+        let (ev_tx, _ev_rx) = crate::matrix::matrix_event_channel();
         let progress = Progress::new(&ev_tx, 1);
 
-        // Trigger B's sync_once deterministically on the first CollectEvent::Progress with
-        // loaded > 0 (sent right after `/messages` decrypted the page as UTD, avoiding any
-        // fixed sleep timing race).
+        // The sync that brings B the key begins once the archive waits for it: a key that
+        // came before that would leave nothing to wait for.
+        archive::forget_waited_for_keys();
         let sync_client = client_b.clone();
         let sync_task = tokio::spawn(async move {
-            while let Some(ev) = ev_rx.recv().await {
-                if matches!(
-                    ev,
-                    MatrixEvent::Collect(CollectEvent::Progress { loaded, .. }) if loaded > 0
-                ) {
-                    let _ = sync_client.sync_once(SyncSettings::default()).await;
-                    break;
-                }
+            while !archive::last_waited_for_keys() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
             }
+            let _ = sync_client.sync_once(SyncSettings::default()).await;
         });
 
         let arch = archive::archive_at(
@@ -6886,6 +6881,10 @@ pub(super) mod tests {
         )
         .await
         .expect("archive with to-device key arrival");
+        assert!(
+            archive::last_waited_for_keys(),
+            "to-device key test must have entered wait_for_room_keys"
+        );
         let _ = sync_task.await;
 
         let md = markdown_bytes(&arch);
@@ -6898,10 +6897,6 @@ pub(super) mod tests {
             "no UTDs should remain after to-device key arrival:\n{md}"
         );
         assert_eq!(archive::last_utd_retry_attempts(), 1);
-        assert!(
-            archive::last_waited_for_keys(),
-            "to-device key test must have entered wait_for_room_keys"
-        );
 
         let _ = client_a.matrix_auth().logout().await;
         let _ = client_b.matrix_auth().logout().await;

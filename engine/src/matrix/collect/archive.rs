@@ -141,6 +141,13 @@ pub(super) fn last_waited_for_keys() -> bool {
     LAST_WAITED_FOR_KEYS.load(Ordering::Relaxed)
 }
 
+/// For a test that goes by [`last_waited_for_keys`] while its archive is still at work: an
+/// archive only begins it anew after its paging.
+#[cfg(test)]
+pub(super) fn forget_waited_for_keys() {
+    LAST_WAITED_FOR_KEYS.store(false, Ordering::Relaxed);
+}
+
 #[cfg(test)]
 pub(super) fn last_pages_fetched() -> usize {
     LAST_PAGES_FETCHED.load(Ordering::Relaxed)

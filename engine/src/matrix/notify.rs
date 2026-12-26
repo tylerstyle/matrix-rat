@@ -5,16 +5,19 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use matrix_sdk::deserialized_responses::{RawAnySyncOrStrippedTimelineEvent, TimelineEvent};
-use matrix_sdk::event_cache::RoomEventCache;
+use matrix_sdk::event_cache::{RoomEventCache, RoomEventCacheGenericUpdate};
 use matrix_sdk::ruma::events::receipt::{ReceiptThread, ReceiptType};
 use matrix_sdk::ruma::events::room::message::MessageType;
 use matrix_sdk::ruma::events::{AnySyncMessageLikeEvent, AnySyncTimelineEvent};
 use matrix_sdk::ruma::push::Action;
 use matrix_sdk::ruma::serde::Raw;
-use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedRoomId, OwnedUserId, UserId};
+use matrix_sdk::ruma::{
+    EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId,
+};
 use matrix_sdk::sync::Notification;
 use matrix_sdk::{Client, Room};
-use tokio::sync::watch;
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{broadcast, mpsc, watch};
 
 use super::MatrixEvent;
 use super::left::LeftRooms;
@@ -25,7 +28,7 @@ use crate::text::{sanitize_line, truncate};
 use crate::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Messages older than this when they arrive are history catching up, not news.
-const FRESH: Duration = Duration::from_secs(120);
+pub const FRESH: Duration = Duration::from_secs(120);
 const BODY_COLUMNS: usize = 240;
 
 /// Something worth telling the user about while they are looking elsewhere.
@@ -177,9 +180,7 @@ async fn notice(
             if Some(event.sender()) == client.user_id() {
                 return NoticeOutcome::Ignore;
             }
-            let sent = UNIX_EPOCH + Duration::from_millis(event.origin_server_ts().0.into());
-            let age = SystemTime::now().duration_since(sent).unwrap_or_default();
-            if age > FRESH {
+            if !is_fresh(event.origin_server_ts()) {
                 return NoticeOutcome::Ignore;
             }
             if is_ignored_in(ignored, event.sender()) {
@@ -216,6 +217,12 @@ async fn notice(
         highlight,
         thread,
     })
+}
+
+/// Whether a message sent at `sent` is news still.
+fn is_fresh(sent: MilliSecondsSinceUnixEpoch) -> bool {
+    let sent = UNIX_EPOCH + Duration::from_millis(sent.0.into());
+    SystemTime::now().duration_since(sent).unwrap_or_default() <= FRESH
 }
 
 /// Whether `event_id` appears in `events` (oldest first) at or before any event
@@ -323,6 +330,144 @@ fn thread_of(event_json: &str) -> Option<String> {
         .flatten()
 }
 
+/// Announces what came into rooms before our membership of them was known: the SDK applied
+/// no notification rules to that, and so told no one ([`watch`]) of it.
+struct Announcer {
+    client: Client,
+    events: crate::matrix::MatrixEventTx,
+    ignored: watch::Receiver<IgnoredSet>,
+    left: LeftRooms,
+}
+
+impl Announcer {
+    /// How long a room is looked at after its members came. The SDK takes in an answer of
+    /// the server first and hands its messages to the room's cache after that (right after
+    /// a login that is an answer with many rooms): what it took in without rules can still
+    /// be on its way there.
+    const STILL_COMING: Duration = Duration::from_secs(10);
+
+    /// Announces the messages that came without rules into the rooms that `rooms` names, as
+    /// their members come: each once, by the rules as they are now and as [`notice`] does
+    /// any other. `changes`: the rooms whose cache got something. One task for all rooms,
+    /// that keeps none of their messages: after a login the members of hundreds can come
+    /// within seconds.
+    async fn run(
+        self,
+        mut rooms: mpsc::UnboundedReceiver<OwnedRoomId>,
+        mut changes: broadcast::Receiver<RoomEventCacheGenericUpdate>,
+    ) {
+        // Until when each room is looked at, and which of its messages were.
+        let mut looking: HashMap<OwnedRoomId, (Instant, HashSet<OwnedEventId>)> = HashMap::new();
+        loop {
+            let changed = tokio::select! {
+                room = rooms.recv() => {
+                    let Some(room) = room else {
+                        return;
+                    };
+                    let until = Instant::now() + Self::STILL_COMING;
+                    looking.insert(room.clone(), (until, HashSet::new()));
+                    vec![room]
+                }
+                change = changes.recv() => match change {
+                    Ok(change) => vec![change.room_id],
+                    // More at once than there is room for: it could be any of them.
+                    Err(RecvError::Lagged(_)) => looking.keys().cloned().collect(),
+                    Err(RecvError::Closed) => return,
+                },
+            };
+            let now = Instant::now();
+            looking.retain(|_, (until, _)| now < *until);
+            for id in changed {
+                let Some((_, seen)) = looking.get_mut(&id) else {
+                    continue;
+                };
+                let look = crate::crash::catch_unwind_future(self.look(&id, seen));
+                if look.await.is_err() {
+                    tracing::warn!("announcing late messages panicked");
+                }
+            }
+        }
+    }
+
+    /// One look at what the cache holds of a room.
+    async fn look(&self, id: &RoomId, seen: &mut HashSet<OwnedEventId>) {
+        let Some(room) = self.client.get_room(id) else {
+            return;
+        };
+        let Some((cache, _handles)) = super::cache::room(&room).await else {
+            return;
+        };
+        if let Ok(events) = cache.events().await {
+            self.look_at(&room, &events, seen).await;
+        }
+    }
+
+    /// One look at the messages of `room`, but for those `seen` before.
+    async fn look_at(
+        &self,
+        room: &Room,
+        events: &[TimelineEvent],
+        seen: &mut HashSet<OwnedEventId>,
+    ) {
+        let mut late = late_news(events, room.own_user_id());
+        late.retain(|event| event.event_id().is_some_and(|id| !seen.contains(id)));
+        if late.is_empty() {
+            return;
+        }
+        // Without it our membership is not known after all.
+        let Ok(Some(rules)) = room.push_context().await else {
+            return;
+        };
+        for event in late {
+            if !event
+                .event_id()
+                .is_some_and(|id| seen.insert(id.to_owned()))
+            {
+                continue;
+            }
+            let notification = Notification {
+                actions: rules.for_event(event.raw()).await,
+                event: RawAnySyncOrStrippedTimelineEvent::Sync(event.raw().clone()),
+            };
+            let said =
+                match notice(notification, room, &self.client, &self.ignored, &self.left).await {
+                    NoticeOutcome::Show(notice) => MatrixEvent::LateNotice(notice),
+                    NoticeOutcome::Suppressed(room_id) => MatrixEvent::SuppressedNotice { room_id },
+                    NoticeOutcome::Ignore => continue,
+                };
+            let _ = self.events.send(said);
+        }
+    }
+}
+
+/// Of a room's messages (`events`, oldest first) those that may have to be announced late:
+/// fresh, taken in without notification rules (or with none that matched, see
+/// [`rules_matched`]), and not followed by something of ours. Who has written after a
+/// message has read it; in a thread that goes for the thread alone.
+fn late_news<'a>(events: &'a [TimelineEvent], own: &UserId) -> Vec<&'a TimelineEvent> {
+    let mut wrote_in = HashSet::new();
+    let mut late = Vec::new();
+    for event in events.iter().rev() {
+        let raw = event.raw();
+        let thread = thread_of(raw.json().get());
+        let sender = raw.get_field::<OwnedUserId>("sender").ok().flatten();
+        if sender.as_deref() == Some(own) {
+            wrote_in.insert(thread);
+            continue;
+        }
+        let sent = raw.get_field("origin_server_ts").ok().flatten();
+        if sent.is_some_and(is_fresh)
+            && !rules_matched(event)
+            && !redacted(raw)
+            && !wrote_in.contains(&thread)
+        {
+            late.push(event);
+        }
+    }
+    late.reverse();
+    late
+}
+
 /// Outcome of one local own-membership check in [`OwnMembers`].
 enum CheckOutcome {
     Checked { room_id: OwnedRoomId, known: bool },
@@ -348,7 +493,8 @@ type LateStamp = (u64, Option<OwnedEventId>);
 /// What came with such a room before the fetch ended (a new room's first answer, a room's
 /// newest message right after logging in) the SDK took in without rules, and it counts
 /// that as messages that neither notify nor mention us, for good.
-/// [`Self::compute_late_counts`] applies the rules to what of it is still unread.
+/// [`Self::compute_late_counts`] applies the rules to what of it is still unread, and an
+/// [`Announcer`] announces what is still news.
 ///
 /// The SDK's store gives such messages back with empty rules, which cannot be told from
 /// rules that matched nothing, and the SDK reloads a room from there whenever nobody looks
@@ -392,6 +538,10 @@ pub struct OwnMembers {
     late_counting: HashSet<OwnedRoomId>,
     /// Background event-cache reads for late counts.
     late_tasks: rt::JoinSet<Option<LateCountOutcome>>,
+    /// Tells the [`Announcer`] of a room whose members came (nobody in most tests).
+    announce: Option<mpsc::UnboundedSender<OwnedRoomId>>,
+    /// The announcer, which ends with this.
+    _announcer: rt::JoinSet<()>,
 }
 
 /// What the notification rules make of one message.
@@ -419,6 +569,30 @@ impl OwnMembers {
     /// far as the SDK does for what was read last.
     const MOST_PAGES: usize = 20;
     const PAGE: u16 = 30;
+
+    pub fn new(
+        client: Client,
+        events: crate::matrix::MatrixEventTx,
+        ignored: watch::Receiver<IgnoredSet>,
+        left: LeftRooms,
+    ) -> Self {
+        let (announce, rooms) = mpsc::unbounded_channel();
+        let announcer = Announcer {
+            client,
+            events,
+            ignored,
+            left,
+        };
+        let mut task = rt::JoinSet::new();
+        if let Some(changes) = super::cache::changes(&announcer.client) {
+            task.spawn(announcer.run(rooms, changes));
+        }
+        Self {
+            announce: Some(announce),
+            _announcer: task,
+            ..Self::default()
+        }
+    }
 
     /// One room's members, asked of the server within `budget`: it holds one of
     /// `AT_ONCE` slots, and a server that asks for minutes of patience (or, in the
@@ -473,6 +647,10 @@ impl OwnMembers {
         };
         self.late.entry(room_id.clone()).or_default();
         self.late_stamp.remove(&room_id);
+        if let Some(announce) = &self.announce {
+            // (No more than `MOST` rooms are ever told.)
+            let _ = announce.send(room_id);
+        }
         unread
     }
 
@@ -1869,6 +2047,403 @@ mod tests {
             reqs_before,
             "store/cache reads only"
         );
+    }
+
+    /// A client in the room `!late:localhost`, whose server leaves our own membership out
+    /// until it is asked for the members. Each sync brings the next of `answers`, the room as
+    /// the sync has it; `muted` if the account's rules keep the room quiet.
+    async fn late_room(
+        answers: Vec<serde_json::Value>,
+        muted: bool,
+    ) -> (super::super::spaces::fake::Server, Client, Room) {
+        use super::super::spaces::fake;
+        use serde_json::json;
+
+        const ROOM: &str = "!late:localhost";
+        let member = |who: &str| {
+            let mut event = fake::state("m.room.member", who, json!({ "membership": "join" }));
+            event["room_id"] = json!(ROOM);
+            event
+        };
+        let bob = crate::matrix::left::testing::BOB;
+        let members = json!({ "chunk": [member(bob), member(fake::ME)] }).to_string();
+        let quiet = json!({ "global": { "override": [{
+            "rule_id": ROOM,
+            "default": false,
+            "enabled": true,
+            "conditions": [{ "kind": "event_match", "key": "room_id", "pattern": ROOM }],
+            "actions": [],
+        }] } });
+        let syncs = std::sync::atomic::AtomicUsize::new(0);
+        let server = fake::Server::answering(
+            json!({}),
+            Box::new(move |request| {
+                if request.path.ends_with("/members") {
+                    return Some(fake::Reply::Json(members.clone()));
+                }
+                if !request.path.ends_with("/sync") {
+                    return None;
+                }
+                let at = syncs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut answer = json!({ "next_batch": format!("s{}", at + 1) });
+                if let Some(room) = answers.get(at) {
+                    answer["rooms"] = json!({ "join": { ROOM: room } });
+                }
+                if muted && at == 0 {
+                    answer["account_data"] =
+                        json!({ "events": [{ "type": "m.push_rules", "content": quiet }] });
+                }
+                Some(fake::Reply::Json(answer.to_string()))
+            }),
+        )
+        .await;
+        let client = fake::client(&server).await;
+        let room = client.rooms().pop().expect("the room");
+        let own = room.get_member_no_sync(room.own_user_id()).await.unwrap();
+        assert!(own.is_none(), "our membership is not known yet");
+        (server, client, room)
+    }
+
+    /// Someone who announces for `client`, where `@eve:localhost` is ignored, and what is
+    /// said.
+    fn announcer(client: &Client) -> (Announcer, crate::matrix::MatrixEventRx) {
+        let (events, said) = crate::matrix::matrix_event_channel();
+        let eve = matrix_sdk::ruma::user_id!("@eve:localhost").to_owned();
+        let (_, ignored) = watch::channel(IgnoredSet::new([eve].into()));
+        let announcer = Announcer {
+            client: client.clone(),
+            events,
+            ignored,
+            left: LeftRooms::default(),
+        };
+        (announcer, said)
+    }
+
+    /// What was said so far: the text, or that it was kept quiet.
+    fn told(said: &mut crate::matrix::MatrixEventRx) -> Vec<String> {
+        std::iter::from_fn(|| said.try_recv().ok())
+            .map(|event| match event {
+                MatrixEvent::LateNotice(notice) => {
+                    let thread = notice.thread.map(|root| format!(", in {root}"));
+                    let loud = if notice.highlight { ", loud" } else { "" };
+                    format!("{}{loud}{}", notice.body, thread.unwrap_or_default())
+                }
+                MatrixEvent::SuppressedNotice { .. } => "suppressed".to_owned(),
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    fn now_ms() -> u64 {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        u64::try_from(now.as_millis()).unwrap()
+    }
+
+    /// What came without rules is announced as any other message is: not what is old, was
+    /// read (on another device, or as we wrote after it), is redacted, or an edit; not what
+    /// an ignored person says; a thread by itself. Oldest first, and only once.
+    #[tokio::test]
+    async fn what_came_without_rules_is_announced_by_the_same_rules_as_the_rest() {
+        use super::super::spaces::fake::ME;
+        use serde_json::json;
+
+        let now = now_ms();
+        let said = |id: &str, body: &str| timeline_message_json(id, now, body, None);
+        let reply =
+            |id: &str, body: &str, root: &str| timeline_message_json(id, now, body, Some(root));
+        let mut ours = reply("$ours", "ours", "$root1");
+        ours["sender"] = json!(ME);
+        let mut redacted = said("$redacted", "gone");
+        redacted["unsigned"] = json!({ "redacted_because": { "type": "m.room.redaction" } });
+        let mut edit = said("$edit", "* two");
+        edit["content"]["m.relates_to"] = json!({ "rel_type": "m.replace", "event_id": "$plain" });
+        edit["content"]["m.new_content"] = json!({ "msgtype": "m.text", "body": "two" });
+        let mut ignored = said("$ignored", "from someone ignored");
+        ignored["sender"] = json!("@eve:localhost");
+        let mut mention = said("$mention", "look here");
+        mention["content"]["m.mentions"] = json!({ "user_ids": [ME] });
+        let answer = json!({
+            "timeline": { "events": [
+                timeline_message_json("$old", now - 180_000, "three minutes ago", None),
+                said("$read", "read elsewhere"),
+                reply("$answered", "answered", "$root1"),
+                ours,
+                reply("$other", "in another thread", "$root2"),
+                said("$plain", "one"),
+                redacted,
+                edit,
+                ignored,
+                mention,
+            ] },
+            "ephemeral": { "events": [{
+                "type": "m.receipt",
+                "content": { "$read": { "m.read": { ME: { "ts": now, "thread_id": "main" } } } },
+            }] },
+        });
+        for muted in [false, true] {
+            let (_server, client, room) = late_room(vec![answer.clone()], muted).await;
+            let (announcer, mut events) = announcer(&client);
+            let (cache, _drops) = crate::matrix::cache::room(&room).await.unwrap();
+            let messages = cache.events().await.unwrap();
+            assert_eq!(messages.len(), 10);
+            // While our membership is not known nothing can be said, and nothing is lost.
+            let mut seen = HashSet::new();
+            announcer.look_at(&room, &messages, &mut seen).await;
+            assert_eq!(told(&mut events), [""; 0]);
+
+            room.sync_members().await.unwrap();
+            announcer.look_at(&room, &messages, &mut seen).await;
+            let wanted: &[&str] = if muted {
+                &[]
+            } else {
+                &[
+                    "in another thread, in $root2",
+                    "one",
+                    "suppressed",
+                    "look here, loud",
+                ]
+            };
+            assert_eq!(told(&mut events), wanted, "muted: {muted}");
+            announcer.look_at(&room, &messages, &mut seen).await;
+            assert_eq!(told(&mut events), [""; 0], "again");
+        }
+    }
+
+    /// Whoever wrote in a room after a message has read it, with whatever kind of event.
+    #[test]
+    fn nothing_from_before_our_own_newest_message_is_late_news() {
+        let event = |id: &str, sender: &str, rules: bool| {
+            let mut json = timeline_message_json(id, now_ms(), "text", None);
+            json["sender"] = serde_json::json!(sender);
+            let mut event =
+                TimelineEvent::from_plaintext(Raw::from_json_string(json.to_string()).unwrap());
+            if rules {
+                event.set_push_actions(vec![Action::Notify]);
+            }
+            event
+        };
+        let (me, bob) = ("@alice:localhost", "@bob:localhost");
+        let own = <&UserId>::try_from(me).unwrap();
+        let ids = |events: &[TimelineEvent]| -> Vec<String> {
+            late_news(events, own)
+                .into_iter()
+                .map(|event| event.event_id().unwrap().to_string())
+                .collect()
+        };
+        let events = [
+            event("$1", bob, false),
+            event("$2", me, false),
+            event("$3", bob, false),
+            // Announced when it came.
+            event("$4", bob, true),
+            event("$5", bob, false),
+        ];
+        assert_eq!(ids(&events), ["$3", "$5"]);
+        assert_eq!(ids(&events[..2]), [""; 0]);
+    }
+
+    /// An answer that the SDK took in before it had the members, and whose messages it gives
+    /// to the room's cache only afterwards: they are announced as well, once. What came with
+    /// rules is left to the SDK.
+    #[tokio::test]
+    async fn a_message_still_on_its_way_when_the_members_come_is_announced_too() {
+        use serde_json::json;
+
+        let now = now_ms();
+        let answer = |events: serde_json::Value| json!({ "timeline": { "events": events } });
+        let answers = vec![
+            answer(json!([])),
+            answer(json!([timeline_message_json(
+                "$1",
+                now,
+                "on its way",
+                None
+            )])),
+            answer(json!([timeline_message_json(
+                "$2",
+                now,
+                "with rules",
+                None
+            )])),
+            answer(json!([timeline_message_json(
+                "$3",
+                now,
+                "with rules too",
+                None
+            )])),
+        ];
+        let (_server, client, room) = late_room(answers, false).await;
+        let (announcer, mut events) = announcer(&client);
+        let (members_came, rooms) = mpsc::unbounded_channel();
+        members_came.send(room.room_id().to_owned()).unwrap();
+        let changes = crate::matrix::cache::changes(&client).unwrap();
+        let work = tokio::spawn(announcer.run(rooms, changes));
+        client.sync_once(SyncSettings::default()).await.unwrap();
+        room.sync_members().await.unwrap();
+        client.sync_once(SyncSettings::default()).await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(5), events.recv()).await;
+        assert!(
+            matches!(first, Ok(Some(MatrixEvent::LateNotice(notice))) if notice.body == "on its way")
+        );
+        client.sync_once(SyncSettings::default()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(told(&mut events), [""; 0]);
+        work.abort();
+    }
+
+    /// So much changed at once that nobody can say in which rooms: the rooms that are waited
+    /// for are looked at all the same.
+    #[tokio::test]
+    async fn a_message_still_on_its_way_is_announced_when_too_much_changed_at_once() {
+        use serde_json::json;
+
+        let late = timeline_message_json("$1", now_ms(), "on its way", None);
+        let answers = vec![
+            json!({ "timeline": { "events": [] } }),
+            json!({ "timeline": { "events": [late] } }),
+        ];
+        let (_server, client, room) = late_room(answers, false).await;
+        let (announcer, mut events) = announcer(&client);
+        let (members_came, rooms) = mpsc::unbounded_channel();
+        members_came.send(room.room_id().to_owned()).unwrap();
+        // Room for one change.
+        let (tell, changes) = broadcast::channel(1);
+        let work = tokio::spawn(announcer.run(rooms, changes));
+        client.sync_once(SyncSettings::default()).await.unwrap();
+        room.sync_members().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(told(&mut events), [""; 0]);
+        for other in ["!a:localhost", "!b:localhost"] {
+            let room_id = RoomId::parse(other).unwrap();
+            tell.send(RoomEventCacheGenericUpdate { room_id }).unwrap();
+        }
+        let first = tokio::time::timeout(Duration::from_secs(5), events.recv()).await;
+        assert!(
+            matches!(first, Ok(Some(MatrixEvent::LateNotice(notice))) if notice.body == "on its way")
+        );
+        work.abort();
+    }
+
+    /// The real worker at a server that leaves our own membership out and takes its time with
+    /// the member list: a message that comes meanwhile is announced once the list is there,
+    /// and only once. What is old is not, and what comes later is announced as ever.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_message_that_came_before_our_membership_was_known_is_announced_afterwards() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use serde_json::json;
+
+        use super::super::spaces::fake;
+        use crate::matrix::{SecretStoreMode, WorkerOptions, spawn_with};
+
+        const ROOM: &str = "!r:localhost";
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let members = Arc::new(tokio::sync::Semaphore::new(0));
+        let more = Arc::new(AtomicBool::new(false));
+        let sync = fake::syncing({
+            let (members, more) = (members.clone(), more.clone());
+            move |answer| match answer {
+                0 => Some(json!({ ROOM: {
+                    "name": "Room",
+                    "initial": true,
+                    "bump_stamp": 1,
+                    "required_state": [
+                        fake::state("m.room.create", "", json!({ "creator": fake::ME })),
+                        fake::state(
+                            "m.room.member",
+                            crate::matrix::left::testing::BOB,
+                            json!({ "membership": "join", "displayname": "Bob" }),
+                        ),
+                    ],
+                    "timeline": [
+                        timeline_message_json("$old", now_ms - 600_000, "ten minutes ago", None),
+                    ],
+                } })),
+                1 => Some(json!({ ROOM: {
+                    "bump_stamp": 2,
+                    "timeline": [timeline_message_json("$early", now_ms, "early", None)],
+                } })),
+                // Asked for what follows the early one: that was taken in, without rules.
+                2 => {
+                    members.add_permits(1);
+                    more.load(Ordering::SeqCst).then(|| {
+                        json!({ ROOM: {
+                            "bump_stamp": 3,
+                            "timeline": [timeline_message_json("$later", now_ms, "later", None)],
+                        } })
+                    })
+                }
+                _ => None,
+            }
+        });
+        let listed = |who: &str| {
+            let mut event = fake::state(
+                "m.room.member",
+                who,
+                json!({ "membership": "join", "displayname": "Bob" }),
+            );
+            event["room_id"] = json!(ROOM);
+            event
+        };
+        let list = json!({ "chunk": [
+            listed(crate::matrix::left::testing::BOB),
+            listed(fake::ME),
+        ] })
+        .to_string();
+        let server = fake::Server::answering(
+            json!({}),
+            Box::new(move |request| {
+                if request.path.ends_with("/members") {
+                    return Some(fake::Reply::Held(members.clone(), list.clone()));
+                }
+                sync(request)
+            }),
+        )
+        .await;
+
+        let root = std::env::temp_dir().join(format!("matrix-rat-late-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            log_dir: root.join("log"),
+            runtime_dir: root.join("run"),
+            profile: "late".into(),
+        };
+        paths.create_dirs().unwrap();
+        let (handle, mut events) = spawn_with(paths, WorkerOptions::agent(SecretStoreMode::File));
+        handle.send(MatrixCmd::LoginPassword {
+            homeserver: server.url.clone(),
+            username: "alice".into(),
+            password: String::from("pw").into(),
+        });
+        let mut said = Vec::new();
+        for _ in 0..2 {
+            let next = async {
+                loop {
+                    match events.recv().await.expect("worker stopped") {
+                        MatrixEvent::LoginFailed(e) | MatrixEvent::Error(e) => panic!("{e}"),
+                        MatrixEvent::Notice(notice) => return notice.body,
+                        MatrixEvent::LateNotice(notice) => {
+                            return format!("{}, late", notice.body);
+                        }
+                        _ => {}
+                    }
+                }
+            };
+            if let Ok(body) = tokio::time::timeout(Duration::from_secs(10), next).await {
+                said.push(body);
+            }
+            more.store(true, Ordering::SeqCst);
+        }
+        handle.send(MatrixCmd::Shutdown);
+        while events.recv().await.is_some() {}
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(said, ["early, late", "later"]);
     }
 
     #[tokio::test]

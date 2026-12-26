@@ -91,6 +91,7 @@ fn snapshot_of(event: &MatrixEvent) -> Option<Snapshot<'_>> {
         | MatrixEvent::Verification(_)
         | MatrixEvent::CrossSigningSetUp(_)
         | MatrixEvent::Notice(_)
+        | MatrixEvent::LateNotice(_)
         | MatrixEvent::SuppressedNotice { .. }
         | MatrixEvent::NoticeClicked { .. }
         | MatrixEvent::FileSaved { .. }

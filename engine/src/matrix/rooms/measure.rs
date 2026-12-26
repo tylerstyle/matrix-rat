@@ -610,13 +610,13 @@ async fn measure_worker_cost_of_an_open_room() {
     println!("[per change] convert of all items, every message made afresh: {convert}");
     // Nothing made before to use again: the first change, and the first after a reset,
     // or after the ignore list or the day changed.
-    let first = time_async(async || {
+    let afresh = time_async(async || {
         forward.reuse.forget();
         forward.prepare(room, &items).await
     })
     .await;
     println!(
-        "[per change] prepare_messages (convert, own name, receipts, dedup), nothing kept: {first}"
+        "[per change] prepare_messages (convert, own name, receipts, dedup), nothing kept: {afresh}"
     );
     // One item changed, as the SDK changes one for an edit, a reaction, a receipt: a
     // new `Arc` in its place (with the same content here, which costs as much). A
@@ -698,6 +698,8 @@ async fn measure_worker_cost_of_an_open_room() {
         .len();
     drop(messages);
     drop((items, changes, items2, changes2));
+    // They hold the first timeline's items as well.
+    drop((forward, changed));
     let h5 = settled().await;
     drop(second);
     let h6 = settled().await;
