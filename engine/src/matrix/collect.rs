@@ -4285,6 +4285,223 @@ pub(super) mod tests {
         }
     }
 
+    /// A video has the same file and the same picture whichever way its message is made:
+    /// from the timeline, as the chat shows it, or from its events alone, as the gallery's
+    /// walk finds it. The type its sender states goes with it, cleaned and cut, and so does
+    /// a bridge's word that it is a GIF. That word is the one of the message as it was
+    /// first sent; type, size and picture are those of the edit that counts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_video_is_the_same_in_the_chat_and_from_its_events_alone() {
+        use matrix_sdk::deserialized_responses::TimelineEvent;
+        use matrix_sdk::ruma::{RoomId, RoomVersionId, user_id};
+        use serde_json::{Value, json};
+
+        use crate::collect::tests::AT;
+        use crate::matrix::rooms::reuse::whole;
+        use crate::matrix::rooms::tests::fake_client_with_cache;
+        use crate::matrix::spaces::fake;
+        use crate::model::MediaKind;
+
+        /// A video that is sent, and what comes of it.
+        struct Case<'a> {
+            id: &'a str,
+            sent: Value,
+            /// The edit of it, and whether the server sends that along with the message.
+            edit: Option<(Value, bool)>,
+            mime: Option<&'a str>,
+            gif_loop: bool,
+            picture: bool,
+        }
+
+        const ROOM: &str = "!videos:localhost";
+        const MP4: Option<&str> = Some("video/mp4");
+        let video = |name: &str, info: Value| {
+            json!({
+                "msgtype": "m.video",
+                "body": name,
+                "url": format!("mxc://localhost/{name}"),
+                "info": info,
+            })
+        };
+        let full = json!({
+            "mimetype": "video/mp4", "size": 4_000_000, "duration": 90_000,
+            "w": 640, "h": 360, "xyz.amorgan.blurhash": "LEHV6nWB2yk8pyo0adR*.7kCMdnj",
+            "thumbnail_url": "mxc://localhost/still",
+            "thumbnail_info": { "mimetype": "image/jpeg", "size": 900, "w": 320, "h": 180 },
+        });
+        let gif = json!({ "mimetype": "video/mp4", "fi.mau.gif": true });
+        let mut flag_in_content = video("content", json!({ "mimetype": "video/mp4" }));
+        flag_in_content["fi.mau.gif"] = json!(true);
+        let mut bare = video("bare", Value::Null);
+        bare.as_object_mut().unwrap().remove("info");
+        let mut captioned = video("captioned", full.clone());
+        captioned["body"] = json!("look at this");
+        captioned["filename"] = json!("captioned.mp4");
+        let nasty = format!("video/mp4\u{1b}[31m;\u{202e}{}", "x".repeat(500));
+        let cleaned = format!("video/mp4[31m;{}", "x".repeat(86));
+        let plain = |id, sent, mime, gif_loop, picture| Case {
+            id,
+            sent,
+            edit: None,
+            mime,
+            gif_loop,
+            picture,
+        };
+        let cases = [
+            plain("$plain", video("plain", full.clone()), MP4, false, true),
+            plain("$captioned", captioned, MP4, false, true),
+            plain("$gif", video("info", gif.clone()), MP4, true, false),
+            plain("$gif-in-content", flag_in_content, MP4, true, false),
+            plain("$bare", bare, None, false, false),
+            plain(
+                "$nasty",
+                video("nasty", json!({ "mimetype": nasty, "fi.mau.gif": "true" })),
+                Some(&cleaned),
+                false,
+                false,
+            ),
+            plain(
+                "$no-type",
+                video("no-type", json!({ "mimetype": "\u{1b}\u{202e}" })),
+                None,
+                false,
+                false,
+            ),
+            Case {
+                id: "$gif-edited",
+                sent: video("first", gif.clone()),
+                edit: Some((
+                    video(
+                        "second",
+                        json!({
+                            "mimetype": "video/webm", "size": 7,
+                            "thumbnail_url": "mxc://localhost/other",
+                        }),
+                    ),
+                    false,
+                )),
+                mime: Some("video/webm"),
+                gif_loop: true,
+                picture: true,
+            },
+            Case {
+                id: "$edited-into-a-gif",
+                sent: video("third", full),
+                edit: Some((video("fourth", gif.clone()), false)),
+                mime: MP4,
+                gif_loop: false,
+                picture: false,
+            },
+            Case {
+                id: "$gif-edit-along",
+                sent: video("fifth", gif),
+                edit: Some((video("sixth", json!({ "mimetype": "video/webm" })), true)),
+                mime: Some("video/webm"),
+                gif_loop: true,
+                picture: false,
+            },
+        ];
+
+        let mut events = Vec::new();
+        for (at, case) in (AT..).step_by(1000).zip(&cases) {
+            let event = |id: &str, at: u64, content: &Value| {
+                json!({
+                    "type": "m.room.message", "event_id": id, "sender": "@bob:localhost",
+                    "origin_server_ts": at, "content": content,
+                })
+            };
+            let mut sent = event(case.id, at, &case.sent);
+            let edit = case.edit.as_ref().map(|(new, along)| {
+                let mut content = new.clone();
+                content["m.new_content"] = new.clone();
+                content["m.relates_to"] = json!({ "rel_type": "m.replace", "event_id": case.id });
+                (
+                    event(&format!("{}-edit", case.id), at + 1, &content),
+                    *along,
+                )
+            });
+            match edit {
+                None => events.push(sent),
+                Some((edit, true)) => {
+                    sent["unsigned"] = json!({ "m.relations": { "m.replace": edit } });
+                    events.push(sent);
+                }
+                Some((edit, false)) => events.extend([sent, edit]),
+            }
+        }
+
+        // The chat's way: the room's timeline, on a homeserver made up for it.
+        let mut room = fake::joined(false, vec![]);
+        room["timeline"]["events"] = json!(events);
+        let server = fake::Server::start(json!({ "join": { ROOM: room } })).await;
+        let client = fake_client_with_cache(&server.url).await;
+        let room = client.get_room(<&RoomId>::try_from(ROOM).unwrap()).unwrap();
+        let own = user_id!("@alice:localhost");
+        let ignored = std::collections::HashSet::new();
+        let timeline = super::open(&room).await.unwrap();
+        let edits = cases.iter().filter(|case| case.edit.is_some()).count();
+        let chat = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let items = timeline.items().await;
+                let shown: Vec<Message> = super::messages_of(&items, own, &ignored).collect();
+                let there = |id: &str| shown.iter().any(|m| m.event_id() == Some(id));
+                if cases.iter().all(|case| there(case.id))
+                    && shown.iter().filter(|message| message.edited).count() == edits
+                {
+                    return shown;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the timeline shows the videos and their edits");
+
+        // The gallery's way: the same events, without a timeline.
+        let found = archive::messages_from(
+            events
+                .into_iter()
+                .map(|event| TimelineEvent::from_plaintext(serde_json::from_value(event).unwrap()))
+                .collect(),
+            &RoomVersionId::V11.rules().unwrap(),
+            None,
+            own,
+            &ignored,
+            &Zone::Local.now(),
+            &mut archive::Profiles::default(),
+            &mut archive::Yielder::new(),
+        )
+        .await;
+        assert_eq!(found.len(), cases.len());
+
+        // What a message says and carries, without what only the timeline knows.
+        let carried = |message: &Message| {
+            whole(&Message {
+                body: message.body.clone(),
+                edited: message.edited,
+                kind: message.kind,
+                file: message.file.clone(),
+                image: message.image.clone(),
+                ..Message::default()
+            })
+        };
+        for case in &cases {
+            let id = case.id;
+            let of = |messages: &[Message]| {
+                let message = messages.iter().find(|m| m.event_id() == Some(id));
+                message.unwrap_or_else(|| panic!("no {id}")).clone()
+            };
+            let (chat, found) = (of(&chat), of(&found));
+            for (way, message) in [("the chat", &chat), ("the events", &found)] {
+                let file = message.file.as_ref().expect("a file");
+                assert_eq!(file.kind, MediaKind::Video, "{id}, {way}");
+                assert_eq!(file.mime.as_deref(), case.mime, "{id}, {way}");
+                assert_eq!(file.gif_loop, case.gif_loop, "{id}, {way}");
+                assert_eq!(message.image.is_some(), case.picture, "{id}, {way}");
+            }
+            assert_eq!(carried(&found), carried(&chat), "{id}");
+        }
+    }
+
     // ----- Pre-change writers (verbatim from c176815) for differential verification -----
 
     #[allow(clippy::too_many_arguments)]
@@ -5939,15 +6156,16 @@ pub(super) mod tests {
     /// The gallery's walk against a real homeserver, through the worker, in a fresh
     /// room: a picture, a video and a file sent there long before the newest messages
     /// (the file edited, another picture deleted) are found newest first, each once,
-    /// the file with its new name, and the walk ends at the room's start. Walking back
-    /// past what the open room shows puts nothing into its timeline.
+    /// the file with its new name and the video, a bridge's GIF, with its type and mark,
+    /// and the walk ends at the room's start. Walking back past what the open room shows
+    /// puts nothing into its timeline.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs a local homeserver"]
     async fn the_gallery_finds_pictures_videos_and_files_newest_first() {
         use matrix_sdk::ruma::OwnedMxcUri;
         use matrix_sdk::ruma::events::room::message::{
             FileMessageEventContent, ImageMessageEventContent, MessageType, ReplacementMetadata,
-            RoomMessageEventContent, VideoMessageEventContent,
+            RoomMessageEventContent,
         };
 
         use crate::gallery::{Found, Kind};
@@ -5982,10 +6200,15 @@ pub(super) mod tests {
             ImageMessageEventContent::plain(picture.clone(), mxc("picture")),
         )))
         .await;
-        send(RoomMessageEventContent::new(MessageType::Video(
-            VideoMessageEventContent::plain(video.clone(), mxc("video")),
-        )))
-        .await;
+        // As a bridge sends a GIF: with a mark that ruma's content does not hold.
+        let gif = serde_json::json!({
+            "msgtype": "m.video", "body": video, "url": mxc("video"),
+            "info": { "mimetype": "video/mp4", "fi.mau.gif": true },
+        });
+        other_room
+            .send_raw("m.room.message", gif)
+            .await
+            .expect("the video of the second user");
         let deleted = send(RoomMessageEventContent::new(MessageType::Image(
             ImageMessageEventContent::plain(format!("deleted-{run}.png"), mxc("deleted")),
         )))
@@ -6085,6 +6308,9 @@ pub(super) mod tests {
                 (Kind::Picture, picture.as_str()),
             ]
         );
+        let gif = found.items()[1].file.as_ref().expect("the video's file");
+        assert_eq!(gif.mime.as_deref(), Some("video/mp4"));
+        assert!(gif.gif_loop, "the bridge's mark");
         assert_eq!(end.cut, None, "back to the room's start");
         assert!(pages >= 2, "page by page: {pages}");
         assert_eq!(

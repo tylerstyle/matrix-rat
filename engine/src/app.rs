@@ -7293,8 +7293,6 @@ impl App {
                 // neither closes nor scrolls it.
                 (KeyCode::Char(_), _) if popup.is_unasked() => {}
                 (KeyCode::Char(' ' | 'q'), KeyModifiers::NONE) => self.close_modal(),
-                // Space closes here: with Shift, Ctrl or Alt it is not the key that pages.
-                (KeyCode::Char(' '), _) => {}
                 _ => {
                     popup.lines.key(code, mods);
                 }
