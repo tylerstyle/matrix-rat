@@ -875,12 +875,18 @@ body.mr-kbd-open {
   min-width: 0;
   overflow: hidden;
   padding-inline-start: 12px;
-  -webkit-mask-image: linear-gradient(to right, transparent, #000 12px);
-  mask-image: linear-gradient(to right, transparent, #000 12px);
 }
-.mr-ep-draft-side:dir(rtl) {
-  -webkit-mask-image: linear-gradient(to left, transparent, #000 12px);
-  mask-image: linear-gradient(to left, transparent, #000 12px);
+/* The fade is at the side the text starts from. A browser that cannot ask for that has none: at
+   the wrong side it would cover the mark and the last emoji. */
+@supports selector(:dir(rtl)) {
+  .mr-ep-draft-side {
+    -webkit-mask-image: linear-gradient(to right, transparent, #000 12px);
+    mask-image: linear-gradient(to right, transparent, #000 12px);
+  }
+  .mr-ep-draft-side:dir(rtl) {
+    -webkit-mask-image: linear-gradient(to left, transparent, #000 12px);
+    mask-image: linear-gradient(to left, transparent, #000 12px);
+  }
 }
 #emoji-draft-before {
   flex: none;

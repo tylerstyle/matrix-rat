@@ -3831,6 +3831,19 @@ if (part("emoji-tap")) {
       !!within.line && ends(within) && within.after !== "" && within.before + within.after === tapped.before && within.sides[1].width >= 40 &&
         within.sides[1].right <= within.caret.left + 2 && within.sides[1].left >= within.line.left - 0.5,
       JSON.stringify({ after: within.after.length, sides: within.sides, caret: within.caret, line: within.line }));
+    // The fade is at the start of the text; a browser that cannot be asked which side that is
+    // (:dir) gets none, not one over the mark.
+    const fades = await hebrew.eval(`(() => {
+      const found = [];
+      const look = (rules, asked) => { for (const rule of rules) {
+        if (rule.selectorText?.includes(".mr-ep-draft-side") && rule.style.maskImage) found.push(asked);
+        else if (rule.cssRules) look(rule.cssRules, asked || (rule instanceof CSSSupportsRule && rule.conditionText.includes(":dir(rtl)")));
+      } };
+      for (const sheet of document.styleSheets) look(sheet.cssRules, false);
+      return { found, now: getComputedStyle(document.querySelector(".mr-ep-draft-side")).maskImage };
+    })()`);
+    ok("emoji tap: the fade of the line is at the side the text starts from, and only where the browser can tell",
+      fades.found.length === 2 && fades.found.every((asked) => asked) && fades.now.includes("to left"), JSON.stringify(fades));
   } finally {
     await hebrew.close();
   }
