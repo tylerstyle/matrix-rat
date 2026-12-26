@@ -528,8 +528,9 @@ fn a_stored_draft_waits_for_nothing_else() {
     assert_eq!(run.composer(), format!("{OLD}\n\nquick"));
 }
 
-/// The tick that brings it has the screen drawn: the empty message box, which has it now, and
-/// the room list, which marks the conversation that was left.
+/// When it comes the screen is drawn: the empty message box, which has it now, and the room
+/// list, which marks the conversation that was left. (A tick may draw for other reasons, as
+/// after a room was opened. This one is asked by itself.)
 #[test]
 fn a_stored_draft_that_waited_is_drawn() {
     type Go = fn(&mut Run);
@@ -543,14 +544,13 @@ fn a_stored_draft_that_waited_is_drawn() {
     for (way, go) in ways {
         for told in [false, true] {
             let mut run = Run::new(false);
-            run.app.on_tick();
             run.field("quick");
             if told {
                 run.answer();
             }
             go(&mut run);
             run.app.take_dirty();
-            run.app.on_tick();
+            run.app.hear_late_drafts();
             assert_eq!(run.app.take_dirty(), told, "{way}");
         }
     }
