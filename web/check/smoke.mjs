@@ -17,6 +17,7 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, w
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { deflateSync } from "node:zlib";
+import { LookedFor } from "./looked-for.mjs";
 
 const [pageUrl, debugPort, shotsArg, sessionUrl] = process.argv.slice(2);
 const shots = shotsArg || "";
@@ -50,14 +51,9 @@ globalThis.fetch = (input, init) => {
   if (room !== null) leftRooms.add(room);
   return plainFetch(input, init);
 };
-// What must never appear on the console (`secrets`), nor in an address asked for
-// (`hidden`, secrets other than account/device IDs which Matrix API paths name).
-const secrets = [];
-const hidden = [];
-const secret = (...values) => {
-  secrets.push(...values);
-  hidden.push(...values);
-};
+// What must never appear on the console (`noted.named`), nor in an address asked for either
+// (`noted.secret`).
+const noted = new LookedFor();
 
 function ok(step, pass, detail = "") {
   results.push({ step, pass });
@@ -155,7 +151,7 @@ function watch(what) {
   watchdog = setTimeout(() => {
     console.log(`FAIL  ${what} took more than 8 minutes`);
     console.log("console:");
-    for (const line of consoleLines) console.log(`  ${line}`);
+    for (const line of consoleLines) console.log(`  ${noted.masked(line)}`);
     process.exit(1);
   }, 480000);
   watchdog.unref();
@@ -1250,7 +1246,7 @@ if (part("plain")) {
   // The account service gives tokens, and the homeserver is asked whose they are (all
   // faked: nothing leaves the page). `whoami` is its answer, `revokes` the status of each
   // answer to a revocation. What the page asked for, and what its login screen says then.
-  secret("smoke-access-1", "smoke-refresh-1");
+  noted.secret("token", "smoke-access-1", "smoke-refresh-1");
   const comesBack = async (state, login, whoami, revokes, said) => {
     const script = await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: `(() => {
       const origFetch = window.fetch;
@@ -1365,8 +1361,11 @@ if (part("leftovers")) {
   const refusedOauth = "mrw-secret-refused-oauth-19";
   const refusedStore = "mrw-leftover-test";
   const refusedHost = "evil.leftover.invalid";
-  secret(refusedToken, refusedPass, refusedOauth, refusedStore, refusedHost);
-  secrets.push("OLDTESTDEV");
+  noted.secret("token", refusedToken, refusedOauth);
+  noted.secret("passphrase", refusedPass);
+  noted.secret("store", refusedStore);
+  noted.secret("host", refusedHost);
+  noted.named("device", "OLDTESTDEV");
 
   const seededSession = JSON.stringify({
     homeserver: `http://${refusedHost}/`,
@@ -1509,7 +1508,9 @@ if (part("leftovers")) {
   // anew (they would give an old device new keys).
   const goneStore = "mr-aaaaaaaaaaaaaaaaaaaaaaaa";
   const goneToken = "mrw-secret-unlisted-token";
-  secret(goneToken, "unlisted.invalid", "UNLISTEDDEV");
+  noted.secret("token", goneToken);
+  noted.secret("host", "unlisted.invalid");
+  noted.secret("device", "UNLISTEDDEV");
   const goneRecord = JSON.stringify({
     version: 1, homeserver: "http://unlisted.invalid/", store: goneStore, login: { kind: "password" },
     user: "@a:unlisted.invalid", device: "UNLISTEDDEV", tokens: { access: goneToken },
@@ -1548,7 +1549,9 @@ if (part("leftovers")) {
   // otherwise fails here instead of having the stores taken for unreadable ones.
   const versionStore = "mr-cccccccccccccccccccccccc";
   const versionToken = "mrw-secret-version-token";
-  secret(versionToken, "version.invalid", "VERSIONDEV");
+  noted.secret("token", versionToken);
+  noted.secret("host", "version.invalid");
+  noted.secret("device", "VERSIONDEV");
   const versionRecord = JSON.stringify({
     version: 1, homeserver: "http://version.invalid/", store: versionStore, login: { kind: "password" },
     user: "@a:version.invalid", device: "VERSIONDEV", tokens: { access: versionToken },
@@ -1638,7 +1641,7 @@ if (part("leftovers")) {
     ["the media store", "mr-d1d1d1d1d1d1d1d1d1d1d1d1", "media"],
   ]) {
     const token = `mrw-secret-newer-${newerDb}-token`;
-    secret(token);
+    noted.secret("token", token);
     const record = recordOf(store, "newer.invalid", "NEWERDEV", { tokens: { access: token } });
     const bumped = `${store}::${newerDb}`;
     const crypto = `${store}::matrix-sdk-crypto`;
@@ -1681,7 +1684,7 @@ if (part("leftovers")) {
   const lateStore = "mr-1a1a1a1a1a1a1a1a1a1a1a1a";
   const lateCrypto = `${lateStore}::matrix-sdk-crypto`;
   const lateToken = "mrw-secret-late-token";
-  secret(lateToken);
+  noted.secret("token", lateToken);
   const lateRecord = recordOf(lateStore, "late.invalid", "LATEDEV", { tokens: { access: lateToken } });
   const unlisted = await page.cmd("Page.addScriptToEvaluateOnNewDocument", {
     source: "window.__mrDatabases = IDBFactory.prototype.databases; " +
@@ -1760,7 +1763,7 @@ if (part("leftovers")) {
   // and the session are kept as they are, and the start says why (never "gone").
   const keyStore = "mr-3c3c3c3c3c3c3c3c3c3c3c3c";
   const keyToken = "mrw-secret-unread-key-token";
-  secret(keyToken);
+  noted.secret("token", keyToken);
   const keyRecord = recordOf(keyStore, "unread.invalid", "UNREADDEV", { tokens: { access: keyToken } });
   await page.eval(`(async () => {
     localStorage.clear();
@@ -5983,7 +5986,7 @@ if (part("field")) {
     origin: new URL(pageUrl).origin,
     browserContextId: phone.browserContextId,
   });
-  secret("pw-bar-paste-smoke");
+  noted.secret("password", "pw-bar-paste-smoke");
   await phone.eval("navigator.clipboard.writeText('pw-bar-paste-smoke')");
   await phone.pressBar("paste", 27);
   await sleep(150);
@@ -6007,7 +6010,7 @@ if (part("field")) {
   ok("Login screen (phone): tapping \"Paste text\" fills Password and keeps #field-secret focused",
     !!loginPasteBtn && loginPasteActive === "field-secret" && loginPasteVal === "pw-bar-paste-smoke",
     `found=${!!loginPasteBtn}, active=${loginPasteActive}, matched=${loginPasteVal === "pw-bar-paste-smoke"}`);
-  secret("pw-smoke-field-test");
+  noted.secret("password", "pw-smoke-field-test");
   await phone.cmd("Input.insertText", { text: "pw-smoke-field-test" });
   await sleep(100);
   const passTyped = await phone.fieldState();
@@ -7788,7 +7791,7 @@ if (part("doctor")) {
       });
       return { ok: res.ok, status: res.status, json: await res.json().catch(() => null) };
     };
-    secret("bobpass");
+    noted.secret("password", "bobpass");
     const bob = (await cs("POST", "/_matrix/client/v3/login", null, {
       type: "m.login.password",
       identifier: { type: "m.id.user", user: "bob" },
@@ -7796,8 +7799,8 @@ if (part("doctor")) {
       initial_device_display_name: "smoke doctor setup",
     })).json;
     const bobToken = bob?.access_token ?? "";
-    if (bobToken) secret(bobToken);
-    if (bob?.device_id) secrets.push(bob.device_id);
+    if (bobToken) noted.secret("token", bobToken);
+    if (bob?.device_id) noted.named("device", bob.device_id);
     let roomId = null;
     let doctorToken = "";
     try {
@@ -7845,8 +7848,7 @@ if (part("doctor")) {
           (await afterLogin(live, "bob"));
         const doctorRec = (await live.eval(`(() => { try { return JSON.parse(localStorage.getItem('mr.session')); } catch (e) { return null; } })()`));
         if (doctorRec) {
-          secret(doctorRec.store, doctorRec.tokens?.access, doctorRec.tokens?.refresh);
-          secrets.push(doctorRec.user, doctorRec.device);
+          noted.kept(doctorRec);
           doctorToken = doctorRec.tokens?.access ?? "";
         }
         await live.key("k", "KeyK", 75, 2);
@@ -8184,7 +8186,7 @@ if (sessionUrl && part("session")) {
   await page.type("alice");
   await page.key("Tab", "Tab", 9);
   await page.type("alicepass");
-  secret("alicepass");
+  noted.secret("password", "alicepass");
   await page.key("Enter", "Enter", 13);
   // The status line's "synced" and the account's rooms in the list (the test account has
   // some; before the first sync the app shows an empty list).
@@ -8210,10 +8212,9 @@ if (sessionUrl && part("session")) {
   const { r: record, p: passphrase } = await page.eval(read);
   const names = await page.eval(dbs);
   if (record) {
-    secret(record.store, record.tokens?.access, record.tokens?.refresh);
-    secrets.push(record.user, record.device);
+    noted.kept(record);
   }
-  if (passphrase) secret(passphrase);
+  if (passphrase) noted.secret("passphrase", passphrase);
   ok("the record: format 1, a password login, its tokens, new stores",
     record?.version === 1 && record?.login?.kind === "password" && !!record?.tokens?.access &&
     /^mr-[0-9a-f]{24}$/.test(record?.store ?? "") && !record?.soft_logout);
@@ -8304,8 +8305,8 @@ if (sessionUrl && part("session")) {
     });
     const bobToken = bobLogin.json?.access_token;
     const bobUserId = bobLogin.json?.user_id;
-    secret("bobpass");
-    if (bobToken) secret(bobToken);
+    noted.secret("password", "bobpass");
+    if (bobToken) noted.secret("token", bobToken);
     let txn = 1;
     const bobSend = (roomId, body) =>
       hsCall(
@@ -10151,7 +10152,7 @@ if (sessionUrl && part("session")) {
       });
       bobToken = bobLogin.json?.access_token ?? "";
       const bobUserId = bobLogin.json?.user_id ?? "";
-      if (bobToken) secret(bobToken);
+      if (bobToken) noted.secret("token", bobToken);
 
       // The two rooms made below have to be the only ones with mentions, or `@2 in 2 rooms`
       // is reached by one of them and some other room before the second one is there.
@@ -10324,7 +10325,7 @@ if (sessionUrl && part("session")) {
   // Something is being written in the first page when it stops; the stopped page
   // offers to copy it, never showing it.
   const unsentDraft = "unsent-draft-smoke-c36";
-  secret(unsentDraft);
+  noted.secret("text", unsentDraft);
   await page.key("3", "Digit3", 51, 1); // Alt-3 focus composer
   await sleep(100);
   await page.type(unsentDraft);
@@ -10390,7 +10391,7 @@ if (sessionUrl && part("session")) {
       draftByHand.value && draftByHand.selected && draftByHand.label === "Copy unsent draft" && !draftByHand.stored,
     JSON.stringify({ ...draftByHand, value: draftByHand.value }));
   const moved = await second.eval(read);
-  if (moved.r?.tokens) secret(moved.r.tokens.access, moved.r.tokens.refresh);
+  if (moved.r) noted.kept(moved.r);
   ok("the session went over as it was: the same device, stores and passphrase",
     moved.r?.device === record?.device && moved.r?.store === record?.store &&
     moved.p === passphrase && !!moved.r?.tokens?.access && !moved.r?.soft_logout);
@@ -10511,7 +10512,7 @@ if (sessionUrl && part("session")) {
   const back = await page.waitFor(synced, "the sync after logging in again", 60000) &&
     (await afterStart(page, "alice"));
   const renewed = await page.eval(read);
-  if (renewed.r?.tokens) secret(renewed.r.tokens.access, renewed.r.tokens.refresh);
+  if (renewed.r) noted.kept(renewed.r);
   ok("logging in again keeps the device and the stores; the mark goes", back &&
     renewed.r?.device === record?.device && renewed.r?.store === record?.store &&
     !renewed.r?.soft_logout && !!renewed.r?.tokens?.access && renewed.p === passphrase);
@@ -10651,8 +10652,8 @@ if (sessionUrl && part("session")) {
     await page.waitFor(synced, "the synced room list", 60000));
   const last = await page.eval(read);
   const bareStored = await page.eval("localStorage.getItem('mr.homeserver')");
-  if (last.r?.tokens) secret(last.r.tokens.access, last.r.tokens.refresh, last.r.store);
-  if (last.p) secret(last.p);
+  if (last.r) noted.kept(last.r);
+  if (last.p) noted.secret("passphrase", last.p);
   await page.eval(`(() => { const r = JSON.parse(localStorage.getItem('mr.session'));
     window.__token = r.tokens.access; r.soft_logout = true; delete r.tokens;
     localStorage.setItem('mr.session', JSON.stringify(r)); return true; })()`);
@@ -10736,8 +10737,8 @@ if (sessionUrl && part("session")) {
     initial_device_display_name: "step12-smoke-bob",
   });
   const bobToken = bobLogin.data?.access_token ?? "";
-  if (bobToken) secret(bobToken);
-  if (bobLogin.data?.device_id) secrets.push(bobLogin.data.device_id);
+  if (bobToken) noted.secret("token", bobToken);
+  if (bobLogin.data?.device_id) noted.named("device", bobLogin.data.device_id);
   let step12Room = null;
   let step12AliceToken = "";
   try {
@@ -10749,8 +10750,8 @@ if (sessionUrl && part("session")) {
         initial_device_display_name: "step12-smoke-alice-seed",
       });
       const alicePreToken = alicePre.data?.access_token ?? "";
-      if (alicePreToken) secret(alicePreToken);
-      if (alicePre.data?.device_id) secrets.push(alicePre.data.device_id);
+      if (alicePreToken) noted.secret("token", alicePreToken);
+      if (alicePre.data?.device_id) noted.named("device", alicePre.data.device_id);
       const created = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
         name: "Step 12 Check",
         preset: "public_chat",
@@ -10797,8 +10798,7 @@ if (sessionUrl && part("session")) {
     const s12Rec = (await page.eval(read)).r;
     if (s12Rec) {
       step12AliceToken = s12Rec.tokens?.access ?? "";
-      secret(s12Rec.store, s12Rec.tokens?.access, s12Rec.tokens?.refresh);
-      secrets.push(s12Rec.user, s12Rec.device);
+      noted.kept(s12Rec);
     }
 
     // Filter the live room list via Ctrl-K (alice may hold many pending invites above Rooms)
@@ -11525,7 +11525,7 @@ if (sessionUrl && part("session")) {
           await recPhone.screenshot("6g-phone-recovery-keybar.png");
         }
         const sampleKey = "EsTx 1234 ABCD EFGH";
-        secret(sampleKey);
+        noted.recoveryKey(sampleKey);
         let pastedVal = "";
         let gridHasKey = false;
         if (openedRecovery && recKb.keys?.paste) {
@@ -11549,7 +11549,7 @@ if (sessionUrl && part("session")) {
         // navigator.clipboard.readText() inside the tap's user activation, fills the field,
         // and keeps #field-secret focused (A3).
         const sampleKey2 = "EsTx 5678 WXYZ";
-        secret(sampleKey2);
+        noted.recoveryKey(sampleKey2);
         let pasteBtnFound = false;
         let pasteBtnActive = false;
         let pasteBtnVal = "";
@@ -11708,7 +11708,7 @@ if (oauthHomeserver && part("oauth")) {
     if (!form) await sleep(100);
   }
   ok("oauth: MAS asks for the account", form);
-  secret("oauthpass");
+  noted.secret("password", "oauthpass");
   await page.eval(`(() => {
     const set = (name, value) => { const el = document.querySelector('input[name=' + name + ']');
       el.value = value; el.dispatchEvent(new Event('input', { bubbles: true })); };
@@ -11735,8 +11735,7 @@ if (oauthHomeserver && part("oauth")) {
     return r; })()`;
   const record = await page.eval(read);
   if (record) {
-    secret(record.store, record.tokens?.access, record.tokens?.refresh);
-    secrets.push(record.user, record.device);
+    noted.kept(record);
   }
   ok("oauth: the record says an OAuth login, the issuer, a client id, both tokens",
     record?.login?.kind === "oauth" && record?.login?.issuer?.startsWith(issuer) &&
@@ -11761,7 +11760,7 @@ if (oauthHomeserver && part("oauth")) {
   // Logout: the palette's Log out, confirmed (as part 5). Then both tokens are dead at the
   // servers: Synapse refuses the access token, MAS the refresh token.
   const tokens = (await page.eval(read))?.tokens ?? record?.tokens ?? {};
-  secret(tokens.access, tokens.refresh);
+  noted.secret("token", tokens.access, tokens.refresh);
   await page.eval("window.__beforeLogout = 1");
   await page.key("p", "KeyP", 80, 2);
   await page.waitText("Command palette");
@@ -11844,8 +11843,12 @@ if (sessionUrl && part("leftovers-live")) {
   const oldStore = "mrw-0a1b2c3d4e5f";
   const oldPass = "deadbeef".repeat(8);
   const oldOauth = "mrw-live-oauth-secret-19";
-  if (oldToken) secret(oldToken, oldStore, oldPass, oldOauth);
-  if (oldDevice) secrets.push(oldDevice);
+  if (oldToken) {
+    noted.secret("token", oldToken, oldOauth);
+    noted.secret("store", oldStore);
+    noted.secret("passphrase", oldPass);
+  }
+  if (oldDevice) noted.named("device", oldDevice);
 
   const beforeWhoami = oldToken
     ? await fetch(`${homeserver}/_matrix/client/v3/account/whoami`, {
@@ -11939,8 +11942,8 @@ if (sessionUrl && part("old-logins")) {
   const user = `ol_${runTag}`;
   const password = `ol_${runTag}_pw9`;
   const roomName = `Old logins ${Date.now() % 100000}`;
-  secret(password);
-  secrets.push(user);
+  noted.secret("password", password);
+  noted.named("user", user);
   const api = async (method, path, token, body) => {
     const res = await fetch(`${homeserver}/_matrix/client/v3/${path}`, {
       method,
@@ -12035,9 +12038,8 @@ if (sessionUrl && part("old-logins")) {
       (await afterLogin(page, user));
     const record = await page.eval("JSON.parse(localStorage.getItem('mr.session'))");
     if (record) {
-      secret(record.store, record.tokens?.access, record.tokens?.refresh,
-        await page.eval("localStorage.getItem('mr.passphrase')"));
-      secrets.push(record.user, record.device);
+      noted.kept(record);
+      noted.secret("passphrase", await page.eval("localStorage.getItem('mr.passphrase')"));
       logins.push({ store: record.store, token: record.tokens?.access ?? "" });
     }
     return synced && !!record;
@@ -12101,12 +12103,11 @@ if (sessionUrl && part("old-logins")) {
     const auth = (await api("POST", "login", null, { type: "m.login.password",
       identifier: { type: "m.id.user", user }, password, initial_device_display_name: "smoke old-logins setup" })).json;
     setup = auth?.access_token ?? null;
-    if (setup) secret(setup);
-    secrets.push(auth?.device_id, auth?.user_id);
+    noted.answered(auth);
     if (setup) {
       roomId = (await api("POST", "createRoom", setup, { name: roomName, preset: "private_chat",
         initial_state: [{ type: "m.room.encryption", state_key: "", content: { algorithm: "m.megolm.v1.aes-sha2" } }] })).json?.room_id ?? "";
-      secrets.push(roomId);
+      noted.named("room", roomId);
     }
 
     // Three logins. The dates come with the setting aside, and nothing goes yet.
@@ -12133,7 +12134,7 @@ if (sessionUrl && part("old-logins")) {
 
     const first = `the first secret of the third login ${Date.now()}`;
     const second = `and its second ${Date.now()}`;
-    secret(first, second);
+    noted.secret("text", first, second);
     const wrote = (await openRoom()) && (await say(first, 1));
 
     // More than 30 days later: the older one's entries go once the session has synced, its
@@ -12296,15 +12297,14 @@ if (sessionUrl && part("avatars")) {
     return { ok: res.ok, status: res.status, json };
   };
   const csLogin = async (user, password) => {
-    secret(password);
+    noted.secret("password", password);
     const r = await cs("POST", "/_matrix/client/v3/login", null, {
       type: "m.login.password",
       identifier: { type: "m.id.user", user },
       password,
       initial_device_display_name: "smoke avatars setup",
     });
-    if (r.json?.access_token) secret(r.json.access_token);
-    if (r.json?.device_id) secrets.push(r.json.device_id);
+    noted.answered(r.json);
     return r.json;
   };
   const csUpload = async (token, name, bytes) => {
@@ -12370,8 +12370,8 @@ if (sessionUrl && part("avatars")) {
     const bobToken = bobAuth?.access_token;
     const aliceId = aliceAuth?.user_id;
     const bobId = bobAuth?.user_id;
-    if (aliceId) secrets.push(aliceId);
-    if (bobId) secrets.push(bobId);
+    if (aliceId) noted.named("user", aliceId);
+    if (bobId) noted.named("user", bobId);
 
     prevAliceAvatar = (await cs("GET", `/_matrix/client/v3/profile/${encodeURIComponent(aliceId)}/avatar_url`, aliceToken)).json?.avatar_url ?? null;
     prevBobAvatar = (await cs("GET", `/_matrix/client/v3/profile/${encodeURIComponent(bobId)}/avatar_url`, bobToken)).json?.avatar_url ?? null;
@@ -12504,10 +12504,9 @@ if (sessionUrl && part("avatars")) {
       return { r, p: localStorage.getItem('mr.passphrase') };
     })()`);
     if (avSess?.r) {
-      secret(avSess.r.store, avSess.r.tokens?.access, avSess.r.tokens?.refresh);
-      secrets.push(avSess.r.user, avSess.r.device);
+      noted.kept(avSess.r);
     }
-    if (avSess?.p) secret(avSess.p);
+    if (avSess?.p) noted.secret("passphrase", avSess.p);
 
     // Scroll the sidebar to People + Avatar Room (at top on a clean homeserver; scrolling
     // past pending Invites if any exist on a shared homeserver).
@@ -13944,15 +13943,14 @@ if (sessionUrl && part("decode")) {
     return { ok: res.ok, status: res.status, json };
   };
   const csLogin = async (user, password) => {
-    secret(password);
+    noted.secret("password", password);
     const r = await cs("POST", "/_matrix/client/v3/login", null, {
       type: "m.login.password",
       identifier: { type: "m.id.user", user },
       password,
       initial_device_display_name: "smoke decode setup",
     });
-    if (r.json?.access_token) secret(r.json.access_token);
-    if (r.json?.device_id) secrets.push(r.json.device_id);
+    noted.answered(r.json);
     return r.json;
   };
   const csUploadEncrypted = async (token, name, plain) => {
@@ -14049,7 +14047,7 @@ if (sessionUrl && part("decode")) {
     bobAuth = await csLogin("bob", "bobpass");
     const bobToken = bobAuth?.access_token;
     const bobId = bobAuth?.user_id;
-    if (bobId) secrets.push(bobId);
+    if (bobId) noted.named("user", bobId);
 
     // Room 1: Valid PNG (plain), WebP (encrypted), GIF (encrypted).
     const rValid = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
@@ -14243,10 +14241,9 @@ if (sessionUrl && part("decode")) {
       return { r, p: localStorage.getItem('mr.passphrase') };
     })()`);
     if (decSess?.r) {
-      secret(decSess.r.store, decSess.r.tokens?.access, decSess.r.tokens?.refresh);
-      secrets.push(decSess.r.user, decSess.r.device);
+      noted.kept(decSess.r);
     }
-    if (decSess?.p) secret(decSess.p);
+    if (decSess?.p) noted.secret("passphrase", decSess.p);
 
     const openRoomByQuickJump = async (roomName, filterToken) => {
       const currentTop = (await decPage.text()).split("\n")[0] || "";
@@ -15275,7 +15272,7 @@ if (sessionUrl && part("playback")) {
   const playPage = await Page.open("playback", null, 1280, 800, "dark");
   try {
     await playPage.cmd("Page.addScriptToEvaluateOnNewDocument", { source: AUDIO_WATCH });
-    secret("bobpass");
+    noted.secret("password", "bobpass");
     bobAuth = (await cs("POST", "/_matrix/client/v3/login", null, {
       type: "m.login.password",
       identifier: { type: "m.id.user", user: "bob" },
@@ -15283,16 +15280,14 @@ if (sessionUrl && part("playback")) {
       initial_device_display_name: "smoke playback setup",
     })).json;
     const bobToken = bobAuth?.access_token;
-    if (bobToken) secret(bobToken);
-    if (bobAuth?.device_id) secrets.push(bobAuth.device_id);
-    if (bobAuth?.user_id) secrets.push(bobAuth.user_id);
+    noted.answered(bobAuth);
     const opus = makeOpus(12);
     const created = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
       name: "Playback Room",
       preset: "private_chat",
     });
     roomId = created.json?.room_id;
-    if (roomId) secrets.push(roomId);
+    if (roomId) noted.named("room", roomId);
     // The voice message, encrypted as a file (AES-256-CTR), as Element sends one.
     const keyBytes = randomBytes(32);
     const ivBytes = Buffer.concat([randomBytes(8), Buffer.alloc(8)]);
@@ -15302,8 +15297,8 @@ if (sessionUrl && part("playback")) {
       "application/octet-stream");
     const mxc = upload.json?.content_uri;
     // The media ID is in the address the page downloads it from: kept off the console only.
-    if (mxc) secrets.push(mxc.replace(/^mxc:\/\/[^/]+\//, ""));
-    secret(b64url(keyBytes));
+    if (mxc) noted.named("medium", mxc.replace(/^mxc:\/\/[^/]+\//, ""));
+    noted.secret("key", b64url(keyBytes));
     const sent = roomId && mxc ? await cs("PUT",
       `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/send/m.room.message/play-voice`, bobToken, {
         msgtype: "m.audio",
@@ -15362,10 +15357,9 @@ if (sessionUrl && part("playback")) {
       return { r, p: localStorage.getItem('mr.passphrase') };
     })()`);
     if (sess?.r) {
-      secret(sess.r.store, sess.r.tokens?.access, sess.r.tokens?.refresh);
-      secrets.push(sess.r.user, sess.r.device);
+      noted.kept(sess.r);
     }
-    if (sess?.p) secret(sess.p);
+    if (sess?.p) noted.secret("passphrase", sess.p);
     const opened = synced && (await openRoom());
     const idleRow = await voiceRow(playPage);
     const idleBar = await statusLine(playPage);
@@ -15764,7 +15758,7 @@ if (sessionUrl && part("video-poster")) {
       `${webmBytes.length} B`);
 
     await videoPage.cmd("Page.addScriptToEvaluateOnNewDocument", { source: VIDEO_WATCH });
-    secret("bobpass");
+    noted.secret("password", "bobpass");
     bobAuth = (await cs("POST", "/_matrix/client/v3/login", null, {
       type: "m.login.password",
       identifier: { type: "m.id.user", user: "bob" },
@@ -15772,15 +15766,13 @@ if (sessionUrl && part("video-poster")) {
       initial_device_display_name: "smoke video-poster setup",
     })).json;
     const bobToken = bobAuth?.access_token;
-    if (bobToken) secret(bobToken);
-    if (bobAuth?.device_id) secrets.push(bobAuth.device_id);
-    if (bobAuth?.user_id) secrets.push(bobAuth.user_id);
+    noted.answered(bobAuth);
     const created = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
       name: "Video Poster Room",
       preset: "private_chat",
     });
     roomId = created.json?.room_id;
-    if (roomId) secrets.push(roomId);
+    if (roomId) noted.named("room", roomId);
 
     await videoPage.navigate(sessionUrl);
     await videoPage.waitText("Log in to Matrix", 60000);
@@ -15803,10 +15795,9 @@ if (sessionUrl && part("video-poster")) {
       return { r, p: localStorage.getItem('mr.passphrase') };
     })()`);
     if (sess?.r) {
-      secret(sess.r.store, sess.r.tokens?.access, sess.r.tokens?.refresh);
-      secrets.push(sess.r.user, sess.r.device);
+      noted.kept(sess.r);
     }
-    if (sess?.p) secret(sess.p);
+    if (sess?.p) noted.secret("passphrase", sess.p);
 
     await videoPage.key("k", "KeyK", 75, 2);
     await videoPage.type("video poster");
@@ -15875,7 +15866,7 @@ if (sessionUrl && part("video-poster")) {
     if (thumbUrl.startsWith("mxc://") && bobToken) {
       const mxcParts = thumbUrl.slice("mxc://".length).split("/");
       if (mxcParts.length === 2) {
-        secrets.push(mxcParts[1]);
+        noted.named("medium", mxcParts[1]);
         const dl = await fetch(
           `${homeserver}/_matrix/client/v1/media/download/${encodeURIComponent(mxcParts[0])}/${encodeURIComponent(mxcParts[1])}`,
           { headers: { Authorization: `Bearer ${bobToken}` } },
@@ -15989,7 +15980,7 @@ if (sessionUrl && part("video-poster")) {
     if (phThumbUrl.startsWith("mxc://") && bobToken) {
       const mxcParts = phThumbUrl.slice("mxc://".length).split("/");
       if (mxcParts.length === 2) {
-        secrets.push(mxcParts[1]);
+        noted.named("medium", mxcParts[1]);
         const dl = await fetch(
           `${homeserver}/_matrix/client/v1/media/download/${encodeURIComponent(mxcParts[0])}/${encodeURIComponent(mxcParts[1])}`,
           { headers: { Authorization: `Bearer ${bobToken}` } },
@@ -16284,7 +16275,7 @@ if (sessionUrl && part("send-memory")) {
       writeFileSync(join(dir, name), randomBytes(size));
     }
     await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: SEND_HOOK });
-    secret("bobpass");
+    noted.secret("password", "bobpass");
     bobAuth = (await cs("POST", "/_matrix/client/v3/login", null, {
       type: "m.login.password",
       identifier: { type: "m.id.user", user: "bob" },
@@ -16292,9 +16283,7 @@ if (sessionUrl && part("send-memory")) {
       initial_device_display_name: "smoke send-memory setup",
     })).json;
     const bobToken = bobAuth?.access_token;
-    if (bobToken) secret(bobToken);
-    if (bobAuth?.device_id) secrets.push(bobAuth.device_id);
-    if (bobAuth?.user_id) secrets.push(bobAuth.user_id);
+    noted.answered(bobAuth);
     roomId = (await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
       name: "Send Memory Room",
       preset: "private_chat",
@@ -16304,7 +16293,7 @@ if (sessionUrl && part("send-memory")) {
         content: { algorithm: "m.megolm.v1.aes-sha2" },
       }],
     })).json?.room_id;
-    if (roomId) secrets.push(roomId);
+    if (roomId) noted.named("room", roomId);
 
     const login = async () => {
       await page.waitText("Log in to Matrix", 60000);
@@ -16342,10 +16331,9 @@ if (sessionUrl && part("send-memory")) {
       return { r, p: localStorage.getItem('mr.passphrase') };
     })()`);
     if (sess?.r) {
-      secret(sess.r.store, sess.r.tokens?.access, sess.r.tokens?.refresh);
-      secrets.push(sess.r.user, sess.r.device);
+      noted.kept(sess.r);
     }
-    if (sess?.p) secret(sess.p);
+    if (sess?.p) noted.secret("passphrase", sess.p);
     await page.cmd("DOM.enable");
     await page.cmd("Page.setInterceptFileChooserDialog", { enabled: true });
 
@@ -16709,7 +16697,7 @@ if (sessionUrl && part("big-upload")) {
   const SIZE = Math.round(Number(process.env.SMOKE_BIG_MB || 30) * 1e6);
   const NAME = "big-upload.bin";
   // The file's name is the user's: it must reach no console line.
-  secrets.push(NAME);
+  noted.named("name", NAME);
   const dir = mkdtempSync(join(tmpdir(), "mr-big-upload-"));
   const original = randomBytes(SIZE);
   writeFileSync(join(dir, NAME), original);
@@ -16723,16 +16711,14 @@ if (sessionUrl && part("big-upload")) {
   try {
     // The room: encrypted, bob's, alice in it. The setup devices log out at the end.
     const setup = async (user, password) => {
-      secret(password);
+      noted.secret("password", password);
       const auth = (await cs("POST", "/_matrix/client/v3/login", null, {
         type: "m.login.password",
         identifier: { type: "m.id.user", user },
         password,
         initial_device_display_name: "smoke big-upload setup",
       })).json;
-      if (auth?.access_token) secret(auth.access_token);
-      if (auth?.device_id) secrets.push(auth.device_id);
-      if (auth?.user_id) secrets.push(auth.user_id);
+      noted.answered(auth);
       return auth;
     };
     bobAuth = await setup("bob", "bobpass");
@@ -16747,7 +16733,7 @@ if (sessionUrl && part("big-upload")) {
         content: { algorithm: "m.megolm.v1.aes-sha2" },
       }],
     })).json?.room_id;
-    if (roomId) secrets.push(roomId);
+    if (roomId) noted.named("room", roomId);
     const joined = !!roomId &&
       (await cs("POST", `/_matrix/client/v3/join/${encodeURIComponent(roomId)}`, aliceAuth?.access_token, {})).ok;
 
@@ -16771,10 +16757,9 @@ if (sessionUrl && part("big-upload")) {
         return { r, p: localStorage.getItem('mr.passphrase') };
       })()`);
       if (kept?.r) {
-        secret(kept.r.store, kept.r.tokens?.access, kept.r.tokens?.refresh);
-        secrets.push(kept.r.user, kept.r.device);
+        noted.kept(kept.r);
       }
-      if (kept?.p) secret(kept.p);
+      if (kept?.p) noted.secret("passphrase", kept.p);
       await page.key("k", "KeyK", 75, 2);
       await page.type("big upload");
       await page.waitFor(
@@ -17042,7 +17027,7 @@ if (sessionUrl && part("download-memory")) {
     big: "dm-big.bin", plain: "dm-plain.bin", wrong: "dm-wrong.bin", page: "dm-page.html",
     clip: "dm-clip.webm", wrongClip: "dm-wrong.webm", slow: "dm-slow.webm", dressed: "dm-dressed.webm",
   };
-  secrets.push(...Object.values(names), "Download Memory Room");
+  noted.named("name", ...Object.values(names), "Download Memory Room");
 
   let bobToken = null;
   let roomId = null;
@@ -17081,7 +17066,7 @@ if (sessionUrl && part("download-memory")) {
     voidHead.writeUIntBE(padding.length, 3, 6);
     const clip = Buffer.concat([Buffer.from(clipB64 || "", "base64"), voidHead, padding]);
 
-    secret("bobpass");
+    noted.secret("password", "bobpass");
     const auth = (await cs("POST", "/_matrix/client/v3/login", null, {
       type: "m.login.password",
       identifier: { type: "m.id.user", user: "bob" },
@@ -17089,14 +17074,14 @@ if (sessionUrl && part("download-memory")) {
       initial_device_display_name: "smoke download-memory setup",
     })).json;
     bobToken = auth?.access_token ?? null;
-    if (bobToken) secret(bobToken);
-    if (auth?.device_id) secrets.push(auth.device_id);
-    if (auth?.user_id) secrets.push(auth.user_id);
+    if (bobToken) noted.secret("token", bobToken);
+    if (auth?.device_id) noted.named("device", auth.device_id);
+    if (auth?.user_id) noted.named("user", auth.user_id);
     roomId = (await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
       name: "Download Memory Room",
       preset: "private_chat",
     })).json?.room_id ?? null;
-    if (roomId) secrets.push(roomId);
+    if (roomId) noted.named("room", roomId);
     // `spoil`: one bit of what the server has is not what the check sum is over.
     const post = async (name, bytes, { mime, encrypted = true, spoil = false }) => {
       let file = null;
@@ -17106,7 +17091,7 @@ if (sessionUrl && part("download-memory")) {
         const iv = Buffer.concat([randomBytes(8), Buffer.alloc(8)]);
         const cipher = createCipheriv("aes-256-ctr", key, iv);
         body = Buffer.concat([cipher.update(bytes), cipher.final()]);
-        secret(b64url(key));
+        noted.secret("key", b64url(key));
         file = {
           key: { kty: "oct", key_ops: ["encrypt", "decrypt"], alg: "A256CTR", k: b64url(key), ext: true },
           iv: b64std(iv),
@@ -17118,7 +17103,7 @@ if (sessionUrl && part("download-memory")) {
       const url = (await cs("POST", `/_matrix/media/v3/upload?filename=${encodeURIComponent(name)}`,
         bobToken, body, "application/octet-stream")).json?.content_uri;
       if (!url) return false;
-      secrets.push(url.replace(/^mxc:\/\/[^/]+\//, ""));
+      noted.named("medium", url.replace(/^mxc:\/\/[^/]+\//, ""));
       return (await cs("PUT",
         `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/send/m.room.message/${encodeURIComponent(name)}`,
         bobToken, {
@@ -17156,10 +17141,9 @@ if (sessionUrl && part("download-memory")) {
       return { r, p: localStorage.getItem('mr.passphrase') };
     })()`);
     if (kept?.r) {
-      secret(kept.r.store, kept.r.tokens?.access, kept.r.tokens?.refresh);
-      secrets.push(kept.r.user, kept.r.device);
+      noted.kept(kept.r);
     }
-    if (kept?.p) secret(kept.p);
+    if (kept?.p) noted.secret("passphrase", kept.p);
     await page.key("k", "KeyK", 75, 2);
     await page.type("download memory");
     await page.waitFor(
@@ -17443,7 +17427,7 @@ if (sessionUrl && part("picture-metadata")) {
   const PHOTO = "smoke-photo.jpg";
   const HEIC = "smoke-iphone.heic";
   // The files' names are the user's: they must reach no console line.
-  secrets.push(PHOTO, HEIC);
+  noted.named("name", PHOTO, HEIC);
 
   // What a phone writes into a photo, big-endian: camera, rotation (6: seen turned by a
   // quarter), place. And XMP, which names the place again.
@@ -17528,7 +17512,7 @@ if (sessionUrl && part("picture-metadata")) {
   let roomId = null;
   const page = await Page.open("picture-metadata", null, 1280, 800, "dark");
   try {
-    secret("bobpass");
+    noted.secret("password", "bobpass");
     bobAuth = (await cs("POST", "/_matrix/client/v3/login", null, {
       type: "m.login.password",
       identifier: { type: "m.id.user", user: "bob" },
@@ -17536,14 +17520,12 @@ if (sessionUrl && part("picture-metadata")) {
       initial_device_display_name: "smoke picture-metadata setup",
     })).json;
     const bobToken = bobAuth?.access_token;
-    if (bobToken) secret(bobToken);
-    if (bobAuth?.device_id) secrets.push(bobAuth.device_id);
-    if (bobAuth?.user_id) secrets.push(bobAuth.user_id);
+    noted.answered(bobAuth);
     roomId = (await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
       name: "Photo Place Room",
       preset: "private_chat",
     })).json?.room_id;
-    if (roomId) secrets.push(roomId);
+    if (roomId) noted.named("room", roomId);
 
     await page.navigate(sessionUrl);
     await page.waitText("Log in to Matrix", 60000);
@@ -17561,10 +17543,9 @@ if (sessionUrl && part("picture-metadata")) {
       return { r, p: localStorage.getItem('mr.passphrase') };
     })()`);
     if (sess?.r) {
-      secret(sess.r.store, sess.r.tokens?.access, sess.r.tokens?.refresh);
-      secrets.push(sess.r.user, sess.r.device);
+      noted.kept(sess.r);
     }
-    if (sess?.p) secret(sess.p);
+    if (sess?.p) noted.secret("passphrase", sess.p);
     await page.key("k", "KeyK", 75, 2);
     await page.type("photo place");
     await page.waitFor(
@@ -17623,7 +17604,7 @@ if (sessionUrl && part("picture-metadata")) {
     const download = async (uri) => {
       const [server, id] = (uri ?? "").replace("mxc://", "").split("/");
       if (!server || !id) return Buffer.alloc(0);
-      secrets.push(id);
+      noted.named("medium", id);
       const res = await fetch(
         `${homeserver}/_matrix/client/v1/media/download/${encodeURIComponent(server)}/${encodeURIComponent(id)}`,
         { headers: { Authorization: `Bearer ${bobToken}` } },
@@ -18086,7 +18067,8 @@ if (sessionUrl && part("video")) {
     }
 
     // 10e: watch room name and every video fixture file name in the console privacy sweep.
-    secrets.push(
+    noted.named(
+      "name",
       "Video Play Room",
       "demo-clip.webm",
       "bridge-gif.webm",
@@ -18099,7 +18081,7 @@ if (sessionUrl && part("video")) {
       "giant.webm",
     );
 
-    secret("bobpass");
+    noted.secret("password", "bobpass");
     bobAuth = (await cs("POST", "/_matrix/client/v3/login", null, {
       type: "m.login.password",
       identifier: { type: "m.id.user", user: "bob" },
@@ -18107,15 +18089,13 @@ if (sessionUrl && part("video")) {
       initial_device_display_name: "smoke video setup",
     })).json;
     const bobToken = bobAuth?.access_token;
-    if (bobToken) secret(bobToken);
-    if (bobAuth?.device_id) secrets.push(bobAuth.device_id);
-    if (bobAuth?.user_id) secrets.push(bobAuth.user_id);
+    noted.answered(bobAuth);
     const created = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
       name: "Video Play Room",
       preset: "private_chat",
     });
     roomId = created.json?.room_id;
-    if (roomId) secrets.push(roomId);
+    if (roomId) noted.named("room", roomId);
 
     const uploadEncryptedVideo = async (txn, filename, bytes, info) => {
       const keyBytes = randomBytes(32);
@@ -18125,8 +18105,8 @@ if (sessionUrl && part("video")) {
       const up = await cs("POST", `/_matrix/media/v3/upload?filename=${encodeURIComponent(filename)}`,
         bobToken, ciphertext, "application/octet-stream");
       const mxc = up.json?.content_uri;
-      if (mxc) secrets.push(mxc.replace(/^mxc:\/\/[^/]+\//, ""));
-      secret(b64url(keyBytes));
+      if (mxc) noted.named("medium", mxc.replace(/^mxc:\/\/[^/]+\//, ""));
+      noted.secret("key", b64url(keyBytes));
       return cs("PUT",
         `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/send/m.room.message/${txn}`,
         bobToken, {
@@ -18206,10 +18186,9 @@ if (sessionUrl && part("video")) {
         return { r, p: localStorage.getItem('mr.passphrase') };
       })()`);
       if (sess?.r) {
-        secret(sess.r.store, sess.r.tokens?.access, sess.r.tokens?.refresh);
-        secrets.push(sess.r.user, sess.r.device);
+        noted.kept(sess.r);
       }
-      if (sess?.p) secret(sess.p);
+      if (sess?.p) noted.secret("passphrase", sess.p);
       await page.key("k", "KeyK", 75, 2);
       await page.type("video play");
       await page.waitFor(
@@ -18864,15 +18843,15 @@ if (sessionUrl && part("emoji-web")) {
       initial_device_display_name: "smoke emoji-web",
     });
     bobToken = login.json?.access_token ?? null;
-    if (bobToken) secret(bobToken);
-    if (login.json?.user_id) secrets.push(login.json.user_id);
+    if (bobToken) noted.secret("token", bobToken);
+    if (login.json?.user_id) noted.named("user", login.json.user_id);
 
     const created = bobToken ? await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
       name: "Emoji Web Room",
       preset: "private_chat",
     }) : { ok: false };
     roomId = created.json?.room_id ?? null;
-    if (roomId) secrets.push(roomId);
+    if (roomId) noted.named("room", roomId);
 
     // 1x1 solid orange PNG custom emoji (valid magic bytes, tiny static payload).
     const tinyPng = Buffer.from(
@@ -18883,7 +18862,7 @@ if (sessionUrl && part("emoji-web")) {
       "POST", "/_matrix/media/v3/upload?filename=ratblob.png", bobToken, tinyPng, "image/png",
     ) : { ok: false };
     const mxc = up.json?.content_uri ?? null;
-    if (mxc) secrets.push(mxc.replace(/^mxc:\/\/[^/]+\//, ""));
+    if (mxc) noted.named("medium", mxc.replace(/^mxc:\/\/[^/]+\//, ""));
 
     const packRes = mxc ? await cs(
       "PUT",
@@ -18918,7 +18897,7 @@ if (sessionUrl && part("emoji-web")) {
               .then((res) => {
                 const uri = res.json?.content_uri;
                 if (uri) {
-                  secrets.push(uri.replace(/^mxc:\/\/[^/]+\//, ""));
+                  noted.named("medium", uri.replace(/^mxc:\/\/[^/]+\//, ""));
                   bigImages[shortcode] = { url: uri, body };
                   bigUploaded++;
                 }
@@ -19170,7 +19149,7 @@ if (sessionUrl && part("emoji-web")) {
       await pollEval(() => emotePage.eval(`document.getElementById('emoji-said').textContent !== ''`), 5000);
       const written = await line();
       const kept = await emotePage.eval("JSON.parse(localStorage.getItem('mr.session'))?.tokens?.access ?? ''");
-      if (kept) secret(kept);
+      if (kept) noted.secret("token", kept);
       // (Whatever the app asks for just then is refused, with the sync.)
       allowed({ under: "/_matrix/client/", status: 401 });
       const out = kept ? await cs("POST", "/_matrix/client/v3/logout", kept, {}) : { ok: false };
@@ -19412,14 +19391,14 @@ if (sessionUrl && part("voice")) {
     return { found: false, line: "" };
   };
 
-  secrets.push("Voice Record Room");
+  noted.named("name", "Voice Record Room");
   let bobAuth = null;
   let roomId = null;
   const deskPage = await Page.open("voice-desktop", null, 1280, 800, "dark");
   const unsupPage = await Page.open("voice-unsupported", null, 1280, 800, "dark");
   const phonePage = await Page.open("voice-phone", null, 390, 844, "dark");
   try {
-    secret("bobpass");
+    noted.secret("password", "bobpass");
     bobAuth = (await cs("POST", "/_matrix/client/v3/login", null, {
       type: "m.login.password",
       identifier: { type: "m.id.user", user: "bob" },
@@ -19427,15 +19406,13 @@ if (sessionUrl && part("voice")) {
       initial_device_display_name: "smoke voice setup",
     })).json;
     const bobToken = bobAuth?.access_token;
-    if (bobToken) secret(bobToken);
-    if (bobAuth?.device_id) secrets.push(bobAuth.device_id);
-    if (bobAuth?.user_id) secrets.push(bobAuth.user_id);
+    noted.answered(bobAuth);
     const created = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
       name: "Voice Record Room",
       preset: "private_chat",
     });
     roomId = created.json?.room_id;
-    if (roomId) secrets.push(roomId);
+    if (roomId) noted.named("room", roomId);
 
     // 2. Unsupported browser (MediaRecorder removed before load): switch says "not available", stays off, 0 getUserMedia.
     await unsupPage.cmd("Page.addScriptToEvaluateOnNewDocument", { source: VOICE_WATCH });
@@ -19477,10 +19454,9 @@ if (sessionUrl && part("voice")) {
       return { r, p: localStorage.getItem('mr.passphrase') };
     })()`);
     if (sess?.r) {
-      secret(sess.r.store, sess.r.tokens?.access, sess.r.tokens?.refresh);
-      secrets.push(sess.r.user, sess.r.device);
+      noted.kept(sess.r);
     }
-    if (sess?.p) secret(sess.p);
+    if (sess?.p) noted.secret("passphrase", sess.p);
 
     await deskPage.key("k", "KeyK", 75, 2);
     await deskPage.type("voice record");
@@ -19675,7 +19651,7 @@ if (sessionUrl && part("voice")) {
     if (mxc.startsWith("mxc://") && bobToken) {
       const mxcParts = mxc.slice("mxc://".length).split("/");
       if (mxcParts.length === 2) {
-        secrets.push(mxcParts[1]);
+        noted.named("medium", mxcParts[1]);
         const dl = await fetch(
           `${homeserver}/_matrix/client/v1/media/download/${encodeURIComponent(mxcParts[0])}/${encodeURIComponent(mxcParts[1])}`,
           { headers: { Authorization: `Bearer ${bobToken}` } },
@@ -20507,7 +20483,9 @@ if (part("push")) {
   const roomId = "!pushroom-secret:example.org";
   const roomName = "Push Secret Room";
   const senderName = "Push Secret Sender";
-  secret(key, roomId, roomName, senderName);
+  noted.secret("key", key);
+  noted.secret("room", roomId);
+  noted.secret("name", roomName, senderName);
   // The page's notify::room_tag: HMAC-SHA256 over "room", the id and "", each after its
   // length (8 bytes, little-endian); the first 16 bytes in hex.
   const tagOf = (hexKey, room) => {
@@ -20620,7 +20598,7 @@ if (part("push")) {
   // The joiners stay, as in the page's notifications: an emoji of several (ZWJ) and a
   // Persian word (ZWNJ).
   const joined = "Push Secret \u{1f469}\u200d\u{1f4bb} \u0645\u06cc\u200c\u062e\u0648\u0627\u0645";
-  secret(joined);
+  noted.secret("name", joined);
   shown = await push(JSON.stringify({ room_id: roomId, room_name: joined, sender_display_name: joined }));
   ok("the joiners of emoji and scripts stay in the names (ZWJ, ZWNJ)",
     shown.length === 1 && shown[0].title === joined && shown[0].body === `New message from ${joined}`);
@@ -21372,14 +21350,13 @@ if (sessionUrl && part("olm-unwedge")) {
       return { r, p: localStorage.getItem('mr.passphrase') };
     })()`);
     if (kept?.r) {
-      secret(kept.r.store, kept.r.tokens?.access, kept.r.tokens?.refresh);
-      secrets.push(kept.r.user, kept.r.device);
+      noted.kept(kept.r);
     }
-    if (kept?.p) secret(kept.p);
+    if (kept?.p) noted.secret("passphrase", kept.p);
     return kept?.r ?? null;
   };
   const loginPage = async (name, user, password, context = null) => {
-    secret(password);
+    noted.secret("password", password);
     const page = await Page.open(name, null, 1280, 800, "dark", context, true);
     await page.navigate(sessionUrl);
     await page.waitText("Log in to Matrix", 60000);
@@ -21418,8 +21395,7 @@ if (sessionUrl && part("olm-unwedge")) {
     const m = /\b(Es[1-9A-HJ-NP-Za-km-z]{2}(?:\s+[1-9A-HJ-NP-Za-km-z]{4}){11})\b/.exec(flat);
     const key = m ? m[1] : null;
     if (key) {
-      secret(key);
-      for (const g of key.split(/\s+/)) secrets.push(g);
+      noted.recoveryKey(key);
     }
     await sleep(1300);
     const savedBtn = await page.find("I've saved it");
@@ -21529,8 +21505,8 @@ if (sessionUrl && part("olm-unwedge")) {
       );
       for (const ev of res.json?.chunk ?? []) {
         if (ev.type === "m.room.encrypted" && ev.sender === senderUserId && ev.content?.session_id) {
-          secrets.push(ev.content.session_id);
-          if (ev.event_id) secrets.push(ev.event_id);
+          noted.named("session", ev.content.session_id);
+          if (ev.event_id) noted.named("event", ev.event_id);
           return ev.content.session_id;
         }
       }
@@ -21611,8 +21587,8 @@ if (sessionUrl && part("olm-unwedge")) {
   const sUser = `unw_s_${runTag}`;
   const rUser = `unw_r_${runTag}`;
   const testPass = "unwedgepass123";
-  secret(testPass);
-  secrets.push(sUser, rUser);
+  noted.secret("password", testPass);
+  noted.named("user", sUser, rUser);
 
   const R_WARM = "UnwWarm";
   const R_LOST = "UnwLost";
@@ -21634,9 +21610,7 @@ if (sessionUrl && part("olm-unwedge")) {
         password,
         initial_device_display_name: "smoke olm-unwedge setup",
       })).json;
-      if (auth?.access_token) secret(auth.access_token);
-      if (auth?.device_id) secrets.push(auth.device_id);
-      if (auth?.user_id) secrets.push(auth.user_id);
+      noted.answered(auth);
       return auth;
     };
     const sTmp = await registerAndLogin(sUser, testPass);
@@ -21652,7 +21626,7 @@ if (sessionUrl && part("olm-unwedge")) {
           content: { algorithm: "m.megolm.v1.aes-sha2" },
         }],
       })).json?.room_id ?? null;
-      if (rid) secrets.push(rid);
+      if (rid) noted.named("room", rid);
       const joined = !!rid && (await cs("POST", `/_matrix/client/v3/join/${encodeURIComponent(rid)}`, rTmp?.access_token, {})).ok;
       return joined ? rid : null;
     };
@@ -21662,7 +21636,7 @@ if (sessionUrl && part("olm-unwedge")) {
       name: R_AWAY,
       preset: "private_chat",
     })).json?.room_id ?? null;
-    if (awayId) secrets.push(awayId);
+    if (awayId) noted.named("room", awayId);
     if (sTmp?.access_token) await cs("POST", "/_matrix/client/v3/logout", sTmp.access_token, {});
     if (rTmp?.access_token) await cs("POST", "/_matrix/client/v3/logout", rTmp.access_token, {});
 
@@ -21749,7 +21723,7 @@ if (sessionUrl && part("olm-unwedge")) {
     const sSids = (encRes.json?.chunk ?? [])
       .filter((e) => e.type === "m.room.encrypted" && e.sender === s.rec?.user && e.content?.session_id)
       .map((e) => e.content.session_id);
-    for (const sid of sSids) secrets.push(sid);
+    for (const sid of sSids) noted.named("session", sid);
     const sameSession = sSids.length === 2 && sSids[0] === sSids[1];
 
     // Wait up to 12 s for m1's "sender not confirmed" label to clear live.
@@ -22135,7 +22109,7 @@ if (part("crash-note")) {
         browserContextId: live.browserContextId,
       });
       await live.waitText("Log in to Matrix", 60000);
-      secret("bobpass");
+      noted.secret("password", "bobpass");
       await live.clearField();
       await live.type(homeserver);
       await live.key("Tab", "Tab", 9);
@@ -22147,8 +22121,7 @@ if (part("crash-note")) {
         (await afterLogin(live, "bob"));
       const rec = await live.eval(`(() => { try { return JSON.parse(localStorage.getItem('mr.session')); } catch (e) { return null; } })()`);
       if (rec) {
-        secret(rec.store, rec.tokens?.access, rec.tokens?.refresh);
-        secrets.push(rec.user, rec.device);
+        noted.kept(rec);
         sessionToken = rec.tokens?.access ?? "";
       }
 
@@ -22317,7 +22290,9 @@ if (part("crash-note")) {
 
 if (only?.has("crash-note-panic")) {
   watch('the part "crash-note-panic"');
-  secret("CANARY_WASM_PANIC_SECRET", "@alice:secret.org", "/home/alice/private.key");
+  noted.secret("text", "CANARY_WASM_PANIC_SECRET");
+  noted.secret("user", "@alice:secret.org");
+  noted.secret("path", "/home/alice/private.key");
 
   // 1. Real Wasm panic with working localStorage: overlay note === mr.crash_note,
   //    Copy and Clear work after the Wasm trap, focus moves Copy -> Reload, and console
@@ -22861,7 +22836,7 @@ if (only?.has("crash-note-panic")) {
       });
       await panicLive.navigate(liveUrl);
       await panicLive.waitText("Log in to Matrix", 60000);
-      secret("bobpass");
+      noted.secret("password", "bobpass");
       await panicLive.clearField();
       await panicLive.type(homeserver);
       await panicLive.key("Tab", "Tab", 9);
@@ -22873,8 +22848,7 @@ if (only?.has("crash-note-panic")) {
         (await afterLogin(panicLive, "bob"));
       const rec = await panicLive.eval("JSON.parse(localStorage.getItem('mr.session') || 'null')");
       if (rec) {
-        secret(rec.store, rec.tokens?.access, rec.tokens?.refresh);
-        secrets.push(rec.user, rec.device);
+        noted.kept(rec);
         panicToken = rec.tokens?.access ?? "";
       }
       // Wait for an active `/sync` long-poll to be in flight.
@@ -22974,7 +22948,8 @@ if (only?.has("crash-note-panic")) {
 // --- H4: browser-crash-safety (A7-8, A7-9, A1-7, A1-8, A1-9) ---------------------
 
 if (part("browser-crash-safety")) {
-  secret("CANARY_H4_SECRET", "CANARY_H4_OOM", "CANARY_H4_REJ", "@h4secret:evil.invalid");
+  noted.secret("text", "CANARY_H4_SECRET", "CANARY_H4_OOM", "CANARY_H4_REJ");
+  noted.secret("user", "@h4secret:evil.invalid");
 
   // 1. Synthetic WebAssembly.RuntimeError while holding mr.page/mr.worker, canary in
   //    #field-secret, and the app's OWN off-DOM AudioOut element (detached from the DOM so
@@ -23381,7 +23356,7 @@ if (part("browser-crash-safety")) {
     };
     try {
       await live.waitText("Log in to Matrix", 60000);
-      secret("bobpass");
+      noted.secret("password", "bobpass");
       await live.clearField();
       await live.type(homeserver);
       await live.key("Tab", "Tab", 9);
@@ -23398,8 +23373,7 @@ if (part("browser-crash-safety")) {
         return { rec, pass, dbs };
       })()`);
       if (before.rec) {
-        secret(before.rec.store, before.rec.tokens?.access, before.rec.tokens?.refresh);
-        secrets.push(before.rec.user, before.rec.device);
+        noted.kept(before.rec);
         sessionToken = before.rec.tokens?.access ?? "";
       }
       const store = before.rec?.store ?? "";
@@ -24260,7 +24234,8 @@ if (sessionUrl && part("session-end")) {
     });
     await tabA.navigate(sessionUrl);
     await tabA.waitText("Log in to Matrix", 60000);
-    secret("bobpass", "smoke-refresh-one", "smoke-refresh-two");
+    noted.secret("password", "bobpass");
+    noted.secret("token", "smoke-refresh-one", "smoke-refresh-two");
     await tabA.clearField();
     await tabA.type(homeserver);
     await tabA.key("Tab", "Tab", 9);
@@ -24272,14 +24247,13 @@ if (sessionUrl && part("session-end")) {
       (await afterLogin(tabA, "bob"));
     const record = await tabA.eval("JSON.parse(localStorage.getItem('mr.session'))");
     if (record) {
-      secret(record.store, record.tokens?.access);
-      secrets.push(record.user, record.device);
+      noted.kept(record);
       token = record.tokens?.access ?? "";
     }
     const roomName = `End ${Date.now() % 100000}`;
     const marker = `end-known-message-${Date.now()}`;
     const draft = `end-unsent-draft-${Date.now()}`;
-    secret(marker, draft);
+    noted.secret("text", marker, draft);
     const api = (method, path, body, as = token) => fetch(`${homeserver}/_matrix/client/v3/${path}`, {
       method,
       headers: { Authorization: `Bearer ${as}`, "Content-Type": "application/json" },
@@ -24505,8 +24479,7 @@ if (sessionUrl && part("session-end")) {
     const later = await tabC.eval("JSON.parse(localStorage.getItem('mr.session'))");
     if (later) {
       laterToken = later.tokens?.access ?? "";
-      secret(later.store, laterToken);
-      secrets.push(later.device);
+      noted.kept(later);
     }
     const roomThere = await openRoom(tabC, roomName, marker);
     await tabC.key("3", "Digit3", 51, 1);
@@ -24690,7 +24663,7 @@ if (sessionUrl && part("session-end")) {
       }).then((res) => res.json()).catch(() => null);
       for (const old of [token, laterToken, login?.access_token]) {
         if (!old) continue;
-        secret(old);
+        noted.secret("token", old);
         const post = (path) => fetch(`${homeserver}/_matrix/client/v3/${path}`, {
           method: "POST",
           headers: { Authorization: `Bearer ${old}`, "Content-Type": "application/json" },
@@ -24732,7 +24705,7 @@ async function useUpSpareKeys(by, record) {
 
 // A new account on the test server for one part, with a login of the check's own.
 async function newAccount(user, password) {
-  secret(password);
+  noted.secret("password", password);
   const body = { username: user, password, inhibit_login: true };
   let made = await askServer("", "POST", "register", body);
   if (made.status === 401 && made.json?.session) {
@@ -24742,8 +24715,7 @@ async function newAccount(user, password) {
   }
   const { json } = await askServer("", "POST", "login", { type: "m.login.password",
     identifier: { type: "m.id.user", user }, password, initial_device_display_name: "smoke wake" });
-  secret(json?.access_token);
-  secrets.push(json?.user_id, json?.device_id);
+  noted.answered(json);
   return { token: json?.access_token ?? "", id: json?.user_id ?? "" };
 }
 // Logs in on a page's login screen: whether it synced and its screen is free, and what the
@@ -24760,8 +24732,7 @@ async function logInOn(page, user, password) {
   const loggedIn = (await page.waitFor((t) => isSyncedScreen(t), `the login on ${page.name}`, 60000)) &&
     (await afterLogin(page, user));
   const record = await page.eval("JSON.parse(localStorage.getItem('mr.session'))");
-  secret(record.store, record.tokens.access, record.tokens.refresh);
-  secrets.push(record.user, record.device);
+  noted.kept(record);
   return { loggedIn, record };
 }
 
@@ -24921,7 +24892,7 @@ if (sessionUrl && part("wake")) {
   const own = await newAccount(user, password);
   const sender = await newAccount(`wake_by_${run}`, password);
   const room = (await askServer(sender.token, "POST", "createRoom", { name: "Wake", preset: "private_chat", invite: [own.id] })).json?.room_id ?? "";
-  secrets.push(room);
+  noted.named("room", room);
   await askServer(own.token, "POST", `join/${encodeURIComponent(room)}`, {});
   const tab = await Page.open("wake", null);
   const dir = mkdtempSync(join(tmpdir(), "mr-wake-"));
@@ -25101,8 +25072,7 @@ if (sessionUrl && part("wake")) {
       const flat = (await tab.text()).replace(/[│╭╮╰╯─]/g, " ").replace(/\s+/g, " ");
       const key = /\b(Es[1-9A-HJ-NP-Za-km-z]{2}(?:\s+[1-9A-HJ-NP-Za-km-z]{4}){11})\b/.exec(flat)?.[1] ?? "";
       if (key) {
-        secret(key);
-        secrets.push(...key.split(/\s+/));
+        noted.recoveryKey(key);
       }
       return flat.includes(title) && !!key;
     };
@@ -25203,10 +25173,10 @@ if (sessionUrl && raceRuns.length > 0) {
   const loginOf = async (user) => {
     const answer = await call("", "POST", "login", { type: "m.login.password",
       identifier: { type: "m.id.user", user }, password: `${user}pass`, initial_device_display_name: "smoke store-race" });
-    secret(answer?.access_token);
+    noted.secret("token", answer?.access_token);
     return answer?.access_token ?? "";
   };
-  secret("bobpass", "alicepass");
+  noted.secret("password", "bobpass", "alicepass");
   const alice = await loginOf("alice");
   const tabA = await Page.open("race-a", null, 1280, 800);
   const context = tabA.browserContextId;
@@ -25230,7 +25200,7 @@ if (sessionUrl && raceRuns.length > 0) {
     const { loggedIn, record } = await logInOn(tabA, "bob", "bobpass");
     bob = record.tokens.access;
     room = (await call(bob, "POST", "createRoom", { name: "Race", preset: "private_chat" }))?.room_id ?? "";
-    secrets.push(room);
+    noted.named("room", room);
     // A page of the origin that runs nothing of the app's.
     reader = await Page.open("race-reader", new URL("manifest.webmanifest", sessionUrl).href, 1280, 800, "dark", context, false);
     await useUpSpareKeys(alice, record);
@@ -25336,7 +25306,7 @@ if (sessionUrl && wakeRuns.some((names) => names.length > 0)) {
   const TRIES = 20;
   const run = Math.random().toString(36).slice(2, 8);
   const password = `wake-${run}-pass`;
-  secret(password);
+  noted.secret("password", password);
   const GATE = (endSyncs) => `(() => {
     const st = window.__gate = { shut: false, froze: 0, woke: 0, settled: 0, begun: [], open: [],
       syncsOpen: 0, syncsEnded: 0, endedLate: 0, ranFrozen: 0, answersLate: 0, spans: [], armed: null, last: 0 };
@@ -25497,7 +25467,7 @@ if (sessionUrl && wakeRuns.some((names) => names.length > 0)) {
     const user = `wake_${label.replaceAll("-", "_")}_${run}`;
     const own = await newAccount(user, password);
     const room = (await askServer(sender.token, "POST", "createRoom", { name: "Wake", preset: "private_chat", invite: [own.id] })).json?.room_id ?? "";
-    secrets.push(room);
+    noted.named("room", room);
     await askServer(own.token, "POST", `join/${encodeURIComponent(room)}`, {});
     const page = await Page.open(`wake-${label}`, null, 1280, 800);
     let spacer = null;
@@ -25672,7 +25642,7 @@ if (sessionUrl && againRuns.length > 0) {
   const friendOwn = await newAccount(friendName, password);
   const room = (await askServer(friendOwn.token, "POST", "createRoom", { name: "Again", preset: "private_chat", invite: [own.id],
     initial_state: [{ type: "m.room.encryption", state_key: "", content: { algorithm: "m.megolm.v1.aes-sha2", rotation_period_msgs: 1 } }] })).json?.room_id ?? "";
-  secrets.push(room);
+  noted.named("room", room);
   await askServer(own.token, "POST", `join/${encodeURIComponent(room)}`, {});
   const page = await Page.open("again", null);
   const friend = await Page.open("again-friend", null);
@@ -25870,7 +25840,7 @@ if (sessionUrl && againRuns.length > 0) {
       const login = { type: "m.login.password", identifier: { type: "m.id.user", user: name }, password };
       const { json } = await askServer("", "POST", "login", login).catch(() => ({ json: null }));
       if (!json?.access_token) continue;
-      secret(json.access_token);
+      noted.secret("token", json.access_token);
       await askServer(json.access_token, "POST", `rooms/${encodeURIComponent(room)}/leave`, {}).catch(() => {});
       await askServer(json.access_token, "POST", "logout/all", {}).catch(() => {});
     }
@@ -25889,8 +25859,9 @@ if (sessionUrl && part("phone-live")) {
   const cUser = `ph_c_${runTag}`;
   const phPass = `ph_${runTag}_pw9`;
   const phAliasLocal = `ph-al-${runTag}`;
-  secret(phPass);
-  secrets.push(aUser, bUser, cUser, phAliasLocal);
+  noted.secret("password", phPass);
+  noted.named("user", aUser, bUser, cUser);
+  noted.named("room", phAliasLocal);
 
   let nextTouchId = 500;
   const touchId = () => nextTouchId++;
@@ -26063,10 +26034,7 @@ if (sessionUrl && part("phone-live")) {
       initial_device_display_name: deviceName,
     });
     const auth = login.json;
-    if (auth?.access_token) secret(auth.access_token);
-    if (auth?.refresh_token) secret(auth.refresh_token);
-    if (auth?.device_id) secrets.push(auth.device_id);
-    if (auth?.user_id) secrets.push(auth.user_id);
+    noted.answered(auth);
     return auth;
   };
 
@@ -26076,10 +26044,9 @@ if (sessionUrl && part("phone-live")) {
       return { r, p: localStorage.getItem('mr.passphrase') };
     })()`);
     if (kept?.r) {
-      secret(kept.r.store, kept.r.tokens?.access, kept.r.tokens?.refresh);
-      secrets.push(kept.r.user, kept.r.device);
+      noted.kept(kept.r);
     }
-    if (kept?.p) secret(kept.p);
+    if (kept?.p) noted.secret("passphrase", kept.p);
     return kept?.r ?? null;
   };
 
@@ -26122,8 +26089,7 @@ if (sessionUrl && part("phone-live")) {
     const m = /\b(Es[1-9A-HJ-NP-Za-km-z]{2}(?:\s+[1-9A-HJ-NP-Za-km-z]{4}){11})\b/.exec(flat);
     const key = m ? m[1] : null;
     if (key) {
-      secret(key);
-      for (const g of key.split(/\s+/)) secrets.push(g);
+      noted.recoveryKey(key);
     }
     await sleep(1300);
     const savedBtn = await findCenter(page, "I've saved it");
@@ -26262,7 +26228,7 @@ if (sessionUrl && part("phone-live")) {
       preset: "private_chat",
     }))?.json?.room_id ?? null;
     if (betaId) {
-      secrets.push(betaId);
+      noted.named("room", betaId);
       await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(betaId)}/send/m.room.message/ph-b0`,
         aTmp.access_token, { msgtype: "m.text", body: "beta ready" });
     }
@@ -26272,7 +26238,7 @@ if (sessionUrl && part("phone-live")) {
       invite: bTmp?.user_id ? [bTmp.user_id] : [],
     }))?.json?.room_id ?? null;
     if (alphaId) {
-      secrets.push(alphaId);
+      noted.named("room", alphaId);
       await cs("POST", `/_matrix/client/v3/join/${encodeURIComponent(alphaId)}`, bTmp?.access_token, {});
       await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(alphaId)}/send/m.room.message/ph-a0`,
         bTmp.access_token, { msgtype: "m.text", body: "alpha latest" });
@@ -26281,7 +26247,7 @@ if (sessionUrl && part("phone-live")) {
       name: R_CLOBBY,
       preset: "private_chat",
     }))?.json?.room_id ?? null;
-    if (cLobbyId) secrets.push(cLobbyId);
+    if (cLobbyId) noted.named("room", cLobbyId);
 
     const setupOk = !!(aTmp?.access_token && bTmp?.access_token && cTmp?.access_token && alphaId && betaId && cLobbyId);
     ok("phone-live setup: three throwaway accounts and isolated rooms created", setupOk,
@@ -26376,9 +26342,7 @@ if (sessionUrl && part("phone-live")) {
         const bodyRes = await r3Page.cmd("Network.getResponseBody", { requestId: r3LoginFinishedId }).catch(() => null);
         try {
           const parsed = bodyRes?.body ? JSON.parse(bodyRes.body) : null;
-          if (parsed?.access_token) secret(parsed.access_token);
-          if (parsed?.refresh_token) secret(parsed.refresh_token);
-          if (parsed?.device_id) secrets.push(parsed.device_id);
+          noted.answered(parsed);
         } catch {}
       }
       await sleep(300);
@@ -26386,11 +26350,10 @@ if (sessionUrl && part("phone-live")) {
       if (r3Kept?.s) {
         try {
           const parsed = JSON.parse(r3Kept.s);
-          secret(parsed.store, parsed.tokens?.access, parsed.tokens?.refresh);
-          secrets.push(parsed.user, parsed.device);
+          noted.kept(parsed);
         } catch {}
       }
-      if (r3Kept?.p) secret(r3Kept.p);
+      if (r3Kept?.p) noted.secret("passphrase", r3Kept.p);
       const r3Text = await r3Page.text();
       ok("phone-live R3: cancelling in-flight login frees form immediately, auto-logs out server session, and saves nothing",
         !!captured && !!formBack && !!sawLogout && r3LogoutStatus === 200 &&
@@ -26524,7 +26487,7 @@ if (sessionUrl && part("phone-live")) {
       "POST", "/_matrix/media/v3/upload?filename=phone_photo.png", bTmp.access_token, photoPng, "image/png",
     );
     const photoMxc = photoUp.json?.content_uri ?? null;
-    if (photoMxc) secrets.push(photoMxc.replace(/^mxc:\/\/[^/]+\//, ""));
+    if (photoMxc) noted.named("medium", photoMxc.replace(/^mxc:\/\/[^/]+\//, ""));
     const photoSend = photoMxc ? await cs(
       "PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(alphaId)}/send/m.room.message/ph-img1`,
       bTmp.access_token,
@@ -26694,7 +26657,7 @@ if (sessionUrl && part("phone-live")) {
       "POST", "/_matrix/media/v3/upload?filename=phone_anim.gif", bTmp.access_token, gifBuf, "image/gif",
     );
     const gifMxc = gifUp.json?.content_uri ?? null;
-    if (gifMxc) secrets.push(gifMxc.replace(/^mxc:\/\/[^/]+\//, ""));
+    if (gifMxc) noted.named("medium", gifMxc.replace(/^mxc:\/\/[^/]+\//, ""));
     const jumboSend = await cs(
       "PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(alphaId)}/send/m.room.message/ph-j1`,
       bTmp.access_token, { msgtype: "m.text", body: "🎉" },
@@ -26809,9 +26772,7 @@ if (sessionUrl && part("phone-live")) {
       password: phPass,
       initial_device_display_name: "Phone Spare",
     }))?.json ?? null;
-    if (spareAuth?.access_token) secret(spareAuth.access_token);
-    if (spareAuth?.refresh_token) secret(spareAuth.refresh_token);
-    if (spareAuth?.device_id) secrets.push(spareAuth.device_id);
+    noted.answered(spareAuth);
 
     const sessionsOpened = await openPaletteAndPick(aPage, "Sessions", "Sessions (devices)", true);
     const spareShown = await aPage.waitText("Phone Spare", 15000);
@@ -27516,7 +27477,7 @@ function throwaway(prefix) {
   const regToken = process.env.MATRIX_RAT_TEST_REG_TOKEN || "devtoken";
   const mark = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
   const pass = `${prefix}_${mark}_pw7`;
-  secret(pass);
+  noted.secret("password", pass);
   const made = [];
   const api = async (method, path, token, body) => {
     const headers = { "Content-Type": "application/json" };
@@ -27535,7 +27496,7 @@ function throwaway(prefix) {
   // Its name, and what the server says to a login of the check's own.
   const register = async (who) => {
     const username = `${prefix}_${who}_${mark}`;
-    secrets.push(username);
+    noted.named("user", username);
     const body = { username, password: pass, inhibit_login: true };
     let reg = await api("POST", "register", null, body);
     if (reg.status === 401 && reg.json?.session) {
@@ -27548,8 +27509,7 @@ function throwaway(prefix) {
       initial_device_display_name: "smoke setup",
     }));
     const auth = { ...login.json, username };
-    secret(auth.access_token);
-    secrets.push(auth.user_id, auth.device_id);
+    noted.answered(auth);
     made.push(auth);
     return auth;
   };
@@ -27570,8 +27530,7 @@ function throwaway(prefix) {
   const keepSecrets = async (page) => {
     const kept = await page.eval("JSON.parse(localStorage.getItem('mr.session') || 'null')");
     if (!kept) return;
-    secret(kept.store, kept.tokens?.access, kept.tokens?.refresh);
-    secrets.push(kept.device);
+    noted.kept(kept);
   };
   // A page for `use`, closed however that ends. What must not be in the console is noted
   // before. (A page that a dialog holds answers nothing.)
@@ -27730,7 +27689,7 @@ if (sessionUrl && part("new-chat")) {
     try {
       const lobby = need("a room", await api("POST", "createRoom", a.access_token,
         { name: "New Chat Lobby", preset: "private_chat" })).json.room_id;
-      secrets.push(lobby);
+      noted.named("room", lobby);
       await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: CLOSE_WATCHER_SPY });
       await its.loginOnPhone(page, a);
       seen.synced = (await page.waitFor((t) => isSyncedScreen(t, true), "the new-chat login", 60000)) &&
@@ -27832,7 +27791,7 @@ if (sessionUrl && part("new-chat")) {
       seen.keyboardStayed = (await page.eval("window.__ncBlurs")) === 0;
       const rooms = await api("GET", "joined_rooms", a.access_token);
       roomId = (rooms.json?.joined_rooms ?? []).find((id) => id !== lobby) ?? "";
-      secrets.push(roomId);
+      noted.named("room", roomId);
       await sleep(1500);
       seen.nothingSent = sentCount() === sentBefore;
       ok("new-chat: what is typed while the server makes the chat goes on in that chat's message box, and nothing is sent",
@@ -27936,7 +27895,7 @@ if (sessionUrl && part("first-room")) {
         { name: `Chip ${i}`, preset: "private_chat" }));
       ids.push(made.json.room_id);
     }
-    secrets.push(...ids);
+    noted.named("room", ...ids);
     const say = async (id, n) => its.need(`message ${n}`, await its.api("PUT",
       `rooms/${encodeURIComponent(id)}/send/m.room.message/m${n}`, a.access_token,
       { msgtype: "m.text", body: `message ${n}, with a few more words, so that it takes two lines on a phone` }));
@@ -28064,7 +28023,7 @@ if (mediaAsked.length > 0 && sessionUrl) {
       signal: bounded(),
     });
     probeToken = login.ok ? (await login.json()).access_token ?? null : null;
-    if (probeToken) secret(probeToken);
+    if (probeToken) noted.secret("token", probeToken);
     for (const medium of probeToken ? asked : []) {
       try {
         const res = await fetch(`${hs}/_matrix/client/v1/media/download/${medium}`,
@@ -28120,13 +28079,24 @@ ok("failed requests: only the Matrix API's 404s and media the server does not ha
   `${mediaMissing.size} of ${mediaAsked.length} failed media not on the server` +
   (mediaUnasked ? `, ${mediaUnasked} not asked about` : ""));
 for (const line of unexpected.slice(0, 20)) info(`unexpected: ${line.text} (${line.path}), after "${line.after}"`);
-const leaked = secrets.filter((value) => value && consoleLines.some((line) => line.includes(value)));
+const tooShort = noted.tooShort();
+ok("what is looked for is long enough not to be met by chance", tooShort.length === 0, tooShort.join("; "));
+const leaked = noted.inConsole(consoleLines);
 ok("the console names no password, token, passphrase, store, account or device",
-  leaked.length === 0, `${secrets.filter(Boolean).length} values looked for`);
-const inAddresses = hidden.filter((value) => value && networkUrls.some((url) => url.includes(value)));
+  leaked.length === 0, `${noted.size} values looked for`);
+const inAddresses = noted.inAddresses(networkUrls);
 ok("no password, token, passphrase or store in an address asked for", inAddresses.length === 0);
+// An address without the ids in its path, and of what is asked only the names, but for what
+// was found.
+const addressShown = (address) => {
+  const [, origin, path, asked] = /^((?:[a-z]+:)*(?:\/\/[^/?]*)?)([^?]*)\??(.*)$/is.exec(address);
+  const names = asked.split("&").filter(Boolean).map((one) => one.includes("…") ? one : one.split("=")[0]);
+  return `${origin}${sanitizeNetworkPath(path)}${names.length > 0 ? `?${names.join("&")}` : ""}`.slice(0, 300);
+};
+for (const { kind, length, line } of leaked.slice(0, 20)) info(`on the console: ${kind}, ${length} characters: ${line}`);
+for (const { kind, length, line } of inAddresses.slice(0, 20)) info(`in an address: ${kind}, ${length} characters: ${addressShown(line)}`);
 console.log("console:");
-for (const line of consoleLines) console.log(`  ${line}`);
+for (const line of consoleLines) console.log(`  ${noted.masked(line)}`);
 
 ws.close();
 const failed = results.filter((r) => !r.pass).length;
