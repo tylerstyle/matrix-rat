@@ -8898,6 +8898,74 @@ mod tests {
     }
 
     #[test]
+    fn the_longest_names_of_custom_emoji_are_cut_at_the_edge_of_a_narrow_window() {
+        use crate::action::Action;
+        use crate::images::{ImageStore, testing::kitty};
+        use crate::matrix::{CustomEmoji, EmoteCatalog, EmotePack, MAX_SHORTCODE_LEN};
+
+        let long = "wide_rat_".repeat(12)[..MAX_SHORTCODE_LEN].to_owned();
+        let open = |pictures: bool| {
+            let mut app = App::demo();
+            if pictures {
+                app.images = ImageStore::new(kitty());
+            }
+            app.emotes.catalog = EmoteCatalog {
+                packs: vec![EmotePack {
+                    id: "p1".into(),
+                    name: "Rats".into(),
+                    emojis: vec![CustomEmoji {
+                        shortcode: long.clone(),
+                        url: "mxc://example.org/rat".into(),
+                        body: None,
+                        pack_name: "Rats".into(),
+                    }],
+                    stickers: Vec::new(),
+                    ..EmotePack::default()
+                }],
+            };
+            app
+        };
+        // The window `app` has open, whole: nothing of it is drawn over its borders.
+        let window = |app: &mut App| {
+            let mut term = Terminal::new(TestBackend::new(40, 24)).unwrap();
+            term.draw(|f| super::draw(f, app)).unwrap();
+            let rect = app.hits.last_rect_of(super::hit::HitId::Overlay).unwrap();
+            let buffer = term.backend().buffer();
+            for y in rect.y + 1..rect.bottom() - 1 {
+                for x in [rect.x, rect.right() - 1] {
+                    assert_eq!(buffer[(x, y)].symbol(), "│", "{}", term.backend());
+                }
+            }
+            let row = |y| (rect.x + 1..rect.right() - 1).map(move |x| buffer[(x, y)].symbol());
+            let rows = rect.y + 1..rect.bottom() - 1;
+            rows.map(|y| row(y).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        for pictures in [false, true] {
+            let mut app = open(pictures);
+            app.perform(Action::OpenEmoji);
+            let shown = window(&mut app);
+            assert!(shown.contains(":wide_rat_"), "{shown}");
+            assert!(shown.contains('…') && !shown.contains(&long), "{shown}");
+
+            let mut app = open(pictures);
+            app.perform(Action::Focus(Pane::Composer));
+            for c in "hi :wide".chars() {
+                app.on_event(key(KeyCode::Char(c)));
+            }
+            let shown = window(&mut app);
+            assert!(
+                shown.contains(":wide_rat_") && shown.contains('…'),
+                "{shown}"
+            );
+            // Chosen, it stands whole in the message.
+            app.on_event(key(KeyCode::Tab));
+            assert!(app.composer.text().contains(&format!(":{long}:")));
+        }
+    }
+
+    #[test]
     fn browser_backdrop_dim_uses_overlay_rects_without_cell_dim_and_keeps_terminal_dim() {
         use super::hit::HitId;
         use crate::app::UpdateBanner;

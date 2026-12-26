@@ -875,13 +875,14 @@ mod tests {
         let owner = "@alice:example.org";
         let mut recent = RecentEmoji::load(&storage, owner);
         assert!(recent.entries().is_empty());
+        let too_long = "a".repeat(crate::matrix::MAX_SHORTCODE_LEN + 1);
 
         recent.record_unicode("🚀");
         recent.record_unicode("🐙");
         recent.record_custom("partyblob", "mxc://example.org/blob1");
-        // Invalid custom shortcodes (spaces, >64 bytes) and invalid mxc URLs are rejected.
+        // Invalid custom shortcodes (spaces, too long) and invalid mxc URLs are rejected.
         recent.record_custom("two words", "mxc://example.org/blob2");
-        recent.record_custom(&"a".repeat(65), "mxc://example.org/blob2");
+        recent.record_custom(&too_long, "mxc://example.org/blob2");
         recent.record_custom("badurl", "https://evil.example/x");
         recent.record_custom("badmxc", "mxc://example.org/a/b");
         // Re-using moves to front without duplicating.
@@ -967,7 +968,7 @@ mod tests {
                     {{"kind":"unicode","emoji":"🚀"}},
                     {{"kind":"unicode","emoji":"🚀"}}
                 ]}}"#,
-                "x".repeat(65)
+                too_long
             )
             .as_bytes(),
         );
