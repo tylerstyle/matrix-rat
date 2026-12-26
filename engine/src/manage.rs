@@ -2416,6 +2416,7 @@ impl InfoPopup {
         self.ban_prompt = None;
         self.role_chooser = None;
         self.confirm = Some(question);
+        self.asked_at = None;
         self.reveal = true;
         if let Some(drawn) = &mut self.drawn {
             drawn.asked = None;
