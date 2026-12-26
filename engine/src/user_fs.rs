@@ -1249,26 +1249,24 @@ pub(crate) mod tests {
     async fn progress_read_succeeds_past_open_and_idle_bounds_while_stalled_read_does_not_mark_mount_hung()
      {
         let runner = Arc::new(WorkerFsRunner::new(MAX_WORKER_USER_FS));
-        // Steps of a third of the idle bound: an oversleep of a loaded test machine
-        // (up to 200 ms) does not make a moving read look stalled.
+        // Steps of a tenth of the idle bound: an oversleep of a busy machine does not make
+        // a moving read look stalled.
         let bounds = ReadBounds {
-            open_timeout: Duration::from_millis(200),
-            idle_timeout: Duration::from_millis(300),
-            min_progress_bytes: 4096,
-            max_total: Duration::from_secs(10),
-            decode_timeout: Duration::from_millis(600),
+            open_timeout: WAITED_OUT,
+            idle_timeout: WAITED_OUT,
+            ..roomy_bounds()
         };
 
-        // 1. Slow-but-moving read that exceeds BOTH open_timeout (200 ms) AND a single
-        //    idle_timeout (300 ms) by advancing >= 4 KiB per chunk succeeds cleanly!
+        // 1. Slow-but-moving read that exceeds BOTH open_timeout AND a single
+        //    idle_timeout by advancing >= 4 KiB per chunk succeeds cleanly!
         let ok = runner
             .run_with_progress(
                 PathBuf::from("/mnt/slow-share/video.mp4"),
                 bounds,
                 |progress| {
                     progress.opened();
-                    for _ in 0..5 {
-                        std::thread::sleep(Duration::from_millis(100));
+                    for _ in 0..12 {
+                        std::thread::sleep(WAITED_OUT / 10);
                         progress.bytes(4096);
                     }
                     progress.decoding();
@@ -1287,7 +1285,7 @@ pub(crate) mod tests {
         let stall_err = runner
             .run_with_progress(
                 PathBuf::from("/mnt/slow-share/stalled.mp4"),
-                bounds,
+                quick_once_open(),
                 move |progress| {
                     progress.opened();
                     progress.bytes(4096);
@@ -1307,7 +1305,7 @@ pub(crate) mod tests {
         let sibling_ok = runner
             .run_with_progress(
                 PathBuf::from("/mnt/slow-share/other.jpg"),
-                bounds,
+                roomy_bounds(),
                 |progress| {
                     progress.opened();
                     77usize
@@ -1334,6 +1332,9 @@ pub(crate) mod tests {
         assert_eq!(lock_or_recover(&runner.state).in_flight, 0);
     }
 
+    /// For a read whose open never ends, and for one that is refused. On a busy machine a
+    /// thread can take longer than this to start: a read that is to do anything else has
+    /// [`roomy_bounds`], with only the bound that is to run out made short.
     fn quick_bounds() -> ReadBounds {
         ReadBounds {
             open_timeout: Duration::from_millis(30),
@@ -1344,6 +1345,29 @@ pub(crate) mod tests {
         }
     }
 
+    /// For a read that is to succeed: none of these runs out.
+    fn roomy_bounds() -> ReadBounds {
+        let ample = Duration::from_secs(20);
+        ReadBounds {
+            open_timeout: ample,
+            idle_timeout: ample,
+            min_progress_bytes: 4096,
+            max_total: ample,
+            decode_timeout: ample,
+        }
+    }
+
+    /// For a read that opens and is then given up on as too slow.
+    fn quick_once_open() -> ReadBounds {
+        ReadBounds {
+            idle_timeout: quick_bounds().idle_timeout,
+            ..roomy_bounds()
+        }
+    }
+
+    /// A bound that a test waits out, and that a read on a busy machine keeps all the same.
+    const WAITED_OUT: Duration = Duration::from_secs(1);
+
     /// A read the waiter gave up on ("too slow") is told to stop: it ends at its next
     /// chunk and frees its slot, instead of reading on to the end of the file. While it
     /// is still stuck, a retry of the same file is refused rather than given a second
@@ -1351,7 +1375,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_read_given_up_on_stops_at_its_next_chunk_and_frees_its_slot() {
         let runner = Arc::new(WorkerFsRunner::new(MAX_WORKER_USER_FS));
-        let bounds = quick_bounds();
+        let bounds = quick_once_open();
         let stalled = Arc::new(Barrier::new(2));
         let in_read = Arc::clone(&stalled);
         let chunks_after = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1422,10 +1446,6 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_read_whose_waiter_is_dropped_after_open_is_told_to_stop() {
         let runner = Arc::new(WorkerFsRunner::new(MAX_WORKER_USER_FS));
-        let bounds = ReadBounds {
-            idle_timeout: Duration::from_secs(10),
-            ..quick_bounds()
-        };
         let reading = Arc::new(Barrier::new(2));
         let in_read = Arc::clone(&reading);
         let (told_tx, told_rx) = std::sync::mpsc::channel();
@@ -1434,7 +1454,7 @@ pub(crate) mod tests {
             for_task
                 .run_with_progress(
                     PathBuf::from("/mnt/restart-cancel/clip.mp4"),
-                    bounds,
+                    roomy_bounds(),
                     move |progress| {
                         progress.opened();
                         in_read.wait();
@@ -1472,7 +1492,10 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn an_open_that_succeeds_as_the_open_bound_runs_out_never_marks_the_mount_hung() {
         let runner = Arc::new(WorkerFsRunner::new(MAX_WORKER_USER_FS));
-        let bounds = quick_bounds();
+        let bounds = ReadBounds {
+            open_timeout: WAITED_OUT,
+            ..quick_once_open()
+        };
         let release = Arc::new(Barrier::new(2));
         let r = Arc::clone(&release);
         let err = runner
@@ -1497,10 +1520,14 @@ pub(crate) mod tests {
         assert_eq!(err, UserPathError::SlowRead);
         // Another file on that mount still runs.
         let ok = runner
-            .run_with_progress(PathBuf::from("/mnt/race-share/b.bin"), bounds, |progress| {
-                progress.opened();
-                5usize
-            })
+            .run_with_progress(
+                PathBuf::from("/mnt/race-share/b.bin"),
+                roomy_bounds(),
+                |progress| {
+                    progress.opened();
+                    5usize
+                },
+            )
             .await
             .expect("the mount answered: it is not hung");
         assert_eq!(ok, 5);
@@ -1515,12 +1542,16 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_decode_past_its_bound_is_told_as_too_long_to_decode() {
         let runner = Arc::new(WorkerFsRunner::new(MAX_WORKER_USER_FS));
+        let bounds = ReadBounds {
+            decode_timeout: quick_bounds().decode_timeout,
+            ..roomy_bounds()
+        };
         let release = Arc::new(Barrier::new(2));
         let r = Arc::clone(&release);
         let err = runner
             .run_with_progress(
                 PathBuf::from("/mnt/decode-share/huge.png"),
-                quick_bounds(),
+                bounds,
                 move |progress| {
                     progress.opened();
                     progress.bytes(4096);
@@ -1620,17 +1651,12 @@ pub(crate) mod tests {
     ) {
         let (let_go, held) = std::sync::mpsc::channel::<()>();
         let (for_task, path) = (Arc::clone(runner), PathBuf::from(path));
-        let bounds = ReadBounds {
-            idle_timeout: Duration::from_secs(20),
-            max_total: Duration::from_secs(20),
-            ..quick_bounds()
-        };
         let reading = tokio::spawn(async move {
             let work = move |progress: ReadProgress| {
                 progress.opened();
                 let _ = held.recv_timeout(Duration::from_secs(20));
             };
-            for_task.run_with_progress(path, bounds, work).await
+            for_task.run_with_progress(path, roomy_bounds(), work).await
         });
         for _ in 0..500 {
             if lock_or_recover(&runner.state).in_flight > 0 {
@@ -1648,6 +1674,10 @@ pub(crate) mod tests {
     async fn reads_that_wait_get_a_slot_in_the_order_they_came() {
         let runner = Arc::new(WorkerFsRunner::new(1));
         let (let_go, holder) = hold_a_slot(&runner, "/mnt/one/a.bin").await;
+        let bounds = ReadBounds {
+            open_timeout: WAITED_OUT,
+            ..roomy_bounds()
+        };
         let order = Arc::new(Mutex::new(Vec::new()));
         let mut waiting = Vec::new();
         for n in 1..=3usize {
@@ -1658,9 +1688,7 @@ pub(crate) mod tests {
                     progress.opened();
                     order.lock().unwrap().push(n);
                 };
-                for_task
-                    .run(path, quick_bounds(), WhenFull::Wait, work)
-                    .await
+                for_task.run(path, bounds, WhenFull::Wait, work).await
             }));
             wait_for_line(&runner, n).await;
         }
@@ -1671,7 +1699,7 @@ pub(crate) mod tests {
         waiting[1].abort();
         wait_for_line(&runner, 2).await;
         // Longer than a file may take to open: that time counts from its turn on.
-        tokio::time::sleep(quick_bounds().open_timeout * 3).await;
+        tokio::time::sleep(bounds.open_timeout + Duration::from_millis(100)).await;
         drop(let_go);
         assert_eq!(holder.await.unwrap(), Ok(()));
         let mut ended = Vec::new();
@@ -1691,7 +1719,7 @@ pub(crate) mod tests {
         let runner = WorkerFsRunner::new(1);
         let picture = || {
             let path = PathBuf::from("/mnt/two/me.png");
-            runner.run_with_progress(path, quick_bounds(), |_| ())
+            runner.run_with_progress(path, roomy_bounds(), |_| ())
         };
         lock_or_recover(&runner.state).line.push_back(0);
         assert_eq!(picture().await, Err(UserPathError::Busy));
@@ -1711,7 +1739,7 @@ pub(crate) mod tests {
             let (let_go, held) = std::sync::mpsc::channel::<()>();
             let stuck = PathBuf::from(format!("/mnt/stuck-{ends}/a.bin"));
             let given_up = runner
-                .run_with_progress(stuck, quick_bounds(), move |progress| {
+                .run_with_progress(stuck, quick_once_open(), move |progress| {
                     progress.opened();
                     let _ = held.recv_timeout(Duration::from_secs(20));
                 })
@@ -1722,7 +1750,7 @@ pub(crate) mod tests {
                 let path = PathBuf::from("/mnt/fine/b.bin");
                 let work = |progress: ReadProgress| progress.opened();
                 for_task
-                    .run(path, quick_bounds(), WhenFull::Wait, work)
+                    .run(path, roomy_bounds(), WhenFull::Wait, work)
                     .await
             });
             wait_for_line(&runner, 1).await;
@@ -1748,7 +1776,7 @@ pub(crate) mod tests {
             waiting.spawn(async move {
                 let path = PathBuf::from(format!("/mnt/line/{n}.bin"));
                 for_task
-                    .run(path, quick_bounds(), WhenFull::Wait, |_| ())
+                    .run(path, roomy_bounds(), WhenFull::Wait, |_| ())
                     .await
             });
             wait_for_line(&runner, n).await;
@@ -1857,10 +1885,14 @@ pub(crate) mod tests {
         assert_eq!(lock_or_recover(&runner.state).spawned_threads, 1);
 
         let ok = runner
-            .run_with_progress(share.home.join("docs/report.pdf"), bounds, |progress| {
-                progress.opened();
-                2usize
-            })
+            .run_with_progress(
+                share.home.join("docs/report.pdf"),
+                roomy_bounds(),
+                |progress| {
+                    progress.opened();
+                    2usize
+                },
+            )
             .await
             .expect("a file beside the link still reads");
         assert_eq!(ok, 2);
@@ -1899,10 +1931,14 @@ pub(crate) mod tests {
             .unwrap();
 
         let ok = runner
-            .run_with_progress(share.home.join("docs/report.pdf"), bounds, |progress| {
-                progress.opened();
-                3usize
-            })
+            .run_with_progress(
+                share.home.join("docs/report.pdf"),
+                roomy_bounds(),
+                |progress| {
+                    progress.opened();
+                    3usize
+                },
+            )
             .await
             .expect("the home folder holding the link is not marked hung");
         assert_eq!(ok, 3);
@@ -1922,13 +1958,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn worker_user_path_runner_bounds_hung_mount_and_aborted_waiter_caps_slots() {
         let runner = Arc::new(WorkerFsRunner::new(MAX_WORKER_USER_FS));
-        let bounds = ReadBounds {
-            open_timeout: Duration::from_millis(30),
-            idle_timeout: Duration::from_millis(80),
-            min_progress_bytes: 4096,
-            max_total: Duration::from_secs(5),
-            decode_timeout: Duration::from_millis(80),
-        };
+        let bounds = quick_bounds();
 
         // 1. Open hang times out within short open_timeout and marks the mount hung.
         let started = Arc::new(Barrier::new(2));
@@ -2019,7 +2049,7 @@ pub(crate) mod tests {
         let ok = runner
             .run_with_progress(
                 std::env::temp_dir().join("healthy-worker-read.bin"),
-                bounds,
+                roomy_bounds(),
                 |progress| {
                     progress.opened();
                     99usize

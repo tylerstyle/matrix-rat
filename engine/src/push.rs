@@ -128,8 +128,8 @@ pub const DEVICE_DISPLAY_NAME: &str = "matrix-rat web";
 /// The longest language tag put into a pusher (BCP 47 allows more, browsers give less).
 const MAX_LANG: usize = 35;
 
-/// The bytes of `text`, if it is base64url (with or without padding) of at most `max`
-/// bytes. Longer text is not decoded at all.
+/// The bytes of `text`, if it is base64url of at most `max` bytes, with or without its
+/// padding (browsers write it either way). Longer text is not decoded at all.
 fn decode(text: &str, max: usize) -> Option<Vec<u8>> {
     if text.len() > max.div_ceil(3) * 4 {
         return None;

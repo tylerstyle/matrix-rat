@@ -33,7 +33,7 @@ mod store;
 use std::io::Cursor;
 use std::sync::Arc;
 
-#[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
+#[cfg(any(not(target_family = "wasm"), test))]
 use image::imageops::FilterType;
 use image::{DynamicImage, ImageDecoder, ImageFormat, Rgba, RgbaImage};
 #[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
@@ -1460,13 +1460,13 @@ fn hsl(hue: f32, saturation: f32, lightness: f32) -> [u8; 3] {
 }
 
 /// Decodes a room picture and makes it a small square, cut from the middle.
-#[cfg(any(test, feature = "bench-pictures", feature = "fuzzing"))]
+#[cfg(any(test, feature = "fuzzing"))]
 pub fn decode_avatar(bytes: &[u8]) -> Result<Decoded, String> {
     decode_avatar_within(bytes, None)
 }
 
 /// [`decode_avatar`], stopping early once `deadline` has passed.
-#[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
+#[cfg(any(not(target_family = "wasm"), test))]
 pub fn decode_avatar_within(
     bytes: &[u8],
     deadline: Option<std::time::Instant>,

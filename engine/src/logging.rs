@@ -155,14 +155,50 @@ pub fn init_stderr() -> Result<()> {
         .map_err(|err| anyhow::anyhow!("could not start logging: {err}"))
 }
 
+/// What `run` logs on this thread, with `filter` as `MATRIX_RAT_LOG` would have it, for the
+/// tests of what a line holds.
 #[cfg(test)]
-mod tests {
-    use std::io::{self, Write};
+pub(crate) fn logged(filter: &str, run: impl FnOnce()) -> String {
     use std::sync::{Arc, Mutex};
 
-    use tracing_subscriber::EnvFilter;
+    #[derive(Clone, Default)]
+    struct Written(Arc<Mutex<Vec<u8>>>);
 
-    use super::{DEFAULT_FILTER, KEEP_LOGS, appender};
+    impl io::Write for Written {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().expect("not poisoned").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // With a second subscriber registered, tracing asks this one too at every call site,
+    // whatever another test's thread made of the call site before (as in the gateway's
+    // test of its log).
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+    let written = Written::default();
+    let writer = written.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .with_env_filter(EnvFilter::try_new(filter).expect("the filter parses"))
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::callsite::rebuild_interest_cache();
+        run();
+    });
+    let log = written.0.lock().expect("not poisoned").clone();
+    String::from_utf8(log).expect("the log is text")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use super::{DEFAULT_FILTER, KEEP_LOGS, appender, logged};
     use crate::notify::tests::TempDir;
 
     /// The names of the daily log files in `dir`, in order.
@@ -268,34 +304,11 @@ mod tests {
         }
     }
 
-    /// What was written to the log, kept in memory.
-    #[derive(Clone, Default)]
-    struct Written(Arc<Mutex<Vec<u8>>>);
-
-    impl Write for Written {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.0.lock().expect("not poisoned").extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
     /// The default filter parses, keeps out every line of the libraries, whatever its
     /// level and crate (also ones the SDK adds later), and lets this program's notes in.
     #[test]
     fn the_default_filter_keeps_out_the_libraries() {
-        let written = Written::default();
-        let writer = written.clone();
-        let filter = EnvFilter::try_new(DEFAULT_FILTER).expect("the default filter parses");
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(move || writer.clone())
-            .with_ansi(false)
-            .with_env_filter(filter)
-            .finish();
-        tracing::subscriber::with_default(subscriber, || {
+        let log = logged(DEFAULT_FILTER, || {
             tracing::warn!(target: "matrix_sdk_search::index::builder", "index made anew");
             tracing::error!(target: "matrix_sdk_search::index::builder", "index error");
             tracing::warn!(target: "matrix_sdk::http_client", "server answer");
@@ -312,8 +325,6 @@ mod tests {
             tracing::error!(target: "matrix_rat::shell::terminal", "own panic");
             tracing::debug!(target: "matrix_rat::matrix", "own detail");
         });
-        let log = String::from_utf8(written.0.lock().expect("not poisoned").clone())
-            .expect("the log is text");
         for gone in [
             "index made anew",
             "index error",
@@ -338,21 +349,7 @@ mod tests {
     /// once the core moves into its own crate, while still keeping out the libraries.
     #[test]
     fn engine_target_matches_the_matrix_rat_filter() {
-        let capture = |spec: &str, emit: fn()| {
-            let written = Written::default();
-            let writer = written.clone();
-            let filter = EnvFilter::try_new(spec).expect("filter parses");
-            let subscriber = tracing_subscriber::fmt()
-                .with_writer(move || writer.clone())
-                .with_ansi(false)
-                .with_env_filter(filter)
-                .finish();
-            tracing::subscriber::with_default(subscriber, emit);
-            String::from_utf8(written.0.lock().expect("not poisoned").clone())
-                .expect("the log is text")
-        };
-
-        let default_log = capture(DEFAULT_FILTER, || {
+        let default_log = logged(DEFAULT_FILTER, || {
             tracing::info!(target: "matrix_rat_engine::matrix", "engine info");
             tracing::warn!(target: "matrix_rat_engine::watch", "engine warn");
             tracing::info!(target: "matrix_rat_engine", "engine bare");
@@ -367,7 +364,7 @@ mod tests {
             assert!(!default_log.contains(gone), "{gone} was logged");
         }
 
-        let debug_log = capture("matrix_rat=debug", || {
+        let debug_log = logged("matrix_rat=debug", || {
             tracing::debug!(target: "matrix_rat_engine::matrix", "engine debug");
             tracing::info!(target: "matrix_rat_engine::logging", "engine info");
             tracing::debug!(target: "matrix_rat", "binary debug");

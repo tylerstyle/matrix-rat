@@ -1698,14 +1698,35 @@ impl EmojiPicker {
     }
 }
 
-/// The rows of the settings menu, in display order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Setting {
+/// Makes [`Setting`] and [`Setting::ALL`] from one list: no setting can be left out of it.
+macro_rules! settings {
+    ($($(#[$doc:meta])* $setting:ident,)*) => {
+        /// The rows of the settings menu, in display order.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum Setting {
+            $($(#[$doc])* $setting,)*
+        }
+
+        impl Setting {
+            pub const ALL: [Setting; [$(Setting::$setting),*].len()] = [$(Setting::$setting),*];
+        }
+    };
+}
+
+settings! {
     Theme,
+    /// Whether separate dark and light theme slots are enabled and shown.
+    ThemePairing,
+    /// Theme used when the terminal is dark.
+    ThemeDark,
+    /// Theme used when the terminal is light.
+    ThemeLight,
     SidebarWidth,
     /// Font size in pixels in the browser (10 to 24). Offered only in the browser.
     TextSize,
     RoomPreviews,
+    /// The line above the chat while the room list is out of sight (`rooms_bar`).
+    RoomsBar,
     /// Previews of the first link of a message, asked of the homeserver.
     LinkPreviews,
     /// How the date beside the time of a message from an earlier day is written
@@ -1723,13 +1744,22 @@ pub enum Setting {
     /// What Enter does on a phone's own keyboard in the browser's message box (new
     /// line or send). Offered only in the browser.
     PhoneEnter,
-    /// The line above the chat while the room list is out of sight (`rooms_bar`).
-    RoomsBar,
     TypingNotices,
     ReadReceipts,
+    /// Whether the messages say who has read them (shown next to `ReadReceipts`).
+    ReadMarkers,
+    /// Whether the pictures that are sent lose their metadata (`crate::picture_metadata`).
+    RemovePictureMetadata,
+    /// Whether three months of every room's history are fetched for search.
+    SearchHistory,
+    Notifications,
+    /// Browser-only: notifications through Web Push while the app is closed, for an
+    /// account whose server offers them (off by default, kept on each device).
+    PushWhenClosed,
     /// No notifications for now.
     DoNotDisturb,
-    Notifications,
+    /// The unread count in the terminal's window title (`window_title`).
+    WindowTitle,
     /// Words that make a message notify like a mention (push rules on the server).
     Keywords,
     DownloadDir,
@@ -1739,6 +1769,8 @@ pub enum Setting {
     PlaybackSpeed,
     /// What records voice messages (text, like the audio player).
     AudioRecorder,
+    /// Browser-only switch enabling voice message recording (off by default).
+    RecordVoice,
     /// What transcribes voice and audio messages (text): `auto`, or a command.
     TranscribeCommand,
     /// The model file `whisper-cli` is given (text).
@@ -1753,90 +1785,51 @@ pub enum Setting {
     /// player); empty for none.
     SummaryCommand,
     Keys,
+    /// What the app found where it runs (`Action::Doctor`).
+    Doctor,
     /// Current homeserver sync state (browser-only, read-only).
     Connection,
-    Encryption,
     Profile,
-    Logout,
-    /// Whether the messages say who has read them (shown next to `ReadReceipts`).
-    ReadMarkers,
-    /// Whether the pictures that are sent lose their metadata (`crate::picture_metadata`).
-    RemovePictureMetadata,
-    /// Whether three months of every room's history are fetched for search.
-    SearchHistory,
-    /// Theme used when the terminal is dark.
-    ThemeDark,
-    /// Theme used when the terminal is light.
-    ThemeLight,
-    /// Whether separate dark and light theme slots are enabled and shown.
-    ThemePairing,
-    /// Manage users whose messages, previews and invitations are hidden.
-    IgnoredUsers,
+    Encryption,
     /// The account's sessions (devices): rename, verify, sign out.
     Sessions,
     /// Key backup and recovery, and message keys to and from a file.
     KeyBackup,
-    /// The unread count in the terminal's window title (`window_title`).
-    WindowTitle,
-    /// What the app found where it runs (`Action::Doctor`).
-    Doctor,
-    /// Browser-only switch enabling voice message recording (off by default).
-    RecordVoice,
-    /// Browser-only: notifications through Web Push while the app is closed, for an
-    /// account whose server offers them (off by default, kept on each device).
-    PushWhenClosed,
+    /// Manage users whose messages, previews and invitations are hidden.
+    IgnoredUsers,
+    Logout,
+}
+
+/// What kind of row a setting is: how it is drawn, and what Enter, Space, a click and
+/// ◂ ▸ do on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingKind {
+    /// On or off, behind a dot. Every key and a click switch it.
+    Switch,
+    /// One of several values, between ◂ and ▸.
+    Choice,
+    /// Words of the user's, typed into the row after Enter.
+    Text(TextSetting),
+    /// Enter opens a window of its own. The row has nothing to say but that.
+    Page,
+    /// Says how something stands. Enter opens what there is to do about it.
+    State,
+}
+
+/// The settings that are typed ([`SettingKind::Text`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextSetting {
+    DownloadDir,
+    AudioPlayer,
+    AudioRecorder,
+    TranscribeCommand,
+    TranscribeModel,
+    TranslateCommand,
+    TranslateLanguage,
+    SummaryCommand,
 }
 
 impl Setting {
-    pub const ALL: [Setting; 46] = [
-        Setting::Theme,
-        Setting::ThemePairing,
-        Setting::ThemeDark,
-        Setting::ThemeLight,
-        Setting::SidebarWidth,
-        Setting::TextSize,
-        Setting::RoomPreviews,
-        Setting::RoomsBar,
-        Setting::LinkPreviews,
-        Setting::DateStyle,
-        Setting::SkinTone,
-        Setting::BigEmoji,
-        Setting::AnimatedImages,
-        Setting::Mouse,
-        Setting::EscClosesChat,
-        Setting::PhoneEnter,
-        Setting::TypingNotices,
-        Setting::ReadReceipts,
-        Setting::ReadMarkers,
-        Setting::RemovePictureMetadata,
-        Setting::SearchHistory,
-        Setting::Notifications,
-        Setting::PushWhenClosed,
-        Setting::DoNotDisturb,
-        Setting::WindowTitle,
-        Setting::Keywords,
-        Setting::DownloadDir,
-        Setting::AudioPlayer,
-        Setting::PlaybackSpeed,
-        Setting::AudioRecorder,
-        Setting::RecordVoice,
-        Setting::TranscribeCommand,
-        Setting::TranscribeModel,
-        Setting::TranslateCommand,
-        Setting::TranslateLanguage,
-        Setting::KeepNotes,
-        Setting::SummaryCommand,
-        Setting::Keys,
-        Setting::Doctor,
-        Setting::Connection,
-        Setting::Profile,
-        Setting::Encryption,
-        Setting::Sessions,
-        Setting::KeyBackup,
-        Setting::IgnoredUsers,
-        Setting::Logout,
-    ];
-
     /// The group this row belongs to, for headings in the settings menu.
     pub fn group(self) -> &'static str {
         match self {
@@ -1885,6 +1878,56 @@ impl Setting {
             | Setting::KeyBackup
             | Setting::IgnoredUsers
             | Setting::Logout => "Account",
+        }
+    }
+
+    /// What kind of row it is. What asks only for that asks here.
+    pub fn kind(self) -> SettingKind {
+        match self {
+            Setting::ThemePairing
+            | Setting::RoomPreviews
+            | Setting::RoomsBar
+            | Setting::BigEmoji
+            | Setting::Mouse
+            | Setting::EscClosesChat
+            | Setting::TypingNotices
+            | Setting::ReadReceipts
+            | Setting::ReadMarkers
+            | Setting::RemovePictureMetadata
+            | Setting::SearchHistory
+            | Setting::Notifications
+            | Setting::PushWhenClosed
+            | Setting::DoNotDisturb
+            | Setting::WindowTitle
+            | Setting::RecordVoice
+            | Setting::KeepNotes => SettingKind::Switch,
+            Setting::Theme
+            | Setting::ThemeDark
+            | Setting::ThemeLight
+            | Setting::SidebarWidth
+            | Setting::TextSize
+            | Setting::LinkPreviews
+            | Setting::DateStyle
+            | Setting::SkinTone
+            | Setting::AnimatedImages
+            | Setting::PhoneEnter
+            | Setting::PlaybackSpeed => SettingKind::Choice,
+            Setting::DownloadDir => SettingKind::Text(TextSetting::DownloadDir),
+            Setting::AudioPlayer => SettingKind::Text(TextSetting::AudioPlayer),
+            Setting::AudioRecorder => SettingKind::Text(TextSetting::AudioRecorder),
+            Setting::TranscribeCommand => SettingKind::Text(TextSetting::TranscribeCommand),
+            Setting::TranscribeModel => SettingKind::Text(TextSetting::TranscribeModel),
+            Setting::TranslateCommand => SettingKind::Text(TextSetting::TranslateCommand),
+            Setting::TranslateLanguage => SettingKind::Text(TextSetting::TranslateLanguage),
+            Setting::SummaryCommand => SettingKind::Text(TextSetting::SummaryCommand),
+            Setting::Keywords | Setting::Doctor | Setting::Sessions => SettingKind::Page,
+            Setting::Keys
+            | Setting::Connection
+            | Setting::Profile
+            | Setting::Encryption
+            | Setting::KeyBackup
+            | Setting::IgnoredUsers
+            | Setting::Logout => SettingKind::State,
         }
     }
 

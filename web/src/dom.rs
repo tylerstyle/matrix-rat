@@ -395,6 +395,7 @@ fn empty_page() {
     let Some(body) = document().and_then(|doc| doc.body()) else {
         return;
     };
+    let _ = body.class_list().add_1("mr-stopped");
     let mut next = body.first_child();
     while let Some(node) = next {
         next = node.next_sibling();

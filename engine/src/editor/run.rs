@@ -7,14 +7,17 @@
 //! ([`remove_leftovers`]).
 
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use super::{Failure, Outcome, Request, decide};
+use crate::paths::private_files::{
+    self, Leftover, create_new, first_free, new_folder, private_dir, random_hex,
+};
 
 /// The most of what the editor left that is read: far more than a message can hold
 /// (a homeserver takes 64 KiB for a whole event), and so little that a file grown huge
@@ -78,43 +81,25 @@ impl fmt::Debug for TempFile {
 
 impl TempFile {
     /// Creates a new file holding `text` in a folder of its own inside `dir` (made if
-    /// need be, owner-only; refused if it is a link or another's, see
-    /// `audio::private_dir`). A directory that cannot be used is replaced by the
-    /// system's temporary directory, where the folder of its own matters all the more.
+    /// need be, owner-only; refused if it is a link or another's, see [`private_dir`]). A
+    /// directory that cannot be used is replaced by the system's temporary directory,
+    /// where the folder of its own matters all the more.
     pub fn create(dir: &Path, text: &str) -> io::Result<Self> {
-        crate::audio::private_dir(dir)
+        private_dir(dir)
             .and_then(|()| Self::create_in(dir, COMPOSE, text))
             .or_else(|_| Self::create_in(&std::env::temp_dir(), FALLBACK, text))
     }
 
     fn create_in(parent: &Path, prefix: &str, text: &str) -> io::Result<Self> {
-        let mut last = io::Error::from(io::ErrorKind::AlreadyExists);
-        for _ in 0..8 {
-            let own_dir = parent.join(format!("{prefix}{}", crate::audio::random_hex()));
-            // Fails if anything is already there, so it is ours and private from the start.
-            match fs::DirBuilder::new().mode(0o700).create(&own_dir) {
-                Ok(()) => {}
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                    last = err;
-                    continue;
-                }
-                Err(err) => return Err(err),
-            }
-            // Removed by `Drop` also if writing fails.
-            let temp = Self {
-                path: own_dir.join(FILE_NAME),
-                own_dir,
-                kept: false,
-            };
-            OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temp.path)?
-                .write_all(text.as_bytes())?;
-            return Ok(temp);
-        }
-        Err(last)
+        let own_dir = new_folder(|_| parent.join(format!("{prefix}{}", random_hex())))?;
+        // Removed by `Drop` also if writing fails.
+        let temp = Self {
+            path: own_dir.join(FILE_NAME),
+            own_dir,
+            kept: false,
+        };
+        create_new(&temp.path)?.write_all(text.as_bytes())?;
+        Ok(temp)
     }
 
     pub fn path(&self) -> &Path {
@@ -184,43 +169,29 @@ fn move_into(from: &Path, to: &Path) -> io::Result<PathBuf> {
     if !fs::symlink_metadata(from)?.file_type().is_file() {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
     }
-    crate::audio::private_dir(to)?;
-    let mut last = io::Error::from(io::ErrorKind::AlreadyExists);
-    for _ in 0..8 {
-        let target = to.join(format!("{KEPT_FILE}{}.md", crate::audio::random_hex()));
-        // Neither ever replaces a file that is there.
-        let placed = match fs::hard_link(from, &target) {
-            Ok(()) => {
-                // The editor may have written the file anew, with other permissions.
-                let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o600));
-                Ok(())
-            }
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Err(err),
-            // Another file system, or one without links.
-            Err(_) => copy_into(from, &target),
-        };
-        match placed {
-            Ok(()) => {
-                // The new name too is on the disk before the old one goes.
-                let _ = File::open(to).and_then(|dir| dir.sync_all());
-                return Ok(target);
-            }
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => last = err,
-            Err(err) => return Err(err),
+    private_dir(to)?;
+    let name = |_| to.join(format!("{KEPT_FILE}{}.md", random_hex()));
+    // Neither ever replaces a file that is there.
+    let (target, ()) = first_free(name, |target| match fs::hard_link(from, target) {
+        Ok(()) => {
+            // The editor may have written the file anew, with other permissions.
+            let _ = fs::set_permissions(target, fs::Permissions::from_mode(0o600));
+            Ok(())
         }
-    }
-    Err(last)
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Err(err),
+        // Another file system, or one without links.
+        Err(_) => copy_into(from, target),
+    })?;
+    // The new name too is on the disk before the old one goes.
+    let _ = File::open(to).and_then(|dir| dir.sync_all());
+    Ok(target)
 }
 
 /// Copies `from` into the new file `target` (owner-only; never one that is there) and
 /// writes it through to the disk. If that fails, the copy is removed.
 fn copy_into(from: &Path, target: &Path) -> io::Result<()> {
     let mut source = File::open(from)?;
-    let mut copy = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(target)?;
+    let mut copy = create_new(target)?;
     let copied = io::copy(&mut source, &mut copy).and_then(|_| copy.sync_all());
     if copied.is_err() {
         drop(copy);
@@ -240,22 +211,9 @@ impl Drop for TempFile {
 }
 
 /// Removes the folders of edits that an earlier run left in `dir` (it was killed while
-/// the editor was open), by our own names only. A folder that is not there is fine; a
-/// link is not followed.
+/// the editor was open), by our own names only.
 pub fn remove_leftovers(dir: &Path) {
-    if !fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()) {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let ours = entry.file_name().to_string_lossy().starts_with(COMPOSE);
-        // `file_type` does not follow a link, and `remove_dir_all` follows none inside.
-        if ours && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            let _ = fs::remove_dir_all(entry.path());
-        }
-    }
+    private_files::remove_leftovers(dir, Leftover::Folders, &[COMPOSE]);
 }
 
 /// Reads the file at `path`, but no more than `max` bytes: a longer one is an error.

@@ -27,7 +27,6 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UnixListener;
-use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
@@ -44,6 +43,7 @@ use crate::matrix::{
     RoomCategory, RoomSummary, WorkerOptions,
 };
 use crate::paths::Paths;
+use crate::runtime::StopSignals;
 
 /// Requests held until the account's rooms are known.
 const MAX_WAITING: usize = 64;
@@ -370,7 +370,7 @@ struct Known {
     /// Its main address (`#name:server`), if it has one.
     alias: Option<String>,
     /// Something in it is unread for the account, by its own count or the server's.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     unread: bool,
 }
 
@@ -900,6 +900,7 @@ impl Hub {
                     direct: room.direct,
                 },
                 alias: room.alias,
+                #[cfg(test)]
                 unread: room.unread || room.server_notifications > 0,
             })
             .collect();
@@ -2065,7 +2066,7 @@ pub enum StartError {
 /// A running `serve`: the hub, the socket and its connections.
 pub struct Served {
     matrix: MatrixHandle,
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     handle: HubHandle,
     limits: Limits,
     /// Says that `serve` is stopping, to the hub and to every connection.
@@ -2128,13 +2129,14 @@ impl Served {
         };
         Ok(Self {
             matrix,
+            #[cfg(test)]
+            handle: handle.clone(),
             limits,
             closing,
             socket: Some(socket),
-            accept: tokio::spawn(accept(listener, handle.clone())),
+            accept: tokio::spawn(accept(listener, handle)),
             hub: Some(tokio::spawn(async move { hub.run().await })),
             end: None,
-            handle,
         })
     }
 
@@ -2194,35 +2196,6 @@ async fn stop_worker(matrix: &MatrixHandle, limit: Duration) {
     let _ = matrix.client_slot().wait_until_dropped(limit).await;
 }
 
-/// The signals that end `serve`. (The signal of `matrix-rat --reload-theme`, which
-/// goes to every running instance of a profile and would end a program that does
-/// not handle it, is ignored from before the profile's lock is taken: see
-/// `watch::ignore_reload_signal` and `main`.)
-struct Signals {
-    terminate: Signal,
-    interrupt: Signal,
-    hangup: Signal,
-}
-
-impl Signals {
-    fn new() -> std::io::Result<Self> {
-        Ok(Self {
-            terminate: signal(SignalKind::terminate())?,
-            interrupt: signal(SignalKind::interrupt())?,
-            hangup: signal(SignalKind::hangup())?,
-        })
-    }
-
-    /// Waits for a signal to stop.
-    async fn stop(&mut self) {
-        tokio::select! {
-            _ = self.terminate.recv() => {}
-            _ = self.interrupt.recv() => {}
-            _ = self.hangup.recv() => {}
-        }
-    }
-}
-
 /// How `config` has the worker of `serve` run; what in it was not understood goes to the
 /// log, as there is no screen to say it on.
 ///
@@ -2242,7 +2215,7 @@ pub(crate) fn worker_options(config: &Config) -> WorkerOptions {
 /// held and logging is running. Says one line on stderr when the socket is open.
 /// `config` counts as it is now, for as long as it runs.
 pub async fn run(paths: &Paths, config: &Config) -> anyhow::Result<()> {
-    let mut signals = Signals::new()?;
+    let mut signals = StopSignals::new()?;
     let limits = Limits::default();
     let (matrix, events) = crate::matrix::spawn_with(paths.clone(), worker_options(config));
     let socket = paths.agent_socket();

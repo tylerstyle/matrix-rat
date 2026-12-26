@@ -92,6 +92,15 @@ body {
 body.mr-kbd-open {
   padding-bottom: 0;
 }
+/* The app has stopped, and the keyboard goes with the text field. The crash window has the whole
+   page from then on, whatever --vv-* were left at, or are set to by what still lives of the app. */
+body.mr-stopped {
+  left: 0;
+  top: 0;
+  width: 100%;
+  height: 100dvh;
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
 /* A fixed height: ratzilla measures #term only when the window is resized, so nothing
    above it may change its height later. */
 #bar {

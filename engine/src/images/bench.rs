@@ -12,7 +12,7 @@ use crate::action::Pane;
 use crate::app::App;
 use crate::images::{
     AVATAR_PIXELS, BROWSER_FULL_PIXELS, BROWSER_THUMBNAIL_PIXELS, DecodeLimits, Decoded,
-    check_browser_bitmap_header, decode, decode_avatar, decode_with_limits,
+    check_browser_bitmap_header, decode, decode_with_limits,
 };
 use crate::matrix::MatrixEvent;
 use crate::model::{ImageInfo, ImageSource, ItemRef, MediaRef, Message, Room, RoomKind, SendState};
@@ -57,10 +57,6 @@ pub fn decode_thumbnail(bytes: &[u8]) -> Result<Decoded, String> {
 /// Decodes `bytes` down to `BROWSER_THUMBNAIL_PIXELS` (or `BROWSER_FULL_PIXELS` when
 /// `viewer` is true) using either uncapped (`NATIVE`) or `BROWSER` decode limits, for
 /// measuring large encrypted-room images and verifying DCT-scaled JPEG decodes & caps.
-pub fn decode_measured(bytes: &[u8], capped: bool) -> Result<(u32, u32), String> {
-    decode_measured_for(bytes, capped, false)
-}
-
 pub fn decode_measured_for(bytes: &[u8], capped: bool, viewer: bool) -> Result<(u32, u32), String> {
     let limits = if capped {
         DecodeLimits::BROWSER
@@ -144,11 +140,6 @@ pub fn deliver_thumbnail(app: &mut App, key: &str, decoded: Decoded) {
         full: false,
         result: Ok(decoded),
     });
-}
-
-/// Decodes a synthetic room/user avatar with the native avatar pipeline (`96×96`).
-pub fn decode_avatar_thumb(bytes: &[u8]) -> Result<Decoded, String> {
-    decode_avatar(bytes)
 }
 
 /// Validates a synthetic avatar's header (zero pixel decoding) for the browser-native
@@ -238,14 +229,6 @@ pub fn deliver_avatar_bytes(
         bytes,
         mime,
         original,
-    });
-}
-
-/// Feeds a decoded avatar into `app` through the native `MatrixEvent::Avatar` path.
-pub fn deliver_avatar(app: &mut App, url: &str, decoded: Decoded) {
-    app.on_matrix(MatrixEvent::Avatar {
-        url: url.to_owned(),
-        result: Ok(decoded),
     });
 }
 

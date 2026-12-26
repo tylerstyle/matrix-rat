@@ -15,11 +15,10 @@ use p256::PublicKey;
 use sha2::{Digest, Sha256};
 use url::{Host, Url};
 
-use super::b64;
 use super::ece::{self, AUTH_LEN, KEY_LEN};
 use super::vapid::VapidKey;
 use crate::logsafe;
-use crate::push::{APP_ID, WebPushData};
+use crate::push::{APP_ID, WebPushData, decode};
 
 /// The longest endpoint taken. The push services' are a few hundred bytes.
 const MAX_ENDPOINT: usize = 2048;
@@ -217,7 +216,7 @@ impl Subscription {
         if pushkey.len() > MAX_PUSHKEY {
             return Err(Unusable::BadKey);
         }
-        let receiver_bytes: [u8; KEY_LEN] = b64::decode(pushkey, KEY_LEN)
+        let receiver_bytes: [u8; KEY_LEN] = decode(pushkey, KEY_LEN)
             .and_then(|bytes| bytes.try_into().ok())
             .ok_or(Unusable::BadKey)?;
         // The uncompressed form only: it is what the key derivation takes as given.
@@ -228,7 +227,7 @@ impl Subscription {
         let data: WebPushData = data
             .and_then(|data| serde_json::from_value(data).ok())
             .ok_or(Unusable::NoData)?;
-        let auth: [u8; AUTH_LEN] = b64::decode(&data.auth, AUTH_LEN)
+        let auth: [u8; AUTH_LEN] = decode(&data.auth, AUTH_LEN)
             .and_then(|bytes| bytes.try_into().ok())
             .ok_or(Unusable::BadAuth)?;
         let (endpoint, service) = allow.check(&data.endpoint).ok_or(Unusable::NotAllowed)?;

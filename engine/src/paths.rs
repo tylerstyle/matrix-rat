@@ -1,8 +1,11 @@
 //! Where configuration, data, logs and runtime files live.
 //!
 //! The profile's names for its folders and files are here. Finding the user's folders
-//! (`etcetera`) and making them with their permissions is in [`system`].
+//! (`etcetera`) and making them with their permissions is in [`system`]; what is put into
+//! one that must be this user's alone goes through [`private_files`].
 
+#[cfg(not(target_family = "wasm"))]
+pub mod private_files;
 #[cfg(not(target_family = "wasm"))]
 mod system;
 

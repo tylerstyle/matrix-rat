@@ -106,7 +106,7 @@ fn read_marker(item: &TimelineItem, last: bool) -> Option<Message> {
 /// - its item. The SDK never changes one: an edit, a reaction, a read receipt, a
 ///   decryption, a send state, the details of the message replied to, a sender's
 ///   profile or a thread's summary each put a new `Arc<TimelineItem>` in its place
-///   (matrix-sdk-ui 0.19.1 and 0.20.0: `TimelineItem::with_kind`,
+///   (matrix-sdk-ui 0.21.0: `TimelineItem::with_kind`,
 ///   `ObservableItems::replace`), and nothing in an item changes behind a shared
 ///   reference. What was made is found by the address of the item and holds the item,
 ///   so that no other item can be put at that address while it is kept: the same
@@ -302,6 +302,25 @@ impl Hasher for Prehashed {
     }
 }
 
+/// Whether a timeline of the SDK still holds events twice. The SDK has fixed every cause
+/// we knew of; what takes repeated events out ([`EventDedup`], `collect::without_repeats`,
+/// `agent::events_once`) is a net below it, and this is how the log says whether the net
+/// still catches anything: one line for a timeline, with the number of copies alone.
+#[derive(Default)]
+pub(super) struct Repeats {
+    said: bool,
+}
+
+impl Repeats {
+    /// `net` took `copies` repeated events out of its timeline.
+    pub(super) fn taken_out(&mut self, net: &'static str, copies: usize) {
+        if copies > 0 && !self.said {
+            self.said = true;
+            tracing::debug!(net, copies, "the SDK's timeline held events twice");
+        }
+    }
+}
+
 /// Reusable scratch table for [`EventDedup::dedup`].
 ///
 /// Kept per open timeline task so updates with no repeated events do a single linear
@@ -310,6 +329,7 @@ impl Hasher for Prehashed {
 pub(super) struct EventDedup {
     seen: HashSet<u64, BuildHasherDefault<Prehashed>>,
     hasher: RandomState,
+    repeats: Repeats,
 }
 
 impl EventDedup {
@@ -317,13 +337,13 @@ impl EventDedup {
     /// at its first copy's position (preserving that copy's stable `Message.id`), with
     /// the last copy's content (edits, reactions, redactions, decryptions, receipts).
     ///
-    /// Works around a `matrix-sdk-ui 0.19.1` race in `TimelineBuilder::build()` where a
-    /// live sync batch can be replayed on top of `event_cache.events()`, leaving a block
-    /// of events in the timeline twice while later updates target the trailing copy.
-    /// Fixed in 0.20.0 (matrix-rust-sdk PR #7284, and #7468 for updates sent out of
-    /// order). A timeline that fell behind its updates (`RecvError::Lagged`) could still
-    /// apply them twice (matrix-rust-sdk issue #7533) until 0.21.0 (PR #7570). Kept as
-    /// a safety net, for one pass over the messages.
+    /// A safety net, for one pass over the messages. The causes known are fixed in the
+    /// SDK we use: a live sync batch replayed on top of `event_cache.events()` while
+    /// `TimelineBuilder::build()` runs, which left a block of events in the timeline twice
+    /// while later updates targeted the trailing copy (in 0.20.0, matrix-rust-sdk PR #7284,
+    /// and #7468 for updates sent out of order), and a timeline that fell behind its
+    /// updates (`RecvError::Lagged`) and applied them twice (in 0.21.0, PR #7570).
+    /// [`Repeats`] says in the log when there was something to take out.
     pub(super) fn dedup(&mut self, messages: &mut Vec<Message>) {
         if messages.len() < 2 {
             return;
@@ -342,7 +362,10 @@ impl EventDedup {
         if !repeated {
             return;
         }
+        let before = messages.len();
         dedup_with_latest(messages);
+        self.repeats
+            .taken_out("room", before.saturating_sub(messages.len()));
     }
 }
 
@@ -668,8 +691,8 @@ pub(super) fn event_message(
     match event.content() {
         TimelineItemContent::MsgLike(content) => {
             message.thread = super::threads::summary(content, ignored);
-            // Since matrix-sdk-ui 0.20 any event can carry reactions; they are shown
-            // under messages only, as before, and those on other events are left out.
+            // Any event can carry reactions; they are shown under messages only, and those
+            // on other events are left out.
             message.reactions = event
                 .reactions()
                 .iter()
@@ -2215,6 +2238,34 @@ mod tests {
                 .iter()
                 .all(|message| message.kind != MsgKind::Undecryptable)
         );
+    }
+
+    /// The log hears once of a room's timeline that held events twice, however often it is
+    /// drawn, and nothing of the messages.
+    #[test]
+    fn the_log_says_once_that_a_room_held_events_twice() {
+        let mut clean = vec![
+            test_event("u0", "$private-a", "secret words"),
+            test_event("u1", "$private-b", "more"),
+        ];
+        clean[0].sender = "Secret Name".to_owned();
+        let mut twice = clean.clone();
+        twice.extend(clean.clone());
+        let drawn = |messages: &[Message]| {
+            crate::logging::logged("matrix_rat=debug", || {
+                let mut dedup = EventDedup::default();
+                for _ in 0..3 {
+                    dedup.dedup(&mut messages.to_vec());
+                }
+            })
+        };
+        assert_eq!(drawn(&clean), "");
+        let log = drawn(&twice);
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert!(log.contains("net=\"room\" copies=2"), "{log}");
+        for private in ["private", "secret", "Secret", "$"] {
+            assert!(!log.contains(private), "{private} in the log: {log}");
+        }
     }
 
     #[test]

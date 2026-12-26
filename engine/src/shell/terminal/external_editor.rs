@@ -166,7 +166,7 @@ mod tests {
         fn new(name: &str) -> Self {
             let path = std::env::temp_dir().join(format!(
                 "matrix-rat-test-{name}-{}",
-                crate::audio::random_hex()
+                crate::paths::private_files::random_hex()
             ));
             std::fs::create_dir_all(&path).unwrap();
             Self(path)

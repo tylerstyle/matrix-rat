@@ -17,11 +17,12 @@
 //! browser notifications ([`notify`]), the page's words ([`page`]), the cell under the
 //! pointer ([`pointer`]), pushes while the app is closed ([`push`]), the storage over a
 //! map ([`storage`]), typing on a computer ([`typing`]), the update prompt's state
-//! ([`update`]) and the visual viewport geometry ([`viewport`]). What touches the page is
-//! wasm32's only.
+//! ([`update`]) and the visual viewport geometry ([`viewport`]), among others. What
+//! touches the page is wasm32's only.
 //!
 //! The page runs live sessions (or `?demo`) with keyboard, mouse, touch, paste, files,
-//! half-block pictures, voice and audio messages played in its own `<audio>` element
+//! pictures in `<canvas>` elements over the grid (`pictures_dom`; as half-blocks in the
+//! grid where that fails), voice and audio messages played in its own `<audio>` element
 //! (`audio_dom`), the service worker, visual viewport sizing, the HTML key bar, and the
 //! native text field + Send button.
 
@@ -52,6 +53,7 @@ pub mod picture_small;
 pub mod pictures;
 pub mod pointer;
 pub mod push;
+pub mod slots;
 pub mod storage;
 pub mod tab_lock;
 pub mod typing;

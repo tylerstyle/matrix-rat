@@ -324,15 +324,9 @@ impl LeftRooms {
     /// the list (or the spaces) again.
     pub async fn due(&self) {
         let next = self.next_ask();
-        let time_to_ask = async {
-            match next {
-                Some(at) => rt::sleep_until(at).await,
-                None => std::future::pending().await,
-            }
-        };
         tokio::select! {
             () = self.wake.notified() => {}
-            () = time_to_ask => self.woke(Instant::now()),
+            () = rt::until(next) => self.woke(Instant::now()),
         }
     }
 }

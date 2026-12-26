@@ -1120,6 +1120,85 @@ async function afterStart(page, account, wait = 20000) {
   const everyStart = offersSeen.get(account) === OFFERS[1];
   return (await putAwayOffers(page, everyStart ? wait : 0)).free;
 }
+// --- The syncs of a page ---
+// A page has several at once: the room list's and the encryption's wait for news beside each
+// other, up to 30 s, and the app asks for the bridges of its rooms on a connection of its own,
+// which is answered at once. reqwest aborts the signal of every request it is done with, also
+// of one that was answered. So the request that started last says nothing about the others, and
+// this follows each until its answer has come whole, it failed, or the app let go of it.
+// To be put into the page before it loads.
+const WATCH_SYNCS = `(() => {
+  const realFetch = window.fetch;
+  const all = [];
+  window.__syncs = {
+    all,
+    running: () => all.filter((sync) => sync.to === null).length,
+    // For a check that failed: each one's connection, from when to when, and how it ended.
+    said: () => all.slice(-15).map((sync) => sync.by + " " + Math.round(sync.from) + "-" +
+      (sync.to === null ? "" : Math.round(sync.to) + " " + sync.how)),
+  };
+  window.fetch = function (input, init) {
+    const url = new URL(input instanceof Request ? input.url : input, location.href);
+    if (!url.pathname.endsWith("/sync")) return realFetch.apply(this, arguments);
+    const sync = { by: "?", from: performance.now(), to: null, how: "", status: 0 };
+    all.push(sync);
+    const ended = (how) => {
+      if (sync.to !== null) return;
+      sync.to = performance.now();
+      sync.how = sync.status ? String(sync.status) : how;
+    };
+    // The connection's name is the app's own word; nothing else of the body is kept.
+    const body = input instanceof Request ? input.clone().json() : new Response(init?.body).json();
+    body.then(({ conn_id: name }) => { if (/^[a-z-]{1,16}$/.test(name)) sync.by = name; }).catch(() => {});
+    const signal = init?.signal ?? (input instanceof Request ? input.signal : null);
+    if (signal?.aborted) ended("let go of");
+    signal?.addEventListener("abort", () => ended("let go of"), { once: true });
+    const asked = realFetch.apply(this, arguments);
+    asked.then((answer) => {
+      sync.status = answer.status;
+      return answer.clone().arrayBuffer();
+    }).then(() => ended("answered"), () => ended("failed"));
+    return asked;
+  };
+})()`;
+// Does `act` (the text of an expression) in `page`, which has WATCH_SYNCS, while a sync runs, and
+// says what became of the page's syncs and Web Locks: once the locks are free none may run any
+// more (`left`), and none may start (`started`, `later`).
+const stopWhileSyncing = (page, act) => page.eval(`(async () => {
+  const syncs = window.__syncs;
+  const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+  const held = async () => {
+    const names = (await navigator.locks.query()).held.map((lock) => lock.name);
+    return ["mr.page", "mr.worker"].filter((name) => names.includes(name)).length;
+  };
+  const hadLocks = await held() === 2;
+  const began = performance.now();
+  while (syncs.running() === 0 && performance.now() - began < 8000) await wait(10);
+  const running = syncs.running();
+  const acted = performance.now();
+  const did = ${act};
+  let [left, started, freeAfter] = [-1, -1, -1];
+  while (freeAfter < 0 && performance.now() - acted < 5000) {
+    if (await held() === 0) {
+      left = syncs.running();
+      started = syncs.all.length;
+      freeAfter = Math.round(performance.now() - acted);
+    } else await wait(10);
+  }
+  await wait(600);
+  return {
+    did, hadLocks, running, freeAfter, left, started, later: syncs.all.length,
+    acted: Math.round(acted), said: syncs.said(),
+    overlayShown: !document.getElementById("overlay")?.hidden,
+    note: localStorage.getItem("mr.crash_note") || "",
+  };
+})()`);
+// Whether all of it was right, and what a check says of it: the times only when it was not.
+const stoppedItsSyncs = (it) => it.hadLocks && it.running > 0 && it.freeAfter >= 0 && it.left === 0 && it.later === it.started;
+const syncWords = (it) => ({
+  hadLocks: it.hadLocks, running: it.running, freeAfter: it.freeAfter, left: it.left, syncs: `${it.started}->${it.later}`,
+  ...(stoppedItsSyncs(it) ? {} : { acted: it.acted, said: it.said }),
+});
 // What "I've saved it" of a new recovery key leads to: the state of the key backup, or
 // first an offer, where the server has a place for a device that catches messages while
 // the account is logged out everywhere (MSC3814: Tuwunel has it, Continuwuity 26.11 has
@@ -3920,6 +3999,108 @@ if (part("emoji-tap")) {
       await page.close();
     }
   }
+
+  // What the device cannot draw has no tile: neither one that is empty, nor the box of a missing
+  // letter. Looked at as a picture, over the first screens.
+  const points = (glyph) => [...glyph].map((c) => c.codePointAt(0).toString(16)).join("-");
+  const emptyTiles = async (page) => {
+    await page.cmd("Page.bringToFront");
+    const { data } = await page.cmd("Page.captureScreenshot", { format: "png" });
+    return page.eval(`(async () => {
+      const shot = new Image();
+      shot.src = "data:image/png;base64,${data}";
+      await shot.decode();
+      const canvas = document.createElement("canvas");
+      [canvas.width, canvas.height] = [shot.width, shot.height];
+      const ctx = canvas.getContext("2d", { willReadFrequently: true });
+      ctx.drawImage(shot, 0, 0);
+      const scale = shot.width / innerWidth;
+      const view = document.getElementById("emoji-scroll").getBoundingClientRect();
+      const empty = [];
+      let seen = 0;
+      for (const cell of document.querySelectorAll("#emoji-scroll .mr-ep-cell")) {
+        const r = cell.getBoundingClientRect();
+        // Whole in sight, and without its edge: the marked one has an outline there.
+        if (r.top < view.top || r.bottom > view.bottom) continue;
+        const [x, y, w, h] = [r.left + r.width * 0.2, r.top + r.height * 0.2, r.width * 0.6, r.height * 0.6].map((v) => Math.round(v * scale));
+        if (document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)?.closest(".mr-ep-cell") !== cell) continue;
+        const pixels = ctx.getImageData(x, y, w, h).data;
+        let ink = 0;
+        for (let i = 4; i < pixels.length; i += 4) {
+          if (Math.max(...[0, 1, 2].map((c) => Math.abs(pixels[i + c] - pixels[c]))) > 24) ink++;
+        }
+        seen++;
+        if (ink < 4) empty.push(cell.textContent);
+      }
+      return { seen, empty };
+    })()`);
+  };
+  const allTiles = (page) => page.eval("[...document.querySelectorAll('#emoji-scroll .mr-ep-cell')].map((cell) => cell.textContent)");
+  const tiles = await openPhone("emoji-tap-tiles", 390, 844, "dark");
+  let shown = [];
+  try {
+    await openWindow(tiles);
+    shown = await allTiles(tiles);
+    const screens = [];
+    for (let i = 0; i < 6; i++) {
+      screens.push(await emptyTiles(tiles));
+      await tiles.eval("(() => { const s = document.getElementById('emoji-scroll'); s.scrollTop += s.clientHeight - 60; })()");
+      await sleep(250);
+    }
+    await tiles.screenshot("emoji-tap-tiles.png");
+    ok("emoji tap: no tile without a picture among the first screens",
+      screens.every((one) => one.seen > 20 && one.empty.length === 0) && shown.length > 500,
+      JSON.stringify({ all: shown.length, seen: screens.map((one) => one.seen), empty: screens.flatMap((one) => one.empty).map(points) }));
+  } finally {
+    await tiles.close();
+  }
+  // A font that has no box for a letter it lacks, on any machine: the canvas draws nothing for
+  // such a letter, nothing for one emoji and nothing for a flag. And a canvas that gives nothing
+  // back at all. The emoji was used before, and so was another one: both are among the last used.
+  const [thumb, joy, flag] = ["\u{1F44D}", "\u{1F602}", "\u{1F1E9}\u{1F1EA}"];
+  const drawsNothingFor = (which) => `(() => {
+    const real = CanvasRenderingContext2D.prototype.fillText;
+    CanvasRenderingContext2D.prototype.fillText = function (text, ...at) {
+      if (!(${which})(text)) return real.call(this, text, ...at);
+    };
+  })()`;
+  const tilesWhere = async (which) => {
+    const page = await Page.open("emoji-tap-font", null, 390, 844);
+    try {
+      await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: drawsNothingFor(which) });
+      await page.navigate(demoUrl);
+      await page.waitText("Rooms", 30000);
+      for (const glyph of [thumb, joy]) {
+        await page.key("2", "Digit2", 50, 1);
+        await page.key("r", "KeyR", 82, 0, "r");
+        for (let i = 0; i < 100 && !(await page.eval(`(() => {
+          const slot = [...document.querySelectorAll('#quick-react-pill:not([hidden]) [data-qr-slot]')].find((el) => el.textContent.includes(${JSON.stringify(glyph)}));
+          slot?.click();
+          return !!slot; })()`)); i++) await sleep(50);
+        await sleep(150);
+      }
+      await openWindow(page);
+      const all = await allTiles(page);
+      const recent = await page.eval(`(() => {
+        const first = document.querySelector('#emoji-scroll .mr-ep-section');
+        return /recent/i.test(first.querySelector('.mr-ep-sec-head').textContent) ? [...first.querySelectorAll('.mr-ep-cell')].map((cell) => cell.textContent) : null; })()`);
+      await page.eval(`(() => { const s = document.getElementById('emoji-search'); s.value = "tears of joy";
+        s.dispatchEvent(new InputEvent('input', { bubbles: true })); })()`);
+      await sleep(400);
+      return { all, recent, found: await allTiles(page) };
+    } finally {
+      await page.close();
+    }
+  };
+  const noBox = await tilesWhere(`(text) => /^\\u{10FFFD}+$/u.test(text) || ${JSON.stringify([joy, flag])}.includes(text)`);
+  const noCanvas = await tilesWhere("() => true");
+  const told = (tiles) => ({ all: tiles.all.length, recent: tiles.recent?.length, found: tiles.found.length });
+  ok("emoji tap: an emoji that draws nothing has no tile where the font has no box for it either, in no group, not among the last used and in no search; flags stay",
+    ![...noBox.all, ...noBox.found].includes(joy) && noBox.recent?.join() === thumb && noBox.all.includes(flag) && noBox.all.length > 500,
+    JSON.stringify(told(noBox)));
+  ok("emoji tap: where the canvas gives nothing back, every emoji has its tile",
+    noCanvas.recent?.join() === [joy, thumb].join() && noCanvas.found.includes(joy) && noCanvas.all.length > shown.length && noCanvas.all.length > noBox.all.length,
+    JSON.stringify({ ...told(noCanvas), shown: shown.length, notShown: noCanvas.all.filter((glyph) => !shown.includes(glyph)).slice(0, 40).map(points) }));
 
   // At a computer the message box is in sight beside the window: no line, and the footer names
   // the emoji as before. Shift keeps the window open, and the outline goes to the click.
@@ -21886,6 +22067,82 @@ async function crashWithEmojiWindow(name, crash) {
   }
 }
 
+// Run before a page's own scripts: a module that can end as after a real trap. Once `window.__gone`
+// is set, everything the page asks of it throws, its listeners and timers too.
+const MODULE_GONE = "the module is gone (for the check)";
+const MORTAL_MODULE = `(() => {
+  const real = WebAssembly.instantiateStreaming;
+  WebAssembly.instantiateStreaming = async (...args) => {
+    const { instance, module } = await real.apply(WebAssembly, args);
+    const exports = {};
+    for (const [name, value] of Object.entries(instance.exports)) {
+      exports[name] = typeof value !== "function" ? value : (...given) => {
+        if (window.__gone) throw new WebAssembly.RuntimeError(${JSON.stringify(MODULE_GONE)});
+        return value(...given);
+      };
+    }
+    return { instance: { exports }, module };
+  };
+})()`;
+// A crash while a phone's keyboard is open, which then goes with the text field: the crash window
+// has the whole screen, whoever set the page's height before. `crash` is the text of an
+// expression that ends the app.
+async function crashWithKeyboard(name, [width, height], open, crash) {
+  const page = await Page.open(name, null, width, height);
+  try {
+    await page.cmd("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 2, mobile: true });
+    await page.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
+    await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: MORTAL_MODULE });
+    await page.navigate(demoUrl);
+    await page.waitText("Rooms", 30000);
+    await page.key("3", "Digit3", 51, 1);
+    // As on an iPhone: only the visual viewport shrinks, and moves down a little.
+    await page.eval(`(() => {
+      window.__vv = { width: ${width}, height: ${open}, offsetTop: 12, offsetLeft: 0, scale: 1 };
+      for (const prop of Object.keys(window.__vv)) {
+        Object.defineProperty(visualViewport, prop, { configurable: true, get: () => window.__vv[prop] });
+      }
+      visualViewport.dispatchEvent(new Event("resize"));
+    })()`);
+    const measure = () => page.eval(`(() => {
+      const box = (el) => { const r = el.getBoundingClientRect(); return { left: r.left, top: r.top, width: r.width, height: r.height }; };
+      const shown = document.getElementById("overlay");
+      return {
+        body: box(document.body), window: box(shown), shown: !shown.hidden,
+        keyboard: document.body.classList.contains("mr-kbd-open"),
+        cut: shown.scrollHeight - shown.clientHeight,
+        hidden: [...shown.querySelectorAll("button, a")].filter((el) => {
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)?.closest("button, a") !== el;
+        }).map((el) => el.id),
+      };
+    })()`);
+    await sleep(300);
+    const before = await measure();
+    await page.eval(crash);
+    await sleep(200);
+    // The keyboard goes: once with the page moving first and no word of its last size, as an
+    // iPhone's web app does at times, then with it.
+    const states = [];
+    for (const step of [{ offsetTop: 4 }, { offsetTop: 0, height }]) {
+      await page.eval(`Object.assign(window.__vv, ${JSON.stringify(step)});
+        visualViewport.dispatchEvent(new Event(${JSON.stringify("height" in step ? "resize" : "scroll")})); true`);
+      await sleep(400);
+      states.push(await measure());
+    }
+    await page.screenshot(`${name}.png`);
+    const bar = await page.eval("document.getElementById('bar').getBoundingClientRect().height");
+    const whole = (now) => now.shown && now.body.left === 0 && now.body.top === 0 && now.body.width === width &&
+      now.body.height === height && Math.abs(now.window.top + now.window.height - height) < 1 && now.window.top <= bar + 40;
+    return {
+      ok: before.keyboard && before.body.height === open && !before.shown && states.every(whole),
+      told: JSON.stringify({ before: before.body, after: states.map(({ body, window, cut, hidden }) => ({ body, window, cut, hidden })) }),
+    };
+  } finally {
+    await page.close().catch(() => {});
+  }
+}
+
 if (part("crash-note")) {
   const sampleNote = [
     "matrix-rat crash note",
@@ -22117,6 +22374,16 @@ if (part("crash-note")) {
       return true;
     })()`);
     ok("crash-note: a trap with the emoji window open leaves nothing on the page but the crash window, which has the focus", it.ok, it.told);
+  }
+
+  // 4d. The module is gone while a phone's keyboard is open.
+  for (const [way, size, open] of [["upright", [390, 844], 440], ["sideways", [844, 390], 150]]) {
+    const it = await crashWithKeyboard(`crash-note-keyboard-${way}`, size, open, `(() => {
+      window.__gone = true;
+      window.dispatchEvent(new ErrorEvent("error", { error: new WebAssembly.RuntimeError("unreachable") }));
+      return true;
+    })()`);
+    ok(`crash-note: a trap with a phone's keyboard open (${way}) leaves the crash window the whole screen once the keyboard is gone`, it.ok, it.told);
   }
 
   // 5. Logged-in session: click View pill -> Modal::CrashNote (Copy + Esc) -> Doctor read-only ->
@@ -22510,6 +22777,15 @@ if (only?.has("crash-note-panic")) {
       it.ok && it.draftCopied, it.told);
   }
 
+  // 2c. A panic with a phone's keyboard open: what still lives of the module follows the page.
+  {
+    const it = await crashWithKeyboard("crash-note-panic-keyboard", [390, 844], 440, `(() => {
+      try { window.wasmBindings.test_crash_hook_panic(); } catch (_) { return true; }
+      return false;
+    })()`);
+    ok("crash-note-panic: a panic with a phone's keyboard open leaves the crash window the whole screen once the keyboard is gone", it.ok, it.told);
+  }
+
   // 3. Real Wasm panic when localStorage.setItem throws (quota / private mode, Finding #18):
   //    overlay still displays the sanitized note with honest "Not saved locally ... copy it now" hint.
   const quotaPage = await Page.open("crash-note-panic-quota", pageUrl, 1280, 800);
@@ -22833,32 +23109,7 @@ if (only?.has("crash-note-panic")) {
     let panicTab2 = null;
     let panicToken = "";
     try {
-      await panicLive.cmd("Page.addScriptToEvaluateOnNewDocument", {
-        source: `(() => {
-          const origFetch = window.fetch;
-          const st = window.__panicSync = {
-            count: 0,
-            activeSignal: null,
-            abortAt: -1,
-          };
-          window.fetch = function(input, init) {
-            const url = typeof input === "string" ? input : (input && input.url) || "";
-            if (url.includes("/sync")) {
-              st.count += 1;
-              const sig = (init && init.signal) || (input && input.signal) || null;
-              if (sig) {
-                st.activeSignal = sig;
-                st.abortAt = -1;
-                const watchSig = sig;
-                watchSig.addEventListener("abort", () => {
-                  if (st.activeSignal === watchSig) st.abortAt = performance.now();
-                }, { once: true });
-              }
-            }
-            return origFetch.apply(this, arguments);
-          };
-        })()`,
-      });
+      await panicLive.cmd("Page.addScriptToEvaluateOnNewDocument", { source: WATCH_SYNCS });
       await panicLive.navigate(liveUrl);
       await panicLive.waitText("Log in to Matrix", 60000);
       secret("bobpass");
@@ -22877,17 +23128,7 @@ if (only?.has("crash-note-panic")) {
         secrets.push(rec.user, rec.device);
         panicToken = rec.tokens?.access ?? "";
       }
-      // Wait for an active `/sync` long-poll to be in flight.
-      let hasActiveSync = false;
-      for (let i = 0; i < 80 && !hasActiveSync; i++) {
-        hasActiveSync = await panicLive.eval(
-          "!!window.__panicSync?.activeSignal && !window.__panicSync.activeSignal.aborted",
-        );
-        if (!hasActiveSync) await sleep(100);
-      }
-      const panicRes = await panicLive.eval(`(async () => {
-        const st = window.__panicSync;
-        const locksBefore = (await navigator.locks.query()).held.map((l) => l.name);
+      const panicRes = await stopWhileSyncing(panicLive, `(() => {
         const hasHook = typeof window.wasmBindings?.test_crash_hook_panic === "function";
         const btn = document.createElement("button");
         btn.hidden = true;
@@ -22905,55 +23146,15 @@ if (only?.has("crash-note-panic")) {
         });
         btn.click();
         btn.remove();
-        let locksFreeAt = -1;
-        let abortedAtFree = false;
-        let syncsAtFree = -1;
-        const t0 = performance.now();
-        while (performance.now() - t0 < 5000) {
-          const held = (await navigator.locks.query()).held.map((l) => l.name);
-          if (!held.includes("mr.page") && !held.includes("mr.worker")) {
-            locksFreeAt = performance.now();
-            abortedAtFree = !!st.activeSignal && st.activeSignal.aborted;
-            syncsAtFree = st.count;
-            break;
-          }
-          await new Promise((r) => setTimeout(r, 10));
-        }
-        await new Promise((r) => setTimeout(r, 600));
-        return {
-          hasHook,
-          trapped,
-          trapKind,
-          hadLocksBefore: locksBefore.includes("mr.page") && locksBefore.includes("mr.worker"),
-          locksFree: locksFreeAt >= 0,
-          abortedBeforeOrAtFree: abortedAtFree && st.abortAt > 0 && st.abortAt <= locksFreeAt + 15,
-          abortedAtFree,
-          syncsAtFree,
-          syncsAfter: st.count,
-          overlayShown: !document.getElementById("overlay")?.hidden,
-          note: localStorage.getItem("mr.crash_note") || "",
-        };
+        return { hasHook, trapped, trapKind };
       })()`);
       panicTab2 = await Page.open("crash-note-panic-live-tab2", liveUrl, 1280, 800, "dark", panicLive.browserContextId);
       const tab2Synced = await panicTab2.waitFor((t) => isSyncedScreen(t), "tab 2 takes over after logged-in panic", 60000);
-      ok("crash-note-panic: real UI-handler panic in logged-in tab aborts active /sync before releasing mr.worker and lets tab 2 take over",
-        synced && hasActiveSync && panicRes.hasHook && panicRes.trapped && panicRes.hadLocksBefore &&
-        panicRes.locksFree && panicRes.abortedBeforeOrAtFree &&
-        panicRes.syncsAfter === panicRes.syncsAtFree &&
+      ok("crash-note-panic: real UI-handler panic in logged-in tab ends every /sync before releasing mr.worker, starts none after, and lets tab 2 take over",
+        synced && stoppedItsSyncs(panicRes) && panicRes.did.hasHook && panicRes.did.trapped &&
         panicRes.overlayShown && panicRes.note.includes("where: web/src/start.rs:") &&
         tab2Synced,
-        JSON.stringify({
-          synced,
-          hasActiveSync,
-          hasHook: panicRes.hasHook,
-          trapped: panicRes.trapped,
-          trapKind: panicRes.trapKind,
-          locksFree: panicRes.locksFree,
-          abortedAtFree: panicRes.abortedAtFree,
-          abortedBeforeOrAtFree: panicRes.abortedBeforeOrAtFree,
-          syncs: `${panicRes.syncsAtFree}->${panicRes.syncsAfter}`,
-          tab2Synced,
-        }));
+        JSON.stringify({ synced, ...panicRes.did, ...syncWords(panicRes), tab2Synced }));
     } finally {
       if (panicTab2) await panicTab2.close().catch(() => {});
       if (panicToken) {
@@ -23684,34 +23885,9 @@ if (part("browser-crash-safety")) {
       const resumeLogsBefore = consoleLines.filter((l) => l.includes("page resumed: re-acquired worker lock")).length;
       await blockedTab.cmd("Emulation.setFocusEmulationEnabled", { enabled: false });
       tabB = await Page.open("h4-freeze-b", "", 1280, 800, "dark", blockedTab.browserContextId, false);
-      // Install a fetch `/sync` AbortSignal spy before Tab B loads so the trap check below
-      // observes the live in-flight `/sync` long-poll abort BEFORE `mr.worker` is released.
-      await tabB.cmd("Page.addScriptToEvaluateOnNewDocument", {
-        source: `(() => {
-          const origFetch = window.fetch;
-          const st = window.__h4SyncSpy = {
-            count: 0,
-            activeSignal: null,
-            abortAt: -1,
-          };
-          window.fetch = function(input, init) {
-            const url = typeof input === "string" ? input : (input && input.url) || "";
-            if (url.includes("/sync")) {
-              st.count += 1;
-              const sig = (init && init.signal) || (input && input.signal) || null;
-              if (sig) {
-                st.activeSignal = sig;
-                st.abortAt = -1;
-                const watchSig = sig;
-                watchSig.addEventListener("abort", () => {
-                  if (st.activeSignal === watchSig) st.abortAt = performance.now();
-                }, { once: true });
-              }
-            }
-            return origFetch.apply(this, arguments);
-          };
-        })()`,
-      });
+      // Before Tab B loads, so that the trap check below sees every `/sync` end BEFORE
+      // `mr.worker` is released.
+      await tabB.cmd("Page.addScriptToEvaluateOnNewDocument", { source: WATCH_SYNCS });
       await sleep(200);
       await blockedTab.cmd("Page.setWebLifecycleState", { state: "frozen" });
       await sleep(300);
@@ -23786,45 +23962,14 @@ if (part("browser-crash-safety")) {
         `freeze=${freeze2After - freeze2Before}, resumed=${resumedOk}, stillRunning=${tabBStillRunning}`);
 
       // 3d. Synthetic unhandledrejection in a logged-in tab fences and stops the worker:
-      //     the active `/sync` AbortSignal must abort BEFORE `mr.worker` releases, and
+      //     every running `/sync` must have ended BEFORE `mr.worker` releases, and
       //     even a freshly sent room message must trigger zero further `/sync` requests.
-      let tabBHasActiveSync = false;
-      for (let i = 0; i < 80 && !tabBHasActiveSync; i++) {
-        tabBHasActiveSync = await tabB.eval(
-          "!!window.__h4SyncSpy?.activeSignal && !window.__h4SyncSpy.activeSignal.aborted",
-        );
-        if (!tabBHasActiveSync) await sleep(100);
-      }
-      const m1Res = await tabB.eval(`(async () => {
-        const st = window.__h4SyncSpy;
-        const locksBefore = (await navigator.locks.query()).held.map((l) => l.name);
+      const m1Res = await stopWhileSyncing(tabB, `(() => {
         window.dispatchEvent(new PromiseRejectionEvent("unhandledrejection", {
           promise: Promise.resolve(),
           reason: new Error("CANARY_H4_REJ"),
         }));
-        let locksFreeAt = -1;
-        let abortedAtFree = false;
-        let syncsAtFree = -1;
-        const t0 = performance.now();
-        while (performance.now() - t0 < 5000) {
-          const held = (await navigator.locks.query()).held.map((l) => l.name);
-          if (!held.includes("mr.page") && !held.includes("mr.worker")) {
-            locksFreeAt = performance.now();
-            abortedAtFree = !!st.activeSignal && st.activeSignal.aborted;
-            syncsAtFree = st.count;
-            break;
-          }
-          await new Promise((r) => setTimeout(r, 10));
-        }
-        return {
-          hadLocksBefore: locksBefore.includes("mr.page") && locksBefore.includes("mr.worker"),
-          locksFree: locksFreeAt >= 0,
-          abortedAtFree,
-          abortedBeforeOrAtFree: abortedAtFree && st.abortAt > 0 && st.abortAt <= locksFreeAt + 15,
-          syncsAtFree,
-          overlayShown: !document.getElementById('overlay')?.hidden,
-          note: localStorage.getItem('mr.crash_note') || '',
-        };
+        return true;
       })()`);
       // Send a live room message right after locks free: any still-running worker would
       // wake its long-poll and issue a follow-up `/sync` immediately.
@@ -23840,22 +23985,13 @@ if (part("browser-crash-safety")) {
         ).catch(() => {});
       }
       await sleep(1000);
-      const syncsAfterTrap = await tabB.eval("window.__h4SyncSpy?.count ?? -1");
-      ok("browser-crash-safety: unhandledrejection in logged-in tab aborts active /sync before releasing mr.worker and issues zero further /sync",
-        tabBHasActiveSync && m1Res.hadLocksBefore && m1Res.locksFree &&
-        m1Res.abortedBeforeOrAtFree && syncsAfterTrap === m1Res.syncsAtFree &&
+      const syncsAfterTrap = await tabB.eval("window.__syncs?.all.length ?? -1");
+      ok("browser-crash-safety: unhandledrejection in logged-in tab ends every /sync before releasing mr.worker and issues zero further /sync",
+        stoppedItsSyncs(m1Res) && syncsAfterTrap === m1Res.started &&
         m1Res.overlayShown &&
         m1Res.note.includes("where: unhandled-rejection\n") &&
         !m1Res.note.includes("CANARY_H4_REJ"),
-        JSON.stringify({
-          tabBHasActiveSync,
-          hadLocksBefore: m1Res.hadLocksBefore,
-          locksFree: m1Res.locksFree,
-          abortedAtFree: m1Res.abortedAtFree,
-          abortedBeforeOrAtFree: m1Res.abortedBeforeOrAtFree,
-          syncs: `${m1Res.syncsAtFree}->${syncsAfterTrap}`,
-          overlayShown: m1Res.overlayShown,
-        }));
+        JSON.stringify({ ...syncWords(m1Res), afterMessage: syncsAfterTrap, overlayShown: m1Res.overlayShown }));
 
       // 3e. Blocked deleteDatabase under an exclusive `mr.idb` lock (an external or older-build
       //     same-origin connection holds `{store}::event_cache` without holding `mr.idb`):
@@ -28009,6 +28145,8 @@ const expected = (line) =>
   (line.startsWith("[sri-retry] [worker error] ") &&
     line.includes("/icons/badge-96.png") &&
     /integrity|SRI/i.test(line)) ||
+  // The module that crash-note ends: its listeners and timers go on, and throw.
+  line.includes(`[exception] Uncaught RuntimeError: ${MODULE_GONE}`) ||
   (only?.has("crash-note-panic") &&
     (/^\[log\] matrix-rat: stopped by a panic at web\/src\/start\.rs:\d+$/.test(line) ||
      /^\[log\] matrix-rat: this page had stopped before; a task left over panicked at web\/src\/start\.rs:\d+$/.test(line) ||

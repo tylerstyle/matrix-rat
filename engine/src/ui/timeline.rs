@@ -36,7 +36,8 @@ pub struct Row {
     /// The message that can be selected through this row; `None` for dividers,
     /// spacing and system lines.
     msg: Option<usize>,
-    /// The message this row was produced for, selectable or not.
+    /// The message this row was produced for, selectable or not. (For the rows of a message
+    /// that cannot be selected it is set once they are all laid out.)
     source: usize,
     /// Clickable column ranges inside the row.
     hits: Vec<(u16, u16, HitId)>,
@@ -144,7 +145,7 @@ impl Row {
         Self {
             line,
             msg,
-            source: 0,
+            source: msg.unwrap_or(0),
             hits: Vec::new(),
             image: None,
             big: None,
@@ -595,20 +596,15 @@ fn sound_rows(message: &Message, rich: &Rich) -> Option<bool> {
 fn preview_rows(preview: &Preview, msg: usize, body_width: usize, theme: &Theme) -> Vec<Row> {
     const BAR: &str = "│ ";
     let room = body_width.saturating_sub(width(BAR)).max(1);
-    let row = |text: String, style: Style| Row {
-        line: Line::from(vec![
-            Span::raw(INDENT),
-            Span::styled(BAR, theme.style(Role::Muted)),
-            Span::styled(text, style),
-        ]),
-        msg: Some(msg),
-        source: msg,
-        hits: Vec::new(),
-        image: None,
-        big: None,
-        emotes: Vec::new(),
-        audio: None,
-        free: Free::End,
+    let row = |text: String, style: Style| {
+        Row::plain(
+            Line::from(vec![
+                Span::raw(INDENT),
+                Span::styled(BAR, theme.style(Role::Muted)),
+                Span::styled(text, style),
+            ]),
+            Some(msg),
+        )
     };
     let title = Style {
         fg: theme.style(Role::Text).fg,
@@ -1029,18 +1025,14 @@ fn message_rows(i: usize, message: &Message, before: Before, lay: &Lay, out: &mu
                 Vec::new()
             };
             rows.push(Row {
-                line: Line::from(vec![
-                    Span::raw(INDENT),
-                    Span::styled(shown, theme.style(Role::ReplyQuote)),
-                ]),
-                msg: Some(i),
-                source: i,
                 hits,
-                image: None,
-                big: None,
-                emotes: Vec::new(),
-                audio: None,
-                free: Free::End,
+                ..Row::plain(
+                    Line::from(vec![
+                        Span::raw(INDENT),
+                        Span::styled(shown, theme.style(Role::ReplyQuote)),
+                    ]),
+                    Some(i),
+                )
             });
         }
 
@@ -1070,19 +1062,13 @@ fn message_rows(i: usize, message: &Message, before: Before, lay: &Lay, out: &mu
                     Slot::Cells(cols, count) => {
                         for row in 0..*count {
                             rows.push(Row {
-                                line: Line::from(Span::raw(INDENT)),
-                                msg: Some(i),
-                                source: i,
                                 hits: vec![(start, start + cols, HitId::Image(i))],
                                 image: Some(ImageRow {
                                     row,
                                     cols: *cols,
                                     rows: *count,
                                 }),
-                                big: None,
-                                emotes: Vec::new(),
-                                audio: None,
-                                free: Free::End,
+                                ..Row::plain(Line::from(Span::raw(INDENT)), Some(i))
                             });
                         }
                     }
@@ -1090,19 +1076,15 @@ fn message_rows(i: usize, message: &Message, before: Before, lay: &Lay, out: &mu
                         let text = truncate(&format!("🖼  {} — {reason}", image.name), body_width);
                         let end = start + width(&text) as u16;
                         rows.push(Row {
-                            line: Line::from(vec![
-                                Span::raw(INDENT),
-                                Span::styled(text, theme.style(Role::Muted)),
-                            ]),
-                            msg: Some(i),
-                            source: i,
                             // Clicking tries again, through the viewer.
                             hits: vec![(start, end, HitId::Image(i))],
-                            image: None,
-                            big: None,
-                            emotes: Vec::new(),
-                            audio: None,
-                            free: Free::End,
+                            ..Row::plain(
+                                Line::from(vec![
+                                    Span::raw(INDENT),
+                                    Span::styled(text, theme.style(Role::Muted)),
+                                ]),
+                                Some(i),
+                            )
                         });
                     }
                     Slot::Failed(_) | Slot::Off => {}
@@ -1326,15 +1308,11 @@ fn message_rows(i: usize, message: &Message, before: Before, lay: &Lay, out: &mu
                     }
                 }
                 rows.push(Row {
-                    line: Line::from(spans),
-                    msg: Some(i),
-                    source: i,
                     hits,
-                    image: None,
-                    big: None,
                     emotes: spots,
                     audio,
                     free,
+                    ..Row::plain(Line::from(spans), Some(i))
                 });
                 rows.extend(own_rows);
             }
@@ -1388,16 +1366,11 @@ fn message_rows(i: usize, message: &Message, before: Before, lay: &Lay, out: &mu
             let chip = truncate(&whole, body_width);
             let chip_width = width(&chip);
             if col + chip_width > max_width && !hits.is_empty() {
+                let full = std::mem::replace(&mut spans, vec![Span::raw(INDENT)]);
                 rows.push(Row {
-                    line: Line::from(std::mem::replace(&mut spans, vec![Span::raw(INDENT)])),
-                    msg: Some(i),
-                    source: i,
                     hits: std::mem::take(&mut hits),
-                    image: None,
-                    big: None,
                     emotes: std::mem::take(&mut spots),
-                    audio: None,
-                    free: Free::End,
+                    ..Row::plain(Line::from(full), Some(i))
                 });
                 col = INDENT.len();
             }
@@ -1433,15 +1406,9 @@ fn message_rows(i: usize, message: &Message, before: Before, lay: &Lay, out: &mu
         }
         if !hits.is_empty() {
             rows.push(Row {
-                line: Line::from(spans),
-                msg: Some(i),
-                source: i,
                 hits,
-                image: None,
-                big: None,
                 emotes: spots,
-                audio: None,
-                free: Free::End,
+                ..Row::plain(Line::from(spans), Some(i))
             });
         }
         if let Some(thread) = &message.thread {
@@ -1502,15 +1469,8 @@ fn thread_row(thread: &ThreadSummary, msg: usize, body_width: usize, theme: &The
     }
     let start = INDENT.len() as u16;
     Row {
-        line: Line::from(spans),
-        msg: Some(msg),
-        source: msg,
         hits: vec![(start, start + used as u16, HitId::Thread(msg))],
-        image: None,
-        big: None,
-        emotes: Vec::new(),
-        audio: None,
-        free: Free::End,
+        ..Row::plain(Line::from(spans), Some(msg))
     }
 }
 
@@ -1630,15 +1590,8 @@ fn push_poll_rows(
                 Vec::new()
             };
             rows.push(Row {
-                line: Line::from(spans),
-                msg: Some(i),
-                source: i,
                 hits,
-                image: None,
-                big: None,
-                emotes: Vec::new(),
-                audio: None,
-                free: Free::End,
+                ..Row::plain(Line::from(spans), Some(i))
             });
         };
 

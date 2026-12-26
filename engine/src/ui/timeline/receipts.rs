@@ -653,18 +653,11 @@ mod tests {
         let theme = Theme::builtin(DEFAULT_THEME).unwrap();
         // Wide 40: the marker's "…" is at column 37, the picture on columns 36 and 37.
         let mut row = Row {
-            line: Line::from(format!("{}  ", "x".repeat(36))),
-            msg: Some(0),
-            source: 0,
-            hits: Vec::new(),
-            image: None,
-            big: None,
             emotes: vec![EmoteSpot {
                 col: 36,
                 url: "mxc://a/b".into(),
             }],
-            audio: None,
-            free: Free::End,
+            ..Row::plain(Line::from(format!("{}  ", "x".repeat(36))), Some(0))
         };
         mark(&mut row, &readers(&["bob"], 1), false, 40, &theme);
         let text = row.line.to_string();
@@ -705,18 +698,11 @@ mod tests {
         let theme = Theme::builtin(DEFAULT_THEME).unwrap();
         let marked = |line: String, col: u16| {
             let mut row = Row {
-                line: Line::from(line),
-                msg: Some(0),
-                source: 0,
-                hits: Vec::new(),
-                image: None,
-                big: None,
                 emotes: vec![EmoteSpot {
                     col,
                     url: "mxc://a/b".into(),
                 }],
-                audio: None,
-                free: Free::End,
+                ..Row::plain(Line::from(line), Some(0))
             };
             mark(&mut row, &readers(&["bob"], 1), false, 40, &theme);
             assert_eq!(width(&row.line.to_string()), 40);
