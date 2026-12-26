@@ -360,8 +360,20 @@ impl App {
     /// The session ends: nothing of it is waited for any more.
     pub(super) fn forget_collections(&mut self) {
         self.stop_summary();
-        self.collect.archive = None;
-        self.collect.gallery = None;
+        let CollectState {
+            archive,
+            gallery,
+            // Ended with the summary, just now.
+            start: _,
+            running: _,
+            // Counts on.
+            requests: _,
+            // The setting, and what it comes to here.
+            summary_setting: _,
+            command: _,
+        } = &mut self.collect;
+        *archive = None;
+        *gallery = None;
     }
 
     // ----- the archive -------------------------------------------------------------

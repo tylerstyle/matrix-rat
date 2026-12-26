@@ -117,7 +117,9 @@ use crate::matrix::{
     MatrixCmd, MatrixEvent, MatrixHandle, Recovered, RecoveryStatus, RoomCategory, RoomSummary,
     SyncStatus,
 };
-use crate::modal::{EmojiPicker, LoginForm, Modal, Pick, ReportForm, Setting, SettingsMenu};
+use crate::modal::{
+    EmojiPicker, LoginForm, Modal, Pick, ReportForm, Setting, SettingKind, SettingsMenu,
+};
 use crate::model::{
     ItemRef, Message, MsgKind, OWN_NAME, Reaction, Room, RoomKind, SendState, demo_rooms,
 };
@@ -628,6 +630,34 @@ pub struct SidebarState {
     pub hidden: bool,
     pub scroll: usize,
     pub reveal_cursor: bool,
+}
+
+impl SidebarState {
+    /// The session ended: what was looked for in the list, and the place in it, are not the
+    /// next one's. The look of the list stays.
+    fn reset_session(&mut self) {
+        let Self {
+            cursor,
+            filter,
+            filter_active,
+            filter_opened,
+            unread_only,
+            people_only,
+            scroll,
+            // The settings.
+            width: _,
+            hidden: _,
+            // Only asks the next draw for the cursor's row.
+            reveal_cursor: _,
+        } = self;
+        *cursor = 0;
+        filter.clear();
+        *filter_active = false;
+        *filter_opened = false;
+        *unread_only = false;
+        *people_only = false;
+        *scroll = 0;
+    }
 }
 
 #[derive(Default)]
@@ -1360,7 +1390,7 @@ impl App {
         } else {
             demo_rooms()
         };
-        let mut app = Self::with_theme(theme, rooms, probes, storage);
+        let mut app = Self::with_theme(theme, rooms, config, probes, storage);
         app.is_demo = matrix.is_none();
         if matrix.is_some() {
             app.sync = Some(SyncStatus::Connecting);
@@ -1369,22 +1399,9 @@ impl App {
         app.truecolor = truecolor;
         app.no_color = app.probes.no_color();
         app.theme_names = Theme::available(app.storage.as_ref());
-        app.sidebar.width = config.sidebar_width;
-        app.sidebar.hidden = config.sidebar_hidden;
-        app.typing_notices = config.typing_notices;
-        app.read_receipts = config.read_receipts;
-        app.do_not_disturb = config.do_not_disturb;
-        app.window_title = config.window_title;
-        app.read_markers = config.read_markers;
-        app.remove_picture_metadata = config.remove_picture_metadata;
-        app.search_history = config.search_history;
-        app.esc_closes_chat = config.esc_closes_chat;
-        app.rooms_bar = config.rooms_bar;
-        app.mouse = config.mouse;
         app.found.image_mode = config.images;
         app.found.secret_store = config.secret_store;
         app.found.ignored_settings = config.ignored.clone();
-        app.download_dir = config.download_dir.clone();
         app.audio = playback::AudioState::new(
             app.probes.as_ref(),
             &config.audio_player,
@@ -1395,26 +1412,7 @@ impl App {
         app.collect
             .set_summary_setting(&config.summary_command, app.probes.as_ref());
         app.notification_click_command = Some(config.notification_click_command.clone());
-        app.room_previews = config.room_previews;
-        app.link_previews = config.link_previews;
-        app.date_style = config.date_style;
-        app.skin_tone = config.skin_tone;
-        app.big_emoji = config.big_emoji;
-        app.animated_images = config.animated_images;
-        app.images.set_animated_images(config.animated_images);
-        app.quick_reactions_config = config.quick_reactions.clone();
-        app.phone_enter = config.phone_enter;
-        app.text_size = config
-            .text_size
-            .clamp(crate::config::TEXT_SIZE_MIN, crate::config::TEXT_SIZE_MAX);
-        app.record_voice = config.record_voice;
-        app.push.wanted = config.push_when_closed;
-        app.notify_mode = config.notifications;
         app.notify_auto = app.probes.notify_auto();
-        if config.notifications != crate::notify::NotifyMode::Off {
-            app.notify_mode_on = config.notifications;
-        }
-        app.notification_preview = config.notification_preview;
         app.color_scheme = color_scheme;
         app.base_theme = config.theme.clone();
         app.theme_dark = dark.clone();
@@ -1465,21 +1463,43 @@ impl App {
         let mut app = Self::with_theme(
             Theme::builtin(DEFAULT_THEME).expect("default theme"),
             demo_rooms(),
+            &Self::demo_config(),
             Box::new(crate::probes::TestProbes::default()),
             Box::new(crate::storage::FsStorage::default()),
         );
-        // Not the machine's own folder, so screens look the same everywhere.
-        app.download_dir = "~/Downloads".to_owned();
         app.caught_up = true;
         app
     }
 
+    /// The settings of [`Self::demo`]: the defaults, but for what is named here.
+    #[cfg(any(test, feature = "fuzzing"))]
+    fn demo_config() -> Config {
+        Config {
+            // One line a room: most of the screens the tests look at have the list in them.
+            room_previews: false,
+            // Not the machine's own folder, so screens look the same everywhere.
+            download_dir: "~/Downloads".to_owned(),
+            ..Config::default()
+        }
+    }
+
+    /// The app in `theme` with the plain values of `config`. What of it needs the machine
+    /// (programs, themes, keys) is [`Self::new_in_scheme`]'s.
     fn with_theme(
         theme: Theme,
         rooms: Vec<Room>,
+        config: &Config,
         probes: Box<dyn Probes>,
         storage: Box<dyn Storage>,
     ) -> Self {
+        use crate::notify::NotifyMode;
+        let mut images = crate::images::ImageStore::new(crate::images::Graphics::halfblocks());
+        images.set_animated_images(config.animated_images);
+        // What switching the notifications on brings back.
+        let notify_mode_on = match config.notifications {
+            NotifyMode::Off | NotifyMode::Auto => NotifyMode::Auto,
+            on @ (NotifyMode::Desktop | NotifyMode::Terminal) => on,
+        };
         Self {
             platform: crate::platform::Platform::Terminal,
             browser_login: true,
@@ -1508,7 +1528,8 @@ impl App {
             active: 0,
             focus: Pane::Composer,
             sidebar: SidebarState {
-                width: Config::default().sidebar_width,
+                width: config.sidebar_width,
+                hidden: config.sidebar_hidden,
                 ..SidebarState::default()
             },
             timeline: TimelineState::default(),
@@ -1535,8 +1556,8 @@ impl App {
             first_room: Default::default(),
             reopen_room: None,
             chat_closed: false,
-            esc_closes_chat: true,
-            rooms_bar: true,
+            esc_closes_chat: config.esc_closes_chat,
+            rooms_bar: config.rooms_bar,
             active_from: None,
             mention_from: None,
             room_history: Vec::new(),
@@ -1550,39 +1571,41 @@ impl App {
             field_taken: None,
             field_stale: false,
             field_place: None,
-            typing_notices: true,
-            read_receipts: true,
-            do_not_disturb: false,
-            window_title: true,
+            typing_notices: config.typing_notices,
+            read_receipts: config.read_receipts,
+            do_not_disturb: config.do_not_disturb,
+            window_title: config.window_title,
             title_written: None,
             found: Default::default(),
-            read_markers: true,
-            remove_picture_metadata: false,
-            search_history: true,
+            read_markers: config.read_markers,
+            remove_picture_metadata: config.remove_picture_metadata,
+            search_history: config.search_history,
             history_run: crate::matrix::HistoryRun::Off,
-            mouse: true,
+            mouse: config.mouse,
             pending_copy: None,
-            notify_mode: crate::notify::NotifyMode::Off,
-            notify_mode_on: crate::notify::NotifyMode::Auto,
+            notify_mode: config.notifications,
+            notify_mode_on,
             notify_auto: crate::notify::NotifyMode::Terminal,
             notification_permission: crate::notify::NotificationPermission::Default,
-            notification_preview: true,
+            notification_preview: config.notification_preview,
             count_notices: Vec::new(),
             detailed_notices: Default::default(),
             counted_notices: Default::default(),
-            room_previews: false,
-            link_previews: crate::config::LinkPreviews::Off,
-            date_style: crate::dates::DateStyle::DayMonth,
-            skin_tone: crate::emoji::SkinTone::Default,
-            big_emoji: true,
-            animated_images: crate::config::AnimatedImages::Auto,
-            quick_reactions_config: None,
+            room_previews: config.room_previews,
+            link_previews: config.link_previews,
+            date_style: config.date_style,
+            skin_tone: config.skin_tone,
+            big_emoji: config.big_emoji,
+            animated_images: config.animated_images,
+            quick_reactions_config: config.quick_reactions.clone(),
             today: crate::dates::Clock::System.today(),
             date_clock: crate::dates::Clock::System,
-            phone_enter: crate::config::PhoneEnter::Newline,
-            text_size: crate::config::TEXT_SIZE_DEFAULT,
-            record_voice: false,
-            push: Default::default(),
+            phone_enter: config.phone_enter,
+            text_size: config
+                .text_size
+                .clamp(crate::config::TEXT_SIZE_MIN, crate::config::TEXT_SIZE_MAX),
+            record_voice: config.record_voice,
+            push: push::PushState::new(config.push_when_closed),
             doctor_generation: 0,
             previews: crate::previews::PreviewStore::default(),
             spaces: Vec::new(),
@@ -1594,7 +1617,7 @@ impl App {
             logged_out: false,
             session_started: None,
             pending_notices: Vec::new(),
-            download_dir: String::new(),
+            download_dir: config.download_dir.clone(),
             notification_click_command: None,
             saving: Default::default(),
             saved: Default::default(),
@@ -1627,7 +1650,7 @@ impl App {
             suspend_requested: false,
             editor_request: None,
             dirty: true,
-            images: crate::images::ImageStore::new(crate::images::Graphics::halfblocks()),
+            images,
             threads: Default::default(),
             attach: Default::default(),
             big_uploads: Default::default(),
@@ -3297,6 +3320,10 @@ impl App {
         if !setting.available_on(self.platform) {
             return;
         }
+        // ◂ ▸ are for a value: a field and a window open with Enter.
+        if delta != 0 && !matches!(setting.kind(), SettingKind::Switch | SettingKind::Choice) {
+            return;
+        }
         match setting {
             Setting::Theme => self.step_theme(if delta < 0 { -1 } else { 1 }),
             Setting::ThemePairing => self.toggle_theme_pairing(),
@@ -3510,65 +3537,36 @@ impl App {
             | Setting::TranslateCommand
             | Setting::TranslateLanguage
             | Setting::SummaryCommand => {
-                if delta == 0
-                    && let Some(text) = self.setting_text(setting)
-                    && let Some(Modal::Settings(menu)) = &mut self.modal
-                {
-                    menu.editing = Some(LineEdit::from(text.as_str()));
+                if let SettingKind::Text(typed) = setting.kind() {
+                    let text = self.setting_text(typed);
+                    if let Some(Modal::Settings(menu)) = &mut self.modal {
+                        menu.editing = Some(LineEdit::from(text.as_str()));
+                    }
                 }
             }
             Setting::KeepNotes => self.toggle_keep_notes(),
-            Setting::Keys => {
-                if delta == 0 {
-                    self.open_keybinds_editor();
-                }
-            }
+            Setting::Keys => self.open_keybinds_editor(),
             Setting::Connection => {}
             Setting::Doctor => {
-                if delta == 0 {
-                    // In the settings' place; any other popup stays.
-                    if matches!(self.modal, Some(Modal::Settings(_))) {
-                        self.modal = None;
-                    }
-                    self.open_doctor();
+                // In the settings' place; any other popup stays.
+                if matches!(self.modal, Some(Modal::Settings(_))) {
+                    self.modal = None;
                 }
+                self.open_doctor();
             }
             Setting::Profile => {
-                if delta == 0 {
-                    self.modal = None;
-                    self.open_own_profile();
-                }
+                self.modal = None;
+                self.open_own_profile();
             }
             Setting::Encryption => {
-                if delta == 0 {
-                    self.modal = None;
-                    self.start_verification();
-                }
+                self.modal = None;
+                self.start_verification();
             }
-            Setting::IgnoredUsers => {
-                if delta == 0 {
-                    self.open_ignored_users();
-                }
-            }
-            Setting::Sessions => {
-                if delta == 0 {
-                    self.open_sessions();
-                }
-            }
-            Setting::Keywords => {
-                if delta == 0 {
-                    self.open_keywords();
-                }
-            }
-            Setting::KeyBackup => {
-                if delta == 0 {
-                    self.open_keys();
-                }
-            }
+            Setting::IgnoredUsers => self.open_ignored_users(),
+            Setting::Sessions => self.open_sessions(),
+            Setting::Keywords => self.open_keywords(),
+            Setting::KeyBackup => self.open_keys(),
             Setting::Logout => {
-                if delta != 0 {
-                    return;
-                }
                 if self.is_demo() {
                     self.show_toast("The demo has no account to log out of");
                     return;
@@ -4407,6 +4405,9 @@ impl App {
     }
 
     /// Nothing of a previous session may linger behind the login form.
+    ///
+    /// Every field of the app is named here, so that a new one has to be placed: either it
+    /// goes with the session, or it stays (`_`), in the group that says why.
     pub(crate) fn reset_session(&mut self) {
         // The sound and video belong to a room of the session, and so does a recording.
         self.stop_audio();
@@ -4416,109 +4417,319 @@ impl App {
         // So do a summary that is being made and an archive that is being written.
         self.forget_collections();
         self.cancel_recording();
-        self.rooms.clear();
+        let Self {
+            // What goes with the session, or in part.
+            session_unsaved,
+            earlier_stores,
+            session_restarting,
+            worker_state,
+            worker_restarted,
+            fs_queries,
+            pending_pastes,
+            rooms,
+            active,
+            sidebar,
+            timeline,
+            composer,
+            compose_mode,
+            modal,
+            matrix,
+            sync,
+            sync_trouble,
+            user_id,
+            own_profile,
+            recovery_prompted,
+            recovery_due,
+            first_room,
+            chat_closed,
+            active_from,
+            mention_from,
+            room_history,
+            edit_stash,
+            typing_sent,
+            history_run,
+            pending_copy,
+            count_notices,
+            detailed_notices,
+            counted_notices,
+            push,
+            previews,
+            spaces,
+            space,
+            space_at,
+            space_rooms,
+            shown_notices,
+            logged_out,
+            session_started,
+            pending_notices,
+            saving,
+            saved,
+            confirm_large,
+            row_cache,
+            verify,
+            toast,
+            toast_truncated,
+            toast_room,
+            tell_later,
+            images,
+            threads,
+            attach,
+            big_uploads,
+            drafts,
+            offline_drafts,
+            #[cfg(not(target_family = "wasm"))]
+            pending_drafts_load_user,
+            unread,
+            complete,
+            manage,
+            replaced,
+            search_gen,
+            pending_jump,
+            pending_date_jump,
+            rooms_received,
+            caught_up,
+            ignored_users,
+            user_search_gen,
+            user_search_debounce,
+            dir_search_gen,
+            dir_search_debounce,
+            devices,
+            keywords,
+            identities,
+            bookmarks,
+            recent_emoji,
+            emotes,
+            gallery_behind,
+            timeline_viewer,
+            ringing_call,
+            os_requests,
+            audio,
+            video,
+
+            // Ended above, by functions of their own. The rest of them is of the settings and
+            // of what this machine or browser can do.
+            notes: _,
+            collect: _,
+
+            // Where the app runs, and what was found out about it.
+            platform: _,
+            browser_login: _,
+            key_bar: _,
+            coarse_pointer: _,
+            preview_commit: _,
+            update_banner: _,
+            page_note: _,
+            crash_note: _,
+            crash_pill_hidden: _,
+            crash_note_this_run: _,
+            is_demo: _,
+            window_focused: _,
+            focus_lost_at: _,
+            clock_seen: _,
+            found: _,
+            notification_permission: _,
+            today: _,
+            date_clock: _,
+            screen: _,
+            truecolor: _,
+            no_color: _,
+            probes: _,
+            storage: _,
+
+            // The settings and the theme: this device's, whoever is logged in.
+            esc_closes_chat: _,
+            rooms_bar: _,
+            typing_notices: _,
+            read_receipts: _,
+            do_not_disturb: _,
+            window_title: _,
+            read_markers: _,
+            remove_picture_metadata: _,
+            search_history: _,
+            mouse: _,
+            notify_mode: _,
+            notify_mode_on: _,
+            notify_auto: _,
+            notification_preview: _,
+            room_previews: _,
+            link_previews: _,
+            date_style: _,
+            skin_tone: _,
+            big_emoji: _,
+            animated_images: _,
+            quick_reactions_config: _,
+            phone_enter: _,
+            text_size: _,
+            record_voice: _,
+            download_dir: _,
+            notification_click_command: _,
+            keymap: _,
+            config_stored: _,
+            color_scheme: _,
+            base_theme: _,
+            theme_dark: _,
+            theme_light: _,
+            wanted_theme: _,
+            config_theme: _,
+            config_theme_dark: _,
+            config_theme_light: _,
+            theme: _,
+            theme_names: _,
+
+            // They count on, so that nothing late is taken for the next session's.
+            modal_gen: _,
+            next_paste_id: _,
+            user_info_requests: _,
+            generation: _,
+            next_gen: _,
+            doctor_generation: _,
+            theme_rev: _,
+            timeline_rev: _,
+
+            // Where the user's hands are: the login form, too, must know that somebody was
+            // just typing. (`field_place` and `keys_went` may hold the ids of a room and of
+            // its open thread, until the next input.)
+            focus: _,
+            help_open: _,
+            help_scroll: _,
+            key_bar_latch: _,
+            dragging_splitter: _,
+            typing_from: _,
+            keys_went: _,
+            field_taken: _,
+            field_stale: _,
+            field_place: _,
+
+            // Of the last frame: made anew with the next.
+            composer_view: _,
+            title_written: _,
+            hits: _,
+            video_bottom_rows: _,
+            backdrop_dim: _,
+            jumbo: _,
+            overlay_cutouts: _,
+            browser_quick_react: _,
+            repaint: _,
+            dirty: _,
+
+            // For the shell, which takes them at its next turn, before it hears of any event.
+            should_quit: _,
+            suspend_requested: _,
+            editor_request: _,
+            #[cfg(not(target_family = "wasm"))]
+                pending_drafts_remove_requested: _,
+
+            // Set by a logout and by the worker's end, and taken back by the next login or
+            // worker.
+            explicit_logout: _,
+            worker_crashing: _,
+            worker_restart_requested: _,
+
+            // For the login to come: what the user named at the start of the program.
+            startup_target: _,
+            startup_room: _,
+            startup_missing_since: _,
+            startup_room_wait: _,
+            // The account's, but not the session's: the room to open again after a reload. It
+            // stays where the same login goes on, and goes where that is over (`NeedLogin`,
+            // `forget_what_the_account_kept`).
+            reopen_room: _,
+            // Written with the first room that the next list of rooms opens.
+            auto_opened: _,
+        } = self;
+        // What ran of them was stopped above.
+        audio.reset_session();
+        video.reset_session();
+        rooms.clear();
         // The whole list kept for a replaced room that was open would list them again.
-        self.replaced = Default::default();
-        self.active = 0;
+        *replaced = Default::default();
+        *active = 0;
         // The next session starts as every one does: its first room opens by itself.
-        self.chat_closed = false;
-        self.first_room = Default::default();
-        self.active_from = None;
-        self.mention_from = None;
-        self.room_history.clear();
-        self.timeline = TimelineState::default();
-        self.composer.take();
-        self.compose_mode = ComposeMode::Normal;
-        self.edit_stash = None;
-        self.typing_sent = None;
-        self.threads = Default::default();
-        self.user_id = None;
-        self.recovery_prompted = false;
-        self.recovery_due = false;
-        self.session_unsaved = false;
-        self.earlier_stores = 0;
+        *chat_closed = false;
+        *first_room = Default::default();
+        *active_from = None;
+        *mention_from = None;
+        room_history.clear();
+        *timeline = TimelineState::default();
+        composer.take();
+        *compose_mode = ComposeMode::Normal;
+        *edit_stash = None;
+        *typing_sent = None;
+        *threads = Default::default();
+        *user_id = None;
+        *recovery_prompted = false;
+        *recovery_due = false;
+        *session_unsaved = false;
+        *earlier_stores = 0;
         // (Not that the user is typing: none of it is for the login form that opens now.)
-        self.verify = crate::verify::VerifyState {
-            last_key: self.verify.last_key,
+        *verify = crate::verify::VerifyState {
+            last_key: verify.last_key,
             ..Default::default()
         };
-        self.tell_later.clear();
-        self.logged_out = true;
-        self.spaces.clear();
-        self.space = None;
-        self.space_at = None;
-        self.space_rooms.clear();
-        self.sidebar.filter_active = false;
-        self.sidebar.filter_opened = false;
-        self.sidebar.unread_only = false;
-        self.sidebar.people_only = false;
-        // What was looked for in the list, and the place in it, are not the next one's.
-        self.sidebar.filter.clear();
-        self.sidebar.cursor = 0;
-        self.sidebar.scroll = 0;
-        self.session_started = None;
-        self.pending_notices.clear();
+        tell_later.clear();
+        *logged_out = true;
+        spaces.clear();
+        *space = None;
+        *space_at = None;
+        space_rooms.clear();
+        sidebar.reset_session();
+        *session_started = None;
+        pending_notices.clear();
         // So do the icon files of its desktop notifications, the shell's.
-        self.os_requests.push(OsRequest::ClearNoticeIcons);
-        self.count_notices.clear();
-        self.detailed_notices.clear();
-        self.counted_notices.clear();
-        self.shown_notices.clear();
-        self.row_cache = None;
-        self.session_restarting = false;
-        if self.matrix.is_some() {
+        os_requests.push(OsRequest::ClearNoticeIcons);
+        count_notices.clear();
+        detailed_notices.clear();
+        counted_notices.clear();
+        shown_notices.clear();
+        *row_cache = None;
+        *session_restarting = false;
+        if matrix.is_some() {
             // A respawned worker that landed on login/reauth/blocked is running and
             // awaiting user input, not still restarting.
-            self.worker_state = WorkerState::Running;
-            self.worker_restarted = false;
+            *worker_state = WorkerState::Running;
+            *worker_restarted = false;
         }
         #[cfg(not(target_family = "wasm"))]
         {
-            self.pending_drafts_load_user = None;
+            *pending_drafts_load_user = None;
         }
-        self.fs_queries.clear_all();
-        self.saving.clear();
-        self.saved.clear();
-        self.confirm_large = None;
-        self.images.clear();
-        self.previews.clear();
-        self.attach.clear();
+        fs_queries.clear_all();
+        saving.clear();
+        saved.clear();
+        *confirm_large = None;
+        images.clear();
+        previews.clear();
+        attach.clear();
         // The worker stops them with the session.
-        self.big_uploads.clear();
-        self.drafts.clear();
-        self.offline_drafts.clear_owner_if_empty();
-        self.unread = Default::default();
-        self.complete.reset_session();
-        self.manage = Default::default();
-        self.own_profile = None;
-        self.pending_pastes.clear();
-        self.pending_jump = None;
-        self.pending_date_jump = None;
-        self.rooms_received = false;
-        self.caught_up = false;
-        self.search_gen += 1;
+        big_uploads.clear();
+        drafts.clear();
+        offline_drafts.clear_owner_if_empty();
+        *unread = Default::default();
+        *complete = Default::default();
+        *manage = Default::default();
+        *own_profile = None;
+        pending_pastes.clear();
+        *pending_jump = None;
+        *pending_date_jump = None;
+        *rooms_received = false;
+        *caught_up = false;
+        *search_gen += 1;
         // The next session's worker says again how far its fetch is.
-        self.history_run = crate::matrix::HistoryRun::Off;
-        self.ignored_users.clear();
-        bump_search_gen(&mut self.user_search_gen, &mut self.user_search_debounce);
-        bump_search_gen(&mut self.dir_search_gen, &mut self.dir_search_debounce);
-        self.devices = Default::default();
+        *history_run = crate::matrix::HistoryRun::Off;
+        ignored_users.clear();
+        bump_search_gen(user_search_gen, user_search_debounce);
+        bump_search_gen(dir_search_gen, dir_search_debounce);
+        *devices = Default::default();
         // A copy not sent yet may be the account's recovery key: wiped as it goes.
-        self.pending_copy = None;
-        // The worker's watch ended with the session.
-        self.keywords.watch = None;
-        self.push.reset_session();
-        self.identities.reset();
-        // No reminder comes due over the login form, and what is saved there belongs
-        // to the account that left: the list is read again when a session is up.
-        self.bookmarks.store = Default::default();
-        self.bookmarks.waiting.clear();
-        self.bookmarks.notices.clear();
-        self.bookmarks.confirm = None;
-        self.recent_emoji = Default::default();
-        self.reset_emotes();
-        self.ringing_call = None;
-        if let Some(Modal::New(popup)) = &mut self.modal {
+        *pending_copy = None;
+        keywords.reset_session();
+        push.reset_session();
+        identities.reset();
+        bookmarks.reset_session();
+        *recent_emoji = Default::default();
+        *emotes = Default::default();
+        *ringing_call = None;
+        if let Some(Modal::New(popup)) = modal {
             popup.clear_user_search();
             popup.clear_dir_search();
             // What was written to somebody goes with the account it was written from
@@ -4526,44 +4737,60 @@ impl App {
             popup.stop_waiting();
             popup.message.clear();
         }
-        // Popups that show the session's rooms or messages go with it (an archive or a
-        // catch-up among them: what ran for it was forgotten above).
-        if matches!(
-            self.modal,
-            Some(
-                Modal::GlobalSearch(_)
-                    | Modal::IgnoredUsers(_)
-                    | Modal::Report(_)
-                    | Modal::Pinned(_)
-                    | Modal::ReasonConfirm(_)
-                    | Modal::Sessions(_)
-                    | Modal::Keys(_)
-                    | Modal::UserInfo(_)
-                    | Modal::OwnProfile(_)
-                    | Modal::PollForm(_)
-                    | Modal::PollVote(_)
-                    | Modal::Stickers(_)
-                    | Modal::Emoji(_)
-                    | Modal::QuickReact(_)
-                    | Modal::Details(_)
-                    | Modal::Threads(_)
-                    | Modal::Keywords(_)
-                    | Modal::Identities(_)
-                    | Modal::Saved(_)
-                    | Modal::Collect(_)
-                    | Modal::Gallery(_)
-                    | Modal::Toast(_)
-            )
-        ) {
-            self.modal = None;
+        if modal.as_ref().is_some_and(Self::closes_with_the_session) {
+            *modal = None;
         }
-        self.gallery_behind = None;
-        self.timeline_viewer = None;
-        self.toast = None;
-        self.toast_truncated = false;
-        self.toast_room = None;
-        self.sync = Some(SyncStatus::Stopped);
-        self.sync_trouble = None;
+        *gallery_behind = None;
+        *timeline_viewer = None;
+        *toast = None;
+        *toast_truncated = false;
+        *toast_room = None;
+        *sync = Some(SyncStatus::Stopped);
+        *sync_trouble = None;
+    }
+
+    /// Popups that show the session's rooms or messages go with it. Every popup is named, so
+    /// that a new one has to be placed.
+    fn closes_with_the_session(modal: &Modal) -> bool {
+        match modal {
+            Modal::GlobalSearch(_)
+            | Modal::IgnoredUsers(_)
+            | Modal::Report(_)
+            | Modal::Pinned(_)
+            | Modal::ReasonConfirm(_)
+            | Modal::Sessions(_)
+            | Modal::Keys(_)
+            | Modal::UserInfo(_)
+            | Modal::OwnProfile(_)
+            | Modal::PollForm(_)
+            | Modal::PollVote(_)
+            | Modal::Stickers(_)
+            | Modal::Emoji(_)
+            | Modal::QuickReact(_)
+            | Modal::Details(_)
+            | Modal::Threads(_)
+            | Modal::Keywords(_)
+            | Modal::Identities(_)
+            | Modal::Saved(_)
+            // (What ran for an archive or a catch-up was forgotten before.)
+            | Modal::Collect(_)
+            | Modal::Gallery(_)
+            | Modal::Toast(_) => true,
+            // Whoever ends a session closes these before, or opens the login form in their
+            // place.
+            Modal::Login(_)
+            | Modal::Recovery(_)
+            | Modal::New(_)
+            | Modal::RoomInfo(_)
+            | Modal::Settings(_)
+            | Modal::Verify(_)
+            | Modal::Palette(_)
+            | Modal::Menu(_)
+            | Modal::Keybinds(_)
+            | Modal::Search(_)
+            | Modal::Doctor(_)
+            | Modal::CrashNote(_) => false,
+        }
     }
 
     fn set_focus(&mut self, pane: Pane) {
@@ -7182,54 +7409,8 @@ impl App {
                 match code {
                     KeyCode::Enter => {
                         let text = menu.editing.take().unwrap_or_default();
-                        #[warn(clippy::wildcard_enum_match_arm)]
-                        match menu.current() {
-                            Setting::DownloadDir => self.set_download_dir(&text),
-                            Setting::AudioPlayer => self.set_audio_player(&text),
-                            Setting::AudioRecorder => self.set_audio_recorder(&text),
-                            Setting::TranscribeCommand => self.set_transcribe_command(&text),
-                            Setting::TranscribeModel => self.set_transcribe_model(&text),
-                            Setting::TranslateCommand => self.set_translate_command(&text),
-                            Setting::TranslateLanguage => self.set_translate_language(&text),
-                            Setting::SummaryCommand => self.set_summary_command(&text),
-                            Setting::Theme
-                            | Setting::SidebarWidth
-                            | Setting::TextSize
-                            | Setting::RoomPreviews
-                            | Setting::LinkPreviews
-                            | Setting::DateStyle
-                            | Setting::SkinTone
-                            | Setting::BigEmoji
-                            | Setting::AnimatedImages
-                            | Setting::PhoneEnter
-                            | Setting::Mouse
-                            | Setting::EscClosesChat
-                            | Setting::RoomsBar
-                            | Setting::TypingNotices
-                            | Setting::ReadReceipts
-                            | Setting::DoNotDisturb
-                            | Setting::Notifications
-                            | Setting::Keywords
-                            | Setting::KeepNotes
-                            | Setting::RecordVoice
-                            | Setting::PushWhenClosed
-                            | Setting::Keys
-                            | Setting::Connection
-                            | Setting::Encryption
-                            | Setting::Profile
-                            | Setting::Logout
-                            | Setting::ReadMarkers
-                            | Setting::RemovePictureMetadata
-                            | Setting::SearchHistory
-                            | Setting::ThemeDark
-                            | Setting::ThemeLight
-                            | Setting::ThemePairing
-                            | Setting::IgnoredUsers
-                            | Setting::Sessions
-                            | Setting::KeyBackup
-                            | Setting::WindowTitle
-                            | Setting::PlaybackSpeed
-                            | Setting::Doctor => {}
+                        if let SettingKind::Text(setting) = menu.current().kind() {
+                            self.set_setting_text(setting, &text);
                         }
                     }
                     _ => {
@@ -7376,8 +7557,10 @@ impl App {
                 self.stash_for_session_reset(false);
                 self.reset_session();
                 self.remove_notes_file();
-                // The session ended for good: a login again is a new device.
+                // The session ended for good: a login again is a new device, and may be
+                // another account's.
                 self.forget_push();
+                self.reopen_room = None;
                 let mut form = LoginForm::new(reason)
                     .browser_login(self.browser_login)
                     .code_login(Action::LoginQr.available_on(self.platform));
@@ -10045,6 +10228,7 @@ fn written_again(kind: MsgKind, body: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::modal::RecoveryForm;
+    use crate::platform::Platform;
     use crate::ui;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -14563,7 +14747,7 @@ mod tests {
         let mut app = started();
         let setting = Setting::RemovePictureMetadata;
         assert_eq!(app.setting_value(setting), "off");
-        assert!(app.setting_text(setting).is_none());
+        assert_eq!(setting.kind(), SettingKind::Switch);
         app.perform(Action::Setting(setting));
         assert_eq!(app.setting_value(setting), "on");
         assert_eq!(
@@ -14593,6 +14777,243 @@ mod tests {
         let config = Config::load(&file).unwrap();
         assert!(!config.remove_picture_metadata && config.ignored.is_empty());
         let _ = std::fs::remove_file(&file);
+    }
+
+    /// The settings of the demo, open at `setting`, where everything can be changed: a
+    /// theme for dark terminals, a page that records and plays, notifications allowed.
+    fn at_setting(platform: Platform, setting: Setting) -> App {
+        let mut app = App::demo();
+        app.screen = Rect::new(0, 0, 110, 75);
+        app.set_platform(platform);
+        app.set_audio_formats(crate::audio::Formats::ALL);
+        app.set_voice_recording_supported(true);
+        app.on_notification_permission(crate::notify::NotificationPermission::Granted);
+        app.theme_dark = Some(app.theme.name.clone());
+        let menu = SettingsMenu::select_on(setting, app.has_theme_pair(), platform);
+        assert_eq!(menu.current(), setting, "no row on {platform:?}");
+        app.modal = Some(Modal::Settings(menu));
+        app
+    }
+
+    /// The row of `setting` as it is drawn.
+    fn setting_row(app: &mut App, setting: Setting) -> String {
+        let (width, height) = (app.screen.width, app.screen.height);
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        redraw(app, &mut terminal);
+        let index = Setting::ALL.iter().position(|s| *s == setting).unwrap();
+        let rect = app.hits.rect_of(ui::hit::HitId::Setting(index, 0)).unwrap();
+        let buffer = terminal.backend().buffer();
+        rect.positions().map(|at| buffer[at].symbol()).collect()
+    }
+
+    /// Every setting there is, as what it says it is ([`Setting::kind`]): how its row is
+    /// drawn, and what Enter, Space and the arrows do on it.
+    #[test]
+    fn every_setting_is_drawn_and_answers_its_keys_as_its_kind_says() {
+        let settings = |app: &App| match &app.modal {
+            Some(Modal::Settings(menu)) => {
+                Some(menu.editing.as_ref().map(|text| text.as_str().to_owned()))
+            }
+            _ => None,
+        };
+        let mut seen = 0;
+        for platform in [Platform::Terminal, Platform::Browser] {
+            for setting in Setting::ALL {
+                if !setting.available_on(platform) {
+                    continue;
+                }
+                seen += 1;
+                let at = format!("{setting:?} on {platform:?}");
+                let pressed = |codes: &[KeyCode]| {
+                    let mut app = at_setting(platform, setting);
+                    for code in codes {
+                        app.on_event(key(*code));
+                    }
+                    app
+                };
+                let row = |codes: &[KeyCode]| setting_row(&mut pressed(codes), setting);
+                let value = |codes: &[KeyCode]| pressed(codes).setting_value(setting);
+                let (enter, space) = (KeyCode::Enter, KeyCode::Char(' '));
+                let (left, right) = (KeyCode::Left, KeyCode::Right);
+                let first = value(&[]);
+                match setting.kind() {
+                    SettingKind::Switch => {
+                        let on = |codes: &[KeyCode]| match (
+                            row(codes).contains("● "),
+                            row(codes).contains("○ "),
+                        ) {
+                            (true, false) => true,
+                            (false, true) => false,
+                            _ => panic!("{at}: {}", row(codes)),
+                        };
+                        // Goes through the browser and the server, which the demo has not
+                        // (`app::push`).
+                        if setting == Setting::PushWhenClosed {
+                            assert!(!on(&[]));
+                            continue;
+                        }
+                        for code in [enter, space, left] {
+                            assert_ne!(on(&[code]), on(&[]), "{at}: {code:?}");
+                            assert_eq!(value(&[code, code]), first, "{at}: {code:?}");
+                            for codes in [&[][..], &[code][..]] {
+                                // What is on says it in other words here.
+                                let says = match setting {
+                                    Setting::SearchHistory => "3 months",
+                                    Setting::Notifications if platform.is_browser() => "allowed",
+                                    _ => "on",
+                                };
+                                let says = if on(codes) { says } else { "off" };
+                                assert_eq!(value(codes), says, "{at}: {codes:?}");
+                            }
+                        }
+                    }
+                    SettingKind::Choice => {
+                        let drawn = row(&[]);
+                        assert!(drawn.contains('◂') && drawn.contains('▸'), "{at}: {drawn}");
+                        assert_ne!(value(&[right]), first, "{at}");
+                        assert_eq!(value(&[right, left]), first, "{at}");
+                        for code in [enter, space] {
+                            // A number has no next one: only the arrows step it.
+                            let next = match setting {
+                                Setting::SidebarWidth | Setting::TextSize => first.clone(),
+                                _ => value(&[right]),
+                            };
+                            assert_eq!(value(&[code]), next, "{at}: {code:?}");
+                        }
+                    }
+                    SettingKind::Text(typed) => {
+                        for code in [enter, space] {
+                            let app = pressed(&[code]);
+                            assert_eq!(settings(&app), Some(Some(app.setting_text(typed))), "{at}");
+                        }
+                        for code in [left, right] {
+                            assert_eq!(settings(&pressed(&[code])), Some(None), "{at}");
+                        }
+                        // What is typed is that setting's and no other's.
+                        let app = pressed(&[enter, KeyCode::Char('x'), enter]);
+                        assert_eq!(settings(&app), Some(None), "{at}");
+                        for other in Setting::ALL {
+                            if let SettingKind::Text(other) = other.kind() {
+                                let mut wanted = pressed(&[]).setting_text(other);
+                                if other == typed {
+                                    wanted.push('x');
+                                }
+                                assert_eq!(app.setting_text(other), wanted, "{at}: {other:?}");
+                            }
+                        }
+                    }
+                    kind @ (SettingKind::Page | SettingKind::State) => {
+                        assert_eq!(first == "Enter to view", kind == SettingKind::Page, "{at}");
+                        for code in [left, right] {
+                            let app = pressed(&[code]);
+                            assert_eq!(settings(&app), Some(None), "{at}: {code:?}");
+                            assert!(app.toast.is_none(), "{at}: {code:?}");
+                        }
+                        for code in [enter, space] {
+                            let app = pressed(&[code]);
+                            match setting {
+                                // There is no more to it than its row.
+                                Setting::Connection => {
+                                    assert_eq!(settings(&app), Some(None));
+                                    assert!(app.toast.is_none());
+                                }
+                                // Or it is said why not: the demo has no account.
+                                _ => assert!(
+                                    settings(&app).is_none() || app.toast.is_some(),
+                                    "{at}: {code:?}"
+                                ),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Each at least once, most on both.
+        assert!(seen > Setting::ALL.len());
+    }
+
+    /// The same settings chosen in the palette: a value changes at once, the rest opens.
+    #[test]
+    fn every_setting_chosen_in_the_palette_does_what_its_kind_says() {
+        for platform in [Platform::Terminal, Platform::Browser] {
+            for setting in Setting::ALL {
+                if !setting.available_on(platform) {
+                    continue;
+                }
+                let at = format!("{setting:?} on {platform:?}");
+                let mut app = at_setting(platform, setting);
+                app.modal = None;
+                let first = app.setting_value(setting);
+                app.perform(Action::Setting(setting));
+                let open = match &app.modal {
+                    Some(Modal::Settings(menu)) => Some((menu.current(), menu.editing.is_some())),
+                    _ => None,
+                };
+                match setting.kind() {
+                    // What came of it is said later (`app::push`).
+                    SettingKind::Switch if setting == Setting::PushWhenClosed => {}
+                    SettingKind::Switch | SettingKind::Choice => {
+                        assert_eq!(open, None, "{at}");
+                        assert_ne!(app.setting_value(setting), first, "{at}");
+                    }
+                    SettingKind::Text(_) => assert_eq!(open, Some((setting, true)), "{at}"),
+                    // Read in its row.
+                    SettingKind::State if setting == Setting::Connection => {
+                        assert_eq!(open, Some((setting, false)));
+                    }
+                    SettingKind::Page | SettingKind::State => {
+                        assert_eq!(open, None, "{at}");
+                        assert!(app.modal.is_some() || app.toast.is_some(), "{at}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// What the file says is there from the start: with one that changes every setting,
+    /// each says something else than without a file.
+    #[test]
+    fn every_setting_of_the_file_is_the_apps_from_the_start() {
+        let started = |config: &Config, platform: Platform| {
+            assert!(config.ignored.is_empty());
+            let mut app = App::new_in_scheme(
+                config,
+                Box::new(crate::storage::MemStorage::default()),
+                Box::new(crate::probes::NothingHere),
+                None,
+                ColorScheme::Dark,
+            );
+            app.set_platform(platform);
+            app.set_audio_formats(crate::audio::Formats::ALL);
+            app.set_voice_recording_supported(true);
+            app.on_notification_permission(crate::notify::NotificationPermission::Granted);
+            app
+        };
+        let changed = crate::config::EVERY_SETTING_CHANGED.replace("\"desktop\"", "\"off\"");
+        let changed = Config::parse(&changed).unwrap();
+        for platform in [Platform::Terminal, Platform::Browser] {
+            let before = started(&Config::default(), platform);
+            let after = started(&changed, platform);
+            for setting in Setting::ALL {
+                let of_the_file = match setting.kind() {
+                    SettingKind::Switch | SettingKind::Choice | SettingKind::Text(_) => true,
+                    SettingKind::Page | SettingKind::State => false,
+                };
+                if !of_the_file || !setting.available_on(platform) {
+                    continue;
+                }
+                // Its row says what the server offers.
+                if setting == Setting::PushWhenClosed {
+                    assert_eq!((before.push.wanted, after.push.wanted), (false, true));
+                    continue;
+                }
+                assert_ne!(
+                    before.setting_value(setting),
+                    after.setting_value(setting),
+                    "{setting:?} on {platform:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -18182,22 +18603,6 @@ mod tests {
             &app.modal,
             Some(Modal::Settings(menu)) if menu.editing.is_none()
         ));
-
-        // Every text-editable setting exposes its text; non-text settings return None.
-        for setting in [
-            Setting::DownloadDir,
-            Setting::AudioPlayer,
-            Setting::AudioRecorder,
-            Setting::TranscribeCommand,
-            Setting::TranscribeModel,
-            Setting::TranslateCommand,
-            Setting::TranslateLanguage,
-            Setting::SummaryCommand,
-        ] {
-            assert!(app.setting_text(setting).is_some(), "{setting:?}");
-        }
-        assert!(app.setting_text(Setting::Theme).is_none());
-        assert!(app.setting_text(Setting::Doctor).is_none());
     }
 
     #[test]

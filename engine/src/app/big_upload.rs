@@ -228,15 +228,29 @@ impl std::fmt::Debug for BigUploads {
 impl BigUploads {
     /// Forgets every upload (a logout: the worker stops them), keeping the count.
     pub(super) fn clear(&mut self) {
-        self.list.clear();
-        self.deferred.clear();
-        self.read_now.clear();
-        self.not_lost.clear();
+        let Self {
+            list,
+            deferred,
+            read_now,
+            not_lost,
+            interrupted,
+            interrupted_more,
+            dispatched,
+            told,
+            // The counts go on.
+            next: _,
+            next_deferred: _,
+            order: _,
+        } = self;
+        list.clear();
+        deferred.clear();
+        read_now.clear();
+        not_lost.clear();
         // Those of the session that ended, not told yet, are not the next one's.
-        self.interrupted.clear();
-        self.interrupted_more = 0;
-        self.dispatched.clear();
-        self.told = false;
+        interrupted.clear();
+        *interrupted_more = 0;
+        dispatched.clear();
+        *told = false;
     }
 
     /// The files of `send` go to the worker: the numbers of their notes as waiting, in

@@ -1058,10 +1058,10 @@ pub(super) fn demo() -> App {
     let mut app = App::with_theme(
         theme,
         demo_rooms(),
+        &App::demo_config(),
         Box::new(crate::probes::NothingHere),
         Box::new(MemStorage::default()),
     );
-    app.download_dir = "~/Downloads".to_owned();
     app.caught_up = true;
     app
 }

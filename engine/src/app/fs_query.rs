@@ -813,13 +813,35 @@ impl FsQueryState {
     }
 
     pub fn clear_all(&mut self) {
-        self.outbox.clear();
-        self.upload_complete = None;
-        self.upload_command = None;
-        self.pending_send = None;
-        self.paste_paths = None;
-        self.saved_file = None;
-        self.clear_modal();
+        let Self {
+            outbox,
+            upload_complete,
+            upload_command,
+            pending_send,
+            default_export,
+            export_stat,
+            import_stat,
+            path_complete,
+            avatar_prepare,
+            drop_single_file,
+            paste_paths,
+            saved_file,
+            // How the shell answers, and the count, which goes on.
+            async_mode: _,
+            next_id: _,
+        } = self;
+        outbox.clear();
+        *upload_complete = None;
+        *upload_command = None;
+        *pending_send = None;
+        *default_export = None;
+        *export_stat = None;
+        *import_stat = None;
+        *path_complete = None;
+        *avatar_prepare = None;
+        *drop_single_file = None;
+        *paste_paths = None;
+        *saved_file = None;
     }
 
     pub fn earliest_deadline(&self) -> Option<Instant> {
