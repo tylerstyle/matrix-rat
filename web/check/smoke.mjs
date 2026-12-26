@@ -22067,6 +22067,82 @@ async function crashWithEmojiWindow(name, crash) {
   }
 }
 
+// Run before a page's own scripts: a module that can end as after a real trap. Once `window.__gone`
+// is set, everything the page asks of it throws, its listeners and timers too.
+const MODULE_GONE = "the module is gone (for the check)";
+const MORTAL_MODULE = `(() => {
+  const real = WebAssembly.instantiateStreaming;
+  WebAssembly.instantiateStreaming = async (...args) => {
+    const { instance, module } = await real.apply(WebAssembly, args);
+    const exports = {};
+    for (const [name, value] of Object.entries(instance.exports)) {
+      exports[name] = typeof value !== "function" ? value : (...given) => {
+        if (window.__gone) throw new WebAssembly.RuntimeError(${JSON.stringify(MODULE_GONE)});
+        return value(...given);
+      };
+    }
+    return { instance: { exports }, module };
+  };
+})()`;
+// A crash while a phone's keyboard is open, which then goes with the text field: the crash window
+// has the whole screen, whoever set the page's height before. `crash` is the text of an
+// expression that ends the app.
+async function crashWithKeyboard(name, [width, height], open, crash) {
+  const page = await Page.open(name, null, width, height);
+  try {
+    await page.cmd("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 2, mobile: true });
+    await page.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
+    await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: MORTAL_MODULE });
+    await page.navigate(demoUrl);
+    await page.waitText("Rooms", 30000);
+    await page.key("3", "Digit3", 51, 1);
+    // As on an iPhone: only the visual viewport shrinks, and moves down a little.
+    await page.eval(`(() => {
+      window.__vv = { width: ${width}, height: ${open}, offsetTop: 12, offsetLeft: 0, scale: 1 };
+      for (const prop of Object.keys(window.__vv)) {
+        Object.defineProperty(visualViewport, prop, { configurable: true, get: () => window.__vv[prop] });
+      }
+      visualViewport.dispatchEvent(new Event("resize"));
+    })()`);
+    const measure = () => page.eval(`(() => {
+      const box = (el) => { const r = el.getBoundingClientRect(); return { left: r.left, top: r.top, width: r.width, height: r.height }; };
+      const shown = document.getElementById("overlay");
+      return {
+        body: box(document.body), window: box(shown), shown: !shown.hidden,
+        keyboard: document.body.classList.contains("mr-kbd-open"),
+        cut: shown.scrollHeight - shown.clientHeight,
+        hidden: [...shown.querySelectorAll("button, a")].filter((el) => {
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)?.closest("button, a") !== el;
+        }).map((el) => el.id),
+      };
+    })()`);
+    await sleep(300);
+    const before = await measure();
+    await page.eval(crash);
+    await sleep(200);
+    // The keyboard goes: once with the page moving first and no word of its last size, as an
+    // iPhone's web app does at times, then with it.
+    const states = [];
+    for (const step of [{ offsetTop: 4 }, { offsetTop: 0, height }]) {
+      await page.eval(`Object.assign(window.__vv, ${JSON.stringify(step)});
+        visualViewport.dispatchEvent(new Event(${JSON.stringify("height" in step ? "resize" : "scroll")})); true`);
+      await sleep(400);
+      states.push(await measure());
+    }
+    await page.screenshot(`${name}.png`);
+    const bar = await page.eval("document.getElementById('bar').getBoundingClientRect().height");
+    const whole = (now) => now.shown && now.body.left === 0 && now.body.top === 0 && now.body.width === width &&
+      now.body.height === height && Math.abs(now.window.top + now.window.height - height) < 1 && now.window.top <= bar + 40;
+    return {
+      ok: before.keyboard && before.body.height === open && !before.shown && states.every(whole),
+      told: JSON.stringify({ before: before.body, after: states.map(({ body, window, cut, hidden }) => ({ body, window, cut, hidden })) }),
+    };
+  } finally {
+    await page.close().catch(() => {});
+  }
+}
+
 if (part("crash-note")) {
   const sampleNote = [
     "matrix-rat crash note",
@@ -22298,6 +22374,16 @@ if (part("crash-note")) {
       return true;
     })()`);
     ok("crash-note: a trap with the emoji window open leaves nothing on the page but the crash window, which has the focus", it.ok, it.told);
+  }
+
+  // 4d. The module is gone while a phone's keyboard is open.
+  for (const [way, size, open] of [["upright", [390, 844], 440], ["sideways", [844, 390], 150]]) {
+    const it = await crashWithKeyboard(`crash-note-keyboard-${way}`, size, open, `(() => {
+      window.__gone = true;
+      window.dispatchEvent(new ErrorEvent("error", { error: new WebAssembly.RuntimeError("unreachable") }));
+      return true;
+    })()`);
+    ok(`crash-note: a trap with a phone's keyboard open (${way}) leaves the crash window the whole screen once the keyboard is gone`, it.ok, it.told);
   }
 
   // 5. Logged-in session: click View pill -> Modal::CrashNote (Copy + Esc) -> Doctor read-only ->
@@ -22689,6 +22775,15 @@ if (only?.has("crash-note-panic")) {
     })()`);
     ok("crash-note-panic: a panic with the emoji window open leaves nothing on the page but the crash window, which has the focus and still copies the draft",
       it.ok && it.draftCopied, it.told);
+  }
+
+  // 2c. A panic with a phone's keyboard open: what still lives of the module follows the page.
+  {
+    const it = await crashWithKeyboard("crash-note-panic-keyboard", [390, 844], 440, `(() => {
+      try { window.wasmBindings.test_crash_hook_panic(); } catch (_) { return true; }
+      return false;
+    })()`);
+    ok("crash-note-panic: a panic with a phone's keyboard open leaves the crash window the whole screen once the keyboard is gone", it.ok, it.told);
   }
 
   // 3. Real Wasm panic when localStorage.setItem throws (quota / private mode, Finding #18):
@@ -27940,6 +28035,8 @@ const expected = (line) =>
   (line.startsWith("[sri-retry] [worker error] ") &&
     line.includes("/icons/badge-96.png") &&
     /integrity|SRI/i.test(line)) ||
+  // The module that crash-note ends: its listeners and timers go on, and throw.
+  line.includes(`[exception] Uncaught RuntimeError: ${MODULE_GONE}`) ||
   (only?.has("crash-note-panic") &&
     (/^\[log\] matrix-rat: stopped by a panic at web\/src\/start\.rs:\d+$/.test(line) ||
      /^\[log\] matrix-rat: this page had stopped before; a task left over panicked at web\/src\/start\.rs:\d+$/.test(line) ||
