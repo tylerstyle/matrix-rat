@@ -68,7 +68,8 @@ struct WrappedHit {
 enum FullWidthNotice {
     /// Right-side buttons give way so the left status prefix and notice fit uncut on one row.
     WithPrefix,
-    /// Prefix also gives way so the notice gets the full status width and wraps up to two rows.
+    /// Prefix also gives way so the notice gets the full status width and wraps up to two rows;
+    /// below the row of a stopped connection, it gets one.
     Wrapped {
         mark: Option<(&'static str, Role)>,
         text_role: Role,
@@ -278,9 +279,9 @@ fn wrap_two_lines(text: &str, inner_w: usize, max_rows: u16) -> Vec<String> {
     vec![line0, line1]
 }
 
-/// Width of the left prefix before the verification notice (`sync`, `recording`, `DND`,
-/// `reminders due`) when constrained to `limit` columns.
-fn prefix_before_verify(app: &App, limit: u16) -> usize {
+/// Width of what the status line begins with and never leaves out, each with the gap after
+/// it: `sync` (with Restart, where the connection has stopped), `recording` and `DND`.
+fn prefix_always_said(app: &App) -> usize {
     let (_, _, text) = sync_label(app);
     let mut cols = 3 + width(text) + 2;
     if app.worker_stopped() {
@@ -292,6 +293,13 @@ fn prefix_before_verify(app: &App, limit: u16) -> usize {
     if app.do_not_disturb {
         cols += width("do not disturb  ");
     }
+    cols
+}
+
+/// Width of the left prefix before the verification notice ([`prefix_always_said`], then
+/// `reminders due`) when constrained to `limit` columns.
+fn prefix_before_verify(app: &App, limit: u16) -> usize {
+    let mut cols = prefix_always_said(app);
     let due = app.reminders_due();
     if due > 0 {
         let long = if due == 1 {
@@ -491,7 +499,8 @@ fn what_waits(app: &App) -> Option<StatusNotice> {
 /// hint, recording, DND, due reminder, or browser page note) would be cut off by the
 /// right-side buttons, following the same rule as [`full_width_toast`]: buttons give way
 /// first, then the sync prefix too with wrapping up to two rows if it still does not fit
-/// on one.
+/// on one. A stopped connection and its Restart do not give way: they keep the first row,
+/// and what does not fit beside them gets the one below it, if there is one.
 fn full_width_notice(app: &App, area_width: u16, max_rows: u16) -> Option<FullWidthNotice> {
     if app.toast.is_some() || app.banner() != UpdateBanner::None || area_width == 0 {
         return None;
@@ -500,6 +509,7 @@ fn full_width_notice(app: &App, area_width: u16, max_rows: u16) -> Option<FullWi
     let right = right_edge_after_buttons(area_width, &buttons);
     let full = usize::from(area_width);
     let inner_w = full.saturating_sub(usize::from(full >= 3) * 2).max(1);
+    let rows = max_rows.saturating_sub(u16::from(app.worker_stopped()));
 
     if let Some(notice) = what_waits(app) {
         let needed_with_buttons = prefix_before_verify(app, right) + notice.short_width();
@@ -507,11 +517,11 @@ fn full_width_notice(app: &App, area_width: u16, max_rows: u16) -> Option<FullWi
             return None;
         }
         let needed_full = prefix_before_verify(app, area_width) + notice.short_width();
-        if needed_full <= full {
+        if needed_full <= full || rows == 0 {
             return Some(FullWidthNotice::WithPrefix);
         }
         let full_text = format!("{} {}", notice.mark, notice.short);
-        let lines = wrap_two_lines(&full_text, inner_w, max_rows);
+        let lines = wrap_two_lines(&full_text, inner_w, rows);
         return Some(FullWidthNotice::Wrapped {
             mark: Some((notice.mark, notice.mark_role)),
             text_role: Role::StatusKey,
@@ -527,25 +537,24 @@ fn full_width_notice(app: &App, area_width: u16, max_rows: u16) -> Option<FullWi
     if !has_other {
         return None;
     }
-    let (_, _, sync_text) = sync_label(app);
-    let mut min_cols = 3 + width(sync_text) + 2;
-    if let Some(recording) = app.recording() {
-        min_cols += width(&format!("● {}  ", crate::audio::clock(recording.elapsed)));
-    }
-    if app.do_not_disturb {
-        min_cols += width("do not disturb  ");
-    }
+    let mut min_cols = prefix_always_said(app);
     if due > 0 {
         min_cols += width(&format!("{due} due")) + 2;
     }
     if let Some(note) = app.status_note() {
         min_cols += width(note) + 2;
     }
-    let min_end = min_cols.saturating_sub(2);
+    // The gap after the last of them may go, but a reminder is only drawn with its own.
+    let gap = if due > 0 && app.status_note().is_none() {
+        0
+    } else {
+        2
+    };
+    let min_end = min_cols.saturating_sub(gap);
     if min_end <= usize::from(right) {
         return None;
     }
-    if min_end <= full {
+    if min_end <= full || rows == 0 {
         return Some(FullWidthNotice::WithPrefix);
     }
     let mut parts = Vec::new();
@@ -565,7 +574,7 @@ fn full_width_notice(app: &App, area_width: u16, max_rows: u16) -> Option<FullWi
     if let Some(note) = app.status_note() {
         parts.push(note.to_owned());
     }
-    let lines = wrap_two_lines(&parts.join("  "), inner_w, max_rows);
+    let lines = wrap_two_lines(&parts.join("  "), inner_w, rows);
     Some(FullWidthNotice::Wrapped {
         mark: None,
         text_role: Role::Banner,
@@ -597,7 +606,8 @@ pub fn height(app: &App, area_width: u16, area_height: u16) -> u16 {
     }
     match full_width_notice(app, area_width, 2) {
         Some(FullWidthNotice::Wrapped { lines, .. }) => {
-            u16::try_from(lines.len()).unwrap_or(1).clamp(1, 2)
+            let rows = lines.len() + usize::from(app.worker_stopped());
+            u16::try_from(rows).unwrap_or(1).clamp(1, 2)
         }
         Some(FullWidthNotice::WithPrefix) | None => 1,
     }
@@ -629,12 +639,6 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         return;
     }
 
-    let worker_layout = worker_stopped_layout(app, area.width);
-    if matches!(worker_layout, Some(WorkerStoppedLayout::FullRow)) {
-        render_full_row_worker_stopped(frame, app, area);
-        return;
-    }
-
     let notice_layout = full_width_notice(app, area.width, area.height);
     if let Some(FullWidthNotice::Wrapped {
         mark,
@@ -644,7 +648,19 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         item_hits,
     }) = notice_layout
     {
-        render_wrapped_notice(frame, app, area, mark, text_role, &lines, hit, &item_hits);
+        let mut rows = area;
+        if app.worker_stopped() {
+            render_full_row_worker_stopped(frame, app, area);
+            rows.y += 1;
+            rows.height -= 1;
+        }
+        render_wrapped_notice(frame, app, rows, mark, text_role, &lines, hit, &item_hits);
+        return;
+    }
+
+    let worker_layout = worker_stopped_layout(app, area.width);
+    if matches!(worker_layout, Some(WorkerStoppedLayout::FullRow)) {
+        render_full_row_worker_stopped(frame, app, area);
         return;
     }
     let notice_full_row = matches!(notice_layout, Some(FullWidthNotice::WithPrefix))
@@ -2309,6 +2325,90 @@ mod tests {
     use crate::engine::Platform;
     use crate::model::{Message, Room, RoomKind, SendState};
     use std::time::Duration;
+
+    /// The Restart pill of a stopped connection was not counted, so that the end of what
+    /// stood after it was cut; and what did not fit took the place of the pill. The gap after
+    /// a reminder was not counted either, without which it is not drawn.
+    #[test]
+    fn the_status_line_says_all_of_it_whole_and_keeps_restart_of_a_stopped_connection() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        type Case = (&'static str, fn(&mut App), &'static str, Option<HitId>);
+        let cases: [Case; 4] = [
+            ("nothing else", |_| {}, "", None),
+            (
+                "do not disturb",
+                |app| app.do_not_disturb = true,
+                "do not disturb",
+                None,
+            ),
+            (
+                "a reminder",
+                |app| {
+                    app.bookmarks
+                        .store
+                        .add(crate::saved::SavedItem {
+                            room_id: "rust".into(),
+                            event_id: "$e1".into(),
+                            thread: None,
+                            saved_at: 0,
+                            remind_at: Some(0),
+                            done: false,
+                        })
+                        .unwrap();
+                },
+                "1 ",
+                Some(HitId::ReminderDue),
+            ),
+            (
+                "encryption",
+                |app| {
+                    app.verify.security = Some(crate::matrix::Security {
+                        identity: crate::matrix::Identity::Missing,
+                        device: crate::matrix::DeviceTrust::Unverified,
+                        ..Default::default()
+                    });
+                },
+                "encryption",
+                Some(HitId::Do(Action::StartVerification)),
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (name, set, words, hit) in cases {
+            for width in 24..=110u16 {
+                for (stopped, height) in [(true, 4), (true, 24), (false, 24)] {
+                    let mut app = App::demo();
+                    if stopped {
+                        app.on_worker_crashed(false);
+                        app.toast = None;
+                    }
+                    set(&mut app);
+                    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                    terminal
+                        .draw(|frame| crate::ui::draw(frame, &mut app))
+                        .unwrap();
+                    let buffer = terminal.backend().buffer();
+                    let rows = super::height(&app, width, height);
+                    let lines: Vec<String> = (height - rows..height)
+                        .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
+                        .collect();
+                    let restart = lines[0].contains("✕")
+                        && lines[0].contains(RESTART_PILL)
+                        && app.hits.rect_of(HitId::WorkerRestart).is_some();
+                    // In a window this low there is one row, and Restart comes first.
+                    let whole = height < 5
+                        || lines.iter().any(|line| line.contains(words))
+                            && hit.is_none_or(|hit| app.hits.rect_of(hit).is_some());
+                    let blank = lines.iter().any(|line| line.trim().is_empty());
+                    if restart != stopped || !whole || blank {
+                        wrong.push(format!("{name}, {width}x{height}: {lines:?}"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
 
     #[test]
     fn packed_item_hit_rects_centres_single_short_item() {

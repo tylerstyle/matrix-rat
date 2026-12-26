@@ -815,11 +815,20 @@ pub(crate) fn on_resume(shell: &Rc<Shell>) {
 /// The page's start, for a session: the shell runs if this is the one page that does.
 /// `fonts` holds the eagerly started bundled-font load promise, awaited only once locks
 /// are held and immediately before [`start_shell`] builds the ratzilla grid.
+///
+/// Where the user tapped Reload on a page that another tab had taken the session from, this
+/// is the start it led to, and it takes the session back as "Use here" does.
 pub(crate) async fn run_here(fonts: Option<Promise>) {
+    // Asked before anything is awaited: the tap counts for a few seconds.
+    let take_back = dom::take_back_asked();
+    if take_back && manager().is_some() {
+        steal(fonts).await;
+        return;
+    }
     match take_soon(PAGE).await {
         Taken::Held(page) => go(page, fonts).await,
         Taken::Elsewhere => offer(fonts),
-        Taken::Unsupported => run_peer_fallback(fonts).await,
+        Taken::Unsupported => run_peer_fallback(fonts, take_back).await,
         Taken::Failed => {
             notify_dom::set_ownership_pending(false);
             dom::show_stopped(page::NO_LOCK);
@@ -838,18 +847,21 @@ fn offer(fonts: Option<Promise>) {
 }
 
 fn steal_and_go(fonts: Option<Promise>) {
-    wasm_bindgen_futures::spawn_local(async move {
-        notify_dom::set_ownership_pending(true);
-        dom::show_overlay(page::TAKING_OVER, None);
-        match take(PAGE, Mode::Steal).await {
-            Taken::Held(page) => go(page, fonts).await,
-            Taken::Elsewhere | Taken::Unsupported | Taken::Failed => {
-                notify_dom::set_ownership_pending(false);
-                dom::show_stopped(page::NOT_TAKEN_OVER);
-                service_worker::on_stopped();
-            }
+    wasm_bindgen_futures::spawn_local(steal(fonts));
+}
+
+/// Takes [`PAGE`] from the page that has it, and goes on as one that holds it.
+async fn steal(fonts: Option<Promise>) {
+    notify_dom::set_ownership_pending(true);
+    dom::show_overlay(page::TAKING_OVER, None);
+    match take(PAGE, Mode::Steal).await {
+        Taken::Held(page) => go(page, fonts).await,
+        Taken::Elsewhere | Taken::Unsupported | Taken::Failed => {
+            notify_dom::set_ownership_pending(false);
+            dom::show_stopped(page::NOT_TAKEN_OVER);
+            service_worker::on_stopped();
         }
-    });
+    }
 }
 
 /// This page holds [`PAGE`]: once the worker of a page it was taken from has stopped, the
@@ -1240,7 +1252,9 @@ pub(crate) fn on_pagehide(kept: bool) {
     }
 }
 
-async fn run_peer_fallback(fonts: Option<Promise>) {
+/// The start without Web Locks. With `take_back` the user has said already that the session is
+/// to run here ([`run_here`]).
+async fn run_peer_fallback(fonts: Option<Promise>, take_back: bool) {
     // Always keep the "one tab only" warning when `navigator.locks` is unavailable (`L1`):
     // BroadcastChannel/storage coordination is best-effort, not true mutual exclusion.
     dom::set_text("bar-note", page::ONE_TAB);
@@ -1257,7 +1271,11 @@ async fn run_peer_fallback(fonts: Option<Promise>) {
     let other_alive = probe_peer(&transport, &tab_id).await;
     if other_alive {
         transport.close();
-        offer_peer_takeover(tab_id, fonts);
+        if take_back {
+            steal_peer_and_go(tab_id, fonts);
+        } else {
+            offer_peer_takeover(tab_id, fonts);
+        }
     } else {
         start_peer_owner(tab_id, transport, fonts).await;
     }

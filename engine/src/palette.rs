@@ -1005,7 +1005,7 @@ fn collect_actions(ctx: &PaletteContext, out: &mut Vec<Entry>) {
             out,
             Target::Action(Action::DeclineInvite),
             Category::Action,
-            "Decline invite",
+            "Decline invite…",
             None,
             "Decline invite",
             &["reject invite", "leave room"],

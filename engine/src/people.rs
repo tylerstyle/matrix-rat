@@ -17,6 +17,8 @@ pub const PROFILE_NAME_MAX: usize = 255;
 /// Context about the app session that controls which User Info rows are shown and enabled.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct UserInfoCtx {
+    /// There is an account to act with: not the demo. (Whether its connection is up just now
+    /// is looked at when something is sent.)
     pub connected: bool,
     pub can_mention: bool,
     pub is_self: bool,

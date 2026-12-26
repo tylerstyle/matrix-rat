@@ -419,9 +419,27 @@ impl UtdWhy {
         }
     }
 
-    /// Whether the recovery key is what may help, and nothing else that is done here.
-    pub fn wants_recovery_key(self) -> bool {
-        matches!(self, Self::HistoryNeedsRecoveryKey | Self::NoKeyNorBackup)
+    /// Whether entering the recovery key may help, as this device is now. It opens the key
+    /// backup, and it verifies this device: so on one that is not verified it is a way beside
+    /// verifying it with another.
+    pub fn recovery_key_helps(self, security: &Security) -> bool {
+        if security.recovery != RecoveryStatus::NeedsKey {
+            return false;
+        }
+        match self.here(security) {
+            Self::HistoryNeedsRecoveryKey | Self::NoKeyNorBackup => true,
+            Self::NoKey | Self::HistoryNeedsVerification | Self::WithheldUnverified => {
+                security.device != DeviceTrust::Verified
+            }
+            Self::SentBeforeJoin
+            | Self::HistoryNoBackup
+            | Self::Withheld
+            | Self::SenderIdentityChanged
+            | Self::SenderDeviceUnsigned
+            | Self::SenderDeviceUnknown
+            | Self::Unsupported
+            | Self::Malformed => false,
+        }
     }
 
     /// What the message shows in place of its text.

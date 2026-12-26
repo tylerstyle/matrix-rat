@@ -902,27 +902,16 @@ fn browse(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
     }
     let avail = inner.height.saturating_sub(list_top) as usize;
     let per_page = (avail / 2).max(1);
-    form.dir_page = per_page;
     let len = form.dir_results.len();
-    if len == 0 {
-        form.dir_selected = 0;
-        form.dir_scroll = 0;
-    } else {
-        if form.dir_selected >= len {
-            form.dir_selected = len - 1;
-        }
-        if std::mem::take(&mut form.dir_reveal) {
-            if form.dir_selected < form.dir_scroll {
-                form.dir_scroll = form.dir_selected;
-            } else if form.dir_selected >= form.dir_scroll + per_page {
-                form.dir_scroll = form.dir_selected + 1 - per_page;
-            }
-        }
-        let max_scroll = len.saturating_sub(per_page);
-        if form.dir_scroll > max_scroll {
-            form.dir_scroll = max_scroll;
-        }
-    }
+    form.dir_selected = form.dir_selected.min(len.saturating_sub(1));
+    scroll::keep_in_sight(
+        &mut form.dir_scroll,
+        &mut form.dir_page,
+        &mut form.dir_reveal,
+        form.dir_selected,
+        per_page,
+        len,
+    );
 
     for (offset, idx) in (form.dir_scroll..len).take(per_page).enumerate() {
         let top = list_top + offset as u16 * 2;
@@ -1077,7 +1066,11 @@ fn address_row(
 }
 
 fn preview(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
-    let inner_w = area.width.min(66).saturating_sub(4).max(1) as usize;
+    // As `centered` and `popup` leave it.
+    let inner_w = 66
+        .min(area.width.saturating_sub(2))
+        .saturating_sub(4)
+        .max(1) as usize;
     let has_reason = form.preview_has_reason();
     let msg_text = form
         .busy
@@ -4870,11 +4863,19 @@ fn draw_picture_subview(
             row(inner, hy),
         );
     }
-    let mut buttons = vec![(1, "[Set picture]")];
-    if has_avatar {
-        buttons.push((2, "[Remove picture]"));
+    // Tab goes to each of them: in shorter words where there is no room for all, as on a phone.
+    let mut buttons = Vec::new();
+    for (set, remove) in [
+        ("[Set picture]", "[Remove picture]"),
+        ("[Set picture]", "[Remove]"),
+        ("[Set]", "[Remove]"),
+    ] {
+        buttons = vec![(1, set), (2, remove), (3, "[Back]")];
+        buttons.retain(|(slot, _)| has_avatar || *slot != 2);
+        if buttons.iter().map(|(_, l)| width(l) + 1).sum::<usize>() <= room + 1 {
+            break;
+        }
     }
-    buttons.push((3, "[Back]"));
     draw_slot_buttons(
         frame,
         app,
@@ -6367,6 +6368,225 @@ mod tests {
             own_power_level: 100,
             ..RoomDetails::default()
         }
+    }
+
+    /// Tab went to `[Back]` of the room's picture on a phone, where there was no room for it.
+    #[test]
+    fn a_button_tab_reaches_in_a_room_setting_is_drawn_at_every_width_of_a_phone() {
+        use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
+        use crate::lineedit::LineEdit;
+        use crate::matrix::RoomPermissions;
+        use crate::platform::Platform;
+
+        let focused = |app: &App| -> Option<usize> {
+            let Some(Modal::RoomInfo(info)) = &app.modal else {
+                panic!("room info is not open");
+            };
+            match info.setting_view.as_ref().expect("a setting is open") {
+                SettingSubview::EncryptConfirm { focus, .. }
+                | SettingSubview::JoinSpaces { focus, .. }
+                | SettingSubview::ListConfirm { focus, .. }
+                | SettingSubview::UpgradeConfirm { focus, .. }
+                | SettingSubview::Picture { focus, .. }
+                | SettingSubview::Addresses { focus, .. } => (*focus > 0).then_some(*focus),
+                SettingSubview::Permissions { selected, .. } => {
+                    selected.checked_sub(PermAction::ALL.len())
+                }
+                SettingSubview::JoinRule { .. }
+                | SettingSubview::GuestAccess { .. }
+                | SettingSubview::History { .. } => None,
+            }
+        };
+        let settings = || {
+            let picture = || SettingSubview::Picture {
+                path: LineEdit::default(),
+                focus: 0,
+                error: None,
+                notice: None,
+                picked: None,
+            };
+            [
+                (
+                    "encryption",
+                    2,
+                    SettingSubview::EncryptConfirm {
+                        confirm: LineEdit::default(),
+                        focus: 0,
+                        error: None,
+                    },
+                ),
+                (
+                    "spaces",
+                    2,
+                    SettingSubview::JoinSpaces {
+                        rule: RoomJoinRule::Restricted,
+                        rows: Vec::new(),
+                        selected: 0,
+                        focus: 0,
+                        error: None,
+                    },
+                ),
+                (
+                    "listed",
+                    2,
+                    SettingSubview::ListConfirm {
+                        focus: 1,
+                        scroll: 0,
+                    },
+                ),
+                (
+                    "upgrade",
+                    2,
+                    SettingSubview::UpgradeConfirm {
+                        focus: 1,
+                        error: None,
+                        scroll: 0,
+                    },
+                ),
+                ("no picture", 2, picture()),
+                ("picture", 3, picture()),
+                (
+                    "addresses",
+                    3,
+                    SettingSubview::Addresses {
+                        input: LineEdit::default(),
+                        focus: 0,
+                        selected: 0,
+                        confirm_delete: None,
+                        error: None,
+                        notice: None,
+                    },
+                ),
+                (
+                    "permissions",
+                    2,
+                    SettingSubview::Permissions {
+                        draft: RoomPermissions::default(),
+                        selected: 0,
+                        error: None,
+                    },
+                ),
+            ]
+        };
+        let mut wrong = Vec::new();
+        for (width, height) in [(36, 7), (36, 23), (41, 7), (41, 23), (60, 20), (80, 24)] {
+            for (name, buttons, subview) in settings() {
+                let mut details = full_settings_details();
+                details.avatar_url =
+                    (name == "picture").then(|| "mxc://example.org/pic".to_owned());
+                let (mut app, ..) =
+                    render_setting_subview(details, subview, Platform::Terminal, width, height);
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                let mut reached = std::collections::BTreeSet::new();
+                for _ in 0..5 {
+                    app.on_event(InputEvent::Key(KeyEvent::new(
+                        KeyCode::Tab,
+                        KeyModifiers::NONE,
+                    )));
+                    terminal
+                        .draw(|frame| crate::ui::draw(frame, &mut app))
+                        .unwrap();
+                    let Some(slot) = focused(&app) else {
+                        continue;
+                    };
+                    reached.insert(slot);
+                    if app.hits.rect_of(hit(Click::SettingSlot(slot))).is_none() {
+                        wrong.push(format!("{name}, button {slot}, {width}x{height}"));
+                    }
+                }
+                assert_eq!(reached.len(), buttons, "{name}: {reached:?}");
+            }
+        }
+        assert!(wrong.is_empty(), "not drawn: {wrong:#?}");
+    }
+
+    /// The preview of a room counted its rows, and placed its buttons, for a popup two
+    /// columns wider than the one it is drawn in where the window is no wider than that.
+    #[test]
+    fn a_room_preview_shows_all_it_says_in_a_narrow_window() {
+        use crate::matrix::{PreviewJoinRule, RoomPreview};
+        let mut wrong = Vec::new();
+        for screen in 30..=80u16 {
+            // The popup is at most 66 columns wide, with four of them for its border.
+            let inner = usize::from(66.min(screen - 2) - 4);
+            // On two lines, the second with only this word: one line with two columns more.
+            let text = |last: &str| format!("{} {last}", "y".repeat(inner + 1 - last.len()));
+            let found = || RoomPreview {
+                room_id: "!club:example.org".into(),
+                canonical_alias: None,
+                name: Some("Tea Club".into()),
+                topic: None,
+                avatar: None,
+                joined_members: 4,
+                join_rule: PreviewJoinRule::Public,
+                encrypted: Some(true),
+                world_readable: false,
+                membership: PreviewMembership::None,
+                via: Vec::new(),
+                space: false,
+            };
+            let topic = RoomPreview {
+                topic: Some(text("tea")),
+                ..found()
+            };
+            for (name, preview, error, wanted) in [
+                ("the topic", Some(topic), None, vec!["tea", "History"]),
+                (
+                    "the message",
+                    Some(found()),
+                    Some(text("full")),
+                    vec!["full", "History"],
+                ),
+                (
+                    "the message without a preview",
+                    None,
+                    Some(text("full")),
+                    vec!["full"],
+                ),
+            ] {
+                let mut app = App::demo();
+                let mut popup = NewPopup::new(Stage::Preview);
+                popup.preview = preview;
+                popup.error = error;
+                let labels: Vec<_> = popup
+                    .preview_buttons()
+                    .into_iter()
+                    .map(|button| button.label())
+                    .collect();
+                app.modal = Some(Modal::New(Box::new(popup)));
+                let mut terminal = Terminal::new(TestBackend::new(screen, 40)).unwrap();
+                terminal
+                    .draw(|frame| crate::ui::draw(frame, &mut app))
+                    .unwrap();
+                let overlay = app.hits.last_rect_of(HitId::Overlay).unwrap();
+                let buffer = terminal.backend().buffer();
+                let shown = |area: Rect| -> Vec<String> {
+                    (area.y..area.bottom())
+                        .map(|y| {
+                            (area.x..area.right())
+                                .map(|x| buffer[(x, y)].symbol())
+                                .collect()
+                        })
+                        .collect()
+                };
+                let lines = shown(overlay);
+                for word in wanted {
+                    if !lines.iter().any(|line| line.contains(word)) {
+                        wrong.push(format!("{name}, {screen} columns: no {word:?}"));
+                    }
+                }
+                for (index, label) in labels.into_iter().enumerate() {
+                    let drawn = app
+                        .hits
+                        .rect_of(hit(Click::PreviewBtn(index)))
+                        .map(|rect| shown(rect).concat());
+                    if drawn.as_deref() != Some(label) {
+                        wrong.push(format!("{name}, {screen} columns: {label:?} is {drawn:?}"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     #[test]
