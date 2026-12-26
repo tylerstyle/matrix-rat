@@ -23951,7 +23951,8 @@ if (sessionUrl && part("session-end")) {
     //     the same device. That login may live, so the stopped tab stays as it is, with its
     //     draft; logged out there, it is over for both.
     //     That tab goes on in the same page. It has a picture, a draft and the emoji picker
-    //     open as its session ends.
+    //     open as its session ends, and the picture was just saved: the page alone keeps the
+    //     address of a download, for a minute.
     const holds = () => tabB.eval(`(() => {
       const hidden = (id) => document.getElementById(id).hidden;
       return {
@@ -23982,6 +23983,16 @@ if (sessionUrl && part("session-end")) {
       await sleep(100);
       before = await holds();
     }
+    await send("Browser.setDownloadBehavior", { behavior: "deny", browserContextId: tabB.browserContextId });
+    const urlsAtFirst = before.urls;
+    await tabB.key("2", "Digit2", 50, 1);
+    await tabB.key("End", "End", 35);
+    await tabB.key("s", "KeyS", 83);
+    for (let i = 0; i < 100 && before.urls === urlsAtFirst; i++) {
+      await sleep(100);
+      before = await holds();
+    }
+    const savedInB = before.urls > urlsAtFirst;
     await tabB.key("3", "Digit3", 51, 1);
     await sleep(100);
     if (!(await tabB.text()).includes(draft)) await tabB.type(draft);
@@ -24029,11 +24040,11 @@ if (sessionUrl && part("session-end")) {
       sameC === true && endedInB && tabCReloaded && !!saidC?.shown && afterEndC.term === 0 && !afterEndC.marker && !afterEndC.draft,
       JSON.stringify({ asksAgain, endedInB, tabCReloaded, text: saidC?.text, ...afterEndC }));
     ok("session-end: a page whose session the server ended holds nothing of the chat behind its login screen",
-      openInB && typedInB && before.text && before.layers > 0 && before.bitmaps > 0 && before.picker > 0 &&
+      openInB && savedInB && typedInB && before.text && before.layers > 0 && before.bitmaps > 0 && before.picker > 0 &&
         before.open.includes("emoji-overlay") &&
         !after.text && !after.draft && after.layers === 0 && after.picker === 0 && after.open.every((id) => id === "backdrop") &&
         after.bitmaps === 0 && after.urls === 0,
-      JSON.stringify({ openInB, typedInB, before, after }));
+      JSON.stringify({ openInB, savedInB, typedInB, before, after }));
   } finally {
     if (spacer) await spacer.close().catch(() => {});
     if (tabC) await tabC.close().catch(() => {});
