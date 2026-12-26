@@ -2699,18 +2699,24 @@ impl App {
             self.dirty = true;
             return;
         }
-        let is_composer = current.as_ref().is_some_and(|t| t.is_composer());
-        let empty = if is_composer {
-            text.is_empty()
-        } else {
-            text.trim().is_empty()
-        };
-        if empty {
+        if expected.pastes_nothing(&text) {
             self.show_toast("The clipboard is empty");
             self.dirty = true;
             return;
         }
         self.on_paste(&text);
+    }
+
+    /// Whether [`Self::on_clipboard_paste`] would put `text` into the text field in focus: a
+    /// shell whose own field has text selected takes that out first, and only then.
+    pub fn takes_clipboard_paste(&self, id: u64, text: &str) -> bool {
+        self.current_paste_target().is_some_and(|current| {
+            !current.pastes_nothing(text)
+                && self
+                    .pending_pastes
+                    .iter()
+                    .any(|(asked, expected)| *asked == id && *expected == current)
+        })
     }
 
     /// The shell could not read text from the clipboard (`OsRequest::ReadClipboard { id }`
@@ -8889,6 +8895,16 @@ impl App {
         let width = self.composer_view.width;
         let ctrl = mods.contains(KeyModifiers::CONTROL);
         let alt = mods.contains(KeyModifiers::ALT);
+        // With text selected, a key that deletes takes just that, and what is typed takes its
+        // place.
+        let deletes = matches!(code, KeyCode::Backspace | KeyCode::Delete)
+            || (ctrl && code == KeyCode::Char('w'));
+        let types = matches!(code, KeyCode::Char(_)) && !ctrl && !alt;
+        if (deletes || types) && self.delete_selected() && deletes {
+            self.cancel_pending_jump();
+            self.allow_text_edit_reopen_completion();
+            return;
+        }
         // Each key below inserts at the cursor or deletes, never both: the text changed
         // just when its length did. (No copy of it a key; tests compare the text too.)
         let before_len = self.composer.text().len();

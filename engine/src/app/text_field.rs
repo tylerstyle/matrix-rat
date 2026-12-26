@@ -274,6 +274,16 @@ impl PasteTarget {
         matches!(self.target, Target::Composer { .. })
     }
 
+    /// Whether a paste of `text` puts nothing there: blank text only means something in a
+    /// message.
+    pub(super) fn pastes_nothing(&self, text: &str) -> bool {
+        if self.is_composer() {
+            text.is_empty()
+        } else {
+            text.trim().is_empty()
+        }
+    }
+
     pub(super) fn modal(&self) -> Option<std::mem::Discriminant<Modal>> {
         self.modal
     }
@@ -1943,6 +1953,149 @@ mod tests {
 
     fn shell(app: &mut App, command: ShellCommand) {
         app.on_event(InputEvent::Shell(command));
+    }
+
+    const SELECTED_IN: &str = "old draft kept here";
+
+    /// The message box with "draft" of [`SELECTED_IN`] selected, the cursor elsewhere.
+    fn with_selected() -> App {
+        let (mut app, _commands) = demo();
+        app.set_focus(Pane::Composer);
+        app.composer.set_text_with_cursor(SELECTED_IN, 12);
+        app.set_composer_selection(Some((4, 9)));
+        assert_eq!(app.composer.selection(), Some((4, 9)));
+        app
+    }
+
+    fn press_with(app: &mut App, code: KeyCode, mods: KeyModifiers) {
+        app.on_event(InputEvent::Key(KeyEvent::new(code, mods)));
+    }
+
+    #[test]
+    fn a_key_that_deletes_takes_what_is_selected_and_nothing_else() {
+        for (code, mods) in [
+            (KeyCode::Backspace, KeyModifiers::NONE),
+            (KeyCode::Backspace, KeyModifiers::CONTROL),
+            (KeyCode::Backspace, KeyModifiers::ALT),
+            (KeyCode::Delete, KeyModifiers::NONE),
+            (KeyCode::Delete, KeyModifiers::CONTROL),
+            (KeyCode::Char('w'), KeyModifiers::CONTROL),
+        ] {
+            let mut app = with_selected();
+            press_with(&mut app, code, mods);
+            assert_eq!(app.composer.text(), "old  kept here", "{code:?} {mods:?}");
+            assert_eq!(app.composer.cursor(), 4, "{code:?} {mods:?}");
+            assert_eq!(app.composer.selection(), None, "{code:?} {mods:?}");
+            // The next one deletes at the cursor again.
+            press_with(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+            assert_eq!(app.composer.text(), "old kept here", "{code:?} {mods:?}");
+            // All of it.
+            app.set_composer_selection(Some((0, 13)));
+            press_with(&mut app, code, mods);
+            assert_eq!(app.composer.text(), "", "{code:?} {mods:?}");
+        }
+    }
+
+    #[test]
+    fn what_is_typed_or_pasted_takes_the_place_of_what_is_selected() {
+        let mut app = with_selected();
+        press_with(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
+        assert_eq!(app.composer.text(), "old x kept here");
+        // One letter for one: the text is as long as before.
+        app.set_composer_selection(Some((4, 5)));
+        press_with(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        assert_eq!(app.composer.text(), "old y kept here");
+        assert_eq!(app.composer.cursor(), 5);
+
+        let mut app = with_selected();
+        press_with(&mut app, KeyCode::Enter, KeyModifiers::ALT);
+        assert_eq!(app.composer.text(), "old \n kept here");
+        assert_eq!((app.composer.cursor(), app.composer.selection()), (5, None));
+
+        let mut app = with_selected();
+        app.on_event(InputEvent::Paste("new text".into()));
+        assert_eq!(app.composer.text(), "old new text kept here");
+        assert_eq!(app.composer.cursor(), 12);
+    }
+
+    /// The names in the message go along as they do when the same is typed into the shell's
+    /// own field.
+    #[test]
+    fn mentions_follow_what_is_done_with_selected_text() {
+        let text = "ask Bob Ross and Bob Ross today";
+        let with_names = || {
+            let (mut app, _commands) = demo();
+            app.set_focus(Pane::Composer);
+            app.composer.set_text(text);
+            app.complete.marks = [4, 17]
+                .map(|at| MentionMark {
+                    kind: MentionKind::User {
+                        user_id: "@bob:example.org".into(),
+                        label: "Bob Ross".into(),
+                    },
+                    at: Some(at),
+                })
+                .to_vec();
+            app
+        };
+        for (start, end) in [
+            (0, 4),
+            (0, 31),
+            (4, 12),
+            (6, 8),
+            (10, 20),
+            (12, 17),
+            (25, 31),
+        ] {
+            for put in ["", "x"] {
+                let mut app = with_names();
+                app.set_composer_selection(Some((start, end)));
+                if put.is_empty() {
+                    press_with(&mut app, KeyCode::Backspace, KeyModifiers::CONTROL);
+                } else {
+                    app.on_event(InputEvent::Paste(put.into()));
+                }
+                let mut typed = with_names();
+                edit(&mut typed, &[&text[..start], &text[end..]].concat(), start);
+                if !put.is_empty() {
+                    let all = [&text[..start], put, &text[end..]].concat();
+                    edit(&mut typed, &all, start + put.len());
+                }
+                let marks = |app: &App| app.complete.marks.iter().map(|m| m.at).collect::<Vec<_>>();
+                assert_eq!(app.composer.text(), typed.composer.text());
+                assert_eq!(marks(&app), marks(&typed), "{start}..{end} {put:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_shell_is_told_whether_a_paste_will_be_taken() {
+        let asked = |app: &mut App| {
+            shell(app, ShellCommand::Paste);
+            app.take_os_requests()
+                .iter()
+                .find_map(|request| match request {
+                    crate::app::OsRequest::ReadClipboard { id } => Some(*id),
+                    _ => None,
+                })
+                .expect("the clipboard is asked for")
+        };
+        let mut app = with_selected();
+        let id = asked(&mut app);
+        assert!(app.takes_clipboard_paste(id, "new"));
+        // Blank text is text in a message.
+        assert!(app.takes_clipboard_paste(id, "\n"));
+        assert!(!app.takes_clipboard_paste(id, ""));
+        assert!(!app.takes_clipboard_paste(id + 1, "new"), "not asked for");
+        app.on_clipboard_paste(id, "new".into());
+        assert!(!app.takes_clipboard_paste(id, "new"), "it is there");
+
+        let id = asked(&mut app);
+        app.perform(Action::OpenPalette);
+        assert!(!app.takes_clipboard_paste(id, "new"), "for another field");
+        let id = asked(&mut app);
+        assert!(app.takes_clipboard_paste(id, "new"));
+        assert!(!app.takes_clipboard_paste(id, " \n "), "blank");
     }
 
     /// The typing notices sent since the last look; anything else sent is forgotten.
