@@ -2785,29 +2785,26 @@ parts.logout = async () => {
   ok("an encrypted message arrives", await tab.wait(inChat("written before the logout"), 20000));
   await sleep(4000); // Its key goes into the backup.
 
+  // The palette opens the settings at "Log out". There one Enter asks and the next one does
+  // it: no other key is pressed, since most of them move in that list.
   const logOut = async () => {
     await tab.press("Control+p");
+    await tab.wait("Command palette", 5000);
     await tab.type("log out");
     await sleep(400);
     await tab.press("Enter");
-    await sleep(1200);
+    if (!(await tab.wait("╭ Settings", 5000))) return null;
+    await tab.press("Enter");
+    const asks = await tab.wait("Enter again logs out", 5000);
     await tab.shot("logout-asks");
-    const asks = await tab.text();
-    if (/Log in to Matrix/.test(asks)) return "no question";
-    await tab.press("Control+p");
-    await tab.type("log out");
-    await sleep(400);
+    if (!asks) return null;
     await tab.press("Enter");
-    return (
-      flat(asks)
-        .match(/[^.]*[Ll]og out[^.]*\./)?.[0]
-        ?.slice(-140) ?? "?"
-    );
+    return asks.match(/Enter again logs out[^│]*/)[0].trim();
   };
   info(`before: ${short(await kept(tab))}`);
   const asked = await logOut();
-  info(`it asks: ${asked}`);
-  const out = await tab.wait("Log in to Matrix", 30000);
+  ok("Log out asks first", asked, asked ?? "");
+  const out = asked && (await tab.wait("Log in to Matrix", 30000));
   ok("Log out leads to the login window", out);
   if (!out) {
     await tab.dump("log out");
