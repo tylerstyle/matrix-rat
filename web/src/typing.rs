@@ -29,14 +29,13 @@ pub fn is_mac_ua(user_agent: &str, max_touch_points: i32) -> bool {
 pub struct Wanted {
     /// The app has a text target that takes what is typed ([`TextFocus::focused`]).
     pub focused: bool,
-    /// The room filter with nothing typed into it, and not opened to type into: the keys are
-    /// mostly for the room list.
-    pub idle_room_filter: bool,
+    /// The keys are mostly for the room list ([`TextPlace::RoomList`]).
+    pub room_list: bool,
     /// The page draws something over the app that has the keys: a video, the emoji picker.
     pub covered: bool,
     /// On a Mac, Option with E, U, I or N begins an accent in a text field.
     pub mac: bool,
-    /// A dead key was just pressed for the idle room filter.
+    /// A dead key was just pressed.
     pub dead_key: bool,
 }
 
@@ -46,9 +45,7 @@ impl Wanted {
         let place = focus.map(TextFocus::place);
         Self {
             focused: focus.is_some_and(TextFocus::focused),
-            // (`auto_focus`: the filter was opened to type into.)
-            idle_room_filter: place == Some(TextPlace::RoomFilter)
-                && focus.is_some_and(|focus| focus.text().is_empty() && !focus.auto_focus()),
+            room_list: place == Some(TextPlace::RoomList),
             covered: covered || place == Some(TextPlace::EmojiSearch),
             mac,
             dead_key,
@@ -58,7 +55,7 @@ impl Wanted {
     /// Whether the field has the focus. On a Mac not while the room list is only looked
     /// through: Option-N, -U, -E and -I are shortcuts of everyday there.
     pub fn takes_focus(self) -> bool {
-        let shortcuts_first = self.mac && self.idle_room_filter && !self.dead_key;
+        let shortcuts_first = self.mac && self.room_list && !self.dead_key;
         self.focused && !self.covered && !shortcuts_first
     }
 }
@@ -164,6 +161,8 @@ pub struct Typing {
     typed_in_field: bool,
     /// The app has taken a dead key, which macOS begins an accent with all the same.
     dead_key_taken: bool,
+    /// The composition of such a dead key is ending: what still comes of it is nobody's.
+    dropping: bool,
 }
 
 impl Typing {
@@ -191,7 +190,7 @@ impl Typing {
         } else {
             dead || down.composing
                 || down.key_code == 229
-                || matches!(down.key, "Process" | "Unidentified" | "")
+                || matches!(down.key, "Compose" | "Process" | "Unidentified" | "")
                 || (after_dead && in_field && is_text(down))
         };
         if to_field {
@@ -216,12 +215,31 @@ impl Typing {
     }
 
     /// A composition begins. Whether it may: not when the app has done something with the dead
-    /// key that begins it.
+    /// key that begins it. What the browser still says of that one is dropped, until it says
+    /// that it is over, the next key comes or the field is another one's.
     pub fn composition_starts(&mut self) -> bool {
         let taken = self.dead_key_taken;
         self.after_dead = false;
         self.dead_key_taken = false;
+        self.dropping = taken;
         !taken
+    }
+
+    /// Whether what the browser says of the field now is of a composition that nobody wants;
+    /// `ended`: with this it is over.
+    pub fn drops_input(&mut self, ended: bool) -> bool {
+        let dropping = self.dropping;
+        self.dropping &= !ended;
+        dropping
+    }
+
+    /// The field has lost the focus: the next key is none of its. The end of a composition that
+    /// is dropped may still come, as that is ended by taking the focus.
+    pub fn loses_focus(&mut self) {
+        *self = Self {
+            dropping: self.dropping,
+            ..Self::default()
+        };
     }
 
     /// A dead key waits for the letter it goes on.
@@ -246,6 +264,14 @@ impl Typing {
             other => other.starts_with("delete") && (composing || self.typed_in_field),
         }
     }
+}
+
+/// Whether a `keydown` says that nothing is being composed (any more). The browser says with
+/// each key whether it composes, and a composition whose end it never told is over with the
+/// first that does not. A modifier says nothing of the kind: the Shift of an "É" comes between
+/// the dead key and the letter, and not every browser counts it to the composition.
+pub fn says_no_composition(down: &KeyDown<'_>) -> bool {
+    !is_modifier(down.key) && !down.composing && down.key_code != 229
 }
 
 /// Whether `key` is a modifier or a lock on its own.
@@ -365,7 +391,7 @@ mod tests {
 
     const TYPING: Wanted = Wanted {
         focused: true,
-        idle_room_filter: false,
+        room_list: false,
         covered: false,
         mac: false,
         dead_key: false,
@@ -398,7 +424,7 @@ mod tests {
     #[test]
     fn on_a_mac_the_shortcuts_come_first_in_the_room_list_until_the_filter_is_typed_into() {
         let list = Wanted {
-            idle_room_filter: true,
+            room_list: true,
             ..TYPING
         };
         assert!(list.takes_focus(), "elsewhere there at once");
@@ -410,7 +436,7 @@ mod tests {
         };
         assert!(accent.takes_focus());
         let typed = Wanted {
-            idle_room_filter: false,
+            room_list: false,
             ..mac
         };
         assert!(typed.takes_focus());
@@ -509,8 +535,10 @@ mod tests {
         part: FieldPart,
         value: String,
         caret: usize,
-        /// The bytes of the value that are being composed.
+        /// The bytes of the value that the browser is composing.
         composing: Option<std::ops::Range<usize>>,
+        /// Whether the page takes it that something is being composed.
+        composes: bool,
     }
 
     impl Field {
@@ -563,7 +591,7 @@ mod tests {
                 return;
             };
             let focus = self.app.text_focus();
-            let dead_key = field.typing.after_dead() || field.composing.is_some();
+            let dead_key = field.typing.after_dead() || field.composes;
             let wanted = Wanted::new(focus.as_ref(), false, self.mac, dead_key).takes_focus();
             let Some(focus) = focus.filter(|_| wanted) else {
                 *field = Field::default();
@@ -577,14 +605,22 @@ mod tests {
                 };
             }
             field.focused = true;
-            if field.is_for_secret() {
-                field.part = FieldPart::default();
-                (field.value, field.caret) = (String::new(), 0);
-            } else if field.composing.is_none() {
-                field.part = FieldPart::around(focus.text(), focus.cursor());
-                field.value = field.part.of(focus.text()).unwrap().to_owned();
-                field.caret = field.part.caret(focus.cursor());
+            if field.composes {
+                return;
             }
+            let (text, cursor) = if field.is_for_secret() {
+                ("", 0)
+            } else {
+                (focus.text(), focus.cursor())
+            };
+            field.part = FieldPart::around(text, cursor);
+            let held = field.part.of(text).unwrap();
+            if field.value != held {
+                // Another text in the field ends what the browser composes there.
+                field.composing = None;
+                field.value = held.to_owned();
+            }
+            field.caret = field.part.caret(cursor);
         }
 
         fn input(&mut self, input: InputEvent) {
@@ -600,6 +636,7 @@ mod tests {
         fn key(&mut self, down: &KeyDown<'_>, makes: &str) {
             let in_field = self.focused();
             let step = if let Some(field) = &mut self.field {
+                field.composes &= !says_no_composition(down);
                 let latch = &mut self.latch;
                 field
                     .typing
@@ -668,43 +705,76 @@ mod tests {
             self.input(InputEvent::Edit { text, cursor });
         }
 
+        /// Text that comes without a key: from the system's emoji window, or dictated.
+        fn inserted(&mut self, text: &str) {
+            let field = self.field.as_mut().unwrap();
+            if field.typing.drops_input(false) || !field.typing.allows("insertText", false) {
+                self.sync();
+                return;
+            }
+            let (mut value, caret) = (field.value.clone(), field.caret);
+            value.insert_str(caret, text);
+            self.typed(value, caret + text.len());
+        }
+
         fn typed_for_secret(&mut self, text: &str) {
             for key in secret_keys(text) {
                 self.input(InputEvent::Key(key));
             }
         }
 
-        /// A composition that shows each of `shown` and then keeps the last; `key`: what each
-        /// of its keys says.
+        /// A composition that shows each of `shown` and then keeps the last; `first`: the key
+        /// it begins with. A Shift is held for the next one, and the app draws meanwhile.
         fn compose(&mut self, first: &KeyDown<'_>, shown: &[&str]) {
+            self.begins(first);
+            for (nth, text) in shown.iter().enumerate() {
+                if nth > 0 {
+                    self.key(&down("Shift"), "");
+                    self.sync();
+                    self.key(&COMPOSING, "");
+                }
+                self.shows(text);
+            }
+            self.ends(shown.last().unwrap());
+        }
+
+        /// The browser's `compositionstart`.
+        fn begins(&mut self, first: &KeyDown<'_>) {
             assert!(self.focused());
             self.key(first, "");
             let field = self.field.as_mut().unwrap();
             assert!(field.typing.composition_starts());
-            let start = field.caret;
-            field.composing = Some(start..start);
-            for (nth, text) in shown.iter().enumerate() {
-                if nth > 0 {
-                    let next = KeyDown {
-                        composing: true,
-                        ..down("Process")
-                    };
-                    self.key(&next, "");
-                }
-                let field = self.field.as_mut().unwrap();
-                let range = field.composing.clone().expect("it goes on");
-                if field.is_for_secret() {
-                    continue;
-                }
-                let mut value = field.value.clone();
-                value.replace_range(range, text);
-                field.composing = Some(start..start + text.len());
-                self.typed(value, start + text.len());
-            }
+            field.composes = true;
+            field.composing = Some(field.caret..field.caret);
+        }
+
+        /// The browser's `input` in a composition that is `text` now.
+        fn shows(&mut self, text: &str) {
             let field = self.field.as_mut().unwrap();
-            field.composing = None;
+            let range = field.composing.clone().expect("the composition goes on");
+            let caret = range.start + text.len();
+            field.composing = Some(range.start..caret);
+            let mut value = field.value.clone();
+            value.replace_range(range, text);
+            if !field.is_for_secret() {
+                self.typed(value, caret);
+                return;
+            }
+            // What is composed for a secret is known at the end; without a composition nothing
+            // of this kind is the app's.
+            (field.value, field.caret) = (value, caret);
+            if !field.composes {
+                self.sync();
+            }
+        }
+
+        /// The browser's `compositionend`.
+        fn ends(&mut self, text: &str) {
+            let field = self.field.as_mut().unwrap();
+            assert!(field.composing.take().is_some(), "it has gone on until now");
+            field.composes = false;
             if field.is_for_secret() {
-                self.typed_for_secret(shown.last().unwrap());
+                self.typed_for_secret(text);
             }
             self.sync();
         }
@@ -737,6 +807,13 @@ mod tests {
         composing: false,
         key_code: 0,
         repeat: false,
+    };
+
+    /// A key in the middle of a composition.
+    const COMPOSING: KeyDown<'static> = KeyDown {
+        key: "Process",
+        composing: true,
+        ..DEAD
     };
 
     fn option_dead(code: &'static str) -> KeyDown<'static> {
@@ -987,6 +1064,15 @@ mod tests {
                         // Full: it takes no more keys, but of an edit it takes the beginning, as
                         // on a phone.
                         with_field.key(&down("é"), "é");
+                        // Really full: neither do two plain letters fit.
+                        for page in [&mut page, &mut with_field] {
+                            page.input(InputEvent::Paste("xy".to_owned()));
+                        }
+                        let room = page.text().len() - before.len();
+                        assert!(
+                            room < 2,
+                            "seed {seed}, step {nth}: no é, but room for {room}"
+                        );
                     } else {
                         with_field.compose(&DEAD, dice.of(shown));
                     }
@@ -1052,6 +1138,96 @@ mod tests {
             }
         }
         assert!(composed > 200, "{composed}");
+    }
+
+    #[test]
+    fn a_shift_in_the_middle_of_an_accent_does_not_end_it() {
+        // (Of a long text the field has another part after each letter.)
+        let long = "wörter ".repeat(500);
+        for (text, for_password) in [("x", false), (&long, false), ("x", true)] {
+            let mut page = Page::typing_into(true, text);
+            if for_password {
+                page.app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+                page.draw();
+                page.sync();
+                while !page.field.as_ref().unwrap().is_for_secret() {
+                    page.key(&down("Tab"), "");
+                }
+                page.key(&down("x"), "");
+            }
+            page.begins(&DEAD);
+            page.shows("´");
+            for held in ["Shift", "AltGraph", "CapsLock"] {
+                page.key(&down(held), "");
+                // Something arrives in the room, and the page follows the app.
+                page.sync();
+            }
+            page.key(&COMPOSING, "");
+            page.shows("É");
+            page.ends("É");
+            assert_eq!(page.text(), text.to_owned() + "É");
+        }
+    }
+
+    #[test]
+    fn what_is_left_of_a_composition_nobody_wants_is_dropped_and_nothing_after_it() {
+        let begun = || {
+            let mut typing = Typing {
+                dead_key_taken: true,
+                ..Typing::default()
+            };
+            assert!(!typing.composition_starts());
+            // It is ended by taking the focus, and what it leaves comes before or after that.
+            assert!(typing.drops_input(false));
+            typing.loses_focus();
+            assert!(typing.drops_input(false));
+            typing
+        };
+        // The browser says that it is over.
+        let mut typing = begun();
+        assert!(typing.drops_input(true));
+        assert!(!typing.drops_input(false));
+        // It never does: the next key ends it, but not a modifier alone.
+        let app = Page::new(true, "").app;
+        for (key, still) in [("Shift", true), ("a", false)] {
+            let mut typing = begun();
+            typing.keydown(&down(key), true, true, &mut ModifierLatch::default(), &app);
+            assert_eq!(typing.drops_input(false), still, "{key}");
+        }
+        // Or a composition that is wanted, which no key begins: dictation.
+        let mut typing = begun();
+        assert!(typing.composition_starts());
+        assert!(!typing.drops_input(false));
+    }
+
+    #[test]
+    fn text_without_a_key_goes_into_the_next_field_after_a_composition_nobody_wanted() {
+        let mut page = Page::typing_into(true, "x");
+        page.inserted("😀");
+        assert_eq!(page.text(), "x😀");
+        let typing = &mut page.field.as_mut().unwrap().typing;
+        typing.dead_key_taken = true;
+        assert!(!typing.composition_starts());
+        // Its end never comes, and the app has another text by now.
+        let search = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL);
+        page.input(InputEvent::Key(search));
+        assert_eq!(page.text(), "");
+        page.inserted("😀");
+        assert_eq!(page.text(), "😀");
+    }
+
+    #[test]
+    fn after_the_compose_key_the_field_is_the_input_methods() {
+        let mut page = Page::typing_into(true, "x");
+        page.key(&down("Compose"), "");
+        let typing = page.field.as_ref().unwrap().typing;
+        assert!(typing.allows("deleteContentBackward", false));
+        // Not by a key of the app's.
+        page.key(&down("Compose"), "");
+        page.key(&down("a"), "twice");
+        assert_eq!(page.text(), "xa");
+        let typing = page.field.as_ref().unwrap().typing;
+        assert!(!typing.allows("deleteContentBackward", false));
     }
 
     #[test]
@@ -1198,23 +1374,47 @@ mod tests {
     fn on_a_mac_the_room_list_keeps_its_shortcuts_and_the_filter_takes_accents() {
         let mut page = Page::new(true, "");
         page.mac = true;
-        while page
-            .app
-            .text_focus()
-            .is_none_or(|focus| focus.place() != TextPlace::RoomFilter)
-        {
-            page.key(&down("Tab"), "");
-        }
-        page.sync();
-        assert!(!page.focused());
+        let to_list = |page: &mut Page| {
+            let place = |page: &Page| page.app.text_focus().map(|focus| focus.place());
+            while place(page) != Some(TextPlace::RoomList) {
+                page.key(&down("Tab"), "");
+            }
+            assert!(!page.focused());
+        };
+        // Option-E is the emoji picker's key there.
+        let picker = |page: &mut Page| {
+            page.key(&option_dead("KeyE"), "twice");
+            assert!(page.app.browser_emoji_open());
+            page.app.emoji_close();
+            assert_eq!(page.text(), "");
+        };
+        to_list(&mut page);
+        picker(&mut page);
+        to_list(&mut page);
         page.key(&down("e"), "twice");
         assert_eq!(page.text(), "e");
         assert!(page.focused());
         page.compose(&option_dead("KeyE"), &["´", "é"]);
         assert_eq!(page.text(), "eé");
         page.key(&down("Backspace"), "");
+        assert!(page.focused());
+        // Emptied again, letter by letter or with Escape, it is the list's keys once more.
         page.key(&down("Backspace"), "");
         assert_eq!(page.text(), "");
+        assert!(!page.focused());
+        picker(&mut page);
+        to_list(&mut page);
+        page.key(&down("e"), "twice");
+        assert!(page.focused());
+        page.key(&down("Escape"), "");
+        assert!(!page.focused());
+        picker(&mut page);
+        // Opened to type into, it takes accents from the first letter on.
+        let find = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL);
+        page.input(InputEvent::Key(find));
+        assert!(page.focused());
+        page.compose(&option_dead("KeyE"), &["´", "é"]);
+        assert_eq!(page.text(), "é");
     }
 
     #[test]

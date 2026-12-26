@@ -44,12 +44,13 @@ pub struct TextFocus {
     place: TextPlace,
 }
 
-/// The two text targets that a shell with a field of its own treats in another way than the
-/// rest.
+/// The text targets that a shell with a field of its own treats in another way than the rest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TextPlace {
-    /// The filter over the room list, which has the keys with the list: many of them are for
-    /// the list.
+    /// The room list, whose filter takes what is typed, but has no text and was not opened to
+    /// type into: the keys are mostly for the list.
+    RoomList,
+    /// The filter over the room list, with text or opened to type into.
     RoomFilter,
     /// What the emoji picker looks for. A shell that draws the picker itself has a field of
     /// its own there.
@@ -389,6 +390,11 @@ impl App {
                 ) || (target == LineTarget::RoomFilter && self.sidebar.filter_active),
                 one_row: field.is_message(),
                 place: match target {
+                    LineTarget::RoomFilter
+                        if field.as_str().is_empty() && !self.sidebar.filter_opened =>
+                    {
+                        TextPlace::RoomList
+                    }
                     LineTarget::RoomFilter => TextPlace::RoomFilter,
                     LineTarget::Input(InputTarget::EmojiQuery) => TextPlace::EmojiSearch,
                     LineTarget::Input(_) => TextPlace::Other,
@@ -1448,6 +1454,7 @@ impl App {
                     self.cancel_pending_jump();
                 }
                 if outcome.changed() {
+                    self.sidebar.filter_opened = false;
                     self.sidebar.cursor = 0;
                     self.sidebar.reveal_cursor = true;
                 }
@@ -4656,13 +4663,56 @@ mod tests {
         app.set_focus(Pane::Composer);
         assert_eq!(place(&app), Some(TextPlace::Other));
         app.set_focus(Pane::Sidebar);
-        assert_eq!(place(&app), Some(TextPlace::RoomFilter));
+        assert_eq!(place(&app), Some(TextPlace::RoomList));
         app.set_focus(Pane::Composer);
         app.perform(Action::OpenPalette);
         assert_eq!(place(&app), Some(TextPlace::Other));
         app.close_modal();
         app.perform(Action::OpenEmoji);
         assert_eq!(place(&app), Some(TextPlace::EmojiSearch));
+    }
+
+    #[test]
+    fn the_keys_are_the_room_lists_again_when_its_filter_is_emptied() {
+        let (mut app, _commands) = demo();
+        let place = |app: &App| app.text_focus().map(|focus| focus.place());
+        let press = |app: &mut App, code| {
+            app.on_event(InputEvent::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+        };
+        let edit = |app: &mut App, text: &str| {
+            app.on_event(InputEvent::Edit {
+                text: text.to_owned(),
+                cursor: text.len(),
+            });
+        };
+        app.set_focus(Pane::Sidebar);
+        for opened in [false, true] {
+            if opened {
+                app.perform(Action::FocusRoomFilter);
+                assert_eq!(place(&app), Some(TextPlace::RoomFilter));
+            }
+            press(&mut app, KeyCode::Char('e'));
+            assert_eq!(place(&app), Some(TextPlace::RoomFilter));
+            press(&mut app, KeyCode::Backspace);
+            assert_eq!(place(&app), Some(TextPlace::RoomList));
+            app.on_event(InputEvent::Paste("e".to_owned()));
+            assert_eq!(place(&app), Some(TextPlace::RoomFilter));
+            press(&mut app, KeyCode::Esc);
+            assert_eq!(place(&app), Some(TextPlace::RoomList));
+            edit(&mut app, "é");
+            assert_eq!(place(&app), Some(TextPlace::RoomFilter));
+            edit(&mut app, "");
+            assert_eq!(place(&app), Some(TextPlace::RoomList));
+            // A phone keeps its keyboard open all the same.
+            assert!(app.text_focus().unwrap().auto_focus());
+        }
+        // Opened, and given up with Escape where there is no chat to go back to.
+        app.perform(Action::CloseChat);
+        assert_eq!(place(&app), Some(TextPlace::RoomList));
+        app.perform(Action::FocusRoomFilter);
+        assert_eq!(place(&app), Some(TextPlace::RoomFilter));
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(place(&app), Some(TextPlace::RoomList));
     }
 
     #[test]

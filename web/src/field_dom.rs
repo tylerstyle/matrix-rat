@@ -16,7 +16,8 @@ use std::cell::Cell;
 use matrix_rat_engine::engine::{TextFocus, TextKind};
 use wasm_bindgen::JsCast;
 use web_sys::{
-    Element, EventTarget, HtmlButtonElement, HtmlElement, HtmlInputElement, HtmlTextAreaElement,
+    Element, Event, EventTarget, HtmlButtonElement, HtmlElement, HtmlInputElement,
+    HtmlTextAreaElement,
 };
 
 use crate::dom;
@@ -60,36 +61,40 @@ pub(crate) struct TextField {
     wanted: Cell<bool>,
     /// On a computer: which keys were the field's.
     typing: Cell<Typing>,
-    /// On a computer: the composition that is about to end is not wanted.
-    dropping: Cell<bool>,
 }
 
-/// A control of the field on a computer, whichever it is.
+/// A control of the field on a computer, whichever it is. That for a secret is written, but
+/// never read: a password manager may have put one there, and nothing wipes a copy of it.
 #[derive(Clone, Copy)]
 enum Control<'a> {
     Area(&'a HtmlTextAreaElement),
     Input(&'a HtmlInputElement),
+    Secret(&'a HtmlInputElement),
 }
 
 impl<'a> Control<'a> {
     fn html(self) -> &'a HtmlElement {
         match self {
             Self::Area(el) => el.as_ref(),
-            Self::Input(el) => el.as_ref(),
+            Self::Input(el) | Self::Secret(el) => el.as_ref(),
         }
     }
 
-    fn value(self) -> String {
+    /// Whether `text` is what it holds; `None` where that is not to be read.
+    fn holds(self, text: &str) -> Option<bool> {
         match self {
-            Self::Area(el) => el.value(),
-            Self::Input(el) => el.value(),
+            Self::Area(el) => Some(el.value() == text),
+            Self::Input(el) => Some(el.value() == text),
+            Self::Secret(_) => None,
         }
     }
 
-    fn set_value(self, value: &str) {
+    /// Puts `text` there; the control for a secret is emptied.
+    fn put(self, text: &str) {
         match self {
-            Self::Area(el) => el.set_value(value),
-            Self::Input(el) => el.set_value(value),
+            Self::Area(el) => el.set_value(text),
+            Self::Input(el) => el.set_value(text),
+            Self::Secret(el) => el.set_value(""),
         }
     }
 
@@ -97,7 +102,7 @@ impl<'a> Control<'a> {
     fn selection(self) -> Option<(u32, u32)> {
         let (start, end) = match self {
             Self::Area(el) => (el.selection_start(), el.selection_end()),
-            Self::Input(el) => (el.selection_start(), el.selection_end()),
+            Self::Input(el) | Self::Secret(el) => (el.selection_start(), el.selection_end()),
         };
         Some((start.ok()??, end.ok()??))
     }
@@ -105,14 +110,14 @@ impl<'a> Control<'a> {
     fn set_caret(self, at: u32) {
         let _ = match self {
             Self::Area(el) => el.set_selection_range(at, at),
-            Self::Input(el) => el.set_selection_range(at, at),
+            Self::Input(el) | Self::Secret(el) => el.set_selection_range(at, at),
         };
     }
 
     fn enable(self) {
         match self {
             Self::Area(el) => el.set_disabled(false),
-            Self::Input(el) => el.set_disabled(false),
+            Self::Input(el) | Self::Secret(el) => el.set_disabled(false),
         }
         let _ = self.html().remove_attribute("hidden");
     }
@@ -168,7 +173,6 @@ impl TextField {
             placed: Cell::new(0),
             wanted: Cell::new(false),
             typing: Cell::new(Typing::default()),
-            dropping: Cell::new(false),
         };
         // Detach all controls immediately so no inactive input (and especially no
         // `#field-secret`) sits in the DOM until needed.
@@ -246,11 +250,9 @@ impl TextField {
         self.composition_guard.get()
     }
 
-    /// A `keydown` in the field, after [`CompositionGuard::ignores`] was asked about it. The
-    /// browser says with each whether it composes: a composition whose end it never told is
-    /// over with the first that does not.
+    /// A `keydown` in the field, after [`CompositionGuard::ignores`] was asked about it.
     pub(crate) fn guard_saw_key(&self, down: &KeyDown<'_>) {
-        if self.is_desktop() && !down.composing && down.key_code != 229 {
+        if self.is_desktop() && typing::says_no_composition(down) {
             self.composing.set(false);
         }
         let mut guard = self.composition_guard.get();
@@ -423,9 +425,9 @@ impl TextField {
     }
 
     /// Reads the current value and UTF-8 grapheme-boundary caret offset from whichever
-    /// field control is active.
+    /// field control is active. A computer's field for a secret is never read.
     pub(crate) fn read_value_and_cursor(&self) -> Option<(String, usize)> {
-        if !self.active() {
+        if !self.active() || (self.is_desktop() && self.is_for_secret()) {
             return None;
         }
         let kind = self.active_kind.get()?;
@@ -466,9 +468,9 @@ impl TextField {
     }
 
     /// Reads the active field's kind, current value, and grapheme-aligned selection
-    /// (collapsed caret or non-empty byte range).
+    /// (collapsed caret or non-empty byte range). A computer's field for a secret is never read.
     pub(crate) fn read_selection(&self) -> Option<(TextKind, String, FieldSelection)> {
-        if !self.active() {
+        if !self.active() || (self.is_desktop() && self.is_for_secret()) {
             return None;
         }
         let kind = self.active_kind.get()?;
@@ -827,12 +829,13 @@ impl TextField {
     /// The keys so far, after another one.
     pub(crate) fn set_typing(&self, typing: Typing) {
         self.typing.set(typing);
-        self.dropping.set(false);
     }
 
-    /// Forgets the keys so far: the field has lost the focus.
+    /// The field has lost the focus.
     pub(crate) fn forget_keys(&self) {
-        self.typing.set(Typing::default());
+        let mut typing = self.typing.get();
+        typing.loses_focus();
+        self.typing.set(typing);
     }
 
     /// Whether a composition that has just begun on a computer goes on. If not it is ended at
@@ -842,19 +845,30 @@ impl TextField {
         let goes_on = typing.composition_starts();
         self.typing.set(typing);
         if !goes_on {
-            self.dropping.set(true);
             self.blur_active();
             self.composing.set(false);
         }
         goes_on
     }
 
-    /// Whether what is in the field is of a composition that nobody wants; `ended`: with this
-    /// event it is over.
+    /// Whether `event` is of the control for the app's text target of now. When the app goes to
+    /// another field in the middle of an accent (a window has opened by itself), the browser
+    /// ends that one in the control that is left, and what it says of it must not get into the
+    /// next: that can be a password's.
+    pub(crate) fn is_from_target(&self, event: &Event) -> bool {
+        self.active_kind.get().is_some_and(|kind| {
+            let (_, control) = self.desktop_control(kind);
+            let control: &EventTarget = control.html().as_ref();
+            event.target().is_some_and(|target| target == *control)
+        })
+    }
+
+    /// [`Typing::drops_input`]
     pub(crate) fn drops_input(&self, ended: bool) -> bool {
-        let dropping = self.dropping.get();
-        self.dropping.set(dropping && !ended);
-        dropping
+        let mut typing = self.typing.get();
+        let dropped = typing.drops_input(ended);
+        self.typing.set(typing);
+        dropped
     }
 
     /// The attributes of a computer's field, or without those a phone's sync does not set.
@@ -881,17 +895,24 @@ impl TextField {
     /// Takes every control out of the page and the focus from it.
     fn leave_controls(&self) {
         self.composing.set(false);
-        self.typing.set(Typing::default());
+        self.forget_desktop();
         self.cancel_composition_state();
         self.last_target.set(None);
         self.active_kind.set(None);
-        self.wanted.set(false);
         self.blur_active();
         self.detach_inactive(None);
         let _ = self
             .container
             .class_list()
             .remove_2("mr-field-line", "mr-field-row");
+    }
+
+    /// Forgets what a computer's field knows of the text and the keys it was for.
+    fn forget_desktop(&self) {
+        self.wanted.set(false);
+        self.typing.set(Typing::default());
+        self.part.set(FieldPart::default());
+        self.placed.set(0);
     }
 
     /// The control on a computer for a text target of this kind.
@@ -901,7 +922,7 @@ impl TextField {
             TextKind::Line(_) => (FieldElement::LineInput, Control::Input(&self.line)),
             TextKind::Secret { .. } => {
                 let element = FieldElement::for_secret_on_a_computer(dom::text_can_be_private());
-                (element, Control::Input(self.secret_el(element)))
+                (element, Control::Secret(self.secret_el(element)))
             }
         }
     }
@@ -975,8 +996,10 @@ impl TextField {
         };
         self.attach_control(element);
         control.enable();
-        let held =
-            || element.is_secret() || self.part.get().of(text) == Some(control.value().as_str());
+        let held = || {
+            let part = self.part.get().of(text);
+            part.is_some_and(|part| control.holds(part).unwrap_or(true))
+        };
         if !self.composing.get() || target_changed || (force_sync && !held()) {
             self.composing.set(false);
             self.cancel_composition_state();
@@ -994,8 +1017,8 @@ impl TextField {
         let part = FieldPart::around(text, cursor);
         let held = part.of(text).unwrap_or_default();
         self.part.set(part);
-        if control.value() != held {
-            control.set_value(held);
+        if control.holds(held) != Some(true) {
+            control.put(held);
         }
         let caret = field::byte_to_utf16(held, part.caret(cursor));
         self.placed.set(caret);
@@ -1049,6 +1072,7 @@ impl TextField {
     /// controls, and blurs on `Shell::stop`.
     pub(crate) fn clear_on_stop(&self) {
         self.composing.set(false);
+        self.forget_desktop();
         self.note_dom_changed();
         self.cancel_composition_state();
         self.send.set_disabled(true);
@@ -1064,9 +1088,7 @@ impl TextField {
             return;
         }
         for secret in self.secrets() {
-            if !secret.value().is_empty() {
-                secret.set_value("");
-            }
+            secret.set_value("");
         }
         self.secret_dirty.set(false);
     }
@@ -1088,9 +1110,7 @@ impl TextField {
 }
 
 fn neutralize_secret_el(el: &HtmlInputElement) {
-    if !el.value().is_empty() {
-        el.set_value("");
-    }
+    el.set_value("");
     if el.type_() != "text" {
         el.set_type("text");
     }

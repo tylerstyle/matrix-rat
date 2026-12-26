@@ -819,7 +819,9 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
             let shell = shell.clone();
             move |event| {
                 if shell.field().is_desktop() {
-                    desktop_input(&shell, event.dyn_ref::<DomInputEvent>());
+                    if shell.field().is_from_target(&event) {
+                        desktop_input(&shell, event.dyn_ref::<DomInputEvent>());
+                    }
                 } else {
                     field_input(&shell);
                 }
@@ -843,7 +845,9 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
                 if !shell.stopped() {
                     let generation = shell.on_composition_end(dom::now_ms());
                     if shell.field().is_desktop() {
-                        desktop_composed(&shell, event.dyn_ref::<CompositionEvent>());
+                        if shell.field().is_from_target(&event) {
+                            desktop_composed(&shell, event.dyn_ref::<CompositionEvent>());
+                        }
                         return;
                     }
                     field_input(&shell);
