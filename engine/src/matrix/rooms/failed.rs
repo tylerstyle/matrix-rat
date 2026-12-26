@@ -116,6 +116,17 @@ impl Stage {
         let client = fake_client_with_cache(&server.url).await;
         let (mut timelines, mut events, watches) =
             live_timelines_of(client.clone(), &crate::matrix::left::LeftRooms::default());
+        // The session loop's part.
+        let (queues, mut due) = tokio::sync::mpsc::unbounded_channel();
+        timelines = timelines.with_queues(queues);
+        tokio::spawn({
+            let client = client.clone();
+            async move {
+                while let Some(rooms) = due.recv().await {
+                    crate::matrix::send_retry::restart(&client, rooms);
+                }
+            }
+        });
         timelines
             .handle(MatrixCmd::OpenRoom {
                 room_id: ROOM.to_owned(),

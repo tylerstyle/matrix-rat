@@ -4,8 +4,7 @@
 //! list once and takes it for whole from then on, and with sliding sync it leaves the state
 //! events in a timeline alone: the members who changed are to come among the room's state.
 //! Tuwunel (2.1) sends them there too, Continuwuity (26.11) in the timeline only. With that
-//! alone, whoever joined later can read nothing of ours, and whoever left is still given the
-//! keys.
+//! alone the list stays as it was when it was fetched.
 //!
 //! So the member events of every sync answer are held against the store here, and where the
 //! two differ the list counts as missing again: the SDK fetches it before the next message is
@@ -13,31 +12,38 @@
 //! agree, and nothing is asked. A fetch also has the SDK start a new room key, so a new name
 //! or picture is no reason for one.
 //!
-//! Four things it takes besides:
+//! What it takes besides:
 //! - A list that was asked for before somebody came can arrive after they did, counts as
 //!   whole then, and a message may wait for just that list. So whoever came or went is saved
 //!   as told at once ([`LateMembers::save`]): a list that lacks somebody takes nobody away.
-//! - Such a list still has whoever went meanwhile. [`LateMembers::look_again`] looks once more
-//!   when a list came.
+//! - Such a list still has whoever went meanwhile, and the SDK follows the devices of nobody it
+//!   lacks. [`LateMembers::look_again`] looks once more when a list came.
 //! - That a list is missing is saved, or a restart before the next message would lose it.
 //! - What was never heard (an answer missed here, a list that was wrong before) shows in the
-//!   server's counts: [`LateMembers::compare`] holds them against the store before a room is
-//!   first written in.
+//!   server's counts: [`LateMembers::look`] holds them against the store before something is
+//!   written.
+//! - While the sync is down, nobody hears who comes. What goes out then all the same has the list
+//!   asked for first, once for each time the sync is down.
 //!
 //! All of it is bounded, for a server that never agrees with itself: see [`TRIES`] and
-//! [`LateMembers::compare`].
+//! [`LateMembers::look`].
+//!
+//! What stays: beyond the hundred rooms at the top of the list, the counts may be old when what
+//! waited goes out; one who came and one who went while nothing was heard do not show in them;
+//! and while a sync hangs unnoticed (a computer woken from sleep), its last answer counts as
+//! current.
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use matrix_sdk::deserialized_responses::TimelineEvent;
-use matrix_sdk::ruma::events::room::member::MembershipState;
+use matrix_sdk::deserialized_responses::{RawAnySyncOrStrippedState, TimelineEvent};
+use matrix_sdk::ruma::events::room::member::{MembershipState, SyncRoomMemberEvent};
 use matrix_sdk::ruma::events::{AnySyncStateEvent, StateEventType};
 use matrix_sdk::ruma::serde::Raw;
-use matrix_sdk::ruma::{OwnedRoomId, OwnedUserId, UserId};
+use matrix_sdk::ruma::{OwnedRoomId, OwnedUserId};
 use matrix_sdk::sync::{JoinedRoomUpdate, RoomUpdates, State as SyncState};
 use matrix_sdk::{Client, Room, RoomMemberships, StateChanges};
 use matrix_sdk_base::RoomInfoNotableUpdateReasons;
@@ -54,14 +60,15 @@ use crate::{logsafe, rt};
 /// as missing when somebody came or went.
 const ROOMS: usize = 500;
 
-/// The people of one room who are looked for in its next list, the latest of them.
+/// The people of one room who are worked in from one answer, and looked for in the next list:
+/// the latest of them.
 const PEOPLE: usize = 200;
 
 /// How often a list that came still without them is given up again. The first may have been
 /// on its way when they came; the next was asked for after it.
 const TRIES: u8 = 2;
 
-/// The rooms whose counts are remembered (see [`LateMembers::compare`]).
+/// The rooms whose counts are remembered (see [`LateMembers::look`]).
 const COMPARED: usize = 5000;
 
 /// What the server told of the members, shared by the task that follows the sync and by
@@ -74,6 +81,8 @@ pub(super) struct LateMembers {
     /// The room list of the session, and until when something sent past the send queues
     /// waits for it (see [`Self::before_sending`]).
     list: Option<(Arc<RoomListService>, Instant)>,
+    /// Held while a room is looked at for something that is to be queued.
+    turn: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Default)]
@@ -83,9 +92,11 @@ struct Known {
     /// The rooms written in, or about to be, with the server's counts (joined, invited) that
     /// the list of each was last held against.
     compared: HashMap<OwnedRoomId, Option<(u64, u64)>>,
+    /// The rooms written in since the room list went out of date.
+    in_the_dark: HashSet<OwnedRoomId>,
 }
 
-/// What a timeline tells of a person: how they stand to the room, and the event that says so.
+/// What an answer tells of a person: how they stand to the room, and the event that says so.
 type Told = (MembershipState, Raw<AnySyncStateEvent>);
 
 struct Awaited {
@@ -106,56 +117,72 @@ fn may_be_encrypted(room: &Room) -> bool {
     encryption.is_encrypted() || encryption.is_unknown()
 }
 
-/// Whose membership `event` tells of, if it is a member event.
-fn member<T>(event: &Raw<T>) -> Option<(OwnedUserId, MembershipState)> {
+/// Whose membership `event` tells of, if it is a member event that can be read: the store files
+/// one that cannot, and leaves the person as they were.
+fn member<T>(event: &Raw<T>) -> Option<(OwnedUserId, Told)> {
     if event.get_field::<String>("type").ok()??.as_str() != "m.room.member" {
         return None;
     }
-    let person = UserId::parse(event.get_field::<String>("state_key").ok()??).ok()?;
-    let content = event.get_field::<serde_json::Value>("content").ok()??;
-    let membership = content.get("membership")?.as_str()?;
-    Some((person, MembershipState::from(membership)))
+    let read = event
+        .deserialize_as_unchecked::<SyncRoomMemberEvent>()
+        .ok()?;
+    let told = (read.membership().clone(), event.clone().cast_unchecked());
+    Some((read.state_key().clone(), told))
 }
 
-/// How those stand to the room whom only the timeline tells of: the last word on each, of the
-/// latest [`PEOPLE`]. Whoever is among the room's state is in the store as the server has
-/// them, and a timeline may tell of a time before that.
-fn told_in_timeline(state: &SyncState, timeline: &[TimelineEvent]) -> HashMap<OwnedUserId, Told> {
+/// The last word of `timeline` on each of its latest [`PEOPLE`].
+fn told_in_timeline(timeline: &[TimelineEvent]) -> HashMap<OwnedUserId, Told> {
     let mut people = HashMap::new();
     for event in timeline.iter().rev() {
         if people.len() >= PEOPLE {
             break;
         }
-        if let Some((person, membership)) = member(event.raw()) {
-            people
-                .entry(person)
-                .or_insert_with(|| (membership, event.raw().clone().cast_unchecked()));
-        }
-    }
-    if !people.is_empty()
-        && let SyncState::After(events) = state
-    {
-        for (person, _) in events.iter().filter_map(member) {
-            people.remove(&person);
+        if let Some((person, told)) = member(event.raw()) {
+            people.entry(person).or_insert(told);
         }
     }
     people
 }
 
-/// Whether the store has `person` as the server told of them. One that cannot be read says
-/// so too: asking the server again would not mend it.
-async fn is_stored(room: &Room, person: &UserId, told: &MembershipState) -> bool {
-    match room.get_member_no_sync(person).await {
-        Ok(stored) => {
-            let stored = stored.map(|member| member.membership().clone());
-            if is_in(told) {
-                stored.as_ref() == Some(told)
-            } else {
-                !stored.as_ref().is_some_and(is_in)
-            }
-        }
-        Err(_) => true,
+/// Whether somebody of whom the store says `stored` is there as `told`.
+fn is_as_told(stored: Option<&MembershipState>, told: &MembershipState) -> bool {
+    if is_in(told) {
+        stored == Some(told)
+    } else {
+        !stored.is_some_and(is_in)
     }
+}
+
+/// How `people` stand to `room` in the store; not one who is not there. `None` if it cannot be
+/// read: asking the server again would not mend that.
+async fn stored_of(
+    room: &Room,
+    people: impl Iterator<Item = &OwnedUserId>,
+) -> Option<HashMap<OwnedUserId, MembershipState>> {
+    let people: Vec<&str> = people.map(|person| person.as_str()).collect();
+    let client = room.client();
+    let events = client.state_store().get_state_events_for_keys(
+        room.room_id(),
+        StateEventType::RoomMember,
+        &people,
+    );
+    let stored = events.await.ok()?.into_iter().filter_map(|event| {
+        let (person, (membership, _)) = match event {
+            RawAnySyncOrStrippedState::Sync(event) => member(&event),
+            RawAnySyncOrStrippedState::Stripped(event) => member(&event),
+        }?;
+        Some((person, membership))
+    });
+    Some(stored.collect())
+}
+
+/// The list of `room` counts as missing from now on. Whether it counted as whole.
+fn give_up(room: &Room) -> bool {
+    let whole = room.are_members_synced();
+    if whole {
+        room.mark_members_missing();
+    }
+    whole
 }
 
 /// How many people the store has in `room` who stand so to it.
@@ -194,6 +221,7 @@ impl LateMembers {
             known: Arc::default(),
             fenced,
             list: Some((list, Instant::now() + patience)),
+            turn: Arc::default(),
         }
     }
 
@@ -212,6 +240,7 @@ impl LateMembers {
         // The tasks of an earlier run ended with it.
         self.known().awaited.clear();
         let mut looking = rt::JoinSet::new();
+        let mut list = self.list.as_ref().map(|(list, _)| list.state());
         loop {
             tokio::select! {
                 news = updates.recv() => match news {
@@ -231,9 +260,37 @@ impl LateMembers {
                     }
                     Err(RecvError::Closed) => return,
                 },
+                Some(state) = async { list.as_mut()?.next().await } => {
+                    if matches!(state, ListState::Running) {
+                        self.known().in_the_dark.clear();
+                    }
+                }
                 _ = looking.join_next(), if !looking.is_empty() => {}
             }
         }
+    }
+
+    /// What `update` tells of the members of `room`, and whether its timeline tells of any. What
+    /// the room's state says goes before what the timeline does, which may be of a time before
+    /// it. The store has the state already, so of those who are in the state alone there is
+    /// something to do only if an older timeline was worked in after it, which the next look at
+    /// the state puts right.
+    fn told(&self, room: &Room, update: &JoinedRoomUpdate) -> (HashMap<OwnedUserId, Told>, bool) {
+        let mut people = told_in_timeline(&update.timeline.events);
+        let in_timeline = !people.is_empty();
+        if let SyncState::After(state) = &update.state {
+            let known = self.known();
+            let awaited = known.awaited.get(room.room_id());
+            for (person, told) in state.iter().filter_map(member) {
+                if people.len() < PEOPLE
+                    || people.contains_key(&person)
+                    || awaited.is_some_and(|awaited| awaited.people.contains_key(&person))
+                {
+                    people.insert(person, told);
+                }
+            }
+        }
+        (people, in_timeline)
     }
 
     /// Works in what a sync answer has of `room`. Whether its next list is now to be looked at
@@ -242,25 +299,28 @@ impl LateMembers {
         if !may_be_encrypted(room) {
             return false;
         }
-        let told = told_in_timeline(&update.state, &update.timeline.events);
+        let (told, in_timeline) = self.told(room, update);
         let mut start = false;
-        if !told.is_empty() {
-            let mut people = HashMap::new();
-            let mut changed = Vec::new();
-            for (person, (membership, event)) in told {
-                if !is_stored(room, &person, &membership).await {
-                    changed.push((person.clone(), event));
-                }
-                people.insert(person, membership);
-            }
+        if !told.is_empty()
+            && let Some(stored) = stored_of(room, told.keys()).await
+        {
+            // A list on its way was asked for before they came or went.
+            let on_its_way = in_timeline && !room.are_members_synced();
+            let people = told
+                .iter()
+                .map(|(person, (membership, _))| (person.clone(), membership.clone()))
+                .collect();
+            let changed: Vec<_> = told
+                .into_iter()
+                .filter(|(person, (told, _))| !is_as_told(stored.get(person), told))
+                .collect();
             let late = !changed.is_empty();
+            // At once: a message may go out before the store is free.
+            let given_up = late && give_up(room);
+            start = self.wait_for(room, people, late, on_its_way);
             self.save(room, changed).await;
-            // While the list is missing it may be on its way, asked for before they went.
-            if late || !room.are_members_synced() {
-                start = self.wait_for(room, people);
-            }
-            if late {
-                self.give_up_list(room).await;
+            if given_up {
+                self.save_given_up(room).await;
             }
         }
         // (Only where this was asked for before: a room nobody writes in can wait.)
@@ -272,7 +332,7 @@ impl LateMembers {
 
     /// Has those who `changed` stand to `room` as told in the store from now on, by the events
     /// that tell of them.
-    async fn save(&self, room: &Room, changed: Vec<(OwnedUserId, Raw<AnySyncStateEvent>)>) {
+    async fn save(&self, room: &Room, changed: Vec<(OwnedUserId, Told)>) {
         if changed.is_empty() || self.is_fenced() {
             return;
         }
@@ -286,7 +346,7 @@ impl LateMembers {
             .extend(
                 changed
                     .into_iter()
-                    .map(|(person, event)| (person.to_string(), event)),
+                    .map(|(person, (_, event))| (person.to_string(), event)),
             );
         if let Err(err) = room.client().state_store().save_changes(&changes).await {
             tracing::warn!(
@@ -300,14 +360,23 @@ impl LateMembers {
         self.fenced.load(Ordering::SeqCst) || super::is_browser_write_fenced_any()
     }
 
-    /// Has the next list of `room` looked at for `people`. Whether that takes a new task.
-    fn wait_for(&self, room: &Room, people: HashMap<OwnedUserId, MembershipState>) -> bool {
+    /// Has the next list of `room` looked at for `people`, if it is already, or if somebody
+    /// is `late` or a list `on_its_way` that may lack them. Whether that takes a new task.
+    fn wait_for(
+        &self,
+        room: &Room,
+        people: HashMap<OwnedUserId, MembershipState>,
+        late: bool,
+        on_its_way: bool,
+    ) -> bool {
         let mut known = self.known();
         let rooms = known.awaited.len();
         match known.awaited.entry(room.room_id().to_owned()) {
             Entry::Occupied(mut awaited) => {
                 let awaited = awaited.get_mut();
-                awaited.tries = TRIES;
+                if late {
+                    awaited.tries = TRIES;
+                }
                 for (person, told) in people {
                     if awaited.people.len() < PEOPLE || awaited.people.contains_key(&person) {
                         awaited.people.insert(person, told);
@@ -315,7 +384,7 @@ impl LateMembers {
                 }
                 false
             }
-            Entry::Vacant(room) if rooms < ROOMS => {
+            Entry::Vacant(room) if (late || on_its_way) && rooms < ROOMS => {
                 room.insert(Awaited {
                     people,
                     tries: TRIES,
@@ -328,6 +397,9 @@ impl LateMembers {
 
     /// Whenever a list of `room` came: whether it has everybody as the server told of them. If
     /// not it counts as missing again, a few times ([`TRIES`]).
+    ///
+    /// Whoever is in is to be among the people whose devices the SDK follows, too: a list that
+    /// lacks them leaves them out there, and then each message asks for their devices anew.
     async fn look_again(self, room: Room) {
         let mut changes = room.subscribe_info();
         loop {
@@ -345,12 +417,22 @@ impl LateMembers {
             else {
                 return;
             };
-            let mut there = Vec::new();
-            for (person, told) in people {
-                if is_stored(&room, &person, &told).await {
-                    there.push((person, told));
-                }
-            }
+            let stored = stored_of(&room, people.keys()).await;
+            let followed = if room.encryption_state().is_encrypted() {
+                room.client().encryption().tracked_users().await.ok()
+            } else {
+                None
+            };
+            let is_there = |person: &OwnedUserId, told: &MembershipState| {
+                let stored = stored.as_ref();
+                let followed = followed.as_ref();
+                stored.is_none_or(|stored| is_as_told(stored.get(person), told))
+                    && (!is_in(told) || followed.is_none_or(|followed| followed.contains(person)))
+            };
+            let there = people
+                .into_iter()
+                .filter(|(person, told)| is_there(person, told))
+                .collect();
             if !self.still_missing(&room, there) {
                 return;
             }
@@ -382,6 +464,8 @@ impl LateMembers {
     /// Holds the counts the server gives for `room` against its list, if that counts as whole:
     /// who came or went unheard shows there. Each pair of counts is looked at once, so a server
     /// that counts otherwise than it lists costs one fetch for them, not one for each message.
+    ///
+    /// Not while the room list is out of date: a list fetched since is newer than the counts.
     pub(super) async fn compare(&self, room: &Room) {
         let counts = (room.joined_members_count(), room.invited_members_count());
         let known = {
@@ -396,6 +480,7 @@ impl LateMembers {
             || !room.are_members_synced()
             || !may_be_encrypted(room)
             || known == Some(counts)
+            || !self.has_list()
         {
             return;
         }
@@ -413,8 +498,36 @@ impl LateMembers {
         }
     }
 
+    /// Looks at the list of `room`, for which something is encrypted now.
+    pub(super) async fn look(&self, room: &Room) {
+        self.compare(room).await;
+        self.ask_without_the_room_list(room).await;
+    }
+
+    /// Something is encrypted for `room` now. If the room list is not up to date (the sync is
+    /// down, or came to no answer in time), who came since is not known, and the room's list
+    /// counts as missing: the SDK asks for it, which may work all the same. That once, until the
+    /// room list is up to date again: each fetch has the SDK start a new room key, for everybody
+    /// in the room.
+    async fn ask_without_the_room_list(&self, room: &Room) {
+        if !may_be_encrypted(room) || self.has_list() {
+            return;
+        }
+        let first = self.known().in_the_dark.insert(room.room_id().to_owned());
+        if first {
+            self.give_up_list(room).await;
+        }
+    }
+
+    /// Whether the room list is up to date.
+    fn has_list(&self) -> bool {
+        let list = self.list.as_ref();
+        list.is_none_or(|(list, _)| matches!(list.state().get(), ListState::Running))
+    }
+
     /// Before something is encrypted in `room` that does not go through its send queue (what an
-    /// agent sends, a forwarded message): shortly after the start it waits for the room list, as the queues do.
+    /// agent sends, a forwarded message): shortly after the start it waits for the room list, as
+    /// the queues do.
     pub(super) async fn before_sending(&self, room: &Room) {
         if let Some((list, until)) = &self.list {
             let left = until.saturating_duration_since(Instant::now());
@@ -422,26 +535,43 @@ impl LateMembers {
                 list_is_up_to_date(list, left).await;
             }
         }
-        self.compare(room).await;
+        self.look(room).await;
     }
 
-    /// [`Self::compare`], for every room in which something waits to be sent.
-    pub(super) async fn compare_where_something_waits(&self, client: &Client) {
+    /// Before something goes into the send queue of `room`. While that is held (after a start of
+    /// the sync) it does not go out yet, and is looked at once more before it does
+    /// (`send_retry::Starter`).
+    ///
+    /// One after the other: a look at a big room takes a moment, and what is written next must
+    /// not overtake what waits for it.
+    pub(super) async fn before_queueing(&self, room: &Room) {
+        let _turn = self.turn.lock().await;
+        self.compare(room).await;
+        // (Asked after that: the queues may have been started meanwhile.)
+        if room.send_queue().is_enabled() {
+            self.ask_without_the_room_list(room).await;
+        }
+    }
+
+    /// [`Self::look`], for every room in which something waits that goes out now.
+    pub(super) async fn look_where_something_waits(&self, client: &Client) {
         let rooms = client.state_store().load_rooms_with_unsent_requests().await;
         for room_id in rooms.unwrap_or_default() {
             if let Some(room) = client.get_room(&room_id) {
-                self.compare(&room).await;
+                self.look(&room).await;
             }
         }
     }
 
     /// The list of `room` counts as missing from now on, also after a restart.
     async fn give_up_list(&self, room: &Room) {
-        if !room.are_members_synced() {
-            return;
+        if give_up(room) {
+            self.save_given_up(room).await;
         }
-        // At once: a message may go out before the store is free.
-        room.mark_members_missing();
+    }
+
+    /// Saves that the list of `room` was given up ([`give_up`]).
+    async fn save_given_up(&self, room: &Room) {
         if self.is_fenced() {
             return;
         }

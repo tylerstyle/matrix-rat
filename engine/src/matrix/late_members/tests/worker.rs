@@ -7,17 +7,22 @@ use futures::future::join_all;
 
 use super::*;
 use crate::matrix::agent::AgentCmd;
+use crate::matrix::rooms::tests::timeline_where;
 use crate::matrix::verify::tests::{wait_for, worker_paths};
 use crate::matrix::{
-    MatrixCmd, MatrixEvent, MatrixEventRx, MatrixHandle, SecretStoreMode, WorkerOptions, spawn_with,
+    MatrixCmd, MatrixEvent, MatrixEventRx, MatrixHandle, SecretStoreMode, SyncStatus,
+    WorkerOptions, spawn_with,
 };
+use crate::model::{Message, SendState};
 
 /// What the server does, by turns.
 struct Turns {
     /// Bob came: its next answer tells of him.
     came: AtomicBool,
-    /// It takes no messages.
+    /// It takes no messages, for now.
     refuses: AtomicBool,
+    /// It takes no messages, and says so for good.
+    forbids: AtomicBool,
     /// Its sync has no answers either.
     down: AtomicBool,
     /// Its answers of the sync are on their way until `way` has a permit.
@@ -30,6 +35,7 @@ impl Default for Turns {
         Self {
             came: AtomicBool::new(false),
             refuses: AtomicBool::new(false),
+            forbids: AtomicBool::new(false),
             down: AtomicBool::new(false),
             slow: AtomicBool::new(false),
             way: Arc::new(Semaphore::new(0)),
@@ -85,6 +91,10 @@ async fn caught_up(events: &mut MatrixEventRx) {
 
 fn is_message(request: &fake::Request) -> bool {
     request.path.contains("/send/m.room.encrypted/")
+}
+
+fn is_for_the_list(request: &fake::Request) -> bool {
+    request.path.ends_with("/members")
 }
 
 fn write(handle: &MatrixHandle) {
@@ -145,6 +155,16 @@ impl Stage {
                     }
                     return Some(fake::Reply::Json(list(&people)));
                 }
+                if request.path.ends_with("/keys/query") {
+                    // Nobody has a device. (Whoever the answer leaves out, or came while the
+                    // sync is down, has the SDK wait 5 s for one before each message.)
+                    let mut asked: Value = serde_json::from_str(&request.body).unwrap();
+                    for (_, devices) in asked["device_keys"].as_object_mut().unwrap() {
+                        *devices = json!({});
+                    }
+                    let nobody = json!({ "device_keys": asked["device_keys"] });
+                    return Some(fake::Reply::Json(nobody.to_string()));
+                }
                 if request.path.contains("/event/") {
                     let old = json!({
                         "type": "m.room.message",
@@ -155,6 +175,13 @@ impl Stage {
                         "content": { "msgtype": "m.text", "body": "older" },
                     });
                     return Some(fake::Reply::Json(old.to_string()));
+                }
+                if request.method == "PUT"
+                    && request.path.contains("/send/")
+                    && now.forbids.load(Ordering::SeqCst)
+                {
+                    let no = json!({ "errcode": "M_FORBIDDEN", "error": "no" });
+                    return Some(fake::Reply::Status(403, no.to_string()));
                 }
                 if request.method == "PUT" && request.path.contains("/send/") {
                     return Some(if now.refuses.load(Ordering::SeqCst) {
@@ -245,7 +272,7 @@ impl Stage {
         let until = asked[from..].iter().position(is_message).unwrap();
         asked[from..from + until]
             .iter()
-            .filter(|request| request.path.ends_with("/members"))
+            .filter(|request| is_for_the_list(request))
             .count()
     }
 }
@@ -339,6 +366,10 @@ async fn the_first_message_after_a_start_goes_to_who_came_before_it() {
         }
         if at_once {
             tokio::time::sleep(Duration::from_secs(1)).await;
+            // Nor is the list asked for: it may well be whole.
+            let asked = stage.server.requests();
+            let early = |request| is_message(request) || is_for_the_list(request);
+            assert!(!asked[from..].iter().any(early), "{first:?}");
             stage.turns.slow.store(false, Ordering::SeqCst);
             stage.turns.way.add_permits(100);
         }
@@ -349,7 +380,48 @@ async fn the_first_message_after_a_start_goes_to_who_came_before_it() {
     join_all(runs).await;
 }
 
-/// A server that takes messages and has no answer to the sync.
+/// A message that failed for good before the app was closed is tried again by the user as soon
+/// as it is on the screen: it waits for the room list like any other, and goes to bob too, who
+/// came meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_tried_again_right_after_a_start_goes_to_who_came_before_it() {
+    let failed = |messages: &[Message]| messages.iter().any(|m| m.state == SendState::Failed);
+    let stage = Stage::new("retried", Tells::ByTheCountAlone).await;
+    let (handle, mut events) = stage.with_the_room_open().await;
+    stage.turns.forbids.store(true, Ordering::SeqCst);
+    write(&handle);
+    timeline_where(&mut events, ROOM, 1, failed).await;
+    stop(handle, events).await;
+    stage.turns.came.store(true, Ordering::SeqCst);
+    stage.turns.forbids.store(false, Ordering::SeqCst);
+
+    stage.turns.slow.store(true, Ordering::SeqCst);
+    let from = stage.server.requests().len();
+    let (handle, mut events) = app(&stage.root);
+    handle.send(MatrixCmd::OpenRoom {
+        room_id: ROOM.to_owned(),
+        generation: 2,
+    });
+    let messages = timeline_where(&mut events, ROOM, 2, failed).await;
+    let message = messages.iter().find(|m| m.state == SendState::Failed);
+    handle.send(MatrixCmd::Retry {
+        room_id: ROOM.to_owned(),
+        item: message.unwrap().item.clone().unwrap(),
+    });
+    // It is on its way, for all that the user sees.
+    timeline_where(&mut events, ROOM, 2, |messages| {
+        messages.iter().any(|m| m.state == SendState::Sending)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    stage.turns.slow.store(false, Ordering::SeqCst);
+    stage.turns.way.add_permits(100);
+    assert_eq!(stage.lists_before_the_message(from).await, 1);
+    stop(handle, events).await;
+}
+
+/// A server that takes messages and has no answer to the sync. Who came since the list was
+/// fetched is not known then, so it is asked for.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_message_goes_out_without_the_room_list_after_a_while() {
     let stage = Stage::new("patience", Tells::ByTheCountAlone).await;
@@ -359,7 +431,79 @@ async fn a_message_goes_out_without_the_room_list_after_a_while() {
     let from = stage.server.requests().len();
     let (handle, events) = app_with(&stage.root, Duration::from_secs(1));
     write(&handle);
+    assert_eq!(stage.lists_before_the_message(from).await, 1);
+    stop(handle, events).await;
+}
+
+/// The sync is down for a while, and messages go through. The first in the room has the list
+/// asked for, as somebody may have come, and the next does not. The same when the sync is down
+/// again.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_written_while_the_sync_is_down_has_the_list_asked_for_once() {
+    let stage = Stage::new("down", Tells::InTheTimeline).await;
+    let (handle, mut events) = stage.with_the_room_open().await;
+    for lists in [[1, 0], [1, 0]] {
+        stage.turns.down.store(true, Ordering::SeqCst);
+        wait_for(&mut events, "the failure", |e| {
+            matches!(e, MatrixEvent::SyncTrouble(_))
+        })
+        .await;
+        for lists in lists {
+            let from = stage.server.requests().len();
+            write(&handle);
+            assert_eq!(stage.lists_before_the_message(from).await, lists);
+        }
+        stage.turns.down.store(false, Ordering::SeqCst);
+        wait_for(&mut events, "the sync to be back", |e| {
+            matches!(e, MatrixEvent::Sync(SyncStatus::Synced))
+        })
+        .await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    stop(handle, events).await;
+}
+
+/// The network is back, and the sync is started anew: what is written until the room list is up to
+/// date waits for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_written_while_the_sync_starts_anew_waits_for_the_room_list() {
+    let stage = Stage::new("anew", Tells::ByTheCountAlone).await;
+    let (handle, events) = stage.with_the_room_open().await;
+    handle.send(MatrixCmd::NetworkGone);
+    stage.turns.slow.store(true, Ordering::SeqCst);
+    let from = stage.server.requests().len();
+    handle.send(MatrixCmd::NudgeSync);
+    write(&handle);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!stage.server.requests()[from..].iter().any(is_message));
+    stage.turns.slow.store(false, Ordering::SeqCst);
+    stage.turns.way.add_permits(100);
     assert_eq!(stage.lists_before_the_message(from).await, 0);
+    stop(handle, events).await;
+}
+
+/// The sync is started anew while the first start still waits for the room list: what waits to
+/// be sent gives the new one its time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_that_waits_is_over_when_the_sync_is_started_anew() {
+    const PATIENCE: Duration = Duration::from_secs(4);
+    let stage = Stage::new("over", Tells::ByTheCountAlone).await;
+    let (handle, events) = stage.with_the_room_open().await;
+    stop(handle, events).await;
+    stage.turns.slow.store(true, Ordering::SeqCst);
+    let from = stage.server.requests().len();
+    let (handle, mut events) = app_with(&stage.root, PATIENCE);
+    wait_for(&mut events, "the session", |e| {
+        matches!(e, MatrixEvent::LoggedIn { .. })
+    })
+    .await;
+    write(&handle);
+    tokio::time::sleep(PATIENCE / 2).await;
+    handle.send(MatrixCmd::NetworkGone);
+    handle.send(MatrixCmd::NudgeSync);
+    tokio::time::sleep(PATIENCE * 3 / 4).await;
+    assert!(!stage.server.requests()[from..].iter().any(is_message));
+    stage.lists_before_the_message(from).await;
     stop(handle, events).await;
 }
 

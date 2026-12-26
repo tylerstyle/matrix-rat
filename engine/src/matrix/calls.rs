@@ -423,7 +423,7 @@ impl Calls {
             events,
             async move {
                 match rt::timeout(CALL_CMD_TIMEOUT, async {
-                    late_members.compare(&room).await;
+                    late_members.look(&room).await;
                     let content = room.make_decline_call_event(&eid).await.map_err(|_| ())?;
                     room.send(content).await.map_err(|_| ())?;
                     Ok::<(), ()>(())

@@ -276,6 +276,8 @@ pub struct Timelines {
     left: super::left::LeftRooms,
     /// Looks at a room's list of members before something is sent there.
     late_members: super::late_members::LateMembers,
+    /// Has a room's send queue started once more, by the session loop.
+    queues: super::send_retry::Asks,
 }
 
 impl Timelines {
@@ -329,6 +331,8 @@ impl Timelines {
             lookups: rt::JoinSet::new(),
             left,
             late_members: Default::default(),
+            // (Nobody listens before `with_queues`.)
+            queues: unbounded_channel().0,
             events,
         }
     }
@@ -344,7 +348,14 @@ impl Timelines {
         mut self,
         late_members: super::late_members::LateMembers,
     ) -> Self {
+        self.uploads.set_late_members(late_members.clone());
+        self.big_uploads.set_late_members(late_members.clone());
         self.late_members = late_members;
+        self
+    }
+
+    pub(super) fn with_queues(mut self, queues: super::send_retry::Asks) -> Self {
+        self.queues = queues;
         self
     }
 
@@ -1069,6 +1080,10 @@ impl Timelines {
         ));
     }
 
+    /// Whatever is written in an open room goes through here or [`Self::with_active_timeline`],
+    /// but for files (`upload`, `big_upload`), which take a while to be ready: the room's list of
+    /// members is looked at right before (`late_members`).
+    ///
     /// Looks up the room's live timeline (parking behind any in-flight build for the same
     /// view or spawning one shared off-loop build on cache miss so SQLite contention never
     /// blocks the worker loop and queued sends run in strict FIFO order).
@@ -1094,12 +1109,14 @@ impl Timelines {
     {
         let key = threads::key(room_id, self.thread.as_deref());
         if let Some(timeline) = self.cached(&key) {
-            self.spawn(what, work(timeline));
+            let late_members = self.late_members.clone();
+            self.spawn(what, after_a_look(late_members, timeline, work));
             return;
         }
+        let late_members = self.late_members.clone();
         let queued = QueuedTimelineAction {
             what,
-            work: Box::new(move |timeline| Box::pin(work(timeline))),
+            work: Box::new(move |timeline| Box::pin(after_a_look(late_members, timeline, work))),
             on_fail,
         };
         let opening_live = self.pending_open_room.as_ref().is_some_and(|pending| {
@@ -1176,7 +1193,8 @@ impl Timelines {
             && *thread == self.thread
         {
             let timeline = timeline.clone();
-            self.spawn(what, work(timeline));
+            let late_members = self.late_members.clone();
+            self.spawn(what, after_a_look(late_members, timeline, work));
             return;
         }
         self.with_timeline(room_id, what, work).await;
@@ -2734,6 +2752,7 @@ impl Timelines {
                     Some(_) => "Could not remove the reaction",
                     None => "Could not react",
                 };
+                let queues = self.queues.clone();
                 self.spawn(what, async move {
                     timeline
                         .toggle_reaction_with_extra_content(&target?, &key, extra)
@@ -2743,7 +2762,7 @@ impl Timelines {
                         // Taking back a reaction that failed aborts it, which only wakes
                         // the room's queue: after a failure taken as passing it is
                         // stopped, and what was held up behind it would wait for ever.
-                        timeline.room().send_queue().set_enabled(true);
+                        start_queue(&queues, &timeline);
                     }
                     Ok(())
                 });
@@ -2754,6 +2773,7 @@ impl Timelines {
                 reason,
             } => {
                 let cache = self.pinned_cache.clone();
+                let queues = self.queues.clone();
                 let rid = room_id.clone();
                 let clean_reason = reason
                     .as_deref()
@@ -2779,7 +2799,7 @@ impl Timelines {
                             // A message that failed with an error taken as passing left the
                             // room's queue stopped: aborting it only wakes the queue, and what
                             // was held up behind it would wait for ever.
-                            timeline.room().send_queue().set_enabled(true);
+                            start_queue(&queues, &timeline);
                         }
                         if let ItemRef::Event(id) = item {
                             lock_or_recover(&cache).invalidate_room_event(&rid, &id);
@@ -2790,6 +2810,7 @@ impl Timelines {
                 .await;
             }
             MatrixCmd::Retry { room_id, item } => {
+                let queues = self.queues.clone();
                 self.with_active_timeline(
                     &room_id,
                     "Could not retry",
@@ -2805,13 +2826,14 @@ impl Timelines {
                         // The SDK stops a room's queue after a failure it takes as
                         // passing, such as a network error (since 0.20.0 no longer after
                         // the others); nothing would be tried again without this.
-                        timeline.room().send_queue().set_enabled(true);
+                        start_queue(&queues, &timeline);
                         Ok(())
                     },
                 )
                 .await;
             }
             MatrixCmd::Discard { room_id, item } => {
+                let queues = self.queues.clone();
                 self.with_active_timeline(
                     &room_id,
                     "Could not discard",
@@ -2826,7 +2848,7 @@ impl Timelines {
                         }
                         // Aborting only wakes the room's queue: after a failure taken as
                         // passing it is stopped, and what waits behind would stay there.
-                        timeline.room().send_queue().set_enabled(true);
+                        start_queue(&queues, &timeline);
                         Ok(())
                     },
                 )
@@ -3060,6 +3082,26 @@ async fn decrypt_again(timeline: &Timeline, event_id: &str) -> Result<super::Ret
         }
     }
     Ok(Retried::StillLocked)
+}
+
+/// `work`, once the list of members was looked at that what it writes is encrypted for.
+async fn after_a_look<Fut>(
+    late_members: super::late_members::LateMembers,
+    timeline: Arc<Timeline>,
+    work: impl FnOnce(Arc<Timeline>) -> Fut,
+) -> Result<()>
+where
+    Fut: Future<Output = Result<()>>,
+{
+    late_members.before_queueing(timeline.room()).await;
+    work(timeline).await
+}
+
+/// Has the send queue of the timeline's room started by the session loop, after something in
+/// it was tried again or taken back: not while the session is paused, nor before the room list
+/// is up to date (see `send_retry::Starter`).
+fn start_queue(queues: &super::send_retry::Asks, timeline: &Timeline) {
+    let _ = queues.send(vec![timeline.room().room_id().to_owned()]);
 }
 
 /// What `Retry` and `Discard` say when what failed has gone out or gone since.
@@ -3361,8 +3403,8 @@ fn content_without_relation(message: &Outgoing) -> Result<RoomMessageEventConten
 
 /// Builds either a room's live timeline or a thread's timeline off the worker loop.
 ///
-/// Whatever the app sends goes through one of these, so the room's list of members is looked
-/// at here, and what is asked for it later knows whether that is whole.
+/// The room's list of members is looked at beside it: what is asked for the room next knows
+/// whether that is whole, and the first message need not wait for it.
 async fn build_timeline(
     room: &Room,
     thread: Option<&str>,
@@ -5472,7 +5514,7 @@ mod reuse;
 mod failed;
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
@@ -8701,7 +8743,7 @@ mod tests {
 
     /// Like [`timelines_of`], keeping the `ignored` and `own_refresh` watch senders
     /// alive so `forward` stays in its select loop across subsequent syncs and pages.
-    pub(super) fn live_timelines_of(
+    pub(in crate::matrix) fn live_timelines_of(
         client: matrix_sdk::Client,
         left: &crate::matrix::left::LeftRooms,
     ) -> (
@@ -8726,7 +8768,7 @@ mod tests {
         (timelines, received, (ignored_tx, own_refresh_tx))
     }
 
-    pub(super) async fn fake_client_with_cache(url: &str) -> matrix_sdk::Client {
+    pub(in crate::matrix) async fn fake_client_with_cache(url: &str) -> matrix_sdk::Client {
         use crate::matrix::spaces::fake;
         use matrix_sdk::authentication::SessionTokens;
         use matrix_sdk::authentication::matrix::MatrixSession;
@@ -9641,7 +9683,7 @@ mod tests {
     }
 
     /// The first timeline of `room` under `generation` that `ready` accepts.
-    pub(super) async fn timeline_where(
+    pub(in crate::matrix) async fn timeline_where(
         events: &mut crate::matrix::MatrixEventRx,
         room: &str,
         generation: u64,
@@ -13046,7 +13088,7 @@ mod tests {
     /// read held up takes one of the few there may be at a time, and stopped before it
     /// began it counts as one of a hung mount. Both hold for all reads of the process, and
     /// the files of a test that runs beside this one would be refused.
-    fn in_memory(name: &str) -> crate::matrix::OutgoingFile {
+    pub(in crate::matrix) fn in_memory(name: &str) -> crate::matrix::OutgoingFile {
         crate::upload::Source::Bytes {
             name: name.to_owned(),
             mime: String::new(),

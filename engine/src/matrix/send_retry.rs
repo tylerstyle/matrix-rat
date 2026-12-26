@@ -13,15 +13,16 @@
 //! nothing). A pause cancels what waits there, and a resume starts every queue again.
 //!
 //! Whatever starts queues is the [`Starter`]'s: at the start of a session, when the sync is
-//! back, after a nudge or a resume, and here.
+//! back, after a nudge or a resume, here, and when the user tries a message again or takes one
+//! back ([`Asks`]).
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use matrix_sdk::Client;
 use matrix_sdk::ruma::OwnedRoomId;
+use matrix_sdk::{Client, SendOutsideWasm};
 use matrix_sdk_ui::RoomListService;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -45,13 +46,18 @@ const QUIET: Duration = Duration::from_secs(120);
 
 /// The rooms whose queue is due to start again, for the session loop (see [`restart`]).
 /// Each room comes once per failure, and a failure needs a send, which needs a queue
-/// that runs: nothing piles up while the loop is paused.
+/// that runs; or once for each failed message that the user tries again or takes back:
+/// nothing piles up while the loop is paused.
 pub(super) type Due = UnboundedReceiver<Vec<OwnedRoomId>>;
+
+/// Where rooms are said to be [`Due`].
+pub(super) type Asks = UnboundedSender<Vec<OwnedRoomId>>;
 
 /// The task that says when the queues are to start again; it ends with the session
 /// (dropped), when the SDK's error channel closes, or when [`Due`] is dropped.
 pub(super) struct SendRetry {
     task: rt::AbortHandle,
+    asks: Asks,
 }
 
 impl Drop for SendRetry {
@@ -73,6 +79,7 @@ impl SendRetry {
         turns: Arc<AtomicUsize>,
     ) -> (Self, Due) {
         let (due, due_rx) = unbounded_channel();
+        let asks = due.clone();
         let task = rt::spawn(async move {
             // A panic here only ends the restarts: the session loop still starts every
             // queue again when the sync comes back, as before.
@@ -86,9 +93,16 @@ impl SendRetry {
         (
             Self {
                 task: task.abort_handle(),
+                asks,
             },
             due_rx,
         )
+    }
+
+    /// For the user's part in it: a message tried again or taken back has its room's queue
+    /// started the same way.
+    pub(super) fn asks(&self) -> Asks {
+        self.asks.clone()
     }
 }
 
@@ -195,12 +209,7 @@ fn unanswered(answered_at: Option<Instant>, row: &Row) -> bool {
     answered_at.is_none_or(|answered| answered < row.failed_at)
 }
 
-async fn run(
-    client: Client,
-    pauses: &'static [Duration],
-    turns: Arc<AtomicUsize>,
-    due: UnboundedSender<Vec<OwnedRoomId>>,
-) {
+async fn run(client: Client, pauses: &'static [Duration], turns: Arc<AtomicUsize>, due: Asks) {
     let mut errors = client.send_queue().subscribe_errors();
     let mut rows = Rows::default();
     let mut beat = std::pin::pin!(client.wait_for_sync());
@@ -229,7 +238,7 @@ async fn run(
                 beat.set(client.wait_for_sync());
                 let now = Instant::now();
                 rows.answered(now);
-                if !hand_over(&due, rows.take_due(now)) {
+                if !hand_over(&client, &due, rows.take_due(now)) {
                     break;
                 }
             }
@@ -237,7 +246,7 @@ async fn run(
                 // A timer may wake a little early (the browser's to the millisecond):
                 // what it woke for is due all the same, and not woken for once more.
                 let now = next.map_or_else(Instant::now, |at| Instant::now().max(at));
-                if !hand_over(&due, rows.take_due(now)) {
+                if !hand_over(&client, &due, rows.take_due(now)) {
                     break;
                 }
             }
@@ -246,9 +255,14 @@ async fn run(
     }
 }
 
-/// Tells the session loop which rooms are due (none: nothing to tell); `false` once it no
-/// longer listens (the session ended).
-fn hand_over(due: &UnboundedSender<Vec<OwnedRoomId>>, rooms: Vec<OwnedRoomId>) -> bool {
+/// Tells the session loop which of `rooms` are due (none: nothing to tell): those the user is
+/// still in. A room left meanwhile keeps what did not go out, as the SDK left it. `false` once
+/// the loop no longer listens (the session ended).
+fn hand_over(client: &Client, due: &Asks, mut rooms: Vec<OwnedRoomId>) -> bool {
+    rooms.retain(|room_id| {
+        let room = client.get_room(room_id);
+        room.is_some_and(|room| room.state() == matrix_sdk::RoomState::Joined)
+    });
     rooms.is_empty() || due.send(rooms).is_ok()
 }
 
@@ -256,7 +270,9 @@ fn hand_over(due: &UnboundedSender<Vec<OwnedRoomId>>, rooms: Vec<OwnedRoomId>) -
 /// looked at: who came while there was no connection is told in the list's answers, and is to
 /// read what waited for it too.
 ///
-/// Its work runs beside the session loop, which ends it at a pause or a fence.
+/// Its work runs beside the session loop, one piece after the other, and the loop ends it at a
+/// pause or a fence. Each piece waits until a moment set when it was made: with one before it
+/// that waits in vain, it still starts its queues once the patience is over.
 #[derive(Clone)]
 pub(super) struct Starter {
     client: Client,
@@ -285,40 +301,60 @@ impl Starter {
     /// room's queue only when it is first asked for. A failure the SDK takes as passing (a
     /// network error) stopped a queue, and what waits in it goes out now; what the server
     /// refused waits for the user.
-    pub(super) async fn every_queue(self) {
-        late_members::list_is_up_to_date(&self.list, self.patience).await;
+    pub(super) fn every_queue(self) -> impl Future<Output = ()> + SendOutsideWasm + 'static {
+        let until = Instant::now() + self.patience;
+        self.every_queue_by(until)
+    }
+
+    /// [`Self::every_queue`], when the start of the sync that is to bring the list up to date
+    /// `has_begun` (or never does): what the list says before is of an earlier one.
+    pub(super) fn every_queue_after(
+        self,
+        has_begun: oneshot::Receiver<()>,
+    ) -> impl Future<Output = ()> + SendOutsideWasm + 'static {
+        let until = Instant::now() + self.patience;
+        async move {
+            let _ = rt::timeout(left(until), has_begun).await;
+            self.every_queue_by(until).await;
+        }
+    }
+
+    async fn every_queue_by(self, until: Instant) {
+        late_members::list_is_up_to_date(&self.list, left(until)).await;
         self.late_members
-            .compare_where_something_waits(&self.client)
+            .look_where_something_waits(&self.client)
             .await;
         let queues = self.client.send_queue();
         let _ = rt::timeout(super::SYNC_START_TIMEOUT, queues.set_enabled(true)).await;
     }
 
-    /// [`Self::every_queue`], when the start of the sync that is to bring the list up to date
-    /// `has_begun` (or never does): what the list says before is of an earlier one.
-    pub(super) async fn every_queue_after(self, has_begun: oneshot::Receiver<()>) {
-        let _ = has_begun.await;
-        self.every_queue().await;
-    }
-
     /// Starts the queues of `rooms`.
-    pub(super) async fn queues_of(self, rooms: Vec<OwnedRoomId>) {
-        late_members::list_is_up_to_date(&self.list, self.patience).await;
-        for room_id in &rooms {
-            if let Some(room) = self.client.get_room(room_id) {
-                self.late_members.compare(&room).await;
+    pub(super) fn queues_of(
+        self,
+        rooms: Vec<OwnedRoomId>,
+    ) -> impl Future<Output = ()> + SendOutsideWasm + 'static {
+        let until = Instant::now() + self.patience;
+        async move {
+            late_members::list_is_up_to_date(&self.list, left(until)).await;
+            for room_id in &rooms {
+                if let Some(room) = self.client.get_room(room_id) {
+                    self.late_members.look(&room).await;
+                }
             }
+            restart(&self.client, rooms);
         }
-        restart(&self.client, rooms);
     }
 }
 
-/// Starts the queues of `rooms` again, of those the user is still in (a room left
-/// meanwhile keeps what did not go out, as the SDK left it).
-fn restart(client: &Client, rooms: Vec<OwnedRoomId>) {
+/// How long it is `until` then.
+fn left(until: Instant) -> Duration {
+    until.saturating_duration_since(Instant::now())
+}
+
+/// Starts the queues of `rooms` again.
+pub(super) fn restart(client: &Client, rooms: Vec<OwnedRoomId>) {
     for room_id in rooms {
         if let Some(room) = client.get_room(&room_id)
-            && room.state() == matrix_sdk::RoomState::Joined
             && !room.send_queue().is_enabled()
         {
             tracing::info!("starting a room's send queue again");
@@ -566,9 +602,52 @@ mod tests {
             .unwrap();
         left.send_queue().set_enabled(false);
         joined.send_queue().set_enabled(false);
-        super::restart(&client, vec![room("!l:localhost"), room("!r:localhost")]);
+        let (due, mut due_rx) = tokio::sync::mpsc::unbounded_channel();
+        let both = vec![room("!l:localhost"), room("!r:localhost")];
+        assert!(super::hand_over(&client, &due, both));
+        let rooms = due_rx.try_recv().unwrap();
+        super::restart(&client, rooms);
         assert!(!left.send_queue().is_enabled());
         assert!(joined.send_queue().is_enabled());
+    }
+
+    /// A room list that never comes (no answer to the sync): what the user tries again goes
+    /// out once the patience is over, counted from then, with another start of the queues
+    /// before it that waits in vain too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_queue_is_started_after_the_patience_whatever_waits_before_it() {
+        const PATIENCE: Duration = Duration::from_secs(1);
+        let rooms = json!({ "join": {
+            "!a:localhost": fake::joined(false, vec![]),
+            "!b:localhost": fake::joined(false, vec![]),
+        } });
+        let server = fake::Server::start(rooms).await;
+        let client = fake::client(&server).await;
+        let queue = |id: &str| client.get_room(&room(id)).unwrap().send_queue();
+        for id in ["!a:localhost", "!b:localhost"] {
+            queue(id).set_enabled(false);
+        }
+        let list = matrix_sdk_ui::RoomListService::new(client.clone());
+        let starter = super::Starter::new(
+            client.clone(),
+            Arc::new(list.await.unwrap()),
+            Default::default(),
+            PATIENCE,
+        );
+        let mut ops = crate::matrix::SyncOpRunner::default();
+        let asked_at = Instant::now();
+        let (_never_begun, has_begun) = tokio::sync::oneshot::channel();
+        ops.enqueue(starter.clone().every_queue_after(has_begun));
+        ops.enqueue(starter.clone().queues_of(vec![room("!a:localhost")]));
+        ops.enqueue(starter.queues_of(vec![room("!b:localhost")]));
+        tokio::time::sleep(PATIENCE / 2).await;
+        assert!(!queue("!a:localhost").is_enabled());
+        until("the queues start", || {
+            queue("!a:localhost").is_enabled() && queue("!b:localhost").is_enabled()
+        })
+        .await;
+        let took = asked_at.elapsed();
+        assert!(took >= PATIENCE && took < PATIENCE * 2, "{took:?}");
     }
 
     #[test]

@@ -3753,8 +3753,9 @@ impl Worker {
         // Its last failure, as the app was told.
         let mut trouble: Option<SyncTrouble> = None;
         // A room's send queue that a passing failure stopped starts again by itself;
-        // it ends with the session. It says when (`send_due`); this loop starts them.
-        let (_send_retry, mut send_due) = send_retry::SendRetry::start(client.clone());
+        // it ends with the session. It says when (`send_due`), as do the user's tries of a
+        // message that failed; this loop starts them.
+        let (send_retries, mut send_due) = send_retry::SendRetry::start(client.clone());
         // The rooms the store has as joined before the sync brings any, to be checked
         // against the server's list once the first sync is in (a room left in an earlier
         // session can look joined, see `left`).
@@ -3901,7 +3902,8 @@ impl Worker {
         )
         .with_write_fence(std::sync::Arc::clone(&self.fenced))
         .with_bridges(bridges.clone(), bridge_fetcher.clone())
-        .with_late_members(late_members.clone());
+        .with_late_members(late_members.clone())
+        .with_queues(send_retries.asks());
         let mut people_mgr = people::People::start(
             client.clone(),
             self.events.clone(),
@@ -4170,8 +4172,7 @@ impl Worker {
                 invitations.pause();
                 // A start or send-queue enable still on its way would write after the fence.
                 sync_ops.end().await;
-                send_ops.end().await;
-                client.send_queue().set_enabled(false).await;
+                hold_queues(client, &mut send_ops).await;
                 stop_for_pause(stop_sync(&sync, &sync_started), "fence").await;
             }
             let pending_cmd = if !self.is_fenced() && !sync_paused {
@@ -4200,8 +4201,7 @@ impl Worker {
                                 sync_paused = true;
                                 invitations.pause();
                                 sync_ops.end().await;
-                                send_ops.end().await;
-                                client.send_queue().set_enabled(false).await;
+                                hold_queues(client, &mut send_ops).await;
                                 stop_for_pause(stop_sync(&sync, &sync_started), "fence").await;
                             }
                         }
@@ -4407,8 +4407,9 @@ impl Worker {
                         }
                     }
                     // Rooms whose send queue a passing failure stopped are due to start
-                    // again. Not while paused or fenced: they wait here, and a resume starts
-                    // every queue anyway (a pause cancels what was queued).
+                    // again, or the user did something there about what failed. Not while
+                    // paused or fenced: they wait here, and a resume starts every queue
+                    // anyway (a pause cancels what was queued).
                     Some(rooms) = send_due.recv(), if !sync_paused && !self.is_fenced() => {
                         send_ops.enqueue(send_starter.clone().queues_of(rooms));
                     }
@@ -4635,8 +4636,7 @@ impl Worker {
                             invitations.pause();
                             // A start or send-queue enable still on its way would undo the pause.
                             sync_ops.end().await;
-                            send_ops.end().await;
-                            client.send_queue().set_enabled(false).await;
+                            hold_queues(client, &mut send_ops).await;
                             stop_for_pause(stop_sync(&sync, &sync_started), "pause").await;
                         }
                     }
@@ -4767,6 +4767,7 @@ impl Worker {
                                 let sync = sync.clone();
                                 let started = sync_started.clone();
                                 let (begun, has_begun) = tokio::sync::oneshot::channel();
+                                hold_queues(client, &mut send_ops).await;
                                 send_ops.enqueue(send_starter.clone().every_queue_after(has_begun));
                                 sync_ops.enqueue(async move {
                                     if rt::timeout(SYNC_START_TIMEOUT, start_sync(&sync, &started))
@@ -4785,6 +4786,7 @@ impl Worker {
                                 let sync = sync.clone();
                                 let started = sync_started.clone();
                                 let (begun, has_begun) = tokio::sync::oneshot::channel();
+                                hold_queues(client, &mut send_ops).await;
                                 send_ops.enqueue(send_starter.clone().every_queue_after(has_begun));
                                 sync_ops.enqueue(async move {
                                     let wait_idle = wait_sync_not_running(&sync);
@@ -5745,6 +5747,14 @@ impl Drop for SyncOpRunner {
     fn drop(&mut self) {
         self.cancel();
     }
+}
+
+/// Nothing goes out until the send queues are started again, and whatever was about to start them
+/// does not. The start that is to follow comes with the sync's, once the room list is up to date
+/// (`send_retry::Starter`).
+async fn hold_queues(client: &Client, send_ops: &mut SyncOpRunner) {
+    send_ops.end().await;
+    client.send_queue().set_enabled(false).await;
 }
 
 /// Waits until `sync` leaves `State::Running` (used after a timed-out `sync.stop()` so
