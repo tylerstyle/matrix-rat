@@ -644,6 +644,7 @@ fn nothing_the_user_had_begun_is_left_when_the_session_has_ended() {
     app.composer.set_text("/upload /mnt/nas/plans.txt");
     assert!(app.upload_command());
     assert!(app.fs_queries.upload_command.is_some());
+    assert!(format!("{:?}", app.fs_queries).contains("outbox: 1"));
     app.want_emotes();
     app.on_matrix(MatrixEvent::EmotePacks {
         room_id: Some("!a".into()),

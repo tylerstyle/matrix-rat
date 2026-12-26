@@ -4617,8 +4617,8 @@ impl App {
             timeline_rev: _,
 
             // Where the user's hands are: the login form, too, must know that somebody was
-            // just typing. (`field_place` and `keys_went` may hold a room's id, until the
-            // next input.)
+            // just typing. (`field_place` and `keys_went` may hold the ids of a room and of
+            // its open thread, until the next input.)
             focus: _,
             help_open: _,
             help_scroll: _,

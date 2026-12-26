@@ -2789,7 +2789,7 @@ parts.logout = async () => {
   // it: no other key is pressed, since most of them move in that list.
   const logOut = async () => {
     await tab.press("Control+p");
-    await tab.wait("Command palette", 5000);
+    if (!(await tab.wait("Command palette", 5000))) return null;
     await tab.type("log out");
     await sleep(400);
     await tab.press("Enter");

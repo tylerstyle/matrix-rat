@@ -24033,6 +24033,7 @@ if (sessionUrl && part("session-end")) {
       body: picture,
       signal: AbortSignal.timeout(10000),
     });
+    if (!uploaded.ok) throw new Error(`session-end: the server took no picture (${uploaded.status})`);
     await api("PUT", `rooms/${encodeURIComponent(roomId)}/send/m.room.message/end_picture_${Date.now()}`, {
       msgtype: "m.image", body: "end.png", url: (await uploaded.json()).content_uri,
       info: { mimetype: "image/png", w: 64, h: 64, size: picture.length },
@@ -24068,8 +24069,10 @@ if (sessionUrl && part("session-end")) {
     expectedFailures.push({ under: "/_matrix/client/", status: 401, after: TAKEN_LATER });
     await api("POST", "logout", {}, laterToken);
     await tabB.waitFor((t) => t.includes("Log in to Matrix") || t.includes("Re-authenticate session"), "the login's end", 60000);
+    // (The login form has a backdrop of its own.)
+    const opened = (held) => held.open.some((id) => id !== "backdrop");
     let after = await holds();
-    for (let i = 0; i < 30 && (after.layers || after.bitmaps || after.urls || after.picker); i++) {
+    for (let i = 0; i < 30 && (after.layers || after.bitmaps || after.urls || after.picker || opened(after)); i++) {
       await sleep(100);
       after = await holds();
     }
@@ -24102,7 +24105,7 @@ if (sessionUrl && part("session-end")) {
     ok("session-end: a page whose session the server ended holds nothing of the chat behind its login screen",
       openInB && savedInB && typedInB && before.text && before.layers > 0 && before.bitmaps > 0 && before.picker > 0 &&
         before.open.includes("emoji-overlay") &&
-        !after.text && !after.draft && after.layers === 0 && after.picker === 0 && after.open.every((id) => id === "backdrop") &&
+        !after.text && !after.draft && after.layers === 0 && after.picker === 0 && !opened(after) &&
         after.bitmaps === 0 && after.urls === 0,
       JSON.stringify({ openInB, savedInB, typedInB, before, after }));
     // A page that is loaded with a room to open again and finds nobody logged in forgets that
