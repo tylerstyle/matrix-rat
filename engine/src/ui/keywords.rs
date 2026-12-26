@@ -85,21 +85,14 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Key
         status_y.saturating_sub(list_top),
     );
     let rows = list.height as usize;
-    state.page = rows;
-    if rows > 0
-        && let Some(keywords) = &state.list
-        && !keywords.is_empty()
-    {
-        if state.reveal {
-            state.reveal = false;
-            if state.selected < state.scroll {
-                state.scroll = state.selected;
-            } else if state.selected >= state.scroll + rows {
-                state.scroll = state.selected + 1 - rows;
-            }
-        }
-        state.scroll = state.scroll.min(keywords.len().saturating_sub(rows));
-    }
+    scroll::keep_in_sight(
+        &mut state.scroll,
+        &mut state.page,
+        &mut state.reveal,
+        state.selected,
+        rows,
+        state.list.as_ref().map_or(0, Vec::len),
+    );
     let confirm_block: Option<(Vec<String>, Range<u16>)> =
         state.confirm.as_ref().and_then(|keyword| {
             let prompt = confirm_prompt(keyword, app.key_bar);

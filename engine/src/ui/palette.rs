@@ -8,6 +8,7 @@ use super::hit::{HitId, InputTarget};
 use super::modal::{centered, popup, row};
 use crate::app::App;
 use crate::palette::{Category, Palette, Pick};
+use crate::scroll::keep_in_sight;
 use crate::text::{truncate, width};
 use crate::theme::Role;
 
@@ -118,25 +119,16 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, palette: &mut Palette)
     if list_height == 0 {
         return;
     }
-    palette.rows = list_height;
-
-    if !palette.filtered.is_empty() {
-        palette.selected = palette.selected.min(palette.filtered.len() - 1);
-        if palette.reveal {
-            palette.reveal = false;
-            if palette.selected < palette.scroll {
-                palette.scroll = palette.selected;
-            } else if palette.selected >= palette.scroll + list_height {
-                palette.scroll = palette.selected + 1 - list_height;
-            }
-        }
-        palette.scroll = palette
-            .scroll
-            .min(palette.filtered.len().saturating_sub(list_height));
-    } else {
-        palette.selected = 0;
-        palette.scroll = 0;
-    }
+    let total = palette.filtered.len();
+    palette.selected = palette.selected.min(total.saturating_sub(1));
+    keep_in_sight(
+        &mut palette.scroll,
+        &mut palette.rows,
+        &mut palette.reveal,
+        palette.selected,
+        list_height,
+        total,
+    );
 
     if palette.filtered.is_empty() {
         let nothing = palette

@@ -262,7 +262,6 @@ const KNOWN: &[Known] = &{
         Known::new(FocusShown, "RoomInfo ListConfirm", "Do(Manage(SettingSlot(", (30, 0), "1a005e00"),
         Known::new(FocusShown, "RoomInfo UpgradeConfirm", "Do(Manage(SettingSlot(", (30, 0), "5b005200"),
         Known::new(FocusShown, "RoomInfo EncryptConfirm", "Do(Manage(SettingSlot(", (36, 0), "18004600000000"),
-        Known::new(FocusShown, "RoomInfo Picture", "Do(Manage(SettingSlot(", (28, 0), "6000be00050000"),
         Known::new(FocusShown, "RoomInfo Permissions", "Do(Manage(SettingSlot(", (28, 0), "5900b200000000"),
         // The label in front of a field reaches past the window it is in.
         Known::new(OnTheScreen, "Settings", "InputLabel(", (30, 0), "0e0022000ac803"),

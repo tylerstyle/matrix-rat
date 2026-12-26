@@ -11849,6 +11849,8 @@ if (sessionUrl && part("leftovers-live")) {
     loggedOutOnServer,
     `before=${beforeWhoami?.status ?? "-"}, after=${afterWhoami?.status ?? "-"} ${afterWhoamiJson?.errcode ?? ""}`);
   await leftoverPage.close();
+} else if (part("leftovers-live")) {
+  info("test build leftovers (part 5a) needs a session page URL: skipped");
 }
 
 // --- 5a-1. Old logins: the newest of the account stays, the others go after 30 days --
@@ -20304,6 +20306,8 @@ if (fixturesDir && part("files")) {
   ok("too-large file (drop): named as too large and never read",
     giantToast && giantReads.length === 0,
     `reads=${giantReads.length}`);
+} else if (part("files")) {
+  info("the files check (part 6) needs SMOKE_FIXTURES: skipped");
 }
 
 // --- 7. The service worker (step 17) -------------------------------------------------
@@ -21644,6 +21648,8 @@ if (sessionUrl && part("olm-unwedge")) {
     if (r1Page) await r1Page.close().catch(() => {});
     if (sPage) await sPage.close().catch(() => {});
   }
+} else if (part("olm-unwedge")) {
+  info("the Olm unwedge check (part 5d) needs a session page URL: skipped");
 }
 
 // --- H10: Local crash note (#overlay pure-JS scaffold + next-start surfacing + Doctor) ---
@@ -24785,6 +24791,8 @@ if (sessionUrl && part("wake")) {
       await askServer(token, "POST", "logout/all", {}).catch(() => {});
     }
   }
+} else if (part("wake")) {
+  info("the wake check (part 9b) needs a session page URL: skipped");
 }
 
 // --- 10. Opt-in (SMOKE_ONLY=store-race, or store-race-<moment> for one): a tab that wakes, and the account in the store ---

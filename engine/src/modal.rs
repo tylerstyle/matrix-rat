@@ -7,6 +7,7 @@ use crate::lineedit::LineEdit;
 use crate::matrix::{CustomEmoji, EmoteCatalog, Hold, ReauthKind, ReauthTarget, StickerItem};
 use crate::qr_login::QrLogin;
 use crate::rowguard::{ALL_THE_WAY, RowGuard};
+use crate::scroll::keep_in_sight;
 use crate::time::Instant;
 use crate::verify::GUARD;
 
@@ -2573,15 +2574,14 @@ impl PinnedPopup {
             return;
         }
         self.selected = self.selected.min(self.items.len() - 1);
-        if self.reveal {
-            self.reveal = false;
-            if self.selected < self.scroll {
-                self.scroll = self.selected;
-            } else if self.selected >= self.scroll + visible {
-                self.scroll = self.selected + 1 - visible;
-            }
-        }
-        self.scroll = self.scroll.min(self.items.len().saturating_sub(visible));
+        keep_in_sight(
+            &mut self.scroll,
+            &mut self.page,
+            &mut self.reveal,
+            self.selected,
+            visible,
+            self.items.len(),
+        );
     }
 }
 

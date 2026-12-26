@@ -20,24 +20,49 @@ import { promisify } from "node:util";
 
 // --- What is asked for ---
 
-const args = process.argv.slice(2);
-const option = (name, otherwise = null) => {
-  const at = args.indexOf(`--${name}`);
-  if (at < 0) return otherwise;
-  return args.splice(at, 2)[1] ?? otherwise;
-};
-const asked = option("only")?.split(",").filter(Boolean) ?? [];
-const kind = option("browser", "firefox");
-const shots = option("shots");
-const sitePort = Number(option("port", "8391"));
-const wholeConsole = args.includes("--console") && !!args.splice(args.indexOf("--console"), 1);
-const [distArg, serverPort] = args;
-if (!distArg || !serverPort || !["firefox", "chromium"].includes(kind)) {
-  console.error(
-    "usage: firefox.mjs <dist> <homeserver port> [--only part,part] [--browser firefox|chromium] [--shots folder] [--port n] [--console]",
-  );
+const USAGE =
+  "usage: firefox.mjs <dist> <homeserver port> [--only part,part] [--browser firefox|chromium] [--shots folder] [--port n] [--console]";
+const usage = (why) => {
+  if (why) console.error(`firefox.mjs: ${why}`);
+  console.error(USAGE);
   process.exit(2);
+};
+const parsePort = (label, raw) => {
+  if (!/^\d+$/.test(raw)) usage(`${label} must be a port number, got ${JSON.stringify(raw)}`);
+  const port = Number(raw);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) usage(`${label} out of range: ${raw}`);
+  return port;
+};
+
+let onlyArg = null;
+let kind = "firefox";
+let shots = null;
+let sitePort = 8391;
+let wholeConsole = false;
+const positional = [];
+const argv = process.argv.slice(2);
+for (let i = 0; i < argv.length; i++) {
+  const arg = argv[i];
+  const take = (flag) => {
+    const value = argv[++i];
+    if (value === undefined || value === "" || value.startsWith("-"))
+      usage(`${flag} requires a value`);
+    return value;
+  };
+  if (arg === "--only") onlyArg = take(arg);
+  else if (arg === "--browser") kind = take(arg);
+  else if (arg === "--shots") shots = take(arg);
+  else if (arg === "--port") sitePort = parsePort("--port", take(arg));
+  else if (arg === "--console") wholeConsole = true;
+  else if (arg.startsWith("-")) usage(`unknown option ${arg}`);
+  else positional.push(arg);
 }
+if (positional.length !== 2) usage("expected <dist> and <homeserver port>");
+const [distArg, serverPortRaw] = positional;
+const serverPort = String(parsePort("homeserver port", serverPortRaw));
+if (!["firefox", "chromium"].includes(kind)) usage(`unknown browser ${JSON.stringify(kind)}`);
+const asked = onlyArg === null ? [] : onlyArg.split(",").filter(Boolean);
+if (onlyArg !== null && asked.length === 0) usage("--only requires at least one part");
 const dist = resolve(distArg);
 if (shots) mkdirSync(shots, { recursive: true });
 
@@ -110,10 +135,11 @@ const origin = `http://127.0.0.1:${sitePort}`;
 const pageUrl = origin + base;
 // How the homeserver answers: "well", "gone" (connections break), "silent" (no answer), or
 // "bad" (a proxy without its server: 502). `all`: "gone" stands for no network at all.
-const site = { server: "well", all: "well", asked: [], open: new Set() };
+const site = { server: "well", all: "well", cutEnded: 0, badEnded: 0, asked: [], open: new Set() };
 const web = http.createServer(async (ask, answer) => {
   const path = ask.url.split("?")[0];
-  site.asked.push({ at: Date.now(), method: ask.method, path, by: ask.headers.authorization });
+  const record = { at: Date.now(), method: ask.method, path, by: ask.headers.authorization };
+  site.asked.push(record);
   if (site.all === "gone") {
     answer.socket.destroy();
     return;
@@ -132,9 +158,12 @@ const web = http.createServer(async (ask, answer) => {
     if (site.slow && site.slow.path.test(path) && (site.slow.who?.(ask) ?? true) && !ask.waited) {
       ask.waited = true;
       ask.pause();
-      site.slow.seen++;
-      await sleep(site.slow.ms);
+      const slow = site.slow;
+      slow.seen++;
+      if (slow.wait) await slow.wait(ask);
+      else await sleep(slow.ms);
     }
+    record.sent = Date.now();
     const on = http.request(
       {
         host: "127.0.0.1",
@@ -144,6 +173,7 @@ const web = http.createServer(async (ask, answer) => {
         headers: { ...ask.headers, host: `127.0.0.1:${serverPort}` },
       },
       (said) => {
+        record.done = Date.now();
         answer.writeHead(said.statusCode, said.headers);
         said.pipe(answer);
       },
@@ -178,13 +208,19 @@ web.on("connection", (socket) => {
   site.open.add(socket);
   socket.once("close", () => site.open.delete(socket));
 });
+const isCut = () => site.all === "gone" || site.server === "gone";
+const isBad = () => site.server === "bad";
 // The homeserver goes away (its open connections with it), or is back.
 const serverIs = (how) => {
+  const now = Date.now();
+  if (isCut() && how !== "gone") site.cutEnded = now;
+  if (isBad() && how !== "bad") site.badEnded = now;
   site.server = how;
   if (how === "gone") for (const socket of site.open) socket.destroy();
 };
 // No network at all for `context`: the browser knows (`navigator.onLine`), and nothing answers.
 const network = async (context, on) => {
+  if (isCut() && on) site.cutEnded = Date.now();
   site.all = on ? "well" : "gone";
   if (!on) for (const socket of site.open) socket.destroy();
   await context.setOffline(!on);
@@ -413,7 +449,17 @@ class Tab {
     this.page = page;
     this.lines = [];
     const keep = (level, text, url = "") => {
-      const line = { at: Date.now(), part: partNow, tab: name, level, text: String(text).slice(0, 400), url };
+      const now = Date.now();
+      const line = {
+        at: now,
+        part: partNow,
+        tab: name,
+        level,
+        text: String(text).slice(0, 400),
+        url,
+        duringCut: isCut() || now - site.cutEnded < 3000,
+        duringBad: isBad() || now - site.badEnded < 3000,
+      };
       this.lines.push(line);
       consoleLines.push(line);
     };
@@ -2516,6 +2562,7 @@ parts.away = async () => {
     45000,
     () => {
       serverIs("bad");
+      site.cutEnded = Date.now();
       for (const socket of site.open) socket.destroy();
     },
     5,
@@ -3063,24 +3110,42 @@ parts.together = async () => {
   await sleep(1500);
   for (const pair of pairs) {
     pair.by = `Bearer ${(await kept(pair.second)).token}`;
-    pair.press = [];
-    for (const tab of [pair.first, pair.second]) {
-      const at = await tab.find("They match", { last: true });
-      pair.press.push(() => tab.page.mouse.click(at.x, at.y));
-    }
+    const firstAt = await pair.first.find("They match", { last: true });
+    const secondAt = await pair.second.find("They match", { last: true });
+    pair.pressFirst = () => pair.first.page.mouse.click(firstAt.x, firstAt.y);
+    pair.pressSecond = () => pair.second.page.mouse.click(secondAt.x, secondAt.y);
   }
   const step = (name) => new RegExp(`/sendToDevice/m\\.key\\.verification\\.${name}/`);
-  const held = 400;
   site.asked.length = 0;
-  site.slow = {
+  const slow = {
     path: step("mac"),
-    ms: held,
     seen: 0,
     who: (ask) => pairs.some((p) => p.by === ask.headers.authorization),
+    wait: async (ask) => {
+      const by = ask.headers.authorization;
+      // Hold each new browser's `mac` until its own `done` has reached and been answered by
+      // the homeserver (plus 200 ms so `done` arrives ahead of `mac`), bounded at 10 s.
+      const hit = await until(
+        () =>
+          site.slow !== slow ||
+          site.asked.some((e) => e.by === by && step("done").test(e.path) && e.done !== undefined),
+        10000,
+        20,
+      );
+      if (hit && site.slow === slow) await sleep(200);
+    },
   };
-  const from = Date.now();
+  site.slow = slow;
+  let from = Date.now();
   try {
-    await Promise.all(pairs.flatMap((pair) => pair.press.map((press) => press())));
+    // Click the new browsers first and wait until their `mac` requests are parked in `site.slow`
+    // before clicking the old ones. Otherwise an old browser's `mac` can arrive before the new
+    // browser's `Sas::confirm()` runs, making the SDK send `[mac, done]` sequentially in one loop
+    // (where holding `mac` would block `done` instead of letting `done` overtake `mac`).
+    await Promise.all(pairs.map((pair) => pair.pressSecond()));
+    await until(() => slow.seen >= pairs.length, 15000, 20);
+    from = Date.now();
+    await Promise.all(pairs.map((pair) => pair.pressFirst()));
     // Until the keys were asked for a second time, should the first time have been too early.
     const stands = (t) =>
       /verified/i.test(t) && !/unverified/.test(bottom(t)) && !/Not verified yet|Waiting for/.test(t);
@@ -3089,8 +3154,13 @@ parts.together = async () => {
         (await second.wait(stands, 15000, "a good end")) ? Date.now() - from : null,
       ),
     );
-    const sent = (by, name) => site.asked.find((ask) => ask.by === by && step(name).test(ask.path))?.at;
-    const early = pairs.filter(({ by }) => sent(by, "done") < sent(by, "mac") + held).length;
+    const forwarded = (by, name) =>
+      site.asked.find((ask) => ask.by === by && step(name).test(ask.path))?.sent;
+    const early = pairs.filter(({ by }) => {
+      const done = forwarded(by, "done");
+      const mac = forwarded(by, "mac");
+      return Number.isFinite(done) && Number.isFinite(mac) && done < mac;
+    }).length;
     ok(
       "the new ones' `done` goes ahead of their `mac`",
       early === pairs.length,
@@ -3131,12 +3201,26 @@ function knownError(line) {
   // (Firefox names the address in the text, Chromium beside it.)
   const push = "https://localhost/.well-known/matrix/client";
   if (line.url === push || line.text.includes(push)) return true;
+  // Homeserver requests only (never the page's own files or app console.error lines).
+  if (pathOf(line.url) === "" || ownFile(line.url)) return false;
   // The homeserver's word for what an account has not (yet).
-  return /status of 40[14]\b/.test(line.text) && pathOf(line.url) !== "" && !ownFile(line.url);
+  if (/status of 40[14]\b/.test(line.text)) return true;
+  // Intentional network/socket cuts (`offline`: setOffline / serverIs("gone"), or sockets dropped entering `bad`).
+  if (
+    line.duringCut &&
+    /net::ERR_(?:INTERNET_DISCONNECTED|EMPTY_RESPONSE|CONNECTION_RESET|CONNECTION_CLOSED)\b/.test(line.text)
+  )
+    return true;
+  // Intentional 502 responses (`away`: serverIs("bad")).
+  if (line.duringBad && /status of 502\b/.test(line.text)) return true;
+  return false;
 }
 // What a part may leave behind, however it ended: an answer held back, a browser without a network, and
 // contexts that are no seat's. A part need not close its own.
 async function tidy() {
+  const now = Date.now();
+  if (isCut()) site.cutEnded = now;
+  if (isBad()) site.badEnded = now;
   site.server = site.all = "well";
   site.slow = null;
   const stay = new Set([...seats.values()].map((one) => one.context));
@@ -3193,6 +3277,17 @@ ok(
     .map((line) => `${line.part}/${line.tab}: ${line.text}`)
     .join(" | "),
 );
+const formatConsoleError = (line) => {
+  const where = pathOf(line.url) || line.url;
+  return `${line.part}/${line.tab}: ${line.text} ${where && !line.text.includes(where) ? where : ""}`.trim();
+};
+const errors = consoleLines.filter((line) => line.level === "error" && !knownError(line));
+ok(
+  "no unexpected error on the console in any page",
+  errors.length === 0,
+  errors.slice(0, 5).map(formatConsoleError).join(" | "),
+);
+if (errors.length > 5) for (const line of errors) info(`unexpected error ${formatConsoleError(line)}`);
 const told = [...secrets].filter((value) => consoleLines.some((line) => line.text.includes(value)));
 ok("no password and no token on the console", told.length === 0, `${secrets.size} looked for`);
 if (wholeConsole)
