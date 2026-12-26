@@ -26,6 +26,15 @@ type. No new features.
 
 ## Fixed
 
+### Encrypted rooms
+
+- **Whoever joins an encrypted room later can read what you write from then on.** On some servers
+  (Continuwuity) they could not, as matrix-rat did not notice that somebody had joined; on others it could
+  happen with a message sent right after a start. matrix-rat now notices on every server who comes to a room
+  and who leaves it. Messages they could not read before stay that way.
+- **Right after a start, and when the connection comes back,** a message waits until the server has said what
+  is new. That takes a second or two as a rule, and ten at most.
+
 ### Typing
 
 - **What you type while a new chat is being made** lands in that chat and in no other. The window has a
