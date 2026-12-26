@@ -49,6 +49,7 @@ use matrix_sdk_ui::timeline::{
 };
 use tokio::sync::watch;
 
+use super::convert::Repeats;
 use super::paging::{self, PageError};
 use super::safety::IgnoredSet;
 use super::{MatrixEvent, SdkResult};
@@ -912,15 +913,14 @@ where
     }
 }
 
-/// `items` with each event once: matrix-sdk-ui 0.19.1 can hold an event in a live
-/// timeline twice (its builder reads the event cache a second time after subscribing to
-/// it, and what came in between is applied again; fixed in 0.20.0, PR #7284), and one
-/// that fell behind its updates could apply them twice until 0.21.0 (issue #7533, PR
-/// #7570). Kept as a safety net. The repeated copy lands
-/// wherever the replayed update points, which can be after newer events (seen in the
-/// server test while a flood came in: three messages again after forty newer ones).
-/// So each event keeps its first copy's place, as the
-/// room view does (`super::convert::EventDedup`), with the content of its last copy,
+/// `items` with each event once: a safety net for a timeline that holds an event twice.
+/// The causes known are fixed in the SDK we use (its builder read the event cache a second
+/// time after subscribing to it, and what came in between was applied again, until 0.20.0,
+/// PR #7284; one that fell behind its updates applied them twice until 0.21.0, PR #7570).
+/// The repeated copy lands wherever the replayed update points, which can be after newer
+/// events (seen in the server test while a flood came in: three messages again after forty
+/// newer ones). So each event keeps its first copy's place, as the room view does
+/// (`super::convert::EventDedup`), with the content of its last copy,
 /// which the SDK's later updates (an edit, a decryption) reach; but a copy still
 /// `locked` never stands in for one that was decrypted (see
 /// [`super::convert::takes_over`]). The SDK places the read marker after the marker's
@@ -985,6 +985,15 @@ where
         }
     }
     out
+}
+
+/// `items` of a timeline with each event once ([`without_repeats`]), once it is loaded:
+/// the log hears of it if there were some to take out.
+fn each_once(items: Items) -> Items {
+    let before = items.len();
+    let items = without_repeats(items, event_key, undecryptable, read_marker_item);
+    Repeats::default().taken_out("collection", before.saturating_sub(items.len()));
+    items
 }
 
 /// The event id of a timeline item, for [`without_repeats`].
@@ -1146,7 +1155,7 @@ async fn unread(
     .await;
     #[cfg(test)]
     probe::record(&items, room).await;
-    let items = without_repeats(items, event_key, undecryptable, read_marker_item);
+    let items = each_once(items);
     read.extend(
         timeline
             .latest_user_read_receipt_timeline_event_id(&own)
@@ -1186,7 +1195,7 @@ async fn last(
         line_count(items, &own, &ignored) >= count
     })
     .await;
-    let items = without_repeats(items, event_key, undecryptable, read_marker_item);
+    let items = each_once(items);
     let slots = slots(&items, &own, &ignored);
     let members = member_names(room).await;
     Ok(last_text(&slots, &members, count, stopped, &Zone::Local))
@@ -2001,6 +2010,33 @@ pub(super) mod tests {
             kept,
             ["date", "a", "b again", "c again", "marker", "echo", "d"]
         );
+    }
+
+    /// The log hears of a timeline that held events twice, and nothing of the events.
+    #[tokio::test]
+    async fn the_log_says_that_a_collection_held_events_twice() {
+        let said = [("$private-a", "secret words"), ("$private-b", "more")];
+        let clean = crate::matrix::agent::tests::shown(&said).await;
+        let mut twice = clean.clone();
+        twice.extend(
+            clean
+                .iter()
+                .filter(|item| item.as_event().is_some())
+                .cloned(),
+        );
+        let of = |items: Items| {
+            let mut kept = 0;
+            let log = crate::logging::logged("matrix_rat=debug", || kept = each_once(items).len());
+            (kept, log)
+        };
+        assert_eq!(of(clean.clone()), (clean.len(), String::new()));
+        let (kept, log) = of(twice);
+        assert_eq!(kept, clean.len());
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert!(log.contains("net=\"collection\" copies=2"), "{log}");
+        for private in ["private", "secret", "localhost", "$", "@"] {
+            assert!(!log.contains(private), "{private} in the log: {log}");
+        }
     }
 
     /// The shape the server test met while a flood came in: three messages again
@@ -3722,9 +3758,9 @@ pub(super) mod tests {
     }
 
     /// While a flood comes in, each collection opens a timeline as sync brings more:
-    /// matrix-sdk-ui 0.19.1 could then hold messages twice, a copy even after newer ones
-    /// (see [`without_repeats`], kept as a safety net). What is collected must
-    /// still be each message once, in the order sent.
+    /// a timeline that held messages twice then, a copy even after newer ones, is what
+    /// [`without_repeats`] is a net for. What is collected is each message once, in the
+    /// order sent.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs a local homeserver"]
     async fn while_a_flood_comes_in_what_is_collected_is_in_order_and_once() {

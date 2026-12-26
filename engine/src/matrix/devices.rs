@@ -114,7 +114,7 @@ pub enum ServerBackup {
         /// How many message keys it holds.
         keys: u64,
         /// Which backup it is. (Which one this device uploads to cannot be compared
-        /// with it: matrix-sdk 0.19.1 keeps its backup version to itself.)
+        /// with it: matrix-sdk 0.21.0 keeps its backup version to itself.)
         version: String,
     },
 }
@@ -1530,7 +1530,7 @@ fn folder_of(parent: &Path) -> &Path {
 /// Writes every message key this device has into a new file at `path`, in the format
 /// Element reads and writes, encrypted with `passphrase`. Returns how many.
 ///
-/// `Encryption::export_room_keys` is the only way to the keys that matrix-sdk 0.19.1
+/// `Encryption::export_room_keys` is the only way to the keys that matrix-sdk 0.21.0
 /// offers, and it takes a path that it opens itself, later, with `File::create`. So
 /// it is given a path inside a [`Staging`] folder, and the result is published under
 /// the wanted name only when it is complete.
