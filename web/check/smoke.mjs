@@ -19151,9 +19151,9 @@ if (sessionUrl && part("emoji-web")) {
     // The login ends elsewhere while the window is open on a written message (at the end, below).
     const endWithWindow = async () => {
       const ENDED = "emoji-web: a login that ends with the window open leaves nothing of the message in it";
-      const allowed = (path) => {
-        for (const after of ["emoji-web: equal-index search switch loads new custom emoji pictures without scrolling", ENDED]) expectedFailures.push({ ...path, after });
-      };
+      // Only until this check has been said: the page is closed before that.
+      const allowed = (path) => expectedFailures.push({ ...path,
+        after: "emoji-web: equal-index search switch loads new custom emoji pictures without scrolling" });
       const line = () => emotePage.eval(`({ open: !document.getElementById('emoji-overlay').hidden,
         text: ['emoji-draft', 'emoji-said', 'emoji-footer', 'emoji-scroll'].map((id) => document.getElementById(id).textContent.length),
         draft: document.getElementById('emoji-draft-before').textContent.length })`);
@@ -19179,6 +19179,7 @@ if (sessionUrl && part("emoji-web")) {
         allowed({ path: "/_matrix/client/v3/refresh", status: 403 });
       }
       const left = await line();
+      await emotePage.close();
       ok(ENDED, written.open && written.draft > 0 && out.ok && asked && !left.open && left.text.every((length) => length === 0),
         JSON.stringify({ written, out: out.ok, asked, left }));
     };
