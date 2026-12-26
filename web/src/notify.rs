@@ -582,10 +582,10 @@ fn clean_title(raw: &str) -> String {
     }
 }
 
-/// Removes control characters, invisible bidi overrides and zero-width/soft-hyphen format
-/// characters (`U+200B`, `U+2060..=U+2064`, `U+FEFF`, `U+00AD`) from plain notification
-/// text while keeping normal punctuation (`<`, `>`, `&`) and script/emoji joiners
-/// (`U+200C` ZWNJ, `U+200D` ZWJ) untouched.
+/// Removes control characters, invisible bidi overrides and other invisible format
+/// characters ([`is_unsafe_char`]) from plain notification text while keeping normal
+/// punctuation (`<`, `>`, `&`) and script/emoji joiners (`U+200C` ZWNJ, `U+200D` ZWJ)
+/// untouched.
 fn sanitize_plain(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -598,6 +598,9 @@ fn sanitize_plain(text: &str) -> String {
     out.trim().to_owned()
 }
 
+/// The characters `UNSAFE` in `sw.js` takes out of a push's names too: the notification of
+/// a push and the page's own say the same. `web/tools/test_tools.py` holds the two lists
+/// together, and reads this one as it stands here.
 fn is_unsafe_char(c: char) -> bool {
     c.is_control()
         || matches!(
@@ -610,9 +613,9 @@ fn is_unsafe_char(c: char) -> bool {
                 | '\u{2028}'
                 | '\u{2029}'
                 | '\u{202a}'..='\u{202e}'
-                | '\u{2060}'..='\u{2064}'
-                | '\u{2066}'..='\u{2069}'
+                | '\u{2060}'..='\u{206f}'
                 | '\u{feff}'
+                | '\u{fff9}'..='\u{fffb}'
         )
 }
 
@@ -781,6 +784,11 @@ mod tests {
         );
         assert!(cleaned.contains('\u{200c}'));
         assert!(cleaned.contains('\u{200d}'));
+
+        // The unassigned U+2065, the deprecated format characters (U+206A..=U+206F) and the
+        // marks around an annotation (U+FFF9..=U+FFFB) go too, and what is beside them stays.
+        let more = "a\u{2065}b\u{206a}c\u{206f}d\u{fff9}e\u{fffa}f\u{fffb}g\u{2070}\u{fffd}";
+        assert_eq!(sanitize_plain(more), "abcdefg\u{2070}\u{fffd}");
     }
 
     #[test]

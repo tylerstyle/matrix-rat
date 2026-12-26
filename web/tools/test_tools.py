@@ -4160,6 +4160,48 @@ const runWorker = async (opts, payload) => {
         self.assertEqual(res.returncode, 0, msg=f"stdout={res.stdout}\nstderr={res.stderr}")
 
 
+class NotificationTextTests(unittest.TestCase):
+    """What the page (web/src/notify.rs) and the service worker (web/sw.js) take out of a
+    notification's names and text."""
+
+    # What Rust's `char::is_control` answers yes to.
+    CONTROL = {*range(0x20), *range(0x7F, 0xA0)}
+
+    def _of_the_page(self) -> set[int]:
+        source = (REPO_ROOT / "web/src/notify.rs").read_text(encoding="utf-8")
+        body = re.search(r"\nfn is_unsafe_char\(c: char\) -> bool \{\n(.*?)\n\}\n", source, re.S)
+        self.assertIsNotNone(body)
+        one = r"'\\u\{([0-9a-f]+)\}'"
+        listed = rf"{one}(?:\.\.={one})?"
+        found = set(self.CONTROL)
+        for first, last in re.findall(listed, body.group(1)):
+            found.update(range(int(first, 16), int(last or first, 16) + 1))
+        # Nothing else is asked there, so nothing is missed here.
+        rest = re.sub(r"[\s|]+", "", re.sub(listed, "", body.group(1)))
+        self.assertEqual(rest, "c.is_control()matches!(c,)")
+        return found
+
+    def _of_the_worker(self) -> set[int]:
+        source = (REPO_ROOT / "web/sw.js").read_text(encoding="utf-8")
+        body = re.search(r"\nconst UNSAFE = /\[(.*?)\]/g;\n", source)
+        self.assertIsNotNone(body)
+        one = r"\\u([0-9a-f]{4})"
+        listed = rf"{one}(?:-{one})?"
+        found = set()
+        for first, last in re.findall(listed, body.group(1)):
+            found.update(range(int(first, 16), int(last or first, 16) + 1))
+        self.assertEqual(re.sub(listed, "", body.group(1)), "")
+        return found
+
+    def test_the_page_and_the_worker_take_the_same_characters_out(self) -> None:
+        page, worker = self._of_the_page(), self._of_the_worker()
+        only = lambda chars: [f"U+{char:04X}" for char in sorted(chars)]
+        self.assertEqual(only(page - worker), [], "only web/src/notify.rs takes these out")
+        self.assertEqual(only(worker - page), [], "only web/sw.js takes these out")
+        # The joiners stay: emoji and Persian, Arabic or Indic names need them.
+        self.assertFalse(page & {0x200C, 0x200D})
+
+
 class KeptPageTests(unittest.TestCase):
     """The page the service worker keeps: without its preload of the wasm (web/sw.js)."""
 
