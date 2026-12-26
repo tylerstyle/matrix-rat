@@ -18,7 +18,7 @@ use p256::elliptic_curve::Generate;
 use p256::elliptic_curve::sec1::ToSec1Point;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::TcpStream;
+use tokio::net::{TcpSocket, TcpStream};
 
 use super::notify::tests::tuwunel_notify;
 use super::*;
@@ -372,11 +372,10 @@ async fn a_push_service_busy_for_a_moment_is_asked_once_more() {
 #[tokio::test]
 async fn an_unreachable_push_service_is_worth_a_retry_and_a_late_one_is_not() {
     let key = VapidKey::generate().unwrap();
-    let http = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_millis(300))
-        .build()
-        .unwrap();
+    let client = |timeout: Duration| {
+        let builder = reqwest::Client::builder().no_proxy();
+        builder.timeout(timeout).build().unwrap()
+    };
     let browser = Browser::new();
     let message = Message {
         payload: b"{}",
@@ -393,15 +392,19 @@ async fn an_unreachable_push_service_is_worth_a_retry_and_a_late_one_is_not() {
         )
         .unwrap()
     };
-    // Nobody listens on this port any more.
-    let gone = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = gone.local_addr().unwrap().port();
-    drop(gone);
+    // Nobody listens on this port, and as it is held no other test can begin to. The refusal
+    // comes at once; the time is only for a machine that is busy.
+    let held = TcpSocket::new_v4().unwrap();
+    held.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let port = held.local_addr().unwrap().port();
+    let http = client(Duration::from_secs(20));
     let outcome = deliver::send(&http, &key, SUBJECT, &subscription(port), &message).await;
     assert_eq!(outcome, Outcome::Busy(None));
+    drop(held);
     // This one takes the connection and the message and never answers.
     let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = silent.local_addr().unwrap().port();
+    let http = client(Duration::from_millis(300));
     let outcome = deliver::send(&http, &key, SUBJECT, &subscription(port), &message).await;
     assert_eq!(outcome, Outcome::Failed);
     drop(silent);

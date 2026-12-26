@@ -13,6 +13,13 @@ Browser shell around `matrix-rat-engine`, compiled to `wasm32-unknown-unknown` w
 - **Release bundle**: inside `web/shell.nix`:
   `cd web && trunk build --release --cargo-profile web`
 - **Headless Chromium suite**: `web/check/smoke.sh` (`SMOKE_ONLY=<part>` for one part; syntax-check edits with `node --check web/check/smoke.mjs`). Full runs (without `SMOKE_ONLY` or custom `SMOKE_DIST`) automatically build `--features test-crash-hook` into a temporary directory and run `check/crash-panic.sh` at the end (`SMOKE_SKIP_CRASH_HOOK=1` skips it); `SMOKE_ONLY=crash-note-panic` alone does only that build and run.
+- **Round in Firefox** (`web/check/firefox.sh`, before each release and for changes to keys, mouse, clipboard, media, tabs or
+  storage): the main flows of a built page in playwright's Firefox, from outside, against a test homeserver
+  (`scripts/dev-homeserver.sh`). Inside `web/`, after the release bundle:
+  `nix-shell check/firefox.nix --run 'check/firefox.sh dist 6167'` (`--only <part,part>` for some parts, listed in the script;
+  `--browser chromium` runs the same checks in Chromium, to tell the app from the browser). `check/firefox.nix` takes playwright
+  and its browsers from the same nixpkgs as everything else, plus ffmpeg, a screen that nobody sees with real key presses, and a
+  silent sound server. Exit code 1 if a check failed; accounts are made for the run and deactivated at its end.
 - **Opt-in real-Wasm panic smoke** (`test-crash-hook`, disabled in normal builds and rejected by `tools/check_dist.py`):
   - Wasm clippy: `CLIPPY_CONF_DIR=scripts/wasm32 cargo clippy --target wasm32-unknown-unknown -p matrix-rat-engine -p matrix-rat-web --features test-crash-hook --lib -- -D warnings`
   - Standalone build & run (from `web/` inside `web/shell.nix`, into its own `dist-crash/`):

@@ -1441,6 +1441,13 @@ class SmokeScriptTests(unittest.TestCase):
             f"missing={sorted(all_parts - shard_set)} extra={sorted(shard_set - all_parts)}",
         )
 
+    def test_the_parts_of_the_firefox_round_are_the_ones_its_script_names(self) -> None:
+        check = REPO_ROOT / "web" / "check"
+        parts = re.findall(r"^parts\.(\w+) = async", (check / "firefox.mjs").read_text(encoding="utf-8"), re.MULTILINE)
+        said = re.search(r"^# The parts, in this order: ([^.]+)\.", (check / "firefox.sh").read_text(encoding="utf-8"), re.MULTILINE)
+        self.assertIsNotNone(said, "check/firefox.sh does not name the parts")
+        self.assertEqual(said.group(1).replace("\n#", " ").split(), parts)
+
     def test_smoke_parallel_runs_disjoint_shards_and_aggregates_failures(self) -> None:
         if shutil.which("bash") is None:
             self.skipTest("bash not in PATH")
@@ -1842,6 +1849,23 @@ class PrecompressTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(res.returncode, 0, msg=res.stderr)
+
+    def test_the_app_and_the_loader_take_the_same_classes_off_the_field_when_they_stop(self) -> None:
+        """The loader stands in for the app's own teardown (web/src/dom.rs) once the module is gone."""
+        rust = (REPO_ROOT / "web" / "src" / "dom.rs").read_text(encoding="utf-8")
+        names = dict(re.findall(r'const ([A-Z_]+): &str = "([^"]+)";', rust))
+        teardown = rust[rust.index("fn js_crash_teardown()") :]
+        listed = re.search(r"classes\.remove_\d\(([^)]*)\)", teardown)
+        self.assertIsNotNone(listed)
+        assert listed is not None
+        app = [names.get(word, word.strip('"')) for word in re.split(r",\s*", listed[1].strip())]
+        script = post_build.CRASH_OVERLAY_SCAFFOLD_JS
+        in_loader = re.search(r"field\.classList\.remove\(([^)]*)\)", script)
+        self.assertIsNotNone(in_loader)
+        assert in_loader is not None
+        loader = re.findall(r'"([^"]+)"', in_loader[1])
+        self.assertIn("mr-field-overlay", app)
+        self.assertEqual(sorted(app), sorted(loader))
 
     def test_crash_overlay_scaffold_enforces_allowlist_first_wins_unsaved_hint_and_focus(self) -> None:
         """Findings #4, #18, #21, A7-8, A7-9, N3/N4: execute CRASH_OVERLAY_SCAFFOLD_JS in Node."""
@@ -2606,7 +2630,7 @@ async function checkRegisterStop() {
   api.registerMediaElement({ pause() { detachedPaused += 1; } });
 
   byId("field").hidden = false;
-  byId("field").classList.add("mr-field-overlay", "mr-field-focused");
+  byId("field").classList.add("mr-field-overlay", "mr-field-focused", "mr-field-desktop");
   byId("field-line").disabled = false;
   byId("field-text").disabled = false;
   byId("field-secret").disabled = false;
@@ -2640,7 +2664,9 @@ async function checkRegisterStop() {
   assert.strictEqual(byId("field-text").blurred, true);
   assert.strictEqual(byId("field-text").disabled, true);
   assert.strictEqual(byId("field").hidden, true);
-  assert.strictEqual(byId("field").classList.contains("mr-field-overlay"), false);
+  for (const name of ["mr-field-overlay", "mr-field-focused", "mr-field-desktop"]) {
+    assert.strictEqual(byId("field").classList.contains(name), false, name);
+  }
   assert.strictEqual(byId("video-player").paused, true);
   assert.strictEqual(byId("video-overlay").hidden, true);
   assert.strictEqual(byId("splash").hidden, true);

@@ -314,7 +314,7 @@ async function evalInWorker(browserContextId, urlPrefix, expression) {
 const versionStates = new Map();
 const workerLog = [];
 // SMOKE_ONLY=<part[,part...]>: one or more comma-separated parts (plain, leftovers, old-logins, demo,
-// gif-browser, touch, keybar, viewport, field, kb, doctor, framed, scheme, session,
+// gif-browser, touch, keybar, viewport, field, kb, desktop-typing, doctor, framed, scheme, session,
 // leftovers-live, avatars, decode, playback, video-poster, send-memory, big-upload,
 // download-memory, picture-metadata, video, emoji-web, voice, links, files, push, worker,
 // olm-unwedge, crash-note, browser-crash-safety, session-end, wake, phone-live, new-chat,
@@ -4585,16 +4585,17 @@ if (part("viewport")) {
 // --- 2d. Invisible phone overlay field & mr.text_field=always (Task 129 / step 15) ---
 
 if (part("field")) {
-  // Desktop fine pointer hides #field by default; mr.text_field = "always" restores step 15's
-  // visible 52 px row + Send button (greyed while empty, enabled once typed).
+  // On a computer #field is invisible and takes no click by default; mr.text_field = "always"
+  // restores step 15's visible 52 px row + Send button (greyed while empty, enabled once typed).
   const desk = await Page.open("field-desk", demoUrl, 900, 600);
   await desk.waitText("Rooms");
   const deskDefault = await desk.fieldState();
   const deskSendBlock = await desk.sendBlockState();
-  ok("desktop fine pointer hides #field and phone Send block by default",
-    deskDefault.visible === false && deskDefault.height === 0 && deskSendBlock.visible === false &&
-    deskDefault.mountedCount === 0 && deskDefault.sec === null && deskDefault.passwordCount === 0,
-    `visible=${deskDefault.visible}, sendBlock=${deskSendBlock.visible}, mounted=${deskDefault.mountedCount}, pw=${deskDefault.passwordCount}`);
+  ok("desktop fine pointer: #field is an invisible overlay that takes no click, and there is no phone Send block",
+    deskDefault.overlay === true && deskDefault.pointerEvents === "none" && deskDefault.overlayFocused === false &&
+    deskSendBlock.visible === false && deskDefault.send?.visible === false &&
+    deskDefault.mountedCount === 1 && deskDefault.sec === null && deskDefault.passwordCount === 0,
+    `overlay=${deskDefault.overlay}, events=${deskDefault.pointerEvents}, sendBlock=${deskSendBlock.visible}, mounted=${deskDefault.mountedCount}, pw=${deskDefault.passwordCount}`);
 
   await desk.eval("localStorage.setItem('mr.text_field', 'always')");
   await desk.navigate(demoUrl);
@@ -5765,7 +5766,8 @@ if (part("field")) {
   await imePage.close();
 
   // (b) Hybrid pointer modality on desktop (coarse === false, mr.text_field = auto):
-  // synthetic touch pointerdown activates #field overlay, and mouse pointerdown hides it again.
+  // synthetic touch pointerdown makes #field a phone's overlay, and mouse pointerdown a
+  // computer's again, with the attributes of each.
   const hybrid = await Page.open("ime-hybrid", null, 1280, 800);
   await hybrid.navigate(demoUrl);
   await hybrid.waitText("3 Message", 5000);
@@ -5782,7 +5784,12 @@ if (part("field")) {
     return true;
   })()`);
   await sleep(100);
+  const hybridKind = () => hybrid.eval(`(() => {
+    const ta = document.getElementById('field-text');
+    return [document.getElementById('field').classList.contains('mr-field-desktop'),
+      ta?.getAttribute('spellcheck'), ta?.getAttribute('data-gramm'), ta?.getAttribute('tabindex')].join(); })()`);
   const hybridTouch = await hybrid.fieldState();
+  const hybridTouchKind = await hybridKind();
   await hybrid.eval(`(() => {
     const target = document.activeElement?.id === 'field-text'
       ? document.getElementById('field-text')
@@ -5793,11 +5800,14 @@ if (part("field")) {
   })()`);
   await sleep(100);
   const hybridMouse = await hybrid.fieldState();
-  ok("IME (b): hybrid pointerdown touch activates #field overlay on desktop and mouse hides it again",
-    hybridCoarse === false && hybridBefore.visible === false &&
-    hybridTouch.visible === true && hybridTouch.overlay === true && hybridTouch.activeId === "field-text" &&
-    hybridMouse.visible === false && hybridMouse.activeId !== "field-text",
-    `coarse=${hybridCoarse}, beforeVis=${hybridBefore.visible}, touch=${hybridTouch.visible}/${hybridTouch.overlay}/${hybridTouch.activeId}, mouse=${hybridMouse.visible}/${hybridMouse.activeId}`);
+  const hybridMouseKind = await hybridKind();
+  ok("IME (b): hybrid pointerdown touch makes #field a phone's overlay on desktop and mouse a computer's again",
+    hybridCoarse === false && hybridBefore.pointerEvents === "none" &&
+    hybridTouch.overlay === true && hybridTouch.pointerEvents === "auto" && hybridTouch.activeId === "field-text" &&
+    hybridTouchKind === "false,true,," &&
+    hybridMouse.overlay === true && hybridMouse.pointerEvents === "none" && hybridMouse.activeId === "field-text" &&
+    hybridMouseKind === "true,false,false,-1",
+    `coarse=${hybridCoarse}, before=${hybridBefore.pointerEvents}, touch=${hybridTouch.pointerEvents}/${hybridTouch.activeId}/${hybridTouchKind}, mouse=${hybridMouse.pointerEvents}/${hybridMouse.activeId}/${hybridMouseKind}`);
   await hybrid.close();
 
   // Task 268: iOS WebKit gives the focus to a text control whose selection is set inside a
@@ -6653,6 +6663,487 @@ if (part("kb")) {
     `reached=${ekToSend}, row=${JSON.stringify(ekSendRow.trim())}, reopened=${ekReopened.activeId || "-"}, alt=${JSON.stringify(ekSendAlt.ta?.value)}, four=${JSON.stringify(ekFour.ta?.value)}, notSent=${ekFourNotSent}, sent=${ekSent}, after=${JSON.stringify(ekAfterSend.ta?.value)}/${ekAfterSend.activeId}`);
   // The page had a browser context of its own and closes now: no later check reads "send".
   await ek.close();
+}
+
+// --- 2g. Typing on a computer: dead keys, input methods, and no difference without them ---
+
+if (part("desktop-typing")) {
+  const opened = new Set();
+  try {
+    // What the page's scripts are not told: the compositions of the field ("(" for a start, what
+    // came of it with ")"), and how often anything reads what the field for a secret holds.
+    const WATCH = `(() => {
+      window.__composed = [];
+      addEventListener("compositionstart", () => window.__composed.push("("), true);
+      addEventListener("compositionend", (e) => window.__composed.push(e.data + ")"), true);
+      const value = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
+      window.__valueOf = (e) => e instanceof HTMLInputElement ? value.get.call(e) : e?.value;
+      window.__secretReads = 0;
+      Object.defineProperty(HTMLInputElement.prototype, "value", { ...value, get() {
+        if (this.id === "field-secret") window.__secretReads++;
+        return value.get.call(this);
+      } });
+    })()`;
+    const openPage = async (name) => {
+      const page = await Page.open(name, null, 1280, 800);
+      opened.add(page);
+      await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: WATCH });
+      return page;
+    };
+    const closePage = async (page) => {
+      opened.delete(page);
+      await page.close();
+    };
+    // A computer's page, with the field (the default) or without it.
+    const openDesk = async (name, mode = null, agent = null) => {
+      const page = await openPage(name);
+      if (agent) await page.cmd("Emulation.setUserAgentOverride", { userAgent: agent, platform: "MacIntel" });
+      await page.navigate(pageUrl);
+      if (mode) await page.eval(`localStorage.setItem("mr.text_field", ${JSON.stringify(mode)}); true`);
+      await page.navigate(demoUrl);
+      await page.waitText("3 Message");
+      return page;
+    };
+    const frames = (page) =>
+      page.eval("new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(done, 20))))");
+    // The app draws a moment after a key, and later on a busy machine: waits for the screen that
+    // is meant to come, so that what is read then is not the one before.
+    const drawn = async (page, right, what) => {
+      await page.waitFor(right, what, 5000);
+      await frames(page);
+    };
+    const inBox = (right) => (text) => right.test(text.split("3 Message").at(-1) ?? "");
+    // A dead key as Chromium sends it, and what the system's input method makes of it.
+    const deadKey = (page, code = "Equal", modifiers = 0) => page.key("Dead", code, 229, modifiers);
+    const shown = (page, text) =>
+      page.cmd("Input.imeSetComposition", { text, selectionStart: text.length, selectionEnd: text.length });
+    const composed = (page, text) => page.cmd("Input.insertText", { text });
+    const accent = async (page, sign, letter) => {
+      await deadKey(page);
+      await shown(page, sign);
+      await composed(page, letter);
+    };
+    // What the field has, with its caret, and what has the focus.
+    const held = (page) => page.eval(`(() => {
+      const e = document.activeElement;
+      return { id: e?.id ?? "", value: window.__valueOf(e) ?? null, at: e?.selectionStart ?? -1, to: e?.selectionEnd ?? -1 };
+    })()`);
+    // Reads until it is right or the time is up; what was read last.
+    const settled = async (read, right, ms = 5000) => {
+      const end = Date.now() + ms;
+      let got = await read();
+      while (!right(got) && Date.now() < end) {
+        await sleep(50);
+        got = await read();
+      }
+      return got;
+    };
+    const heldOnce = (page, right) => settled(() => held(page), right);
+    // Shift in the middle of a composition, as a browser tells it that does not count it to that,
+    // and the app at work before the letter comes.
+    const shiftBetween = async (page) => {
+      await page.eval(`document.activeElement.dispatchEvent(new KeyboardEvent("keydown",
+        { key: "Shift", code: "ShiftLeft", keyCode: 16, which: 16, shiftKey: true, bubbles: true, cancelable: true })); true`);
+      for (const x of [300, 500, 700]) await page.cmd("Input.dispatchMouseEvent", { type: "mouseMoved", x, y: 200 });
+      await frames(page);
+    };
+    const compositions = (page) => page.eval("window.__composed.splice(0).join(' ')");
+    const boxText = async (page) => (await page.text()).split("3 Message").at(-1) ?? "";
+    const clearDraft = async (page) => {
+      await page.key("c", "KeyC", 67, 2);
+      await frames(page);
+    };
+
+    const desk = await openDesk("desk-typing");
+    const calm = await desk.fieldState();
+    const calmCursor = await desk.gridCursor();
+    ok("typing on a computer: the invisible field has the focus with the message box, lies over it, and takes no click",
+      calm.visible && calm.overlay && !calm.overlayFocused && calm.pointerEvents === "none" && calm.mountedCount === 1 &&
+      calm.activeId === "field-text" && calm.passwordCount === 0 && calmCursor?.count === 1 &&
+      calm.rect.width > 100 && calm.rect.height > 10,
+      `visible=${calm.visible}, events=${calm.pointerEvents}, active=${calm.activeId}, mounted=${calm.mountedCount}, cursor=${calmCursor?.count}, ${Math.round(calm.rect?.width)}x${Math.round(calm.rect?.height)}`);
+
+    // "café", with the accent shown while it waits for its letter, and Enter at once.
+    await desk.type("caf");
+    await deadKey(desk);
+    await shown(desk, "´");
+    await desk.waitText("caf´", 3000);
+    const waiting = await heldOnce(desk, (field) => field.value === "caf´");
+    await composed(desk, "é");
+    await desk.key("Enter", "Enter", 13);
+    const sentAccent = await desk.waitFor((t) => t.split("3 Message")[0].includes("café"), "café sent", 5000);
+    const afterAccent = await heldOnce(desk, (field) => field.value === "");
+    ok("typing on a computer: dead keys show the accent, make the letter, and an Enter right after sends it whole",
+      waiting.value === "caf´" && sentAccent && !(await desk.text()).includes("caf´") &&
+      afterAccent.id === "field-text" && afterAccent.value === "",
+      `waiting=${JSON.stringify(waiting.value)}, sent=${sentAccent}, after=${JSON.stringify(afterAccent.value)}/${afterAccent.id}`);
+
+    // An input method: the word changes while it is composed, and the Enter that takes a
+    // candidate is the input method's.
+    await desk.type("a ");
+    await shown(desk, "に");
+    await shown(desk, "にほ");
+    await shown(desk, "にほん");
+    await desk.cmd("Input.dispatchKeyEvent",
+      { type: "rawKeyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 229, nativeVirtualKeyCode: 229 });
+    await composed(desk, "日本");
+    const candidate = await heldOnce(desk, (field) => field.value === "a 日本");
+    await desk.type("!");
+    const exclaimed = await heldOnce(desk, (field) => field.value === "a 日本!");
+    await drawn(desk, inBox(/a 日\s*本\s*!/), "the composed word in the box");
+    const composedBox = await boxText(desk);
+    const sentByEnter = /[日本にほん]/.test((await desk.text()).split("3 Message")[0]);
+    ok("typing on a computer: an input method composes in the message box, and its Enter sends nothing",
+      candidate.value === "a 日本" && exclaimed.value === "a 日本!" &&
+      /a 日\s*本\s*!/.test(composedBox) && !sentByEnter,
+      `candidate=${JSON.stringify(candidate.value)}, then=${JSON.stringify(exclaimed.value)}, box=${JSON.stringify(composedBox.slice(0, 60))}, sent=${sentByEnter}`);
+    await clearDraft(desk);
+    const cleared = await heldOnce(desk, (field) => field.value === "");
+
+    // What the browser could do in a field of its own: nothing of it happens. (Cut in one go
+    // with the selection, before the app has taken that back; undo right after an accent, the one
+    // thing that the browser itself has typed there.)
+    await desk.type("draft");
+    await heldOnce(desk, (field) => field.value === "draft");
+    const chord = async (key, code, keyCode, ...commands) => {
+      const common = { key, code, windowsVirtualKeyCode: keyCode, nativeVirtualKeyCode: keyCode, modifiers: 4 };
+      await desk.cmd("Input.dispatchKeyEvent", { type: "rawKeyDown", commands, ...common });
+      await desk.cmd("Input.dispatchKeyEvent", { type: "keyUp", ...common });
+      await frames(desk);
+      return held(desk);
+    };
+    const chords = [
+      await chord("a", "KeyA", 65, "selectAll"),
+      await chord("x", "KeyX", 88, "selectAll", "cut"),
+      await chord("Backspace", "Backspace", 8, "deleteToBeginningOfLine"),
+      await chord("ArrowLeft", "ArrowLeft", 37, "moveToBeginningOfLine"),
+    ];
+    await accent(desk, "´", "é");
+    const kept = await heldOnce(desk, (field) => field.value === "drafté");
+    const undone = await chord("z", "KeyZ", 90, "undo");
+    await drawn(desk, inBox(/drafté/), "the accent after the draft");
+    ok("typing on a computer: the browser's own select all, cut, undo and delete do nothing in the field, and an accent after them goes to the caret",
+      cleared.value === "" && chords.every((c) => c.value === "draft" && c.at === 5 && c.to === 5) &&
+      kept.value === "drafté" && undone.value === "drafté" && (await boxText(desk)).includes("drafté"),
+      `cleared=${JSON.stringify(cleared.value)}, chords=${chords.map((c) => `${c.value}@${c.at}-${c.to}`)}, then=${JSON.stringify(kept.value)}, undo=${JSON.stringify(undone.value)}`);
+
+    // Clicks, the emoji picker and a popup: the field has the focus again, and only one control
+    // is in the page.
+    const g = await desk.geometry();
+    await desk.click(g.term.left + g.columns * 0.6 * g.cellW, g.term.top + g.rows * 0.4 * g.cellH);
+    const inMessages = await settled(() => desk.fieldState(), (field) => field.mountedCount === 0);
+    const title = await desk.find("3 Message");
+    await desk.click(title[0], title[1] + g.cellH);
+    const clickedBack = await heldOnce(desk, (field) => field.id === "field-text");
+    await desk.eval("document.activeElement.blur(); true");
+    // The page's own focus got lost, and nothing changes in the app: the click brings it back.
+    await desk.click(title[0], title[1] + g.cellH);
+    const clickedAgain = await heldOnce(desk, (field) => field.id === "field-text");
+    await desk.key("e", "KeyE", 69, 1);
+    const inEmoji = await heldOnce(desk, (field) => field.id === "emoji-search");
+    await desk.key("Escape", "Escape", 27);
+    const afterEmoji = await heldOnce(desk, (field) => field.id === "field-text");
+    await desk.key("p", "KeyP", 80, 2);
+    await desk.waitText("Command palette", 5000);
+    await heldOnce(desk, (field) => field.id === "field-line");
+    await accent(desk, "¨", "ü");
+    const inPalette = await settled(() => desk.fieldState(), (field) => field.line?.value === "ü");
+    await desk.key("Escape", "Escape", 27);
+    await desk.waitGone("Command palette", 5000);
+    const afterPalette = await heldOnce(desk, (field) => field.id === "field-text" && field.value === "drafté");
+    // The app has taken a dead key (Alt with it), the browser begins its accent all the same and
+    // never says that it is over. After a click elsewhere and back the field is as new: an emoji
+    // of the system's comes in without a key.
+    await deadKey(desk, "Equal", 1);
+    await desk.eval(`document.activeElement.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true })); true`);
+    await desk.click(g.term.left + g.columns * 0.6 * g.cellW, g.term.top + g.rows * 0.4 * g.cellH);
+    await heldOnce(desk, (field) => field.id === "");
+    await desk.click(title[0], title[1] + g.cellH);
+    await heldOnce(desk, (field) => field.id === "field-text");
+    await composed(desk, "😀");
+    const inserted = await heldOnce(desk, (field) => field.value?.includes("😀"));
+    ok("typing on a computer: after an accent that nobody wanted and that never ended, an emoji of the system's still comes in",
+      inserted.value?.replace("😀", "") === "drafté", `box=${JSON.stringify(inserted.value)}`);
+    ok("typing on a computer: the field follows the app through clicks, the emoji picker and the palette",
+      inMessages.activeId === "" && inMessages.mountedCount === 0 && clickedBack.id === "field-text" &&
+      clickedAgain.id === "field-text" && inEmoji.id === "emoji-search" && afterEmoji.id === "field-text" &&
+      inPalette.activeId === "field-line" && inPalette.mountedCount === 1 && inPalette.line?.value === "ü" &&
+      afterPalette.id === "field-text" && afterPalette.value === "drafté",
+      `messages=${inMessages.activeId || "-"}/${inMessages.mountedCount}, back=${clickedBack.id}, again=${clickedAgain.id}, emoji=${inEmoji.id}, closed=${afterEmoji.id}, palette=${inPalette.activeId}/${JSON.stringify(inPalette.line?.value)}, then=${afterPalette.id}/${JSON.stringify(afterPalette.value)}`);
+    await clearDraft(desk);
+
+    // A long draft: the field has the part around the caret, and nothing is lost of the rest.
+    const pasteInto = (page, text) => page.eval(`(() => {
+      const data = new DataTransfer();
+      data.setData("text/plain", ${JSON.stringify(text)});
+      const event = new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true });
+      (document.activeElement ?? document.body).dispatchEvent(event);
+      return event.defaultPrevented; })()`);
+    const lines = Array.from({ length: 400 }, (_, i) => `Zeile ${i}: Grüße aus Köln, viele Wörter.`);
+    const long = lines.join("\n");
+    await heldOnce(desk, (field) => field.value === "");
+    const pasteTaken = await pasteInto(desk, long);
+    await heldOnce(desk, (field) => field.value?.endsWith("Wörter."));
+    for (let i = 0; i < 30; i++) await desk.key("ArrowUp", "ArrowUp", 38);
+    await desk.key("Home", "Home", 36);
+    await heldOnce(desk, (field) => field.value?.startsWith("Zeile 369:", field.at));
+    await compositions(desk);
+    await deadKey(desk);
+    await shown(desk, "`");
+    await heldOnce(desk, (field) => field.value?.[field.at - 1] === "`");
+    await shiftBetween(desk);
+    await shown(desk, "À");
+    await composed(desk, "À");
+    const partly = await heldOnce(desk, (field) => field.value?.[field.at - 1] === "À");
+    const partlyMade = await compositions(desk);
+    await drawn(desk, inBox(/ÀZeile 369: Grüße/), "the accent in the long draft");
+    const longScreen = await boxText(desk);
+    await desk.key("Enter", "Enter", 13);
+    const longSent = await desk.waitFor((t) => t.split("3 Message")[0].includes("Zeile 399"), "the long draft sent", 8000);
+    const afterLong = await heldOnce(desk, (field) => field.value === "");
+    // The whole text that was sent: the message, copied.
+    await desk.eval(`Object.defineProperty(navigator, "clipboard", { configurable: true,
+      value: { writeText: (text) => { window.__copied = text; return Promise.resolve(); } } }); true`);
+    const sentAt = await desk.find("Zeile 398");
+    if (sentAt) await desk.click(sentAt[0], sentAt[1]);
+    await settled(() => held(desk), (field) => field.id === "");
+    await desk.key("c", "KeyC", 67, 0, "c");
+    const copied = await settled(() => desk.eval("window.__copied ?? ''"), (text) => text !== "");
+    const meant = lines.map((line, i) => (i === 369 ? `À${line}` : line)).join("\n");
+    let same = 0;
+    while (same < meant.length && copied[same] === meant[same]) same++;
+    ok("typing on a computer: in a long draft the field holds the part around the caret, an accent goes to its place, also with a Shift before its letter, and nothing of the rest is lost",
+      pasteTaken && partly.value.length < 3000 && partly.value.startsWith("ÀZeile 369:", partly.at - 1) && partlyMade === "( À)" &&
+      /ÀZeile 369: Grüße/.test(longScreen) && longSent && afterLong.value === "" && copied === meant,
+      `pasted=${pasteTaken}, held=${partly.value.length} of ${long.length}, at=${JSON.stringify(partly.value.slice(partly.at - 1, partly.at + 10))}, composed=${JSON.stringify(partlyMade)}, sent=${longSent}, left=${afterLong.value?.length}, copied=${copied.length} of ${meant.length}, the same up to ${same}`);
+    await closePage(desk);
+
+    // A password: accents too, and nothing of it is ever in the page.
+    {
+      const login = await openPage("desk-login");
+      await login.navigate(pageUrl);
+      await login.waitText("Log in to Matrix", 20000);
+      const label = await login.find("Password");
+      const cell = (await login.geometry()).cellW;
+      await login.click(label[0] + 14 * cell, label[1]);
+      await heldOnce(login, (field) => field.id === "field-secret");
+      // How many characters the app shows as dots.
+      const dots = async () => ((await login.text()).split("\n").find((row) => row.includes("Password")) ?? "").split("•").length - 1;
+      const dotsOnce = async (count) => {
+        for (let i = 0; i < 100 && (await dots()) !== count; i++) await sleep(50);
+        await frames(login);
+        return dots();
+      };
+      const empty = [await held(login)];
+      await login.type("se");
+      await dotsOnce(2);
+      await compositions(login);
+      await deadKey(login);
+      await shown(login, "´");
+      await shiftBetween(login);
+      const accentWaits = await dotsOnce(2);
+      await shown(login, "É");
+      await composed(login, "É");
+      await login.type("2");
+      const typed = await dotsOnce(4);
+      empty.push(await held(login));
+      const made = await compositions(login);
+      // What a password manager does: the browser fills the field, and says so.
+      await login.eval(`(() => {
+        const field = document.activeElement;
+        field.value = "savedpassword";
+        field.dispatchEvent(new InputEvent("input", { inputType: "insertReplacementText", data: "savedpassword", bubbles: true }));
+        field.value = "savedpassword";
+        field.dispatchEvent(new Event("input", { bubbles: true }));
+        return true; })()`);
+      const filled = await dotsOnce(4);
+      empty.push(await held(login));
+      await shown(login, "に");
+      await composed(login, "日本");
+      await login.key("Backspace", "Backspace", 8);
+      const composedDots = await dotsOnce(5);
+      empty.push(await held(login));
+      // It is one input, and says to the browser and to password managers what it is not.
+      const kind = await login.eval(`(() => { const e = document.activeElement;
+        const marks = ["autocomplete", "data-1p-ignore", "data-lpignore", "data-bwignore", "data-form-type"];
+        return [e.type, ...marks.map((name) => String(e.getAttribute(name))),
+          document.querySelectorAll("#field input, #field textarea").length].join(); })()`);
+      const reads = await login.eval("window.__secretReads");
+      ok("typing on a computer: a password takes accents, also with a Shift before the letter, the field for it is always empty and never read, and what the browser fills in is dropped",
+        empty.every((field) => field.id === "field-secret" && field.value === "") && accentWaits === 2 && typed === 4 &&
+        made === "( É)" && filled === 4 && composedDots === 5 && kind === "password,off,,true,true,other,1" && reads === 0,
+        `field=${empty.map((field) => `${field.id}/${field.value?.length}`)}, dots=${[accentWaits, typed, filled, composedDots]}, composed=${JSON.stringify(made)}, kind=${kind}, reads=${reads}`);
+
+      // An accent waits for its letter in the name when the app goes to the password, as when a
+      // window opens by itself: the browser ends it in the field that is left, and it stays there.
+      const user = await login.find("Username");
+      await login.click(user[0] + 14 * cell, user[1]);
+      await heldOnce(login, (field) => field.id === "field-line");
+      await login.type("ann");
+      await deadKey(login);
+      await shown(login, "´");
+      await login.waitText("ann´", 5000);
+      await compositions(login);
+      await login.eval(`document.activeElement.dispatchEvent(new KeyboardEvent("keydown",
+        { key: "Tab", code: "Tab", keyCode: 9, which: 9, bubbles: true, cancelable: true })); true`);
+      const inPassword = await heldOnce(login, (field) => field.id === "field-secret");
+      const endedThere = await compositions(login);
+      await login.type("3");
+      const dotsAfter = await dotsOnce(6);
+      const nameKept = await login.waitText("ann´", 5000);
+      ok("typing on a computer: an accent that waits in one field when the app goes to the password stays out of that",
+        inPassword.id === "field-secret" && inPassword.value === "" && endedThere === "´)" && dotsAfter === 6 && nameKept,
+        `then=${inPassword.id || "-"}/${inPassword.value?.length}, ended=${JSON.stringify(endedThere)}, dots=${dotsAfter}, name kept=${nameKept}`);
+      await closePage(login);
+    }
+
+    // Who types no accent notices nothing: the same keys, clicks and pastes with the field and
+    // without it (mr.text_field=never) give the same screen, the same text and the same caret.
+    {
+      const pages = [await openDesk("desk-never", "never"), await openDesk("desk-auto")];
+      let seed = 20261225;
+      const below = (n) => {
+        seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5;
+        return (seed >>> 0) % n;
+      };
+      const named = [["Backspace", 8], ["ArrowLeft", 37], ["ArrowRight", 39], ["ArrowUp", 38], ["ArrowDown", 40],
+        ["Home", 36], ["End", 35], ["Delete", 46], ["Escape", 27], ["Tab", 9], ["Enter", 13], ["PageUp", 33]];
+      const geo = await pages[0].geometry();
+      let wrong = null;
+      let steps = 0;
+      let typedInto = 0;
+      // The clock in the status line may go on between the two.
+      const screen = async (page) => (await page.text()).replace(/\b\d\d:\d\d\b/g, "--:--");
+      for (; steps < 220 && !wrong; steps++) {
+        const kind = below(20);
+        let what;
+        let act;
+        if (kind < 10) {
+          const ch = "abcdefghijklmnopqrstuvwxyz  .:/@"[below(32)];
+          what = JSON.stringify(ch);
+          act = (page) => page.type(ch);
+        } else if (kind < 14) {
+          const [key, code] = named[below(named.length)];
+          const modifiers = below(6) === 0 ? 2 : below(6) === 0 ? 8 : 0;
+          what = `${key}/${modifiers}`;
+          act = (page) => page.key(key, key, code, modifiers, key === "Enter" && !modifiers ? "\r" : "");
+        } else if (kind < 16) {
+          // Not those that load the page anew, close it or open one.
+          const ch = "abcdefghijkmopsuxyz"[below(19)];
+          what = `ctrl-${ch}`;
+          act = (page) => page.key(ch, `Key${ch.toUpperCase()}`, ch.toUpperCase().charCodeAt(0), 2);
+        } else if (kind < 17) {
+          const text = ["Grüße", "zwei\nZeilen", "https://example.org/a "][below(3)];
+          what = `paste ${JSON.stringify(text)}`;
+          act = (page) => pasteInto(page, text);
+        } else {
+          const [column, row] = [below(geo.columns), below(geo.rows)];
+          what = `click ${column},${row}`;
+          act = (page) => page.click(geo.term.left + (column + 0.5) * geo.cellW, geo.term.top + (row + 0.5) * geo.cellH);
+        }
+        for (const page of pages) await act(page);
+        for (const page of pages) await frames(page);
+        let a = "";
+        let b = "";
+        let [ca, cb] = [null, null];
+        for (let look = 0; look < 40; look++) {
+          [a, b] = [await screen(pages[0]), await screen(pages[1])];
+          [ca, cb] = [await pages[0].gridCursor(), await pages[1].gridCursor()];
+          if (a === b && ca?.x === cb?.x && ca?.y === cb?.y) break;
+          await sleep(100);
+        }
+        if (a !== b || ca?.x !== cb?.x || ca?.y !== cb?.y) {
+          const rows = a.split("\n").map((row, i) => [row, b.split("\n")[i]]).filter(([x, y]) => x !== y).slice(0, 3);
+          wrong = `step ${steps} (${what}): cursor ${ca?.x},${ca?.y} and ${cb?.x},${cb?.y}, rows ${JSON.stringify(rows)}`;
+        }
+        const field = await held(pages[1]);
+        if (field.id.startsWith("field-") && field.value) typedInto++;
+      }
+      const never = await pages[0].fieldState();
+      ok("typing on a computer: keys, clicks and pastes do the same with the field as without it (mr.text_field=never)",
+        !wrong && !never.visible && never.mountedCount === 0 && typedInto > 60,
+        wrong ?? `${steps} steps, ${typedInto} with text in the field, never: ${never.visible ? "shown" : "no field"}`);
+      for (const page of pages) await closePage(page);
+    }
+
+    // On a Mac Option with E, U, I or N begins an accent where text is typed, and is the shortcut
+    // it was in the room list and where the user has bound the key.
+    {
+      const MAC = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36";
+      const mac = await openDesk("desk-mac", null, MAC);
+      const option = (code) => deadKey(mac, code, 1);
+      await option("KeyN");
+      await shown(mac, "˜");
+      await composed(mac, "ñ");
+      const typed = await heldOnce(mac, (field) => field.value === "ñ");
+      // The room list: not in the field until something is typed into its filter.
+      await clearDraft(mac);
+      const rooms = await mac.find("1 Rooms") ?? await mac.find("Rooms");
+      await mac.click(rooms[0], rooms[1]);
+      const inRooms = await heldOnce(mac, (field) => field.id === "");
+      await option("KeyE");
+      const pickerOpen = await mac.eval(`new Promise((done) => { const t0 = Date.now(); const look = () =>
+        !document.getElementById("emoji-overlay").hidden ? done(true) : Date.now() - t0 > 3000 ? done(false) : setTimeout(look, 30); look(); })`);
+      // The picker is for the message box and goes back there.
+      await mac.key("Escape", "Escape", 27);
+      await heldOnce(mac, (field) => field.id === "field-text");
+      await mac.click(rooms[0], rooms[1]);
+      await heldOnce(mac, (field) => field.id === "");
+      await mac.type("d");
+      const filtering = await heldOnce(mac, (field) => field.id === "field-line" && field.value === "d");
+      await mac.key("Backspace", "Backspace", 8);
+      const emptied = await heldOnce(mac, (field) => field.id === "");
+      ok("typing on a Mac: Option-N begins an accent in the message box, and Option-E is the emoji picker's key in the room list while its filter has no text",
+        typed.value === "ñ" && inRooms.id === "" && pickerOpen && filtering.id === "field-line" && filtering.value === "d" &&
+        emptied.id === "",
+        `box=${JSON.stringify(typed.value)}, rooms=${inRooms.id || "-"}, picker=${pickerOpen}, filter=${filtering.id || "-"}/${JSON.stringify(filtering.value)}, emptied=${emptied.id || "-"}`);
+
+      // Bound by the user to something else in the key editor, Option-E is that in the message
+      // box too, and what the system composes from it comes nowhere.
+      await mac.key("Escape", "Escape", 27);
+      const box = await mac.find("3 Message");
+      await mac.click(box[0], box[1]);
+      await heldOnce(mac, (field) => field.id === "field-text");
+      await clearDraft(mac);
+      await heldOnce(mac, (field) => field.value === "");
+      await mac.key("p", "KeyP", 80, 2);
+      await mac.waitText("Command palette", 5000);
+      await mac.type("key bindings");
+      await heldOnce(mac, (field) => field.value === "key bindings");
+      await frames(mac);
+      await mac.key("Enter", "Enter", 13);
+      const editorOpen = await mac.waitText("Enter rebind", 5000);
+      // The first row, which is chosen when the editor opens, is "Next pane".
+      await mac.key("Enter", "Enter", 13);
+      const asksKey = await mac.waitText("Press new key", 5000);
+      await option("KeyE");
+      await drawn(mac, (t) => t.includes("Enter replace") || t.includes("Bound Alt-E"), "the answer to the new key");
+      if ((await mac.text()).includes("Enter replace")) await mac.key("Enter", "Enter", 13);
+      const boundIt = await mac.waitText("Bound Alt-E to Next pane", 3000);
+      await mac.key("Escape", "Escape", 27);
+      await mac.waitGone("Key bindings", 5000);
+      await mac.click(box[0], box[1]);
+      await mac.type("caf");
+      await heldOnce(mac, (field) => field.value === "caf");
+      await option("KeyE");
+      // The key has gone to the next pane, and the field with it: where nothing has the focus the
+      // browser may refuse to compose.
+      await shown(mac, "´").catch(() => {});
+      await composed(mac, "é").catch(() => {});
+      const nextPane = await heldOnce(mac, (field) => field.id === "");
+      await drawn(mac, inBox(/caf/), "the letters before the bound key");
+      const boundScreen = await boxText(mac);
+      await mac.click(box[0], box[1]);
+      const boundBox = await heldOnce(mac, (field) => field.id === "field-text");
+      ok("typing on a Mac: Option-E that the user has bound does that in the message box too, and types nothing",
+        editorOpen && asksKey && boundIt && nextPane.id === "" && boundScreen.includes("caf") && !boundScreen.includes("café") &&
+        boundBox.id === "field-text" && boundBox.value === "caf",
+        `editor=${editorOpen}/${asksKey}/${boundIt}, then=${nextPane.id || "no field"}, box=${JSON.stringify(boundBox.value)}/${boundBox.id}`);
+      await closePage(mac);
+    }
+  } finally {
+    for (const page of opened) await page.close().catch(() => {});
+  }
 }
 
 // --- 2f. The doctor's caches (docs/WEB-PHASE-3.md, B4) ---------------------------------
@@ -25452,8 +25943,15 @@ if (sessionUrl && part("phone-live")) {
     // Encryption (R8 #2): warning stays whole at upright 390x844 and short 390x240.
     let encOk = false;
     let encDiag = {};
+    const joinBefore = await findCenter(aPage, "  Who can join");
     if (await tapText(aPage, "  Encryption")) {
       const encOpen = await aPage.waitText("Turn encryption ON", 6000);
+      // An update comes under it that moves no row, and the phone is turned: a tap on a row
+      // counts at once after that, though the rows are on other lines than before.
+      await cs("PUT",
+        `/_matrix/client/v3/rooms/${encodeURIComponent(alphaId)}/state/m.room.history_visibility/`,
+        aTmp.access_token, { history_visibility: "joined" });
+      await sleep(2000);
       const flatOf = (t) => t.replace(/[│╭╮╰╯─]/g, " ").replace(/\s+/g, " ");
       const encUpFlat = flatOf(await aPage.text());
       const upWhole = encUpFlat.includes("Turning on encryption cannot be undone.");
@@ -25470,11 +25968,25 @@ if (sessionUrl && part("phone-live")) {
 
     // Who can join (short sideways 844x260): open from Room settings, rotate, verify selected choice stays visible.
     let joinRuleOk = false;
-    if (await tapText(aPage, "  Who can join")) {
-      const openedJoin = await aPage.waitText("▸ ", 6000);
+    // How far the row has moved, and whether the tap was refused. The list below has a `▸` of
+    // its own, so the choice is looked for with its name.
+    let joinDiag = {};
+    const chosen = "▸ Invite only";
+    const updated = (await aPage.text()).includes("From join");
+    const joinAt = await tapText(aPage, "  Who can join");
+    if (joinAt) {
+      let refused = false;
+      const openedJoin = await aPage.waitFor((t) => {
+        refused ||= t.includes("The list just changed");
+        return t.includes(chosen);
+      }, "the choices of who can join", 6000);
+      const upright = await aPage.text();
       await setPhoneMetrics(aPage, 844, 260);
       await sleep(200);
-      joinRuleOk = openedJoin && await aPage.waitText("▸ ", 6000);
+      joinRuleOk = updated && openedJoin && await aPage.waitText(chosen, 6000);
+      if (!joinRuleOk) info(`[phone-a] upright, then on its side:\n${upright}\n${await aPage.text()}`);
+      const movedPx = joinBefore && Math.round(joinAt[1] - joinBefore[1]);
+      joinDiag = { updated, openedJoin, movedPx, refused };
       await aPage.key("Escape", "Escape", 27);
       await sleep(120);
     }
@@ -25483,7 +25995,7 @@ if (sessionUrl && part("phone-live")) {
     await setPhoneMetrics(aPage, 390, 844);
     ok("phone-live R8: Addresses Delete stays fixed with whole confirm & top buttons, Encryption warning stays whole, Who can join keeps selected choice at 844x260",
       infoOpened && hasSettingsToggle && addrOk && encOk && joinRuleOk,
-      JSON.stringify({ infoOpened, hasSettingsToggle, addrDiag, encDiag, joinRuleOk }));
+      JSON.stringify({ infoOpened, hasSettingsToggle, addrDiag, encDiag, joinRuleOk, joinDiag }));
 
     // --- 8. R7 + F14 + R2 (verify): First-contact verification with phone as receiver ---
     info("phone-live: step 8 (R7/F14/R2 verify)");

@@ -1716,33 +1716,51 @@ mod tests {
             MatrixEvent, MatrixHandle, ReauthKind, ReauthTarget, RoomCategory, RoomSummary,
         };
 
-        let make_drafts = || {
-            vec![
-                crate::app::drafts::PendingDraft {
-                    room_id: "!a:x".to_owned(),
-                    thread: None,
-                    text: "draft one".to_owned(),
-                    below_stored: false,
-                },
-                crate::app::drafts::PendingDraft {
-                    room_id: "!b:x".to_owned(),
-                    thread: None,
-                    text: "draft two".to_owned(),
-                    below_stored: false,
-                },
-            ]
+        let room = |id: &str| RoomSummary {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            category: RoomCategory::Room,
+            notifications: 0,
+            preview: None,
+            server_notifications: 0,
+            mention: false,
+            mentions: 0,
+            unread: false,
+            marked_unread: false,
+            avatar: None,
+            alias: None,
+            direct: false,
+            muted: false,
+            encrypted: true,
+            call_participants: 0,
+            lineage: Default::default(),
+        };
+        // Two rooms were written in while there was no worker; the next one is starting.
+        let written_offline = || {
+            let (handle, _commands) = MatrixHandle::for_test();
+            let mut app = App::new_in_scheme(
+                &Config::default(),
+                Box::new(crate::storage::MemStorage::default()),
+                Box::new(crate::probes::TestProbes::default()),
+                Some(handle),
+                crate::theme::ColorScheme::Dark,
+            );
+            app.on_matrix(MatrixEvent::LoggedIn {
+                user_id: "@alice:x".to_owned(),
+            });
+            app.on_matrix(MatrixEvent::Rooms(vec![room("!a:x"), room("!b:x")]));
+            app.on_worker_crashed(true);
+            app.composer.set_text("draft one");
+            app.show_room(1);
+            app.composer.set_text("draft two");
+            app.save_draft();
+            let (next, _commands) = MatrixHandle::for_test();
+            app.attach_worker(next);
+            app
         };
 
-        // 1. Restore drafts -> NeedReauth -> quit -> both drafts are still returned for quit write.
-        let (h1, _c1) = MatrixHandle::for_test();
-        let mut app1 = App::new_in_scheme(
-            &Config::default(),
-            Box::new(crate::storage::MemStorage::default()),
-            Box::new(crate::probes::TestProbes::default()),
-            Some(h1),
-            crate::theme::ColorScheme::Dark,
-        );
-        app1.restore_pending_drafts("@alice:x", make_drafts());
+        // 1. Written offline -> NeedReauth -> quit -> both drafts are returned for quit write.
+        let mut app1 = written_offline();
         app1.on_matrix(MatrixEvent::NeedReauth {
             target: ReauthTarget {
                 homeserver: "https://example.org".into(),
@@ -1759,17 +1777,8 @@ mod tests {
         assert_eq!(persisted.owner, "@alice:x");
         assert_eq!(persisted.drafts.len(), 2);
 
-        // 2. Restore drafts -> quit before LoggedIn -> both drafts are returned for quit write.
-        let (h2, _c2) = MatrixHandle::for_test();
-        let mut app2 = App::new_in_scheme(
-            &Config::default(),
-            Box::new(crate::storage::MemStorage::default()),
-            Box::new(crate::probes::TestProbes::default()),
-            Some(h2),
-            crate::theme::ColorScheme::Dark,
-        );
-        app2.restore_pending_drafts("@alice:x", make_drafts());
-        let early = app2
+        // 2. Written offline -> quit before LoggedIn -> both drafts are returned for quit write.
+        let early = written_offline()
             .take_unsaved_drafts_for_quit()
             .expect("quit before LoggedIn must preserve pending drafts");
         assert_eq!(early.owner, "@alice:x");
@@ -3159,7 +3168,7 @@ mod tests {
 
     /// A `pending-drafts.json` load arriving when the worker is not live (e.g. `LoggedIn`
     /// and `WorkerCrashed` in the same batch) merges nothing; after an offline edit and
-    /// respawn `LoggedIn`, only the newer text is kept and the file is never applied twice.
+    /// respawn `LoggedIn`, both texts are kept and the file is never applied twice.
     #[test]
     fn pending_drafts_file_never_merges_while_down_or_twice_in_one_run() {
         use crate::config::Config;
@@ -3216,15 +3225,16 @@ mod tests {
         app.composer.set_text("newer offline edit");
         app.save_draft();
 
-        // Respawn + LoggedIn flushes the newer edit once, then applies the disk file
-        // without overwriting newer offline edits, and never applies the file a second time.
+        // Respawn + LoggedIn flushes the newer edit, then puts the disk file's text above it,
+        // and never applies the file a second time.
         let (h2, mut c2) = MatrixHandle::for_test();
         app.attach_worker(h2);
         app.on_matrix(MatrixEvent::LoggedIn {
             user_id: "@alice:x".to_owned(),
         });
         assert!(app.restore_and_flush_pending_drafts("@alice:x", on_disk.clone()));
-        assert_eq!(app.composer.text(), "newer offline edit");
+        let both = "old disk draft\n\nnewer offline edit";
+        assert_eq!(app.composer.text(), both);
         let mut saves = Vec::new();
         while let Ok(cmd) = c2.try_recv() {
             if let MatrixCmd::SaveDraft { room_id, text, .. } = cmd {
@@ -3233,8 +3243,11 @@ mod tests {
         }
         assert_eq!(
             saves,
-            vec![("!b:x".to_owned(), "newer offline edit".to_owned())],
-            "only the newer draft must be sent; stale disk draft must not overwrite it"
+            vec![
+                ("!b:x".to_owned(), "newer offline edit".to_owned()),
+                ("!b:x".to_owned(), both.to_owned())
+            ],
+            "neither draft may be lost on the way to the store"
         );
         // A second LoggedIn (e.g. if unlink failed) must not schedule or merge the file again.
         app.on_matrix(MatrixEvent::LoggedIn {
@@ -3242,11 +3255,11 @@ mod tests {
         });
         assert!(app.take_pending_drafts_load_user().is_none());
         assert!(!app.restore_and_flush_pending_drafts("@alice:x", on_disk));
-        assert_eq!(app.composer.text(), "newer offline edit");
+        assert_eq!(app.composer.text(), both);
     }
 
     /// A drafts file read while the worker is down is not merged yet, but it is kept: a
-    /// quit before the merge writes its drafts back below this run's offline edits.
+    /// quit before the merge writes its drafts back above this run's offline edits.
     #[test]
     fn a_drafts_file_read_while_down_is_written_back_with_offline_edits_at_quit() {
         use crate::config::Config;
@@ -3316,8 +3329,11 @@ mod tests {
         texts.sort();
         assert_eq!(
             texts,
-            vec![("!a:x", "text for A"), ("!b:x", "text for B")],
-            "the file's B stays, and A is this run's newer edit"
+            vec![
+                ("!a:x", "older text for A\n\ntext for A"),
+                ("!b:x", "text for B")
+            ],
+            "the file's B stays, and its A above this run's edit"
         );
     }
 
@@ -3390,7 +3406,7 @@ mod tests {
         assert!(c1.try_recv().is_err());
     }
 
-    /// What the user typed over the store's draft still wins over the file's text.
+    /// What the user typed over the store's draft stays, below the file's text.
     #[test]
     fn drafts_file_text_never_replaces_text_the_user_typed_in_the_open_composer() {
         use crate::config::Config;
@@ -3440,7 +3456,10 @@ mod tests {
             below_stored: false,
         }];
         app.restore_and_flush_pending_drafts("@alice:x", file);
-        assert_eq!(app.composer.text(), "See you soon");
+        assert_eq!(
+            app.composer.text(),
+            "an older text from the file\n\nSee you soon"
+        );
     }
 
     /// Older session `SaveDraft`s (> 10 s before crash) are kept in memory for reconnect

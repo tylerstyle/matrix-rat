@@ -72,7 +72,7 @@ use std::io::Cursor;
 use std::path::Path;
 use std::time::Duration;
 
-use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
+use image::{ImageDecoder, ImageReader, Limits};
 
 pub use crate::files::Source;
 use crate::files::{BrowserThumbnail, LARGE_FILE, VideoMeta};
@@ -170,9 +170,26 @@ fn display_name(path: &Path) -> String {
     }
 }
 
+/// A file's name where the user is told why it was refused: a long one is cut, so that on a
+/// phone the reason after it is seen as well (two lines of 41 columns).
+pub(crate) fn told_name(name: &str) -> String {
+    truncate(name, 30)
+}
+
+/// [`told_name`] of `source`.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn told_name_of(source: &Source) -> String {
+    told_name(&match source {
+        Source::Path(path) => display_name(path),
+        Source::Bytes { name, .. } => bytes_name(name),
+        Source::Picked(file) => bytes_name(file.name()),
+    })
+}
+
 #[cfg(any(not(target_family = "wasm"), test))]
 fn unreadable(name: &str, err: &std::io::Error) -> String {
     use std::io::ErrorKind::{NotFound, PermissionDenied};
+    let name = told_name(name);
     #[expect(clippy::wildcard_enum_match_arm, reason = "foreign std::io::ErrorKind")]
     match err.kind() {
         NotFound => format!("{name} does not exist"),
@@ -212,6 +229,7 @@ pub fn too_large_to_send(name: &str, size: u64) -> Option<String> {
 
 /// Why a file of `size` bytes is refused, if it is. `limit` is the server's, if known.
 pub fn too_large(name: &str, size: u64, limit: Option<u64>) -> Option<String> {
+    let name = told_name(name);
     match limit {
         Some(limit) if size > limit => Some(format!(
             "{name} is too large: {}, the server takes up to {}",
@@ -287,8 +305,25 @@ fn shell_words(text: &str) -> Option<Vec<String>> {
 
 // ----- the /upload command -----------------------------------------------------------
 
-/// The argument of `/upload` (or `/file`) if `input` is that command.
+/// Whether something is written below `text`'s first paragraph. A command with a text below
+/// it is more than a command: what waits in a conversation when a message for it comes along
+/// from elsewhere is above that. The text is a draft like any other, to be kept and stored.
+pub fn has_text_below(text: &str) -> bool {
+    text.trim().contains("\n\n")
+}
+
+/// Whether `text` is an `/upload` command with a text below it: that is not run, as it cannot
+/// be told whether the text is the file's caption.
+pub fn is_command_with_text_below(text: &str) -> bool {
+    let first = text.trim().split("\n\n").next();
+    has_text_below(text) && first.and_then(command_argument).is_some()
+}
+
+/// The argument of `/upload` (or `/file`) if `input` is that command, and nothing else.
 pub fn command_argument(input: &str) -> Option<&str> {
+    if has_text_below(input) {
+        return None;
+    }
     let rest = input.trim_start().strip_prefix('/')?;
     let rest = ["upload", "file"]
         .iter()
@@ -980,8 +1015,10 @@ fn picture(bytes: &[u8], format: image::ImageFormat, small: bool) -> Option<Pict
     if decoder.total_bytes().max(as_rgba) > MAX_DECODE_ALLOC {
         return Some(picture);
     }
-    let Ok(mut image) = DynamicImage::from_decoder(decoder) else {
-        // Damaged somewhere past its header: still the user's file to send.
+    let decoded = crate::images::decode_pixels(decoder, bytes, Some(format), MAX_DECODE_ALLOC);
+    let Ok(mut image) = decoded else {
+        // Damaged somewhere past its header, or too much to decode: still the user's file
+        // to send.
         return Some(picture);
     };
     image.apply_orientation(orientation);
@@ -1442,6 +1479,9 @@ pub(crate) mod tests {
         assert_eq!(command_argument("/files"), None);
         assert_eq!(command_argument("//upload x"), None);
         assert_eq!(command_argument("upload x"), None);
+        // With a message below it, it is a text to be kept.
+        assert_eq!(command_argument("/upload x\n\nhello"), None);
+        assert_eq!(command_argument("/upload x\n\n"), Some("x\n\n"));
         assert_eq!(command_argument("/me uploads"), None);
     }
 
@@ -2339,6 +2379,24 @@ pub(crate) mod tests {
         }
     }
 
+    /// A JPEG that would take more memory to decode than a picture may (768 MiB here, for a
+    /// file of 300 bytes) is sent as it is, without a small version.
+    #[test]
+    fn a_jpeg_that_takes_too_much_memory_is_sent_without_a_small_version() {
+        let jpeg = |side, data| {
+            let one_each: &[&[u8]] = &[&[1], &[2], &[3]];
+            let factors = &[0x11; 3];
+            crate::images::testing::made_up_jpeg(0xC0, (side, side), factors, one_each, data)
+        };
+        let format = image::ImageFormat::Jpeg;
+        let large = picture(&jpeg(8192, 8), format, true).unwrap();
+        assert_eq!((large.width, large.height), (8192, 8192));
+        assert!(large.thumbnail.is_none() && large.blurhash.is_none());
+        let usual = picture(&jpeg(1600, 200 * 200 / 4), format, true).unwrap();
+        assert_eq!((usual.width, usual.height), (1600, 1600));
+        assert!(usual.thumbnail.is_some() && usual.blurhash.is_some());
+    }
+
     /// The blurred preview is made of the pixels decoded for the small version, turned
     /// upright as they are, and whether or not that version is worth sending; a picture
     /// that is its own small version is not decoded for it.
@@ -2368,7 +2426,7 @@ pub(crate) mod tests {
         assert_eq!(made(png(1200, 700)).blurhash, wanted);
         // One colour compresses so well that a small version saves nothing.
         let mut flat = Vec::new();
-        DynamicImage::ImageLuma8(image::GrayImage::new(1200, 700))
+        image::DynamicImage::ImageLuma8(image::GrayImage::new(1200, 700))
             .write_to(&mut Cursor::new(&mut flat), image::ImageFormat::Png)
             .unwrap();
         let flat = made(flat);

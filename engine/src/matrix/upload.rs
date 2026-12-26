@@ -191,7 +191,7 @@ async fn refused_for_metadata(files: &[OutgoingFile], limit: Option<u64>) -> Opt
             #[cfg(not(target_family = "wasm"))]
             Source::Path(path) => {
                 let file = path.clone();
-                crate::user_fs::run_user_path_read_progress(
+                crate::user_fs::run_user_path_read_in_turn(
                     path.clone(),
                     crate::user_fs::ReadBounds::for_upload(),
                     move |progress| {
@@ -319,8 +319,10 @@ impl Uploads {
 
     /// Sends `files` in order. The caption and the reply belong to the first: if that
     /// one cannot be sent, none is ([`MatrixEvent::FilesNotSent`]). A later file that
-    /// cannot be read is reported and the rest still goes, and then
-    /// [`MatrixEvent::FilesSent`] says that the files are not needed any more. Stopped
+    /// cannot be read is told of ([`MatrixEvent::FileOfSend`], as each one that is in the
+    /// send queue) and the rest still goes, and then [`MatrixEvent::FilesSent`] says that the
+    /// files are not needed any more. A file on the disk waits until fewer than
+    /// [`crate::user_fs::MAX_WORKER_USER_FS`] others are being read. Stopped
     /// after the first is in the send queue, the files not reached yet are answered as
     /// not sent ([`MatrixEvent::FilesPartlySent`]). The note of a file that waited its
     /// turn (`noted`, [`SentNotes`]) goes as the file reaches the send queue or is
@@ -367,28 +369,26 @@ impl Uploads {
                     && let Some(reason) = refused_for_metadata(&files, limit).await
                 {
                     tracing::warn!("a picture's metadata could not be removed; nothing was sent");
-                    answer.give(MatrixEvent::FilesNotSent { send, reason });
-                    if let Some(noted) = &noted {
-                        noted.forget_all().await;
-                    }
-                    return;
+                    return none_sent(answer, send, reason, noted.as_ref()).await;
                 }
                 let (mut caption, mut caption_mentions) =
                     caption.map(caption_content).unwrap_or((None, None));
                 let mut reply_to = reply_to;
                 for (n, file) in files.into_iter().enumerate() {
                     #[cfg(not(target_family = "wasm"))]
+                    let name = upload::told_name_of(&file.source);
+                    #[cfg(not(target_family = "wasm"))]
                     let ready = match &file.source {
                         Source::Path(path) => {
                             let path = path.clone();
                             let prepare = Arc::clone(&prepare);
-                            crate::user_fs::run_user_path_read_progress(
+                            crate::user_fs::run_user_path_read_in_turn(
                                 path,
                                 crate::user_fs::ReadBounds::for_upload(),
                                 move |progress| prepare(file, metadata, limit, Some(progress)),
                             )
                             .await
-                            .map_err(|err| err.user_message().to_owned())
+                            .map_err(|err| err.of_file(&name))
                         }
                         Source::Bytes { .. } | Source::Picked(_) => {
                             let prepare = Arc::clone(&prepare);
@@ -396,7 +396,7 @@ impl Uploads {
                                 .await
                                 .map_err(|err| {
                                     tracing::warn!(why = %logsafe::kind(&err), "preparing a file for sending failed");
-                                    "Could not send the file".to_owned()
+                                    format!("{name} could not be sent")
                                 })
                         }
                     };
@@ -415,7 +415,7 @@ impl Uploads {
                                 .await
                                 .map_err(|err| {
                                     tracing::warn!(why = %logsafe::kind(&err), "could not queue a file for sending");
-                                    short(&format!("Could not send {told}: {err}"))
+                                    short(&format!("Could not send {}: {err}", upload::told_name(&told)))
                                 })
                         }
                         // The reason names the file; the path stays out of the log.
@@ -431,35 +431,39 @@ impl Uploads {
                         }
                         Err(reason) => Err(reason),
                     };
-                    match outcome {
-                        Ok(()) => {}
+                    let result = match outcome {
                         Err(reason) if n == 0 => {
-                            answer.give(MatrixEvent::FilesNotSent { send, reason });
-                            if let Some(noted) = &noted {
-                                noted.forget_all().await;
+                            return none_sent(answer, send, reason, noted.as_ref()).await;
+                        }
+                        result => result,
+                    };
+                    // The first is in the send queue, with the caption: stopped once this file
+                    // is dealt with, those after it were not sent.
+                    let after_it = || {
+                        if n + 1 < count {
+                            MatrixEvent::FilesPartlySent {
+                                send,
+                                from: n + 1,
+                                reason: super::STOPPED.to_owned(),
                             }
-                            return;
+                        } else {
+                            MatrixEvent::FilesSent(send)
                         }
-                        Err(reason) => {
-                            let _ = events.send(MatrixEvent::ActionFailed(reason));
-                        }
+                    };
+                    // It no longer waits, so its note goes, and a stop may come meanwhile. A
+                    // file in the send queue is dealt with by then. A refused one is not: the
+                    // app has not been told of it, and gets it back with those after it.
+                    if result.is_ok() {
+                        answer.owe(after_it());
                     }
-                    // The first is in the send queue, with the caption: stopped from here
-                    // on, the files after this one were not sent.
-                    answer.owe(if n + 1 < count {
-                        MatrixEvent::FilesPartlySent {
-                            send,
-                            from: n + 1,
-                            reason: super::STOPPED.to_owned(),
-                        }
-                    } else {
-                        MatrixEvent::FilesSent(send)
-                    });
-                    // In the send queue, or told of as not sent: no longer waiting. After the
-                    // answer owed is right, as a stop may come while the note is written.
                     if let Some(noted) = &noted {
                         noted.forget(n).await;
                     }
+                    // Told only now, and with no wait before the next is owed: of a file that
+                    // the app was told of it does not expect a note at the next start, which
+                    // would tell of it as lost.
+                    let _ = events.send(MatrixEvent::FileOfSend { send, at: n, result });
+                    answer.owe(after_it());
                     // What belonged to the first file goes with no other.
                     caption = None;
                     caption_mentions = None;
@@ -468,6 +472,16 @@ impl Uploads {
                 answer.give(MatrixEvent::FilesSent(send));
             },
         ));
+    }
+}
+
+/// None of the files of `send` goes, for `reason`. The app is told once their notes are gone,
+/// or by a stop meanwhile: of files that it was told of it does not expect a note at the next
+/// start, which would tell of them as lost.
+async fn none_sent(mut answer: super::Owed, send: u64, reason: String, noted: Option<&SentNotes>) {
+    answer.owe(MatrixEvent::FilesNotSent { send, reason });
+    if let Some(noted) = noted {
+        noted.forget_all().await;
     }
 }
 
@@ -1475,6 +1489,9 @@ mod tests {
                 match events.recv().await.expect("worker stopped") {
                     MatrixEvent::LoginFailed(err)
                     | MatrixEvent::Error(err)
+                    | MatrixEvent::FileOfSend {
+                        result: Err(err), ..
+                    }
                     | MatrixEvent::ActionFailed(err) => panic!("{err}"),
                     MatrixEvent::UploadLimit(bytes) => limit = Some(bytes),
                     MatrixEvent::FilesNotSent { reason, .. } => refused = Some(reason),
@@ -1668,6 +1685,9 @@ mod tests {
                 match events.recv().await.expect("worker stopped") {
                     MatrixEvent::LoginFailed(err)
                     | MatrixEvent::Error(err)
+                    | MatrixEvent::FileOfSend {
+                        result: Err(err), ..
+                    }
                     | MatrixEvent::ActionFailed(err) => panic!("{err}"),
                     MatrixEvent::FilesNotSent { reason, .. } => panic!("not sent: {reason}"),
                     MatrixEvent::Rooms(rooms) if room_id.is_none() => {
@@ -1811,6 +1831,9 @@ mod tests {
                 match events.recv().await.expect("worker stopped") {
                     MatrixEvent::LoginFailed(err)
                     | MatrixEvent::Error(err)
+                    | MatrixEvent::FileOfSend {
+                        result: Err(err), ..
+                    }
                     | MatrixEvent::ActionFailed(err) => panic!("{err}"),
                     MatrixEvent::FilesNotSent { reason, .. } => panic!("{reason}"),
                     MatrixEvent::Rooms(rooms) if room_id.is_none() => {

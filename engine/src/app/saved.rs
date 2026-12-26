@@ -16,6 +16,7 @@ use crate::lineedit::EditKeys;
 use crate::matrix::{MatrixCmd, Notice, SAVED_MAX_FETCH, SavedCmd, SavedEvent};
 use crate::modal::Modal;
 use crate::model::{Message, MsgKind, SendState};
+use crate::rowguard::ALL_THE_WAY;
 use crate::saved::{
     Preset, RemindForm, Reminder, RoomLabel, SavedDetails, SavedItem, SavedPopup, SavedStore,
     SavedText, Stage, WhenError, parse_when, when_label,
@@ -486,12 +487,20 @@ impl App {
         match (code, mods) {
             (KeyCode::Up, _) | (KeyCode::Char('k'), KeyModifiers::NONE) => popup.step(-1, len),
             (KeyCode::Down, _) | (KeyCode::Char('j'), KeyModifiers::NONE) => popup.step(1, len),
-            (KeyCode::PageUp, _) => popup.step(-page, len),
-            (KeyCode::PageDown, _) => popup.step(page, len),
-            (KeyCode::Home, _) => popup.step(-(len as isize), len),
-            (KeyCode::End, _) => popup.step(len as isize, len),
-            (KeyCode::Enter, _) => self.activate_saved(None),
-            (KeyCode::Delete, _) => self.remove_saved(None),
+            (KeyCode::PageUp, _) => popup.step_page(-page, len),
+            (KeyCode::PageDown, _) => popup.step_page(page, len),
+            (KeyCode::Home, _) => popup.step(-ALL_THE_WAY, len),
+            (KeyCode::End, _) => popup.step(ALL_THE_WAY, len),
+            (KeyCode::Enter, _) => {
+                if self.row_key_counts() {
+                    self.activate_saved(None);
+                }
+            }
+            (KeyCode::Delete, _) => {
+                if self.row_key_counts() {
+                    self.remove_saved(None);
+                }
+            }
             (KeyCode::Char('r'), KeyModifiers::NONE) => self.open_saved_form(None),
             _ => {}
         }
@@ -541,8 +550,7 @@ impl App {
         self.modal = None;
     }
 
-    /// The entry at `index` of the list, or the selected one (which a click also
-    /// selects).
+    /// The entry at `index` of the list, which a click also selects, or the selected one.
     fn saved_at(&mut self, index: Option<usize>) -> Option<SavedItem> {
         let len = self.bookmarks.store.len();
         let Some(Modal::Saved(popup)) = &mut self.modal else {
@@ -551,7 +559,16 @@ impl App {
         if let Some(index) = index {
             popup.select(index, len);
         }
-        self.bookmarks.store.items().get(popup.selected).cloned()
+        let at = popup.guard.highlighted(popup.selected)?;
+        self.bookmarks.store.items().get(at).cloned()
+    }
+
+    /// Which messages are listed, from the top.
+    fn saved_rows(&self) -> Vec<(String, String)> {
+        let items = self.bookmarks.store.items().iter();
+        items
+            .map(|item| (item.room_id.clone(), item.event_id.clone()))
+            .collect()
     }
 
     /// Enter or a click on a row: goes to the message.
@@ -563,11 +580,18 @@ impl App {
         self.go_to_saved(&item);
     }
 
-    /// Del or a click on "remove": the message is saved no more.
+    /// Del or a click on "remove": the message is saved no more. The highlight stays with its
+    /// own message: with another one than was clicked, and with none where that one went.
     pub(super) fn remove_saved(&mut self, index: Option<usize>) {
-        let Some(item) = self.saved_at(index) else {
+        let item = match index {
+            Some(index) if !self.row_click_counts(Some(index)) => return,
+            Some(index) => self.bookmarks.store.items().get(index).cloned(),
+            None => self.saved_at(None),
+        };
+        let Some(item) = item else {
             return;
         };
+        let before = self.saved_rows();
         if !self.may_remove_saved(&item.room_id, &item.event_id) {
             return;
         }
@@ -576,17 +600,23 @@ impl App {
             self.sync_saved_flags(&item.room_id);
             self.show_toast("Removed from the saved messages");
         }
-        // The last entry went: the one before it is selected, without waiting for
-        // the next frame to say so.
-        let len = self.bookmarks.store.len();
+        let now = self.saved_rows();
         if let Some(Modal::Saved(popup)) = &mut self.modal {
-            popup.select(popup.selected.min(len.saturating_sub(1)), len);
+            popup.follow(&before, &now);
         }
         self.saved_fetch_visible();
     }
 
     /// `r` or a click on "remind": the reminder form for that entry.
     pub(super) fn open_saved_form(&mut self, index: Option<usize>) {
+        // The form does not say which message it is for.
+        let counts = match index {
+            Some(_) => self.row_click_counts(index),
+            None => self.row_key_counts(),
+        };
+        if !counts {
+            return;
+        }
         let Some(item) = self.saved_at(index) else {
             return;
         };
@@ -1254,6 +1284,12 @@ mod tests {
         let (col, row) = find(&text, " remove ");
         app.on_event(click(col + 1, row));
         assert_eq!(saved_ids(&app), ["$e0"]);
+        // The highlighted one went with Del: another is taken off once it is chosen.
+        app.on_event(key(KeyCode::Delete));
+        assert_eq!(saved_ids(&app), ["$e0"]);
+        screen(&mut app, &mut terminal);
+        app.settle_rows();
+        app.on_event(key(KeyCode::Down));
         app.on_event(key(KeyCode::Delete));
         assert!(saved_ids(&app).is_empty());
         let text = screen(&mut app, &mut terminal);
@@ -1306,6 +1342,7 @@ mod tests {
         app.perform(Action::OpenSaved);
         app.on_event(key(KeyCode::Down));
         app.on_event(key(KeyCode::Delete));
+        app.on_event(key(KeyCode::Up));
         app.on_event(key(KeyCode::Delete));
         assert!(saved_ids(&app).is_empty());
     }
@@ -2161,6 +2198,7 @@ mod tests {
         assert_eq!(saved_ids(&app), ["$e2"]);
         // One that is due is not asked about.
         later(&mut app, 4000);
+        app.on_event(key(KeyCode::Up));
         app.on_event(key(KeyCode::Delete));
         assert!(saved_ids(&app).is_empty());
     }

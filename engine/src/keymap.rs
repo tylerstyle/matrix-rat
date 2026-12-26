@@ -1670,6 +1670,21 @@ impl Keymap {
             .map(|b| b.action)
     }
 
+    /// Whether what `key` does in `context` is the user's own choice: the binding that decides
+    /// it is not one of the preset's. The preset's own action counts too where the user gave it
+    /// the key in one pane only (`[keys.composer]`).
+    pub fn is_own(&self, context: Context, key: KeyEvent) -> bool {
+        let (code, mods) = normalize(key);
+        let Some(action) = self.lookup(context, key) else {
+            return false;
+        };
+        let here = self.lookup_in(context, code, mods).is_some();
+        let context = if here { context } else { Context::Global };
+        !Self::preset_bindings(self.preset)
+            .iter()
+            .any(|b| (b.context, b.code, b.mods, b.action) == (context, code, mods, action))
+    }
+
     /// Matches global `Quit` or `Suspend` shortcuts behind popups/viewer without intercepting
     /// plain characters that belong in popup text inputs.
     pub fn lookup_popup_global(&self, code: KeyCode, mods: KeyModifiers) -> Option<Action> {
@@ -2490,6 +2505,26 @@ mod tests {
         );
         assert_eq!(km.lookup(Composer, key(Char('n'), NONE)), None);
         assert_eq!(km.lookup(Global, key(KeyCode::F(4), CTRL)), None);
+    }
+
+    #[test]
+    fn a_key_the_user_bound_is_told_from_the_presets() {
+        let alt = |c| key(Char(c), ALT);
+        let own = |config: &str, c| {
+            // (It warns that the preset's action loses the key.)
+            let (km, _) = Keymap::from_config(&Config::parse(config).unwrap());
+            km.is_own(Composer, alt(c))
+        };
+        // The preset's own shortcuts, and a key that does nothing.
+        for c in ['e', 'u', 'n', 'i', 'z'] {
+            assert!(!own("", c), "{c}");
+        }
+        // Another action on the key, and the same one given to the message box on purpose.
+        assert!(own("[keys.global]\nsettings = \"alt-u\"", 'u'));
+        assert!(!own("[keys.global]\nsettings = \"alt-u\"", 'e'));
+        assert!(own("[keys.composer]\nemoji = \"alt-e\"", 'e'));
+        // Written as the preset has it: nothing was changed.
+        assert!(!own("[keys.global]\nemoji = \"alt-e\"", 'e'));
     }
 
     #[test]

@@ -91,6 +91,7 @@ fn snapshot_of(event: &MatrixEvent) -> Option<Snapshot<'_>> {
         | MatrixEvent::Verification(_)
         | MatrixEvent::CrossSigningSetUp(_)
         | MatrixEvent::Notice(_)
+        | MatrixEvent::LateNotice(_)
         | MatrixEvent::SuppressedNotice { .. }
         | MatrixEvent::NoticeClicked { .. }
         | MatrixEvent::FileSaved { .. }
@@ -105,6 +106,7 @@ fn snapshot_of(event: &MatrixEvent) -> Option<Snapshot<'_>> {
         | MatrixEvent::EmoteBytes { .. }
         | MatrixEvent::UploadLimit(_)
         | MatrixEvent::FilesNotSent { .. }
+        | MatrixEvent::FileOfSend { .. }
         | MatrixEvent::FilesSent(_)
         | MatrixEvent::FilesPartlySent { .. }
         | MatrixEvent::TextQueued(_)
@@ -118,6 +120,7 @@ fn snapshot_of(event: &MatrixEvent) -> Option<Snapshot<'_>> {
         | MatrixEvent::SearchResults { .. }
         | MatrixEvent::Draft { .. }
         | MatrixEvent::DraftNotSaved { .. }
+        | MatrixEvent::DraftSaved { .. }
         | MatrixEvent::IgnoredUsers(_)
         | MatrixEvent::IgnoreResult { .. }
         | MatrixEvent::ReportResult(_)

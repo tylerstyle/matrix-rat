@@ -2394,6 +2394,39 @@ mod tests {
         assert!(!path.exists());
     }
 
+    /// Ctrl-C leaves a voice message that has just come back into the composer, and so it goes
+    /// on playing. The next one takes it, and it stops.
+    #[test]
+    fn a_voice_message_that_has_just_come_back_plays_on_as_the_draft_is_cleared() {
+        use crate::audio::{Control, Kind};
+
+        let dir = Bin::new("back", &[]);
+        let mut app = offered();
+        app.set_test_player(Kind::Other, dir.0.clone());
+        app.set_focus(Pane::Composer);
+        app.perform(Action::RecordVoice);
+        let _rec = recording(&mut app);
+        let _path = done(&mut app, &dir, 5);
+        app.on_event(key(KeyCode::Char('a')));
+        app.on_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Char('l'),
+            KeyModifiers::ALT,
+        )));
+        let mut req = app.take_audio_start().expect("player request");
+        let (scope, note) = (app.attach_scope().unwrap(), app.attachments()[0].clone());
+        app.note_file_back(scope, note.source);
+        let clear = InputEvent::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        app.on_event(clear.clone());
+        assert!(app.composer.is_empty());
+        assert_eq!(app.attachments().len(), 1);
+        assert!(app.playing_voice_note_here());
+        assert!(req.control.try_recv().is_err());
+        app.after_a_pause();
+        app.on_event(clear);
+        assert!(app.attachments().is_empty());
+        assert_eq!(req.control.try_recv(), Ok(Control::Stop));
+    }
+
     #[test]
     fn multiple_waiting_voice_notes_can_be_played_removed_and_sent_independently() {
         use crate::audio::{Control, Kind};

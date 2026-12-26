@@ -222,22 +222,28 @@ pub struct Message {
     /// The line of the room's creation, where the room continues an older one (it was
     /// made by an upgrade): it links back there.
     pub continues: bool,
-    /// Set for a big file of ours on its way in the browser (`app::big_upload`): no
-    /// event yet, only the app's stand-in for it at the end of the conversation.
+    /// Set for a file of ours on its way that is not in the send queue yet
+    /// (`app::big_upload`): no event yet, only the app's stand-in for it at the end of the
+    /// conversation.
     pub local: Option<LocalUpload>,
 }
 
-/// What stands in for a big/spilled file or deferred in-memory file of ours on its way
-/// in the browser (`app::big_upload`) until its message is in the send queue.
+/// What stands in for a file of ours on its way (`app::big_upload`) until its message is in
+/// the send queue: in the browser a big/spilled one or an in-memory one deferred behind it,
+/// in the terminal one that waited for its turn to be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LocalUpload {
-    /// The app's number for the upload (or deferred file stand-in when `waiting` is set).
+    /// The app's number for the upload (or deferred file stand-in when `waiting` or
+    /// `reading` is set).
     pub id: u64,
     /// Its slices are being encrypted: not uploading yet.
     pub encrypting: bool,
-    /// Deferred in-memory file waiting in pick order behind an earlier big upload
-    /// (`"◌ waiting"`, cancellable with Del).
+    /// Deferred file waiting in pick order behind an earlier big upload, or for its turn to
+    /// be read from the disk (`"◌ waiting"`, cancellable with Del).
     pub waiting: bool,
+    /// Its turn has come: the worker reads it (`"◌ sending"`). Nothing can be done with it
+    /// until its message is in the send queue.
+    pub reading: bool,
 }
 
 /// Who deleted a message, and why.

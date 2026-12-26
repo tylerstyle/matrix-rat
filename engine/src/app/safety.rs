@@ -81,8 +81,8 @@ impl super::App {
             // Keep App::binds in step with any Ctrl/Alt/F-key chord handled here.
             (KeyCode::Up, _) | (KeyCode::Char('p'), KeyModifiers::ALT) => popup.step(-1),
             (KeyCode::Down, _) | (KeyCode::Char('n'), KeyModifiers::CONTROL) => popup.step(1),
-            (KeyCode::PageUp, _) => popup.step(-page),
-            (KeyCode::PageDown, _) => popup.step(page),
+            (KeyCode::PageUp, _) => popup.step_page(-page),
+            (KeyCode::PageDown, _) => popup.step_page(page),
             (KeyCode::Enter, _) => self.unignore_selected(),
             (KeyCode::Delete, m) if m.is_empty() => self.unignore_selected(),
             _ => {
@@ -110,6 +110,9 @@ impl super::App {
     }
 
     pub(super) fn unignore_selected(&mut self) {
+        if !self.row_key_counts() {
+            return;
+        }
         let user_id = match &self.modal {
             Some(Modal::IgnoredUsers(popup)) => popup.selected_user().map(str::to_owned),
             _ => None,
@@ -119,13 +122,21 @@ impl super::App {
         }
     }
 
-    pub(super) fn unignore_at(&mut self, filtered_index: usize) {
+    /// A click on a user in the list highlights them, and the next key acts on them.
+    pub(super) fn click_ignored_user(&mut self, row: usize) {
+        if self.row_click_counts(Some(row))
+            && let Some(Modal::IgnoredUsers(popup)) = &mut self.modal
+        {
+            popup.point_at(row);
+        }
+    }
+
+    pub(super) fn unignore_at(&mut self, row: usize) {
+        if !self.row_click_counts(Some(row)) {
+            return;
+        }
         let user_id = match &self.modal {
-            Some(Modal::IgnoredUsers(popup)) => popup
-                .filtered
-                .get(filtered_index)
-                .and_then(|&all_idx| popup.all.get(all_idx))
-                .cloned(),
+            Some(Modal::IgnoredUsers(popup)) => popup.user_at(row).map(str::to_owned),
             _ => None,
         };
         if let Some(user_id) = user_id {
@@ -713,6 +724,7 @@ mod tests {
             app.on_event(key(KeyCode::Backspace));
         }
         let text = screen(&mut app, &mut terminal);
+        app.settle_rows();
         let (col, row) = find(&text, " unignore ");
         app.on_event(click(col + 1, row));
         let sent = drain_cmds(&mut commands);

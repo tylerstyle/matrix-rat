@@ -33,6 +33,7 @@ mod invite;
 #[cfg(not(target_family = "wasm"))]
 mod keyring;
 mod keywords;
+mod latest;
 mod left;
 mod manage;
 mod media;
@@ -139,10 +140,11 @@ pub use manage::{
     Change, ManageCmd, ManageEvent, MemberRole, NotifyLevel, RoomDetails, RoomHistory,
     RoomImagePackInfo, RoomJoinRule, RoomKnockRequest, RoomMember, RoomPermissions, RoomRetention,
 };
-pub use notify::Notice;
+pub use notify::{FRESH as NOTICE_FRESH, Notice};
 pub use push::{PushCmd, PushEvent};
 pub use qr_login::{Left, QrLoginEnd, QrLoginStep};
 // For `crate::logsafe` too.
+pub(crate) use big_upload::noted_name;
 pub use big_upload::{BigUploadCmd, BigUploadState, BigUploadUpdate, Interrupted, WaitingFile};
 pub(crate) use paging::PageError;
 pub use people::{
@@ -589,11 +591,11 @@ pub enum MatrixCmd {
         /// Whether pictures among them go without their metadata, as the setting is when
         /// they are handed over.
         metadata: Metadata,
-        /// The numbers the files are noted under as waiting their turn behind a big
-        /// upload ([`BigUploadCmd::Waiting`]), in the order of `files`; empty for files
-        /// that did not wait. The worker forgets each note as its file reaches the send
-        /// queue or is refused, and those left once it answers, also where the session
-        /// ends first: what the app said back then would come too late.
+        /// The numbers the files are noted under as waiting their turn, behind a big
+        /// upload or to be read from the disk ([`BigUploadCmd::Waiting`]), in the order of
+        /// `files`; empty for files that did not wait. The worker forgets each note as its
+        /// file reaches the send queue or is refused, and those left once it answers, also
+        /// where the session ends first: what the app said back then would come too late.
         noted: Vec<u64>,
     },
     /// A file larger than `files::BIG_FILE` that the browser holds: sent in slices,
@@ -633,6 +635,9 @@ pub enum MatrixCmd {
         /// The UI has not been told yet what is stored there, so the user has not seen
         /// it: it stays, and `text` goes below it.
         below_stored: bool,
+        /// Say [`MatrixEvent::DraftSaved`] once it is stored: until then `text` is kept
+        /// elsewhere too.
+        tell: bool,
     },
     /// The room is gone from the room list: remove its stored draft and those of
     /// these threads (by the event they start at), unless the account is still in
@@ -1411,6 +1416,9 @@ pub enum MatrixEvent {
     Spaces(Vec<SpaceSummary>),
     /// A message the account's notification rules consider worth a notification.
     Notice(Notice),
+    /// One that came before it was known what the rules make of it, so that this is told
+    /// some time after the message. The room's count may have told of it meanwhile.
+    LateNotice(Notice),
     /// A notifying message or invite arrived for this room, but was suppressed because
     /// its sender or inviter is on the ignored list. Keeps count-based notification
     /// fallbacks from firing a generic "New message" toast for it.
@@ -1498,9 +1506,19 @@ pub enum MatrixEvent {
         send: u64,
         reason: String,
     },
+    /// How it went with one file of a [`MatrixCmd::SendFiles`], the one at `at` in the order
+    /// they were given: it is in the send queue, or it cannot be sent, and the reason names
+    /// it. The others go on, and the answer to the whole comes after this. The first that
+    /// cannot be sent is told by [`MatrixEvent::FilesNotSent`] instead.
+    FileOfSend {
+        send: u64,
+        at: usize,
+        result: Result<(), String>,
+    },
     /// The files of a [`MatrixCmd::SendFiles`] were read and handed to the send queue,
-    /// which keeps its own copy (a later file that could not be was reported on its
-    /// own): none of them is needed on disk any more. Every `SendFiles` is answered by
+    /// which keeps its own copy (a later file that could not be was told of by
+    /// [`MatrixEvent::FileOfSend`]): none of them is needed on disk any more. Every
+    /// `SendFiles` is answered by
     /// this, by [`MatrixEvent::FilesNotSent`] or by [`MatrixEvent::FilesPartlySent`].
     FilesSent(u64),
     /// A [`MatrixCmd::SendFiles`] stopped part-way (the session ended) after its first
@@ -1567,6 +1585,11 @@ pub enum MatrixEvent {
     /// A [`MatrixCmd::SaveDraft`] for the room, or for the thread starting at `thread`,
     /// could not be stored: the UI keeps the text and tries again.
     DraftNotSaved {
+        room_id: String,
+        thread: Option<String>,
+    },
+    /// A [`MatrixCmd::SaveDraft`] that asked for it (`tell`) is stored, on the disk.
+    DraftSaved {
         room_id: String,
         thread: Option<String>,
     },
@@ -1941,6 +1964,7 @@ impl MatrixEvent {
             }
             Self::Spaces(spaces) => ("Spaces", vec![Some(spaces.len().to_string())]),
             Self::Notice(notice) => return format!("{notice:?}"),
+            Self::LateNotice(notice) => return format!("Late{notice:?}"),
             Self::SuppressedNotice { room_id } => ("SuppressedNotice", vec![id(room_id)]),
             Self::NoticeClicked { room_id, .. } => ("NoticeClicked", vec![id(room_id)]),
             Self::FileSaved { result, .. } => ("FileSaved", vec![ok(result.is_ok())]),
@@ -1959,6 +1983,11 @@ impl MatrixEvent {
             Self::UploadLimit(bytes) => ("UploadLimit", vec![Some(bytes.to_string())]),
             // The reason names a file.
             Self::FilesNotSent { .. } => ("FilesNotSent", vec![]),
+            // So does this one: only whether it goes.
+            Self::FileOfSend { at, result, .. } => (
+                "FileOfSend",
+                vec![Some(format!("file {at}")), ok(result.is_ok())],
+            ),
             Self::FilesSent(_) => ("FilesSent", vec![]),
             Self::FilesPartlySent { from, .. } => {
                 ("FilesPartlySent", vec![Some(format!("from {from}"))])
@@ -2031,6 +2060,16 @@ impl MatrixEvent {
             ),
             Self::DraftNotSaved { room_id, thread } => (
                 "DraftNotSaved",
+                vec![
+                    id(room_id),
+                    match thread {
+                        Some(root) => id(root).or_else(|| Some("in a thread".to_owned())),
+                        None => None,
+                    },
+                ],
+            ),
+            Self::DraftSaved { room_id, thread } => (
+                "DraftSaved",
                 vec![
                     id(room_id),
                     match thread {
@@ -3817,7 +3856,8 @@ impl Worker {
             bridge_updates,
         );
         // Big uploads a closed or killed page cut off: told once, before an upload of
-        // this session's own begins.
+        // this session's own begins, and before the first rooms (from the loop below): with
+        // them the app takes it that all of it was told (`App::tell_interrupted_uploads`).
         let (uploads, more) = big_upload::take_interrupted(client, &self.fenced).await;
         if !uploads.is_empty() || more > 0 {
             self.emit(MatrixEvent::BigUploadsInterrupted { uploads, more });
@@ -3839,7 +3879,12 @@ impl Worker {
             own_room_names.clone(),
             left.clone(),
         );
-        let mut own_members = notify::OwnMembers::default();
+        let mut own_members = notify::OwnMembers::new(
+            client.clone(),
+            self.events.clone(),
+            ignored.clone(),
+            left.clone(),
+        );
         let mut previews = Previews::default();
         let mut verifier = verify::Verifier::start(client, &active.crypto, self.events.clone());
         if caught_up_at_start {
@@ -4052,6 +4097,9 @@ impl Worker {
         // What a command started and left running here (a recovery, a report): it
         // holds the client, so it ends with the session.
         let mut session_tasks = rt::JoinSet::new();
+        if caught_up_at_start {
+            session_tasks.spawn(latest::make_up(client.clone()));
+        }
         // Once a session: whether this device is signed ([`recovery::sign_after_start`]), and
         // in the browser the old logins (`auth::old_logins`).
         let mut looked_at_signature = false;
@@ -4497,6 +4545,7 @@ impl Worker {
                             verifier.caught_up();
                             history.caught_up();
                             calls.set_caught_up();
+                            session_tasks.spawn(latest::make_up(client.clone()));
                             send_what_waited(client).await;
                             self.emit(MatrixEvent::CaughtUp);
                         }
@@ -8214,9 +8263,23 @@ mod tests {
             thread: Some("$root:example.org".into()),
         };
         assert_eq!(format!("{event:?}"), "DraftNotSaved(in a thread)");
+        let saved = MatrixEvent::DraftSaved {
+            room_id: "!room:example.org".into(),
+            thread: None,
+        };
+        assert_eq!(format!("{saved:?}"), "DraftSaved");
         assert_eq!(
             event.describe(),
             "DraftNotSaved(!room:example.org, $root:example.org)"
+        );
+        let saved = MatrixEvent::DraftSaved {
+            room_id: "!room:example.org".into(),
+            thread: Some("$root:example.org".into()),
+        };
+        assert_eq!(format!("{saved:?}"), "DraftSaved(in a thread)");
+        assert_eq!(
+            saved.describe(),
+            "DraftSaved(!room:example.org, $root:example.org)"
         );
         // A timeline's messages: how many. A picture: nothing of what it is of, nor its
         // blurred preview.
@@ -8275,6 +8338,20 @@ mod tests {
             reason: "notes.txt: stopped".into(),
         };
         assert_eq!(format!("{event:?}"), "FilesPartlySent(from 1)");
+        // One file of a send: which place, and whether it goes, never its name.
+        for (result, told) in [
+            (Ok(()), "ok: true"),
+            (Err("notes.txt is gone".to_owned()), "ok: false"),
+        ] {
+            let event = MatrixEvent::FileOfSend {
+                send: 3,
+                at: 1,
+                result,
+            };
+            for said in [format!("{event:?}"), event.describe()] {
+                assert_eq!(said, format!("FileOfSend(file 1, {told})"));
+            }
+        }
         // Big uploads cut off: how many, never the room or the name.
         let event = MatrixEvent::BigUploadsInterrupted {
             uploads: vec![Interrupted {
@@ -8615,6 +8692,16 @@ mod tests {
             )),
         };
         assert_eq!(format!("{click:?}"), "NoticeClicked");
+        let late = MatrixEvent::LateNotice(Notice {
+            room_id: "!room:example.org".into(),
+            room: "Plans of example.org".into(),
+            sender: "Alice of example.org".into(),
+            body: "the secret plan for example.org".into(),
+            highlight: true,
+            thread: Some("$root:example.org".into()),
+        });
+        assert_eq!(format!("{late:?}"), "LateNotice(highlight: true)");
+        assert_eq!(late.describe(), "LateNotice(highlight: true)");
         // What `serve` asks for and is told: no room, no text, no event, no reason.
         let command = MatrixCmd::Agent(AgentCmd::Send {
             request: 4,
@@ -9799,6 +9886,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// Waits until the server has a vote in the poll and this machine's clock is past the
+    /// time it gave that vote. The SDK keeps the time of the end that it gave it when it was
+    /// sent, by the clock here, and leaves out the votes with a later one: with the vote on
+    /// its way, or this clock a little behind the server's, it could be left out.
+    async fn until_voted(client: &Client, room: &str, poll: &str) {
+        use matrix_sdk::ruma::api::client::relations::get_relating_events::v1::Request;
+        use matrix_sdk::ruma::{EventId, MilliSecondsSinceUnixEpoch, RoomId};
+
+        let (room, poll) = (RoomId::parse(room).unwrap(), EventId::parse(poll).unwrap());
+        loop {
+            let request = Request::new(room.clone(), poll.clone());
+            let votes = client.send(request).await.expect("the votes").chunk;
+            let last = votes
+                .iter()
+                .filter_map(|vote| vote.get_field::<u64>("origin_server_ts").ok().flatten())
+                .max();
+            let now = MilliSecondsSinceUnixEpoch::now();
+            if last.is_some_and(|at| at < u64::from(now.0)) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     /// A poll from start to end, and a sticker, against a real server: what the worker
     /// sends must come back through the SDK's timeline as what the UI shows.
     #[tokio::test(flavor = "multi_thread")]
@@ -9833,8 +9944,6 @@ mod tests {
             .expect("the sticker's picture is uploaded")
             .content_uri
             .to_string();
-        // Its device is not needed any more; what it uploaded stays.
-        let _ = uploader.logout().await;
         let root = std::env::temp_dir().join(format!("matrix-rat-poll-{}", std::process::id()));
         let paths = Paths {
             config_dir: root.join("config"),
@@ -9939,6 +10048,7 @@ mod tests {
                             if poll.answers[1].own && poll.answers[1].votes == 1 {
                                 assert_eq!(poll.total_voters, 1);
                                 assert!(!poll.answers[0].own);
+                                until_voted(&uploader, &room_id, &poll_event_id).await;
                                 ended = true;
                                 handle.send(MatrixCmd::EndPoll {
                                     room_id,
@@ -9958,6 +10068,8 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(40), wait)
             .await
             .expect("timed out waiting for the poll and the sticker");
+        // Its device is not needed any more; what it uploaded stays.
+        let _ = uploader.logout().await;
         handle.send(MatrixCmd::Shutdown);
         while events.recv().await.is_some() {}
         let _ = std::fs::remove_dir_all(root);
@@ -12945,6 +13057,7 @@ mod tests {
             room_id: "!room:localhost".to_owned(),
             text: "kept before freeze".to_owned(),
             below_stored: false,
+            tell: false,
         });
         handle.send(MatrixCmd::Paginate {
             room_id: "!none:localhost".to_owned(),
@@ -12983,6 +13096,7 @@ mod tests {
             room_id: "!room:localhost".to_owned(),
             text: "late fenced draft".to_owned(),
             below_stored: false,
+            tell: false,
         });
         handle.send(MatrixCmd::ResumeSync);
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -14584,5 +14698,152 @@ mod tests {
             "the room list kept {} wakers after {BATCHES} batches, {settled} after its first",
             entries.kept()
         );
+    }
+
+    /// The order of the room list in a second session with a kept store, after a message
+    /// came for the room at the bottom, its latest message shown or not (`previews`; in
+    /// the first session they are on): the ids, top first.
+    async fn order_after_a_message(previews: bool) -> Vec<String> {
+        use super::spaces::fake;
+        use serde_json::{Value, json};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let said = |id: &str, at: u64, body: &str| {
+            json!({
+                "type": "m.room.message",
+                "event_id": id,
+                "sender": "@bob:localhost",
+                "origin_server_ts": at,
+                "content": { "msgtype": "m.text", "body": body },
+            })
+        };
+        // `stamp` is the room's place in the server's order.
+        let room = |name: &str, stamp: u64, message: Value| {
+            json!({
+                "name": name,
+                "initial": true,
+                "bump_stamp": stamp,
+                "required_state": [
+                    fake::state("m.room.create", "", json!({ "creator": fake::ME })),
+                    fake::state("m.room.member", fake::ME, json!({ "membership": "join" })),
+                ],
+                "timeline": [message],
+            })
+        };
+        let news = Arc::new(AtomicBool::new(false));
+        let sync = fake::syncing({
+            let news = news.clone();
+            move |answer| match answer {
+                0 => Some(json!({
+                    "!top:localhost": room("Top", 200, said("$top", 2_000, "later")),
+                    "!low:localhost": room("Low", 100, said("$low", 1_000, "long ago")),
+                })),
+                1 if news.load(Ordering::SeqCst) => Some(json!({ "!low:localhost": {
+                    "bump_stamp": 300,
+                    "timeline": [said("$news", 3_000, "news")],
+                } })),
+                _ => None,
+            }
+        });
+        let server = fake::Server::answering(json!({}), Box::new(sync)).await;
+        let root = std::env::temp_dir().join(format!(
+            "matrix-rat-order-{previews}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            log_dir: root.join("log"),
+            runtime_dir: root.join("run"),
+            profile: "order".into(),
+        };
+        paths.create_dirs().unwrap();
+        // Reads on until the list is as `wanted`, for some seconds; answers with the last.
+        async fn list_until(
+            events: &mut MatrixEventRx,
+            wanted: impl Fn(&[RoomSummary]) -> bool,
+        ) -> Vec<RoomSummary> {
+            let mut last = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_secs(8), async {
+                while !wanted(&last) {
+                    match events.recv().await.expect("worker stopped") {
+                        MatrixEvent::LoginFailed(e) | MatrixEvent::Error(e) => panic!("{e}"),
+                        MatrixEvent::Rooms(rooms) => last = rooms,
+                        _ => {}
+                    }
+                }
+            })
+            .await;
+            last
+        }
+        async fn logged_in(events: &mut MatrixEventRx) {
+            let there = async {
+                while !matches!(
+                    events.recv().await.expect("worker stopped"),
+                    MatrixEvent::LoggedIn { .. }
+                ) {}
+            };
+            let there = tokio::time::timeout(Duration::from_secs(15), there).await;
+            there.expect("logged in");
+        }
+        let ids = |rooms: &[RoomSummary]| -> Vec<String> {
+            rooms.iter().map(|room| room.id.clone()).collect()
+        };
+
+        // The first session, with previews: each room gets its latest message.
+        let (handle, mut events) =
+            spawn_with(paths.clone(), WorkerOptions::agent(SecretStoreMode::File));
+        handle.send(MatrixCmd::LoginPassword {
+            homeserver: server.url.clone(),
+            username: "alice".into(),
+            password: String::from("pw").into(),
+        });
+        logged_in(&mut events).await;
+        handle.send(MatrixCmd::Previews(true));
+        let first = list_until(&mut events, |rooms| {
+            rooms.len() == 2 && rooms.iter().all(|room| room.preview.is_some())
+        })
+        .await;
+        assert!(first.iter().all(|room| room.preview.is_some()));
+        assert_eq!(ids(&first), ["!top:localhost", "!low:localhost"]);
+        handle.send(MatrixCmd::Shutdown);
+        while events.recv().await.is_some() {}
+
+        // The second one: the message has come meanwhile.
+        news.store(true, Ordering::SeqCst);
+        let (handle, mut events) =
+            spawn_with(paths.clone(), WorkerOptions::agent(SecretStoreMode::File));
+        logged_in(&mut events).await;
+        handle.send(MatrixCmd::Previews(previews));
+        let last = list_until(&mut events, |rooms| {
+            rooms
+                .first()
+                .is_some_and(|room| room.id == "!low:localhost")
+        })
+        .await;
+        handle.send(MatrixCmd::Shutdown);
+        while events.recv().await.is_some() {}
+        let _ = std::fs::remove_dir_all(&root);
+        let shown = last.iter().any(|room| room.preview.is_some());
+        assert!(previews || !shown, "no line is made while they are off");
+        ids(&last)
+    }
+
+    /// The SDK sorts the room list by the time of each room's latest message. It keeps that
+    /// time with the room, and goes on with it only for rooms that are followed. Without
+    /// previews nobody here asks for that: the SDK's sync does, for each room it brings news
+    /// of. Should it stop to, the room would keep its old place, with a time from when the
+    /// previews were on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_room_with_a_new_message_moves_up_with_previews_and_without_them() {
+        for previews in [true, false] {
+            assert_eq!(
+                order_after_a_message(previews).await,
+                ["!low:localhost", "!top:localhost"],
+                "previews: {previews}"
+            );
+        }
     }
 }

@@ -26,13 +26,17 @@ use matrix_sdk::encryption::verification::VerificationRequest;
 use matrix_sdk::ruma::api::client::sync::sync_events::DeviceLists;
 use matrix_sdk::ruma::events::key::verification::done::ToDeviceKeyVerificationDoneEvent;
 use matrix_sdk::ruma::events::room::encrypted::OriginalSyncRoomEncryptedEvent;
+use matrix_sdk::ruma::events::secret::request::SecretName;
 use matrix_sdk::ruma::events::{AnyMessageLikeEvent, AnyTimelineEvent, AnyToDeviceEvent};
 use matrix_sdk::ruma::serde::Raw;
-use matrix_sdk::ruma::{MilliSecondsSinceUnixEpoch, RoomId, UserId};
+use matrix_sdk::ruma::{MilliSecondsSinceUnixEpoch, RoomId, TransactionId, UserId};
 use matrix_sdk::{Client, ClientBuildError, ClientBuilder};
 use matrix_sdk_base::cross_process_lock::CrossProcessLockConfig;
+use matrix_sdk_base::crypto::store::types::{Changes, DEHYDRATION_KEY_SECRET_NAME};
 use matrix_sdk_base::crypto::store::{DynCryptoStore, IntoCryptoStore};
-use matrix_sdk_base::crypto::{EncryptionSyncChanges, RoomEventDecryptionResult};
+use matrix_sdk_base::crypto::{
+    EncryptionSyncChanges, GossipRequest, RoomEventDecryptionResult, SecretInfo,
+};
 use matrix_sdk_base::{BaseClient, DmRoomDefinition};
 
 #[derive(Clone, Default)]
@@ -244,6 +248,79 @@ impl CryptoHandle {
             },
             Ok(RoomEventDecryptionResult::UnableToDecrypt(_)) | Err(_) => None,
         }
+    }
+
+    /// Queues fresh `m.secret.request` to-device events for the secrets this device still
+    /// lacks (cross-signing private keys, backup decryption key, and the dehydrated-device
+    /// pickle key), replacing any already-sent request for the same secret.
+    ///
+    /// Returns `true` when at least one unsent secret request is waiting in the store after
+    /// this call (newly queued or already unsent), so the caller should wake the encryption
+    /// sync to send it promptly.
+    pub(super) async fn ask_for_missing_secrets(&self, client: &Client) -> bool {
+        let Some(inner) = self.inner.as_ref().and_then(Weak::upgrade) else {
+            return false;
+        };
+        let machine = inner.olm_machine().await.clone();
+        let Some(machine) = machine else {
+            return false;
+        };
+        let mut queued = match machine.query_missing_secrets_from_other_sessions().await {
+            Ok(queued) => queued,
+            Err(err) => {
+                tracing::warn!(
+                    why = %crate::logsafe::kind_any(&err.into()),
+                    "could not ask other devices for missing keys"
+                );
+                false
+            }
+        };
+        // `query_missing_secrets_from_other_sessions` omits the dehydrated-device pickle key
+        // that `IdentitiesBeingVerified::request_missing_secrets` asks for at verification.
+        if let Some(store) = self.open(client) {
+            let unsent = match store.get_unsent_secret_requests().await {
+                Ok(unsent) => unsent,
+                Err(err) => {
+                    tracing::warn!(
+                        why = %crate::logsafe::kind_any(&err.into()),
+                        "could not read pending key requests"
+                    );
+                    return queued;
+                }
+            };
+            if unsent
+                .iter()
+                .any(|req| matches!(req.info, SecretInfo::SecretRequest(_)))
+            {
+                queued = true;
+            }
+            let dehydration = SecretName::from(DEHYDRATION_KEY_SECRET_NAME);
+            let dehydration_info = SecretInfo::SecretRequest(dehydration);
+            let already_unsent = unsent.iter().any(|req| req.info == dehydration_info);
+            if !already_unsent
+                && matches!(store.load_dehydrated_device_pickle_key().await, Ok(None))
+                && let Some(user_id) = client.user_id()
+            {
+                let request = GossipRequest {
+                    request_recipient: user_id.to_owned(),
+                    request_id: TransactionId::new(),
+                    info: dehydration_info,
+                    sent_out: false,
+                };
+                let changes = Changes {
+                    key_requests: vec![request],
+                    ..Changes::default()
+                };
+                match store.save_changes(changes).await {
+                    Ok(()) => queued = true,
+                    Err(err) => tracing::warn!(
+                        why = %crate::logsafe::kind_any(&err.into()),
+                        "could not save key request for the stored device"
+                    ),
+                }
+            }
+        }
+        queued
     }
 
     /// Whether anything still holds the store.

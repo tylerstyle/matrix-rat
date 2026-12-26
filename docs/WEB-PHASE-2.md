@@ -624,6 +624,17 @@ the text target in focus (Send, Log in, Next, Search, …): it sends `ShellComma
 Send action in the composer, Enter elsewhere) and `preventDefault` leaves the soft keyboard as
 it is (open stays open, closed stays closed).
 
+Since 1.9.2 a computer has the field too (`web/src/typing.rs`): with a mouse or a trackpad
+`mr.text_field=auto` lays it invisibly over the focused text and gives it the browser's focus,
+since only there do dead keys, the Compose key and input methods work. The app still takes
+every other key itself, and no pointer reaches the field. What an input method makes goes to
+the app as `InputEvent::Edit`; the field holds the app's text around the caret only, as the
+browser takes milliseconds to lay out a long draft with every key. For a secret the field is
+always empty: what a dead key makes goes to the app as the keys that would type it, what a
+password manager puts there is dropped, and the app's secret is never in the page. It is a
+password field, or in Firefox, whose password manager opens a list over those, a text field
+with `ime-mode: disabled`. `mr.text_field=never` is the page without a field.
+
 **The grid follows the visual viewport**, as in the test build (`web.rs:364-385`): on every
 change of the visual viewport the page's height and top follow it (`--vv-height` and
 `--vv-top` on a fixed `body`; dropped while pinch-zoomed, so a zoom keeps the full size), and

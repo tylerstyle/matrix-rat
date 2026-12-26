@@ -198,6 +198,12 @@ no analytics, and nothing loaded from another origin. It needs Safari 16.4 (iOS 
   (with `1×`–`2×` speed and lock-screen privacy), opt-in voice recording, inline video
   playback, and streaming encrypted uploads up to **100 MiB** (large files and multi-file
   batches past 20 MB are read and encrypted in slices one at a time so normal messages never wait).
+- **Accents and input methods on a computer:** Dead keys (`´`, then `e`), the Compose key, input
+  methods (Japanese, Chinese, Korean and others) and the system's emoji window type wherever
+  you type; for a password dead keys and the Compose key do, and input methods stay off, as in
+  any password field. On a Mac, Option with `E`, `U`, `I`, `N` or `` ` `` begins an accent in the message
+  box and in other text fields; in the room list `Option-N`, `-U`, `-E` and `-I` stay shortcuts
+  until you type into its filter, and a key you set yourself in `[keys]` always comes first.
 - **Phones:** Native soft keyboard, square `➤` Send button, touch key bar (`☰ · Esc Tab Ctrl Alt · ↵ ← ↑ ↓ → · Paste`), swipe inertia, pinch-to-resize text, and pinch-zoom plus horizontal swipe (at `1×` zoom) in the picture viewer.
 - **Notifications & Web Push:** Open-tab notifications and app icon badges via **Settings →
   Notifications → Allow**, plus opt-in **Settings → Notifications when closed** (Web Push,
@@ -401,7 +407,21 @@ part-way (the session ended: you were signed out, or it expired) go as far as th
 you are told how many were not sent, to attach them again. If the connection itself stops
 unexpectedly (and restarts), the messages and files on their way come back at once, the
 oldest message on top: of files sent together, those that did not go are attached again
-(their caption went with the first). Messages still waiting in the
+(their caption went with the first).
+Of files sent together one may turn out not to be sendable when its turn comes: gone, not
+readable, too large. If it is the first, none is sent, and all of them come back with their
+caption. Any other goes back into the composer by itself, with a word on which one and why,
+and the rest is sent (of several, one line counts them and names the first). What you have
+begun there meanwhile stays as it is: new files stay in front, with their caption. Until you
+could see that the file is back, Enter sends what you wrote without it, and clearing the
+draft or `Backspace` leaves it there.
+The terminal app reads files from the disk for four sends at a time. What you send beyond
+that (large videos from a slow network share, say) says `◌ waiting` until one of them is
+through, and then goes in the order you sent it, `◌ sending` while it is read. `Del` takes a
+waiting file off, and with the last one its caption comes back. Sixteen sends can wait; one
+more stays in the composer. If the app ends before their turn came, the next start tells you
+of them.
+Messages still waiting in the
 send queue from an earlier run go out once the app has caught up, without opening their
 room. Others see that you are typing only while you type: not for text that comes back
 into the composer (a discarded message, the editor's, a draft), nor while you scroll or
@@ -491,6 +511,16 @@ itself), and once you are in the new room the old one leaves the room list (a li
 `"↖ Go to the old room"`; both ways are in the command palette too. Rooms with an active call show `● call` in the list and a `"call in progress"`
 banner with `" Open call "` (`V` opens the room's verified `matrix.to` link in the browser);
 incoming calls show a ringing banner/notice with `" Decline "`.
+
+**Lists that change while you look at them.** In Room info (join requests, a space's rooms, image
+packs, addresses), the ignored users, the pinned and the saved messages, the highlight stays with
+its entry, wherever that moves. When the entry itself goes, because someone took back a request to
+join, say, or because you just removed it, nothing is highlighted until you choose: `↓` goes to the
+entry that has come to its place, `↑` to the one above. So `Enter` or `Del`, pressed twice or a
+moment late, never acts on another one. For a moment after a change nothing else does either: a
+click is not taken where something else stood just before, nor a key right after such a click, nor
+one where the same steps would have led to another entry in the list you saw. The status line then
+says that the list just changed.
 
 **Inviting someone** (`/invite`, "Invite someone…" in Room info, or the command palette) says
 what they will be able to read of the past. In an encrypted room whose history is open to new
@@ -1025,13 +1055,17 @@ There is no command that lists or removes profiles; a profile is its two folders
   in the profile's data folder, readable by you only (mode 0600), **as plain text outside
   the encrypted store**, until that account reconnects and hands them back to the
   encrypted store. So are drafts saved in the last 10 seconds before the connection
-  stopped (they may not have reached the store), and drafts kept when the session ends
-  without a logout (it expired, or another login is asked for). A file left by an earlier
-  run is read before a quit replaces it, and what it holds is kept below this run's
-  edits; one that cannot be read within 2 seconds is left as it is, and this run's drafts
-  are then not written. Once its drafts are back in the store the file is removed; if it
-  cannot be, it is renamed `pending-drafts.json.flushed`, or else emptied where it is, so
-  it is never applied twice. A damaged file is put aside next to it
+  stopped (they may not have reached the store), drafts the store could not take until
+  you quit (the disk is full), and drafts kept when the session ends without a logout (it
+  expired, or another login is asked for). If it ended for good, the next login begins with
+  an empty store, so the drafts of all conversations you had open in that session are kept.
+  At the next start they go where the drafts are; if you have begun to write there
+  meanwhile, above that, with an empty line between. Each stays in the file until the store has it, and then the file is
+  removed; if it cannot be, it is renamed `pending-drafts.json.flushed`, or else emptied
+  where it is, so it is never applied twice. A file left by an earlier run is read before a
+  quit replaces it, and what it holds is kept above this run's edits; one that cannot be
+  read within 2 seconds is left as it is, and this run's drafts are then not written. A
+  damaged file is put aside next to it
   (`pending-drafts.json.damaged`); a file written by a newer matrix-rat is left
   untouched. A file of another account is kept while you are logged in as a different
   one, but a quit while disconnected that has drafts of its own to write replaces it (the
@@ -1484,12 +1518,12 @@ There is no command that lists or removes profiles; a profile is its two folders
   with `↑`/`↓`, `PgUp`/`PgDn` or the wheel.
 - **"⚠ keys missing — fix"** in the status line: this device is verified, but it did not
   get your signing keys, so it cannot verify your other devices or other people, and
-  older encrypted messages may stay locked. That can happen, rarely, when the new device
-  said "They match" before the old one (a race in the Matrix library matrix-rat builds
-  on), or when the other device never sent the keys. Click it: verify this device again
-  with another one (this time the keys come along), or enter your recovery key. Starting
-  a verification of this session from the other device works too. matrix-rat waits 30
-  seconds after a verification before it says so: the keys normally come within seconds.
+  older encrypted messages may stay locked. That happens when the other device went
+  offline before sending the keys or never sends them; matrix-rat asks again
+  automatically if they do not arrive right after verification. Click it: verify this
+  device again with another one, or enter your recovery key. Starting a verification of
+  this session from the other device works too. matrix-rat waits 30 seconds after a
+  verification before it says so: the keys normally come within seconds.
 - **Passwords, passphrases and the recovery key** are wiped from matrix-rat's own
   memory when they have been sent or their field is closed. A paste goes in as it is,
   spaces included; only its first line is taken, and control characters are dropped.

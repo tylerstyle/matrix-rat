@@ -9,6 +9,7 @@ use ratatui::text::{Line, Span};
 use super::hit::{HitId, InputTarget};
 use super::modal::{centered, field, popup, row};
 use crate::app::App;
+use crate::rowguard::CHOOSE_ANOTHER;
 use crate::saved::{
     Preset, RemindForm, Reminder, RoomLabel, SavedItem, SavedPopup, SavedText, Stage, WHEN_FORMS,
     when_label,
@@ -24,6 +25,7 @@ const FORM_WIDTH: u16 = 60;
 
 pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, state: &mut SavedPopup) {
     if matches!(state.stage, Stage::Remind(_)) {
+        state.guard.hidden();
         draw_form(frame, app, area, state);
     } else {
         draw_list(frame, app, area, state);
@@ -34,21 +36,21 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect, state: &mut SavedPopu
     let w = area.width.saturating_sub(4).clamp(24, 72);
     let h = area.height.saturating_sub(2).clamp(8, 22);
     let Some(rect) = centered(area, w, h) else {
+        state.guard.hidden();
         return;
     };
-    let inner = popup(
-        frame,
-        app,
-        area,
-        rect,
-        "Saved messages",
-        "Enter go to · r reminder · Del remove · Esc close",
-    );
+    state.guard.drawn();
+    let len = app.bookmarks.store.len();
+    let footer = if state.guard.nobody() && len > 0 {
+        format!("{CHOOSE_ANOTHER} · Esc close")
+    } else {
+        "Enter go to · r reminder · Del remove · Esc close".to_owned()
+    };
+    let inner = popup(frame, app, area, rect, "Saved messages", &footer);
     let theme = app.theme.clone();
     if inner.width < 10 || inner.height < 2 {
         return;
     }
-    let len = app.bookmarks.store.len();
     if len == 0 {
         state.page = 0;
         let key = app
@@ -82,6 +84,7 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect, state: &mut SavedPopu
             inner.width,
             (ENTRY_ROWS as u16).min(inner.bottom().saturating_sub(y)),
         );
+        state.guard.row_at(at, index);
         draw_entry(frame, app, &theme, at, state, (index, item));
     }
 }
@@ -96,7 +99,7 @@ fn draw_entry(
 ) {
     let clock = app.bookmarks.clock.clone();
     let (now, now_local) = (clock.now_secs(), clock.now_local());
-    let selected = index == state.selected;
+    let selected = state.guard.highlighted(state.selected) == Some(index);
     let base = if selected {
         theme.style(Role::Pill)
     } else {

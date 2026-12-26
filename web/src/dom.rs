@@ -219,9 +219,35 @@ pub(crate) fn note_own_login(runs: bool) {
     let _ = call_crash_overlay("noteOwnLogin", Some(&JsValue::from_bool(runs)));
 }
 
+/// The class of `#field` where it is a computer's
+/// ([`FieldPresentation::Desktop`](crate::field::FieldPresentation::Desktop)).
+pub(crate) const DESKTOP_FIELD: &str = "mr-field-desktop";
+
+/// Whether a text field can keep input methods away as a password field does (`ime-mode` in the
+/// style sheet; of today's browsers only Firefox knows it).
+pub(crate) fn text_can_be_private() -> bool {
+    thread_local! {
+        static KNOWN: bool = web_sys::css::supports_with_value("ime-mode", "disabled").unwrap_or(false);
+    }
+    KNOWN.with(|known| *known)
+}
+
+/// What on the page has the focus: `None` when nothing has it but the page itself.
+pub(crate) fn focused_element() -> Option<Element> {
+    let active = document().and_then(|doc| doc.active_element())?;
+    (!matches!(active.tag_name().as_str(), "BODY" | "HTML")).then_some(active)
+}
+
+/// Whether the user has marked some of the page's own text (the top bar's).
+pub(crate) fn page_text_selected() -> bool {
+    document()
+        .and_then(|doc| doc.get_selection().ok().flatten())
+        .is_some_and(|selection| !selection.is_collapsed())
+}
+
 /// Focuses `el` with `{ preventScroll: true }` (falling back to plain `focus()`) so tall
 /// landscape phone overlays do not scroll "matrix-rat stopped." off the top (`#21`).
-fn focus_no_scroll(el: &HtmlElement) {
+pub(crate) fn focus_no_scroll(el: &HtmlElement) {
     let opts = FocusOptions::new();
     opts.set_prevent_scroll(true);
     if el.focus_with_options(&opts).is_err() {
@@ -367,7 +393,7 @@ pub(crate) fn js_crash_teardown() {
     if let Some(field) = element("field") {
         let _ = field.set_attribute("hidden", "");
         let classes = field.class_list();
-        let _ = classes.remove_2("mr-field-overlay", "mr-field-focused");
+        let _ = classes.remove_3("mr-field-overlay", "mr-field-focused", DESKTOP_FIELD);
     }
     if let Some(vp) = element("video-player").and_then(|el| el.dyn_into::<HtmlMediaElement>().ok())
     {
@@ -792,6 +818,15 @@ pub(crate) fn is_desktop_safari() -> bool {
     crate::field::is_desktop_safari_ua(&ua, nav.max_touch_points())
 }
 
+/// Whether the browser runs on a Mac ([`crate::typing::is_mac_ua`]).
+pub(crate) fn is_mac() -> bool {
+    window().is_some_and(|window| {
+        let nav = window.navigator();
+        let agent = nav.user_agent().unwrap_or_default();
+        crate::typing::is_mac_ua(&agent, nav.max_touch_points())
+    })
+}
+
 /// Positions the invisible phone text-field overlay (`#field.mr-field-overlay`) over the
 /// focused text's grid cells using CSSOM custom properties scoped to `#field` (avoiding
 /// inherited custom-property invalidation across `#term_ratzilla_grid`).
@@ -846,11 +881,16 @@ pub(crate) fn reset_page_scroll() {
     }
 }
 
-/// Whether the focused element is one that brings up the on-screen keyboard.
+/// Whether the focused element is one that brings up the on-screen keyboard. The field of a
+/// computer ([`crate::typing`]) is none: it has the focus nearly always.
 fn text_control_focused() -> bool {
     let Some(active) = document().and_then(|document| document.active_element()) else {
         return false;
     };
+    let on_a_computer = |field: Element| field.class_list().contains(DESKTOP_FIELD);
+    if active.parent_element().is_some_and(on_a_computer) {
+        return false;
+    }
     if let Some(input) = active.dyn_ref::<HtmlInputElement>() {
         return matches!(
             input.type_().as_str(),

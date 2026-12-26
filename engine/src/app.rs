@@ -52,6 +52,7 @@ mod recovery;
 mod replaced;
 mod rooms;
 mod rooms_bar;
+mod rowguard;
 mod safety;
 mod saved;
 pub mod search;
@@ -71,8 +72,8 @@ pub(crate) use attach::Scope;
 pub use attach::{AttachState, ReloadLoses};
 #[cfg(not(target_family = "wasm"))]
 pub use drafts::{
-    PendingDraftsLoad, empty_pending_drafts_in_place, load_pending_drafts_for_user,
-    write_pending_drafts,
+    PendingDraftsFile, PendingDraftsLoad, empty_pending_drafts_in_place,
+    load_pending_drafts_for_user, write_pending_drafts,
 };
 pub use emoji_browser::{
     BrowserEmojiEntry, BrowserEmojiSection, BrowserEmojiState, BrowserQuickReact,
@@ -86,7 +87,7 @@ pub(crate) use media::ViewerNav;
 pub use notes::WavRequest;
 pub use picked::FilePlace;
 pub use playback::{AudioState, AudioView};
-pub use text_field::{EnterHint, LineKind, SecretKind, TextFocus, TextKind};
+pub use text_field::{EnterHint, LineKind, SecretKind, TextFocus, TextKind, TextPlace};
 pub use transcode::ConvertView;
 pub use voice::{RecordingView, TakePhase};
 
@@ -132,6 +133,9 @@ const TOAST_SHORT: usize = 60;
 /// and for how long a detailed one stands for its room.
 const COUNT_NOTICE_WAIT: Duration = Duration::from_millis(1500);
 const DETAILED_COVERS: Duration = Duration::from_secs(10);
+/// For how long a count-based one stands for a detailed one that comes late: that one is
+/// for a message no older than this.
+const COUNTED_COVERS: Duration = crate::matrix::NOTICE_FRESH;
 /// Notification limits: per room, and in all within a window.
 const NOTICE_PER_ROOM: Duration = Duration::from_secs(5);
 const NOTICE_WINDOW: Duration = Duration::from_secs(30);
@@ -606,6 +610,10 @@ pub struct SidebarState {
     /// `CloseChat`, `set_focus`, empty sidebar tap, session reset, or when the shell's
     /// native field loses DOM focus).
     pub filter_active: bool,
+    /// Whether the room filter was opened to type into (`Action::FocusRoomFilter`, a click on
+    /// it) and nothing was typed there since. After that its text says whether the keys are
+    /// the filter's or the list's ([`TextPlace::RoomList`]).
+    pub filter_opened: bool,
     /// Session-only quick filter: only show unread rooms (plus the open room).
     pub unread_only: bool,
     /// Session-only quick filter: only show direct chats (plus the open room).
@@ -919,9 +927,11 @@ pub struct App {
     pub(crate) notification_permission: crate::notify::NotificationPermission,
     notification_preview: bool,
     /// Notifications made from a risen unread count, waiting to see whether a
-    /// detailed one arrives for the same room; and when each room last got one.
+    /// detailed one arrives for the same room; and when each room last got one, a
+    /// detailed one and one of the count.
     count_notices: Vec<(Instant, crate::matrix::Notice)>,
     detailed_notices: std::collections::HashMap<String, Instant>,
+    counted_notices: std::collections::HashMap<String, Instant>,
     /// Two lines per room in the room list, the second with the latest message.
     pub(crate) room_previews: bool,
     /// For which rooms the homeserver is asked to preview links (off by default).
@@ -1554,6 +1564,7 @@ impl App {
             notification_preview: true,
             count_notices: Vec::new(),
             detailed_notices: Default::default(),
+            counted_notices: Default::default(),
             room_previews: false,
             link_previews: crate::config::LinkPreviews::Off,
             date_style: crate::dates::DateStyle::DayMonth,
@@ -3735,6 +3746,33 @@ impl App {
         self.pending_notices.push(notice);
     }
 
+    /// A notification with sender and text: it is shown in place of one of the count that
+    /// waits for the same room.
+    fn on_detailed_notice(&mut self, notice: crate::matrix::Notice) {
+        self.detailed_notices
+            .insert(notice.room_id.clone(), Instant::now());
+        self.count_notices
+            .retain(|(_, waiting)| waiting.room_id != notice.room_id);
+        self.on_notice(notice);
+    }
+
+    /// One that comes some time after its message. If the count of its room was told
+    /// meanwhile, the message was: not again. If one of the count still waits, that is this
+    /// message or a newer one.
+    fn on_late_notice(&mut self, notice: crate::matrix::Notice) {
+        let waits = self
+            .count_notices
+            .iter()
+            .any(|(_, waiting)| waiting.room_id == notice.room_id);
+        let told = self
+            .counted_notices
+            .get(&notice.room_id)
+            .is_some_and(|at| at.elapsed() < COUNTED_COVERS);
+        if waits || !told {
+            self.on_detailed_notice(notice);
+        }
+    }
+
     /// The user clicked the desktop notification of a room: that room is opened, as
     /// if picked in the room list. Not while a question is open that has to be
     /// answered first (logging in, the recovery key, a device verification), and not
@@ -3838,12 +3876,16 @@ impl App {
         self.count_notices = waiting;
         self.detailed_notices
             .retain(|_, at| at.elapsed() < DETAILED_COVERS);
+        self.counted_notices
+            .retain(|_, at| at.elapsed() < COUNTED_COVERS);
         for (_, notice) in due {
             let covered = self
                 .detailed_notices
                 .get(&notice.room_id)
                 .is_some_and(|at| at.elapsed() < DETAILED_COVERS);
             if !covered {
+                self.counted_notices
+                    .insert(notice.room_id.clone(), Instant::now());
                 self.on_notice(notice);
             }
         }
@@ -4401,6 +4443,7 @@ impl App {
         self.space_at = None;
         self.space_rooms.clear();
         self.sidebar.filter_active = false;
+        self.sidebar.filter_opened = false;
         self.sidebar.unread_only = false;
         self.sidebar.people_only = false;
         self.session_started = None;
@@ -4409,6 +4452,7 @@ impl App {
         self.os_requests.push(OsRequest::ClearNoticeIcons);
         self.count_notices.clear();
         self.detailed_notices.clear();
+        self.counted_notices.clear();
         self.shown_notices.clear();
         self.row_cache = None;
         self.session_restarting = false;
@@ -4514,6 +4558,7 @@ impl App {
 
     fn set_focus(&mut self, pane: Pane) {
         self.sidebar.filter_active = false;
+        self.sidebar.filter_opened = false;
         if self.chat_closed {
             // No chat is open: there are no messages and no composer to go to, and
             // the list's cursor stays where the user has it.
@@ -4624,17 +4669,7 @@ impl App {
                 typing: false,
             });
         }
-        // An edit belongs to its room; any aside draft whose command became plain text
-        // returns to the composer before the draft is saved to the store.
-        self.cancel_compose();
-        self.reclaim_aside_if_plain();
-        self.save_draft();
-        // If the carried command was cleared to empty, put its aside draft (and marks)
-        // back onto the room; if a command is still typed, its own marks stay with it
-        // while the aside draft and its marks stay together in `drafts.aside`.
-        if self.composer.text().trim().is_empty() {
-            self.restore_aside_draft();
-        }
+        self.settle_draft();
         let draft = self.composer.take();
         if let Some(room) = self.open_index().and_then(|open| self.rooms.get_mut(open)) {
             let old_id = room.id.clone();
@@ -6039,6 +6074,20 @@ impl App {
         }
     }
 
+    /// Before the open conversation is left, for another one or for none: an edit is given up,
+    /// as it belongs to the messages there, and the unsent text goes to the store while it
+    /// still is the open draft. A draft kept aside for a command that has become plain text, or
+    /// was deleted, is in the composer again after that, with its marks: else it would be
+    /// hidden there at the return. One whose command is still typed stays aside.
+    fn settle_draft(&mut self) {
+        self.cancel_compose();
+        self.reclaim_aside_if_plain();
+        self.save_draft();
+        if self.composer.text().trim().is_empty() {
+            self.restore_aside_draft();
+        }
+    }
+
     fn cancel_compose(&mut self) {
         if matches!(self.compose_mode, ComposeMode::Edit(_)) {
             self.end_edit();
@@ -6118,6 +6167,7 @@ impl App {
             Action::FocusRoomFilter => {
                 self.set_focus(Pane::Sidebar);
                 self.sidebar.filter_active = true;
+                self.sidebar.filter_opened = true;
                 self.sidebar.filter.clear();
                 self.sidebar.cursor = 0;
             }
@@ -7460,6 +7510,7 @@ impl App {
                 #[cfg(not(target_family = "wasm"))]
                 if !self.is_demo() && !self.offline_drafts.is_file_applied_for(&user_id) {
                     self.pending_drafts_load_user = Some(user_id.clone());
+                    self.offline_drafts.file_due_for(&user_id);
                 }
                 self.user_id = Some(user_id);
                 self.send_matrix(MatrixCmd::Previews(self.room_previews));
@@ -7767,13 +7818,8 @@ impl App {
             MatrixEvent::LinkPreview { url, result } => self.on_link_preview(&url, result),
             MatrixEvent::Spaces(_) if self.logged_out => {}
             MatrixEvent::Spaces(spaces) => self.apply_spaces(spaces),
-            MatrixEvent::Notice(notice) => {
-                self.detailed_notices
-                    .insert(notice.room_id.clone(), Instant::now());
-                self.count_notices
-                    .retain(|(_, waiting)| waiting.room_id != notice.room_id);
-                self.on_notice(notice);
-            }
+            MatrixEvent::Notice(notice) => self.on_detailed_notice(notice),
+            MatrixEvent::LateNotice(notice) => self.on_late_notice(notice),
             MatrixEvent::SuppressedNotice { room_id } => {
                 self.detailed_notices
                     .insert(room_id.clone(), Instant::now());
@@ -7792,6 +7838,9 @@ impl App {
             MatrixEvent::CrossSigningSetUp(result) => self.on_cross_signing_set_up(result),
             MatrixEvent::UploadLimit(bytes) => self.attach.limit = Some(bytes),
             MatrixEvent::FilesNotSent { send, reason } => self.on_files_not_sent(send, reason),
+            MatrixEvent::FileOfSend { send, at, result } => {
+                self.on_file_of_send(send, at, result);
+            }
             MatrixEvent::FilesSent(send) => self.on_files_sent(send),
             MatrixEvent::FilesPartlySent { send, from, reason } => {
                 self.on_files_partly_sent(send, from, &reason);
@@ -7826,6 +7875,7 @@ impl App {
                     self.on_stored_draft(room_id, thread, text);
                 }
             }
+            MatrixEvent::DraftSaved { room_id, thread } => self.on_draft_saved(room_id, thread),
             MatrixEvent::DraftNotSaved { room_id, thread } => {
                 self.on_draft_not_saved(room_id, thread);
             }
@@ -8276,12 +8326,14 @@ impl App {
                 || self.sidebar.people_only)
         {
             self.sidebar.filter.clear();
+            self.sidebar.filter_opened = false;
             self.sidebar.unread_only = false;
             self.sidebar.people_only = false;
             self.sidebar.cursor = 0;
             self.sidebar.reveal_cursor = true;
         } else if self.chat_closed {
             // Nothing is left to step back from: the room list is all there is.
+            self.sidebar.filter_opened = false;
         } else if self.focus != Pane::Composer {
             self.set_focus(Pane::Composer);
         } else if self.compose_mode != ComposeMode::Normal {
@@ -8308,6 +8360,7 @@ impl App {
         }
         let before = self.keys_place();
         self.look_at_unseen_draft(input);
+        self.look_at_files_back(input);
         // (Esc held down asks nothing and answers nothing: `on_modal_key`.)
         let esc_held = matches!(
             &event,
@@ -8613,6 +8666,23 @@ impl App {
         Self::is_plain_app_key(code, mods)
     }
 
+    /// Whether `key` does something here because the user said so in `[keys]` (or in the
+    /// key editor), and not because the preset does. A shell on a Mac asks: Option with some
+    /// letters begins an accent there, which goes before the preset's shortcut in a text field,
+    /// but not before the user's own.
+    pub fn binds_by_choice(&self, key: KeyEvent) -> bool {
+        let covered = self.modal.is_some()
+            || self.help_open
+            || self.images.viewer_open()
+            || self.video_open();
+        let context = match self.focus {
+            Pane::Sidebar => Context::Sidebar,
+            Pane::Timeline => Context::Timeline,
+            Pane::Composer => Context::Composer,
+        };
+        !covered && self.keymap.is_own(context, key) && self.binds(key)
+    }
+
     fn on_key(&mut self, key: KeyEvent) {
         self.on_key_from(key, KeyFrom::Keys);
     }
@@ -8742,6 +8812,7 @@ impl App {
                 }
                 if outcome.changed() {
                     self.sidebar.filter_active = true;
+                    self.sidebar.filter_opened = false;
                     self.sidebar.cursor = 0;
                     self.sidebar.reveal_cursor = true;
                 }
@@ -8762,6 +8833,7 @@ impl App {
             self.cancel_compose();
             return true;
         }
+        let waits = self.unseen_draft_in_caption().map(str::to_owned);
         // What is attached goes with the draft.
         let had_files = self.clear_attachments();
         // Also with nothing typed: a reply or an edit that was begun is given up (an
@@ -8770,6 +8842,7 @@ impl App {
         if !self.composer.is_empty() || composing {
             // A stored draft that came above it in this very moment was not meant.
             let unseen = self.unseen_draft_in_composer().map(str::to_owned);
+            let unseen = unseen.or(waits);
             let marks = self.take_marks_of_unseen(unseen.as_ref().map_or(0, String::len));
             self.composer.take();
             self.clear_completion_marks();
@@ -9037,6 +9110,7 @@ impl App {
             Pane::Sidebar => {
                 if self.sidebar.filter.paste(first_line).changed() {
                     self.sidebar.filter_active = true;
+                    self.sidebar.filter_opened = false;
                     self.sidebar.cursor = 0;
                     self.sidebar.reveal_cursor = true;
                 }
@@ -9066,6 +9140,10 @@ impl App {
             return;
         }
         if self.menu_mouse(&mouse, hit) {
+            return;
+        }
+        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) && self.clicked_unseen(hit)
+        {
             return;
         }
         #[expect(
@@ -9180,6 +9258,7 @@ impl App {
                         self.cancel_pending_jump();
                         self.set_focus(Pane::Sidebar);
                         self.sidebar.filter_active = true;
+                        self.sidebar.filter_opened = true;
                         if let Some((rect, _)) = hit_rect {
                             let rel_col =
                                 mouse.column.saturating_sub(rect.x.saturating_add(3)) as usize;
@@ -9280,13 +9359,7 @@ impl App {
                     Some(HitId::Menu(_)) => {}
                     Some(HitId::KeybindRow(index)) => self.click_keybind_row(index),
                     Some(HitId::KeybindBtn(button)) => self.click_keybind_button(button),
-                    Some(HitId::IgnoredRow(index)) => {
-                        if let Some(Modal::IgnoredUsers(popup)) = &mut self.modal
-                            && index < popup.filtered.len()
-                        {
-                            popup.selected = index;
-                        }
-                    }
+                    Some(HitId::IgnoredRow(index)) => self.click_ignored_user(index),
                     Some(HitId::IgnoredUnignore(index)) => self.unignore_at(index),
                     Some(HitId::ReportIgnoreToggle) => {
                         if let Some(Modal::Report(form)) = &mut self.modal {
@@ -14850,6 +14923,61 @@ mod tests {
         assert_eq!(app.pending_notices.len(), 1);
         app.toast = None;
         assert!(!screen(&mut app).contains("do not disturb"));
+    }
+
+    /// A notification that comes some time after its message (its room's members were not
+    /// known) is shown as any other. If the room's count was told meanwhile the user knows
+    /// already: not a second time for the same message.
+    #[test]
+    fn a_late_notification_is_not_shown_again_for_what_the_count_has_told() {
+        use crate::matrix::Notice;
+        use crate::notify::NotifyMode;
+        let (mut app, _terminal, _commands) = connected();
+        app.notify_mode = NotifyMode::Terminal;
+        app.session_started = Instant::now().checked_sub(SESSION_SETTLE);
+        let late = |body: &str| {
+            MatrixEvent::LateNotice(Notice {
+                room_id: "!b".into(),
+                room: "Beta".into(),
+                sender: "ann".into(),
+                body: body.into(),
+                highlight: false,
+                thread: None,
+            })
+        };
+        let counted = |count: u64| {
+            let mut beta = summary("!b", "Beta", RoomCategory::Room, 0);
+            beta.server_notifications = count;
+            MatrixEvent::Rooms(vec![summary("!a", "Alpha", RoomCategory::Room, 0), beta])
+        };
+        let shown = |app: &mut App| -> Vec<String> {
+            // (The pause of the room is over.)
+            app.shown_notices.clear();
+            let (notices, ..) = app.take_notices();
+            notices.into_iter().map(|notice| notice.body).collect()
+        };
+        // The members came at once: the count that waits goes, the message is shown.
+        app.on_matrix(counted(1));
+        app.on_matrix(late("one"));
+        app.release_count_notices(Duration::ZERO);
+        assert_eq!(shown(&mut app), ["one"]);
+        app.detailed_notices.clear();
+        // They took their time, and the count was told.
+        app.on_matrix(counted(2));
+        app.release_count_notices(Duration::ZERO);
+        assert_eq!(shown(&mut app), ["2 new messages"]);
+        app.on_matrix(late("two"));
+        assert_eq!(shown(&mut app), [""; 0]);
+        // One more message came, and its count waits still.
+        app.on_matrix(counted(3));
+        app.on_matrix(late("three"));
+        app.release_count_notices(Duration::ZERO);
+        assert_eq!(shown(&mut app), ["three"]);
+        // Do not disturb holds a late one back as well.
+        app.counted_notices.clear();
+        app.do_not_disturb = true;
+        app.on_matrix(late("four"));
+        assert_eq!(shown(&mut app), [""; 0]);
     }
 
     #[test]

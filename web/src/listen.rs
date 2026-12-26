@@ -10,14 +10,14 @@ use std::time::Duration;
 
 use matrix_rat_engine::engine::{
     BarKey, InputEvent, Instant, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
-    ShellCommand, TextKind, sleep_until, yield_turn,
+    ShellCommand, TextKind, Zeroizing, sleep_until, yield_turn,
 };
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{
-    AddEventListenerOptions, BeforeUnloadEvent, ClipboardEvent, DragEvent, Element, Event,
-    EventTarget, HtmlElement, InputEvent as DomInputEvent, KeyboardEvent, MediaQueryList,
-    PageTransitionEvent, PointerEvent, TouchEvent, VisualViewport, WheelEvent,
+    AddEventListenerOptions, BeforeUnloadEvent, ClipboardEvent, CompositionEvent, DragEvent,
+    Element, Event, EventTarget, HtmlElement, InputEvent as DomInputEvent, KeyboardEvent,
+    MediaQueryList, PageTransitionEvent, PointerEvent, TouchEvent, VisualViewport, WheelEvent,
 };
 
 use crate::dom;
@@ -29,6 +29,7 @@ use crate::notify_dom;
 use crate::pictures::DprWatchState;
 use crate::pointer::{self, PinchStart, PinchZoom, TouchEffect, TouchGesture, WheelScroll};
 use crate::shell::{Shell, Work};
+use crate::typing::{self, Step};
 use crate::viewport;
 
 /// A mouse press on the grid, while it is held: the pointer, its button, the cell it
@@ -816,19 +817,39 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
         })?;
         on(&target, "input", {
             let shell = shell.clone();
-            move |_| field_input(&shell)
+            move |event| {
+                if shell.field().is_desktop() {
+                    if shell.field().is_from_target(&event) {
+                        desktop_input(&shell, event.dyn_ref::<DomInputEvent>());
+                    }
+                } else {
+                    field_input(&shell);
+                }
+            }
         })?;
         on(&target, "compositionstart", {
             let shell = shell.clone();
             move |_| {
                 shell.on_composition_start();
+                if !shell.stopped()
+                    && shell.field().is_desktop()
+                    && !shell.field().begin_desktop_composition()
+                {
+                    shell.rewrite_field();
+                }
             }
         })?;
         on(&target, "compositionend", {
             let shell = shell.clone();
-            move |_| {
+            move |event| {
                 if !shell.stopped() {
                     let generation = shell.on_composition_end(dom::now_ms());
+                    if shell.field().is_desktop() {
+                        if shell.field().is_from_target(&event) {
+                            desktop_composed(&shell, event.dyn_ref::<CompositionEvent>());
+                        }
+                        return;
+                    }
                     field_input(&shell);
                     let weak = Rc::downgrade(&shell);
                     wasm_bindgen_futures::spawn_local(async move {
@@ -849,7 +870,8 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
         on(&target, "focus", {
             let shell = shell.clone();
             move |_| {
-                if !shell.stopped() {
+                // On a computer the field follows the app, never the app the field.
+                if !shell.stopped() && !shell.field().is_desktop() {
                     shell.field().set_overlay_focused(true);
                     shell.run(Work::Input(InputEvent::Shell(ShellCommand::FocusText)));
                 }
@@ -862,6 +884,10 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
                 // while another field control already holds DOM focus.
                 if !shell.stopped() && !shell.field().is_dom_focused() {
                     shell.cancel_composition_state();
+                    if shell.field().is_desktop() {
+                        shell.field().forget_keys();
+                        return;
+                    }
                     shell.field().set_overlay_focused(false);
                     shell.set_composer_selection(None);
                     shell.clear_room_filter_active();
@@ -882,6 +908,20 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
     on(&document, "selectionchange", {
         let shell = shell.clone();
         move |_| field_selection(&shell)
+    })?;
+    // A click anywhere on the page takes the focus from the field; on a computer it is back as
+    // soon as the button is let go.
+    on(&document, "pointerup", {
+        let shell = shell.clone();
+        move |_| {
+            let weak = Rc::downgrade(&shell);
+            wasm_bindgen_futures::spawn_local(async move {
+                matrix_rat_engine::engine::yield_turn().await;
+                if let Some(shell) = weak.upgrade() {
+                    shell.recover_field_focus();
+                }
+            });
+        }
     })?;
     let send_button: EventTarget = shell.field().send_button().clone().into();
     on(&send_button, "pointerdown", {
@@ -1168,6 +1208,16 @@ fn field_beforeinput(shell: &Rc<Shell>, event: &DomInputEvent) {
     if shell.stopped() {
         return;
     }
+    if shell.field().is_desktop() {
+        let field = shell.field();
+        if !field
+            .typing()
+            .allows(&event.input_type(), field.is_composing())
+        {
+            event.prevent_default();
+        }
+        return;
+    }
     let input_type = event.input_type();
     let data = event.data();
     let (action, _) = shell.handle_field_beforeinput(&input_type, data.as_deref());
@@ -1207,8 +1257,81 @@ fn field_input(shell: &Rc<Shell>) {
     shell.run(Work::Input(InputEvent::Edit { text, cursor }));
 }
 
+/// Something was typed into the field on a computer: its text goes to the app, or, where it is
+/// not from an input method or a dead key, the app's into the field.
+fn desktop_input(shell: &Rc<Shell>, event: Option<&DomInputEvent>) {
+    if shell.stopped() {
+        return;
+    }
+    let (field, kind) = (shell.field(), event.map(DomInputEvent::input_type));
+    let typed = !field.drops_input(false)
+        && kind
+            .as_deref()
+            .is_none_or(|kind| field.typing().allows(kind, field.is_composing()));
+    if field.is_for_secret() {
+        // What a composition makes is known at its end.
+        if !field.is_composing() {
+            let inserted = typed && kind.as_deref() == Some("insertText");
+            desktop_secret(
+                shell,
+                event.filter(|_| inserted).and_then(DomInputEvent::data),
+            );
+        }
+    } else if typed {
+        desktop_edit(shell);
+    } else {
+        shell.rewrite_field();
+    }
+}
+
+/// Empties the field for a secret on a computer and hands the app what was typed there. That is
+/// what the browser says was typed, never what the field holds: a password manager may have
+/// put something there.
+fn desktop_secret(shell: &Rc<Shell>, typed: Option<String>) {
+    let typed = Zeroizing::new(typed.unwrap_or_default());
+    shell.rewrite_field();
+    for key in typing::secret_keys(&typed) {
+        shell.run(Work::Input(InputEvent::Key(key)));
+    }
+}
+
+/// A composition in the field on a computer is over. Its text is the app's already, unless the
+/// browser says the last of it only now, or right after this.
+fn desktop_composed(shell: &Rc<Shell>, event: Option<&CompositionEvent>) {
+    if shell.field().drops_input(true) {
+        shell.rewrite_field();
+    } else if shell.field().is_for_secret() {
+        desktop_secret(shell, event.and_then(CompositionEvent::data));
+    } else {
+        desktop_edit(shell);
+    }
+}
+
+/// Hands the field's text and caret on a computer to the app if they are not the app's.
+fn desktop_edit(shell: &Rc<Shell>) {
+    let Some(InputEvent::Edit { text, cursor }) = shell.desktop_edit() else {
+        shell.rewrite_field();
+        return;
+    };
+    if shell.active_text_and_cursor_matches(&text, cursor) {
+        // Out of a composition the field may still want the text around the caret.
+        shell.follow_app();
+        return;
+    }
+    // A click ends a composition and takes the focus first: the caret of a field without it is
+    // not where the app's is.
+    if !shell.field().is_dom_focused() && shell.active_text_matches(&text) {
+        return;
+    }
+    shell.run(Work::Input(InputEvent::Edit { text, cursor }));
+}
+
 /// Pushes caret movement or non-collapsed composer selection inside the focused native field to `App`.
 fn field_selection(shell: &Rc<Shell>) {
+    if !shell.stopped() && shell.field().is_desktop() {
+        shell.field().hold_caret();
+        return;
+    }
     if shell.stopped()
         || shell.is_busy()
         || !shell.field().active()
@@ -1266,6 +1389,7 @@ fn keydown(shell: &Rc<Shell>, event: &KeyboardEvent) {
                 if let Some(button) = el.dyn_ref::<HtmlElement>() {
                     let _ = button.blur();
                 }
+                shell.recover_field_focus();
                 event.prevent_default();
                 return;
             }
@@ -1338,10 +1462,10 @@ fn keydown(shell: &Rc<Shell>, event: &KeyboardEvent) {
     // Step 15: keys in the native text field edit natively unless they mean more than
     // editing (Enter, Esc, Tab, Up/Down, PageUp/PageDown, F-keys, app Ctrl/Alt chords,
     // or any key with step 14's key-bar latch active).
-    if target
+    let in_field = target
         .as_ref()
-        .is_some_and(|t| shell.field().is_field_target(t))
-    {
+        .is_some_and(|t| shell.field().is_field_target(t));
+    if in_field && !shell.field().is_desktop() {
         let (action, had_bar_modifier) = shell.route_field_key(&down, dom::now_ms());
         let key = match action {
             FieldKeyAction::Engine(key) => key,
@@ -1372,6 +1496,17 @@ fn keydown(shell: &Rc<Shell>, event: &KeyboardEvent) {
         shell.run_gesture(Work::Input(InputEvent::Key(key)), GestureFocus::KeyOrBar);
         return;
     }
+    if shell.field().is_desktop() {
+        match shell.desktop_keydown(&down, in_field) {
+            Step::Native => {}
+            Step::Stop => event.prevent_default(),
+            Step::Key(key) => {
+                event.prevent_default();
+                shell.run_gesture(Work::Input(InputEvent::Key(key)), GestureFocus::KeyOrBar);
+            }
+        }
+        return;
+    }
     let had_bar_modifier = shell.latch_active();
     let Some(key) = shell.apply_keydown(down) else {
         return;
@@ -1387,8 +1522,8 @@ fn keydown(shell: &Rc<Shell>, event: &KeyboardEvent) {
 }
 
 /// Pasted files and pictures go to `App::on_files`; otherwise pasted text becomes
-/// `InputEvent::Paste(text)` while the grid takes keys, or pastes natively into `#field`
-/// when focused (and `input` carries the result to the engine as `InputEvent::Edit`).
+/// `InputEvent::Paste(text)` while the grid takes keys and on a computer, or pastes natively
+/// into a phone's `#field` when focused (and `input` carries the result to the engine as `InputEvent::Edit`).
 fn paste(shell: &Rc<Shell>, event: &ClipboardEvent) {
     if shell.stopped() {
         return;
@@ -1398,9 +1533,11 @@ fn paste(shell: &Rc<Shell>, event: &ClipboardEvent) {
     if files_dom::paste_files(shell, event) {
         return;
     }
-    if event
-        .target()
-        .is_some_and(|target| shell.field().is_field_target(&target))
+    // On a computer the app pastes, as everywhere.
+    if !shell.field().is_desktop()
+        && event
+            .target()
+            .is_some_and(|target| shell.field().is_field_target(&target))
     {
         return;
     }
@@ -1571,6 +1708,7 @@ fn pointer_down(
         return;
     }
     shell.cancel_glide();
+    shell.field().commit_composition();
     shell.observe_pointer_type(&event.pointer_type());
     if is_touch(event) {
         shell.reset_hover_cursor();

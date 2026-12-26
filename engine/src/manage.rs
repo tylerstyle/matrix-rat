@@ -14,6 +14,7 @@ use crate::matrix::{
     RoomImagePackInfo, RoomJoinRule, RoomKnockRequest, RoomMember, RoomPermissions, SpaceChild,
 };
 use crate::model::RoomKind;
+use crate::rowguard::RowGuard;
 use crate::scroll::Drawn;
 use crate::time::Instant;
 use crate::verify::GUARD;
@@ -1330,7 +1331,7 @@ impl NewPopup {
 // ----- "Room info" -------------------------------------------------------------------
 
 /// Admin-editable or inspectable room settings inside the collapsible Room settings section.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RoomSetting {
     JoinRule,
     GuestAccess,
@@ -1514,7 +1515,7 @@ impl<T> Asked<T> {
 }
 
 /// A selectable row of the room info view.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InfoRow {
     Favourite,
     LowPriority,
@@ -1572,6 +1573,57 @@ impl InfoRow {
             | InfoRow::Setting(_)
             | InfoRow::Member(_) => "Topic",
         }
+    }
+}
+
+/// What a row of the room info stands for, whatever its number is: the same one as before
+/// where the list has changed.
+#[derive(PartialEq, Eq, Hash)]
+enum RowId<'a> {
+    Request(&'a str),
+    Child(&'a str),
+    ImagePack(&'a str),
+    Member(&'a str),
+    /// One of those there is only one of.
+    Row(InfoRow),
+}
+
+impl<'a> RowId<'a> {
+    fn all(rows: &InfoRows, details: Option<&'a RoomDetails>) -> Vec<Self> {
+        rows.iter().map(|row| Self::of(*row, details)).collect()
+    }
+
+    fn of(row: InfoRow, details: Option<&'a RoomDetails>) -> Self {
+        let named = match row {
+            InfoRow::KnockRequest(index) => details
+                .and_then(|details| details.knock_requests.get(index))
+                .map(|req| Self::Request(&req.user_id)),
+            InfoRow::Child(index) => details
+                .and_then(|details| details.space.as_ref()?.children.get(index))
+                .map(|child| Self::Child(&child.room_id)),
+            InfoRow::ImagePack(index) => details
+                .and_then(|details| details.image_packs.get(index))
+                .map(|pack| Self::ImagePack(&pack.state_key)),
+            InfoRow::Member(index) => details
+                .and_then(|details| details.members.get(index))
+                .map(|member| Self::Member(&member.user_id)),
+            InfoRow::Favourite
+            | InfoRow::LowPriority
+            | InfoRow::Pinned
+            | InfoRow::Gallery
+            | InfoRow::Notify
+            | InfoRow::Name
+            | InfoRow::Topic
+            | InfoRow::Invite
+            | InfoRow::OwnName
+            | InfoRow::AddToSpace
+            | InfoRow::RemoveFromSpace
+            | InfoRow::Leave
+            | InfoRow::AddChild
+            | InfoRow::SettingsToggle
+            | InfoRow::Setting(_) => None,
+        };
+        named.unwrap_or(Self::Row(row))
     }
 }
 
@@ -2224,8 +2276,12 @@ pub struct InfoPopup {
     /// it was left: until a row is chosen, the filter's line is what is in view and
     /// the keys for a row go to the filter.
     pub blind: bool,
-    /// Index into `Self::rows`.
+    /// Index into `Self::rows`. The highlighted row, unless none is: see `Self::current`.
     pub selected: usize,
+    /// Keeps the keys and the clicks to the row that was seen as the rows change.
+    pub guard: RowGuard,
+    /// The same for the list of the room's addresses.
+    pub address_guard: RowGuard,
     /// First line shown, and how many fit (as of the last draw).
     pub scroll: usize,
     pub page: usize,
@@ -2285,6 +2341,8 @@ impl InfoPopup {
             filter: LineEdit::new().with_max_bytes(FIELD_MAX),
             blind: false,
             selected: 0,
+            guard: RowGuard::default(),
+            address_guard: RowGuard::default(),
             scroll: 0,
             page: 10,
             reveal: true,
@@ -2315,12 +2373,12 @@ impl InfoPopup {
 
     /// What the room list says about this room and the spaces. A question about a
     /// space the room is no longer in, or that we may no longer change, is withdrawn;
-    /// the selection stays on its row, or goes to the one above where the row is gone.
+    /// the selection stays on its row, and nothing is selected where the row is gone.
     pub fn set_space_context(&mut self, in_space: Option<SpaceRef>, can_add: bool) {
         if self.in_space == in_space && self.can_add_to_space == can_add {
             return;
         }
-        let row = self.current();
+        let before = self.rows();
         let still_asked = matches!(
             (&in_space, &self.in_space),
             (Some(new), Some(old)) if new.id == old.id && new.can_edit
@@ -2330,14 +2388,16 @@ impl InfoPopup {
         }
         self.in_space = in_space;
         self.can_add_to_space = can_add;
-        let rows = self.rows();
-        self.selected = match row.and_then(|row| rows.iter().position(|r| *r == row)) {
-            Some(at) => at,
-            None => self
-                .selected
-                .saturating_sub(1)
-                .min(rows.len().saturating_sub(1)),
-        };
+        self.rows_changed(&before);
+    }
+
+    /// The rows are other ones than `before`, of the same details: the highlight stays with
+    /// its row.
+    fn rows_changed(&mut self, before: &InfoRows) {
+        let details = self.details.as_ref();
+        let ids = RowId::all(before, details);
+        let now = RowId::all(&self.rows(), details);
+        self.selected = self.guard.changed(&ids, &now, self.selected);
     }
 
     /// Locks the view until the answer `pending` is there.
@@ -2659,10 +2719,11 @@ impl InfoPopup {
         rows
     }
 
+    /// The highlighted row: none where the one that was is gone, until the user chooses.
     pub fn current(&self) -> Option<InfoRow> {
         let rows = self.rows();
-        rows.get(self.selected.min(rows.len().saturating_sub(1)))
-            .copied()
+        let at = self.guard.highlighted(self.selected)?;
+        rows.get(at.min(rows.len().saturating_sub(1))).copied()
     }
 
     pub fn knock_request(&self, row: InfoRow) -> Option<&RoomKnockRequest> {
@@ -2712,12 +2773,18 @@ impl InfoPopup {
                 self.ban_prompt = None;
                 self.role_chooser = None;
             }
-            self.selected = at;
-            self.blind = false;
+            self.point_at(at);
             self.reveal = true;
         } else if self.details.is_none() {
             self.wanted = Some(row);
         }
+    }
+
+    /// The row at `at` is highlighted.
+    pub fn point_at(&mut self, at: usize) {
+        self.selected = at;
+        self.blind = false;
+        self.guard.chosen(at);
     }
 
     pub fn step(&mut self, delta: isize) {
@@ -2731,14 +2798,20 @@ impl InfoPopup {
         // Up from the first row: what stands above it (name, topic, facts) comes
         // back into view; in a low window the rows alone can fill it. (Not while the
         // row itself was out of view behind a filter: then it is shown first.)
-        if delta < 0 && self.selected == 0 && !was_blind {
+        let on_the_first = delta < 0 && self.selected == 0 && !was_blind && !self.guard.nobody();
+        if on_the_first {
             self.scroll = self.scroll.saturating_sub(delta.unsigned_abs());
-            self.reveal = false;
-            return;
         }
-        let last = self.rows().len().saturating_sub(1) as isize;
-        self.selected = (self.selected as isize + delta).clamp(0, last) as usize;
-        self.reveal = true;
+        // Then too: the row the user meant may just have gone.
+        let len = self.rows().len();
+        self.selected = self.guard.step(self.selected, delta, len);
+        self.reveal = !on_the_first;
+    }
+
+    /// A page of `delta` rows up or down.
+    pub fn step_page(&mut self, delta: isize) {
+        self.guard.paging();
+        self.step(delta);
     }
 
     /// Mutates the member filter in place; when the text changes, the first match gets the selection.
@@ -2762,6 +2835,7 @@ impl InfoPopup {
         } else {
             rows.iter().position(|r| matches!(r, InfoRow::Member(_)))
         };
+        self.guard.narrowed();
         self.blind = !self.filter.is_empty() && wanted.is_none();
         self.selected = wanted.unwrap_or(self.selected.min(rows.len().saturating_sub(1)));
         self.reveal = true;
@@ -2790,21 +2864,9 @@ impl InfoPopup {
     /// Takes new details, keeping the selection on the same row (members move when
     /// the list is reloaded).
     pub fn set_details(&mut self, details: RoomDetails) {
-        let row = self.current();
-        let member = row
-            .and_then(|row| self.member(row))
-            .map(|member| member.user_id.clone());
-        let knock = row
-            .and_then(|row| self.knock_request(row))
-            .map(|req| req.user_id.clone());
-        let child = row
-            .and_then(|row| self.child(row))
-            .map(|child| child.room_id.clone());
-        let image_pack = row
-            .and_then(|row| self.image_pack(row))
-            .map(|pack| pack.state_key.clone());
+        let rows_before = self.rows();
         self.name.clone_from(&details.name);
-        self.details = Some(details);
+        let details_before = self.details.replace(details);
         self.details_rev = self.details_rev.wrapping_add(1);
         // A question about someone who is gone, or whom we may no longer remove, is
         // withdrawn; so is an edit we no longer have the right to make.
@@ -2941,7 +3003,13 @@ impl InfoPopup {
                 ..
             }) => {
                 let entries = address_entries(details);
-                *selected = (*selected).min(entries.len().saturating_sub(1));
+                let before = details_before.as_ref().map(address_entries);
+                let names = |entries: &[AddressEntry]| -> Vec<String> {
+                    entries.iter().map(|entry| entry.alias.clone()).collect()
+                };
+                let before = names(&before.unwrap_or_default());
+                let now = names(&entries);
+                *selected = self.address_guard.changed(&before, &now, *selected);
                 if let Some(target) = confirm_delete.as_ref()
                     && !entries.iter().any(|e| e.alias == *target && e.is_local)
                 {
@@ -2955,24 +3023,13 @@ impl InfoPopup {
             }
             _ => {}
         }
-        let rows = self.rows();
-        let same = match (&member, &knock, &child, &image_pack, row) {
-            (Some(user_id), _, _, _, _) => rows.iter().position(
-                |r| matches!(self.member(*r), Some(member) if member.user_id == *user_id),
-            ),
-            (_, Some(user_id), _, _, _) => rows.iter().position(
-                |r| matches!(self.knock_request(*r), Some(req) if req.user_id == *user_id),
-            ),
-            (_, _, Some(room_id), _, _) => rows
-                .iter()
-                .position(|r| matches!(self.child(*r), Some(child) if child.room_id == *room_id)),
-            (_, _, _, Some(state_key), _) => rows.iter().position(
-                |r| matches!(self.image_pack(*r), Some(pack) if pack.state_key == *state_key),
-            ),
-            (None, None, None, None, Some(row)) => rows.iter().position(|r| *r == row),
-            (None, None, None, None, None) => None,
-        };
-        self.selected = same.unwrap_or(self.selected.min(rows.len().saturating_sub(1)));
+        let before = RowId::all(&rows_before, details_before.as_ref());
+        let now = RowId::all(&self.rows(), self.details.as_ref());
+        self.selected = self.guard.changed(&before, &now, self.selected);
+        if details_before.is_none() {
+            // They were loaded: what stood there before was no list of the room's yet.
+            self.guard.loaded();
+        }
         if let Some(row) = self.wanted.take() {
             self.select(row);
         }
@@ -3031,10 +3088,20 @@ impl InfoPopup {
         }
     }
 
+    /// The user opens or closes "Room settings". What stands below has other numbers then.
+    pub fn show_settings(&mut self, open: bool) {
+        let mut rows = self.rows().into_iter();
+        let toggle = rows.position(|row| row == InfoRow::SettingsToggle);
+        self.settings_open = open;
+        self.guard.renumbered(toggle.map_or(0, |row| row + 1));
+        self.reveal = true;
+    }
+
     /// The room list's view of the room changed (an invitation was accepted, say).
     /// Returns whether the details have to be asked for again.
     pub fn set_kind(&mut self, kind: RoomKind) -> bool {
         let was_pending = self.pending();
+        let before = self.rows();
         self.kind = kind;
         if was_pending != self.pending() {
             self.confirm = None;
@@ -3046,7 +3113,7 @@ impl InfoPopup {
             self.listed = Asked::default();
             self.guests = Asked::default();
             self.notice = None;
-            self.selected = 0;
+            self.rows_changed(&before);
             self.reveal = true;
             return true;
         }
@@ -3733,8 +3800,8 @@ mod tests {
         room.confirm = Some(Confirm::RemoveFromSpace);
         room.set_space_context(None, false);
         assert!(room.confirm.is_none());
-        // Its row is gone; the one above it is selected, not Leave.
-        assert_ne!(room.current(), Some(InfoRow::Leave));
+        // Its row is gone, and none is highlighted: not Leave, which has come to its place.
+        assert_eq!(room.current(), None);
         assert!(
             !format!(
                 "{:?}",
