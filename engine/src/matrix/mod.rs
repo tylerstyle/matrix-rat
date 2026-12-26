@@ -28,6 +28,7 @@ mod emotes;
 #[cfg(any(test, feature = "fuzzing"))]
 pub(crate) mod fuzzing;
 mod grant;
+mod home;
 mod identity;
 mod invite;
 #[cfg(not(target_family = "wasm"))]
@@ -190,6 +191,7 @@ use matrix_sdk_ui::room_list_service::filters::new_filter_non_left;
 use matrix_sdk_ui::sync_service::{State, SyncService};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
+use self::home::Home;
 use crate::format::Outgoing;
 use crate::model::{ItemRef, Message, PinnedMessage, RoomPower};
 use crate::paths::Paths;
@@ -796,8 +798,13 @@ impl MatrixCmd {
 
     /// `ids`: with ids, which only tests may ask for.
     fn shown(&self, ids: bool) -> String {
+        let (name, parts) = self.name_and_parts(ids);
+        crate::logsafe::shape(name, parts)
+    }
+
+    fn name_and_parts(&self, ids: bool) -> (&'static str, Vec<Option<String>>) {
         let id = |id: &str| ids.then(|| id.to_owned());
-        let (name, parts): (&str, Vec<Option<String>>) = match self {
+        match self {
             Self::LoginPassword {
                 homeserver,
                 username,
@@ -1066,8 +1073,7 @@ impl MatrixCmd {
                 "EventByTimestamp",
                 vec![Some(format!("request {request}")), id(room_id)],
             ),
-        };
-        crate::logsafe::shape(name, parts)
+        }
     }
 }
 
@@ -3415,100 +3421,17 @@ impl Worker {
                     refuse_send(events, &command, NOT_CONNECTED);
                     continue;
                 }
-                // Anything else was meant for a session (or a login) that has ended.
+                // No login is under way that they could be for, and nothing to try again.
                 MatrixCmd::CancelLogin
                 | MatrixCmd::LoginQrDigits { .. }
-                | MatrixCmd::RetryRestore
-                | MatrixCmd::Recover { .. }
-                | MatrixCmd::OpenRoom { .. }
-                | MatrixCmd::CloseRoom
-                | MatrixCmd::OpenEvent { .. }
-                | MatrixCmd::CancelOpenEvent { .. }
-                | MatrixCmd::Paginate { .. }
-                | MatrixCmd::PaginateForwards { .. }
-                | MatrixCmd::Edit { .. }
-                | MatrixCmd::SendPoll { .. }
-                | MatrixCmd::EditPoll { .. }
-                | MatrixCmd::VotePoll { .. }
-                | MatrixCmd::EndPoll { .. }
-                | MatrixCmd::EnsureEmotePacks { .. }
-                | MatrixCmd::SetImagePackEnabledGlobally { .. }
-                | MatrixCmd::SendSticker { .. }
-                | MatrixCmd::ToggleReaction { .. }
-                | MatrixCmd::Redact { .. }
-                | MatrixCmd::Pin { .. }
-                | MatrixCmd::FetchPinned { .. }
-                | MatrixCmd::Forward { .. }
-                | MatrixCmd::Retry { .. }
-                | MatrixCmd::Discard { .. }
-                | MatrixCmd::Typing { .. }
-                | MatrixCmd::MarkRead { .. }
-                | MatrixCmd::SetUnread { .. }
-                | MatrixCmd::MarkRoomsRead { .. }
-                | MatrixCmd::Join { .. }
-                | MatrixCmd::Leave { .. }
-                | MatrixCmd::Previews(_)
-                | MatrixCmd::NudgeSync
-                | MatrixCmd::NudgeSyncAfterFocus
-                | MatrixCmd::NetworkGone
-                | MatrixCmd::PauseSync
-                | MatrixCmd::ResumeSync
-                | MatrixCmd::FetchImage { .. }
-                | MatrixCmd::Verification(_)
-                | MatrixCmd::SaveFile { .. }
-                | MatrixCmd::FetchAudio { .. }
-                | MatrixCmd::CancelAudio
-                | MatrixCmd::FetchVideo { .. }
-                | MatrixCmd::CancelVideo
-                | MatrixCmd::FetchSpeech { .. }
-                | MatrixCmd::CancelSpeech { .. }
-                | MatrixCmd::LinkPreview { .. }
-                | MatrixCmd::FetchAvatar { .. }
-                | MatrixCmd::FetchEmotePicture { .. }
-                | MatrixCmd::FetchAnimation { .. }
-                | MatrixCmd::FetchBrowserAnim { .. }
-                | MatrixCmd::OpenThread { .. }
-                | MatrixCmd::BigUpload(
-                    BigUploadCmd::Cancel { .. }
-                    | BigUploadCmd::Waiting { .. }
-                    | BigUploadCmd::Forget { .. }
-                    | BigUploadCmd::Told
-                    | BigUploadCmd::Keep { .. },
-                )
-                | MatrixCmd::FetchMembers { .. }
-                | MatrixCmd::Manage(_)
-                | MatrixCmd::SearchMessages { .. }
-                | MatrixCmd::CancelSearch
-                | MatrixCmd::SaveDraft { .. }
-                | MatrixCmd::ForgetDrafts { .. }
-                | MatrixCmd::IgnoreUser { .. }
-                | MatrixCmd::UnignoreUser { .. }
-                | MatrixCmd::ReportContent { .. }
-                | MatrixCmd::SearchUsers { .. }
-                | MatrixCmd::CancelUserSearch
-                | MatrixCmd::Devices(_)
-                | MatrixCmd::Keywords(_)
-                | MatrixCmd::Push(_)
-                | MatrixCmd::Identity(_)
-                | MatrixCmd::Saved(_)
-                | MatrixCmd::RetryDecryption { .. }
-                | MatrixCmd::FetchSource { .. }
-                | MatrixCmd::FetchEditHistory { .. }
-                | MatrixCmd::FetchUserProfile { .. }
-                | MatrixCmd::SetOwnDisplayName { .. }
-                | MatrixCmd::SetOwnAvatar { .. }
-                | MatrixCmd::RemoveOwnAvatar
-                | MatrixCmd::SearchDirectory { .. }
-                | MatrixCmd::DirectoryNextPage { .. }
-                | MatrixCmd::CancelDirectorySearch
-                | MatrixCmd::ListThreads { .. }
-                | MatrixCmd::MeasureStores { .. }
-                | MatrixCmd::DeclineCall { .. }
-                | MatrixCmd::OpenCallLink { .. }
-                | MatrixCmd::EventByTimestamp { .. }
-                | MatrixCmd::Collect(_) => continue,
-                #[cfg(not(target_family = "wasm"))]
-                MatrixCmd::Agent(_) => continue,
+                | MatrixCmd::RetryRestore => continue,
+                // Anything else was meant for a session that has ended.
+                command => {
+                    if command.home() == Home::Login {
+                        command.has_no_arm();
+                    }
+                    continue;
+                }
             };
             // A copy: the setting may change while the login goes on.
             let login_options = *options;
@@ -4981,7 +4904,12 @@ impl Worker {
                     Some(MatrixCmd::OpenCallLink { room_id }) => {
                         calls.open_call_link(room_id);
                     }
-                    Some(command) => timelines.handle_in_session(command).await,
+                    Some(command) => match command.home() {
+                        Home::Timelines => timelines.handle_in_session(command).await,
+                        // For a login that has ended.
+                        Home::Login => drop(command),
+                        Home::Session => command.has_no_arm(),
+                    },
                 }
             }
         };
