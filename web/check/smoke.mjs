@@ -24215,8 +24215,8 @@ async function raceOnce({ tabA, reader, record, mode, news, user, settle }) {
     stopped: !!stop?.shown,
   };
 }
-// Put before a page's own scripts: its gate before the stores (`DB_GATE_JS` in
-// tools/post_build.py) is never armed, so that nothing is refused.
+// Put before a page's own scripts: its gate before the stores (`web/db_gate.js`) is never
+// armed, so that nothing is refused.
 const UNGATED = `(() => {
   let gate = null;
   Object.defineProperty(window, "__mrDbGate", {
