@@ -168,11 +168,18 @@ impl StoredDrafts {
         save(room, thread, text).await
     }
 
-    /// The room is gone: what is stored for it is told again, should it come back.
+    /// The room is gone: what is stored for it is told again, should it come back. By a new
+    /// read: one that is under way tells nothing any more, as it may find there what the UI
+    /// wrote since.
     pub fn forget_room(&mut self, room_id: &str) {
         let in_room = threads::key(room_id, Some(""));
-        self.conversations
-            .retain(|key, _| key != room_id && !key.starts_with(&in_room));
+        self.conversations.retain(|key, conversation| {
+            let stays = key != room_id && !key.starts_with(&in_room);
+            if !stays {
+                conversation.first.told.store(true, Ordering::Relaxed);
+            }
+            stays
+        });
     }
 }
 
@@ -268,6 +275,35 @@ mod tests {
         assert_eq!(below_stored("old", "old"), "old");
         // It is not, where the stored one only ends with the same letters.
         assert_eq!(below_stored("renew", "new"), "renew\n\nnew");
+    }
+
+    /// The room went and came back while its draft was still read for the first opening, and
+    /// something was written there meanwhile: the UI is told by the read of the next opening
+    /// alone, and never its own text.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_read_from_before_the_room_was_forgotten_tells_nothing() {
+        const ROOM: &str = "!drafts:localhost";
+        let server = Server {
+            joined: vec![ROOM],
+            ..Server::default()
+        };
+        let client = server.client().await;
+        let room = client
+            .get_room(&RoomId::parse(ROOM).expect("a room id"))
+            .expect("the account is in the room");
+        for thread in [None, Some("$root:localhost")] {
+            save(&room, thread, "old".to_owned()).await.expect("saved");
+            let mut drafts = StoredDrafts::default();
+            let before = drafts.tell(ROOM, thread).expect("not told yet");
+            drafts.forget_room(ROOM);
+            let after = drafts.tell(ROOM, thread).expect("told again");
+            let written = drafts.save(&room, thread, "new".to_owned(), true).await;
+            written.expect("saved");
+            let read = before.read(&room, thread).await;
+            assert_eq!(read.expect("it can be read"), "old\n\nnew");
+            assert_eq!(before.to_tell(), None);
+            assert_eq!(after.to_tell().as_deref(), Some("old"));
+        }
     }
 
     /// Whatever is written while the UI does not know what is stored goes below that, each
