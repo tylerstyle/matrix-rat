@@ -1,6 +1,7 @@
 //! What a window that scrolls keeps in sight, and what it keeps in place.
 //!
-//! The row or the field the keys act on is in sight ([`to_show`]).
+//! The row or the field the keys act on is in sight ([`to_show`]), in a list also when the
+//! window gets another height ([`keep_in_sight`]).
 //!
 //! A row that asks to be pressed again stays on the line of the screen it was on when it
 //! was pressed: a finger that has not moved presses it again. What the question has to say
@@ -19,6 +20,33 @@ pub fn to_show(first: usize, wanted: Range<usize>, rows: usize, total: usize) ->
     first
         .clamp(lowest, wanted.start)
         .min(total.saturating_sub(rows))
+}
+
+/// Scrolls a list of `total` entries that is about to be drawn on `rows` rows. `scroll` is
+/// its first entry on the screen and `page` the number of rows it was drawn on last, which
+/// this sets to `rows`. An entry may take several lines: a row is the place of one.
+///
+/// The `selected` entry is brought into sight where the list was asked to (`reveal`), and
+/// where the number of rows is another one and the entry was in sight before. One the user
+/// has scrolled away from stays away. On no rows at all, the list is left at the selected
+/// entry if that was in sight, so it is there again with the next row.
+pub fn keep_in_sight(
+    scroll: &mut usize,
+    page: &mut usize,
+    reveal: &mut bool,
+    selected: usize,
+    rows: usize,
+    total: usize,
+) {
+    let before = std::mem::replace(page, rows);
+    // As it was drawn: the wheel may have gone past the end since.
+    let first = (*scroll).min(total.saturating_sub(before));
+    let seen = (first..first + before).contains(&selected);
+    *scroll = if std::mem::take(reveal) || (before != rows && seen) {
+        to_show(*scroll, selected..selected + 1, rows, total)
+    } else {
+        (*scroll).min(total.saturating_sub(rows))
+    };
 }
 
 /// How a window that scrolls was drawn last.
@@ -102,6 +130,45 @@ mod tests {
         assert_eq!(to_show(18, 18..19, 5, 20), 15);
         assert_eq!(to_show(2, 3..4, 9, 5), 0);
         assert_eq!(to_show(2, 3..4, 0, 5), 3);
+    }
+
+    /// Where a list of 20 entries goes on that was drawn on `page` rows from `scroll` on.
+    fn goes_on(scroll: usize, page: usize, reveal: bool, selected: usize, rows: usize) -> usize {
+        let (mut scroll, mut page, mut reveal) = (scroll, page, reveal);
+        keep_in_sight(&mut scroll, &mut page, &mut reveal, selected, rows, 20);
+        assert_eq!((page, reveal), (rows, false));
+        scroll
+    }
+
+    #[test]
+    fn a_selected_row_in_sight_stays_there_on_another_number_of_rows() {
+        // Fewer rows: no further than it takes, and not at all where it is still in sight.
+        assert_eq!(goes_on(3, 10, false, 12, 4), 9);
+        assert_eq!(goes_on(3, 10, false, 3, 4), 3);
+        assert_eq!(goes_on(3, 10, false, 6, 4), 3);
+        // More rows, also up to the end of the list.
+        assert_eq!(goes_on(9, 4, false, 12, 10), 9);
+        assert_eq!(goes_on(16, 4, false, 19, 10), 10);
+        // No room for any row, and then room again.
+        assert_eq!(goes_on(3, 10, false, 12, 0), 12);
+        assert_eq!(goes_on(12, 0, false, 12, 4), 12);
+        assert_eq!(goes_on(19, 0, false, 19, 4), 16);
+    }
+
+    #[test]
+    fn a_selected_row_out_of_sight_comes_back_only_where_the_list_is_asked_to_show_it() {
+        for rows in [0, 4, 10, 12] {
+            assert_eq!(goes_on(3, 10, false, 2, rows), 3);
+            assert_eq!(goes_on(3, 10, false, 13, rows), 3);
+        }
+        assert_eq!(goes_on(3, 10, true, 2, 10), 2);
+        assert_eq!(goes_on(3, 10, true, 13, 4), 10);
+        // The same number of rows: only the list's end holds the wheel.
+        assert_eq!(goes_on(99, 10, false, 0, 10), 10);
+        assert_eq!(goes_on(3, 10, false, 0, 10), 3);
+        // The wheel went past the end since the list was drawn, over the selected entry.
+        assert_eq!(goes_on(99, 10, false, 12, 4), 12);
+        assert_eq!(goes_on(99, 10, false, 3, 4), 16);
     }
 
     #[test]

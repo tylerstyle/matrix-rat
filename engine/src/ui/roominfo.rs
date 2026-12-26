@@ -902,27 +902,16 @@ fn browse(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
     }
     let avail = inner.height.saturating_sub(list_top) as usize;
     let per_page = (avail / 2).max(1);
-    form.dir_page = per_page;
     let len = form.dir_results.len();
-    if len == 0 {
-        form.dir_selected = 0;
-        form.dir_scroll = 0;
-    } else {
-        if form.dir_selected >= len {
-            form.dir_selected = len - 1;
-        }
-        if std::mem::take(&mut form.dir_reveal) {
-            if form.dir_selected < form.dir_scroll {
-                form.dir_scroll = form.dir_selected;
-            } else if form.dir_selected >= form.dir_scroll + per_page {
-                form.dir_scroll = form.dir_selected + 1 - per_page;
-            }
-        }
-        let max_scroll = len.saturating_sub(per_page);
-        if form.dir_scroll > max_scroll {
-            form.dir_scroll = max_scroll;
-        }
-    }
+    form.dir_selected = form.dir_selected.min(len.saturating_sub(1));
+    scroll::keep_in_sight(
+        &mut form.dir_scroll,
+        &mut form.dir_page,
+        &mut form.dir_reveal,
+        form.dir_selected,
+        per_page,
+        len,
+    );
 
     for (offset, idx) in (form.dir_scroll..len).take(per_page).enumerate() {
         let top = list_top + offset as u16 * 2;

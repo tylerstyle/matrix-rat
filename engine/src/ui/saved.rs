@@ -70,7 +70,6 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect, state: &mut SavedPopu
         return;
     }
     let visible = (inner.height as usize / ENTRY_ROWS).max(1);
-    state.page = visible;
     state.clamp(len, visible);
     let end = (state.scroll + visible).min(len);
     // Only what is on screen is copied out of the app.

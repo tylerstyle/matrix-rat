@@ -36,6 +36,8 @@ mod poll;
 mod qr_login;
 mod roominfo;
 mod rooms_bar;
+#[cfg(test)]
+mod rows_in_view;
 mod saved;
 mod search;
 mod sidebar;
