@@ -12701,8 +12701,18 @@ mod tests {
             let so_far = forgets.load(Ordering::SeqCst);
             release.send(()).unwrap();
             reaches(forgets, so_far + 1).await;
-            drop(timelines);
+            // Nothing is told of it as long as the note is there.
             let mut told = Vec::new();
+            while let Ok(event) = events.try_recv() {
+                match event {
+                    MatrixEvent::FileOfSend { at, .. } => told.push(at),
+                    MatrixEvent::FilesSent(_)
+                    | MatrixEvent::FilesNotSent { .. }
+                    | MatrixEvent::FilesPartlySent { .. } => panic!("answered before a stop"),
+                    _ => {}
+                }
+            }
+            drop(timelines);
             let answer = tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
                     match events.recv().await.expect("an answer") {
