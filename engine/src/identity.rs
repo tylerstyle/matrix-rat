@@ -380,8 +380,20 @@ impl Identities {
     /// The session ended: nothing is watched, nothing waits. The numbers go on, so that
     /// nothing of the old session is taken for the new one's.
     pub fn reset(&mut self) {
-        self.unwatch();
-        self.pending.clear();
+        let Self {
+            watch,
+            people,
+            total,
+            pending,
+            next_watch: _,
+            last_number: _,
+            // Only when the list changed last.
+            changed_at: _,
+        } = self;
+        *watch = None;
+        people.clear();
+        *total = 0;
+        pending.clear();
     }
 }
 

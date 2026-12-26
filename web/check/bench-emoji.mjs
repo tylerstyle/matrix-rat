@@ -18,13 +18,16 @@
 // The CDP metric deltas ("cdp") include the bench's own wait for Event Timing.
 //
 // Optional passes: a trace per input (main-thread self time by kind, raster time),
-// a CPU profile of steps 1-3 at 1920x1080, and a CSS A/B of the wide cells (BENCH_EXPERIMENTS).
+// a CPU profile of steps 1-3 at 1920x1080, a CSS A/B of the wide cells (BENCH_EXPERIMENTS),
+// and taps on emoji in the phone's window (BENCH_TAPS): from the click to after the paint of
+// the frame in which the emoji stands in the message, and of the one in which the tile has
+// the outline, on a processor slowed down BENCH_CPU times (4).
 //
 //   node check/bench-emoji.mjs <page URL> <DevTools port> <label> [out dir]
 //   node check/bench-emoji.mjs --compare <results.json>...
 //
 // Environment: BENCH_RUNS (10), BENCH_VIEWPORTS (d1920,d1366,p412), BENCH_TRACE=1,
-// BENCH_PROFILE=1, BENCH_EXPERIMENTS=1.
+// BENCH_PROFILE=1, BENCH_EXPERIMENTS=1, BENCH_TAPS=1 (alone with BENCH_VIEWPORTS=).
 
 import { readFileSync, writeFileSync } from "node:fs";
 
@@ -43,6 +46,15 @@ function stats(values) {
     max: +s[s.length - 1].toFixed(1),
     mean: +(sum / s.length).toFixed(1),
   };
+}
+
+function tapLine(name, t) {
+  const f = (v) => (v.n ? `${v.p50}/${v.p95}/${v.max} ms (n=${v.n})` : "never");
+  return (
+    `Taps ${name} (phone, processor slowed ${t.cpu}x), median/p95/max: in the message ${f(t.message)}, ` +
+    `outline on the tile ${f(t.outline)}, processor time of the main thread per tap ${f(t.task)}, of it script ${f(t.script)}, ` +
+    `style ${f(t.style)}, layout ${f(t.layout)}; taps not shown in the message: ${t.missed}`
+  );
 }
 
 // --- Comparing result files ----------------------------------------------------------
@@ -107,6 +119,7 @@ if (process.argv[2] === "--compare") {
       for (const f of r.profile.top) console.log(`  ${f.ms.toFixed(1)} ms  ${f.pct.toFixed(1)}%  ${f.name}`);
       console.log(`  by kind: ${JSON.stringify(r.profile.kinds)}`);
     }
+    if (r.taps) console.log(`\n${tapLine(r.label, r.taps)}`);
     for (const [name, e] of Object.entries(r.experiments ?? {})) {
       console.log(`\nExperiment ${r.label} ${name}: ${JSON.stringify(e)}`);
     }
@@ -127,6 +140,8 @@ const VIEWPORT_KEYS = (process.env.BENCH_VIEWPORTS ?? "d1920,d1366,p412").split(
 const TRACE = process.env.BENCH_TRACE === "1";
 const PROFILE = process.env.BENCH_PROFILE === "1";
 const EXPERIMENTS = process.env.BENCH_EXPERIMENTS === "1";
+const TAPS = process.env.BENCH_TAPS === "1";
+const CPU = Math.max(1, Number(process.env.BENCH_CPU || 4));
 // How long to wait for an input's Event Timing entry (it comes after presentation).
 const ET_WAIT = Number(process.env.BENCH_ET_WAIT || 700);
 const GRID = "document.getElementById('term_ratzilla_grid')";
@@ -236,7 +251,7 @@ const INSTRUMENT = `(() => {
 })();`;
 
 class BenchPage {
-  static async open(vp, { bypassCsp = false, css = null } = {}) {
+  static async open(vp, { bypassCsp = false, css = null, threadTime = false } = {}) {
     const { browserContextId } = await send("Target.createBrowserContext");
     const { targetId } = await send("Target.createTarget", {
       url: "about:blank",
@@ -247,7 +262,7 @@ class BenchPage {
     const page = new BenchPage(sessionId, browserContextId, vp);
     await page.cmd("Runtime.enable");
     await page.cmd("Page.enable");
-    await page.cmd("Performance.enable");
+    await page.cmd("Performance.enable", threadTime ? { timeDomain: "threadTicks" } : {});
     await page.cmd("Emulation.setFocusEmulationEnabled", { enabled: true });
     if (vp.touch) {
       await page.cmd("Emulation.setTouchEmulationEnabled", {
@@ -1015,6 +1030,82 @@ async function experimentPass() {
   return out;
 }
 
+// --- Taps in the phone's window ------------------------------------------------------
+
+// Each tap goes to another emoji that is nowhere on the page yet, so its place in the drawn
+// message tells that it arrived. The first tap is left out: it is the cold one.
+async function tapPass() {
+  // The page's own processor time per tap: what else the machine does is not in it.
+  const page = await BenchPage.open(VIEWPORTS.p412, { threadTime: true });
+  try {
+    await page.key("e", "KeyE", 69, ALT);
+    await sleep(1500);
+    const tiles = await page.eval(`(() => {
+      const grid = ${GRID}.textContent;
+      const view = document.getElementById("emoji-scroll").getBoundingClientRect();
+      const seen = new Set();
+      return [...document.querySelectorAll("#emoji-scroll .mr-ep-cell")].filter((cell) => {
+        const r = cell.getBoundingClientRect();
+        const glyph = cell.textContent;
+        if (r.top < view.top + 40 || r.bottom > view.bottom || [...glyph].length !== 1 ||
+            grid.includes(glyph) || seen.has(glyph)) return false;
+        seen.add(glyph);
+        return true;
+      }).map((cell) => { const r = cell.getBoundingClientRect();
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2, glyph: cell.textContent,
+          index: cell.getAttribute("data-emoji-idx") }; });
+    })()`);
+    if (tiles.length < 10) throw new Error(`only ${tiles.length} emoji to tap`);
+    await page.eval(`(() => {
+      window.addEventListener("click", () => {
+        const t = window.__mrTap;
+        if (!t || t.start !== undefined) return;
+        t.start = performance.now();
+        const frame = () => requestAnimationFrame(() => {
+          const channel = new MessageChannel();
+          channel.port1.onmessage = () => {
+            const now = performance.now() - t.start;
+            t.frames += 1;
+            if (t.message === null && ${GRID}.textContent.includes(t.glyph)) t.message = now;
+            const marked = document.querySelector("#emoji-scroll .mr-ep-cell.selected");
+            if (t.outline === null && marked?.getAttribute("data-emoji-idx") === t.index) t.outline = now;
+            if ((t.message !== null && t.outline !== null) || t.frames >= 20) t.resolve(); else frame();
+          };
+          channel.port2.postMessage(0);
+        });
+        frame();
+      }, { capture: true });
+    })()`);
+    await page.cmd("Emulation.setCPUThrottlingRate", { rate: CPU });
+    const taps = [];
+    for (const tile of tiles) {
+      await page.eval(`(() => { const t = { glyph: ${JSON.stringify(tile.glyph)}, index: ${JSON.stringify(tile.index)},
+        frames: 0, message: null, outline: null };
+        t.done = new Promise((r) => { t.resolve = r; }); window.__mrTap = t; })()`);
+      const before = await page.metrics();
+      const at = [{ x: tile.x, y: tile.y, id: 1 }];
+      await page.cmd("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: at });
+      await page.cmd("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      const tap = await page.eval(`Promise.race([window.__mrTap.done, new Promise((r) => setTimeout(r, 3000))])
+        .then(() => ({ message: window.__mrTap.message, outline: window.__mrTap.outline }))`);
+      await sleep(250);
+      const after = await page.metrics();
+      const ms = (k) => (after[k] - before[k]) * 1000;
+      taps.push({ ...tap, task: ms("TaskDuration"), script: ms("ScriptDuration"),
+        style: ms("RecalcStyleDuration"), layout: ms("LayoutDuration") });
+    }
+    const warm = taps.slice(1);
+    const all = (k) => stats(warm.map((t) => t[k]));
+    const out = { cpu: CPU, runs: taps, missed: warm.filter((t) => t.message === null).length };
+    for (const k of ["message", "outline", "task", "script", "style", "layout"]) out[k] = all(k);
+    console.log(tapLine(label, out));
+    await page.screenshot(`${label}-taps.png`);
+    return out;
+  } finally {
+    await page.close();
+  }
+}
+
 const results = { label, runs: RUNS, chromium: version.Browser, viewports: {}, traces: {} };
 // A part that fails is reported and the others still run.
 async function attempt(what, run) {
@@ -1036,6 +1127,7 @@ if (TRACE) {
   }
 }
 if (PROFILE) results.profile = await attempt("profile", profilePass);
+if (TAPS) results.taps = await attempt("taps", tapPass);
 if (EXPERIMENTS) results.experiments = await attempt("experiments", experimentPass);
 
 if (outDir) writeFileSync(`${outDir}/bench-emoji-${label}.json`, JSON.stringify(results, null, 2));

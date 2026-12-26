@@ -1476,6 +1476,49 @@ mod tests {
         assert!(app.should_quit(), "asked twice: it goes");
     }
 
+    /// "Quit again" was asked about the recording of the session that ended: for the next
+    /// one's the first Quit asks anew, however soon it comes.
+    #[test]
+    fn a_question_before_leaving_is_not_answered_for_the_next_session() {
+        use crate::matrix::MatrixEvent;
+        let session = || {
+            let mut app = offered();
+            app.set_focus(Pane::Composer);
+            app.perform(Action::RecordVoice);
+            let request = recording(&mut app);
+            (app, request)
+        };
+        let next_session = |app: &mut App| {
+            app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+            app.modal = None;
+            app.on_matrix(MatrixEvent::LoggedIn {
+                user_id: "@other:example.org".into(),
+            });
+            app.rooms = App::demo().rooms;
+            app.set_focus(Pane::Composer);
+        };
+        let (mut app, _request) = session();
+        app.perform(Action::Quit);
+        assert!(!app.should_quit(), "asked");
+        next_session(&mut app);
+        app.perform(Action::RecordVoice);
+        let _request = recording(&mut app);
+        app.perform(Action::Quit);
+        assert!(!app.should_quit());
+        assert!(toast(&app).starts_with("A voice message is being recorded. Quit again"));
+
+        // Nor does "leave anyway" hold for a recording that waits there without one having
+        // been begun (that takes it back).
+        let (mut app, _request) = session();
+        assert!(app.voice_holds_leaving(crate::recovery::Leave::Reload));
+        assert!(!app.voice_holds_leaving(crate::recovery::Leave::Reload));
+        assert!(!app.voice_at_stake(), "chosen");
+        next_session(&mut app);
+        let note = VoiceNote::from_bytes(b"OggS".to_vec(), Duration::from_secs(3), vec![100]);
+        app.attach.voices.push(note);
+        assert!(app.voice_at_stake());
+    }
+
     /// Loading the browser's page again (an update another tab started, or the
     /// page closed) loses a voice message waiting to be sent: the page holds the reload
     /// and asks before it goes, as it does for a send on its way. Before, only sends and

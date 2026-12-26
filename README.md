@@ -1407,7 +1407,9 @@ There is no command that lists or removes profiles; a profile is its two folders
   other clients) or puts it into your message, which, as with the `:` completions, sends
   it as a picture. In compose mode `Shift-Enter` inserts an emoji and keeps the picker
   open (in the browser, `Shift+click` does the same; most terminals keep `Shift+click`
-  for text selection). The recently used
+  for text selection), and the mark goes to the emoji you picked. On a phone the browser's
+  picker stays open until **Done**: the emoji you tap lights up, and a line above the grid
+  shows your message as it grows, with a mark where the next emoji goes in. The recently used
   list (at most 24 emoji, Unicode or custom, never message text) belongs to the account
   and is kept on this machine only, as plain JSON in `recent-emoji.json` in the
   profile's data folder (readable by you alone; `mr.recent_emoji` in `localStorage` in

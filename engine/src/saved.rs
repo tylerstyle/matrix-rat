@@ -1027,6 +1027,28 @@ pub struct SavedState {
     pub confirm: Option<((String, String), crate::time::Instant)>,
 }
 
+impl SavedState {
+    /// The session ended. No reminder comes due over the login form, and what is saved there
+    /// belongs to the account that left: the list is read again when a session is up.
+    pub fn reset_session(&mut self) {
+        let Self {
+            store,
+            waiting,
+            notices,
+            confirm,
+            // Where the time comes from, and whether the list is kept at all.
+            clock: _,
+            stored: _,
+            // Counts on: a late answer is not the next session's.
+            next_request: _,
+        } = self;
+        *store = SavedStore::default();
+        waiting.clear();
+        notices.clear();
+        *confirm = None;
+    }
+}
+
 /// Hand-written: only counts.
 impl std::fmt::Debug for SavedState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

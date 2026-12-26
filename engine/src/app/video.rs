@@ -39,6 +39,21 @@ pub struct VideoState {
     current: Option<Video>,
 }
 
+impl VideoState {
+    /// What is left of the session goes with it, once [`App::drop_video`] has closed the
+    /// video. That is all there is so far: this is where a new field has to be placed.
+    pub(super) fn reset_session(&mut self) {
+        let Self {
+            // Closed before.
+            current: _,
+            // What this browser plays.
+            browser: _,
+            // Counts on, so that nothing late is taken for the next video's.
+            next_id: _,
+        } = self;
+    }
+}
+
 /// Hand-written: the open video's file name, MXC address, and error prose stay out of logs.
 impl fmt::Debug for VideoState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

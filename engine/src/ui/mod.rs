@@ -1344,6 +1344,45 @@ mod tests {
         out
     }
 
+    /// The user's name is drawn as a name, whatever it begins with.
+    #[test]
+    fn a_name_that_begins_like_a_state_is_not_drawn_as_one() {
+        use crate::modal::{Modal, Setting, SettingsMenu};
+        use crate::theme::Role;
+        for name in ["Alice", "notker", "signed outsider"] {
+            let mut app = App::demo();
+            app.user_id = Some("@alice:example.org".into());
+            app.own_profile = Some(crate::matrix::OwnProfile {
+                display_name: Some(name.into()),
+                avatar: None,
+                room_names: Default::default(),
+            });
+            app.modal = Some(Modal::Settings(SettingsMenu::select(
+                Setting::Encryption,
+                false,
+            )));
+            let (width, height) = (100, 70);
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
+            let buffer = terminal.backend().buffer();
+            let index = Setting::ALL
+                .iter()
+                .position(|setting| *setting == Setting::Profile)
+                .unwrap();
+            let row = app
+                .hits
+                .rect_of(super::hit::HitId::Setting(index, 0))
+                .unwrap();
+            let text = cells_text(buffer, row.y, row.x..row.right());
+            let at = row.x + text.find(name).expect("the name") as u16;
+            assert_eq!(
+                Some(buffer[(at, row.y)].fg),
+                app.theme.style(Role::Text).fg,
+                "{name}"
+            );
+        }
+    }
+
     /// Every hint the settings can show is whole in the two lines it has, as ratatui
     /// wraps it in the box at its full width: down to its last words, which are often
     /// what leaves the machine or how a value is cleared.
@@ -8677,13 +8716,13 @@ mod tests {
         }));
         assert!(matches!(app.modal, Some(Modal::Emoji(_))));
         assert_eq!(app.composer.text(), "😀😃");
-        // Plain Enter inserts and closes.
+        // Plain Enter inserts the emoji that has the mark, the clicked one, and closes.
         app.on_event(InputEvent::Key(KeyEvent::new(
             KeyCode::Enter,
             KeyModifiers::NONE,
         )));
         assert!(app.modal.is_none());
-        assert_eq!(app.composer.text(), "😀😃😀");
+        assert_eq!(app.composer.text(), "😀😃😃");
         assert_eq!(app.recent_emoji.entries().len(), 2);
 
         // React mode ignores Shift+Enter and always closes.

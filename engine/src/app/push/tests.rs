@@ -4,7 +4,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::*;
 use crate::config::Config;
-use crate::matrix::{MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
+use crate::matrix::{Hold, MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
 use crate::modal::{Modal, Setting};
 use crate::palette::{Palette, Target};
 use crate::platform::Platform;
@@ -588,6 +588,39 @@ fn answers_for_another_request_or_an_ended_session_are_dropped() {
     assert!(pushes(&mut commands).is_empty());
     assert_eq!(app.setting_value(Setting::PushWhenClosed), "turning on…");
     assert!(stored(&storage));
+}
+
+/// What a server offered and what was asked of it goes with the session; the setting stays.
+#[test]
+fn nothing_of_the_ended_sessions_push_is_left() {
+    let config = Config::parse("push_when_closed = true").unwrap();
+    let (mut app, _storage, _commands) = offered_session(&config, NotificationPermission::Granted);
+    app.push = PushState {
+        offer: Some(offered()),
+        asking: Some(1),
+        busy: Some(Busy::Off { request: 2 }),
+        tidying: Some(3),
+        active: true,
+        trouble: Some("it did not work"),
+        ..std::mem::take(&mut app.push)
+    };
+    // (A login that is needed switches the setting off, too.)
+    app.on_matrix(MatrixEvent::Blocked {
+        hold: Hold::Keyring,
+        reason: "the keyring is locked".into(),
+    });
+    let push = &app.push;
+    let left = [
+        ("offer", push.offer.is_some()),
+        ("asking", push.asking.is_some()),
+        ("busy", push.busy.is_some()),
+        ("tidying", push.tidying.is_some()),
+        ("active", push.active),
+        ("trouble", push.trouble.is_some()),
+    ];
+    let left: Vec<&str> = left.iter().filter(|it| it.1).map(|it| it.0).collect();
+    assert!(left.is_empty(), "left: {left:?}");
+    assert!(push.wanted);
 }
 
 #[test]
