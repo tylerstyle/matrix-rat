@@ -1632,10 +1632,13 @@ pub(crate) mod tests {
             };
             for_task.run_with_progress(path, bounds, work).await
         });
-        while lock_or_recover(&runner.state).in_flight == 0 {
+        for _ in 0..500 {
+            if lock_or_recover(&runner.state).in_flight > 0 {
+                return (let_go, reading);
+            }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        (let_go, reading)
+        panic!("the read is to take a slot");
     }
 
     /// The files of a message wait for a slot where all are taken, and get one in the order
@@ -1679,6 +1682,22 @@ pub(crate) mod tests {
         assert_eq!(*order.lock().unwrap(), [1, 3]);
         wait_until_idle(&runner).await;
         assert!(lock_or_recover(&runner.state).line.is_empty());
+    }
+
+    /// A slot is free, and the one that waits for it has not been woken up yet: a picture for
+    /// a profile is refused all the same, and does not take the slot before it.
+    #[tokio::test]
+    async fn a_read_that_does_not_wait_takes_no_slot_from_the_line() {
+        let runner = WorkerFsRunner::new(1);
+        let picture = || {
+            let path = PathBuf::from("/mnt/two/me.png");
+            runner.run_with_progress(path, quick_bounds(), |_| ())
+        };
+        lock_or_recover(&runner.state).line.push_back(0);
+        assert_eq!(picture().await, Err(UserPathError::Busy));
+        lock_or_recover(&runner.state).line.clear();
+        assert_eq!(picture().await, Ok(()));
+        wait_until_idle(&runner).await;
     }
 
     /// All slots are held by reads given up on: one that waits gets the first that ends. If
