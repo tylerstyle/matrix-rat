@@ -111,6 +111,8 @@ pub struct UserInfoPopup {
     pub scroll: usize,
     pub page: usize,
     pub reveal: bool,
+    /// The line the highlighted row was on then. `None` before the first draw.
+    pub line: Option<usize>,
     /// How it was drawn last: a row that asks stays where it was.
     pub drawn: Option<Drawn>,
     pub confirm: Option<Confirm>,
@@ -162,6 +164,7 @@ impl UserInfoPopup {
             scroll: 0,
             page: 10,
             reveal: true,
+            line: None,
             drawn: None,
             confirm: None,
             ban_prompt: None,

@@ -16,7 +16,7 @@ use crate::app::App;
 use crate::manage::member_role_display;
 use crate::matrix::UserVerifyStatus;
 use crate::people::{OwnProfilePopup, UserInfoCtx, UserInfoPopup, UserInfoRow};
-use crate::scroll::Drawn;
+use crate::scroll::{Drawn, was_in_sight};
 use crate::text::{sanitize_line, truncate, width};
 use crate::theme::{Role, Theme};
 
@@ -199,7 +199,12 @@ pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut U
     let (status_text, status_role) = user_status_text(info, current, &ctx, app.key_bar);
 
     let turned = info.drawn.is_some_and(|drawn| drawn.inner != inner);
-    let reveal = std::mem::take(&mut info.reveal) || info.page != page || turned;
+    // Another height brings the row back only where it was in sight.
+    let seen = info
+        .line
+        .is_none_or(|line| was_in_sight(line, info.scroll, info.page, entries.len()));
+    info.line = selected_line;
+    let reveal = std::mem::take(&mut info.reveal) || ((info.page != page || turned) && seen);
     info.page = page;
     let blank = asked.as_ref().map_or(0, |(stay, _)| stay.blank);
     let words = if let Some((stay, words)) = asked {

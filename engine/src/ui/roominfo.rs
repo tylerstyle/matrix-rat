@@ -450,13 +450,16 @@ fn starting_chat(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPop
 }
 
 fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
-    let people_before = std::mem::take(&mut form.user_page);
     if form.takes_message() {
+        form.no_people_shown();
         return starting_chat(frame, app, area, form);
     }
     let show_search = matches!(form.stage, Stage::Direct | Stage::Invite)
         && form.busy.is_none()
         && (!form.user_results.is_empty() || form.user_searching || form.user_more);
+    if !show_search {
+        form.no_people_shown();
+    }
     let list_rows = if show_search {
         let people = form.user_results.len().min(USER_SEARCH_MAX_ROWS);
         (people + usize::from(form.user_more)).max(1) as u16
@@ -641,10 +644,11 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
         app.hits
             .add(value_rect, HitId::Input(InputTarget::NewField(0)));
     }
-    if show_search && shown_list_rows > 0 {
+    // On no rows too: they are back where they were with the next one.
+    if show_search {
         let rows = Rect::new(inner.x, inner.y + input_y + 1, inner.width, shown_list_rows)
             .intersection(inner);
-        user_search_rows(frame, app, &theme, rows, people_before, form);
+        user_search_rows(frame, app, &theme, rows, form);
     }
     if kept {
         let at = row(inner, past_y);
@@ -1291,20 +1295,15 @@ fn preview(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
 }
 
 /// The people found, below the field: as many as there is room for, with the highlighted one
-/// among them, until the wheel or a swipe goes on through them. `page_before`: how many the
-/// last draw had room for.
+/// among them, until the wheel or a swipe goes on through them.
 fn user_search_rows(
     frame: &mut Frame,
     app: &mut App,
     theme: &Theme,
     rows: Rect,
-    page_before: usize,
     form: &mut NewPopup,
 ) {
     let max_rows = usize::from(rows.height);
-    if max_rows == 0 {
-        return;
-    }
     let found = form.user_results.len();
     if found == 0 && form.user_searching {
         let r = row(rows, 0);
@@ -1330,16 +1329,18 @@ fn user_search_rows(
         let at = row(rows, visible as u16);
         crate::ui::draw_line(frame.buffer_mut(), at, &line);
     }
-    if let Some(selected) = form.user_selected
-        && (form.user_in_view != form.user_selected || page_before != visible)
-    {
-        form.user_scroll =
-            scroll::to_show(form.user_scroll, selected..selected + 1, visible, found);
-    }
+    let another = form.user_in_view != form.user_selected;
     form.user_in_view = form.user_selected;
-    form.user_page = visible;
-    let start = form.user_scroll.min(found - visible);
-    form.user_scroll = start;
+    scroll::keep_in_sight(
+        &mut form.user_scroll,
+        &mut form.user_page,
+        &mut (another && form.user_selected.is_some()),
+        // Nobody is highlighted: a row that is in no list.
+        form.user_selected.unwrap_or(usize::MAX),
+        visible,
+        found,
+    );
+    let start = form.user_scroll;
     for (offset, (i, person)) in form
         .user_results
         .iter()
@@ -2246,9 +2247,12 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
         // Decide once before the hint-height loop whether to scroll the selected row into view,
         // so changing `status_rows` between passes cannot flip reveal on/off or leave `info.scroll`
         // stale when the loop finishes its iterations.
-        let reveal = info.reveal
-            || info.page != initial_page
-            || info.drawn.is_some_and(|drawn| drawn.inner != inner);
+        // Another height or width brings it back only where it was in sight.
+        let seen = info
+            .line
+            .is_none_or(|line| scroll::was_in_sight(line, info.scroll, info.page, entries.len()));
+        let turned = info.drawn.is_some_and(|drawn| drawn.inner != inner);
+        let reveal = info.reveal || ((info.page != initial_page || turned) && seen);
         let compute_scroll = |base_scroll: usize, cur_page: usize| -> usize {
             let mut scroll = base_scroll;
             if reveal && let Some(line) = selected_line {
@@ -2302,6 +2306,7 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
         }
     };
     info.reveal = false;
+    info.line = selected_line;
     let mut drawn = Drawn {
         inner,
         first: info.scroll,

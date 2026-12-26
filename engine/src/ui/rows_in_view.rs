@@ -55,9 +55,6 @@ pub(crate) struct List {
     /// How often to go down from where it opens, to a row that a high window shows without
     /// scrolling and a low one does not (or, where other rows come first, to one of the rats).
     down: usize,
-    /// The wheel leaves the highlight behind, and so it stays. In the others the wheel moves it
-    /// along, or a list of another height goes back to it.
-    leaves: bool,
 }
 
 pub(crate) const LISTS: [List; 15] = [
@@ -81,7 +78,6 @@ pub(crate) const LISTS: [List; 15] = [
             seat.app.modal = Some(Modal::Gallery(Box::new(popup)));
         },
         down: 7,
-        leaves: true,
     },
     List {
         name: "threads",
@@ -100,7 +96,6 @@ pub(crate) const LISTS: [List; 15] = [
             seat.app.modal = Some(Modal::Threads(popup));
         },
         down: 7,
-        leaves: true,
     },
     List {
         name: "stickers",
@@ -127,7 +122,6 @@ pub(crate) const LISTS: [List; 15] = [
             seat.app.modal = Some(Modal::Stickers(picker));
         },
         down: 7,
-        leaves: true,
     },
     List {
         name: "keywords",
@@ -136,7 +130,6 @@ pub(crate) const LISTS: [List; 15] = [
             seat.app.modal = Some(Modal::Keywords(popup));
         },
         down: 7,
-        leaves: true,
     },
     List {
         name: "identity changes",
@@ -150,7 +143,6 @@ pub(crate) const LISTS: [List; 15] = [
             seat.app.perform(Action::IdentityChanges);
         },
         down: 7,
-        leaves: true,
     },
     List {
         name: "palette",
@@ -170,7 +162,6 @@ pub(crate) const LISTS: [List; 15] = [
             seat.app.modal = Some(Modal::Palette(palette));
         },
         down: 7,
-        leaves: true,
     },
     List {
         name: "search everywhere",
@@ -190,7 +181,6 @@ pub(crate) const LISTS: [List; 15] = [
             seat.app.modal = Some(Modal::GlobalSearch(search));
         },
         down: 5,
-        leaves: true,
     },
     List {
         name: "ignored users",
@@ -200,7 +190,6 @@ pub(crate) const LISTS: [List; 15] = [
             seat.app.modal = Some(Modal::IgnoredUsers(popup));
         },
         down: 7,
-        leaves: true,
     },
     List {
         name: "pinned messages",
@@ -225,7 +214,6 @@ pub(crate) const LISTS: [List; 15] = [
             });
         },
         down: 7,
-        leaves: true,
     },
     List {
         name: "saved messages",
@@ -258,7 +246,6 @@ pub(crate) const LISTS: [List; 15] = [
             }
         },
         down: 7,
-        leaves: true,
     },
     List {
         name: "room directory",
@@ -290,7 +277,6 @@ pub(crate) const LISTS: [List; 15] = [
                 }));
         },
         down: 5,
-        leaves: true,
     },
     List {
         name: "sessions",
@@ -310,7 +296,6 @@ pub(crate) const LISTS: [List; 15] = [
             seat.app.modal = Some(Modal::Sessions(Box::default()));
         },
         down: 3,
-        leaves: false,
     },
     List {
         name: "people found",
@@ -335,8 +320,8 @@ pub(crate) const LISTS: [List; 15] = [
                 more: true,
             });
         },
-        down: 6,
-        leaves: false,
+        // The last of the first five, who are all that is shown.
+        down: 5,
     },
     List {
         name: "user info",
@@ -355,8 +340,7 @@ pub(crate) const LISTS: [List; 15] = [
             });
             seat.app.modal = Some(Modal::UserInfo(Box::new(popup)));
         },
-        down: 15,
-        leaves: false,
+        down: 8,
     },
     List {
         name: "room info",
@@ -376,8 +360,7 @@ pub(crate) const LISTS: [List; 15] = [
                 result: Ok(Box::new(details)),
             }));
         },
-        down: 40,
-        leaves: false,
+        down: 10,
     },
 ];
 
@@ -485,7 +468,7 @@ impl Seat {
     }
 
     /// Which of the entries is seen highlighted, by its mark or its colour.
-    fn highlighted(&self) -> Option<usize> {
+    pub(crate) fn highlighted(&self) -> Option<usize> {
         let popup = self.app.hits.last_rect_of(HitId::Overlay)?;
         let buffer = self.terminal.backend().buffer();
         let pill = self.app.theme.style(Role::Pill).bg;
@@ -538,11 +521,14 @@ fn the_highlighted_row_stays_in_sight_in_a_window_of_another_height() {
 fn a_highlighted_row_the_user_has_scrolled_away_from_stays_away() {
     let mut wrong = Vec::new();
     for width in WIDTHS {
-        for list in LISTS.iter().filter(|list| list.leaves) {
+        for list in &LISTS {
             let mut seat = Seat::take(list, width);
             seat.wheel(ENTRIES);
             let case = format!("{}, {width} columns", list.name);
-            assert_eq!(seat.highlighted(), None, "{case}");
+            if let Some(on) = seat.highlighted() {
+                wrong.push(format!("{case}: {on} is still in sight"));
+                continue;
+            }
             for height in [LOW, HIGH, LOWEST, HIGH] {
                 seat.resize(height);
                 if let Some(now) = seat.highlighted() {

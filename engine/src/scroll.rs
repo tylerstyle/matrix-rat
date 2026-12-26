@@ -78,6 +78,14 @@ pub fn to_show(first: usize, wanted: Range<usize>, rows: usize, total: usize) ->
         .min(total.saturating_sub(rows))
 }
 
+/// Whether line `at` was on the screen when a list of `total` lines was drawn last: from line
+/// `first` on, on `page` rows.
+pub fn was_in_sight(at: usize, first: usize, page: usize, total: usize) -> bool {
+    // As it was drawn: the wheel may have gone past the end since.
+    let first = first.min(total.saturating_sub(page));
+    (first..first + page).contains(&at)
+}
+
 /// Scrolls a list of `total` entries that is about to be drawn on `rows` rows. `scroll` is
 /// its first entry on the screen and `page` the number of rows it was drawn on last, which
 /// this sets to `rows`. An entry may take several lines: a row is the place of one.
@@ -95,9 +103,7 @@ pub fn keep_in_sight(
     total: usize,
 ) {
     let before = std::mem::replace(page, rows);
-    // As it was drawn: the wheel may have gone past the end since.
-    let first = (*scroll).min(total.saturating_sub(before));
-    let seen = (first..first + before).contains(&selected);
+    let seen = was_in_sight(selected, *scroll, before, total);
     *scroll = if std::mem::take(reveal) || (before != rows && seen) {
         to_show(*scroll, selected..selected + 1, rows, total)
     } else {

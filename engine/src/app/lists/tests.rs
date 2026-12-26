@@ -5,6 +5,7 @@ use ratatui::buffer::Buffer;
 
 use super::super::inventory::{extra_sweep_fixtures, fixtures};
 use crate::app::App;
+use crate::devices::SessionStage;
 use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
 use crate::matrix::MatrixHandle;
 use crate::modal::{Modal, PollVotePopup};
@@ -368,4 +369,26 @@ fn a_list_goes_as_far_as_it_is_swiped() {
         }
     }
     none(&wrong);
+}
+
+/// Which session is renamed or signed out is seen first, also after the user has scrolled away
+/// from it to look at the others.
+#[test]
+fn a_session_scrolled_away_from_is_shown_before_a_key_acts_on_it() {
+    let in_the_list = |seat: &Seat| {
+        matches!(&seat.app.modal, Some(Modal::Sessions(popup))
+            if matches!(popup.stage, SessionStage::List))
+    };
+    for code in [KeyCode::Char('r'), KeyCode::Delete] {
+        let mut seat = open("sessions");
+        let on = seat.highlighted();
+        assert!(on.is_some());
+        swipe(&mut seat, 500);
+        assert_eq!(seat.highlighted(), None);
+        press(&mut seat, &[key(code)]);
+        assert!(in_the_list(&seat), "{code:?}");
+        assert_eq!(seat.highlighted(), on, "{code:?}");
+        press(&mut seat, &[key(code)]);
+        assert!(!in_the_list(&seat), "{code:?}");
+    }
 }

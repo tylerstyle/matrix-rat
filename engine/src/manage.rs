@@ -1149,6 +1149,13 @@ impl NewPopup {
         self.user_search_gen = None;
     }
 
+    /// The window is drawn without the people found. Once it shows them again, the highlighted
+    /// one is among those.
+    pub fn no_people_shown(&mut self) {
+        self.user_page = 0;
+        self.user_in_view = None;
+    }
+
     /// A key moves through the people found. Above the first of them nobody is highlighted: Enter
     /// is for what is in the field then.
     pub fn go_user_search(&mut self, to: Move) {
@@ -2271,6 +2278,8 @@ pub struct InfoPopup {
     pub page: usize,
     /// Ask the next draw to bring the selected row into view.
     pub reveal: bool,
+    /// The line the selected row was on as of the last draw. `None` before the first.
+    pub line: Option<usize>,
     /// How it was drawn last: a row that asks stays where it was.
     pub drawn: Option<Drawn>,
     /// Whether the collapsible Room settings section above Members is expanded.
@@ -2330,6 +2339,7 @@ impl InfoPopup {
             scroll: 0,
             page: 10,
             reveal: true,
+            line: None,
             drawn: None,
             settings_open: false,
             setting_view: None,
