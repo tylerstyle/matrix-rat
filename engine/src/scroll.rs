@@ -13,6 +13,62 @@ use std::ops::Range;
 
 use ratatui::layout::Rect;
 
+use crate::input::{KeyCode, KeyModifiers};
+
+/// The text of a window that only scrolls: message details, the doctor's report, a crash
+/// note, a summary, a notice.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Text {
+    /// The first line on the screen; the drawing keeps it within what there is.
+    pub scroll: usize,
+    /// Lines on the screen, as of the last draw.
+    pub page: usize,
+}
+
+impl Text {
+    /// Scrolls by a key, and says whether it is one that scrolls. What another key does in the
+    /// window, or one of these, the window asks before.
+    pub fn key(&mut self, code: KeyCode, mods: KeyModifiers) -> bool {
+        let plain = !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        // The last line of one page is the first of the next.
+        let page = self.page.saturating_sub(1).max(1) as isize;
+        #[expect(
+            clippy::wildcard_enum_match_arm,
+            reason = "input events stand in for the terminal's (crate::input)"
+        )]
+        match code {
+            KeyCode::Up => self.wheel(-1),
+            KeyCode::Char('k') if plain => self.wheel(-1),
+            KeyCode::Down => self.wheel(1),
+            KeyCode::Char('j') if plain => self.wheel(1),
+            KeyCode::PageUp => self.wheel(-page),
+            KeyCode::PageDown | KeyCode::Char(' ') => self.wheel(page),
+            KeyCode::Home => self.scroll = 0,
+            // Brought back to the last page when drawn.
+            KeyCode::End => self.scroll = usize::MAX,
+            _ => return false,
+        }
+        true
+    }
+
+    /// Scrolls by this many lines, down with `lines` above 0.
+    pub fn wheel(&mut self, lines: isize) {
+        self.scroll = self.scroll.saturating_add_signed(lines);
+    }
+
+    /// The text is about to be drawn, `page` of its `total` lines. The window's title, with
+    /// which lines these are where there are more.
+    pub fn drawn(&mut self, page: usize, total: usize, title: &str) -> String {
+        self.page = page;
+        self.scroll = self.scroll.min(total.saturating_sub(page));
+        if total <= page {
+            return title.to_owned();
+        }
+        let (first, last) = (self.scroll + 1, (self.scroll + page).min(total));
+        format!("{title} · {first}–{last} of {total}")
+    }
+}
+
 /// The first of `total` lines to show on `rows` rows so that the lines `wanted` are in
 /// sight: `first`, where they are already. Of more lines than rows, the first ones.
 pub fn to_show(first: usize, wanted: Range<usize>, rows: usize, total: usize) -> usize {
@@ -115,6 +171,44 @@ mod tests {
     use super::*;
 
     const INNER: Rect = Rect::new(2, 1, 40, 10);
+
+    #[test]
+    fn a_text_scrolls_by_its_keys_and_stays_within_its_lines() {
+        let mut text = Text::default();
+        assert_eq!(text.drawn(10, 30, "Notice"), "Notice · 1–10 of 30");
+        let mut press = |code, mods, title: &str| {
+            assert!(text.key(code, mods), "{code:?}");
+            assert_eq!(text.drawn(10, 30, "Notice"), title, "{code:?}");
+        };
+        let (none, ctrl) = (KeyModifiers::NONE, KeyModifiers::CONTROL);
+        press(KeyCode::Down, none, "Notice · 2–11 of 30");
+        press(KeyCode::Char('j'), none, "Notice · 3–12 of 30");
+        press(KeyCode::Char('k'), none, "Notice · 2–11 of 30");
+        press(KeyCode::Up, ctrl, "Notice · 1–10 of 30");
+        press(KeyCode::Up, none, "Notice · 1–10 of 30");
+        // One line of the page before stays in sight.
+        press(KeyCode::PageDown, none, "Notice · 10–19 of 30");
+        press(KeyCode::Char(' '), none, "Notice · 19–28 of 30");
+        press(KeyCode::PageUp, none, "Notice · 10–19 of 30");
+        press(KeyCode::End, none, "Notice · 21–30 of 30");
+        press(KeyCode::Down, none, "Notice · 21–30 of 30");
+        press(KeyCode::Home, none, "Notice · 1–10 of 30");
+        for (code, mods) in [
+            (KeyCode::Char('j'), ctrl),
+            (KeyCode::Char('k'), KeyModifiers::ALT),
+            (KeyCode::Char('c'), none),
+            (KeyCode::Enter, none),
+            (KeyCode::Tab, none),
+        ] {
+            assert!(!text.key(code, mods), "{code:?}");
+        }
+        // Before the first draw, and where all of it fits.
+        let mut text = Text::default();
+        assert!(text.key(KeyCode::PageDown, none));
+        assert_eq!(text.scroll, 1);
+        assert_eq!(text.drawn(10, 9, "Notice"), "Notice");
+        assert_eq!(text.scroll, 0);
+    }
 
     #[test]
     fn what_is_wanted_is_brought_into_sight_and_nothing_else_moves() {

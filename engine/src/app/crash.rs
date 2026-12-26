@@ -59,30 +59,18 @@ impl App {
         let Some(Modal::CrashNote(popup)) = &mut self.modal else {
             return;
         };
-        let page = popup.page.saturating_sub(1).max(1) as isize;
+        if popup.lines.key(code, mods) {
+            return;
+        }
         #[expect(
             clippy::wildcard_enum_match_arm,
             reason = "input events stand in for the terminal's (crate::input)"
         )]
         match code {
-            KeyCode::Up => popup.scroll_by(-1),
-            KeyCode::Char('k') if plain => popup.scroll_by(-1),
-            KeyCode::Down => popup.scroll_by(1),
-            KeyCode::Char('j') if plain => popup.scroll_by(1),
-            KeyCode::PageUp => popup.scroll_by(-page),
-            KeyCode::PageDown | KeyCode::Char(' ') => popup.scroll_by(page),
-            KeyCode::Home => popup.scroll = 0,
-            KeyCode::End => popup.scroll = usize::MAX,
             KeyCode::Char('c') if plain => self.copy_crash_note(),
             KeyCode::Char('h') if plain => self.hide_crash_pill(),
             KeyCode::Char('d') if plain => self.clear_crash_note(),
             _ => {}
-        }
-    }
-
-    pub(super) fn scroll_crash_note(&mut self, lines: isize) {
-        if let Some(Modal::CrashNote(popup)) = &mut self.modal {
-            popup.scroll_by(lines);
         }
     }
 
@@ -366,7 +354,7 @@ mod tests {
         assert!(top.contains("Clear"), "{top}");
 
         let scroll_of = |app: &App| match &app.modal {
-            Some(Modal::CrashNote(p)) => p.scroll,
+            Some(Modal::CrashNote(p)) => p.lines.scroll,
             _ => panic!("expected Modal::CrashNote"),
         };
         assert_eq!(scroll_of(&app), 0);

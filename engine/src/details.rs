@@ -116,9 +116,7 @@ pub struct DetailsPopup {
     pub history: EditHistoryState,
     pub source: SourceState,
     pub view: DetailsView,
-    /// First line shown, and how many fit (as of the last draw).
-    pub scroll: usize,
-    pub page: usize,
+    pub lines: crate::scroll::Text,
     /// The source's lines wrapped to the width they were last drawn at.
     pub wrapped: Option<(usize, Vec<(String, Tone)>)>,
     /// The facts' lines wrapped to the value-column width they were last drawn at.
@@ -258,8 +256,7 @@ impl DetailsPopup {
             },
             source: SourceState::Loading,
             view: DetailsView::Facts,
-            scroll: 0,
-            page: 10,
+            lines: crate::scroll::Text::default(),
             wrapped: None,
             wrapped_facts: None,
         }
@@ -558,17 +555,13 @@ impl DetailsPopup {
         }
     }
 
-    pub fn scroll_by(&mut self, lines: isize) {
-        self.scroll = self.scroll.saturating_add_signed(lines);
-    }
-
     /// Switches between the facts and the source, from the top.
     pub fn flip(&mut self) {
         self.view = match self.view {
             DetailsView::Facts => DetailsView::Source,
             DetailsView::Source => DetailsView::Facts,
         };
-        self.scroll = 0;
+        self.lines.scroll = 0;
     }
 }
 

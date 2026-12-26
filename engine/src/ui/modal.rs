@@ -3366,18 +3366,11 @@ fn toast(frame: &mut Frame, app: &mut App, area: Rect, notice: &mut ToastPopup) 
         return;
     };
     let page = usize::from(rect.height.saturating_sub(2)).max(1);
-    let hidden = lines.len().saturating_sub(page);
-    notice.page = page;
-    notice.scroll = notice.scroll.min(hidden);
-    let from = notice.scroll;
-    let (title, keys) = if hidden > 0 {
-        let to = from + page;
-        (
-            format!("Notice · {}–{to} of {}", from + 1, lines.len()),
-            "↑↓ scroll · Esc close",
-        )
+    let title = notice.lines.drawn(page, lines.len(), "Notice");
+    let keys = if lines.len() > page {
+        "↑↓ scroll · Esc close"
     } else {
-        ("Notice".to_owned(), "Enter · Esc close")
+        "Enter · Esc close"
     };
     let inner = popup(frame, app, area, rect, &title, keys);
     if inner.width == 0 || inner.height == 0 {
@@ -3388,7 +3381,7 @@ fn toast(frame: &mut Frame, app: &mut App, area: Rect, notice: &mut ToastPopup) 
         Paragraph::new(Text::from(
             lines
                 .into_iter()
-                .skip(from)
+                .skip(notice.lines.scroll)
                 .take(page)
                 .map(|line| Line::from(Span::styled(line, theme.style(Role::Text))))
                 .collect::<Vec<_>>(),

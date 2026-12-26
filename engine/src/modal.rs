@@ -3492,21 +3492,15 @@ pub enum Modal {
 #[derive(Clone, PartialEq, Eq)]
 pub struct CrashNotePopup {
     pub note: crate::crash::CrashNote,
-    pub scroll: usize,
-    pub page: usize,
+    pub lines: crate::scroll::Text,
 }
 
 impl CrashNotePopup {
     pub fn new(note: crate::crash::CrashNote) -> Self {
         Self {
             note,
-            scroll: 0,
-            page: 0,
+            lines: crate::scroll::Text::default(),
         }
-    }
-
-    pub fn scroll_by(&mut self, lines: isize) {
-        self.scroll = self.scroll.saturating_add_signed(lines);
     }
 }
 
@@ -3516,7 +3510,7 @@ impl std::fmt::Debug for CrashNotePopup {
         f.debug_struct("CrashNotePopup")
             .field("platform", &self.note.platform)
             .field("part", &self.note.part)
-            .field("scroll", &self.scroll)
+            .field("scroll", &self.lines.scroll)
             .finish_non_exhaustive()
     }
 }
@@ -3531,10 +3525,7 @@ pub struct ToastPopup {
     /// key meant for what was there before does not close it unread. And never by a key that
     /// somebody presses who goes on writing.
     unasked: Option<Instant>,
-    /// First row shown, where the text has more than fit ([`Self::page`]).
-    pub scroll: usize,
-    /// Rows shown at once (set by the UI renderer).
-    pub page: usize,
+    pub lines: crate::scroll::Text,
 }
 
 impl ToastPopup {
@@ -3543,8 +3534,7 @@ impl ToastPopup {
         Self {
             text: text.into(),
             unasked: None,
-            scroll: 0,
-            page: 0,
+            lines: crate::scroll::Text::default(),
         }
     }
 
@@ -3564,10 +3554,6 @@ impl ToastPopup {
     /// Nobody can have read it yet.
     pub fn just_opened(&self) -> bool {
         self.unasked.is_some_and(|since| since.elapsed() < GUARD)
-    }
-
-    pub fn scroll_by(&mut self, lines: isize) {
-        self.scroll = self.scroll.saturating_add_signed(lines);
     }
 
     /// The guard time is over.
@@ -4068,8 +4054,7 @@ pub(crate) mod tests {
                         cut: false,
                         of: crate::app::collect::Of::Unread,
                     },
-                    scroll: 0,
-                    page: 0,
+                    lines: crate::scroll::Text::default(),
                 },
             )),
             Modal::Gallery(Box::new(crate::gallery::GalleryPopup::new(

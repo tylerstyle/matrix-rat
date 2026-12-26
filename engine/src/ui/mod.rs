@@ -5725,6 +5725,34 @@ mod tests {
         }
     }
 
+    /// The letters that scroll the other texts scroll a notice as well, and Space closes one
+    /// the user opened. In one that opened by itself they are the rest of a word.
+    #[test]
+    fn letters_scroll_or_close_a_notice_only_where_the_user_opened_it() {
+        use crate::modal::{Modal, ToastPopup};
+
+        let text: String = (0..60).map(|n| format!("line {n}\n")).collect();
+        let press = |app: &mut App, c| {
+            let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+            app.on_event(InputEvent::Key(key));
+        };
+        let mut app = App::demo();
+        app.modal = Some(Modal::Toast(ToastPopup::new(text.clone())));
+        let first = render(&mut app, 80, 24);
+        press(&mut app, 'j');
+        assert!(render(&mut app, 80, 24).contains("Notice · 2–"));
+        press(&mut app, 'k');
+        assert_eq!(render(&mut app, 80, 24), first);
+        press(&mut app, ' ');
+        assert!(app.modal.is_none());
+
+        app.modal = Some(Modal::Toast(ToastPopup::unasked(text)));
+        for c in ['j', 'k', 'j', ' ', 'q'] {
+            press(&mut app, c);
+            assert_eq!(render(&mut app, 80, 24), first, "{c:?}");
+        }
+    }
+
     /// The invitation's popup with its switch for past messages: at 80x24, on a phone's
     /// width, and with next to no height left by the keyboard.
     #[test]

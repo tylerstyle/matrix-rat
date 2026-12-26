@@ -7278,23 +7278,16 @@ impl App {
             Some(Modal::CrashNote(_)) => self.on_crash_note_key(code, mods),
             Some(Modal::Collect(_)) => self.on_collect_key(code, mods),
             Some(Modal::Gallery(_)) => self.on_gallery_key(code, mods),
-            Some(Modal::Toast(popup)) => {
-                let page = popup.page.saturating_sub(1).max(1) as isize;
-                match (code, mods) {
-                    (KeyCode::Enter, KeyModifiers::NONE) => self.close_modal(),
-                    // One that opened by itself can come between two words.
-                    (KeyCode::Char(' ' | 'q'), KeyModifiers::NONE) if !popup.is_unasked() => {
-                        self.close_modal();
-                    }
-                    (KeyCode::Up, _) => popup.scroll_by(-1),
-                    (KeyCode::Down, _) => popup.scroll_by(1),
-                    (KeyCode::PageUp, _) => popup.scroll_by(-page),
-                    (KeyCode::PageDown, _) => popup.scroll_by(page),
-                    (KeyCode::Home, _) => popup.scroll = 0,
-                    (KeyCode::End, _) => popup.scroll = usize::MAX,
-                    _ => {}
+            Some(Modal::Toast(popup)) => match (code, mods) {
+                (KeyCode::Enter, KeyModifiers::NONE) => self.close_modal(),
+                // One that opened by itself can come between two words: what is typed
+                // neither closes nor scrolls it.
+                (KeyCode::Char(_), _) if popup.is_unasked() => {}
+                (KeyCode::Char(' ' | 'q'), KeyModifiers::NONE) => self.close_modal(),
+                _ => {
+                    popup.lines.key(code, mods);
                 }
-            }
+            },
             None => {}
         }
     }
@@ -9508,6 +9501,18 @@ impl App {
         }
     }
 
+    /// The text of the open window, where that is all it scrolls.
+    fn modal_text(&mut self) -> Option<&mut crate::scroll::Text> {
+        match &mut self.modal {
+            Some(Modal::Details(popup)) => Some(&mut popup.lines),
+            Some(Modal::Doctor(popup)) => Some(&mut popup.lines),
+            Some(Modal::CrashNote(popup)) => Some(&mut popup.lines),
+            Some(Modal::Collect(collect::Popup::CatchUp(popup))) => Some(&mut popup.lines),
+            Some(Modal::Toast(popup)) => Some(&mut popup.lines),
+            _ => None,
+        }
+    }
+
     /// Unified vertical scroll dispatch shared by terminal wheel notches
     /// ([`MouseEventKind::ScrollUp`] / [`MouseEventKind::ScrollDown`]) and exact browser
     /// line-counted scrolls ([`InputEvent::Scroll`]).
@@ -9516,6 +9521,11 @@ impl App {
             return;
         }
         let up = amount.is_up();
+        if let Some(text) = self.modal_text() {
+            text.wheel(amount.delta(2));
+            self.dirty = true;
+            return;
+        }
         if let Some(Modal::Menu(menu)) = &mut self.modal {
             // A menu taller than the window scrolls with its selection.
             if let Some(last) = menu.items.len().checked_sub(1) {
@@ -9546,17 +9556,12 @@ impl App {
                     | Modal::PollForm(_)
                     | Modal::PollVote(_)
                     | Modal::Stickers(_)
-                    | Modal::Details(_)
                     | Modal::Threads(_)
                     | Modal::Keywords(_)
                     | Modal::Identities(_)
                     | Modal::Saved(_)
-                    | Modal::Doctor(_)
-                    | Modal::CrashNote(_)
-                    | Modal::Collect(_)
                     | Modal::Gallery(_)
                     | Modal::Verify(_)
-                    | Modal::Toast(_)
             )
         ) {
             let delta = amount.delta(2);
@@ -9578,17 +9583,12 @@ impl App {
                     self.scroll_poll_modal(delta);
                 }
                 Some(Modal::Stickers(_)) => self.scroll_stickers(delta),
-                Some(Modal::Details(_)) => self.scroll_details(delta),
                 Some(Modal::Threads(_)) => self.scroll_threads(delta),
                 Some(Modal::Keywords(_)) => self.scroll_keywords(delta),
                 Some(Modal::Identities(popup)) => popup.scroll_by(delta),
                 Some(Modal::Verify(popup)) => popup.scroll_by(delta),
                 Some(Modal::Saved(_)) => self.scroll_saved(delta),
-                Some(Modal::Doctor(_)) => self.scroll_doctor(delta),
-                Some(Modal::CrashNote(_)) => self.scroll_crash_note(delta),
-                Some(Modal::Collect(_)) => self.scroll_collect(delta),
                 Some(Modal::Gallery(_)) => self.scroll_gallery(delta),
-                Some(Modal::Toast(popup)) => popup.scroll_by(delta),
                 // Visual lines, clamped at top and bottom without wrapping around.
                 // Not while a value is being typed.
                 Some(Modal::Settings(menu)) if menu.editing.is_none() => {
