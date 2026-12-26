@@ -150,7 +150,7 @@ pub enum Recovered {
 /// How long before each try to get this device signed, once the recovery key was accepted
 /// or a session has started. The first sync, with which its own keys go up, is under way or
 /// done by then.
-const SIGN_PAUSES: [Duration; 4] = [
+pub(super) const SIGN_PAUSES: [Duration; 4] = [
     Duration::ZERO,
     Duration::from_secs(1),
     Duration::from_secs(2),
@@ -246,17 +246,8 @@ pub(super) async fn signed_here(client: &Client, pauses: &[Duration], limit: Dur
 /// this device where only that is missing. It holds the key for it and has no signature when
 /// the server dropped the one that was made with the recovery key, or while encryption was
 /// set up. Nothing is asked of the server on a device that is signed, or lacks the key.
-pub(super) async fn sign_after_start(client: Client) {
-    sign_after_start_pauses(client, &SIGN_PAUSES).await;
-}
-
-/// [`sign_after_start`] with shorter pauses for tests.
-#[cfg(test)]
-pub(super) async fn sign_after_start_with_pauses(client: Client, pauses: &[Duration]) {
-    sign_after_start_pauses(client, pauses).await;
-}
-
-async fn sign_after_start_pauses(client: Client, pauses: &[Duration]) {
+/// `pauses` as in [`signed_here`] ([`SIGN_PAUSES`]; the tests' are shorter).
+pub(super) async fn sign_after_start(client: Client, pauses: &[Duration]) {
     let work = async move {
         if !signed_here(&client, pauses, SIGN_TIME).await {
             tracing::info!("the account's identity has not signed this device");

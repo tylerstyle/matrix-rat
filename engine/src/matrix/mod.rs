@@ -2422,15 +2422,15 @@ pub struct WorkerOptions {
     /// How long what is to be sent waits for the room list ([`LIST_PATIENCE`]; shorter in
     /// tests).
     pub list_patience: Duration,
+    /// The pauses before a send queue that a passing failure stopped is started again
+    /// ([`send_retry::PAUSES`]; shorter in tests).
+    pub send_retry_pauses: &'static [Duration],
+    /// The pauses before each try to get this device signed after the start
+    /// ([`recovery::SIGN_PAUSES`]; shorter in tests).
+    pub sign_pauses: &'static [Duration],
     /// How much longer the worker takes from the start of the sync until it listens to it.
     #[cfg(test)]
     pub start_takes: Duration,
-    /// Shorter pauses for [`send_retry::SendRetry`] in tests (`None`: default pauses).
-    #[cfg(test)]
-    pub send_retry_pauses: Option<&'static [Duration]>,
-    /// Shorter pauses for [`recovery::sign_after_start`] in tests (`None`: default pauses).
-    #[cfg(test)]
-    pub sign_after_start_pauses: Option<&'static [Duration]>,
     /// What becomes of the metadata of pictures a client of the agent channel sends: for
     /// `serve`, whose clients have no say in it (the `remove_picture_metadata` setting).
     /// The app says it with each of its files.
@@ -2450,12 +2450,10 @@ impl WorkerOptions {
             sync_stall: SYNC_STALL,
             sync_patience: sync_retry::PATIENCE,
             list_patience: LIST_PATIENCE,
+            send_retry_pauses: &send_retry::PAUSES,
+            sign_pauses: &recovery::SIGN_PAUSES,
             #[cfg(test)]
             start_takes: Duration::ZERO,
-            #[cfg(test)]
-            send_retry_pauses: None,
-            #[cfg(test)]
-            sign_after_start_pauses: None,
             metadata: Metadata::Keep,
         }
     }
@@ -2473,12 +2471,10 @@ impl WorkerOptions {
             sync_stall: SYNC_STALL,
             sync_patience: sync_retry::PATIENCE,
             list_patience: LIST_PATIENCE,
+            send_retry_pauses: &send_retry::PAUSES,
+            sign_pauses: &recovery::SIGN_PAUSES,
             #[cfg(test)]
             start_takes: Duration::ZERO,
-            #[cfg(test)]
-            send_retry_pauses: None,
-            #[cfg(test)]
-            sign_after_start_pauses: None,
             metadata: Metadata::Keep,
         }
     }
@@ -3724,13 +3720,8 @@ impl Worker {
         // A room's send queue that a passing failure stopped starts again by itself;
         // it ends with the session. It says when (`send_due`), as do the user's tries of a
         // message that failed; this loop starts them.
-        #[cfg(test)]
-        let (send_retries, mut send_due) = match self.options.send_retry_pauses {
-            Some(pauses) => send_retry::SendRetry::start_with_pauses(client.clone(), pauses),
-            None => send_retry::SendRetry::start(client.clone()),
-        };
-        #[cfg(not(test))]
-        let (send_retries, mut send_due) = send_retry::SendRetry::start(client.clone());
+        let (send_retries, mut send_due) =
+            send_retry::SendRetry::start(client.clone(), self.options.send_retry_pauses);
         // The rooms the store has as joined before the sync brings any, to be checked
         // against the server's list once the first sync is in (a room left in an earlier
         // session can look joined, see `left`).
@@ -4329,17 +4320,10 @@ impl Worker {
                         // them.
                         if !looked_at_signature && !sync_paused && !self.is_fenced() {
                             looked_at_signature = true;
-                            #[cfg(test)]
-                            if let Some(pauses) = self.options.sign_after_start_pauses {
-                                session_tasks.spawn(recovery::sign_after_start_with_pauses(
-                                    client.clone(),
-                                    pauses,
-                                ));
-                            } else {
-                                session_tasks.spawn(recovery::sign_after_start(client.clone()));
-                            }
-                            #[cfg(not(test))]
-                            session_tasks.spawn(recovery::sign_after_start(client.clone()));
+                            session_tasks.spawn(recovery::sign_after_start(
+                                client.clone(),
+                                self.options.sign_pauses,
+                            ));
                             // The session works, and the clock is right enough for a server's
                             // certificate: old logins kept beside it may go.
                             #[cfg(target_family = "wasm")]
@@ -11952,7 +11936,7 @@ mod tests {
         paths.create_dirs().unwrap();
         static PAUSES: [Duration; 2] = [Duration::from_millis(300), Duration::from_millis(300)];
         let options = WorkerOptions {
-            send_retry_pauses: Some(&PAUSES),
+            send_retry_pauses: &PAUSES,
             ..WorkerOptions::agent(SecretStoreMode::File)
         };
         let (handle, mut events) = spawn_with(paths.clone(), options);

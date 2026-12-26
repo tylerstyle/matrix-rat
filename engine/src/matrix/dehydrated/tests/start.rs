@@ -189,7 +189,7 @@ async fn whose_identity_it_is_now_is_asked_before_this_device_is_signed() {
     assert!(!phone.is_signed().await);
     house.identity_made_anew().await;
     let (signatures, _) = house.asked_about_keys();
-    recovery::sign_after_start(phone.client.clone()).await;
+    recovery::sign_after_start(phone.client.clone(), &recovery::SIGN_PAUSES).await;
     assert_eq!(house.asked_about_keys().0, signatures);
     assert!(!house.has_signed("FIRST"));
     assert!(!phone.is_signed().await);
@@ -218,7 +218,7 @@ async fn the_tries_to_sign_this_device_end_with_the_session() {
         app.is_not_signed(&house).await;
         let (signatures, _) = house.asked_about_keys();
         let options = WorkerOptions {
-            sign_after_start_pauses: Some(&PAUSES),
+            sign_pauses: &PAUSES,
             ..WorkerOptions::agent(SecretStoreMode::File)
         };
         let (handle, mut events) = app.starts_with(options);
@@ -266,8 +266,8 @@ async fn a_start_asks_nothing_for_a_device_that_is_signed_or_cannot_sign() {
     without_keys.look_around().await;
     assert!(!without_keys.is_signed().await);
     let before = house.requests();
-    recovery::sign_after_start(signed.client.clone()).await;
-    recovery::sign_after_start(without_keys.client.clone()).await;
+    recovery::sign_after_start(signed.client.clone(), &recovery::SIGN_PAUSES).await;
+    recovery::sign_after_start(without_keys.client.clone(), &recovery::SIGN_PAUSES).await;
     assert_eq!(house.requests(), before);
 }
 
@@ -286,7 +286,7 @@ async fn an_identity_that_is_not_the_accounts_yet_signs_nothing() {
     let status = phone.client.encryption().cross_signing_status().await;
     assert!(status.is_some_and(|status| status.has_self_signing));
     let before = house.asked_about_keys();
-    recovery::sign_after_start(phone.client.clone()).await;
+    recovery::sign_after_start(phone.client.clone(), &recovery::SIGN_PAUSES).await;
     assert_eq!(house.asked_about_keys(), (before.0, before.1 + 1));
     assert!(!house.has_signed("FIRST"));
 }

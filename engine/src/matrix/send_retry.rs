@@ -33,7 +33,7 @@ use crate::rt;
 use crate::time::Instant;
 
 /// The pauses before a room's queue is started again, by the failures in a row there.
-const PAUSES: [Duration; 5] = [
+pub(super) const PAUSES: [Duration; 5] = [
     Duration::from_secs(5),
     Duration::from_secs(10),
     Duration::from_secs(20),
@@ -67,18 +67,14 @@ impl Drop for SendRetry {
 }
 
 impl SendRetry {
-    pub(super) fn start(client: Client) -> (Self, Due) {
-        Self::start_with(client, &PAUSES, Arc::default())
-    }
-
-    /// [`Self::start`] with shorter pauses for worker tests.
-    #[cfg(test)]
-    pub(super) fn start_with_pauses(client: Client, pauses: &'static [Duration]) -> (Self, Due) {
+    /// With `pauses` before a room's queue is started again ([`PAUSES`]; the tests' are
+    /// short).
+    pub(super) fn start(client: Client, pauses: &'static [Duration]) -> (Self, Due) {
         Self::start_with(client, pauses, Arc::default())
     }
 
-    /// [`Self::start`] with other pauses (the tests' are short), counting the turns of
-    /// its loop in `turns` (a test sees that it waits without waking).
+    /// [`Self::start`], counting the turns of its loop in `turns` (a test sees that it waits
+    /// without waking).
     fn start_with(
         client: Client,
         pauses: &'static [Duration],
