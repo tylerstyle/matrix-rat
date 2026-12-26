@@ -7255,6 +7255,94 @@ if (part("kb")) {
     `reached=${ekToSend}, row=${JSON.stringify(ekSendRow.trim())}, reopened=${ekReopened.activeId || "-"}, alt=${JSON.stringify(ekSendAlt.ta?.value)}, four=${JSON.stringify(ekFour.ta?.value)}, notSent=${ekFourNotSent}, sent=${ekSent}, after=${JSON.stringify(ekAfterSend.ta?.value)}/${ekAfterSend.activeId}`);
   // The page had a browser context of its own and closes now: no later check reads "send".
   await ek.close();
+
+  // An Enter that is pressed again counts at once in a menu, however soon it comes, and one
+  // that is held down does nothing in the window it opened. A reaction, which others see,
+  // is sent by neither.
+  const desk = await Page.open("kb-enter", demoUrl, 1280, 800);
+  try {
+    await desk.waitText("Rooms");
+    // Every keydown of Enter: when it came, and whether the key was held then.
+    await desk.eval(`(() => {
+      window.__enters = [];
+      addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter') window.__enters.push({ at: performance.now(), held: ev.repeat });
+      }, true);
+      return true;
+    })()`);
+    const enter = () => desk.key("Enter", "Enter", 13);
+    const holdEnter = async () => {
+      const key = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 };
+      await desk.cmd("Input.dispatchKeyEvent", { type: "rawKeyDown", ...key });
+      await sleep(400);
+      for (let i = 0; i < 15; i++) {
+        await desk.cmd("Input.dispatchKeyEvent", { type: "rawKeyDown", autoRepeat: true, ...key });
+        await sleep(40);
+      }
+      await desk.cmd("Input.dispatchKeyEvent", { type: "keyUp", ...key });
+    };
+    // Runs `press` at the entry of the palette, the newest message selected.
+    const fromPalette = async (entry, shown, press) => {
+      await desk.key("2", "Digit2", 50, 1);
+      await desk.key("p", "KeyP", 80, 2);
+      const open = await desk.waitText("Command palette", 5000);
+      await desk.type(entry);
+      const found = await desk.waitText(shown, 5000);
+      await desk.eval("window.__enters.length = 0; true");
+      await press();
+      return open && found ? desk.eval("window.__enters") : [];
+    };
+    const reactions = async () => ((await desk.text()).match(/\p{Extended_Pictographic}\s+\d+/gu) ?? []).join(",");
+    const shows = (id) => desk.eval(`document.getElementById('${id}')?.hidden === false`);
+
+    const twice = await fromPalette("menu for", "Menu for what has the focus", async () => {
+      await enter();
+      await enter();
+    });
+    const replied = await desk.waitText("Replying to", 5000);
+    const apart = twice.length === 2 ? Math.round(twice[1].at - twice[0].at) : null;
+    ok("Enter, and Enter again within 200 ms: the menu that the first one opened has its first entry run",
+      replied && twice.length === 2 && twice.every((key) => !key.held) && apart < 200 && !(await desk.text()).includes("Message details"),
+      `enters=${twice.length}, apart=${apart} ms, replied=${replied}`);
+    await desk.key("Escape", "Escape", 27);
+    await desk.waitGone("Replying to", 5000);
+
+    const held = await fromPalette("menu for", "Menu for what has the focus", holdEnter);
+    const menuStays = await desk.waitText("Message details", 5000);
+    const heldReplied = (await desk.text()).includes("Replying to");
+    await enter();
+    const repliedAfter = await desk.waitText("Replying to", 5000);
+    ok("An Enter that is held down leaves the menu it opened as it is, and the next press runs the entry",
+      menuStays && !heldReplied && repliedAfter && held.filter((key) => key.held).length === 15,
+      `held=${held.filter((key) => key.held).length}, menu=${menuStays}, replied=${heldReplied}, after=${repliedAfter}`);
+    await desk.key("Escape", "Escape", 27);
+    await desk.waitGone("Replying to", 5000);
+
+    const before = await reactions();
+    const quick = await fromPalette("react with", "React with an emoji", async () => {
+      await enter();
+      await enter();
+    });
+    await sleep(300);
+    const pillStays = await shows("quick-react-pill");
+    const afterQuick = await reactions();
+    // Its last slot opens the page's own window, which takes Enter itself.
+    for (let i = 0; i < 7; i++) await desk.key("ArrowRight", "ArrowRight", 39);
+    await holdEnter();
+    await sleep(300);
+    const windowStays = await shows("emoji-overlay");
+    const afterHeld = await reactions();
+    await sleep(WINDOW_READ);
+    await enter();
+    await sleep(300);
+    const windowClosed = !(await shows("emoji-overlay"));
+    const afterPress = await reactions();
+    ok("A reaction is sent by no Enter that comes right after the one that offered it, nor by one that is held down in the page's emoji window; a later press sends it",
+      quick.length === 2 && pillStays && afterQuick === before && windowStays && afterHeld === before && windowClosed && afterPress !== before,
+      `pill=${pillStays}, window=${windowStays}, closed=${windowClosed}, reactions=${JSON.stringify([before, afterQuick, afterHeld, afterPress])}`);
+  } finally {
+    await desk.close();
+  }
 }
 
 // --- 2g. Typing on a computer: dead keys, input methods, and no difference without them ---
