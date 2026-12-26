@@ -4000,6 +4000,108 @@ if (part("emoji-tap")) {
     }
   }
 
+  // What the device cannot draw has no tile: neither one that is empty, nor the box of a missing
+  // letter. Looked at as a picture, over the first screens.
+  const points = (glyph) => [...glyph].map((c) => c.codePointAt(0).toString(16)).join("-");
+  const emptyTiles = async (page) => {
+    await page.cmd("Page.bringToFront");
+    const { data } = await page.cmd("Page.captureScreenshot", { format: "png" });
+    return page.eval(`(async () => {
+      const shot = new Image();
+      shot.src = "data:image/png;base64,${data}";
+      await shot.decode();
+      const canvas = document.createElement("canvas");
+      [canvas.width, canvas.height] = [shot.width, shot.height];
+      const ctx = canvas.getContext("2d", { willReadFrequently: true });
+      ctx.drawImage(shot, 0, 0);
+      const scale = shot.width / innerWidth;
+      const view = document.getElementById("emoji-scroll").getBoundingClientRect();
+      const empty = [];
+      let seen = 0;
+      for (const cell of document.querySelectorAll("#emoji-scroll .mr-ep-cell")) {
+        const r = cell.getBoundingClientRect();
+        // Whole in sight, and without its edge: the marked one has an outline there.
+        if (r.top < view.top || r.bottom > view.bottom) continue;
+        const [x, y, w, h] = [r.left + r.width * 0.2, r.top + r.height * 0.2, r.width * 0.6, r.height * 0.6].map((v) => Math.round(v * scale));
+        if (document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)?.closest(".mr-ep-cell") !== cell) continue;
+        const pixels = ctx.getImageData(x, y, w, h).data;
+        let ink = 0;
+        for (let i = 4; i < pixels.length; i += 4) {
+          if (Math.max(...[0, 1, 2].map((c) => Math.abs(pixels[i + c] - pixels[c]))) > 24) ink++;
+        }
+        seen++;
+        if (ink < 4) empty.push(cell.textContent);
+      }
+      return { seen, empty };
+    })()`);
+  };
+  const allTiles = (page) => page.eval("[...document.querySelectorAll('#emoji-scroll .mr-ep-cell')].map((cell) => cell.textContent)");
+  const tiles = await openPhone("emoji-tap-tiles", 390, 844, "dark");
+  let shown = [];
+  try {
+    await openWindow(tiles);
+    shown = await allTiles(tiles);
+    const screens = [];
+    for (let i = 0; i < 6; i++) {
+      screens.push(await emptyTiles(tiles));
+      await tiles.eval("(() => { const s = document.getElementById('emoji-scroll'); s.scrollTop += s.clientHeight - 60; })()");
+      await sleep(250);
+    }
+    await tiles.screenshot("emoji-tap-tiles.png");
+    ok("emoji tap: no tile without a picture among the first screens",
+      screens.every((one) => one.seen > 20 && one.empty.length === 0) && shown.length > 500,
+      JSON.stringify({ all: shown.length, seen: screens.map((one) => one.seen), empty: screens.flatMap((one) => one.empty).map(points) }));
+  } finally {
+    await tiles.close();
+  }
+  // A font that has no box for a letter it lacks, on any machine: the canvas draws nothing for
+  // such a letter, nothing for one emoji and nothing for a flag. And a canvas that gives nothing
+  // back at all. The emoji was used before, and so was another one: both are among the last used.
+  const [thumb, joy, flag] = ["\u{1F44D}", "\u{1F602}", "\u{1F1E9}\u{1F1EA}"];
+  const drawsNothingFor = (which) => `(() => {
+    const real = CanvasRenderingContext2D.prototype.fillText;
+    CanvasRenderingContext2D.prototype.fillText = function (text, ...at) {
+      if (!(${which})(text)) return real.call(this, text, ...at);
+    };
+  })()`;
+  const tilesWhere = async (which) => {
+    const page = await Page.open("emoji-tap-font", null, 390, 844);
+    try {
+      await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: drawsNothingFor(which) });
+      await page.navigate(demoUrl);
+      await page.waitText("Rooms", 30000);
+      for (const glyph of [thumb, joy]) {
+        await page.key("2", "Digit2", 50, 1);
+        await page.key("r", "KeyR", 82, 0, "r");
+        for (let i = 0; i < 100 && !(await page.eval(`(() => {
+          const slot = [...document.querySelectorAll('#quick-react-pill:not([hidden]) [data-qr-slot]')].find((el) => el.textContent.includes(${JSON.stringify(glyph)}));
+          slot?.click();
+          return !!slot; })()`)); i++) await sleep(50);
+        await sleep(150);
+      }
+      await openWindow(page);
+      const all = await allTiles(page);
+      const recent = await page.eval(`(() => {
+        const first = document.querySelector('#emoji-scroll .mr-ep-section');
+        return /recent/i.test(first.querySelector('.mr-ep-sec-head').textContent) ? [...first.querySelectorAll('.mr-ep-cell')].map((cell) => cell.textContent) : null; })()`);
+      await page.eval(`(() => { const s = document.getElementById('emoji-search'); s.value = "tears of joy";
+        s.dispatchEvent(new InputEvent('input', { bubbles: true })); })()`);
+      await sleep(400);
+      return { all, recent, found: await allTiles(page) };
+    } finally {
+      await page.close();
+    }
+  };
+  const noBox = await tilesWhere(`(text) => /^\\u{10FFFD}+$/u.test(text) || ${JSON.stringify([joy, flag])}.includes(text)`);
+  const noCanvas = await tilesWhere("() => true");
+  const told = (tiles) => ({ all: tiles.all.length, recent: tiles.recent?.length, found: tiles.found.length });
+  ok("emoji tap: an emoji that draws nothing has no tile where the font has no box for it either, in no group, not among the last used and in no search; flags stay",
+    ![...noBox.all, ...noBox.found].includes(joy) && noBox.recent?.join() === thumb && noBox.all.includes(flag) && noBox.all.length > 500,
+    JSON.stringify(told(noBox)));
+  ok("emoji tap: where the canvas gives nothing back, every emoji has its tile",
+    noCanvas.recent?.join() === [joy, thumb].join() && noCanvas.found.includes(joy) && noCanvas.all.length > shown.length && noCanvas.all.length > noBox.all.length,
+    JSON.stringify({ ...told(noCanvas), shown: shown.length, notShown: noCanvas.all.filter((glyph) => !shown.includes(glyph)).slice(0, 40).map(points) }));
+
   // At a computer the message box is in sight beside the window: no line, and the footer names
   // the emoji as before. Shift keeps the window open, and the outline goes to the click.
   const desk = await Page.open("emoji-tap-desk", demoUrl, 1280, 800);
