@@ -15,9 +15,9 @@
 //! while. While the app is stopped (Ctrl-Z, [`hold`]) so is the ffmpeg converting, which
 //! the terminal's stop does not reach, and that while does not count.
 
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Mutex, PoisonError};
@@ -35,6 +35,9 @@ use super::{
 use crate::audio::Group;
 use crate::clipboard::Ran;
 use crate::movie::Movie;
+use crate::paths::private_files::{
+    self, Leftover, create_new, new_folder, private_dir, random_hex,
+};
 use crate::rt;
 use crate::time::Instant;
 
@@ -248,47 +251,22 @@ impl TempVideo {
         if !plain {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
         }
-        crate::audio::private_dir(dir)?;
-        let mut last = io::Error::from(io::ErrorKind::AlreadyExists);
-        for _ in 0..8 {
-            let folder = dir.join(format!("{FOLDER}{}", crate::audio::random_hex()));
-            // Never one that is there already, nor a link someone else put there.
-            match DirBuilder::new().mode(0o700).create(&folder) {
-                Ok(()) => {
-                    // Removed by `Drop` also if the file cannot be made.
-                    let video = Self {
-                        path: folder.join(name),
-                        dir: folder,
-                    };
-                    OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .mode(0o600)
-                        .open(&video.path)?;
-                    return Ok(video);
-                }
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => last = err,
-                Err(err) => return Err(err),
-            }
-        }
-        Err(last)
+        private_dir(dir)?;
+        let folder = new_folder(|_| dir.join(format!("{FOLDER}{}", random_hex())))?;
+        // Removed by `Drop` also if the file cannot be made.
+        let video = Self {
+            path: folder.join(name),
+            dir: folder,
+        };
+        create_new(&video.path)?;
+        Ok(video)
     }
 }
 
 /// Removes the folders of converted videos an earlier run left in `dir` (it was killed
-/// while one waited to be sent), with what is in them; by our own name only, and never
-/// through a link. A folder that is not there is fine.
+/// while one waited to be sent), with what is in them; by our own name only.
 pub fn remove_leftovers(dir: &Path) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let ours = entry.file_name().to_string_lossy().starts_with(FOLDER);
-        // The kind of the entry itself: a link is no folder.
-        if ours && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            let _ = fs::remove_dir_all(entry.path());
-        }
-    }
+    private_files::remove_leftovers(dir, Leftover::Folders, &[FOLDER]);
 }
 
 impl Drop for TempVideo {
