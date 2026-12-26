@@ -1005,6 +1005,39 @@ parts.box = async () => {
   );
   await ann.tab.press("Control+c");
 
+  // A narrow page has the phone's window, which covers the box and stays open.
+  await ann.tab.page.setViewportSize({ width: 500, height: 800 });
+  await ann.tab.press("Alt+e");
+  const tiles = `[...document.querySelectorAll("#emoji-overlay.mr-ep-sheet:not([hidden]) .mr-ep-cell")]`;
+  await until(() => ann.tab.eval(`${tiles}.length > 20`), 5000);
+  const third = await ann.tab.eval(`(() => { const r = ${tiles}[2]?.getBoundingClientRect();
+    return r ? { x: r.left + r.width / 2, y: r.top + r.height / 2 } : null; })()`);
+  if (third) await ann.tab.page.mouse.click(third.x, third.y);
+  ok(
+    "a click in the phone's emoji window has the outline and stands in its line of the message",
+    !!third &&
+      (await until(
+        () =>
+          ann.tab.eval(`${tiles}[2]?.classList.contains("selected") &&
+            document.getElementById("emoji-draft").getBoundingClientRect().height > 20 &&
+            document.getElementById("emoji-draft-before").textContent === ${tiles}[2].textContent`),
+        5000,
+      )),
+  );
+  await ann.tab.shot("emoji-phone");
+  await ann.tab.press("Escape");
+  ok(
+    "closed, it keeps nothing of the message",
+    await until(
+      () =>
+        ann.tab.eval(`document.getElementById("emoji-overlay").hidden &&
+          document.getElementById("emoji-draft").textContent === ""`),
+      5000,
+    ),
+  );
+  await ann.tab.page.setViewportSize({ width: 1280, height: 720 });
+  await ann.tab.press("Control+c");
+
   await ann.tab.press("Alt+e");
   const open = await until(() => ann.tab.eval(`!document.getElementById("emoji-overlay").hidden`), 5000);
   await ann.tab.type("cheese");
