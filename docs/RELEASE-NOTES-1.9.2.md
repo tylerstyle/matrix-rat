@@ -16,7 +16,7 @@ type. No new features.
 
 - **The browser app starts sooner.** @NUMBERS from the timed run: 1.9.1 against 1.9.2, 1x and 4x@
   Chromium now uses the compiled code it has kept from the last visit.
-- **The first visit loads 5.14 MiB** (5.23 MiB with 1.9.1), or 7.12 MiB (7.45 MiB) where the web server compresses
+- **The first visit loads 5.14 MiB** (5.23 MiB with 1.9.1), or about 7.1 MiB (7.45 MiB) where the web server compresses
   the files itself.
 - **Saving and playing big files in the browser** goes in small pieces: saving 50 MB takes about 1 MB
   of the app's memory instead of 50.
@@ -77,8 +77,8 @@ type. No new features.
 - **Two tabs:** a page the browser froze in the middle of saving no longer writes over what another tab
   did meanwhile. It loads itself again if nothing is lost by that, and otherwise asks. This was the
   point still open in 1.9.1. A page you come back to with the browser's **Back** loads itself again.
-  A page that stopped because another tab took over names what its **Reload** would lose: an open edit
-  or attached files.
+  A page that stopped because another tab took over names what its **Reload** would lose, such as an
+  open edit or attached files.
 - **"Later" right after a login**, when matrix-rat asks for the recovery key, opens the topmost room on slow
   devices too.
 
@@ -112,6 +112,9 @@ type. No new features.
   old key. If matrix-rat was closed before you confirmed that you saved a new one, the page says so.
 - **On phones the key bar rests for a moment** (0.7 seconds) when matrix-rat itself closes the text field and
   the keyboard goes away, so that a tap meant for a letter does not hit a key of the bar.
+- **With text selected on a phone, the key bar works on that text:** `Ctl` and backspace delete it, `Pst`
+  replaces it, and an arrow puts the cursor at its start or end. Before, they acted where the cursor had
+  been, and after an arrow the next letter could replace all that had been selected.
 - **A mistyped server address** is named before anything is asked of it.
 
 ## Good to know
