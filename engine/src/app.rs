@@ -117,7 +117,9 @@ use crate::matrix::{
     MatrixCmd, MatrixEvent, MatrixHandle, Recovered, RecoveryStatus, RoomCategory, RoomSummary,
     SyncStatus,
 };
-use crate::modal::{EmojiPicker, LoginForm, Modal, Pick, ReportForm, Setting, SettingsMenu};
+use crate::modal::{
+    EmojiPicker, LoginForm, Modal, Pick, ReportForm, Setting, SettingKind, SettingsMenu,
+};
 use crate::model::{
     ItemRef, Message, MsgKind, OWN_NAME, Reaction, Room, RoomKind, SendState, demo_rooms,
 };
@@ -3297,6 +3299,10 @@ impl App {
         if !setting.available_on(self.platform) {
             return;
         }
+        // ◂ ▸ are for a value: a field and a window open with Enter.
+        if delta != 0 && !matches!(setting.kind(), SettingKind::Switch | SettingKind::Choice) {
+            return;
+        }
         match setting {
             Setting::Theme => self.step_theme(if delta < 0 { -1 } else { 1 }),
             Setting::ThemePairing => self.toggle_theme_pairing(),
@@ -3510,65 +3516,36 @@ impl App {
             | Setting::TranslateCommand
             | Setting::TranslateLanguage
             | Setting::SummaryCommand => {
-                if delta == 0
-                    && let Some(text) = self.setting_text(setting)
-                    && let Some(Modal::Settings(menu)) = &mut self.modal
-                {
-                    menu.editing = Some(LineEdit::from(text.as_str()));
+                if let SettingKind::Text(typed) = setting.kind() {
+                    let text = self.setting_text(typed);
+                    if let Some(Modal::Settings(menu)) = &mut self.modal {
+                        menu.editing = Some(LineEdit::from(text.as_str()));
+                    }
                 }
             }
             Setting::KeepNotes => self.toggle_keep_notes(),
-            Setting::Keys => {
-                if delta == 0 {
-                    self.open_keybinds_editor();
-                }
-            }
+            Setting::Keys => self.open_keybinds_editor(),
             Setting::Connection => {}
             Setting::Doctor => {
-                if delta == 0 {
-                    // In the settings' place; any other popup stays.
-                    if matches!(self.modal, Some(Modal::Settings(_))) {
-                        self.modal = None;
-                    }
-                    self.open_doctor();
+                // In the settings' place; any other popup stays.
+                if matches!(self.modal, Some(Modal::Settings(_))) {
+                    self.modal = None;
                 }
+                self.open_doctor();
             }
             Setting::Profile => {
-                if delta == 0 {
-                    self.modal = None;
-                    self.open_own_profile();
-                }
+                self.modal = None;
+                self.open_own_profile();
             }
             Setting::Encryption => {
-                if delta == 0 {
-                    self.modal = None;
-                    self.start_verification();
-                }
+                self.modal = None;
+                self.start_verification();
             }
-            Setting::IgnoredUsers => {
-                if delta == 0 {
-                    self.open_ignored_users();
-                }
-            }
-            Setting::Sessions => {
-                if delta == 0 {
-                    self.open_sessions();
-                }
-            }
-            Setting::Keywords => {
-                if delta == 0 {
-                    self.open_keywords();
-                }
-            }
-            Setting::KeyBackup => {
-                if delta == 0 {
-                    self.open_keys();
-                }
-            }
+            Setting::IgnoredUsers => self.open_ignored_users(),
+            Setting::Sessions => self.open_sessions(),
+            Setting::Keywords => self.open_keywords(),
+            Setting::KeyBackup => self.open_keys(),
             Setting::Logout => {
-                if delta != 0 {
-                    return;
-                }
                 if self.is_demo() {
                     self.show_toast("The demo has no account to log out of");
                     return;
@@ -7182,54 +7159,8 @@ impl App {
                 match code {
                     KeyCode::Enter => {
                         let text = menu.editing.take().unwrap_or_default();
-                        #[warn(clippy::wildcard_enum_match_arm)]
-                        match menu.current() {
-                            Setting::DownloadDir => self.set_download_dir(&text),
-                            Setting::AudioPlayer => self.set_audio_player(&text),
-                            Setting::AudioRecorder => self.set_audio_recorder(&text),
-                            Setting::TranscribeCommand => self.set_transcribe_command(&text),
-                            Setting::TranscribeModel => self.set_transcribe_model(&text),
-                            Setting::TranslateCommand => self.set_translate_command(&text),
-                            Setting::TranslateLanguage => self.set_translate_language(&text),
-                            Setting::SummaryCommand => self.set_summary_command(&text),
-                            Setting::Theme
-                            | Setting::SidebarWidth
-                            | Setting::TextSize
-                            | Setting::RoomPreviews
-                            | Setting::LinkPreviews
-                            | Setting::DateStyle
-                            | Setting::SkinTone
-                            | Setting::BigEmoji
-                            | Setting::AnimatedImages
-                            | Setting::PhoneEnter
-                            | Setting::Mouse
-                            | Setting::EscClosesChat
-                            | Setting::RoomsBar
-                            | Setting::TypingNotices
-                            | Setting::ReadReceipts
-                            | Setting::DoNotDisturb
-                            | Setting::Notifications
-                            | Setting::Keywords
-                            | Setting::KeepNotes
-                            | Setting::RecordVoice
-                            | Setting::PushWhenClosed
-                            | Setting::Keys
-                            | Setting::Connection
-                            | Setting::Encryption
-                            | Setting::Profile
-                            | Setting::Logout
-                            | Setting::ReadMarkers
-                            | Setting::RemovePictureMetadata
-                            | Setting::SearchHistory
-                            | Setting::ThemeDark
-                            | Setting::ThemeLight
-                            | Setting::ThemePairing
-                            | Setting::IgnoredUsers
-                            | Setting::Sessions
-                            | Setting::KeyBackup
-                            | Setting::WindowTitle
-                            | Setting::PlaybackSpeed
-                            | Setting::Doctor => {}
+                        if let SettingKind::Text(setting) = menu.current().kind() {
+                            self.set_setting_text(setting, &text);
                         }
                     }
                     _ => {
@@ -10047,6 +9978,7 @@ fn written_again(kind: MsgKind, body: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::modal::RecoveryForm;
+    use crate::platform::Platform;
     use crate::ui;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -14565,7 +14497,7 @@ mod tests {
         let mut app = started();
         let setting = Setting::RemovePictureMetadata;
         assert_eq!(app.setting_value(setting), "off");
-        assert!(app.setting_text(setting).is_none());
+        assert_eq!(setting.kind(), SettingKind::Switch);
         app.perform(Action::Setting(setting));
         assert_eq!(app.setting_value(setting), "on");
         assert_eq!(
@@ -14595,6 +14527,197 @@ mod tests {
         let config = Config::load(&file).unwrap();
         assert!(!config.remove_picture_metadata && config.ignored.is_empty());
         let _ = std::fs::remove_file(&file);
+    }
+
+    /// The settings of the demo, open at `setting`, where everything can be changed: a
+    /// theme for dark terminals, a page that records and plays, notifications allowed.
+    fn at_setting(platform: Platform, setting: Setting) -> App {
+        let mut app = App::demo();
+        app.screen = Rect::new(0, 0, 110, 75);
+        app.set_platform(platform);
+        app.set_audio_formats(crate::audio::Formats::ALL);
+        app.set_voice_recording_supported(true);
+        app.on_notification_permission(crate::notify::NotificationPermission::Granted);
+        app.theme_dark = Some(app.theme.name.clone());
+        let menu = SettingsMenu::select_on(setting, app.has_theme_pair(), platform);
+        assert_eq!(menu.current(), setting, "no row on {platform:?}");
+        app.modal = Some(Modal::Settings(menu));
+        app
+    }
+
+    /// The row of `setting` as it is drawn.
+    fn setting_row(app: &mut App, setting: Setting) -> String {
+        let (width, height) = (app.screen.width, app.screen.height);
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        redraw(app, &mut terminal);
+        let index = Setting::ALL.iter().position(|s| *s == setting).unwrap();
+        let rect = app.hits.rect_of(ui::hit::HitId::Setting(index, 0)).unwrap();
+        let buffer = terminal.backend().buffer();
+        rect.positions().map(|at| buffer[at].symbol()).collect()
+    }
+
+    /// Every setting there is, as what it says it is ([`Setting::kind`]): how its row is
+    /// drawn, and what Enter, Space and the arrows do on it.
+    #[test]
+    fn every_setting_is_drawn_and_answers_its_keys_as_its_kind_says() {
+        let settings = |app: &App| match &app.modal {
+            Some(Modal::Settings(menu)) => {
+                Some(menu.editing.as_ref().map(|text| text.as_str().to_owned()))
+            }
+            _ => None,
+        };
+        let mut seen = 0;
+        for platform in [Platform::Terminal, Platform::Browser] {
+            for setting in Setting::ALL {
+                if !setting.available_on(platform) {
+                    continue;
+                }
+                seen += 1;
+                let at = format!("{setting:?} on {platform:?}");
+                let pressed = |codes: &[KeyCode]| {
+                    let mut app = at_setting(platform, setting);
+                    for code in codes {
+                        app.on_event(key(*code));
+                    }
+                    app
+                };
+                let row = |codes: &[KeyCode]| setting_row(&mut pressed(codes), setting);
+                let value = |codes: &[KeyCode]| pressed(codes).setting_value(setting);
+                let (enter, space) = (KeyCode::Enter, KeyCode::Char(' '));
+                let (left, right) = (KeyCode::Left, KeyCode::Right);
+                let first = value(&[]);
+                match setting.kind() {
+                    SettingKind::Switch => {
+                        let on = |codes: &[KeyCode]| match (
+                            row(codes).contains("● "),
+                            row(codes).contains("○ "),
+                        ) {
+                            (true, false) => true,
+                            (false, true) => false,
+                            _ => panic!("{at}: {}", row(codes)),
+                        };
+                        // Goes through the browser and the server, which the demo has not
+                        // (`app::push`).
+                        if setting == Setting::PushWhenClosed {
+                            assert!(!on(&[]));
+                            continue;
+                        }
+                        for code in [enter, space, left] {
+                            assert_ne!(on(&[code]), on(&[]), "{at}: {code:?}");
+                            assert_eq!(value(&[code, code]), first, "{at}: {code:?}");
+                            for codes in [&[][..], &[code][..]] {
+                                // What is on says it in other words here.
+                                let says = match setting {
+                                    Setting::SearchHistory => "3 months",
+                                    Setting::Notifications if platform.is_browser() => "allowed",
+                                    _ => "on",
+                                };
+                                let says = if on(codes) { says } else { "off" };
+                                assert_eq!(value(codes), says, "{at}: {codes:?}");
+                            }
+                        }
+                    }
+                    SettingKind::Choice => {
+                        let drawn = row(&[]);
+                        assert!(drawn.contains('◂') && drawn.contains('▸'), "{at}: {drawn}");
+                        assert_ne!(value(&[right]), first, "{at}");
+                        assert_eq!(value(&[right, left]), first, "{at}");
+                        for code in [enter, space] {
+                            // A number has no next one: only the arrows step it.
+                            let next = match setting {
+                                Setting::SidebarWidth | Setting::TextSize => first.clone(),
+                                _ => value(&[right]),
+                            };
+                            assert_eq!(value(&[code]), next, "{at}: {code:?}");
+                        }
+                    }
+                    SettingKind::Text(typed) => {
+                        for code in [enter, space] {
+                            let app = pressed(&[code]);
+                            assert_eq!(settings(&app), Some(Some(app.setting_text(typed))), "{at}");
+                        }
+                        for code in [left, right] {
+                            assert_eq!(settings(&pressed(&[code])), Some(None), "{at}");
+                        }
+                        // What is typed is that setting's and no other's.
+                        let app = pressed(&[enter, KeyCode::Char('x'), enter]);
+                        assert_eq!(settings(&app), Some(None), "{at}");
+                        for other in Setting::ALL {
+                            if let SettingKind::Text(other) = other.kind() {
+                                let mut wanted = pressed(&[]).setting_text(other);
+                                if other == typed {
+                                    wanted.push('x');
+                                }
+                                assert_eq!(app.setting_text(other), wanted, "{at}: {other:?}");
+                            }
+                        }
+                    }
+                    kind @ (SettingKind::Page | SettingKind::State) => {
+                        assert_eq!(first == "Enter to view", kind == SettingKind::Page, "{at}");
+                        for code in [left, right] {
+                            let app = pressed(&[code]);
+                            assert_eq!(settings(&app), Some(None), "{at}: {code:?}");
+                            assert!(app.toast.is_none(), "{at}: {code:?}");
+                        }
+                        for code in [enter, space] {
+                            let app = pressed(&[code]);
+                            match setting {
+                                // There is no more to it than its row.
+                                Setting::Connection => {
+                                    assert_eq!(settings(&app), Some(None));
+                                    assert!(app.toast.is_none());
+                                }
+                                // Or it is said why not: the demo has no account.
+                                _ => assert!(
+                                    settings(&app).is_none() || app.toast.is_some(),
+                                    "{at}: {code:?}"
+                                ),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Each at least once, most on both.
+        assert!(seen > Setting::ALL.len());
+    }
+
+    /// The same settings chosen in the palette: a value changes at once, the rest opens.
+    #[test]
+    fn every_setting_chosen_in_the_palette_does_what_its_kind_says() {
+        for platform in [Platform::Terminal, Platform::Browser] {
+            for setting in Setting::ALL {
+                if !setting.available_on(platform) {
+                    continue;
+                }
+                let at = format!("{setting:?} on {platform:?}");
+                let mut app = at_setting(platform, setting);
+                app.modal = None;
+                let first = app.setting_value(setting);
+                app.perform(Action::Setting(setting));
+                let open = match &app.modal {
+                    Some(Modal::Settings(menu)) => Some((menu.current(), menu.editing.is_some())),
+                    _ => None,
+                };
+                match setting.kind() {
+                    // What came of it is said later (`app::push`).
+                    SettingKind::Switch if setting == Setting::PushWhenClosed => {}
+                    SettingKind::Switch | SettingKind::Choice => {
+                        assert_eq!(open, None, "{at}");
+                        assert_ne!(app.setting_value(setting), first, "{at}");
+                    }
+                    SettingKind::Text(_) => assert_eq!(open, Some((setting, true)), "{at}"),
+                    // Read in its row.
+                    SettingKind::State if setting == Setting::Connection => {
+                        assert_eq!(open, Some((setting, false)));
+                    }
+                    SettingKind::Page | SettingKind::State => {
+                        assert_eq!(open, None, "{at}");
+                        assert!(app.modal.is_some() || app.toast.is_some(), "{at}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -18184,22 +18307,6 @@ mod tests {
             &app.modal,
             Some(Modal::Settings(menu)) if menu.editing.is_none()
         ));
-
-        // Every text-editable setting exposes its text; non-text settings return None.
-        for setting in [
-            Setting::DownloadDir,
-            Setting::AudioPlayer,
-            Setting::AudioRecorder,
-            Setting::TranscribeCommand,
-            Setting::TranscribeModel,
-            Setting::TranslateCommand,
-            Setting::TranslateLanguage,
-            Setting::SummaryCommand,
-        ] {
-            assert!(app.setting_text(setting).is_some(), "{setting:?}");
-        }
-        assert!(app.setting_text(Setting::Theme).is_none());
-        assert!(app.setting_text(Setting::Doctor).is_none());
     }
 
     #[test]

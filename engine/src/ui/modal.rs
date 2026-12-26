@@ -17,8 +17,8 @@ use crate::matrix::ReauthKind;
 use crate::modal::{
     CUSTOM_CELL, CUSTOM_CELL_TOUCH, EMOJI_CELL, EMOJI_CELL_TOUCH, EMOJI_ROW_HEIGHT_TOUCH,
     EmojiPicker, GridRowKind, IgnoredUsersPopup, LoginForm, Modal, Pick, PinnedPopup,
-    ReasonConfirmKind, ReasonConfirmPopup, RecoveryForm, ReportForm, Setting, SettingsMenu,
-    ToastPopup,
+    ReasonConfirmKind, ReasonConfirmPopup, RecoveryForm, ReportForm, Setting, SettingKind,
+    SettingsMenu, ToastPopup,
 };
 use crate::notify::NotificationPermission;
 use crate::rowguard::CHOOSE_ANOTHER;
@@ -474,82 +474,24 @@ fn allow_button_fit(state_w: usize, avail: usize) -> Option<(usize, &'static str
     .find(|(gap, label)| state_w + gap + width(label) <= avail)
 }
 
-fn setting_status_text_role(app: &App, setting: Setting, value: String) -> (String, Role) {
-    match setting {
-        Setting::Keys => (value, Role::StatusKey),
-        Setting::Connection => (value, connection_visual_parts(app).3),
-        Setting::Profile => {
-            let role = if value.starts_with("not") || value.starts_with("signed out") {
-                Role::Muted
-            } else {
-                Role::Text
-            };
-            (value, role)
-        }
-        Setting::Encryption => {
-            let role = if value.starts_with("not") {
-                Role::Error
-            } else {
-                Role::Muted
-            };
-            (value, role)
-        }
-        Setting::KeyBackup => {
-            // Red only for what needs doing; in progress or unknown is not that.
-            let role = match crate::devices::backup_setting(app.verify.security).1 {
-                crate::devices::Tone::Warn => Role::Error,
-                crate::devices::Tone::Good | crate::devices::Tone::Plain => Role::Muted,
-            };
-            (value, role)
-        }
-        Setting::IgnoredUsers => {
-            let role = if value.eq_ignore_ascii_case("none") {
-                Role::Muted
-            } else {
-                Role::Text
-            };
-            (value, role)
-        }
-        Setting::Logout => (value, Role::Muted),
-        Setting::Theme
-        | Setting::ThemeDark
-        | Setting::ThemeLight
-        | Setting::ThemePairing
-        | Setting::SidebarWidth
-        | Setting::TextSize
-        | Setting::RoomPreviews
-        | Setting::LinkPreviews
-        | Setting::DateStyle
-        | Setting::SkinTone
-        | Setting::BigEmoji
-        | Setting::AnimatedImages
-        | Setting::PhoneEnter
-        | Setting::Mouse
-        | Setting::EscClosesChat
-        | Setting::RoomsBar
-        | Setting::TypingNotices
-        | Setting::ReadReceipts
-        | Setting::ReadMarkers
-        | Setting::RemovePictureMetadata
-        | Setting::SearchHistory
-        | Setting::DoNotDisturb
-        | Setting::WindowTitle
-        | Setting::Notifications
-        | Setting::Keywords
-        | Setting::Sessions
-        | Setting::Doctor
-        | Setting::DownloadDir
-        | Setting::AudioPlayer
-        | Setting::PlaybackSpeed
-        | Setting::AudioRecorder
-        | Setting::RecordVoice
-        | Setting::PushWhenClosed
-        | Setting::TranscribeCommand
-        | Setting::TranscribeModel
-        | Setting::TranslateCommand
-        | Setting::TranslateLanguage
-        | Setting::KeepNotes
-        | Setting::SummaryCommand => (value, Role::Text),
+/// The colour of the value of a row that says how something stands ([`SettingKind::State`]).
+fn state_role(app: &App, setting: Setting, value: &str) -> Role {
+    // Red only for what needs doing; in progress or unknown is not that.
+    let warns = (setting == Setting::Encryption && value.starts_with("not"))
+        || (setting == Setting::KeyBackup
+            && crate::devices::backup_setting(app.verify.security).1 == crate::devices::Tone::Warn);
+    // Who the user is, and that somebody is ignored.
+    let named = (setting == Setting::Profile
+        && !(value.starts_with("not") || value.starts_with("signed out")))
+        || (setting == Setting::IgnoredUsers && !value.eq_ignore_ascii_case("none"));
+    if setting == Setting::Keys {
+        Role::StatusKey
+    } else if warns {
+        Role::Error
+    } else if named {
+        Role::Text
+    } else {
+        Role::Muted
     }
 }
 
@@ -564,25 +506,9 @@ fn push_setting_visuals(
     // A longer label ("Notifications when closed") would run into its value: the value
     // goes on the next line.
     let label_fits = width(setting.label()) < usize::from(SETTING_LABEL);
-    match setting {
-        Setting::Theme
-        | Setting::ThemeDark
-        | Setting::ThemeLight
-        | Setting::SidebarWidth
-        | Setting::TextSize
-        | Setting::LinkPreviews
-        | Setting::DateStyle
-        | Setting::SkinTone
-        | Setting::AnimatedImages
-        | Setting::PhoneEnter => {
-            if label_fits && 4 + width(&value) <= widths.inline_room {
-                out.push(SettingVisual::Inline { index, setting });
-            } else {
-                out.push(SettingVisual::WrappedLabel { index, setting });
-                out.push(SettingVisual::WrappedCycle { index, value });
-            }
-        }
-        Setting::PlaybackSpeed => {
+    match setting.kind() {
+        // Its widest value counts, and where it is refused it says why.
+        SettingKind::Choice if setting == Setting::PlaybackSpeed => {
             let refused = app.audio_speed_refused().is_some();
             if refused {
                 if width(&value) < widths.inline_room {
@@ -606,23 +532,15 @@ fn push_setting_visuals(
                 out.push(SettingVisual::WrappedCycle { index, value });
             }
         }
-        Setting::ThemePairing
-        | Setting::Mouse
-        | Setting::EscClosesChat
-        | Setting::RoomsBar
-        | Setting::TypingNotices
-        | Setting::ReadReceipts
-        | Setting::DoNotDisturb
-        | Setting::WindowTitle
-        | Setting::ReadMarkers
-        | Setting::RemovePictureMetadata
-        | Setting::SearchHistory
-        | Setting::RoomPreviews
-        | Setting::BigEmoji
-        | Setting::KeepNotes
-        | Setting::RecordVoice
-        | Setting::PushWhenClosed
-        | Setting::Notifications => {
+        SettingKind::Choice => {
+            if label_fits && 4 + width(&value) <= widths.inline_room {
+                out.push(SettingVisual::Inline { index, setting });
+            } else {
+                out.push(SettingVisual::WrappedLabel { index, setting });
+                out.push(SettingVisual::WrappedCycle { index, value });
+            }
+        }
+        SettingKind::Switch => {
             let (dot, role, wants_allow) = toggle_dot_role(app, setting, &value);
             let state = format!("{dot}{value}");
             let state_w = width(&state);
@@ -674,23 +592,13 @@ fn push_setting_visuals(
                 }
             }
         }
-        Setting::Sessions
-        | Setting::Keywords
-        | Setting::Doctor
-        | Setting::DownloadDir
-        | Setting::AudioPlayer
-        | Setting::AudioRecorder
-        | Setting::TranscribeCommand
-        | Setting::TranscribeModel
-        | Setting::TranslateCommand
-        | Setting::TranslateLanguage
-        | Setting::SummaryCommand => {
+        SettingKind::Text(_) | SettingKind::Page => {
             // Inline action hints ("Enter to view") are dropped at narrow widths when
             // they do not fit. Editable terminal-only settings never wrap so toggling
             // edit mode never changes the popup height or re-centres it.
             out.push(SettingVisual::Inline { index, setting });
         }
-        Setting::Connection => {
+        SettingKind::State if setting == Setting::Connection => {
             let (dot, dot_role, text, text_role) = connection_visual_parts(app);
             let dot_w = width(dot) + 1;
             if dot_w + width(&text) <= widths.inline_room {
@@ -728,18 +636,13 @@ fn push_setting_visuals(
                 }
             }
         }
-        Setting::Keys
-        | Setting::Profile
-        | Setting::Encryption
-        | Setting::KeyBackup
-        | Setting::IgnoredUsers
-        | Setting::Logout => {
-            let (text, role) = setting_status_text_role(app, setting, value);
-            if width(&text) <= widths.inline_room {
+        SettingKind::State => {
+            let role = state_role(app, setting, &value);
+            if width(&value) <= widths.inline_room {
                 out.push(SettingVisual::Inline { index, setting });
             } else {
                 out.push(SettingVisual::WrappedLabel { index, setting });
-                for part in crate::text::wrap_at_spaces(&text, widths.wrap_w) {
+                for part in crate::text::wrap_at_spaces(&value, widths.wrap_w) {
                     out.push(SettingVisual::WrappedText {
                         index,
                         text: part,
@@ -1161,17 +1064,18 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
                 let value_x = rect.x + 2 + LABEL;
                 let room = rect.right().saturating_sub(value_x) as usize;
                 app.hits.add(rect, HitId::Setting(index, 0));
-                match setting {
-                    Setting::Theme
-                    | Setting::ThemeDark
-                    | Setting::ThemeLight
-                    | Setting::SidebarWidth
-                    | Setting::TextSize
-                    | Setting::LinkPreviews
-                    | Setting::DateStyle
-                    | Setting::SkinTone
-                    | Setting::AnimatedImages
-                    | Setting::PhoneEnter => {
+                match setting.kind() {
+                    // The reason in place of the arrows.
+                    SettingKind::Choice
+                        if setting == Setting::PlaybackSpeed
+                            && app.audio_speed_refused().is_some() =>
+                    {
+                        spans.push(Span::styled(
+                            truncate(&value, room),
+                            theme.style(Role::Muted),
+                        ));
+                    }
+                    SettingKind::Choice => {
                         spans.extend(cycle_spans(
                             app,
                             &theme,
@@ -1181,40 +1085,7 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
                             room,
                         ));
                     }
-                    Setting::PlaybackSpeed => {
-                        if app.audio_speed_refused().is_none() {
-                            spans.extend(cycle_spans(
-                                app,
-                                &theme,
-                                index,
-                                Position::new(value_x, rect.y),
-                                &value,
-                                room,
-                            ));
-                        } else {
-                            spans.push(Span::styled(
-                                truncate(&value, room),
-                                theme.style(Role::Muted),
-                            ));
-                        }
-                    }
-                    Setting::ThemePairing
-                    | Setting::Mouse
-                    | Setting::EscClosesChat
-                    | Setting::RoomsBar
-                    | Setting::TypingNotices
-                    | Setting::ReadReceipts
-                    | Setting::DoNotDisturb
-                    | Setting::WindowTitle
-                    | Setting::ReadMarkers
-                    | Setting::RemovePictureMetadata
-                    | Setting::SearchHistory
-                    | Setting::RoomPreviews
-                    | Setting::BigEmoji
-                    | Setting::KeepNotes
-                    | Setting::RecordVoice
-                    | Setting::PushWhenClosed
-                    | Setting::Notifications => {
+                    SettingKind::Switch => {
                         let (dot, role, wants_allow) = toggle_dot_role(app, setting, &value);
                         let state = truncate(&format!("{dot}{value}"), room);
                         let allow_btn = wants_allow
@@ -1230,14 +1101,7 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
                             allow_btn,
                         ));
                     }
-                    Setting::DownloadDir
-                    | Setting::AudioPlayer
-                    | Setting::AudioRecorder
-                    | Setting::TranscribeCommand
-                    | Setting::TranscribeModel
-                    | Setting::TranslateCommand
-                    | Setting::TranslateLanguage
-                    | Setting::SummaryCommand => match (&mut menu.editing, selected) {
+                    SettingKind::Text(_) => match (&mut menu.editing, selected) {
                         (Some(typed), true) => {
                             let view = typed.view(room.saturating_sub(1), false);
                             frame.set_cursor_position(Position::new(
@@ -1262,27 +1126,23 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
                             theme.style(Role::Text),
                         )),
                     },
-                    Setting::Sessions | Setting::Keywords | Setting::Doctor => {
+                    SettingKind::Page => {
                         if width(&value) <= room {
                             spans.push(Span::styled(value, theme.style(Role::Muted)));
                         }
                     }
-                    Setting::Connection => {
+                    SettingKind::State if setting == Setting::Connection => {
                         let (dot, dot_role, text, text_role) = connection_visual_parts(app);
                         spans.extend(connection_spans(
                             &theme, dot, dot_role, &text, text_role, room,
                         ));
                     }
-                    Setting::Keys
-                    | Setting::Profile
-                    | Setting::Encryption
-                    | Setting::KeyBackup
-                    | Setting::IgnoredUsers
-                    | Setting::Logout => {
+                    SettingKind::State => {
                         let (text, role) = if asking && in_row && setting == Setting::Logout {
                             (logout_again(app.key_bar).to_owned(), Role::Error)
                         } else {
-                            setting_status_text_role(app, setting, value)
+                            let role = state_role(app, setting, &value);
+                            (value, role)
                         };
                         spans.push(Span::styled(truncate(&text, room), theme.style(role)));
                     }

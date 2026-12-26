@@ -20,6 +20,7 @@ use super::App;
 use crate::audio::TempAudio;
 use crate::images::human_size_up;
 use crate::matrix::MatrixCmd;
+use crate::modal::TextSetting;
 use crate::model::{Message, MsgKind, SendState};
 use crate::notes::{
     self, NoTranscriber, NoTranslator, NoteKind, NoteState, Notes, Transcriber, Translator,
@@ -872,56 +873,31 @@ impl App {
         }
     }
 
-    /// A typed setting as it is edited; `None` for settings not edited as text.
-    pub(super) fn setting_text(&self, setting: crate::modal::Setting) -> Option<String> {
-        use crate::modal::Setting;
+    /// A typed setting as it is edited.
+    pub(super) fn setting_text(&self, setting: TextSetting) -> String {
         match setting {
-            Setting::DownloadDir => Some(self.download_dir.clone()),
-            Setting::AudioPlayer => Some(self.audio.setting.clone()),
-            Setting::AudioRecorder => Some(self.audio.recorder_setting.clone()),
-            Setting::TranscribeCommand => Some(self.notes.transcribe_command.clone()),
-            Setting::TranscribeModel => Some(self.notes.transcribe_model.clone()),
-            Setting::TranslateCommand => Some(self.notes.translate_command.clone()),
-            Setting::TranslateLanguage => Some(notes::language(&self.notes.translate_language)),
-            Setting::SummaryCommand => Some(self.collect.summary_setting().to_owned()),
-            Setting::Theme
-            | Setting::SidebarWidth
-            | Setting::TextSize
-            | Setting::RoomPreviews
-            | Setting::LinkPreviews
-            | Setting::DateStyle
-            | Setting::SkinTone
-            | Setting::BigEmoji
-            | Setting::AnimatedImages
-            | Setting::Mouse
-            | Setting::EscClosesChat
-            | Setting::PhoneEnter
-            | Setting::RoomsBar
-            | Setting::TypingNotices
-            | Setting::ReadReceipts
-            | Setting::DoNotDisturb
-            | Setting::Notifications
-            | Setting::Keywords
-            | Setting::KeepNotes
-            | Setting::RecordVoice
-            | Setting::PushWhenClosed
-            | Setting::PlaybackSpeed
-            | Setting::Keys
-            | Setting::Connection
-            | Setting::Encryption
-            | Setting::Profile
-            | Setting::Logout
-            | Setting::ReadMarkers
-            | Setting::RemovePictureMetadata
-            | Setting::SearchHistory
-            | Setting::ThemeDark
-            | Setting::ThemeLight
-            | Setting::ThemePairing
-            | Setting::IgnoredUsers
-            | Setting::Sessions
-            | Setting::KeyBackup
-            | Setting::WindowTitle
-            | Setting::Doctor => None,
+            TextSetting::DownloadDir => self.download_dir.clone(),
+            TextSetting::AudioPlayer => self.audio.setting.clone(),
+            TextSetting::AudioRecorder => self.audio.recorder_setting.clone(),
+            TextSetting::TranscribeCommand => self.notes.transcribe_command.clone(),
+            TextSetting::TranscribeModel => self.notes.transcribe_model.clone(),
+            TextSetting::TranslateCommand => self.notes.translate_command.clone(),
+            TextSetting::TranslateLanguage => notes::language(&self.notes.translate_language),
+            TextSetting::SummaryCommand => self.collect.summary_setting().to_owned(),
+        }
+    }
+
+    /// Enter in the field of a typed setting.
+    pub(super) fn set_setting_text(&mut self, setting: TextSetting, text: &str) {
+        match setting {
+            TextSetting::DownloadDir => self.set_download_dir(text),
+            TextSetting::AudioPlayer => self.set_audio_player(text),
+            TextSetting::AudioRecorder => self.set_audio_recorder(text),
+            TextSetting::TranscribeCommand => self.set_transcribe_command(text),
+            TextSetting::TranscribeModel => self.set_transcribe_model(text),
+            TextSetting::TranslateCommand => self.set_translate_command(text),
+            TextSetting::TranslateLanguage => self.set_translate_language(text),
+            TextSetting::SummaryCommand => self.set_summary_command(text),
         }
     }
 

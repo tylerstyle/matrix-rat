@@ -1787,6 +1787,35 @@ pub enum Setting {
     PushWhenClosed,
 }
 
+/// What kind of row a setting is: how it is drawn, and what Enter, Space, a click and
+/// ◂ ▸ do on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingKind {
+    /// On or off, behind a dot. Every key and a click switch it.
+    Switch,
+    /// One of several values, between ◂ and ▸.
+    Choice,
+    /// Words of the user's, typed into the row after Enter.
+    Text(TextSetting),
+    /// Enter opens a window of its own. The row has nothing to say but that.
+    Page,
+    /// Says how something stands. Enter opens what there is to do about it.
+    State,
+}
+
+/// The settings that are typed ([`SettingKind::Text`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextSetting {
+    DownloadDir,
+    AudioPlayer,
+    AudioRecorder,
+    TranscribeCommand,
+    TranscribeModel,
+    TranslateCommand,
+    TranslateLanguage,
+    SummaryCommand,
+}
+
 impl Setting {
     pub const ALL: [Setting; 46] = [
         Setting::Theme,
@@ -1885,6 +1914,56 @@ impl Setting {
             | Setting::KeyBackup
             | Setting::IgnoredUsers
             | Setting::Logout => "Account",
+        }
+    }
+
+    /// What kind of row it is. What asks only for that asks here.
+    pub fn kind(self) -> SettingKind {
+        match self {
+            Setting::ThemePairing
+            | Setting::RoomPreviews
+            | Setting::RoomsBar
+            | Setting::BigEmoji
+            | Setting::Mouse
+            | Setting::EscClosesChat
+            | Setting::TypingNotices
+            | Setting::ReadReceipts
+            | Setting::ReadMarkers
+            | Setting::RemovePictureMetadata
+            | Setting::SearchHistory
+            | Setting::Notifications
+            | Setting::PushWhenClosed
+            | Setting::DoNotDisturb
+            | Setting::WindowTitle
+            | Setting::RecordVoice
+            | Setting::KeepNotes => SettingKind::Switch,
+            Setting::Theme
+            | Setting::ThemeDark
+            | Setting::ThemeLight
+            | Setting::SidebarWidth
+            | Setting::TextSize
+            | Setting::LinkPreviews
+            | Setting::DateStyle
+            | Setting::SkinTone
+            | Setting::AnimatedImages
+            | Setting::PhoneEnter
+            | Setting::PlaybackSpeed => SettingKind::Choice,
+            Setting::DownloadDir => SettingKind::Text(TextSetting::DownloadDir),
+            Setting::AudioPlayer => SettingKind::Text(TextSetting::AudioPlayer),
+            Setting::AudioRecorder => SettingKind::Text(TextSetting::AudioRecorder),
+            Setting::TranscribeCommand => SettingKind::Text(TextSetting::TranscribeCommand),
+            Setting::TranscribeModel => SettingKind::Text(TextSetting::TranscribeModel),
+            Setting::TranslateCommand => SettingKind::Text(TextSetting::TranslateCommand),
+            Setting::TranslateLanguage => SettingKind::Text(TextSetting::TranslateLanguage),
+            Setting::SummaryCommand => SettingKind::Text(TextSetting::SummaryCommand),
+            Setting::Keywords | Setting::Doctor | Setting::Sessions => SettingKind::Page,
+            Setting::Keys
+            | Setting::Connection
+            | Setting::Profile
+            | Setting::Encryption
+            | Setting::KeyBackup
+            | Setting::IgnoredUsers
+            | Setting::Logout => SettingKind::State,
         }
     }
 

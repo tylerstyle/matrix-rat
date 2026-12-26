@@ -4,7 +4,7 @@ use super::App;
 use crate::action::Action;
 use crate::input::{KeyCode, KeyModifiers};
 use crate::lineedit::{EditKeys, LineEdit};
-use crate::modal::{Modal, Setting, SettingsMenu};
+use crate::modal::{Modal, Setting, SettingKind, SettingsMenu};
 use crate::model::{MsgKind, RoomKind};
 use crate::palette::{
     MessageCaps, Palette, PaletteContext, PaletteMessageTarget, Pick, RoomItem, SpaceItem, Target,
@@ -490,37 +490,33 @@ impl App {
         }
     }
 
+    /// What the palette's entry for `setting` does: a value is changed at once, for the
+    /// rest the row or its window opens.
     pub(super) fn perform_setting(&mut self, setting: Setting) {
-        match setting {
-            Setting::Mouse
-            | Setting::EscClosesChat
-            | Setting::RoomsBar
-            | Setting::TypingNotices
-            | Setting::ReadReceipts
-            | Setting::DoNotDisturb
-            | Setting::WindowTitle
-            | Setting::ReadMarkers
-            | Setting::RemovePictureMetadata
-            | Setting::SearchHistory
-            | Setting::RoomPreviews
-            | Setting::LinkPreviews
-            | Setting::DateStyle
-            | Setting::SkinTone
-            | Setting::BigEmoji
-            | Setting::AnimatedImages
-            | Setting::PhoneEnter
-            | Setting::KeepNotes
-            | Setting::RecordVoice
-            | Setting::PushWhenClosed
-            | Setting::PlaybackSpeed
-            | Setting::Notifications => {
-                self.change_setting(setting, 0);
-                // These say themselves what came of it (a switch that waits for the
-                // browser, a refusal, the speed chosen).
-                if !matches!(
+        let kind = setting.kind();
+        match kind {
+            // Nothing to switch on until a theme is chosen for one of the two: their rows.
+            SettingKind::Switch if setting == Setting::ThemePairing && !self.has_theme_pair() => {
+                let menu = SettingsMenu::select_on(Setting::ThemeDark, true, self.platform);
+                self.open_modal(Modal::Settings(menu));
+            }
+            SettingKind::Switch | SettingKind::Choice => {
+                // To the next value: Enter on a number's row leaves it as it is.
+                self.change_setting(setting, i8::from(kind == SettingKind::Choice));
+                let says_it_itself = matches!(
                     setting,
+                    // What came of it: a switch that waits for the browser, a refusal,
+                    // the speed chosen.
                     Setting::RecordVoice | Setting::PushWhenClosed | Setting::PlaybackSpeed
-                ) {
+                    // The whole screen shows it.
+                    | Setting::Theme
+                    | Setting::ThemePairing
+                    | Setting::ThemeDark
+                    | Setting::ThemeLight
+                    | Setting::SidebarWidth
+                    | Setting::TextSize
+                );
+                if !says_it_itself {
                     self.show_toast(format!(
                         "{}: {}",
                         setting.label(),
@@ -528,36 +524,17 @@ impl App {
                     ));
                 }
             }
-            Setting::DownloadDir
-            | Setting::AudioPlayer
-            | Setting::AudioRecorder
-            | Setting::TranscribeCommand
-            | Setting::TranscribeModel
-            | Setting::TranslateCommand
-            | Setting::TranslateLanguage
-            | Setting::SummaryCommand => {
-                let mut menu =
-                    SettingsMenu::select_on(setting, self.has_theme_pair(), self.platform);
-                let text = self.setting_text(setting).unwrap_or_default();
+            SettingKind::Text(typed) => {
+                let text = self.setting_text(typed);
+                let mut menu = self.settings_at(setting);
                 menu.editing = Some(LineEdit::from(text.as_str()));
                 self.open_modal(Modal::Settings(menu));
             }
-            Setting::Keys => self.change_setting(Setting::Keys, 0),
-            Setting::Connection => {
-                self.open_modal(Modal::Settings(SettingsMenu::select_on(
-                    Setting::Connection,
-                    self.has_theme_pair(),
-                    self.platform,
-                )));
+            // Read in its row; there is no more to it.
+            SettingKind::State if setting == Setting::Connection => {
+                self.open_modal(Modal::Settings(self.settings_at(setting)));
             }
-            Setting::Doctor => self.change_setting(Setting::Doctor, 0),
-            Setting::Profile => self.open_own_profile(),
-            Setting::Encryption => self.start_verification(),
-            Setting::IgnoredUsers => self.change_setting(Setting::IgnoredUsers, 0),
-            Setting::Sessions => self.open_sessions(),
-            Setting::Keywords => self.open_keywords(),
-            Setting::KeyBackup => self.open_keys(),
-            Setting::Logout => {
+            SettingKind::State if setting == Setting::Logout => {
                 if self.is_demo() {
                     self.show_toast("The demo has no account to log out of");
                     return;
@@ -569,29 +546,15 @@ impl App {
                 // Select Log out in Settings without arming confirm_logout yet so the
                 // existing two-step confirmation applies and a held/auto-repeated Enter
                 // cannot confirm logout immediately.
-                self.open_modal(Modal::Settings(SettingsMenu::select_on(
-                    Setting::Logout,
-                    self.has_theme_pair(),
-                    self.platform,
-                )));
+                self.open_modal(Modal::Settings(self.settings_at(setting)));
             }
-            Setting::ThemePairing => {
-                if self.has_theme_pair() {
-                    self.change_setting(setting, 0);
-                } else {
-                    self.open_modal(Modal::Settings(SettingsMenu::select_on(
-                        Setting::ThemeDark,
-                        true,
-                        self.platform,
-                    )));
-                }
-            }
-            Setting::Theme
-            | Setting::ThemeDark
-            | Setting::ThemeLight
-            | Setting::SidebarWidth
-            | Setting::TextSize => self.change_setting(setting, 1),
+            SettingKind::Page | SettingKind::State => self.change_setting(setting, 0),
         }
+    }
+
+    /// The settings, open at the row of `setting`.
+    fn settings_at(&self, setting: Setting) -> SettingsMenu {
+        SettingsMenu::select_on(setting, self.has_theme_pair(), self.platform)
     }
 }
 
