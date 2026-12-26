@@ -190,12 +190,31 @@ const crashOverlay = (() => {
     );
   };
 
-  // What the app had drawn goes when it stops: the overlay only lies over it.
-  const emptyScreen = () => {
-    for (const id of ["term", "avatars"]) {
+  // What stays of the page's body when the app stops: the crash window, and the bar above it.
+  // Everything else goes, whatever it is: the grid, the windows over it with what was written,
+  // searched for and told a screen reader, the text field, the file picker. The module may be
+  // gone, and may hold on to some of it: what was typed goes from the fields as well, and what
+  // plays stops. (web/src/dom.rs has the same rule, for a page without this script.)
+  const KEPT_WHEN_STOPPED = ["bar", "overlay"];
+  const emptyPage = () => {
+    let gone = [];
+    try {
+      gone = Array.from(document.body.childNodes).filter((node) => !KEPT_WHEN_STOPPED.includes(node.id));
+      // Before its field goes, so that a phone puts the keyboard away.
+      const active = document.activeElement;
+      if (active && gone.some((node) => node.contains(active))) active.blur();
+    } catch (_) {}
+    for (const node of gone) {
       try {
-        const el = byId(id);
-        if (el) el.textContent = "";
+        const inside =
+          typeof node.querySelectorAll === "function" ? node.querySelectorAll("input, textarea, audio, video") : [];
+        for (const el of [node, ...inside]) {
+          if (typeof el.value === "string") el.value = "";
+          if (typeof el.pause === "function") el.pause();
+        }
+      } catch (_) {}
+      try {
+        node.remove();
       } catch (_) {}
     }
   };
@@ -247,7 +266,7 @@ const crashOverlay = (() => {
   const markCleanStopped = () => {
     stopped = true;
     cleanStopped = true;
-    emptyScreen();
+    emptyPage();
     reloadIfLoginEnded();
   };
 
@@ -506,65 +525,13 @@ const crashOverlay = (() => {
         }
       } catch (_) {}
     }
+    // Each time: a module that still lives may have put something there again.
+    emptyPage();
     if (!firstRun) {
       return;
     }
-    emptyScreen();
     try {
       window.onbeforeunload = null;
-    } catch (_) {}
-    try {
-      const secret = byId("field-secret");
-      if (secret) secret.value = "";
-    } catch (_) {}
-    try {
-      for (const id of ["field-text", "field-line", "field-secret"]) {
-        const el = byId(id);
-        if (el) {
-          el.disabled = true;
-          if (typeof el.blur === "function") el.blur();
-        }
-      }
-    } catch (_) {}
-    try {
-      const active = document.activeElement;
-      const overlay = byId("overlay");
-      const insideOverlay =
-        overlay && active && typeof overlay.contains === "function" && overlay.contains(active);
-      if (active && !insideOverlay && typeof active.blur === "function") active.blur();
-    } catch (_) {}
-    try {
-      const field = byId("field");
-      if (field) {
-        field.hidden = true;
-        if (field.classList && typeof field.classList.remove === "function") {
-          field.classList.remove("mr-field-overlay", "mr-field-focused", "mr-field-desktop");
-        }
-      }
-    } catch (_) {}
-    try {
-      const splash = byId("splash");
-      if (splash) splash.hidden = true;
-    } catch (_) {}
-    try {
-      const vp = byId("video-player");
-      if (vp && typeof vp.pause === "function") vp.pause();
-    } catch (_) {}
-    try {
-      const vo = byId("video-overlay");
-      if (vo) vo.hidden = true;
-    } catch (_) {}
-    try {
-      if (typeof document.querySelectorAll === "function") {
-        const els = document.querySelectorAll("audio, video");
-        for (let i = 0; i < els.length; i++) {
-          if (els[i] && typeof els[i].pause === "function") {
-            try {
-              els[i].pause();
-            } catch (_) {}
-          }
-        }
-      }
     } catch (_) {}
     refreshStoppedBarUpdate();
     reloadIfLoginEnded();

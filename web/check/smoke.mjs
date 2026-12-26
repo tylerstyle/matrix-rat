@@ -21764,6 +21764,98 @@ if (sessionUrl && part("olm-unwedge")) {
 
 // --- H10: Local crash note (#overlay pure-JS scaffold + next-start surfacing + Doctor) ---
 
+// Where a word still stands in a page: in its text (also cut into the grid's cells), in any
+// attribute (labels, titles, alternatives) or in a field. Each place by the elements around it.
+const placesOf = (page, word) => page.eval(`(() => {
+  const word = ${JSON.stringify(word)};
+  const place = (el) => {
+    const path = [];
+    for (let at = el; at && path.length < 3; at = at.parentElement) path.unshift(at.id ? "#" + at.id : at.localName);
+    return path.join(" ");
+  };
+  return [...document.querySelectorAll("*")].filter((el) =>
+    [...el.attributes].some((attr) => attr.value.includes(word)) ||
+    (typeof el.value === "string" && el.value.includes(word)) ||
+    (el.textContent.includes(word) && ![...el.children].some((child) => child.textContent.includes(word)))).map(place);
+})()`);
+// A crash with the emoji window open on a phone, over a message, with something searched for:
+// nothing of the app is left on the page, only the crash window and the bar above it. `crash` is
+// the text of an expression that lets the page crash.
+async function crashWithEmojiWindow(name, crash) {
+  const [written, sought] = ["zwetschgenkompott", "quittengelee"];
+  const page = await Page.open(name, null, 390, 844);
+  try {
+    await page.cmd("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+    await page.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
+    await page.navigate(demoUrl);
+    await page.waitText("Rooms", 30000);
+    await send("Browser.grantPermissions", {
+      permissions: ["clipboardReadWrite", "clipboardSanitizedWrite"],
+      origin: new URL(pageUrl).origin,
+      browserContextId: page.browserContextId,
+    });
+    await page.key("3", "Digit3", 51, 1);
+    await page.type(written);
+    await page.waitText(written, 5000);
+    await page.key("e", "KeyE", 69, 1);
+    const until = async (expression) => {
+      let is = false;
+      for (let i = 0; i < 100 && !is; i++) {
+        is = await page.eval(expression);
+        if (!is) await sleep(50);
+      }
+      return is;
+    };
+    const middle = (selector) => page.eval(`(() => {
+      const r = document.querySelector(${JSON.stringify(selector)})?.getBoundingClientRect() ?? new DOMRect();
+      return [r.left + r.width / 2, r.top + r.height / 2]; })()`);
+    await until("!document.getElementById('emoji-overlay').hidden && !!document.querySelector('#emoji-scroll .mr-ep-cell')");
+    await page.tap(...(await middle("#emoji-scroll .mr-ep-cell")));
+    await until("document.getElementById('emoji-said').textContent !== ''");
+    const said = await page.eval("document.getElementById('emoji-said').textContent");
+    await page.tap(...(await middle("#emoji-search")));
+    await page.type(sought);
+    await until(`document.getElementById('emoji-search').value === ${JSON.stringify(sought)}`);
+    await sleep(200);
+    const words = [written, sought, ...(said ? [said] : [])];
+    const before = {};
+    for (const word of words) before[word] = await placesOf(page, word);
+    await page.screenshot(`${name}-before.png`);
+    const crashed = await page.eval(crash);
+    // What still lives of the app draws once more.
+    await page.eval("window.dispatchEvent(new Event('resize')); true");
+    await sleep(400);
+    const left = [];
+    for (const word of words) left.push(...(await placesOf(page, word)));
+    const after = await page.eval(`(() => ({
+      body: [...document.body.children].map((el) => el.id || el.localName),
+      shown: !document.getElementById('overlay').hidden,
+      modal: document.querySelectorAll('[aria-modal]').length,
+      focus: document.activeElement?.id ?? '',
+      draft: !document.getElementById('overlay-draft').hidden,
+    }))()`);
+    await page.screenshot(`${name}-after.png`);
+    let copied = null;
+    if (after.draft) {
+      await page.tap(...(await middle("#overlay-draft")));
+      await until("document.getElementById('overlay-draft').textContent === 'Copied'");
+      copied = await page.eval("navigator.clipboard.readText()");
+    }
+    const here = (word, id) => before[word].some((place) => place.includes(id));
+    return {
+      ok: here(written, "#emoji-draft-before") && here(written, "term") && here(sought, "#emoji-search") &&
+        !!said && here(said, "#emoji-said") &&
+        crashed && after.shown && left.length === 0 && JSON.stringify(after.body) === '["bar","overlay"]' &&
+        after.modal === 0 && after.focus === "overlay-copy",
+      // What "Copy unsent draft" gave, where it is offered.
+      draftCopied: copied !== null && copied.startsWith(written),
+      told: JSON.stringify({ before: Object.values(before), crashed, left, ...after, copied: copied !== null }),
+    };
+  } finally {
+    await page.close().catch(() => {});
+  }
+}
+
 if (part("crash-note")) {
   const sampleNote = [
     "matrix-rat crash note",
@@ -21916,7 +22008,7 @@ if (part("crash-note")) {
     ok("crash-note: non-demo startup surfaces status pill without hijacking the Login modal",
       loginShown && pillOnLogin);
 
-    // 4b. Failed Wasm load hides #splash and shows unobstructed #bar + #overlay.
+    // 4b. Failed Wasm load takes #splash away and shows unobstructed #bar + #overlay.
     const noWasmPage = await Page.open("crash-note-no-wasm", null, 1280, 800);
     const wasmBlocked = [];
     const onWasmPaused = (params) => {
@@ -21952,21 +22044,20 @@ if (part("crash-note")) {
         return false;
       })();
       const noWasmState = await noWasmPage.eval(`(() => {
-        const splash = document.getElementById('splash');
         const bar = document.getElementById('bar');
         const br = bar ? bar.getBoundingClientRect() : null;
         const hit = br && br.width > 0 && br.height > 0
           ? document.elementFromPoint(br.left + br.width / 2, br.top + br.height / 2)
           : null;
         return {
-          splashHidden: !!splash && splash.hidden === true,
+          splashGone: !document.getElementById('splash'),
           barHidden: !bar || bar.hidden === true,
           barUnobstructed: !!hit && !!bar && (hit === bar || bar.contains(hit)),
           hitId: hit?.id ?? hit?.tagName ?? '',
         };
       })()`);
-      ok("crash-note: failed Wasm load hides #splash and leaves #bar visible and unobstructed",
-        wasmBlocked.length > 0 && overlayShown && noWasmState.splashHidden &&
+      ok("crash-note: failed Wasm load takes #splash away and leaves #bar visible and unobstructed",
+        wasmBlocked.length > 0 && overlayShown && noWasmState.splashGone &&
         !noWasmState.barHidden && noWasmState.barUnobstructed,
         JSON.stringify({ wasmBlocked: wasmBlocked.length, overlayShown, ...noWasmState }));
       // Its Reload is a plain link that needs no module, and leaves no mark: nobody took a
@@ -21986,6 +22077,16 @@ if (part("crash-note")) {
     }
   } finally {
     await page.close().catch(() => {});
+  }
+
+  // 4c. The module is gone (what the page asks of it throws) while the emoji window is open.
+  {
+    const it = await crashWithEmojiWindow("crash-note-emoji", `(() => {
+      window.__mrCrashOverlay.registerStop(() => { throw new WebAssembly.RuntimeError("unreachable"); });
+      window.dispatchEvent(new ErrorEvent("error", { error: new WebAssembly.RuntimeError("unreachable") }));
+      return true;
+    })()`);
+    ok("crash-note: a trap with the emoji window open leaves nothing on the page but the crash window, which has the focus", it.ok, it.told);
   }
 
   // 5. Logged-in session: click View pill -> Modal::CrashNote (Copy + Esc) -> Doctor read-only ->
@@ -22214,6 +22315,7 @@ if (only?.has("crash-note-panic")) {
         const sec = document.getElementById('field-secret');
         if (fld) fld.hidden = false;
         if (sec) { sec.hidden = false; sec.value = 'CANARY_FIELD_SECRET_PANIC'; sec.focus(); }
+        window.__secretField = sec;
       })()`);
       const trapped = await page.eval(`(() => {
         try {
@@ -22253,8 +22355,8 @@ if (only?.has("crash-note-panic")) {
           hintShown: !document.getElementById('overlay-hint').hidden,
           actionsShown: !document.getElementById('overlay-actions').hidden,
           resetShown: !document.getElementById('overlay-reset-cache').hidden,
-          fieldHidden: !!document.getElementById('field')?.hidden,
-          secretVal: document.getElementById('field-secret')?.value ?? 'x',
+          fieldGone: !document.getElementById('field'),
+          secretVal: window.__secretField?.value ?? 'x',
           noteText: document.getElementById('overlay-note').textContent || '',
           hintText: document.getElementById('overlay-hint').textContent || '',
           stored: localStorage.getItem('mr.crash_note'),
@@ -22292,14 +22394,14 @@ if (only?.has("crash-note-panic")) {
         !afterPanic.noteText.includes("/home/alice") &&
         !afterPanic.noteText.includes("CANARY_FIELD_SECRET_PANIC");
 
-      ok("crash-note-panic: real Rust panic saves note, wipes #field-secret, hides #field, keeps first note byte-for-byte & 1 log line, Copy/Clear work with dead Wasm",
+      ok("crash-note-panic: real Rust panic saves note, wipes #field-secret, takes #field away, keeps first note byte-for-byte & 1 log line, Copy/Clear work with dead Wasm",
         trapped.trapped && trapped.name === "RuntimeError" &&
         trapped2.trapped && trapped2.name === "RuntimeError" &&
         firstStored === afterPanic.stored && firstStored === afterPanic.noteText &&
         afterPanic.overlayShown && afterPanic.overlayRole === "alert" &&
         afterPanic.recordedAttr === "1" && afterPanic.noteShown && afterPanic.hintShown &&
         afterPanic.actionsShown && !afterPanic.resetShown &&
-        afterPanic.fieldHidden && afterPanic.secretVal === "" &&
+        afterPanic.fieldGone && afterPanic.secretVal === "" &&
         /^[0-9]+$/.test(afterPanic.crashLoop) &&
         afterPanic.noteText.startsWith("matrix-rat crash note\n") &&
         afterPanic.noteText.includes("part: web-shell\n") &&
@@ -22311,7 +22413,7 @@ if (only?.has("crash-note-panic")) {
         afterClear.stored === null && afterClear.noteHidden && afterClear.hintHidden &&
         afterClear.actionsHidden && afterClear.resetHidden && afterClear.activeId === "overlay-link" &&
         sanitizedLogs.length === 1,
-        `trapped=${trapped.name}/${trapped2.name}, sameNote=${firstStored === afterPanic.stored}, resetShown=${afterPanic.resetShown}, fieldHidden=${afterPanic.fieldHidden}, secretEmpty=${afterPanic.secretVal === ""}, loop=${afterPanic.crashLoop}, logs=${sanitizedLogs.length}`);
+        `trapped=${trapped.name}/${trapped2.name}, sameNote=${firstStored === afterPanic.stored}, resetShown=${afterPanic.resetShown}, fieldGone=${afterPanic.fieldGone}, secretEmpty=${afterPanic.secretVal === ""}, loop=${afterPanic.crashLoop}, logs=${sanitizedLogs.length}`);
     }
   } finally {
     await page.close().catch(() => {});
@@ -22336,18 +22438,13 @@ if (only?.has("crash-note-panic")) {
     })()`);
     await sleep(1100);
     const afterRust = await jsFirstPage.eval(`(() => {
-      const fld = document.getElementById('field');
-      let sec = document.getElementById('field-secret');
-      if (fld) fld.hidden = false;
-      // Normal stop inside recordTrap detaches #field-secret; mount one solely to exercise
-      // the Rust panic hook's own wipe path on a still-mounted secret input.
-      if (!sec && fld) {
-        sec = document.createElement('input');
-        sec.id = 'field-secret';
-        sec.type = 'password';
-        fld.appendChild(sec);
-      }
-      if (sec) { sec.hidden = false; sec.value = 'CANARY_JS_THEN_RUST_SECRET'; }
+      // recordTrap took the app's fields away; one is put back for the panic hook to find.
+      const goneBefore = !document.getElementById('field') && !document.getElementById('field-secret');
+      const sec = document.createElement('input');
+      sec.id = 'field-secret';
+      sec.type = 'password';
+      sec.value = 'CANARY_JS_THEN_RUST_SECRET';
+      document.body.appendChild(sec);
       let trapped = false;
       try {
         window.wasmBindings.test_crash_hook_panic();
@@ -22358,19 +22455,29 @@ if (only?.has("crash-note-panic")) {
         trapped,
         stored: localStorage.getItem('mr.crash_note') || '',
         noteText: document.getElementById('overlay-note')?.textContent || '',
-        fieldHidden: !!document.getElementById('field')?.hidden,
-        secretVal: document.getElementById('field-secret')?.value ?? 'x',
+        fieldGone: goneBefore && !sec.isConnected,
+        secretVal: sec.value,
       };
     })()`);
     const logsAfter = consoleLines.filter((l) => /stopped by a panic/.test(l)).length;
     ok("crash-note-panic: Browser N4 JS-then-Rust preserves first JS-trap note byte-for-byte while still wiping #field-secret",
       afterRust.trapped && jsNote.includes("where: js-error\n") &&
       afterRust.stored === jsNote && afterRust.noteText === jsNote &&
-      afterRust.fieldHidden && afterRust.secretVal === "" &&
+      afterRust.fieldGone && afterRust.secretVal === "" &&
       logsAfter === logsBefore,
-      `trapped=${afterRust.trapped}, preserved=${afterRust.stored === jsNote}, wiped=${afterRust.secretVal === ""}, panicLogsDelta=${logsAfter - logsBefore}`);
+      `trapped=${afterRust.trapped}, preserved=${afterRust.stored === jsNote}, gone=${afterRust.fieldGone}, wiped=${afterRust.secretVal === ""}, panicLogsDelta=${logsAfter - logsBefore}`);
   } finally {
     await jsFirstPage.close().catch(() => {});
+  }
+
+  // 2b. A panic with the emoji window open. (The module's last act offers the unsent draft.)
+  {
+    const it = await crashWithEmojiWindow("crash-note-panic-emoji", `(() => {
+      try { window.wasmBindings.test_crash_hook_panic(); } catch (_) { return true; }
+      return false;
+    })()`);
+    ok("crash-note-panic: a panic with the emoji window open leaves nothing on the page but the crash window, which has the focus and still copies the draft",
+      it.ok && it.draftCopied, it.told);
   }
 
   // 3. Real Wasm panic when localStorage.setItem throws (quota / private mode, Finding #18):
@@ -22915,11 +23022,11 @@ if (part("browser-crash-safety")) {
           overlayShown: !document.getElementById('overlay')?.hidden,
           noteText: document.getElementById('overlay-note')?.textContent || '',
           stored: localStorage.getItem('mr.crash_note') || '',
-          fieldHidden: !!document.getElementById('field')?.hidden,
+          fieldGone: !document.getElementById('field'),
           hadSecretBefore,
           secretVal: sec?.value ?? 'x',
           secretDetached: !document.getElementById('field-secret') && sec?.isConnected === false,
-          videoHidden: !!document.getElementById('video-overlay')?.hidden,
+          videoGone: !document.getElementById('video-overlay'),
           resetHiddenNoSession: !!document.getElementById('overlay-reset-cache')?.hidden,
           crashLoop: sessionStorage.getItem('mr.crash_loop') || '',
         };
@@ -22940,11 +23047,11 @@ if (part("browser-crash-safety")) {
         trapRes.audioDetached && trapRes.audioPlayingBefore && trapRes.audioPausedAfter &&
         trapRes.overlayShown && trapRes.noteText.includes("where: wasm-oom-or-trap\n") &&
         trapRes.stored === trapRes.noteText && noCanary &&
-        trapRes.fieldHidden && trapRes.hadSecretBefore && trapRes.secretVal === "" &&
-        trapRes.secretDetached && trapRes.videoHidden &&
+        trapRes.fieldGone && trapRes.hadSecretBefore && trapRes.secretVal === "" &&
+        trapRes.secretDetached && trapRes.videoGone &&
         trapRes.resetHiddenNoSession && /^[0-9]+$/.test(trapRes.crashLoop) &&
         tabBStarted && tabBElapsed < 15000,
-        `before=${JSON.stringify(beforeLocks)}, after=${JSON.stringify(afterLocks)}, detached=${trapRes.audioDetached}, audio=${trapRes.audioPlayingBefore}->${trapRes.audioPausedAfter}, overlay=${trapRes.overlayShown}, storedMatch=${trapRes.stored === trapRes.noteText}, noCanary=${noCanary}, fieldHidden=${trapRes.fieldHidden}, sec=${trapRes.hadSecretBefore}/${JSON.stringify(trapRes.secretVal)}/detached=${trapRes.secretDetached}, videoHidden=${trapRes.videoHidden}, resetHidden=${trapRes.resetHiddenNoSession}, loop=${JSON.stringify(trapRes.crashLoop)}, tabB=${tabBStarted} (${tabBElapsed}ms)`);
+        `before=${JSON.stringify(beforeLocks)}, after=${JSON.stringify(afterLocks)}, detached=${trapRes.audioDetached}, audio=${trapRes.audioPlayingBefore}->${trapRes.audioPausedAfter}, overlay=${trapRes.overlayShown}, storedMatch=${trapRes.stored === trapRes.noteText}, noCanary=${noCanary}, fieldGone=${trapRes.fieldGone}, sec=${trapRes.hadSecretBefore}/${JSON.stringify(trapRes.secretVal)}/detached=${trapRes.secretDetached}, videoGone=${trapRes.videoGone}, resetHidden=${trapRes.resetHiddenNoSession}, loop=${JSON.stringify(trapRes.crashLoop)}, tabB=${tabBStarted} (${tabBElapsed}ms)`);
     } finally {
       if (tabB) await tabB.close().catch(() => {});
       await tabA.close().catch(() => {});
@@ -23102,7 +23209,7 @@ if (part("browser-crash-safety")) {
           overlayShown: !document.getElementById('overlay')?.hidden,
           stored: localStorage.getItem('mr.crash_note') || '',
           secretVal: sec?.value ?? 'x',
-          fieldHidden: !!fld?.hidden,
+          fieldGone: !!fld && !fld.isConnected,
           barShown,
           activated: window.__swActivated || 0,
           deadWasmClickCalled,
@@ -23111,7 +23218,7 @@ if (part("browser-crash-safety")) {
       ok("browser-crash-safety: unhandledrejection records stack-overflow without leaks and #bar-reload activates waiting SW in pure JS without dead Wasm",
         swCheck.overlayShown && swCheck.stored.includes("where: stack-overflow\n") &&
         !swCheck.stored.includes("CANARY_H4") && !swCheck.stored.includes("evil.invalid") &&
-        swCheck.secretVal === "" && swCheck.fieldHidden &&
+        swCheck.secretVal === "" && swCheck.fieldGone &&
         swCheck.barShown && swCheck.activated === 1 && !swCheck.deadWasmClickCalled,
         JSON.stringify(swCheck));
     } finally {
@@ -24264,7 +24371,7 @@ if (sessionUrl && part("session-end")) {
     const running = (await tabB.waitFor((t) => isSyncedScreen(t), "the session in the other tab", 60000)) &&
       (await afterStart(tabB, "bob"));
     const stopped = await tabA.waitOverlay((o) => o.shown && o.text.includes("this page stopped"), "the first tab's stop");
-    const left = `(() => ({ term: document.getElementById('term').textContent.length,
+    const left = `(() => ({ term: document.getElementById('term')?.textContent.length ?? 0,
       marker: document.body.textContent.includes(${JSON.stringify(marker)}),
       draft: !document.getElementById('overlay-draft').hidden }))()`;
     const afterStop = await tabA.eval(left);
