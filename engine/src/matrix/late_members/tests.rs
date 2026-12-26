@@ -51,7 +51,7 @@ fn lists_asked_for(server: &fake::Server) -> usize {
 }
 
 /// A room of ours whose list of members is `lists(n)` the `n`th time it is asked for, fetched
-/// once. The server counts `joined` people in it, and one more with every other sync.
+/// once. The server counts `joined` people in it, and one more with every sync.
 async fn stage(
     encrypted: bool,
     joined: u64,

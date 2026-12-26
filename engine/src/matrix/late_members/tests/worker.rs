@@ -135,8 +135,10 @@ impl Stage {
                         Tells::InTheStateToo => (vec![bob.clone()], vec![bob]),
                         Tells::ByTheCountAlone => (vec![], vec![]),
                     };
+                    // (A count that tells of bob would do without the timeline.)
+                    let counted = if tells == Tells::InTheTimeline { 1 } else { 2 };
                     Some(json!({ ROOM: {
-                        "joined_count": 2,
+                        "joined_count": counted,
                         "timeline": timeline,
                         "required_state": state,
                     } }))
@@ -414,6 +416,9 @@ async fn a_message_tried_again_right_after_a_start_goes_to_who_came_before_it() 
     })
     .await;
     tokio::time::sleep(Duration::from_secs(1)).await;
+    let asked = stage.server.requests();
+    let early = |request| is_message(request) || is_for_the_list(request);
+    assert!(!asked[from..].iter().any(early));
     stage.turns.slow.store(false, Ordering::SeqCst);
     stage.turns.way.add_permits(100);
     assert_eq!(stage.lists_before_the_message(from).await, 1);
@@ -506,7 +511,7 @@ async fn a_start_that_waits_is_over_when_the_sync_is_started_anew() {
     handle.send(MatrixCmd::NudgeSync);
     tokio::time::sleep(PATIENCE * 3 / 4).await;
     assert!(!stage.server.requests()[from..].iter().any(is_message));
-    stage.lists_before_the_message(from).await;
+    assert_eq!(stage.lists_before_the_message(from).await, 1);
     stop(handle, events).await;
 }
 

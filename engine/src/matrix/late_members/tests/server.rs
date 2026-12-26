@@ -30,9 +30,17 @@ use crate::matrix::{
     MatrixCmd, MatrixEvent, MatrixEventRx, MatrixHandle, SecretStoreMode, WorkerOptions, spawn_with,
 };
 
+/// The app's folder, gone with the stage, also when a test fails.
+struct Folder(PathBuf);
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Ann, who uses the app, and bob, who comes and goes.
 struct Stage {
-    root: PathBuf,
     ann: MatrixHandle,
     events: MatrixEventRx,
     /// Ann somewhere else: makes the rooms and invites. It never syncs again.
@@ -44,6 +52,8 @@ struct Stage {
     /// The sessions bob was given the keys of.
     keys: Arc<Mutex<HashSet<String>>>,
     sends: u64,
+    /// (Last: the app is told to stop first.)
+    root: Folder,
 }
 
 fn app(root: &std::path::Path) -> (MatrixHandle, MatrixEventRx) {
@@ -58,6 +68,7 @@ impl Stage {
         let (bob_name, bob_password) = new_account("latebob").await;
         let root = std::env::temp_dir().join(format!("mr-late-{what}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
+        let root = Folder(root);
         let elsewhere = another_login(&ann_name, &ann_password).await;
         let (bob, _) = plain_login(&bob_name, &bob_password).await;
         let (tell, read) = unbounded_channel();
@@ -84,7 +95,7 @@ impl Stage {
                 }
             }
         });
-        let (ann, mut events) = app(&root);
+        let (ann, mut events) = app(&root.0);
         ann.send(MatrixCmd::LoginPassword {
             homeserver: homeserver(),
             username: ann_name,
@@ -95,7 +106,6 @@ impl Stage {
         })
         .await;
         Self {
-            root,
             ann,
             events,
             elsewhere,
@@ -104,6 +114,7 @@ impl Stage {
             had: HashSet::new(),
             keys,
             sends: 0,
+            root,
         }
     }
 
@@ -206,7 +217,7 @@ impl Stage {
     }
 
     fn start(&mut self) {
-        (self.ann, self.events) = app(&self.root);
+        (self.ann, self.events) = app(&self.root.0);
     }
 
     async fn caught_up(&mut self) {
@@ -242,7 +253,6 @@ impl Stage {
         self.stop().await;
         let _ = self.bob.matrix_auth().logout().await;
         let _ = self.elsewhere.matrix_auth().logout().await;
-        let _ = std::fs::remove_dir_all(&self.root);
     }
 }
 

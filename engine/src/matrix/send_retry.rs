@@ -585,9 +585,10 @@ mod tests {
         assert!(rows.rows.is_empty());
     }
 
-    /// A room the user left meanwhile keeps its queue as the SDK left it.
+    /// A room the user left meanwhile keeps its queue as the SDK left it. Their own try of a
+    /// message starts it.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_room_left_meanwhile_keeps_its_queue_stopped() {
+    async fn a_room_left_meanwhile_keeps_its_queue_stopped_unless_the_user_tries_again() {
         let rooms = json!({
             "join": { "!r:localhost": fake::joined(false, vec![]) },
             "leave": { "!l:localhost": fake::left(false) },
@@ -609,6 +610,9 @@ mod tests {
         super::restart(&client, rooms);
         assert!(!left.send_queue().is_enabled());
         assert!(joined.send_queue().is_enabled());
+        // The server refuses the message then, and the user is told.
+        super::restart(&client, vec![room("!l:localhost")]);
+        assert!(left.send_queue().is_enabled());
     }
 
     /// A room list that never comes (no answer to the sync): what the user tries again goes
