@@ -314,6 +314,10 @@ OPEN_ROOM_STORAGE_KEY = "mr.open_room"
 LOAD_AGAIN_STORAGE_KEY = "mr.load_again"
 LOAD_AGAIN_WINDOW_SECS = 30
 LOAD_AGAIN_MAX = 2
+# In `sessionStorage` too: when "Reload" was tapped on a page that another tab took the session
+# from (milliseconds). The start it leads to takes the session back without asking.
+TAKE_BACK_STORAGE_KEY = "mr.take_back"
+TAKE_BACK_WINDOW_MS = 10_000
 # In `localStorage`: which tab has the session, where the browser has no Web Locks
 # (`PEER_STORAGE_OWNER` in `web/src/tab_lock.rs`).
 PEER_OWNER_STORAGE_KEY = "mr.tab_owner"
@@ -515,6 +519,8 @@ const RELOAD_TO_CONTINUE_MSG = {json.dumps(RELOAD_TO_CONTINUE_MSG)};
 const LOGGED_OUT_ELSEWHERE_KEY = {json.dumps(LOGGED_OUT_ELSEWHERE_STORAGE_KEY)};
 const OPEN_ROOM_KEY = {json.dumps(OPEN_ROOM_STORAGE_KEY)};
 const LOAD_AGAIN_KEY = {json.dumps(LOAD_AGAIN_STORAGE_KEY)};
+const TAKE_BACK_KEY = {json.dumps(TAKE_BACK_STORAGE_KEY)};
+const TAKE_BACK_WINDOW_MS = {TAKE_BACK_WINDOW_MS};
 const PEER_OWNER_KEY = {json.dumps(PEER_OWNER_STORAGE_KEY)};
 const LOAD_AGAIN_WINDOW_SECS = {LOAD_AGAIN_WINDOW_SECS};
 const LOAD_AGAIN_MAX = {LOAD_AGAIN_MAX};
@@ -777,6 +783,26 @@ const crashOverlay = (() => {{
     callOffLoadAgain();
     loadAgainTimer = setTimeout(loadAgainNow, ms);
     return true;
+  }};
+
+  // When "Reload" was tapped on the page before this one, if another tab had taken the session
+  // from it (the listener on #overlay-link, below). Taken out of the storage as this script
+  // runs, so that it is worth this one start: a later reload and a copy of the tab find
+  // nothing. Where it cannot be taken out, it does not count.
+  let takeBackAt = null;
+  try {{
+    const at = sessionStorage.getItem(TAKE_BACK_KEY);
+    sessionStorage.removeItem(TAKE_BACK_KEY);
+    if (at !== null && /^[0-9]{{1,16}}$/.test(at)) takeBackAt = Number(at);
+  }} catch (_) {{}}
+
+  // Whether this start is to take the session back without asking: `true` once, and only for
+  // a tap of the last few seconds.
+  const takeBackAsked = () => {{
+    const at = takeBackAt;
+    takeBackAt = null;
+    const now = Date.now();
+    return at !== null && at <= now && now - at <= TAKE_BACK_WINDOW_MS;
   }};
 
   const isBenignResizeObserverError = (ev) => {{
@@ -1348,6 +1374,21 @@ const crashOverlay = (() => {{
       }} catch (_) {{}}
     }});
   }}
+  // "Reload" on a page that another tab took the session from (`data-take-back`, set by
+  // `dom::show_overlay`) answers already what the start would ask ("Use here"). Only a plain
+  // tap or Enter of the user's: one that opens another tab would give that tab a copy of the
+  // mark. The link does its work either way; without the mark the start asks.
+  const overlayLink = byId("overlay-link");
+  if (overlayLink) {{
+    overlayLink.addEventListener("click", (ev) => {{
+      if (overlayLink.getAttribute("data-take-back") === null) return;
+      if (!ev || !ev.isTrusted || ev.button !== 0) return;
+      if (ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.altKey) return;
+      try {{
+        sessionStorage.setItem(TAKE_BACK_KEY, String(Date.now()));
+      }} catch (_) {{}}
+    }});
+  }}
   const barReload = byId("bar-reload");
   if (barReload) {{
     barReload.addEventListener(
@@ -1466,6 +1507,7 @@ const crashOverlay = (() => {{
     loadAgainWithin,
     loadAgainNow,
     callOffLoadAgain,
+    takeBackAsked,
     noteOwnLogin,
     notePeerTab,
     showLoggedOutElsewhere,

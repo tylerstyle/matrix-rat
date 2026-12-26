@@ -30,6 +30,7 @@ mod gallery;
 
 #[cfg(not(target_family = "wasm"))]
 pub(super) use archive::{Said, Vouched, vouched};
+pub(super) use archive::{bundled_edit_encryption_info, extract_bundled_edit_json};
 pub use gallery::{GalleryEnd, WalkMemory};
 
 use std::sync::Arc;

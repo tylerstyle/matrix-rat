@@ -37,6 +37,7 @@ use std::time::Duration;
 use anyhow::{Result, anyhow};
 use futures::{Stream, StreamExt};
 use jiff::ZonedDateTime;
+use matrix_sdk::Room;
 use matrix_sdk::deserialized_responses::{
     EncryptionInfo, TimelineEvent, TimelineEventKind, UnsignedDecryptionResult,
     UnsignedEventLocation,
@@ -67,13 +68,13 @@ use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{
     MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedUserId, RoomId, UInt, UserId,
 };
-use matrix_sdk::{Room, check_validity_of_replacement_events};
 use matrix_sdk_base::crypto::store::types::RoomKeyInfo;
 use matrix_sdk_ui::timeline::{MembershipChange, Profile, TimelineDetails, default_event_filter};
 use tokio::sync::watch;
 
 use super::super::convert;
 use super::super::safety::IgnoredSet;
+use super::super::source;
 use super::{
     ARCHIVE_EVENTS, ArchiveTarget, Archived, OLDEST, PAGE_TIMEOUT, Progress, StopOnDrop,
     member_names_yielding,
@@ -1761,17 +1762,16 @@ async fn dedup_raw_events(
 }
 
 fn default_edit_valid(orig: &AggItem, edit: &StoredEdit) -> bool {
-    check_validity_of_replacement_events(
+    source::valid_edit(
         &orig.raw,
         orig.encryption_info.as_deref(),
         &edit.raw,
         edit.encryption_info.as_deref(),
     )
-    .is_ok()
 }
 
 /// Aggregates chronological (oldest-first) `raw_events` into timeline items, applying edits
-/// (validated once per edit via `check_validity_of_replacement_events`), redactions (of
+/// (validated once per edit via `source::valid_edit`), redactions (of
 /// messages, edits, reactions, and poll responses), reactions (deduped per `(sender, key)`),
 /// thread summaries, and polls.
 async fn aggregate_events(
@@ -2776,7 +2776,10 @@ fn extract_in_reply_to(relates_to: Option<RelationWithoutReplacement>) -> Option
     }
 }
 
-fn extract_bundled_edit_json(raw: &Raw<AnySyncTimelineEvent>) -> Option<Raw<AnySyncTimelineEvent>> {
+/// The edit that the server sent along with an event, if it did.
+pub(in crate::matrix) fn extract_bundled_edit_json(
+    raw: &Raw<AnySyncTimelineEvent>,
+) -> Option<Raw<AnySyncTimelineEvent>> {
     let unsigned: Raw<serde_json::Value> = raw.get_field("unsigned").ok()??;
     let relations: Raw<serde_json::Value> = unsigned.get_field("m.relations").ok()??;
     relations
@@ -2784,7 +2787,8 @@ fn extract_bundled_edit_json(raw: &Raw<AnySyncTimelineEvent>) -> Option<Raw<AnyS
         .ok()?
 }
 
-fn bundled_edit_encryption_info(
+/// How that edit was encrypted; `None` if it came in the clear or cannot be read.
+pub(in crate::matrix) fn bundled_edit_encryption_info(
     unsigned_enc: Option<
         &std::collections::BTreeMap<UnsignedEventLocation, UnsignedDecryptionResult>,
     >,

@@ -608,10 +608,8 @@ pub(super) async fn forward_message(
             let SyncRoomMessageEvent::Original(orig) = msg else {
                 return Err("Cannot forward a deleted message.".to_owned());
             };
-            let replaced = search::latest_replacement(&edits, &orig.event_id, &orig.sender)
-                .or_else(|| {
-                    search::bundled_replacement(&orig.unsigned.relations.replace, &orig.sender)
-                });
+            let replaced = search::latest_replacement(&event, &edits)
+                .or_else(|| search::bundled_replacement(&event));
             let msgtype = replaced.unwrap_or_else(|| orig.content.msgtype.clone());
 
             if let Some(media) = extract_media_forward(&msgtype) {
@@ -846,9 +844,9 @@ mod tests {
     use crate::model::{Message, RoomPower};
     use crate::paths::Paths;
     use futures::FutureExt;
-    use matrix_sdk::Client;
     use matrix_sdk::config::SyncSettings;
     use matrix_sdk::ruma::RoomId;
+    use matrix_sdk::{Client, Room};
     use std::panic::AssertUnwindSafe;
     use std::path::PathBuf;
     use std::time::Duration;
@@ -1342,6 +1340,201 @@ mod tests {
         cache.insert("!r".into(), "$last".into(), entry());
         assert!(cache.get("!r", "$kept").is_none());
         assert_eq!(cache.order.len(), cache.entries.len());
+    }
+
+    /// The pinned list shows the edits of a message that count, as the timeline does.
+    #[tokio::test]
+    async fn the_pinned_list_shows_only_the_edits_that_count() {
+        use super::super::search::testing::Came::{Encrypted, InTheClear};
+        use super::super::search::testing::{edit, event, keep, message, text};
+        use super::super::spaces::fake;
+        use matrix_sdk::ruma::room_id;
+        use serde_json::json;
+
+        let pinned = json!({ "pinned": ["$sealed", "$changed", "$open"] });
+        let room = fake::joined(false, vec![fake::state("m.room.pinned_events", "", pinned)]);
+        let server = fake::Server::start(json!({ "join": { "!room:localhost": room } })).await;
+        let client = fake::client(&server).await;
+        let room = client.get_room(room_id!("!room:localhost")).unwrap();
+        let sent = |id: &str, came| event(&message(id, text("as sent")), came);
+        let edited =
+            |id: &str, of: &str, at, body: &str, came| event(&edit(id, of, at, text(body)), came);
+        let kept = [
+            sent("$sealed", Encrypted),
+            edited("$1", "$sealed", 2_000, "in the clear", InTheClear),
+            sent("$changed", Encrypted),
+            edited("$2", "$changed", 2_000, "as edited", Encrypted),
+            edited("$3", "$changed", 3_000, "in the clear", InTheClear),
+            sent("$open", InTheClear),
+            edited("$4", "$open", 2_000, "in the clear", InTheClear),
+        ];
+        keep(&room, &kept).await;
+
+        let (list, note) =
+            super::fetch_pinned(&room, &Default::default(), &Default::default()).await;
+        assert_eq!(note, None);
+        let shown: Vec<_> = list
+            .iter()
+            .map(|pinned| (pinned.event_id.as_str(), pinned.snippet.as_str()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("$open", "in the clear"),
+                ("$changed", "as edited"),
+                ("$sealed", "as sent"),
+            ]
+        );
+    }
+
+    /// Two rooms that are not encrypted (what counts is how each event came), and a server
+    /// that takes messages.
+    async fn two_rooms() -> (super::super::spaces::fake::Server, Client, Room, Room) {
+        use super::super::spaces::fake;
+        use matrix_sdk::ruma::room_id;
+        use serde_json::json;
+
+        let server = fake::Server::answering(
+            json!({ "join": {
+                "!from:localhost": fake::joined(false, vec![]),
+                "!to:localhost": fake::joined(false, vec![]),
+            } }),
+            Box::new(|request| {
+                if request.path.contains("/send/") {
+                    return Some(fake::Reply::Json(
+                        json!({ "event_id": "$sent" }).to_string(),
+                    ));
+                }
+                let asked = request.path.contains("/state/m.room.encryption");
+                asked.then(|| {
+                    let none = json!({ "errcode": "M_NOT_FOUND", "error": "none" });
+                    fake::Reply::Status(404, none.to_string())
+                })
+            }),
+        )
+        .await;
+        let client = fake::client(&server).await;
+        let from = client.get_room(room_id!("!from:localhost")).unwrap();
+        let to = client.get_room(room_id!("!to:localhost")).unwrap();
+        (server, client, from, to)
+    }
+
+    /// What goes out when a message that says `sent` is forwarded, for one that has an edit
+    /// to `clear`, which came in the clear:
+    /// - the message came encrypted,
+    /// - it did, and has an older edit to `edited` that did as well,
+    /// - it came in the clear.
+    async fn forwarded(
+        sent: serde_json::Value,
+        edited: serde_json::Value,
+        clear: serde_json::Value,
+    ) -> Vec<serde_json::Value> {
+        use super::super::search::testing::Came::{Encrypted, InTheClear};
+        use super::super::search::testing::{edit, event, keep, message};
+
+        let (server, client, from, to) = two_rooms().await;
+        let sent = |id, came| event(&message(id, sent.clone()), came);
+        let clear = |id, of| event(&edit(id, of, 3_000, clear.clone()), InTheClear);
+        let kept = [
+            sent("$sealed", Encrypted),
+            clear("$1", "$sealed"),
+            sent("$changed", Encrypted),
+            event(&edit("$2", "$changed", 2_000, edited), Encrypted),
+            clear("$3", "$changed"),
+            sent("$open", InTheClear),
+            clear("$4", "$open"),
+        ];
+        keep(&from, &kept).await;
+        for id in ["$sealed", "$changed", "$open"] {
+            super::forward_message(&client, &from, &to, id, None)
+                .await
+                .unwrap();
+        }
+        server
+            .requests()
+            .iter()
+            .filter(|request| request.path.contains("/send/m.room.message/"))
+            .map(|request| serde_json::from_str(&request.body).unwrap())
+            .collect()
+    }
+
+    /// What goes out when a message is forwarded is what the timeline shows of it: the
+    /// newest edit that counts, else the message as it was sent.
+    #[tokio::test]
+    async fn a_text_is_forwarded_with_only_the_edits_that_count() {
+        use super::super::search::testing::text;
+
+        let out = forwarded(text("as sent"), text("as edited"), text("in the clear")).await;
+        let bodies: Vec<_> = out.iter().map(|content| &content["body"]).collect();
+        assert_eq!(bodies, ["as sent", "as edited", "in the clear"]);
+    }
+
+    #[tokio::test]
+    async fn a_file_is_forwarded_with_only_the_edits_that_count() {
+        use serde_json::json;
+
+        let picture = |name: &str| {
+            json!({
+                "msgtype": "m.image",
+                "body": format!("{name}.png"),
+                "url": format!("mxc://localhost/{name}"),
+            })
+        };
+        let out = forwarded(picture("sent"), picture("edited"), picture("clear")).await;
+        let files: Vec<_> = out
+            .iter()
+            .map(|content| (&content["body"], &content["url"]))
+            .collect();
+        assert_eq!(
+            files,
+            [
+                (&json!("sent.png"), &json!("mxc://localhost/sent")),
+                (&json!("edited.png"), &json!("mxc://localhost/edited")),
+                (&json!("clear.png"), &json!("mxc://localhost/clear")),
+            ]
+        );
+    }
+
+    /// An encrypted file is fetched first to be sent on to a room that is not encrypted: the
+    /// one of the message is asked for.
+    #[tokio::test]
+    async fn the_file_fetched_to_be_forwarded_is_that_of_an_edit_only_if_it_counts() {
+        use super::super::search::testing::Came::{Encrypted, InTheClear};
+        use super::super::search::testing::{edit, event, keep, message};
+        use serde_json::json;
+
+        let (server, client, from, to) = two_rooms().await;
+        let picture = |name: &str| {
+            json!({
+                "msgtype": "m.image",
+                "body": format!("{name}.png"),
+                "file": {
+                    "url": format!("mxc://localhost/{name}"),
+                    "v": "v2",
+                    "key": {
+                        "alg": "A256CTR", "ext": true, "key_ops": ["encrypt", "decrypt"],
+                        "kty": "oct", "k": "aWF6-32KGYaC3A_FEUCk1Bt0JA37zP0wrStgmdCaW-0",
+                    },
+                    "iv": "w+sE15fzSc0AAAAAAAAAAA",
+                    "hashes": { "sha256": "fdSLu/YkRx3Wyh3KQabP3rd6+SFiKg5lsJZQHtkSAYA" },
+                },
+            })
+        };
+        let kept = [
+            event(&message("$sealed", picture("sent")), Encrypted),
+            event(&edit("$1", "$sealed", 2_000, picture("clear")), InTheClear),
+        ];
+        keep(&from, &kept).await;
+        // (What this server answers is not that file.)
+        let forwarded = super::forward_message(&client, &from, &to, "$sealed", None).await;
+        assert!(forwarded.is_err());
+        let requests = server.requests();
+        let fetched: Vec<_> = requests
+            .iter()
+            .filter_map(|request| request.path.rsplit_once("/download/localhost/"))
+            .map(|(_, name)| name)
+            .collect();
+        assert_eq!(fetched, ["sent"]);
     }
 
     fn hs() -> String {
