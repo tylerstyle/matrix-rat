@@ -2159,7 +2159,7 @@ mod tests {
     }
 
     /// The page's loader tells by these names whose login the record is, and whether the
-    /// server ended it (`savedLogin` in `web/tools/post_build.py`).
+    /// server ended it (`savedLogin` in `web/crash_overlay.js`).
     #[test]
     fn the_loader_reads_the_login_off_the_record_by_its_names() {
         let kv = MemoryKv::default();

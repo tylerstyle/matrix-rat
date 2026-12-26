@@ -283,8 +283,8 @@ fn call_crash_overlay(method: &str, arg: Option<&JsValue>) -> Option<JsValue> {
     }
 }
 
-/// Calls the gate before this page's writes to its databases (`DB_GATE_JS` in
-/// `tools/post_build.py`, where its rules are).
+/// Calls the gate before this page's writes to its databases (`web/db_gate.js`, where its
+/// rules are).
 fn call_db_gate(method: &str) -> Option<JsValue> {
     let window = window()?;
     let gate = Reflect::get(&window, &JsValue::from_str("__mrDbGate")).ok()?;
@@ -470,7 +470,7 @@ pub(crate) fn unregister_crash_media_element(el: &HtmlMediaElement) {
 
 /// Like [`show_stopped`], also revealing the sanitized local crash note (`#overlay-note`,
 /// `#overlay-hint`, `#overlay-actions`). `#overlay-copy` and `#overlay-clear` are wired in
-/// pure JS by the external loader (`tools/post_build.py`), so they continue working even
+/// pure JS by the external loader (`web/crash_overlay.js`), so they continue working even
 /// after Wasm aborts. `saved` reflects whether `localStorage.setItem` succeeded: when
 /// `false` (quota / private mode), `#overlay-hint` tells the user to copy the note now.
 /// `offer_reset_cache` gates `#overlay-reset-cache` (`L5`: only for session crashes with
