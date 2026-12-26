@@ -38,6 +38,18 @@ type. No new features.
   lose it.
 - **`/upload` with a text below it** says what to do instead of taking the text for a file's name.
 
+### Sending files and pictures
+
+- **One file of several that cannot be sent** is named, with the reason, and is back in the message box of
+  its chat. `Enter`, `Ctrl-C` and `Backspace` leave it alone until you could see it.
+- **Terminal: a fifth message with files**, while four are still being read, waits for its turn ("◌ waiting",
+  `Del` takes it off) instead of being refused.
+- **Files that waited while the connection started again** are back in the message box and are no longer
+  told of as lost as well.
+- **Photos in CMYK** (made for printing) have their right colours when they are shown small. They were nearly
+  black. Some rare photos that came out as green stripes are right, too.
+- **A damaged or hostile picture** no longer keeps a processor busy for up to a minute.
+
 ### In the browser
 
 - **Two tabs:** a page the browser froze in the middle of saving no longer writes over what another tab
@@ -51,7 +63,10 @@ type. No new features.
 - **Terminal: a login in the browser or by QR code that the server gave to another device** is not kept.
   matrix-rat logs it out again, says so, and leaves the session you had as it was.
 - **A login by QR code that is not kept leaves nothing behind** on the disk.
-- **Verifying two of your own devices** also ends well if the other one is done a moment sooner.
+- **Verifying two of your own devices** also ends well if both say "They match" in the same moment. The new
+  one could end up without its keys, or not verified at all.
+- **If the encryption identity of somebody you have verified changes** in the very moment in which matrix-rat
+  saves the verified one, the change is no longer lost, and the warning comes at once.
 - **A request to verify in a chat** shows what became of it: completed, timed out, cancelled, or the
   emoji or the keys did not match.
 - **"synced" means that the server has answered.** After 40 seconds of silence the status line says
@@ -67,7 +82,6 @@ type. No new features.
   choose again. It is the same for a space's rooms, image packs, pinned and saved messages, ignored users
   and a room's addresses, also after you removed an entry yourself: to remove several, press `↓` before
   the next `Del`.
-- **Terminal: a tiny file that says it is a huge picture** no longer keeps a processor busy for seconds.
 - **Buttons, questions and notes** fit narrow phone screens and say "tap" where you tap. Requests to join
   show the whole reason.
 - **A new recovery key is asked about twice**, because the old one stops working. `Enter` alone keeps the
@@ -82,6 +96,8 @@ type. No new features.
   (`´` then `e` gives "e"; on Windows it mostly works), and takes no input methods such as those for
   Chinese or Japanese. Keys such as `ä`, `ß` or `€`, pasting, phones and the terminal app are not
   affected. This is the first thing we work on next.
+- **Known: some very large photos are sent without a small version**, for example a progressive JPEG of more
+  than about 42 megapixels. The photo itself goes out as it is.
 - **Tests:** @UNIT@ unit tests, @SERVER@ tests against a real homeserver, all of them on Continuwuity and
   on Tuwunel, @BROWSER@ checks in a headless browser, 18 fuzz targets for 30 minutes each, and a round on
   an Android phone.
