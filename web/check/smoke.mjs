@@ -23547,7 +23547,8 @@ if (part("browser-crash-safety")) {
 // Tokens refreshed while the page was frozen are in the record once it runs again; the
 // notifications go with the login (and only with it); a tab that stopped shows nothing of
 // the chat any more, and lets go of all it held when the login ends in the other tab (a
-// logout, or the server's end of it), and only then.
+// logout, or the server's end of it), and only then. A page whose own session ends goes on
+// as it is, and holds nothing of the chat behind its login screen.
 if (sessionUrl && part("session-end")) {
   const homeserver = new URL(sessionUrl).origin;
   const inOldDocument = "window.__endOld === 1";
@@ -23896,6 +23897,33 @@ if (sessionUrl && part("session-end")) {
     await tabC.type(draft);
     const typedAgain = await tabC.waitText(draft, 5000);
     await tabC.eval("window.__endOld = 1");
+    // What this page makes of pictures and lets go of again, for 9g.
+    await tabB.cmd("Page.addScriptToEvaluateOnNewDocument", {
+      source: `(() => {
+        const held = window.__endHeld = { bitmaps: new Set(), urls: new Set() };
+        const make = window.createImageBitmap;
+        window.createImageBitmap = async function () {
+          const bitmap = await make.apply(this, arguments);
+          held.bitmaps.add(bitmap);
+          return bitmap;
+        };
+        const close = ImageBitmap.prototype.close;
+        ImageBitmap.prototype.close = function () {
+          held.bitmaps.delete(this);
+          return close.apply(this, arguments);
+        };
+        const [create, revoke] = [URL.createObjectURL, URL.revokeObjectURL];
+        URL.createObjectURL = function () {
+          const url = create.apply(this, arguments);
+          held.urls.add(url);
+          return url;
+        };
+        URL.revokeObjectURL = function (url) {
+          held.urls.delete(url);
+          return revoke.apply(this, arguments);
+        };
+      })()`,
+    });
     await tabB.navigate(sessionUrl);
     const choiceB = await tabB.waitOverlay((o) => o.shown && o.button === "Use here", "Use here");
     await tabB.cmd("Page.bringToFront");
@@ -23916,11 +23944,57 @@ if (sessionUrl && part("session-end")) {
     //     tell that from a login that only has to be confirmed, and asks for the password of
     //     the same device. That login may live, so the stopped tab stays as it is, with its
     //     draft; logged out there, it is over for both.
+    //     That tab goes on in the same page. It has a picture, a draft and the emoji picker
+    //     open as its session ends.
+    const holds = () => tabB.eval(`(() => {
+      const hidden = (id) => document.getElementById(id).hidden;
+      return {
+        text: document.body.textContent.includes(${JSON.stringify(marker)}),
+        typed: [...document.querySelectorAll("input, textarea")].some((el) => el.value.includes(${JSON.stringify(draft)})),
+        layers: document.getElementById("avatars").children.length,
+        picker: document.getElementById("emoji-scroll").children.length,
+        open: ["emoji-overlay", "quick-react-pill", "backdrop", "video-overlay"].filter((id) => !hidden(id)),
+        bitmaps: window.__endHeld.bitmaps.size,
+        urls: window.__endHeld.urls.size,
+      };
+    })()`);
+    const picture = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAATklEQVR42u3PMQ0AAAgDsEmb/wtJSOAmaVIDzbSvRUBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEDgsuHaATwYqCyFAAAAAElFTkSuQmCC", "base64");
+    const uploaded = await fetch(`${homeserver}/_matrix/media/v3/upload?filename=end.png`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${laterToken}`, "Content-Type": "image/png" },
+      body: picture,
+      signal: AbortSignal.timeout(10000),
+    });
+    await api("PUT", `rooms/${encodeURIComponent(roomId)}/send/m.room.message/end_picture_${Date.now()}`, {
+      msgtype: "m.image", body: "end.png", url: (await uploaded.json()).content_uri,
+      info: { mimetype: "image/png", w: 64, h: 64, size: picture.length },
+    }, laterToken);
+    const openInB = await openRoom(tabB, roomName, marker);
+    let before = await holds();
+    for (let i = 0; i < 100 && before.bitmaps === 0; i++) {
+      await sleep(100);
+      before = await holds();
+    }
+    await tabB.key("3", "Digit3", 51, 1);
+    await sleep(100);
+    if (!(await tabB.text()).includes(draft)) await tabB.type(draft);
+    await tabB.waitText(draft, 5000);
+    const typedInB = (await holds()).typed;
+    await tabB.key("e", "KeyE", 69, 1); // Alt-E
+    for (let i = 0; i < 30 && before.picker === 0; i++) {
+      await sleep(100);
+      before = await holds();
+    }
     // (Whatever the app asks for just then is refused, with the sync.)
     const TAKEN_LATER = "session-end: a tab that saw a logout and was logged in to again keeps its unsent draft at a later takeover";
     expectedFailures.push({ under: "/_matrix/client/", status: 401, after: TAKEN_LATER });
     await api("POST", "logout", {}, laterToken);
     await tabB.waitFor((t) => t.includes("Log in to Matrix") || t.includes("Re-authenticate session"), "the login's end", 60000);
+    let after = await holds();
+    for (let i = 0; i < 30 && (after.layers || after.bitmaps || after.urls || after.open.length); i++) {
+      await sleep(100);
+      after = await holds();
+    }
     const asksAgain = (await tabB.text()).includes("Re-authenticate session");
     if (asksAgain) {
       expectedFailures.push({ path: "/_matrix/client/v3/refresh", status: 403, after: TAKEN_LATER });
@@ -23947,6 +24021,12 @@ if (sessionUrl && part("session-end")) {
     ok("session-end: a login that the server ended loads the stopped tab again, too",
       sameC === true && endedInB && tabCReloaded && !!saidC?.shown && afterEndC.term === 0 && !afterEndC.marker && !afterEndC.draft,
       JSON.stringify({ asksAgain, endedInB, tabCReloaded, text: saidC?.text, ...afterEndC }));
+    ok("session-end: a page whose session the server ended holds nothing of the chat behind its login screen",
+      openInB && typedInB && before.text && before.layers > 0 && before.bitmaps > 0 && before.picker > 0 &&
+        before.open.includes("emoji-overlay") &&
+        !after.text && !after.typed && after.layers === 0 && after.picker === 0 && after.open.every((id) => id === "backdrop") &&
+        after.bitmaps === 0 && after.urls === 0,
+      JSON.stringify({ openInB, typedInB, before, after }));
   } finally {
     if (spacer) await spacer.close().catch(() => {});
     if (tabC) await tabC.close().catch(() => {});
