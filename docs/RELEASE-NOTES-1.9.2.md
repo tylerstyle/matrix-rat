@@ -59,6 +59,10 @@ type. No new features.
 
 ### In the browser
 
+- **Accents and input methods on a computer.** `´` and then `e` gives "é" wherever you type, also in
+  passwords. The Compose key, input methods such as those for Chinese, Japanese or Korean, and the system's
+  emoji window work, too; in passwords input methods stay off. Until now the browser app on a computer lost
+  them.
 - **Two tabs:** a page the browser froze in the middle of saving no longer writes over what another tab
   did meanwhile. It loads itself again if nothing is lost by that, and otherwise asks. This was the
   point still open in 1.9.1. A page you come back to with the browser's **Back** loads itself again.
@@ -99,10 +103,12 @@ type. No new features.
 
 ## Good to know
 
-- **Known, in every version so far:** the browser app on a computer loses accents typed with a dead key
-  (`´` then `e` gives "e"; on Windows it mostly works), and takes no input methods such as those for
-  Chinese or Japanese. Keys such as `ä`, `ß` or `€`, pasting, phones and the terminal app are not
-  affected. This is the first thing we work on next.
+- **On a Mac, in the browser,** Option with `E`, `U`, `I`, `N` or `` ` `` begins an accent while you write, and
+  is no shortcut there. In the room list these stay shortcuts until you type into its filter, and a key you
+  set yourself in `[keys]` always comes first. The command palette has all of these actions.
+- **Accents were tried in Firefox and Chromium on Linux,** not on a Mac, on Windows or in Safari. If typing goes
+  wrong for you, please tell us. The entry `mr.text_field` with the value `never` in the page's local
+  storage (developer tools of the browser), and a reload, bring back the old way.
 - **Known: some very large photos are sent without a small version**, for example a progressive JPEG of more
   than about 42 megapixels. The photo itself goes out as it is.
 - **Tests:** @UNIT@ unit tests, @SERVER@ tests against a real homeserver, all of them on Continuwuity and

@@ -37,7 +37,8 @@ matrix-rat compiles to WebAssembly and runs directly in desktop and mobile brows
 
 ## Typing on a computer
 
-- **Known limit: dead keys and input methods.** On a computer the app reads the keyboard itself, without a text field of the browser. So an accent typed with a dead key is lost (`´` then `e` gives `e`; on Windows it mostly works), and the Compose key, input methods such as those for Chinese, Japanese or Korean, and the system's emoji and dictation windows do not reach it. Letters with a key of their own (`ä`, `ß`, `€` with AltGr) and pasting work, as do phones and the terminal app.
+- **Accents and input methods:** Dead keys (`´`, then `e`), the Compose key, input methods such as those for Chinese, Japanese or Korean, and the system's emoji window work wherever you type. For passwords and the recovery key, dead keys and the Compose key work and input methods stay off.
+- **On a Mac:** Option with `E`, `U`, `I`, `N` or `` ` `` begins an accent while a text field has the focus. In the room list these stay shortcuts until you type into its filter, and a key you set yourself in `[keys]` always comes first. Everything they do is in the command palette, too.
 
 ---
 
