@@ -21,7 +21,7 @@ use tokio::sync::{Notify, watch};
 use super::MatrixEvent;
 use super::left::LeftRooms;
 use super::manage::{
-    Failed, MemberRole, MemberStatus, RoomMember, build_member, failed, numeric_level,
+    Failed, MemberRole, MemberStatus, RoomMember, build_member, changed, failed, numeric_level,
     role as member_role, room as resolve_room,
 };
 use super::on_server::{self, NoState};
@@ -1808,21 +1808,6 @@ pub(super) async fn lookup_verify_status(
         UserVerifyStatus::Unverified
     };
     (status, super::identity::key_of(identity.master_key()))
-}
-
-/// A `change` of the account's own profile, which gets `limit`. After that nobody knows
-/// whether it is `done`.
-async fn changed<T>(
-    limit: Duration,
-    what: &'static str,
-    done: &'static str,
-    change: impl Future<Output = matrix_sdk::Result<T>>,
-) -> Result<(), String> {
-    match rt::timeout(limit, change).await {
-        Ok(Ok(_)) => Ok(()),
-        Ok(Err(err)) => Err(failed(what, &err).or_done(done)),
-        Err(_) => Err(requests::unsure(done)),
-    }
 }
 
 pub(super) async fn set_display_name(client: &Client, name: Option<String>) -> Result<(), String> {

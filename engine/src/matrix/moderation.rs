@@ -25,7 +25,7 @@ use matrix_sdk::{Client, Room, RoomState};
 use super::convert::day_label;
 use super::manage;
 use super::safety::IgnoredSet;
-use super::search;
+use super::{on_server, requests, search};
 use crate::locks::lock_or_recover;
 use crate::model::PinnedMessage;
 use crate::rt;
@@ -39,7 +39,8 @@ const MAX_PINNED_FETCH: usize = 50;
 /// Bounded concurrency for `/event` lookups of unloaded pins.
 const PINNED_CONCURRENCY: usize = 4;
 const PINNED_SNIPPET_MAX: usize = 120;
-/// The upload of a forwarded file, and the download of its thumbnail (a small picture).
+/// Sending a forwarded message, for a file with its upload; and the download of its thumbnail
+/// (a small picture).
 const FORWARD_TIMEOUT: Duration = Duration::from_secs(60);
 /// The download of a file to forward goes on as long as data comes: one that brings
 /// nothing (less than 4 kB in 30 s) ends there, as every download does, so this bounds
@@ -131,21 +132,19 @@ pub(super) async fn pin(
 ) -> Result<Vec<String>, String> {
     let eid = EventId::parse(event_id).map_err(|_| "That is not a valid message ID.".to_owned())?;
     if pinned {
-        room.pin_event(&eid).await.map_err(|err| {
-            manage::failed("pin that message", &err).or_done("the message was pinned")
-        })?;
+        let (what, done) = ("pin that message", "the message was pinned");
+        manage::changed(manage::STEPS, what, done, room.pin_event(&eid)).await?;
     } else {
-        room.unpin_event(&eid).await.map_err(|err| {
-            manage::failed("unpin that message", &err).or_done("the message was unpinned")
-        })?;
+        let (what, done) = ("unpin that message", "the message was unpinned");
+        manage::changed(manage::STEPS, what, done, room.unpin_event(&eid)).await?;
     }
     lock_or_recover(cache).invalidate_room_event(room.room_id().as_str(), event_id);
     let existing = match room.pinned_event_ids() {
         Some(ids) => ids,
-        None => room
-            .load_pinned_events()
+        None => rt::timeout(requests::STEP, room.load_pinned_events())
             .await
             .ok()
+            .and_then(Result::ok)
             .flatten()
             .unwrap_or_default(),
     };
@@ -586,8 +585,10 @@ pub(super) async fn forward_message(
         return Err("Join the target room before forwarding to it.".to_owned());
     }
     let eid = EventId::parse(event_id).map_err(|_| "That is not a valid message ID.".to_owned())?;
-    let (event, edits) = search::load_event_with_replacements(from_room, &eid)
+    let loading = search::load_event_with_replacements(from_room, &eid);
+    let (event, edits) = rt::timeout(requests::STEP, loading)
         .await
+        .map_err(|_| requests::late("forward that message"))?
         .ok_or_else(|| "Could not find the message to forward.".to_owned())?;
 
     if event.kind.is_utd() {
@@ -597,11 +598,7 @@ pub(super) async fn forward_message(
         return Err("Cannot forward a deleted message.".to_owned());
     }
 
-    let to_encrypted = to_room
-        .latest_encryption_state()
-        .await
-        .map(|s| s.is_encrypted())
-        .unwrap_or(false);
+    let to_encrypted = on_server::encrypted(to_room).await.unwrap_or(false);
 
     match event.raw().deserialize() {
         Ok(AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomMessage(msg))) => {
@@ -620,27 +617,13 @@ pub(super) async fn forward_message(
                     .is_none_or(|t| source_is_encrypted(t) == to_encrypted);
                 if src_encrypted == to_encrypted && thumb_matches {
                     // Same encryption state: send standalone copy reusing the existing MXC blob.
-                    to_room
-                        .send(RoomMessageEventContent::new(msgtype))
-                        .await
-                        .map_err(|err| {
-                            manage::failed("forward that message", &err)
-                                .or_done("the message was forwarded")
-                        })?;
-                    return Ok(());
+                    return send_on(to_room, RoomMessageEventContent::new(msgtype)).await;
                 }
                 // Cross-boundary forwarding: download decrypted bytes and re-upload appropriately.
                 forward_media_reupload(client, to_room, media, budget).await
             } else {
                 // Standalone copy: `RoomMessageEventContent::new` clears `relates_to` and `mentions`.
-                to_room
-                    .send(RoomMessageEventContent::new(msgtype))
-                    .await
-                    .map_err(|err| {
-                        manage::failed("forward that message", &err)
-                            .or_done("the message was forwarded")
-                    })?;
-                Ok(())
+                send_on(to_room, RoomMessageEventContent::new(msgtype)).await
             }
         }
         Ok(AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::Sticker(sticker))) => {
@@ -655,11 +638,8 @@ pub(super) async fn forward_message(
                         orig.content.info.clone(),
                         url,
                     );
-                    to_room.send(content).await.map_err(|err| {
-                        manage::failed("forward that sticker", &err)
-                            .or_done("the sticker was forwarded")
-                    })?;
-                    Ok(())
+                    let (what, done) = ("forward that sticker", "the sticker was forwarded");
+                    manage::changed(FORWARD_TIMEOUT, what, done, to_room.send(content)).await
                 }
                 source => {
                     let media = MediaForward {
@@ -689,6 +669,12 @@ pub(super) async fn forward_message(
         }
         _ => Err("This message type cannot be forwarded.".to_owned()),
     }
+}
+
+/// Sends the copy of a forwarded message.
+async fn send_on(to_room: &Room, copy: RoomMessageEventContent) -> Result<(), String> {
+    let (what, done) = ("forward that message", "the message was forwarded");
+    manage::changed(FORWARD_TIMEOUT, what, done, to_room.send(copy)).await
 }
 
 fn forward_declared_size(info: &AttachmentInfo) -> Option<u64> {
@@ -817,14 +803,10 @@ async fn forward_media_reupload_within(
         .info(media.info)
         .thumbnail(thumbnail)
         .caption(caption);
-    rt::timeout(
-        limits.rest,
-        to_room.send_attachment(&media.filename, &content_type, data, config),
-    )
-    .await
-    .map_err(|_| "Could not forward media: uploading took too long.".to_owned())?
-    .map_err(|err| manage::failed("forward that media", &err).or_done("it was forwarded"))?;
-    Ok(())
+    // The upload, and the message after it.
+    let sending = to_room.send_attachment(&media.filename, &content_type, data, config);
+    let (what, done) = ("forward that media", "it was forwarded");
+    manage::changed(limits.rest, what, done, sending).await
 }
 
 /// Ensures `MediaSource` construction compiles cleanly when building `RoomMessageEventContent`
@@ -1541,6 +1523,140 @@ mod tests {
             .map(|(_, name)| name)
             .collect();
         assert_eq!(fetched, ["sent"]);
+    }
+
+    /// The browser's requests have no end of their own. A pin and a forward have one: the server
+    /// may have taken the change all the same, and only where it was still asked for the
+    /// message is it known that nothing went out.
+    #[tokio::test]
+    async fn a_pin_or_a_forward_without_an_answer_is_not_waited_for_for_ever() {
+        use std::pin::Pin;
+
+        use super::super::search::testing::Came::InTheClear;
+        use super::super::search::testing::{event, keep, message, text};
+        use super::super::spaces::fake;
+        use matrix_sdk::attachment::{AttachmentInfo, BaseFileInfo};
+        use matrix_sdk::ruma::room_id;
+        use serde_json::json;
+
+        type Doing<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + 'a>>;
+
+        const PINS: &str = "/state/m.room.pinned_events";
+        const SENDS: &str = "/send/";
+        for (command, silent, says) in [
+            (
+                "pin",
+                PINS,
+                "It is not known whether the message was pinned",
+            ),
+            (
+                "unpin",
+                PINS,
+                "It is not known whether the message was unpinned",
+            ),
+            (
+                "forward $text",
+                SENDS,
+                "It is not known whether the message was forwarded",
+            ),
+            (
+                "forward $file",
+                SENDS,
+                "It is not known whether the message was forwarded",
+            ),
+            (
+                "forward its bytes",
+                SENDS,
+                "It is not known whether it was forwarded",
+            ),
+            (
+                "forward $elsewhere",
+                "/event/",
+                "Could not forward that message",
+            ),
+        ] {
+            let pinned = fake::state("m.room.pinned_events", "", json!({ "pinned": ["$old"] }));
+            let server = fake::Server::answering(
+                json!({ "join": {
+                    "!from:localhost": fake::joined(false, vec![pinned]),
+                    "!to:localhost": fake::joined(false, vec![]),
+                } }),
+                Box::new(move |request| {
+                    let path = request.path.as_str();
+                    if path.contains(silent) {
+                        Some(fake::Reply::Never)
+                    } else if fake::asks_for_the_limit(request) {
+                        Some(fake::Reply::Json(fake::UPLOADS.into()))
+                    } else if path.contains("/state/m.room.encryption") {
+                        let none = r#"{"errcode":"M_NOT_FOUND","error":"none"}"#;
+                        Some(fake::Reply::Status(404, none.into()))
+                    } else if path.contains("/upload") {
+                        let uri = r#"{"content_uri":"mxc://localhost/new"}"#;
+                        Some(fake::Reply::Json(uri.into()))
+                    } else {
+                        // (Its bytes are any.)
+                        let download = path.contains("/download/");
+                        download.then(|| fake::Reply::Json("bytes".into()))
+                    }
+                }),
+            )
+            .await;
+            let client = fake::waiting_client(&server).await;
+            let from = client.get_room(room_id!("!from:localhost")).unwrap();
+            let to = client.get_room(room_id!("!to:localhost")).unwrap();
+            let file = json!({
+                "msgtype": "m.file", "body": "a.bin", "url": "mxc://localhost/a",
+            });
+            let kept = [
+                event(&message("$text", text("hello")), InTheClear),
+                event(&message("$file", file), InTheClear),
+            ];
+            keep(&from, &kept).await;
+            let media = super::MediaForward {
+                source: super::MediaSource::Plain("mxc://localhost/a".into()),
+                filename: "a.bin".to_owned(),
+                body: "a.bin".to_owned(),
+                formatted: None,
+                mimetype: None,
+                info: AttachmentInfo::File(BaseFileInfo { size: None }),
+                thumbnail_source: None,
+                thumbnail_size: None,
+            };
+            let cache = std::sync::Arc::default();
+            let mut doing: Doing = match command.split_once(' ') {
+                None => {
+                    let (id, pinned) = match command {
+                        "pin" => ("$text", true),
+                        _ => ("$old", false),
+                    };
+                    let pin = super::pin(&from, id, pinned, &cache);
+                    Box::pin(async { pin.await.map(drop) })
+                }
+                Some((_, "its bytes")) => {
+                    Box::pin(super::forward_media_reupload(&client, &to, media, None))
+                }
+                Some((_, id)) => Box::pin(super::forward_message(&client, &from, &to, id, None)),
+            };
+            let asked = async {
+                while !server.requests().iter().any(|r| r.path.contains(silent)) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::select! {
+                said = &mut doing => panic!("{command}: {said:?} before it asked"),
+                asked = tokio::time::timeout(Duration::from_secs(20), asked) => {
+                    asked.expect("it asks");
+                }
+            }
+            // Nothing answers from here on: the clock goes straight to the next limit.
+            tokio::time::pause();
+            let said = tokio::time::timeout(Duration::from_secs(90), doing)
+                .await
+                .unwrap_or_else(|_| panic!("{command}: waited for ever"));
+            tokio::time::resume();
+            let says = format!("{says}: the server did not answer in time");
+            assert_eq!(said, Err(says), "{command}");
+        }
     }
 
     fn hs() -> String {

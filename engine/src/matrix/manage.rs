@@ -2377,6 +2377,21 @@ impl fmt::Debug for Failed {
     }
 }
 
+/// A `change` that is no command of the [`Manager`]'s, and gets `limit`. After that nobody
+/// knows whether it is `done`.
+pub(super) async fn changed<T>(
+    limit: Duration,
+    what: &'static str,
+    done: &'static str,
+    change: impl IntoFuture<Output = matrix_sdk::Result<T>>,
+) -> Result<(), String> {
+    match rt::timeout(limit, change.into_future()).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(err)) => Err(failed(what, &err).or_done(done)),
+        Err(_) => Err(requests::unsure(done)),
+    }
+}
+
 /// "Could not join: …", with the reason in words a person can act on.
 pub(super) fn failed(what: &'static str, err: &matrix_sdk::Error) -> Failed {
     failed_saying(what, what, err)
