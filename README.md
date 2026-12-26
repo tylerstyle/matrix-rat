@@ -641,8 +641,8 @@ room, or in their details.)
   button is grey and says what. When you choose **Log out** in the settings and it is on, the
   question to confirm says that messages are caught.
 - A message that could not be decrypted says why. `d` (or "Try decrypting again" in its
-  menu) looks for its key once more. Where the recovery key is what may help, it says so, and
-  its menu has "Enter recovery key…".
+  menu) looks for its key once more. Where the recovery key may help, its menu has "Enter
+  recovery key…": also on a device that is not verified yet, beside verifying it.
 
 <div align="center">
 <img src="docs/screenshots/palette.svg" alt="The command palette, filtered by typing" width="860">

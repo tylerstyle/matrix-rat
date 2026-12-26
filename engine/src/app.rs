@@ -4171,6 +4171,7 @@ impl App {
             self.timeline_rev += 1;
         }
         self.forget_collections();
+        self.devices.key_at_work = false;
         self.devices.recovery_request = None;
         self.devices.catch_request = None;
         self.devices.catch_again = false;
@@ -6830,6 +6831,7 @@ impl App {
         form.error = None;
         // Not kept in the form once it is on its way.
         let key = form.key.take_secret();
+        self.devices.key_at_work = true;
         self.send_matrix(MatrixCmd::Recover { key });
     }
 
@@ -7574,6 +7576,7 @@ impl App {
                 self.recovery_prompt_tick();
             }
             MatrixEvent::RecoverResult(Ok(recovered)) => {
+                self.devices.key_at_work = false;
                 if matches!(self.modal, Some(Modal::Recovery(_))) {
                     self.modal = None;
                 }
@@ -7590,13 +7593,16 @@ impl App {
                 });
                 self.maybe_open_startup_target();
             }
-            MatrixEvent::RecoverResult(Err(error)) => match &mut self.modal {
-                Some(Modal::Recovery(form)) => {
-                    form.busy = false;
-                    form.error = Some(error);
+            MatrixEvent::RecoverResult(Err(error)) => {
+                self.devices.key_at_work = false;
+                match &mut self.modal {
+                    Some(Modal::Recovery(form)) => {
+                        form.busy = false;
+                        form.error = Some(error);
+                    }
+                    _ => self.show_toast(format!("Recovery failed: {error}")),
                 }
-                _ => self.show_toast(format!("Recovery failed: {error}")),
-            },
+            }
             MatrixEvent::Timeline {
                 room_id,
                 generation,
