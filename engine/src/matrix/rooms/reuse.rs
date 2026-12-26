@@ -946,7 +946,7 @@ fn address(item: &Arc<TimelineItem>) -> usize {
 
 /// Everything a message holds, written out (`Message` has no `PartialEq`, and its
 /// `Debug` leaves out what it says). Destructured, so that a new field is not missed.
-fn whole(message: &Message) -> String {
+pub(in crate::matrix) fn whole(message: &Message) -> String {
     let Message {
         id,
         item,

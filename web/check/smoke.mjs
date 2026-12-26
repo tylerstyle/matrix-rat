@@ -17900,6 +17900,8 @@ if (sessionUrl && part("video")) {
       paused: player ? player.paused : true,
       ended: player ? player.ended : false,
       t: player ? player.currentTime : -1,
+      loop: !!player && player.loop,
+      muted: !!player && player.muted,
       message: msg && !msg.hidden ? (msg.textContent || "") : "",
       downloadVisible: !!dl && !dl.hidden,
       title: ms && ms.metadata ? ms.metadata.title : null,
@@ -18058,6 +18060,7 @@ if (sessionUrl && part("video")) {
     secrets.push(
       "Video Play Room",
       "demo-clip.webm",
+      "bridge-gif.webm",
       "clip.mov",
       "broken.webm",
       "no-track.bin",
@@ -18120,6 +18123,11 @@ if (sessionUrl && part("video")) {
       ? await uploadEncryptedVideo("vid-good", "demo-clip.webm", webmBytes, {
         mimetype: "video/webm", size: webmBytes.length, w: 320, h: 240,
       }) : { ok: false };
+    // As a bridge sends a GIF: a video with its mark.
+    const sentGif = roomId && webmBytes.length > 256
+      ? await uploadEncryptedVideo("vid-gif", "bridge-gif.webm", webmBytes, {
+        mimetype: "video/webm", size: webmBytes.length, w: 320, h: 240, "fi.mau.gif": true,
+      }) : { ok: false };
     const sentMov = !movBytes ? { ok: true }
       : (roomId ? await uploadEncryptedVideo("vid-mov", "clip.mov", movBytes, {
         mimetype: "video/quicktime", size: movBytes.length, w: 320, h: 240,
@@ -18147,7 +18155,7 @@ if (sessionUrl && part("video")) {
       mimetype: "video/webm", size: 300_000_000,
     }) : { ok: false };
     ok("video: encrypted video fixtures posted to test room",
-      !!(sentGood.ok && sentMov.ok && sentBad.ok && sentAudioOnly.ok && sentAvi.ok && sentSlow.ok && sentPhoneBig.ok && sentGiant.ok),
+      !!(sentGood.ok && sentGif.ok && sentMov.ok && sentBad.ok && sentAudioOnly.ok && sentAvi.ok && sentSlow.ok && sentPhoneBig.ok && sentGiant.ok),
       `webm=${webmBytes.length} B mov=${movBytes ? movBytes.length : "none"}`);
 
     const loginAndOpen = async (page) => {
@@ -18583,6 +18591,16 @@ if (sessionUrl && part("video")) {
     await deskPage.key("Escape", "Escape", 27);
     await waitVid(deskPage, (s) => !s.overlayVisible && !s.hasSrc, 5000);
 
+    // A bridge's GIF plays over and over in silence (from the gallery too, below).
+    const gifPlays = (s) => s.overlayVisible && !s.failed && !s.playerHidden && s.videoWidth === 320 && s.t > 0;
+    await selectMsg(deskPage, "bridge-gif.webm");
+    const chatGif = await waitVid(deskPage, gifPlays, 15000);
+    ok("video: a bridge's GIF (fi.mau.gif) loops in silence, played from the chat",
+      !!chatGif && gifPlays(chatGif) && chatGif.loop && chatGif.muted,
+      JSON.stringify({ vis: chatGif?.overlayVisible, loop: chatGif?.loop, muted: chatGif?.muted, t: chatGif?.t }));
+    await deskPage.key("Escape", "Escape", 27);
+    await waitVid(deskPage, (s) => !s.overlayVisible && !s.hasSrc, 5000);
+
     // 1.5 (polish-15): Play on a video of the gallery ("Media and files") plays it in the
     // same player over the chat; Esc comes back to the gallery's viewer on that entry, and
     // Esc again to its list. demo-clip.webm went first: it is the list's last entry.
@@ -18647,6 +18665,48 @@ if (sessionUrl && part("video")) {
         closed: galleryClosed && { vis: galleryClosed.overlayVisible, src: galleryClosed.hasSrc },
         viewerAgain: !!backInViewer, list: !!backInList,
       }));
+
+    // The walk's entries, which took the place of the chat's, say the same of a video: the
+    // GIF above that one loops in silence, and that one did not; a kind the browser cannot
+    // play is refused before anything is fetched.
+    await deskPage.key("ArrowUp", "ArrowUp", 38);
+    await sleep(80);
+    await deskPage.key("Enter", "Enter", 13);
+    const gifViewer = !!await deskPage.waitText("· bridge-gif.webm", 8000);
+    await deskPage.key("Enter", "Enter", 13);
+    const galleryGif = await waitVid(deskPage, gifPlays, 15000);
+    await deskPage.key("Escape", "Escape", 27);
+    await waitVid(deskPage, (s) => !s.overlayVisible && !s.hasSrc, 5000);
+    const gifViewerAgain = !!await deskPage.waitText("· bridge-gif.webm", 5000);
+    ok("video: a bridge's GIF loops in silence, played from the gallery (an ordinary video does not)",
+      gifViewer && !!galleryGif && gifPlays(galleryGif) && galleryGif.loop && galleryGif.muted &&
+        !!galleryPlaying && !galleryPlaying.loop && !galleryPlaying.muted && gifViewerAgain,
+      JSON.stringify({
+        viewer: gifViewer, again: gifViewerAgain,
+        gif: galleryGif && { vis: galleryGif.overlayVisible, loop: galleryGif.loop, muted: galleryGif.muted, t: galleryGif.t },
+        ordinary: galleryPlaying && { loop: galleryPlaying.loop, muted: galleryPlaying.muted },
+      }));
+    // Newer ones, one by one, up to the video that says it is an AVI.
+    let aviViewer = false;
+    for (let i = 0; i < 6 && !aviViewer; i++) {
+      await deskPage.key("ArrowRight", "ArrowRight", 39);
+      await sleep(150);
+      aviViewer = (await deskPage.text()).includes("· legacy.avi");
+    }
+    const beforeGalleryAvi = await vidState(deskPage);
+    await deskPage.key("Enter", "Enter", 13);
+    const galleryAvi = await waitVid(deskPage, (s) => s.overlayVisible && s.failed, 8000);
+    ok("video: a video labelled AVI is refused before fetch from the gallery too, in the chat's words",
+      aviViewer && !!galleryAvi && galleryAvi.failed && galleryAvi.downloadVisible &&
+        galleryAvi.message === aviState?.message &&
+        galleryAvi.mediaFetches === beforeGalleryAvi.mediaFetches &&
+        galleryAvi.videoUrlsCreated === beforeGalleryAvi.videoUrlsCreated,
+      `viewer=${aviViewer} msg=${galleryAvi?.message} fetches=${galleryAvi?.mediaFetches}/${beforeGalleryAvi.mediaFetches} blobs=${galleryAvi?.videoUrlsCreated}/${beforeGalleryAvi.videoUrlsCreated}`);
+    await deskPage.key("Escape", "Escape", 27);
+    await waitVid(deskPage, (s) => !s.overlayVisible, 5000);
+    await deskPage.waitText("· legacy.avi", 5000);
+    await deskPage.key("Escape", "Escape", 27);
+    await deskPage.waitText("Enter open · s save · Esc close", 5000);
     await deskPage.key("Escape", "Escape", 27);
     await deskPage.waitGone("Media and files —", 5000);
 
