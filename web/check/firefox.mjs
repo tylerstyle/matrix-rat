@@ -349,6 +349,9 @@ const launchOptions = (more = {}) => ({
     ...(kind === "firefox" && process.env.FIREFOX_LIBS
       ? { LD_LIBRARY_PATH: [process.env.FIREFOX_LIBS, process.env.LD_LIBRARY_PATH].filter(Boolean).join(":") }
       : {}),
+    ...(kind === "chromium" && process.env.CHROMIUM_FONTS
+      ? { FONTCONFIG_FILE: process.env.CHROMIUM_FONTS }
+      : {}),
   },
   ...(kind === "firefox"
     ? { firefoxUserPrefs: PREFS }
@@ -580,6 +583,9 @@ async function newContext(more = {}) {
   contexts.add(context);
   context.on("close", () => contexts.delete(context));
   await context.addInitScript(watch);
+  // Copying: everyday Chromium allows it to the tab in front by itself, this driver's does not. (Naming one
+  // right takes away the others, so the microphone is named, too.)
+  if (kind === "chromium") await context.grantPermissions(["clipboard-write", "microphone"], { origin });
   return context;
 }
 async function openTab(context, name, url = pageUrl) {

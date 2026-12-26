@@ -22,4 +22,8 @@ pkgs.mkShell {
   PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS = "true";
   # Playwright's Firefox finds neither ffmpeg (H.264, AAC) nor the sound server by itself.
   FIREFOX_LIBS = pkgs.lib.makeLibraryPath [ pkgs.ffmpeg-headless pkgs.libpulseaudio ];
+  # Firefox has emoji of its own. Chromium takes the machine's, and the app offers none that cannot be drawn.
+  CHROMIUM_FONTS = pkgs.makeFontsConf {
+    fontDirectories = [ pkgs.dejavu_fonts pkgs.noto-fonts-color-emoji ];
+  };
 }
