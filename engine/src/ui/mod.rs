@@ -8648,13 +8648,13 @@ mod tests {
         }));
         assert!(matches!(app.modal, Some(Modal::Emoji(_))));
         assert_eq!(app.composer.text(), "😀😃");
-        // Plain Enter inserts and closes.
+        // Plain Enter inserts the emoji that has the mark, the clicked one, and closes.
         app.on_event(InputEvent::Key(KeyEvent::new(
             KeyCode::Enter,
             KeyModifiers::NONE,
         )));
         assert!(app.modal.is_none());
-        assert_eq!(app.composer.text(), "😀😃😀");
+        assert_eq!(app.composer.text(), "😀😃😃");
         assert_eq!(app.recent_emoji.entries().len(), 2);
 
         // React mode ignores Shift+Enter and always closes.
