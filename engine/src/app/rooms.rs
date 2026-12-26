@@ -7248,7 +7248,9 @@ mod tests {
             Some(Modal::UserInfo(popup)) if popup.user_id == "@carol:example.org"
         ));
         assert!(sent(&mut commands).is_empty());
-        // The first Enter on Direct chat only looks for a chat that exists.
+        // The first Enter on Direct chat only looks for a chat that exists. (It comes a moment
+        // later: the one that opened the window does nothing there.)
+        app.after_a_pause();
         app.on_event(key(KeyCode::Enter));
         let asked = sent(&mut commands);
         let (request, user, create) = chat_request(&asked[0]);

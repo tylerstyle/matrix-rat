@@ -1,4 +1,5 @@
-//! An Enter that is held down answers no question that it opened itself.
+//! An Enter that is held down answers no question that it opened itself, and does nothing else
+//! in a window it opened.
 //!
 //! The Enter that runs `/ban`, or takes "Leave…" in the palette, is still down as the window
 //! with the question opens, and what comes while it is down is for what was there before. The
@@ -22,7 +23,7 @@ use crate::action::Action;
 use crate::input::{KeyCode, KeyEvent, KeyEventKind};
 #[cfg(doc)]
 use crate::manage::InfoPopup;
-use crate::manage::{RoleChooser, SettingSubview, Stage};
+use crate::manage::{SettingSubview, Stage};
 use crate::modal::Modal;
 use crate::saved::Stage as SavedStage;
 use crate::time::Instant;
@@ -41,61 +42,50 @@ pub(super) struct Window {
     ban: bool,
 }
 
-/// Whether Enter would answer a question of this window, or send what it asks for before
-/// something is done that others see.
-fn asks(modal: &Modal) -> bool {
-    let last_admin = |chooser: &Option<RoleChooser>| {
-        chooser
-            .as_ref()
-            .is_some_and(|chooser| chooser.confirm_last_admin)
-    };
+/// Whether the Enter that is held goes on in this window, or the one that opened it: no more
+/// comes of it than that something is shown. In every other one it could answer a question,
+/// send or change something, or close the window again.
+fn goes_on(modal: &Modal) -> bool {
     match modal {
-        Modal::RoomInfo(info) => {
-            info.confirm.is_some()
-                || info.ban_prompt.is_some()
-                || last_admin(&info.role_chooser)
-                || matches!(
-                    info.setting_view,
-                    Some(SettingSubview::Addresses {
-                        confirm_delete: Some(_),
-                        ..
-                    })
-                )
-        }
-        Modal::UserInfo(user) => {
-            user.confirm.is_some() || user.ban_prompt.is_some() || last_admin(&user.role_chooser)
-        }
-        Modal::New(form) => matches!(form.stage, Stage::Preview | Stage::Invite),
-        Modal::Menu(menu) => menu.armed.is_some(),
-        Modal::Settings(menu) => menu.confirm_logout,
-        Modal::Keywords(popup) => popup.confirm.is_some(),
-        Modal::Collect(popup) => popup.asks(),
-        Modal::ReasonConfirm(_) | Modal::Report(_) => true,
-        // With a guard of their own, or nothing that Enter would answer.
-        Modal::Login(_)
-        | Modal::Recovery(_)
-        | Modal::Emoji(_)
-        | Modal::QuickReact(_)
-        | Modal::Verify(_)
-        | Modal::Search(_)
-        | Modal::Palette(_)
+        // It opens what is selected, or shows the next match or another page.
+        Modal::Search(_)
         | Modal::GlobalSearch(_)
-        | Modal::OwnProfile(_)
-        | Modal::Keybinds(_)
-        | Modal::IgnoredUsers(_)
         | Modal::Pinned(_)
+        | Modal::Threads(_)
+        | Modal::Gallery(_)
+        | Modal::Details(_)
+        | Modal::Doctor(_)
+        | Modal::CrashNote(_) => true,
+        // Questions, forms, and rows that act at once.
+        Modal::RoomInfo(_)
+        | Modal::UserInfo(_)
+        | Modal::OwnProfile(_)
+        | Modal::New(_)
+        | Modal::Menu(_)
+        | Modal::Settings(_)
+        | Modal::Keywords(_)
+        | Modal::Collect(_)
+        | Modal::Login(_)
+        | Modal::Saved(_)
         | Modal::Sessions(_)
         | Modal::Keys(_)
+        // These have a guard of their own, too, for what they ask by themselves.
+        | Modal::Recovery(_)
+        | Modal::Verify(_)
+        | Modal::Identities(_)
+        | Modal::ReasonConfirm(_)
+        | Modal::Report(_)
+        | Modal::Stickers(_)
         | Modal::PollForm(_)
         | Modal::PollVote(_)
-        | Modal::Stickers(_)
-        | Modal::Details(_)
-        | Modal::Threads(_)
-        | Modal::Identities(_)
-        | Modal::Doctor(_)
-        | Modal::CrashNote(_)
-        | Modal::Saved(_)
-        | Modal::Gallery(_)
+        | Modal::Emoji(_)
+        | Modal::QuickReact(_)
+        | Modal::IgnoredUsers(_)
+        // What it runs or picks can be any of these: a room to forward a message to.
+        | Modal::Palette(_)
+        // It takes the next key for an action, Enter as well.
+        | Modal::Keybinds(_)
+        // Closed by it.
         | Modal::Toast(_) => false,
     }
 }
@@ -140,7 +130,7 @@ impl App {
         }
         let opened = self.enter_opened.is_some();
         match &self.modal {
-            Some(modal) => (held && opened) || ((held || opened) && asks(modal)),
+            Some(modal) => (held && opened) || ((held || opened) && !goes_on(modal)),
             // Enter closes the help.
             None => self.help_open && (held || opened),
         }

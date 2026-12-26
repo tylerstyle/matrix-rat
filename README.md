@@ -354,7 +354,11 @@ that is `off`: the list has no day lines).
 
 Commands for rooms and people do what the menus and popups do, and ask the same questions
 before anything changes. The `Enter` that runs a command does not answer its question, however long
-it is held down: press it again a moment after the question is there.
+it is held down: press it again a moment after the question is there. The same goes for every window
+that an `Enter` opens, from the palette or a menu: while that one is down it sends no sticker,
+reaction or vote there, forwards nothing, and changes no setting. Where the browser or the terminal
+tells a held key from one that is pressed again, no question at all is answered by the key that
+asked it, be it `Enter`, `Del` or another.
 
 | Command | Does |
 |---|---|

@@ -959,7 +959,9 @@ mod tests {
         ));
         assert!(rx.try_recv().is_err());
 
-        // First Enter only arms confirmation; no Logout command sent.
+        // First Enter, a moment after the window opened, only arms confirmation; no Logout
+        // command sent.
+        app.after_a_pause();
         app.on_event(key(KeyCode::Enter));
         assert!(matches!(
             &app.modal,

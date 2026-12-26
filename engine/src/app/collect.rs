@@ -242,16 +242,6 @@ pub enum Popup {
     CatchUp(CatchUpPopup),
 }
 
-impl Popup {
-    /// Whether it asks something that Enter answers.
-    pub fn asks(&self) -> bool {
-        match self {
-            Self::Archive(popup) => popup.stage == ArchiveStage::Asking,
-            Self::CatchUp(popup) => matches!(popup.stage, CatchUpStage::Asking { .. }),
-        }
-    }
-}
-
 /// Hand-written: the popups hold a room's name, a folder, what was said in the room
 /// and a summary of it. Only what they are at is shown.
 impl std::fmt::Debug for Popup {

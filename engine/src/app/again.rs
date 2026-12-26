@@ -17,14 +17,14 @@ use crate::input::{
 };
 use crate::manage::{Click, Confirm, InfoPopup, InfoRow, NewPopup, RoleChooser, Stage};
 use crate::matrix::{
-    BackupStatus, DevicesCmd, DevicesEvent, ManageCmd, ManageEvent,
+    BackupStatus, DevicesCmd, DevicesEvent, EmoteCatalog, EmotePack, ManageCmd, ManageEvent,
     MatrixCmd, MatrixEvent, MatrixHandle, PastMessages, PreviewJoinRule, PreviewMembership,
     RecoveryStatus, RoomDetails, RoomKnockRequest, RoomMember, RoomPreview, Security, SpaceChild,
-    SpaceDetails,
+    SpaceDetails, StickerItem,
 };
 use crate::menu::Anchor;
 use crate::modal::{Modal, Setting, SettingsMenu};
-use crate::model::{ItemRef, MsgKind, Room, RoomKind, RoomPower, SendState};
+use crate::model::{ItemRef, MsgKind, PollAnswer, PollInfo, Room, RoomKind, RoomPower, SendState};
 use crate::platform::Platform;
 use crate::time::given::GivenClock;
 use crate::ui;
@@ -947,6 +947,8 @@ fn acts(sent: &[MatrixCmd]) -> bool {
                 | MatrixCmd::UnignoreUser { .. }
                 | MatrixCmd::ReportContent { .. }
                 | MatrixCmd::Collect(_)
+                | MatrixCmd::SendSticker { .. }
+                | MatrixCmd::VotePoll { .. }
                 | MatrixCmd::Manage(
                     ManageCmd::Leave { .. }
                         | ManageCmd::Kick { .. }
@@ -1136,6 +1138,78 @@ fn enter_answers_at_once_after_another_key() {
     );
 }
 
+/// "Log out" on the form of an account that has to sign in again asks first: Enter that stays
+/// down there does not log out.
+#[test]
+fn an_enter_that_is_held_down_on_log_out_at_the_login_only_asks() {
+    let clock = GivenClock::start();
+    let mut screen = Screen::open((80, 24), "extra: login reauth password", |app| {
+        let Some(Modal::Login(form)) = &mut app.modal else {
+            panic!("login");
+        };
+        form.focus = crate::modal::LoginForm::LOGOUT_BUTTON;
+        form.logout_offered = false;
+    });
+    let offered = |screen: &Screen| match &screen.app.modal {
+        Some(Modal::Login(form)) => form.logout_offered,
+        _ => panic!("{}", screen.text()),
+    };
+    let logs_out = |sent: &[MatrixCmd]| sent.iter().any(|sent| matches!(sent, MatrixCmd::Logout));
+    screen.key(KeyCode::Enter);
+    hold_enter(&mut screen, &clock, KeyEventKind::Repeat);
+    let sent = screen.sent();
+    assert!(!logs_out(&sent), "{sent:?}");
+    assert!(offered(&screen), "{}", screen.text());
+    screen.key(KeyCode::Enter);
+    let sent = screen.sent();
+    assert!(logs_out(&sent), "{sent:?}\n{}", screen.text());
+}
+
+/// Every window there is, opened by an Enter that stays down: the window stands there as it
+/// opened, and nothing was sent.
+#[test]
+fn an_enter_that_is_held_down_does_nothing_in_the_window_it_opened() {
+    // Where the terminal does not say of a key that it is held, it goes on in these, which
+    // show something then.
+    const GOES_ON: [&str; 2] = ["details facts", "threads"];
+    let mut moved: Vec<String> = Vec::new();
+    let mut windows = 0;
+    for fixture in fixtures().into_iter().chain(extra_sweep_fixtures()) {
+        for kind in HELD {
+            let clock = GivenClock::start();
+            let open = || Screen::open((80, 24), fixture.name, |_| ());
+            let mut screen = open();
+            // (Whether a message goes is asked by Esc, and any other key says no.)
+            if screen.app.window_open().is_none() || screen.app.asks_to_drop() {
+                continue;
+            }
+            windows += 1;
+            screen.sent();
+            screen.app.note_enter(None);
+            // The same window, where nothing is held.
+            let mut still = open();
+            let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+            clock.pass(Duration::from_millis(500));
+            for _ in 0..12 {
+                screen
+                    .app
+                    .on_event(InputEvent::Key(KeyEvent { kind, ..enter }));
+                clock.pass(Duration::from_millis(40));
+            }
+            screen.draw();
+            still.draw();
+            let sent = screen.sent();
+            let same = screen.text() == still.text() && sent.is_empty();
+            let goes_on = kind == KeyEventKind::Press && GOES_ON.contains(&fixture.name);
+            if same == goes_on {
+                moved.extend([format!("{} ({kind:?}): {sent:?}", fixture.name)]);
+            }
+        }
+    }
+    assert!(windows > 150, "{windows}");
+    assert!(moved.is_empty(), "{}", moved.join("\n"));
+}
+
 /// The windows where Del, or another key of a row, asks before it does something, and what
 /// it is asked with there.
 fn asking_rows() -> Vec<(&'static str, Screen, KeyEvent)> {
@@ -1293,6 +1367,81 @@ fn an_enter_that_is_held_down_leaves_the_help_open() {
             clock.pass(GUARD);
             screen.key(KeyCode::Enter);
             assert!(!screen.app.help_open, "palette: {palette}, {kind:?}");
+        }
+    }
+}
+
+/// `/sticker` and "Vote in poll…" are run by an Enter that sends no sticker and no vote while
+/// it stays down.
+#[test]
+fn an_enter_that_is_held_down_sends_no_sticker_and_no_vote() {
+    let stickers = |screen: &mut Screen| {
+        screen.app.composer.set_text("/sticker");
+        screen.key(KeyCode::Enter);
+        let room_id = Some(screen.app.rooms[screen.app.active].id.clone());
+        let catalog = EmoteCatalog {
+            packs: vec![EmotePack {
+                id: "pack".into(),
+                name: "Pack".into(),
+                stickers: vec![StickerItem {
+                    shortcode: "cat".into(),
+                    name: "cat".into(),
+                    url: "mxc://example.org/cat".into(),
+                    pack_name: "Pack".into(),
+                    dimensions: None,
+                    size: None,
+                    mime: None,
+                }],
+                ..EmotePack::default()
+            }],
+        };
+        let packs = MatrixEvent::EmotePacks { room_id, catalog };
+        screen.app.on_matrix(packs);
+        assert!(matches!(screen.app.modal, Some(Modal::Stickers(_))));
+    };
+    let vote = |screen: &mut Screen| {
+        let room = screen.app.active;
+        let message = &mut screen.app.rooms[room].messages[0];
+        message.item = Some(ItemRef::Event("$1:example.org".into()));
+        message.poll = Some(PollInfo {
+            question: "Lunch?".into(),
+            max_selections: 1,
+            answers: vec![PollAnswer {
+                id: "a".into(),
+                text: "Pizza".into(),
+                votes: 0,
+                own: false,
+            }],
+            ..PollInfo::default()
+        });
+        screen.app.open_message_menu(0, Anchor::at(10, 10));
+        let Some(Modal::Menu(menu)) = &mut screen.app.modal else {
+            panic!("{}", screen.text());
+        };
+        let entry = |item: &crate::menu::Item| item.label.starts_with("Vote in poll");
+        menu.selected = menu.items.iter().position(entry).unwrap();
+        screen.draw();
+        screen.key(KeyCode::Enter);
+        assert!(matches!(screen.app.modal, Some(Modal::PollVote(_))));
+    };
+    let windows = [
+        ("stickers", &stickers as &dyn Fn(&mut Screen)),
+        ("vote", &vote),
+    ];
+    for (window, open) in windows {
+        for kind in HELD {
+            let clock = GivenClock::start();
+            let mut screen = moderated((80, 24));
+            open(&mut screen);
+            screen.sent();
+            hold_enter(&mut screen, &clock, kind);
+            let sent = screen.sent();
+            assert!(!acts(&sent), "{window}, {kind:?}: {sent:?}");
+            assert!(screen.app.modal.is_some(), "{window}, {kind:?}");
+            clock.pass(GUARD);
+            screen.key(KeyCode::Enter);
+            let sent = screen.sent();
+            assert!(acts(&sent), "{window}, {kind:?}: {sent:?}");
         }
     }
 }
