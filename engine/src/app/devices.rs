@@ -979,10 +979,7 @@ impl App {
                 popup.password.as_mut()
             }
             Some(Modal::Sessions(popup)) => match &mut popup.stage {
-                SessionStage::SignOut(sign_out) if sign_out.typing() => {
-                    sign_out.error = None;
-                    sign_out.password.as_mut()
-                }
+                SessionStage::SignOut(sign_out) if sign_out.typing() => sign_out.password.as_mut(),
                 SessionStage::List
                 | SessionStage::Rename(_)
                 | SessionStage::SignOut(_)
@@ -994,7 +991,6 @@ impl App {
                         && self.fs_queries.export_stat.is_none()
                         && form.focus > 0 =>
                 {
-                    form.error = None;
                     let slot = form.focus;
                     form.field_mut(slot)
                 }
@@ -1003,13 +999,11 @@ impl App {
                         && self.fs_queries.import_stat.is_none()
                         && form.focus == 1 =>
                 {
-                    form.error = None;
                     Some(&mut form.passphrase)
                 }
                 KeysStage::SetUp(form) => form.password_mut(),
                 KeysStage::Catch(form) => {
                     recovery_key = true;
-                    form.typed();
                     form.field_mut()
                 }
                 KeysStage::Status
@@ -1027,18 +1021,28 @@ impl App {
         } else {
             field.paste(raw)
         };
-        // What was said of the last try goes, as with typing.
+        // What was said of the last try goes, as with typing: not where nothing was put in.
         if outcome.changed() {
             match &mut self.modal {
                 Some(Modal::Login(form)) => form.clear_attempt_error(),
-                Some(Modal::Keys(popup)) => {
-                    if let KeysStage::SetUp(form) = &mut popup.stage
-                        && let crate::recovery::SetUpStep::Password { rejected, .. } =
-                            &mut form.step
-                    {
-                        *rejected = false;
+                Some(Modal::Sessions(popup)) => {
+                    if let SessionStage::SignOut(sign_out) = &mut popup.stage {
+                        sign_out.error = None;
                     }
                 }
+                Some(Modal::Keys(popup)) => match &mut popup.stage {
+                    KeysStage::Export(form) => form.error = None,
+                    KeysStage::Import(form) => form.error = None,
+                    KeysStage::SetUp(form) => {
+                        if let crate::recovery::SetUpStep::Password { rejected, .. } =
+                            &mut form.step
+                        {
+                            *rejected = false;
+                        }
+                    }
+                    KeysStage::Catch(form) => form.typed(),
+                    KeysStage::Status | KeysStage::Key(_) => {}
+                },
                 _ => {}
             }
         }

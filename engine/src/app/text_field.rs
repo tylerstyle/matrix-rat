@@ -2902,7 +2902,10 @@ mod tests {
             },
             Case {
                 setup: |app| {
-                    let form = CatchForm::open(Some(crate::matrix::Catching::Off));
+                    let mut form = CatchForm::open(Some(crate::matrix::Catching::Off));
+                    if let crate::catching::CatchStep::Key { rejected, .. } = &mut form.step {
+                        *rejected = true;
+                    }
                     app.modal = keys(KeysStage::Catch(form));
                 },
                 kind: RECOVERY,
@@ -2912,7 +2915,15 @@ mod tests {
                 submit: "Continue",
                 enter: EnterHint::Go,
                 typed: "EsTx",
-                hook: None,
+                hook: Some(|app| {
+                    matches!(&app.modal, Some(Modal::Keys(p)) if matches!(
+                        &p.stage,
+                        KeysStage::Catch(f) if matches!(
+                            f.step,
+                            crate::catching::CatchStep::Key { rejected: false, .. }
+                        )
+                    ))
+                }),
             },
             Case {
                 setup: |app| own_profile(app, OwnProfilePopup::NAME_INPUT),
@@ -3240,56 +3251,57 @@ mod tests {
         assert_eq!(seen, all);
     }
 
-    /// A paste of the terminal and one by the "Paste text" button or the key bar put the
-    /// same text into every field that holds a secret: a password or a passphrase as its
-    /// first line came, with every space, a recovery key whole. What was said of the last
-    /// try goes with either.
-    #[test]
-    fn every_secret_is_pasted_the_same_by_the_terminal_and_by_the_buttons() {
-        let by_terminal = |app: &mut App, text: &str| {
+    /// The ways text is pasted: by the terminal, by the key bar, and by the button "Paste
+    /// text", which most popups draw (else by the key bar again).
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Way {
+        Terminal,
+        KeyBar,
+        Button,
+    }
+
+    /// True if the button was there.
+    fn paste(app: &mut App, way: Way, text: &str) -> bool {
+        if way == Way::Terminal {
             app.on_event(InputEvent::Paste(text.to_owned()));
-        };
-        // How many of the popups draw the button "Paste text"; the key bar has one always.
-        let drawn = std::cell::Cell::new(0);
-        let by_a_button = |app: &mut App, text: &str, key_bar: bool| {
-            app.set_platform(crate::platform::Platform::Browser);
-            app.set_key_bar(key_bar);
-            draw_at(app, 100, 40);
-            app.take_os_requests();
-            let button = app.hits.rect_of(crate::ui::hit::HitId::PasteText);
-            match button.filter(|_| !key_bar) {
-                Some(rect) => {
-                    drawn.set(drawn.get() + 1);
-                    let left = crate::input::MouseButton::Left;
-                    press(app, left, (rect.x + 1, rect.y));
-                }
-                None => shell(app, ShellCommand::Paste),
+            return false;
+        }
+        app.set_platform(crate::platform::Platform::Browser);
+        app.set_key_bar(way == Way::KeyBar);
+        draw_at(app, 100, 40);
+        app.take_os_requests();
+        let button = app.hits.rect_of(crate::ui::hit::HitId::PasteText);
+        let button = button.filter(|_| way == Way::Button);
+        match button {
+            Some(rect) => {
+                let left = crate::input::MouseButton::Left;
+                press(app, left, (rect.x + 1, rect.y));
             }
-            let asked = app.take_os_requests();
-            let [crate::app::OsRequest::ReadClipboard { id }] = asked.as_slice() else {
-                panic!("the clipboard was not asked for: {asked:?}");
-            };
-            app.on_clipboard_paste(*id, text.to_owned());
+            None => shell(app, ShellCommand::Paste),
+        }
+        let asked = app.take_os_requests();
+        let [crate::app::OsRequest::ReadClipboard { id }] = asked.as_slice() else {
+            panic!("the clipboard was not asked for: {asked:?}");
         };
-        type Way<'a> = (&'static str, &'a dyn Fn(&mut App, &str));
-        let ways: [Way; 3] = [
-            ("the terminal", &by_terminal),
-            ("the key bar", &|app, text| by_a_button(app, text, true)),
-            ("the button", &|app, text| by_a_button(app, text, false)),
-        ];
+        app.on_clipboard_paste(*id, text.to_owned());
+        button.is_some()
+    }
+
+    /// Each field that holds a secret, empty, with each way to paste into it: what stands
+    /// there then of `text(case)`, and whether what was said of the last try is gone (None:
+    /// the case has nothing of the kind). And how many buttons there were.
+    fn into_secrets(
+        text: impl Fn(&Case) -> &'static str,
+        mut look: impl FnMut(&str, &Case, Option<String>, Option<bool>),
+    ) -> usize {
+        let mut buttons = 0;
         let mut secrets = 0;
-        let mut wrong = Vec::new();
         for (at, case) in cases().into_iter().enumerate() {
             if !matches!(case.kind, TextKind::Secret { .. }) {
                 continue;
             }
             secrets += 1;
-            let (text, given) = if case.kind == RECOVERY {
-                ("EsTx 1234\n  ABCD EFGH\n", "EsTx 1234 ABCD EFGH")
-            } else {
-                ("  correct horse  \nnot this", "  correct horse  ")
-            };
-            for (way, paste) in ways {
+            for way in [Way::Terminal, Way::KeyBar, Way::Button] {
                 let (mut app, _commands) = demo();
                 (case.setup)(&mut app);
                 match app.modal.as_mut() {
@@ -3303,23 +3315,47 @@ mod tests {
                     }
                     _ => {}
                 }
-                paste(&mut app, text);
-                let what = format!("{at} {}, by {way}", case.label);
+                buttons += usize::from(paste(&mut app, way, text(&case)));
                 let there = app.text_focus().map(|focus| focus.text().to_owned());
-                if there.as_deref() != Some(given) {
-                    wrong.push((what, there));
-                } else if case.hook.is_some_and(|hook| !hook(&app)) {
-                    wrong.push((format!("{what}: the error stayed"), None));
-                }
+                let what = format!("{at} {}, by {way:?}", case.label);
+                look(&what, &case, there, case.hook.map(|hook| hook(&app)));
             }
         }
-        assert!(wrong.is_empty(), "{wrong:#?}");
         // The login, the recovery key, setting up cross-signing, signing a session out,
         // the passphrase of an export (twice) and of an import, setting up recovery, and
         // catching messages. A new one needs a case above.
         assert_eq!(secrets, 9);
+        buttons
+    }
+
+    /// A paste of the terminal and one by the "Paste text" button or the key bar put the
+    /// same text into every field that holds a secret: a password or a passphrase as its
+    /// first line came, with every space, a recovery key whole. What was said of the last
+    /// try goes with either.
+    #[test]
+    fn every_secret_is_pasted_the_same_by_the_terminal_and_by_the_buttons() {
+        let key = |case: &Case| case.kind == RECOVERY;
+        let mut wrong = Vec::new();
+        let buttons = into_secrets(
+            |case| match key(case) {
+                true => "EsTx 1234\n  ABCD EFGH\n",
+                false => "  correct horse  \nnot this",
+            },
+            |what, case, there, cleared| {
+                let given = match key(case) {
+                    true => "EsTx 1234 ABCD EFGH",
+                    false => "  correct horse  ",
+                };
+                if there.as_deref() != Some(given) {
+                    wrong.push((what.to_owned(), there));
+                } else if cleared == Some(false) {
+                    wrong.push((format!("{what}: the error stayed"), None));
+                }
+            },
+        );
+        assert!(wrong.is_empty(), "{wrong:#?}");
         // Not in the file popups of the keys.
-        assert_eq!(drawn.get(), 6);
+        assert_eq!(buttons, 6);
     }
 
     /// A password copied with an empty line before it: the button takes the line it is on,
@@ -3339,6 +3375,24 @@ mod tests {
         };
         app.on_clipboard_paste(*id, "\r\n\nhunter2 \n".to_owned());
         assert_eq!(app.text_focus().unwrap().text(), "hunter2 ");
+    }
+
+    /// A paste that puts nothing in says nothing new: the reason why the last try failed
+    /// stays.
+    #[test]
+    fn a_paste_of_nothing_leaves_what_was_said_of_the_last_try() {
+        let mut wrong = Vec::new();
+        for nothing in ["", "\n\r\n", "\u{7}\n"] {
+            into_secrets(
+                |_| nothing,
+                |what, _, there, cleared| {
+                    if there.as_deref() != Some("") || cleared == Some(true) {
+                        wrong.push(format!("{what}: {nothing:?}"));
+                    }
+                },
+            );
+        }
+        assert!(wrong.is_empty(), "the error is gone: {wrong:#?}");
     }
 
     /// The popups and states without a text field in focus, and the help and the
