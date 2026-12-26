@@ -21,8 +21,8 @@ const MISMATCH_LEGEND: &str =
 const LIST_KEYS: [(&str, &str); 4] = [
     ("Ctrl-N", "Down"),
     ("Ctrl-P", "Up (in the command palette: Alt-P)"),
-    ("j / k", "Down / up, where nothing is typed"),
-    ("Home / End", "First / last, where nothing is typed"),
+    ("j / k", "Down / up, where letters are free"),
+    ("Home / End", "First / last, unless in a text field"),
 ];
 
 /// Appends the keys that nobody can bind to something else: those of the lists, and those of
