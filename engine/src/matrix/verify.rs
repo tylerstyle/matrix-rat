@@ -496,11 +496,25 @@ fn is_fresh(sent: MilliSecondsSinceUnixEpoch) -> bool {
     is_fresh_at(MilliSecondsSinceUnixEpoch::now(), sent)
 }
 
+/// Aborts the wrapped task if dropped before it finishes (when a new flow is cancelled or
+/// the session ends while waiting for an earlier withdrawal).
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 struct Running {
     flow: u64,
     answers: UnboundedSender<Answer>,
     finished: Arc<AtomicBool>,
     awaits_keys: Arc<AtomicBool>,
+    /// Set while `not_sent` is still telling the other devices that its failed request was
+    /// withdrawn (bounded by [`HURRY`]). [`Verifier::launch`] hands the task to the next
+    /// flow to wait on instead of aborting the cancel mid-flight.
+    withdrawing: Arc<AtomicBool>,
     task: JoinHandle<()>,
 }
 
@@ -598,6 +612,9 @@ pub struct Verifier {
     key_wakes: Arc<Mutex<KeyRequestWakes>>,
     /// Has the SDK send what it queued; see [`send_queued`].
     hurry: Arc<Notify>,
+    /// Schedule used by [`await_signing_keys`]; defaults to [`KEY_WAIT`].
+    #[cfg(test)]
+    key_wait: &'static [(Duration, bool)],
 }
 
 /// An in-room verification request is for us only if it names us: in a room with
@@ -907,6 +924,8 @@ impl Verifier {
             refresh,
             key_wakes,
             hurry,
+            #[cfg(test)]
+            key_wait: &KEY_WAIT,
         }
     }
 
@@ -1156,14 +1175,24 @@ impl Verifier {
     /// Runs a verification: an incoming `request`, or a new request to whom `target`
     /// says (for an incoming one it says nothing). Only called when no other one runs.
     fn launch(&mut self, request: Option<VerificationRequest>, target: Target) {
-        if let Some(old) = self.running.take() {
-            // Over already; at most still waiting for its signature to show up.
-            old.task.abort();
-        }
+        let wait_for = if let Some(old) = self.running.take() {
+            if old.withdrawing.load(Ordering::SeqCst) {
+                // `not_sent` is still withdrawing the previous failed request (bounded by
+                // `HURRY`): let the next flow wait for it instead of aborting the cancel.
+                Some(AbortOnDrop(old.task))
+            } else {
+                // Over already; at most still waiting for its signature or keys to show up.
+                old.task.abort();
+                None
+            }
+        } else {
+            None
+        };
         self.next_flow += 1;
         let (answers, answer_rx) = unbounded_channel();
         let finished = Arc::new(AtomicBool::new(false));
         let awaits_keys = Arc::new(AtomicBool::new(false));
+        let withdrawing = Arc::new(AtomicBool::new(false));
         let (peer, own, this_device) = match &target {
             Target::User(user_id) => (sanitize_line(user_id.as_str()), false, false),
             // Until the request is made and the device's name is known.
@@ -1179,6 +1208,8 @@ impl Verifier {
             hurry: self.hurry.clone(),
             finished: finished.clone(),
             awaits_keys: awaits_keys.clone(),
+            withdrawing: withdrawing.clone(),
+            wait_for,
             peer,
             target,
             own,
@@ -1190,6 +1221,8 @@ impl Verifier {
             begins: false,
             said_no: false,
             last: None,
+            #[cfg(test)]
+            key_wait: self.key_wait,
         };
         let client = self.client.clone();
         let task = spawn_guarded_flow(
@@ -1206,6 +1239,7 @@ impl Verifier {
             answers,
             finished,
             awaits_keys,
+            withdrawing,
             task,
         });
     }
@@ -1223,6 +1257,7 @@ impl Verifier {
         let (answers, _answer_rx) = unbounded_channel();
         let finished = Arc::new(AtomicBool::new(false));
         let awaits_keys = Arc::new(AtomicBool::new(false));
+        let withdrawing = Arc::new(AtomicBool::new(false));
         let task = spawn_guarded_flow(
             flow_id,
             "peer".to_owned(),
@@ -1237,6 +1272,7 @@ impl Verifier {
             answers,
             finished,
             awaits_keys,
+            withdrawing,
             task,
         });
         flow_id
@@ -1598,22 +1634,91 @@ async fn signed_at_last(client: &Client) -> Signature {
     own_signature(client).await
 }
 
-/// After this device was verified: the other device sends it the signing keys it lacks. They
-/// come by themselves, and the handler for them asks for a new status already; looking here as
-/// well costs the server nothing.
-async fn await_signing_keys(client: &Client, refresh: &Notify) {
-    for delay in [0, 1, 2, 4, 8, 16] {
-        rt::sleep(Duration::from_secs(delay)).await;
-        let there = has_signing_keys(client).await;
+/// Whether this device still lacks any of the account's cross-signing private keys
+/// (master, self-signing, user-signing) or the backup decryption key when recovery says
+/// one is needed.
+async fn needs_secrets(client: &Client) -> bool {
+    let encryption = client.encryption();
+    let complete = encryption
+        .cross_signing_status()
+        .await
+        .is_some_and(|status| status.is_complete());
+    if !complete {
+        return true;
+    }
+    recovery_here(client).await == RecoveryStatus::NeedsKey
+        && !encryption.backups().are_enabled().await
+}
+
+/// Hard cap on secret re-requests per verification after the other device has signed this
+/// one.
+const MAX_SECRET_RETRIES: u8 = 2;
+
+/// When [`await_signing_keys`] looks for the keys after this device is signed, and whether
+/// to ask the other devices once more at that look (`(delay, ask_again)`).
+///
+/// Retries go out at 3 s and 15 s (at most two):
+/// - 3 s leaves normal replies to the SDK's initial requests untouched so keys that arrive in
+///   time cause no second request;
+/// - 12 s between the two retries lets even a slow answer (3–9 s) to the first retry arrive
+///   before the second replaces its request id in the store;
+/// - 16 s after the last retry leaves the final request id unreplaced through the 30 s grace.
+const KEY_WAIT: [(Duration, bool); 7] = [
+    (Duration::ZERO, false),
+    (Duration::from_secs(1), false),
+    (Duration::from_secs(2), true),
+    (Duration::from_secs(1), false),
+    (Duration::from_secs(3), false),
+    (Duration::from_secs(8), true),
+    (Duration::from_secs(16), false),
+];
+
+/// After this device was verified and signed: the other device sends it the signing keys it
+/// lacks. When both sides confirm within one round trip, this device's `m.key.verification.done`
+/// can overtake its own `m.key.verification.mac` at the other device (or a secret request can
+/// arrive before `done`), so the other device does not trust this one yet when the first
+/// `m.secret.request`s arrive and drops them. Once the other device's signature on this one is
+/// present, this asks again up to [`MAX_SECRET_RETRIES`] times if any key is still missing.
+async fn await_signing_keys(
+    client: &Client,
+    crypto: &CryptoHandle,
+    refresh: &Notify,
+    hurry: &Notify,
+    awaits_keys: &AtomicBool,
+    key_wait: &[(Duration, bool)],
+) {
+    let mut retries = 0u8;
+    for &(delay, ask) in key_wait {
+        rt::sleep(delay).await;
+        let signing = has_signing_keys(client).await;
+        if signing {
+            awaits_keys.store(false, Ordering::SeqCst);
+        }
+        let missing = needs_secrets(client).await;
         refresh.notify_one();
-        if there {
+        if !missing {
             return;
         }
+        if ask && retries < MAX_SECRET_RETRIES {
+            if own_signature(client).await != Signature::There {
+                tracing::info!("this device is no longer signed; stopping key wait");
+                return;
+            }
+            if crypto.ask_for_missing_secrets(client).await {
+                retries += 1;
+                hurry.notify_one();
+                tracing::info!(
+                    attempt = retries,
+                    "asking other devices again for missing keys"
+                );
+            }
+        }
     }
-    // The race of matrix-sdk 0.20 (our requests for the secrets overtook our done, and the
-    // other device refused them), or the other device never sent them; the status says so, and
-    // the app offers the way out.
-    tracing::info!("this device is verified, but its signing keys did not come");
+    if !has_signing_keys(client).await {
+        // The other device went offline or never sends the keys; the status says so, and the
+        // app offers the way out.
+        tracing::info!("this device is verified, but its signing keys did not come");
+    }
 }
 
 /// `Sas::changes`, boxed: `Send` on native, as the verification's task must be, and not in
@@ -1652,6 +1757,10 @@ struct Flow {
     finished: Arc<AtomicBool>,
     /// While it waits for the signing keys ([`await_signing_keys`]).
     awaits_keys: Arc<AtomicBool>,
+    /// While `not_sent` is still sending the withdrawal of a failed request.
+    withdrawing: Arc<AtomicBool>,
+    /// An earlier flow still withdrawing its failed own-device request.
+    wait_for: Option<AbortOnDrop>,
     peer: String,
     target: Target,
     own: bool,
@@ -1670,6 +1779,9 @@ struct Flow {
     said_no: bool,
     /// The stage last sent to the UI.
     last: Option<VerifyStage>,
+    /// Schedule used by [`await_signing_keys`].
+    #[cfg(test)]
+    key_wait: &'static [(Duration, bool)],
 }
 
 /// Whom a request of ours goes to.
@@ -1899,6 +2011,21 @@ impl Flow {
                     }
                     Target::User(_) | Target::Device(_) | Target::Own => VerifyStage::Waiting,
                 });
+                if !matches!(self.target, Target::User(_))
+                    && let Some(mut old) = self.wait_for.take()
+                {
+                    let waiting = rt::timeout(HURRY, &mut old.0);
+                    if let Err(reason) = unless_cancelled(&mut answers, waiting).await {
+                        // Keep the first request's withdrawal alive while this flow ends: if
+                        // a third verification starts right after, `launch` hands this task
+                        // on to wait for it instead of aborting the cancel mid-flight.
+                        self.withdrawing.store(true, Ordering::SeqCst);
+                        self.show(VerifyStage::Cancelled { reason });
+                        let _ = rt::timeout(HURRY, &mut old.0).await;
+                        self.withdrawing.store(false, Ordering::SeqCst);
+                        return;
+                    }
+                }
                 match self.request(&client, &mut answers).await {
                     Ok(request) => request,
                     Err(reason) => return self.not_sent(&client, reason).await,
@@ -1927,7 +2054,19 @@ impl Flow {
             let _over = crate::reply_guard::ReplyOnDrop::new(move || {
                 awaits_keys.store(false, Ordering::SeqCst);
             });
-            await_signing_keys(&client, &self.refresh).await;
+            #[cfg(test)]
+            let key_wait = self.key_wait;
+            #[cfg(not(test))]
+            let key_wait = &KEY_WAIT;
+            await_signing_keys(
+                &client,
+                &self.crypto,
+                &self.refresh,
+                &self.hurry,
+                &self.awaits_keys,
+                key_wait,
+            )
+            .await;
         }
     }
 
@@ -2015,6 +2154,12 @@ impl Flow {
         *looked += 1;
         if *looked <= LOOKS {
             self.crypto.done_again(request).await;
+            if sas.is_done() {
+                // `done_again` ran outside sync, so what it queued (a signature upload on
+                // the verified device, or secret requests on the new one) would otherwise
+                // wait for the encryption sync's long poll.
+                self.hurry.notify_one();
+            }
             return;
         }
         tracing::warn!(
@@ -2079,9 +2224,13 @@ impl Flow {
             _ = &mut telling => true,
             () = std::future::ready(()) => false,
         };
+        if !told {
+            self.withdrawing.store(true, Ordering::SeqCst);
+        }
         self.show(VerifyStage::Cancelled { reason });
         if !told {
             let _ = telling.await;
+            self.withdrawing.store(false, Ordering::SeqCst);
         }
     }
 
@@ -2140,7 +2289,11 @@ impl Flow {
             // knows: its news end this, and mostly come a moment later.
             VerificationRequestState::Done => {
                 self.early = Some(0);
-                if sas.is_some() {
+                if let Some(sas) = sas.as_ref() {
+                    // `done` and `mac` may arrive in the same sync with `done` first:
+                    // feed `done` back right away instead of waiting 250 ms so the verified
+                    // device marks the new one trusted and hurries its signature upload.
+                    self.catch_up(request, sas).await;
                     return;
                 }
                 // Of steps that come together only the last is told: the comparison may
@@ -5866,6 +6019,7 @@ pub(super) mod tests {
                 answers,
                 finished,
                 awaits_keys: Arc::default(),
+                withdrawing: Arc::default(),
                 task,
             });
             (verifier, told)
