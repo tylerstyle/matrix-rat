@@ -14,8 +14,10 @@ type. No new features.
 
 ## Faster and smaller
 
-- **The browser app starts sooner.** @NUMBERS from the timed run: 1.9.1 against 1.9.2, 1x and 4x@
-  Chromium now uses the compiled code it has kept from the last visit.
+- **Coming back to the browser app is faster** in Chromium on a computer, which now always uses the compiled
+  code it has kept from the last visit; before, it often did not. With the processor slowed down four times
+  the first messages were there after 1.1 seconds instead of 1.7. On a fast computer the difference is
+  small. A first visit takes as long as before, and so did the start on the Android phone we tried.
 - **The first visit loads 5.14 MiB** (5.23 MiB with 1.9.1), or about 7.1 MiB (7.45 MiB) where the web server compresses
   the files itself.
 - **Saving and playing big files in the browser** goes in small pieces: saving 50 MB takes about 1 MB
@@ -127,8 +129,8 @@ type. No new features.
   storage (developer tools of the browser), and a reload, bring back the old way.
 - **Known: some very large photos are sent without a small version**, for example a progressive JPEG of more
   than about 42 megapixels. The photo itself goes out as it is.
-- **Tests:** @UNIT@ unit tests, @SERVER@ tests against a real homeserver, all of them on Continuwuity and
-  on Tuwunel, @BROWSER@ checks in a headless Chromium, @FIREFOX@ in Firefox on Linux with real key presses,
+- **Tests:** 5,062 unit tests, 138 tests against a real homeserver, all of them on Continuwuity and
+  on Tuwunel, 609 checks in a headless Chromium, 211 in Firefox on Linux with real key presses,
   18 fuzz targets for 30 minutes each, and a round on an Android phone. From now on a round in Firefox
   comes before every release.
 

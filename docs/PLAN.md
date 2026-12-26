@@ -101,9 +101,9 @@ fuzz targets run 30 minutes each before the release;
 4560 and 134 at 1.9.1, with 55 tests of the browser build's tools, 29 of the release workflow, 22 of the fuzz
 runner, 20 of the typing measurement and 531 headless browser checks (14 more around a deliberate crash), and
 18 fuzz targets run 30 minutes each before the release;
-@UNIT@ and @SERVER@ at 1.9.2, with 66 tests of the browser build's tools, 29 of the release workflow, 22 of the fuzz
-runner, 20 of the typing measurement, @BROWSER@ headless browser checks (@CRASH@ more around a deliberate crash) and
-@FIREFOX@ in Firefox, and 18 fuzz targets run 30 minutes each before the release;
+5062 and 138 at 1.9.2, with 66 tests of the browser build's tools, 29 of the release workflow, 22 of the fuzz
+runner, 20 of the typing measurement, 609 headless browser checks (17 more around a deliberate crash) and
+211 in Firefox, and 18 fuzz targets run 30 minutes each before the release;
 besides 16 measurements that are run by hand, 14 at 1.8.0).
 
 **Stack.** `matrix-sdk`, `matrix-sdk-ui` and `matrix-sdk-base` 0.21.0 (0.20.1 in 1.8.0, 0.20.0 up to 1.7.0, 0.19.1 up to 1.0.3),
