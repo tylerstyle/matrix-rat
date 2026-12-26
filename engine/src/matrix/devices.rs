@@ -861,7 +861,6 @@ impl Devices {
 
     /// Spawns a guarded devices request task that emits `on_panic()` (and notifies
     /// `refresh` if provided) when `work` panics (`A4-6`).
-    #[cfg(not(target_family = "wasm"))]
     fn spawn_guarded_task<F, P>(
         &mut self,
         label: &'static str,
@@ -870,32 +869,8 @@ impl Devices {
         refresh_on_panic: Option<Arc<Notify>>,
     ) -> AbortHandle
     where
-        F: std::future::Future<Output = ()> + Send + 'static,
-        P: FnOnce() -> DevicesEvent + Send + 'static,
-    {
-        let events = self.events.clone();
-        self.tasks.spawn(async move {
-            crate::reply_guard::run_or_reply_on_panic(label, work, move || {
-                let _ = events.send(MatrixEvent::Devices(on_panic()));
-                if let Some(refresh) = refresh_on_panic {
-                    refresh.notify_one();
-                }
-            })
-            .await;
-        })
-    }
-
-    #[cfg(target_family = "wasm")]
-    fn spawn_guarded_task<F, P>(
-        &mut self,
-        label: &'static str,
-        work: F,
-        on_panic: P,
-        refresh_on_panic: Option<Arc<Notify>>,
-    ) -> AbortHandle
-    where
-        F: std::future::Future<Output = ()> + 'static,
-        P: FnOnce() -> DevicesEvent + 'static,
+        F: Future<Output = ()> + SendOutsideWasm + 'static,
+        P: FnOnce() -> DevicesEvent + SendOutsideWasm + 'static,
     {
         let events = self.events.clone();
         self.tasks.spawn(async move {
