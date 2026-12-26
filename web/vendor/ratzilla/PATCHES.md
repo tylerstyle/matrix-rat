@@ -7,6 +7,8 @@ When updating `ratzilla`, walk every entry below, drop any whose upstream condit
 - **Files:** `src/backend/webgl2.rs` and `src/backend/canvas.rs` (gone), `Cargo.toml` (dependencies), `src/lib.rs`, `src/error.rs`, `src/backend/mod.rs`, `src/backend/color.rs`, `src/backend/event_callback.rs`, `src/backend/utils.rs`, `src/render.rs`
 - **What:**
   - Left out `WebGl2Backend` and `CanvasBackend` with what only they use: the dependencies `beamterm-renderer`, `bitvec` and `compact_str`; the `web-sys` features for WebGL2, the canvas and `Performance`; `Error::WebGl2Error`; `actual_fg_color` / `actual_bg_color`; `MouseConfig::with_offset` / `with_cell_dimensions` and their test; `get_canvas_color`, `get_sized_buffer`, `get_size`, `get_sized_buffer_from_canvas`, `performance` and `create_canvas_in_element`.
+  - Left out what no source file names, upstream's neither: the dependency `console_error_panic_hook` and the `web-sys` feature `console`.
+  - Left out `homepage` from `Cargo.toml`, which repeats `repository` (cargo 1.100 warns about both this and an unused dependency).
   - Added `web-sys/CssStyleDeclaration` (for patch 3).
   - The `WebEventHandler` doc example in `src/render.rs` uses `DomBackend`; the docs of `src/backend/mod.rs` describe the one backend.
   - Kept as upstream has them, though nothing sets or returns them now: `MouseConfig::offset` / `cell_dimensions` (read where `DomBackend` turns a mouse position into a cell) and `Error::UnableToRetrieveCanvasContext` / `UnableToRetrieveComponent`.
@@ -74,8 +76,8 @@ When updating `ratzilla`, walk every entry below, drop any whose upstream condit
 - **Drop when:** Upstream updates existing child `Text` nodes via `nodeValue` / `CharacterData::set_data` and marks the grid `translate="no"`.
 
 ## 8. Blank every cell a glyph covers, as ratatui's `CellWidth` counts them
-- **Files:** `src/backend/dom.rs` (lines 13–14, 443–469, 898–908), `src/backend/utils.rs` (lines 2–5, 403–408), `src/lib.rs` (line 32)
-- **What:** Replaced the follower check `symbol.len() > 1 && symbol.width() == 2` (unicode-width, one follower) in `DomBackend::draw` with a loop over `1..=covered_followers(cell)`, where the new `covered_followers` is `cell.cell_width() - 1` (ratatui's `CellWidth`: halfwidth katakana sound marks count one more column each, a `ForcedWidth` counts as given). Dropped the then unused `UnicodeWidthStr` import; exported `covered_followers` for native tests.
+- **Files:** `src/backend/dom.rs` (lines 13–14, 443–469, 898–908), `src/backend/utils.rs` (lines 2–5, 403–408), `src/lib.rs` (line 32), `Cargo.toml`
+- **What:** Replaced the follower check `symbol.len() > 1 && symbol.width() == 2` (unicode-width, one follower) in `DomBackend::draw` with a loop over `1..=covered_followers(cell)`, where the new `covered_followers` is `cell.cell_width() - 1` (ratatui's `CellWidth`: halfwidth katakana sound marks count one more column each, a `ForcedWidth` counts as given). Dropped the then unused `UnicodeWidthStr` import and the dependency `unicode-width`; exported `covered_followers` for native tests.
 - **Why:** Ratatui's `Buffer::diff` skips `cell_width() - 1` cells after a glyph, so a follower the grid did not blank kept its old text, while the terminal showed it empty (e.g. `ｶﾞ`: unicode-width 0.2.3 gives the sound mark a column, and `CellWidth` adds one more for it, so ratatui leaves two followers out where the grid blanked one).
 - **Upstream issue:** None tracked.
 - **Drop when:** Upstream blanks the followers of a wide cell by ratatui's `CellWidth` rather than by `UnicodeWidthStr::width() == 2`.

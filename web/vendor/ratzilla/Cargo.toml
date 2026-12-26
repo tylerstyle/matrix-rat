@@ -5,7 +5,6 @@ description = "Build terminal-themed web applications with Ratatui and WebAssemb
 authors = ["Orhun Parmaksız <orhunparmaksiz@gmail.com>"]
 license = "MIT OR Apache-2.0"
 readme = "README.md"
-homepage = "https://github.com/ratatui/ratzilla"
 repository = "https://github.com/ratatui/ratzilla"
 keywords = ["tui", "webassembly", "ratatui"]
 categories = ["wasm"]
@@ -14,7 +13,6 @@ edition = "2021"
 
 [dependencies]
 web-sys = { version = "0.3.81", features = [
-    'console',
     'CssStyleDeclaration',
     'Document',
     'DomRect',
@@ -29,9 +27,7 @@ web-sys = { version = "0.3.81", features = [
     'Window',
 ] }
 ratatui = { version = "0.30.1", default-features = false, features = ["all-widgets", "layout-cache"] }
-console_error_panic_hook = "0.1.7"
 thiserror = "2.0.18"
-unicode-width = "0.2.2"
 
 [dev-dependencies]
 wasm-bindgen-test = "0.3.58"
