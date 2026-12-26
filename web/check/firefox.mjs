@@ -14,7 +14,7 @@ import { execFile, spawn } from "node:child_process";
 import { createCipheriv, createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { extname, join, resolve } from "node:path";
+import { extname, join, resolve, sep } from "node:path";
 import { readFile } from "node:fs/promises";
 import { promisify } from "node:util";
 
@@ -161,7 +161,7 @@ const web = http.createServer(async (ask, answer) => {
   }
   let file = path.startsWith(base) ? join(dist, decodeURIComponent(path.slice(base.length))) : "";
   if (file && existsSync(file) && statSync(file).isDirectory()) file = join(file, "index.html");
-  if (!file || !file.startsWith(dist) || !existsSync(file)) {
+  if (!file.startsWith(dist + sep) || !existsSync(file)) {
     answer.writeHead(404, HEADERS);
     answer.end();
     return;
@@ -399,18 +399,27 @@ function watch() {
   );
 }
 
+// Of an address of the page's server its path, and whether that is a file of the page and not the homeserver's.
+const pathOf = (url) => (url?.startsWith(`${origin}/`) ? new URL(url).pathname : "");
+const ownFile = (url) => pathOf(url) !== "" && !/^\/(_matrix|\.well-known)\//.test(pathOf(url));
+
 const consoleLines = [];
 class Tab {
   constructor(name, page) {
     this.name = name;
     this.page = page;
     this.lines = [];
-    const keep = (level, text) => {
-      const line = { at: Date.now(), part: partNow, tab: name, level, text: String(text).slice(0, 400) };
+    const keep = (level, text, url = "") => {
+      const line = { at: Date.now(), part: partNow, tab: name, level, text: String(text).slice(0, 400), url };
       this.lines.push(line);
       consoleLines.push(line);
     };
-    page.on("console", (said) => keep(said.type(), said.text()));
+    page.on("console", (said) => keep(said.type(), said.text(), said.location()?.url));
+    // Not every browser writes a line about a file that is missing, so the answers are looked at as well.
+    page.on("response", (answer) => {
+      if (answer.status() >= 400 && ownFile(answer.url()))
+        keep("error", `${answer.status()} for ${pathOf(answer.url())}`, answer.url());
+    });
     page.on("pageerror", (error) => keep("exception", error?.message ?? error));
     page.on("crash", () => keep("exception", "the page crashed"));
   }
@@ -563,10 +572,13 @@ async function putAwayOffers(tab, ms = 0) {
     await sleep(150);
   }
 }
+const contexts = new Set();
 async function newContext(more = {}) {
   const context = await (
     await browser()
   ).newContext({ viewport: { width: 1280, height: 720 }, acceptDownloads: true, ...more });
+  contexts.add(context);
+  context.on("close", () => contexts.delete(context));
   await context.addInitScript(watch);
   return context;
 }
@@ -653,7 +665,9 @@ parts.start = async () => {
     ok(
       `${when}: no exception and no error on the console`,
       errors.length === 0,
-      errors.map((line) => line.text).join(" | "),
+      errors
+        .map((line) => `${line.text} ${line.text.includes(pathOf(line.url)) ? "" : pathOf(line.url)}`.trim())
+        .join(" | "),
     );
     tab.lines.length = 0;
   };
@@ -927,7 +941,7 @@ parts.box = async () => {
   ok("arrows, Home, End, Backspace and Delete work in it", await ann.tab.wait(inBox("uppelower"), 5000));
   await ann.tab.press("End", "Control+w");
   ok(
-    "Ctrl-W reaches the box from this driver (a real keyboard's closes the tab: part `keys`)",
+    "Ctrl-W reaches the box from this driver (a real keyboard's closes the tab)",
     await ann.tab.wait((t) => !boxOf(t).includes("uppelower"), 3000),
   );
   await ann.tab.press("Control+c");
@@ -974,9 +988,14 @@ parts.box = async () => {
       ["äöüß ÄÖÜ €", "  second, with"].every((part) => boxOf(pasted).includes(part)) &&
       squeeze(boxOf(pasted)).includes("日本語"),
   );
+  await sleep(1000);
+  const early = [];
+  for (const { tab } of [ann, bob])
+    if (chatOf(await tab.text()).includes("erste Zeile")) early.push(tab.name);
+  ok("they are not sent before Enter", early.length === 0, early.join(", "));
   await ann.tab.press("Enter");
   ok(
-    "they are not sent before Enter, and all with it",
+    "and all of them with it",
     await bob.tab.wait((t) => {
       const rows = chatOf(t).split("\n");
       const at = rows.findLastIndex((row) => row.includes("erste Zeile"));
@@ -1019,32 +1038,46 @@ async function realKeyboard(profile, layout) {
     screen.once("exit", () => fail(new Error("no virtual screen")));
     setTimeout(() => fail(new Error("the virtual screen does not start")), 20000).unref();
   });
-  const env = { ...process.env, DISPLAY: `:${number}`, GDK_BACKEND: "x11", MOZ_ENABLE_WAYLAND: "0" };
+  const onScreen = { DISPLAY: `:${number}`, GDK_BACKEND: "x11", MOZ_ENABLE_WAYLAND: "0" };
+  const env = { ...process.env, ...onScreen };
   const xdo = async (...words) => (await command("xdotool", words, { env, timeout: 20000 })).stdout.trim();
-  const context = await playwright[kind].launchPersistentContext(profile, {
-    ...launchOptions(),
-    headless: false,
-    env,
-    viewport: null,
-  });
-  await context.addInitScript(watch);
-  await context.addInitScript(() => {
-    window.__keys = [];
-    addEventListener(
-      "keydown",
-      (e) => {
-        const said = { key: e.key, composing: e.isComposing, taken: null };
-        window.__keys.push(said);
-        setTimeout(() => (said.taken = e.defaultPrevented), 0);
-      },
-      true,
-    );
-  });
-  const keyboard = (words) => command("setxkbmap", words.split(" "), { env });
-  await keyboard(layout);
+  // (No option of the layout before stays.)
+  const keyboard = (words) => command("setxkbmap", ["-option", "", ...words.split(" ")], { env });
+  let context = null;
+  const stop = async () => {
+    await context?.close().catch(() => {});
+    screen.kill();
+    helpers.delete(screen);
+  };
+  try {
+    const options = launchOptions();
+    context = await playwright[kind].launchPersistentContext(profile, {
+      ...options,
+      headless: false,
+      env: { ...options.env, ...onScreen },
+      viewport: null,
+    });
+    await context.addInitScript(watch);
+    await context.addInitScript(() => {
+      window.__keys = [];
+      addEventListener(
+        "keydown",
+        (e) => {
+          const said = { key: e.key, composing: e.isComposing, taken: null };
+          window.__keys.push(said);
+          setTimeout(() => (said.taken = e.defaultPrevented), 0);
+        },
+        true,
+      );
+    });
+    await keyboard(layout);
+  } catch (error) {
+    await stop();
+    throw error;
+  }
   // Keys by their X names, one after the other: "dead_acute e".
   const keys = (names, delay = 40) => xdo("key", "--delay", String(delay), ...names.split(" "));
-  const type = (text, delay = 40) => xdo("type", "--delay", String(delay), text);
+  const type = (text, delay = 40) => xdo("type", "--delay", String(delay), "--", text);
   // The app's newest window gets the keys.
   const toWindow = async () => {
     const found = await xdo("search", "--onlyvisible", "--name", "matrix-rat");
@@ -1081,10 +1114,7 @@ async function realKeyboard(profile, layout) {
     click,
     intoBox,
     picture,
-    stop: async () => {
-      await context.close().catch(() => {});
-      screen.kill();
-    },
+    stop,
   };
 }
 
@@ -1098,9 +1128,7 @@ parts.keys = async () => {
   const { context, xdo } = real;
   try {
     const tab = new Tab("keys", context.pages()[0] ?? (await context.newPage()));
-    tab.page.on("filechooser", () => {
-      tab.chooser = true;
-    }); // The window for a file, which the driver keeps away.
+    tab.page.on("filechooser", () => {}); // Heard, so that the driver keeps the window for a file away.
     await tab.page.goto(pageUrl, { waitUntil: "commit" });
     if (!(await logIn(tab, one)) || !(await openRoom(tab, name))) throw new Error("no login or no room");
     await real.toWindow();
@@ -1129,7 +1157,8 @@ parts.keys = async () => {
           .join(", "),
       };
     };
-    // Every documented key, what it is to show, and the keys that put things back.
+    // Every documented key, what it is to show (on the grid, or a test in the page), and the keys that put
+    // things back. Not among them: Ctrl-N and Ctrl-W, which a browser keeps for itself.
     const shows = (words) => (t) => words.test(t);
     const head = (words) => (t) => words.test(t.split("\n")[0]);
     const KEYS = [
@@ -1148,7 +1177,7 @@ parts.keys = async () => {
       ["alt+Right", null],
       ["alt+Up", null],
       ["alt+Down", null],
-      ["alt+e", null, "Escape"],
+      ["alt+e", "!document.getElementById('emoji-overlay').hidden", "Escape"],
       ["alt+s", null],
       ["alt+o", shows(/● Unread/), "alt+o"],
       ["alt+d", shows(/● People/), "alt+d"],
@@ -1166,7 +1195,11 @@ parts.keys = async () => {
     ];
     for (const [key, test, back] of KEYS) {
       const r = await press(key);
-      const shown = !test || !!(await tab.wait(test, 3000, `what ${key} shows`));
+      const shown =
+        !test ||
+        !!(typeof test === "string"
+          ? await until(() => tab.eval(test), 3000)
+          : await tab.wait(test, 3000, `what ${key} shows`));
       ok(
         `${key} comes to the app${test ? " and does its work" : ""}`,
         r.reached && r.taken && !r.browser && shown,
@@ -1175,7 +1208,8 @@ parts.keys = async () => {
           : `reached ${r.reached}, taken ${r.taken}, shown ${shown} ${r.browser}`,
       );
       if (!shown) await tab.dump(key);
-      if (back) await press(back);
+      // (A key that did not switch something on would do so the second time.)
+      if (back && (shown || back === "Escape")) await press(back);
       if (r.browser) {
         // Back into the page, whatever the browser opened.
         for (const page of context.pages()) if (page !== tab.page) await page.close().catch(() => {});
@@ -1400,15 +1434,16 @@ parts.mouse = async () => {
     }
   });
   ok("and forward to the newest", down.now?.[1] === 80, JSON.stringify(down));
-  const listed = (await tab.text())
-    .split("\n")
-    .map((row) => row.slice(0, 24))
-    .join("\n");
+  // Back again, but over the room list: the way in which the messages could move from here.
   const place = await tab.find("Rooms", { to: 24, row: 3 });
   await tab.page.mouse.move(place.x, place.y + 60);
-  await tab.page.mouse.wheel(0, 120);
-  await sleep(300);
-  ok("over the room list it leaves the messages alone", lineSeen(await tab.text())?.[1] === 80 && !!listed);
+  for (let i = 0; i < 6; i++) {
+    await tab.page.mouse.wheel(0, -240);
+    await sleep(30);
+  }
+  await sleep(500);
+  const still = lineSeen(await tab.text());
+  ok("over the room list it leaves the messages alone", still?.[1] === 80, JSON.stringify(still));
 
   // The divider between the list and the chat.
   const edge = await tab.find("╮╭", { row: 0 });
@@ -1772,7 +1807,7 @@ parts.pictures = async () => {
 
   // The viewer.
   const shown = (await pictures(bob.tab)).filter((p) => !p.viewer).at(-1);
-  if (shown) {
+  if (ok("the newest picture still stands in the chat", shown)) {
     await bob.tab.page.mouse.click(shown.x + shown.w / 2, shown.y + shown.h / 2);
     const large = await until(async () => (await pictures(bob.tab)).find((p) => p.viewer && right(p)), 15000);
     ok("a click on it opens the viewer, larger", large && large.w > shown.w * 1.5, JSON.stringify(large));
@@ -2037,7 +2072,7 @@ parts.media = async () => {
     const at = await until(
       () =>
         tab.eval(
-          "__sound.el && !__sound.el.paused && __sound.el.currentTime > 0.5 && { at: __sound.el.currentTime, length: __sound.el.duration }",
+          `__sound.plays > ${before.plays} && __sound.el && !__sound.el.paused && __sound.el.currentTime > 0.5 && { at: __sound.el.currentTime, length: __sound.el.duration }`,
         ),
       10000,
     );
@@ -2088,13 +2123,17 @@ parts.record = async () => {
   ok("Alt-M records", runs);
   await tab.shot("recording");
   await sleep(1500);
+  ok("and it goes on until it is ended", /● 0:0\d/.test(boxOf(await tab.text())));
   await tab.press("Alt+m");
+  const ended = await tab.wait(
+    (t) => /Voice message · 0:0\d/.test(boxOf(t)) && !/● 0:0\d/.test(boxOf(t)),
+    8000,
+    "the recording to wait in the box",
+  );
+  ok("Alt-M again ends it, and it waits in the message box", ended);
   await sleep(1500);
   await tab.shot("recorded");
-  ok(
-    "Alt-M again ends it, and nothing is sent by itself",
-    !(await history(one, where)).some((e) => e.type === "m.room.message"),
-  );
+  ok("nothing is sent by itself", !(await history(one, where)).some((e) => e.type === "m.room.message"));
   await tab.press("Enter");
   const event = await until(
     async () => (await history(one, where)).find((e) => e.content?.msgtype === "m.audio"),
@@ -2301,7 +2340,6 @@ parts.tabs = async () => {
       JSON.stringify((await runs.overlay()).text.slice(0, 100)),
     );
   }
-  await context.close();
 };
 
 // 12. Without a network, and with a server that is away: in each of the ways one can be.
@@ -2360,44 +2398,52 @@ async function awayFrom(called) {
 }
 parts.offline = async () => {
   const { ann, tab, context, name, plain, away, back, goesOn } = await awayFrom("Away");
-  await away("no network", 45000, () => network(context, false), 10);
-  await toBox(tab);
-  await tab.type("written without a network");
-  await tab.press("Enter");
-  await sleep(1500);
-  ok(
-    "a message written without a network stands in the chat",
-    chatOf(await tab.text()).includes("written without a network"),
-  );
-  await tab.shot("no-network");
-  // The page loaded again without a network: from what the browser kept.
-  await tab.page
-    .reload({ waitUntil: "commit", timeout: 15000 })
-    .catch((e) => info(`reload: ${e.message.split("\n")[0]}`));
-  const kept = await tab.wait(
-    (t) => chatOf(t).includes("created the room") || chatOf(t).includes("written"),
-    30000,
-    "the kept room",
-  );
-  ok(
-    "loaded again without a network, the app opens and shows the room",
-    kept && kept.split("\n")[0].includes(name),
-    kept ? word(kept) : "",
-  );
-  await tab.shot("no-network-reload");
-  if (await back("no network", () => network(context, true), "written while no network")) {
-    const once = await until(async () => {
-      const all = (await history(ann.one, plain)).filter(
+  try {
+    await away("no network", 45000, () => network(context, false), 10);
+    await toBox(tab);
+    await tab.type("written without a network");
+    await tab.press("Enter");
+    await sleep(1500);
+    ok(
+      "a message written without a network stands in the chat",
+      chatOf(await tab.text()).includes("written without a network"),
+    );
+    await tab.shot("no-network");
+    // The page loaded again without a network: from what the browser kept. (The page that was there shows
+    // the same, so it has to be another one.)
+    await tab.eval("window.__beforeReload = true");
+    const loaded = await tab.page.reload({ waitUntil: "commit", timeout: 15000 }).then(
+      () => "yes",
+      (e) => e.message.split("\n")[0],
+    );
+    const kept = await tab.wait(
+      (t) => chatOf(t).includes("created the room") || chatOf(t).includes("written"),
+      30000,
+      "the kept room",
+    );
+    const other = await tab.eval("window.__beforeReload === undefined").catch(() => false);
+    ok(
+      "loaded again without a network, the app opens and shows the room",
+      loaded === "yes" && other && kept && kept.split("\n")[0].includes(name),
+      `loaded: ${loaded}, another page: ${other}, ${kept ? word(kept) : "no room"}`,
+    );
+    await tab.shot("no-network-reload");
+    if (await back("no network", () => network(context, true), "written while no network")) {
+      const once = await until(async () => {
+        const all = (await history(ann.one, plain)).filter(
+          (e) => e.content?.body === "written without a network",
+        );
+        return all.length ? all.length : null;
+      }, 30000);
+      await sleep(3000);
+      const many = (await history(ann.one, plain)).filter(
         (e) => e.content?.body === "written without a network",
-      );
-      return all.length ? all.length : null;
-    }, 30000);
-    await sleep(3000);
-    const many = (await history(ann.one, plain)).filter(
-      (e) => e.content?.body === "written without a network",
-    ).length;
-    ok("the message written without one is sent, once", once && many === 1, `${many} times on the server`);
-    if (many !== 1) await tab.dump("after the network came back");
+      ).length;
+      ok("the message written without one is sent, once", once && many === 1, `${many} times on the server`);
+      if (many !== 1) await tab.dump("after the network came back");
+    }
+  } finally {
+    await network(context, true);
   }
   await away("the server is gone", 45000, () => serverIs("gone"), 15);
   await back("the server is gone", () => serverIs("well"), "written while the server is gone");
@@ -2533,25 +2579,29 @@ parts.drafts = async () => {
   // Typed while the server makes a new chat.
   const had = need("the rooms", await api("GET", "client/v3/joined_rooms", one.token)).joined_rooms;
   site.slow = { path: /\/createRoom$/, ms: 4000, seen: 0 };
-  await tab.press("Control+p");
-  await tab.type("Start a direct chat");
-  await tab.wait("Start a direct chat", 5000);
-  await sleep(300);
-  await tab.press("Enter");
-  ok("the window for a new chat opens", await tab.wait("User ID", 8000));
-  await tab.type(bob.one.id);
-  await tab.press("Enter");
-  const asked = await until(() => site.slow.seen > 0, 10000);
-  await tab.type("typed while the chat is made");
-  await sleep(700);
-  await tab.shot("chat-in-the-making");
-  info(`meanwhile the screen shows it: ${(await tab.text()).includes("typed while the chat is made")}`);
-  const opened = await tab.wait(
-    (t) => !t.includes("Start a direct chat") && boxOf(t).includes("typed while the chat is made"),
-    30000,
-    "the new chat with the text",
-  );
-  site.slow = null;
+  let asked, opened;
+  try {
+    await tab.press("Control+p");
+    await tab.type("Start a direct chat");
+    await tab.wait("Start a direct chat", 5000);
+    await sleep(300);
+    await tab.press("Enter");
+    ok("the window for a new chat opens", await tab.wait("User ID", 8000));
+    await tab.type(bob.one.id);
+    await tab.press("Enter");
+    asked = await until(() => site.slow.seen > 0, 10000);
+    await tab.type("typed while the chat is made");
+    await sleep(700);
+    await tab.shot("chat-in-the-making");
+    info(`meanwhile the screen shows it: ${(await tab.text()).includes("typed while the chat is made")}`);
+    opened = await tab.wait(
+      (t) => !t.includes("Start a direct chat") && boxOf(t).includes("typed while the chat is made"),
+      30000,
+      "the new chat with the text",
+    );
+  } finally {
+    site.slow = null;
+  }
   ok(
     "what is typed while a new chat is made stands in that chat's message box",
     asked && opened,
@@ -2578,7 +2628,6 @@ parts.drafts = async () => {
     await tab.dump("after Enter");
     info(JSON.stringify((await history(one, made)).map((e) => e.type)));
   }
-  await context.close();
 };
 
 // 14. The end of a login: logged out by the user, ended by the server, and in again.
@@ -2789,7 +2838,6 @@ parts.logout = async () => {
       last.dbs === last.ofRunning + last.aside[0].dbs,
     short(last),
   );
-  await context.close();
 };
 
 // 15. Two browsers of one account check each other with emoji.
@@ -2946,9 +2994,12 @@ parts.together = async () => {
     if (!pass) throw new Error(`not reached: ${what}`);
     return pass;
   };
-  const pairs = await Promise.all(
+  // (All of them come to an end, so that none goes on beside the next part when another one fails.)
+  const begun = await Promise.allSettled(
     ["together1", "together2", "together3"].map((name) => comparing(name, must)),
   );
+  for (const one of begun) if (one.status === "rejected") throw one.reason;
+  const pairs = begun.map((one) => one.value);
   await sleep(1500);
   for (const pair of pairs) {
     pair.by = `Bearer ${(await kept(pair.second)).token}`;
@@ -3013,11 +3064,29 @@ parts.together = async () => {
 
 // --- The run ---
 
-// What a browser writes about answers that are as they should be (a 404 for what an account has not yet).
+// What a browser writes about answers that are as they should be.
 function knownError(line) {
+  if (line.level !== "error") return false;
   // The question whether the account's server offers push: no web server stands behind the test server's name.
-  if (/https:\/\/localhost\/\.well-known\/matrix\/client/.test(line.text)) return true;
-  return line.level === "error" && /status of 40[14]\b|Failed to load resource/.test(line.text);
+  // (Firefox names the address in the text, Chromium beside it.)
+  const push = "https://localhost/.well-known/matrix/client";
+  if (line.url === push || line.text.includes(push)) return true;
+  // The homeserver's word for what an account has not (yet).
+  return /status of 40[14]\b/.test(line.text) && pathOf(line.url) !== "" && !ownFile(line.url);
+}
+// What a part may leave behind, however it ended: an answer held back, a browser without a network, and
+// contexts that are no seat's. A part need not close its own.
+async function tidy() {
+  site.server = site.all = "well";
+  site.slow = null;
+  const stay = new Set([...seats.values()].map((one) => one.context));
+  await Promise.all(
+    [...contexts].map((context) =>
+      stay.has(context)
+        ? context.setOffline(false).catch(() => {})
+        : Promise.race([context.close().catch(() => {}), sleep(30000)]),
+    ),
+  );
 }
 await new Promise((up, down) => {
   web.once("error", down);
@@ -3037,7 +3106,6 @@ if (unknown.length) {
 for (const name of asked.length ? asked : Object.keys(parts)) {
   partNow = name;
   const from = Date.now();
-  site.server = site.all = "well";
   try {
     await parts[name]();
   } catch (error) {
@@ -3050,11 +3118,12 @@ for (const name of asked.length ? asked : Object.keys(parts)) {
         .join(" "),
     );
     for (const { tab } of seats.values()) await tab.dump("as the part broke off").catch(() => {});
+  } finally {
+    await tidy();
   }
   info(`took ${((Date.now() - from) / 1000).toFixed(0)} s`);
 }
 partNow = "console";
-site.server = site.all = "well";
 const loud = consoleLines.filter((line) => line.level === "exception" || /panic/i.test(line.text));
 ok(
   "no exception and no panic in any page",
