@@ -198,6 +198,12 @@ no analytics, and nothing loaded from another origin. It needs Safari 16.4 (iOS 
   (with `1×`–`2×` speed and lock-screen privacy), opt-in voice recording, inline video
   playback, and streaming encrypted uploads up to **100 MiB** (large files and multi-file
   batches past 20 MB are read and encrypted in slices one at a time so normal messages never wait).
+- **Accents and input methods on a computer:** Dead keys (`´`, then `e`), the Compose key, input
+  methods (Japanese, Chinese, Korean and others) and the system's emoji window type wherever
+  you type; for a password dead keys and the Compose key do, and input methods stay off, as in
+  any password field. On a Mac, Option with `E`, `U`, `I`, `N` or `` ` `` begins an accent in the message
+  box and in other text fields; in the room list `Option-N`, `-U`, `-E` and `-I` stay shortcuts
+  until you type into its filter, and a key you set yourself in `[keys]` always comes first.
 - **Phones:** Native soft keyboard, square `➤` Send button, touch key bar (`☰ · Esc Tab Ctrl Alt · ↵ ← ↑ ↓ → · Paste`), swipe inertia, pinch-to-resize text, and pinch-zoom plus horizontal swipe (at `1×` zoom) in the picture viewer.
 - **Notifications & Web Push:** Open-tab notifications and app icon badges via **Settings →
   Notifications → Allow**, plus opt-in **Settings → Notifications when closed** (Web Push,
