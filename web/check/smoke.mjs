@@ -23547,7 +23547,7 @@ if (sessionUrl && part("session-end")) {
       document.getElementById("term").dispatchEvent(
         new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt }));
     })()`);
-    const waits = await tabA.waitText("end-note.txt", 8000);
+    const fileWaits = await tabA.waitText("end-note.txt", 8000);
     tabB = await Page.open("end-b", sessionUrl, 1280, 800, "dark", tabA.browserContextId);
     const choice = await tabB.waitOverlay((o) => o.shown && o.button === "Use here", "Use here");
     if (choice?.button === "Use here") await tabB.clickOverlayButton();
@@ -23562,9 +23562,9 @@ if (sessionUrl && part("session-end")) {
       roomAgain && typed && running && !!stopped?.shown && afterStop.term === 0 && !afterStop.marker && afterStop.draft,
       JSON.stringify({ roomAgain, typed, running, stopped: !!stopped?.shown, ...afterStop }));
     ok("session-end: a tab that stopped for another names the file its Reload loses",
-      waits && stopped?.text === "matrix-rat was opened in another tab or window; this page stopped. Reload to use it here. " +
+      fileWaits && stopped?.text === "matrix-rat was opened in another tab or window; this page stopped. Reload to use it here. " +
         "Files or a recording that were not sent have to be added again.",
-      JSON.stringify({ waits, text: stopped?.text }));
+      JSON.stringify({ fileWaits, text: stopped?.text }));
     await tabA.screenshot("end-stopped.png");
 
     // 9d. The logout in the other tab. (A third tab waits at "Use here" meanwhile: for 9f.)
