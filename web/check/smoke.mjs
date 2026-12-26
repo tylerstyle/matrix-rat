@@ -1120,6 +1120,85 @@ async function afterStart(page, account, wait = 20000) {
   const everyStart = offersSeen.get(account) === OFFERS[1];
   return (await putAwayOffers(page, everyStart ? wait : 0)).free;
 }
+// --- The syncs of a page ---
+// A page has several at once: the room list's and the encryption's wait for news beside each
+// other, up to 30 s, and the app asks for the bridges of its rooms on a connection of its own,
+// which is answered at once. reqwest aborts the signal of every request it is done with, also
+// of one that was answered. So the request that started last says nothing about the others, and
+// this follows each until its answer has come whole, it failed, or the app let go of it.
+// To be put into the page before it loads.
+const WATCH_SYNCS = `(() => {
+  const realFetch = window.fetch;
+  const all = [];
+  window.__syncs = {
+    all,
+    running: () => all.filter((sync) => sync.to === null).length,
+    // For a check that failed: each one's connection, from when to when, and how it ended.
+    said: () => all.slice(-15).map((sync) => sync.by + " " + Math.round(sync.from) + "-" +
+      (sync.to === null ? "" : Math.round(sync.to) + " " + sync.how)),
+  };
+  window.fetch = function (input, init) {
+    const url = new URL(input instanceof Request ? input.url : input, location.href);
+    if (!url.pathname.endsWith("/sync")) return realFetch.apply(this, arguments);
+    const sync = { by: "?", from: performance.now(), to: null, how: "", status: 0 };
+    all.push(sync);
+    const ended = (how) => {
+      if (sync.to !== null) return;
+      sync.to = performance.now();
+      sync.how = sync.status ? String(sync.status) : how;
+    };
+    // The connection's name is the app's own word; nothing else of the body is kept.
+    const body = input instanceof Request ? input.clone().json() : new Response(init?.body).json();
+    body.then(({ conn_id: name }) => { if (/^[a-z-]{1,16}$/.test(name)) sync.by = name; }).catch(() => {});
+    const signal = init?.signal ?? (input instanceof Request ? input.signal : null);
+    if (signal?.aborted) ended("let go of");
+    signal?.addEventListener("abort", () => ended("let go of"), { once: true });
+    const asked = realFetch.apply(this, arguments);
+    asked.then((answer) => {
+      sync.status = answer.status;
+      return answer.clone().arrayBuffer();
+    }).then(() => ended("answered"), () => ended("failed"));
+    return asked;
+  };
+})()`;
+// Does `act` (the text of an expression) in `page`, which has WATCH_SYNCS, while a sync runs, and
+// says what became of the page's syncs and Web Locks: once the locks are free none may run any
+// more (`left`), and none may start (`started`, `later`).
+const stopWhileSyncing = (page, act) => page.eval(`(async () => {
+  const syncs = window.__syncs;
+  const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+  const held = async () => {
+    const names = (await navigator.locks.query()).held.map((lock) => lock.name);
+    return ["mr.page", "mr.worker"].filter((name) => names.includes(name)).length;
+  };
+  const hadLocks = await held() === 2;
+  const began = performance.now();
+  while (syncs.running() === 0 && performance.now() - began < 8000) await wait(10);
+  const running = syncs.running();
+  const acted = performance.now();
+  const did = ${act};
+  let [left, started, freeAfter] = [-1, -1, -1];
+  while (freeAfter < 0 && performance.now() - acted < 5000) {
+    if (await held() === 0) {
+      left = syncs.running();
+      started = syncs.all.length;
+      freeAfter = Math.round(performance.now() - acted);
+    } else await wait(10);
+  }
+  await wait(600);
+  return {
+    did, hadLocks, running, freeAfter, left, started, later: syncs.all.length,
+    acted: Math.round(acted), said: syncs.said(),
+    overlayShown: !document.getElementById("overlay")?.hidden,
+    note: localStorage.getItem("mr.crash_note") || "",
+  };
+})()`);
+// Whether all of it was right, and what a check says of it: the times only when it was not.
+const stoppedItsSyncs = (it) => it.hadLocks && it.running > 0 && it.freeAfter >= 0 && it.left === 0 && it.later === it.started;
+const syncWords = (it) => ({
+  hadLocks: it.hadLocks, running: it.running, freeAfter: it.freeAfter, left: it.left, syncs: `${it.started}->${it.later}`,
+  ...(stoppedItsSyncs(it) ? {} : { acted: it.acted, said: it.said }),
+});
 // What "I've saved it" of a new recovery key leads to: the state of the key backup, or
 // first an offer, where the server has a place for a device that catches messages while
 // the account is logged out everywhere (MSC3814: Tuwunel has it, Continuwuity 26.11 has
@@ -22833,32 +22912,7 @@ if (only?.has("crash-note-panic")) {
     let panicTab2 = null;
     let panicToken = "";
     try {
-      await panicLive.cmd("Page.addScriptToEvaluateOnNewDocument", {
-        source: `(() => {
-          const origFetch = window.fetch;
-          const st = window.__panicSync = {
-            count: 0,
-            activeSignal: null,
-            abortAt: -1,
-          };
-          window.fetch = function(input, init) {
-            const url = typeof input === "string" ? input : (input && input.url) || "";
-            if (url.includes("/sync")) {
-              st.count += 1;
-              const sig = (init && init.signal) || (input && input.signal) || null;
-              if (sig) {
-                st.activeSignal = sig;
-                st.abortAt = -1;
-                const watchSig = sig;
-                watchSig.addEventListener("abort", () => {
-                  if (st.activeSignal === watchSig) st.abortAt = performance.now();
-                }, { once: true });
-              }
-            }
-            return origFetch.apply(this, arguments);
-          };
-        })()`,
-      });
+      await panicLive.cmd("Page.addScriptToEvaluateOnNewDocument", { source: WATCH_SYNCS });
       await panicLive.navigate(liveUrl);
       await panicLive.waitText("Log in to Matrix", 60000);
       secret("bobpass");
@@ -22877,17 +22931,7 @@ if (only?.has("crash-note-panic")) {
         secrets.push(rec.user, rec.device);
         panicToken = rec.tokens?.access ?? "";
       }
-      // Wait for an active `/sync` long-poll to be in flight.
-      let hasActiveSync = false;
-      for (let i = 0; i < 80 && !hasActiveSync; i++) {
-        hasActiveSync = await panicLive.eval(
-          "!!window.__panicSync?.activeSignal && !window.__panicSync.activeSignal.aborted",
-        );
-        if (!hasActiveSync) await sleep(100);
-      }
-      const panicRes = await panicLive.eval(`(async () => {
-        const st = window.__panicSync;
-        const locksBefore = (await navigator.locks.query()).held.map((l) => l.name);
+      const panicRes = await stopWhileSyncing(panicLive, `(() => {
         const hasHook = typeof window.wasmBindings?.test_crash_hook_panic === "function";
         const btn = document.createElement("button");
         btn.hidden = true;
@@ -22905,55 +22949,15 @@ if (only?.has("crash-note-panic")) {
         });
         btn.click();
         btn.remove();
-        let locksFreeAt = -1;
-        let abortedAtFree = false;
-        let syncsAtFree = -1;
-        const t0 = performance.now();
-        while (performance.now() - t0 < 5000) {
-          const held = (await navigator.locks.query()).held.map((l) => l.name);
-          if (!held.includes("mr.page") && !held.includes("mr.worker")) {
-            locksFreeAt = performance.now();
-            abortedAtFree = !!st.activeSignal && st.activeSignal.aborted;
-            syncsAtFree = st.count;
-            break;
-          }
-          await new Promise((r) => setTimeout(r, 10));
-        }
-        await new Promise((r) => setTimeout(r, 600));
-        return {
-          hasHook,
-          trapped,
-          trapKind,
-          hadLocksBefore: locksBefore.includes("mr.page") && locksBefore.includes("mr.worker"),
-          locksFree: locksFreeAt >= 0,
-          abortedBeforeOrAtFree: abortedAtFree && st.abortAt > 0 && st.abortAt <= locksFreeAt + 15,
-          abortedAtFree,
-          syncsAtFree,
-          syncsAfter: st.count,
-          overlayShown: !document.getElementById("overlay")?.hidden,
-          note: localStorage.getItem("mr.crash_note") || "",
-        };
+        return { hasHook, trapped, trapKind };
       })()`);
       panicTab2 = await Page.open("crash-note-panic-live-tab2", liveUrl, 1280, 800, "dark", panicLive.browserContextId);
       const tab2Synced = await panicTab2.waitFor((t) => isSyncedScreen(t), "tab 2 takes over after logged-in panic", 60000);
-      ok("crash-note-panic: real UI-handler panic in logged-in tab aborts active /sync before releasing mr.worker and lets tab 2 take over",
-        synced && hasActiveSync && panicRes.hasHook && panicRes.trapped && panicRes.hadLocksBefore &&
-        panicRes.locksFree && panicRes.abortedBeforeOrAtFree &&
-        panicRes.syncsAfter === panicRes.syncsAtFree &&
+      ok("crash-note-panic: real UI-handler panic in logged-in tab ends every /sync before releasing mr.worker, starts none after, and lets tab 2 take over",
+        synced && stoppedItsSyncs(panicRes) && panicRes.did.hasHook && panicRes.did.trapped &&
         panicRes.overlayShown && panicRes.note.includes("where: web/src/start.rs:") &&
         tab2Synced,
-        JSON.stringify({
-          synced,
-          hasActiveSync,
-          hasHook: panicRes.hasHook,
-          trapped: panicRes.trapped,
-          trapKind: panicRes.trapKind,
-          locksFree: panicRes.locksFree,
-          abortedAtFree: panicRes.abortedAtFree,
-          abortedBeforeOrAtFree: panicRes.abortedBeforeOrAtFree,
-          syncs: `${panicRes.syncsAtFree}->${panicRes.syncsAfter}`,
-          tab2Synced,
-        }));
+        JSON.stringify({ synced, ...panicRes.did, ...syncWords(panicRes), tab2Synced }));
     } finally {
       if (panicTab2) await panicTab2.close().catch(() => {});
       if (panicToken) {
@@ -23684,34 +23688,9 @@ if (part("browser-crash-safety")) {
       const resumeLogsBefore = consoleLines.filter((l) => l.includes("page resumed: re-acquired worker lock")).length;
       await blockedTab.cmd("Emulation.setFocusEmulationEnabled", { enabled: false });
       tabB = await Page.open("h4-freeze-b", "", 1280, 800, "dark", blockedTab.browserContextId, false);
-      // Install a fetch `/sync` AbortSignal spy before Tab B loads so the trap check below
-      // observes the live in-flight `/sync` long-poll abort BEFORE `mr.worker` is released.
-      await tabB.cmd("Page.addScriptToEvaluateOnNewDocument", {
-        source: `(() => {
-          const origFetch = window.fetch;
-          const st = window.__h4SyncSpy = {
-            count: 0,
-            activeSignal: null,
-            abortAt: -1,
-          };
-          window.fetch = function(input, init) {
-            const url = typeof input === "string" ? input : (input && input.url) || "";
-            if (url.includes("/sync")) {
-              st.count += 1;
-              const sig = (init && init.signal) || (input && input.signal) || null;
-              if (sig) {
-                st.activeSignal = sig;
-                st.abortAt = -1;
-                const watchSig = sig;
-                watchSig.addEventListener("abort", () => {
-                  if (st.activeSignal === watchSig) st.abortAt = performance.now();
-                }, { once: true });
-              }
-            }
-            return origFetch.apply(this, arguments);
-          };
-        })()`,
-      });
+      // Before Tab B loads, so that the trap check below sees every `/sync` end BEFORE
+      // `mr.worker` is released.
+      await tabB.cmd("Page.addScriptToEvaluateOnNewDocument", { source: WATCH_SYNCS });
       await sleep(200);
       await blockedTab.cmd("Page.setWebLifecycleState", { state: "frozen" });
       await sleep(300);
@@ -23786,45 +23765,14 @@ if (part("browser-crash-safety")) {
         `freeze=${freeze2After - freeze2Before}, resumed=${resumedOk}, stillRunning=${tabBStillRunning}`);
 
       // 3d. Synthetic unhandledrejection in a logged-in tab fences and stops the worker:
-      //     the active `/sync` AbortSignal must abort BEFORE `mr.worker` releases, and
+      //     every running `/sync` must have ended BEFORE `mr.worker` releases, and
       //     even a freshly sent room message must trigger zero further `/sync` requests.
-      let tabBHasActiveSync = false;
-      for (let i = 0; i < 80 && !tabBHasActiveSync; i++) {
-        tabBHasActiveSync = await tabB.eval(
-          "!!window.__h4SyncSpy?.activeSignal && !window.__h4SyncSpy.activeSignal.aborted",
-        );
-        if (!tabBHasActiveSync) await sleep(100);
-      }
-      const m1Res = await tabB.eval(`(async () => {
-        const st = window.__h4SyncSpy;
-        const locksBefore = (await navigator.locks.query()).held.map((l) => l.name);
+      const m1Res = await stopWhileSyncing(tabB, `(() => {
         window.dispatchEvent(new PromiseRejectionEvent("unhandledrejection", {
           promise: Promise.resolve(),
           reason: new Error("CANARY_H4_REJ"),
         }));
-        let locksFreeAt = -1;
-        let abortedAtFree = false;
-        let syncsAtFree = -1;
-        const t0 = performance.now();
-        while (performance.now() - t0 < 5000) {
-          const held = (await navigator.locks.query()).held.map((l) => l.name);
-          if (!held.includes("mr.page") && !held.includes("mr.worker")) {
-            locksFreeAt = performance.now();
-            abortedAtFree = !!st.activeSignal && st.activeSignal.aborted;
-            syncsAtFree = st.count;
-            break;
-          }
-          await new Promise((r) => setTimeout(r, 10));
-        }
-        return {
-          hadLocksBefore: locksBefore.includes("mr.page") && locksBefore.includes("mr.worker"),
-          locksFree: locksFreeAt >= 0,
-          abortedAtFree,
-          abortedBeforeOrAtFree: abortedAtFree && st.abortAt > 0 && st.abortAt <= locksFreeAt + 15,
-          syncsAtFree,
-          overlayShown: !document.getElementById('overlay')?.hidden,
-          note: localStorage.getItem('mr.crash_note') || '',
-        };
+        return true;
       })()`);
       // Send a live room message right after locks free: any still-running worker would
       // wake its long-poll and issue a follow-up `/sync` immediately.
@@ -23840,22 +23788,13 @@ if (part("browser-crash-safety")) {
         ).catch(() => {});
       }
       await sleep(1000);
-      const syncsAfterTrap = await tabB.eval("window.__h4SyncSpy?.count ?? -1");
-      ok("browser-crash-safety: unhandledrejection in logged-in tab aborts active /sync before releasing mr.worker and issues zero further /sync",
-        tabBHasActiveSync && m1Res.hadLocksBefore && m1Res.locksFree &&
-        m1Res.abortedBeforeOrAtFree && syncsAfterTrap === m1Res.syncsAtFree &&
+      const syncsAfterTrap = await tabB.eval("window.__syncs?.all.length ?? -1");
+      ok("browser-crash-safety: unhandledrejection in logged-in tab ends every /sync before releasing mr.worker and issues zero further /sync",
+        stoppedItsSyncs(m1Res) && syncsAfterTrap === m1Res.started &&
         m1Res.overlayShown &&
         m1Res.note.includes("where: unhandled-rejection\n") &&
         !m1Res.note.includes("CANARY_H4_REJ"),
-        JSON.stringify({
-          tabBHasActiveSync,
-          hadLocksBefore: m1Res.hadLocksBefore,
-          locksFree: m1Res.locksFree,
-          abortedAtFree: m1Res.abortedAtFree,
-          abortedBeforeOrAtFree: m1Res.abortedBeforeOrAtFree,
-          syncs: `${m1Res.syncsAtFree}->${syncsAfterTrap}`,
-          overlayShown: m1Res.overlayShown,
-        }));
+        JSON.stringify({ ...syncWords(m1Res), afterMessage: syncsAfterTrap, overlayShown: m1Res.overlayShown }));
 
       // 3e. Blocked deleteDatabase under an exclusive `mr.idb` lock (an external or older-build
       //     same-origin connection holds `{store}::event_cache` without holding `mr.idb`):
