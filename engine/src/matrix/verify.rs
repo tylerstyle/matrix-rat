@@ -496,11 +496,25 @@ fn is_fresh(sent: MilliSecondsSinceUnixEpoch) -> bool {
     is_fresh_at(MilliSecondsSinceUnixEpoch::now(), sent)
 }
 
+/// Aborts the wrapped task if dropped before it finishes (when a new flow is cancelled or
+/// the session ends while waiting for an earlier withdrawal).
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 struct Running {
     flow: u64,
     answers: UnboundedSender<Answer>,
     finished: Arc<AtomicBool>,
     awaits_keys: Arc<AtomicBool>,
+    /// Set while `not_sent` is still telling the other devices that its failed request was
+    /// withdrawn (bounded by [`HURRY`]). [`Verifier::launch`] hands the task to the next
+    /// flow to wait on instead of aborting the cancel mid-flight.
+    withdrawing: Arc<AtomicBool>,
     task: JoinHandle<()>,
 }
 
@@ -1161,14 +1175,24 @@ impl Verifier {
     /// Runs a verification: an incoming `request`, or a new request to whom `target`
     /// says (for an incoming one it says nothing). Only called when no other one runs.
     fn launch(&mut self, request: Option<VerificationRequest>, target: Target) {
-        if let Some(old) = self.running.take() {
-            // Over already; at most still waiting for its signature to show up.
-            old.task.abort();
-        }
+        let wait_for = if let Some(old) = self.running.take() {
+            if old.withdrawing.load(Ordering::SeqCst) {
+                // `not_sent` is still withdrawing the previous failed request (bounded by
+                // `HURRY`): let the next flow wait for it instead of aborting the cancel.
+                Some(AbortOnDrop(old.task))
+            } else {
+                // Over already; at most still waiting for its signature or keys to show up.
+                old.task.abort();
+                None
+            }
+        } else {
+            None
+        };
         self.next_flow += 1;
         let (answers, answer_rx) = unbounded_channel();
         let finished = Arc::new(AtomicBool::new(false));
         let awaits_keys = Arc::new(AtomicBool::new(false));
+        let withdrawing = Arc::new(AtomicBool::new(false));
         let (peer, own, this_device) = match &target {
             Target::User(user_id) => (sanitize_line(user_id.as_str()), false, false),
             // Until the request is made and the device's name is known.
@@ -1184,6 +1208,8 @@ impl Verifier {
             hurry: self.hurry.clone(),
             finished: finished.clone(),
             awaits_keys: awaits_keys.clone(),
+            withdrawing: withdrawing.clone(),
+            wait_for,
             peer,
             target,
             own,
@@ -1213,6 +1239,7 @@ impl Verifier {
             answers,
             finished,
             awaits_keys,
+            withdrawing,
             task,
         });
     }
@@ -1230,6 +1257,7 @@ impl Verifier {
         let (answers, _answer_rx) = unbounded_channel();
         let finished = Arc::new(AtomicBool::new(false));
         let awaits_keys = Arc::new(AtomicBool::new(false));
+        let withdrawing = Arc::new(AtomicBool::new(false));
         let task = spawn_guarded_flow(
             flow_id,
             "peer".to_owned(),
@@ -1244,6 +1272,7 @@ impl Verifier {
             answers,
             finished,
             awaits_keys,
+            withdrawing,
             task,
         });
         flow_id
@@ -1728,6 +1757,10 @@ struct Flow {
     finished: Arc<AtomicBool>,
     /// While it waits for the signing keys ([`await_signing_keys`]).
     awaits_keys: Arc<AtomicBool>,
+    /// While `not_sent` is still sending the withdrawal of a failed request.
+    withdrawing: Arc<AtomicBool>,
+    /// An earlier flow still withdrawing its failed own-device request.
+    wait_for: Option<AbortOnDrop>,
     peer: String,
     target: Target,
     own: bool,
@@ -1978,6 +2011,21 @@ impl Flow {
                     }
                     Target::User(_) | Target::Device(_) | Target::Own => VerifyStage::Waiting,
                 });
+                if !matches!(self.target, Target::User(_))
+                    && let Some(mut old) = self.wait_for.take()
+                {
+                    let waiting = rt::timeout(HURRY, &mut old.0);
+                    if let Err(reason) = unless_cancelled(&mut answers, waiting).await {
+                        // Keep the first request's withdrawal alive while this flow ends: if
+                        // a third verification starts right after, `launch` hands this task
+                        // on to wait for it instead of aborting the cancel mid-flight.
+                        self.withdrawing.store(true, Ordering::SeqCst);
+                        self.show(VerifyStage::Cancelled { reason });
+                        let _ = rt::timeout(HURRY, &mut old.0).await;
+                        self.withdrawing.store(false, Ordering::SeqCst);
+                        return;
+                    }
+                }
                 match self.request(&client, &mut answers).await {
                     Ok(request) => request,
                     Err(reason) => return self.not_sent(&client, reason).await,
@@ -2176,9 +2224,13 @@ impl Flow {
             _ = &mut telling => true,
             () = std::future::ready(()) => false,
         };
+        if !told {
+            self.withdrawing.store(true, Ordering::SeqCst);
+        }
         self.show(VerifyStage::Cancelled { reason });
         if !told {
             let _ = telling.await;
+            self.withdrawing.store(false, Ordering::SeqCst);
         }
     }
 
@@ -5967,6 +6019,7 @@ pub(super) mod tests {
                 answers,
                 finished,
                 awaits_keys: Arc::default(),
+                withdrawing: Arc::default(),
                 task,
             });
             (verifier, told)

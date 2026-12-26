@@ -90,6 +90,10 @@ struct Home {
     down: bool,
     /// It passes messages between devices on, and its answers are lost on the way.
     loses_answers: bool,
+    /// Answers `m.key.verification.cancel` slowly (`Reply::Late`), delivering it to `from_us`
+    /// only after a short delay (modeling a slow network where a new request could overtake
+    /// the withdrawal of a failed one).
+    cancel_late: bool,
     /// What it answers to the next messages between devices, which get no further.
     refuses: VecDeque<Reply>,
     /// It takes keys, and does not say which ones there are.
@@ -293,6 +297,7 @@ async fn serving(home: &Arc<Mutex<Home>>) -> fake::Server {
     fake::Server::answering(
         json!({}),
         Box::new(move |request| {
+            let delayed_home = home.clone();
             let mut home = home.lock().unwrap();
             let path = request.path.as_str();
             if home.down || (home.keeps_quiet && path.ends_with("/keys/query")) {
@@ -305,6 +310,27 @@ async fn serving(home: &Arc<Mutex<Home>>) -> fake::Server {
             }
             if home.members_late && path.ends_with("/members") {
                 return Some(Reply::Late(home.answer(request)?.to_string()));
+            }
+            if home.cancel_late && path.contains("/sendToDevice/m.key.verification.cancel/") {
+                let body: Value = serde_json::from_str(&request.body).unwrap();
+                let mut events = Vec::new();
+                if let Some(to) = body["messages"][me().as_str()].as_object() {
+                    for (device, content) in to {
+                        if device != OURS && device != THIRD {
+                            events.push(json!({
+                                "type": "m.key.verification.cancel",
+                                "sender": me(),
+                                "content": content,
+                            }));
+                        }
+                    }
+                }
+                drop(home);
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    delayed_home.lock().unwrap().from_us.extend(events);
+                });
+                return Some(Reply::Late("{}".to_owned()));
             }
             if home.loses_answers && path.contains("/sendToDevice/") {
                 home.answer(request);
@@ -2187,6 +2213,190 @@ async fn after_a_request_that_was_not_sent_the_next_one_counts() {
         assert_eq!(pair.ended(), (THIS, "Done".to_owned()), "{arrived}");
         pair.verifier.abandon().await;
     }
+}
+
+/// If a request arrived without its answer and the user asks again while `not_sent` is still
+/// withdrawing the first request over a slow connection, the new flow waits for the cancel
+/// to finish instead of aborting it and letting the other device see two requests at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_request_waits_for_the_cancelled_one_to_be_withdrawn() {
+    let mut pair = Pair::new(OTHER).await;
+    {
+        let mut home = pair.home.lock().unwrap();
+        home.loses_answers = true;
+        home.cancel_late = true;
+    }
+    pair.verifier.handle(VerifyCmd::Request).await;
+    let over = async {
+        while !pair.stage().is_some_and(VerifyStage::is_final) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            pair.take_events();
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), over)
+        .await
+        .expect("first request is never over");
+    assert_eq!(pair.ended(), (THIS, "Cancelled".to_owned()));
+    // Note flow #1's transaction id (it arrived on the server despite the lost 500 answer).
+    let first_flow = pair
+        .home
+        .lock()
+        .unwrap()
+        .from_us
+        .iter()
+        .find(|ev| ev["type"] == "m.key.verification.request")
+        .and_then(|ev| ev["content"]["transaction_id"].as_str())
+        .expect("request #1 arrived at server")
+        .to_owned();
+    pair.home.lock().unwrap().loses_answers = false;
+
+    // Ask again right away while `not_sent` is still sending the cancel for request #1.
+    // The other device receives request #1 first, then cancel #1, then request #2 cleanly.
+    pair.verifier.handle(VerifyCmd::Request).await;
+    pair.until("request #2 arrives uncancelled at other", |pair| {
+        pair.asked()
+            .is_some_and(|r| r.flow_id().as_str() != first_flow)
+    })
+    .await;
+    let request = pair.asked().unwrap();
+    let ready = request
+        .accept_with_methods(vec![VerificationMethod::SasV1])
+        .unwrap();
+    pair.sends_this(ready).await;
+    pair.until("our device begins", |pair| pair.their_sas().is_some())
+        .await;
+    let sas = pair.their_sas().unwrap();
+    pair.sends_this(sas.accept().unwrap()).await;
+    let sas = pair.up_to_the_emoji(sas).await;
+    pair.both_confirm(&sas).await;
+    assert_eq!(pair.ended(), (THIS, "Done".to_owned()));
+
+    // The withdrawal of request #1 must have been sent before request #2 went out.
+    let sent: Vec<String> = pair
+        .server
+        .requests()
+        .into_iter()
+        .filter_map(|r| {
+            let (_, rest) = r.path.split_once("/sendToDevice/")?;
+            Some(rest.split('/').next()?.to_owned())
+        })
+        .collect();
+    let reqs: Vec<usize> = sent
+        .iter()
+        .enumerate()
+        .filter_map(|(i, k)| (k == "m.key.verification.request").then_some(i))
+        .collect();
+    let cancel = sent
+        .iter()
+        .position(|k| k == "m.key.verification.cancel")
+        .expect("cancel of failed request was sent");
+    assert_eq!(reqs.len(), 2, "sent={sent:?}");
+    assert!(
+        reqs[0] < cancel && cancel < reqs[1],
+        "expected request1 < cancel < request2, got {sent:?}"
+    );
+    pair.verifier.abandon().await;
+}
+
+/// Cancelling a second verification while it waits for the first one's withdrawal does not
+/// abort that withdrawal: the first cancel still reaches the server, and a third request
+/// right after waits for it too and succeeds.
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelling_a_waiting_request_still_finishes_the_first_withdrawal() {
+    let mut pair = Pair::new(OTHER).await;
+    {
+        let mut home = pair.home.lock().unwrap();
+        home.loses_answers = true;
+        home.cancel_late = true;
+    }
+    pair.verifier.handle(VerifyCmd::Request).await;
+    let began = std::time::Instant::now();
+    while !pair.stage().is_some_and(VerifyStage::is_final) {
+        assert!(began.elapsed() < Duration::from_secs(20), "flow 1 hung");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        pair.take_events();
+    }
+    assert_eq!(pair.ended(), (THIS, "Cancelled".to_owned()));
+    let first_flow = pair
+        .home
+        .lock()
+        .unwrap()
+        .from_us
+        .iter()
+        .find(|ev| ev["type"] == "m.key.verification.request")
+        .and_then(|ev| ev["content"]["transaction_id"].as_str())
+        .expect("request #1 arrived at server")
+        .to_owned();
+    pair.home.lock().unwrap().loses_answers = false;
+
+    // Flow 2 begins waiting for flow 1's slow cancel, and the user cancels flow 2 immediately.
+    pair.verifier.handle(VerifyCmd::Request).await;
+    let began = std::time::Instant::now();
+    while !pair
+        .stages
+        .last()
+        .is_some_and(|u| u.flow == 2 && u.stage == VerifyStage::Waiting)
+    {
+        assert!(began.elapsed() < Duration::from_secs(20), "flow 2 waiting");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        pair.take_events();
+    }
+    pair.answers(Answer::Cancel).await;
+    let began = std::time::Instant::now();
+    while !pair
+        .stages
+        .last()
+        .is_some_and(|u| u.flow == 2 && matches!(u.stage, VerifyStage::Cancelled { .. }))
+    {
+        assert!(began.elapsed() < Duration::from_secs(20), "flow 2 cancel");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        pair.take_events();
+    }
+
+    // Flow 3 starts right away: it must still wait for flow 1's cancel and succeed.
+    pair.verifier.handle(VerifyCmd::Request).await;
+    pair.until("request #3 arrives uncancelled at other", |pair| {
+        pair.asked()
+            .is_some_and(|r| r.flow_id().as_str() != first_flow)
+    })
+    .await;
+    let request = pair.asked().unwrap();
+    let ready = request
+        .accept_with_methods(vec![VerificationMethod::SasV1])
+        .unwrap();
+    pair.sends_this(ready).await;
+    pair.until("our device begins", |pair| pair.their_sas().is_some())
+        .await;
+    let sas = pair.their_sas().unwrap();
+    pair.sends_this(sas.accept().unwrap()).await;
+    let sas = pair.up_to_the_emoji(sas).await;
+    pair.both_confirm(&sas).await;
+    assert_eq!(pair.ended(), (THIS, "Done".to_owned()));
+
+    let sent: Vec<String> = pair
+        .server
+        .requests()
+        .into_iter()
+        .filter_map(|r| {
+            let (_, rest) = r.path.split_once("/sendToDevice/")?;
+            Some(rest.split('/').next()?.to_owned())
+        })
+        .collect();
+    let reqs: Vec<usize> = sent
+        .iter()
+        .enumerate()
+        .filter_map(|(i, k)| (k == "m.key.verification.request").then_some(i))
+        .collect();
+    let cancel = sent
+        .iter()
+        .position(|k| k == "m.key.verification.cancel")
+        .expect("cancel of failed request #1 was sent");
+    assert_eq!(reqs.len(), 2, "flow 2 should not have sent: sent={sent:?}");
+    assert!(
+        reqs[0] < cancel && cancel < reqs[1],
+        "expected request1 < cancel < request3, got {sent:?}"
+    );
+    pair.verifier.abandon().await;
 }
 
 /// Both devices ask before they hear of each other: that ends both requests, and it was not the
