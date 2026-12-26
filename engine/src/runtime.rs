@@ -1,6 +1,8 @@
 //! The tokio runtime the program runs on: the interactive app's and `matrix-rat serve`'s,
-//! each with its worker and blocking pools bounded. (The tasks and timers of the core
-//! are [`crate::rt`]'s.)
+//! each with its worker and blocking pools bounded; and the signals that end a program
+//! without a screen. (The tasks and timers of the core are [`crate::rt`]'s.)
+
+use tokio::signal::unix::{Signal, SignalKind, signal};
 
 /// Maximum tokio async worker threads for the interactive TUI (the UI loop itself also
 /// runs on the main thread via `block_on`). Capping at 4 avoids spawning one idle worker
@@ -34,6 +36,37 @@ pub fn build_runtime(serve: bool) -> std::io::Result<tokio::runtime::Runtime> {
         .max_blocking_threads(max_blocking)
         .enable_all()
         .build()
+}
+
+/// The signals that end `matrix-rat serve` and the push gateway. A hangup is one of them:
+/// it ends a program without a terminal that does not handle it, without its goodbyes.
+/// (The signal of `matrix-rat --reload-theme`, which goes to every running instance of a
+/// profile and would end a program that does not handle it, is ignored from before the
+/// profile's lock is taken: see `watch::ignore_reload_signal` and `main`.)
+pub(crate) struct StopSignals {
+    terminate: Signal,
+    interrupt: Signal,
+    hangup: Signal,
+}
+
+impl StopSignals {
+    /// Listens for them from now on.
+    pub(crate) fn new() -> std::io::Result<Self> {
+        Ok(Self {
+            terminate: signal(SignalKind::terminate())?,
+            interrupt: signal(SignalKind::interrupt())?,
+            hangup: signal(SignalKind::hangup())?,
+        })
+    }
+
+    /// Waits for one of them.
+    pub(crate) async fn stop(&mut self) {
+        tokio::select! {
+            _ = self.terminate.recv() => {}
+            _ = self.interrupt.recv() => {}
+            _ = self.hangup.recv() => {}
+        }
+    }
 }
 
 #[cfg(test)]

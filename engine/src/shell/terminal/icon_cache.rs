@@ -3,14 +3,13 @@
 //! to an owner-only folder of the app's runtime folder, a few at a time.
 
 use std::collections::VecDeque;
-use std::fs::OpenOptions;
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::notify::{NotifyIcon, cache_filename, encode_icon_png, icon_cache_key};
+use crate::paths::private_files::{create_new, is_own_folder, private_dir};
 
 const DEFAULT_CACHE_LIMIT: usize = 64;
 
@@ -102,10 +101,7 @@ impl IconCache {
             .iter()
             .map(|(_, path, _)| path.clone())
             .collect();
-        let Ok(meta) = std::fs::symlink_metadata(&state.dir) else {
-            return;
-        };
-        if !meta.file_type().is_dir() {
+        if !is_own_folder(&state.dir) {
             return;
         }
         if let Ok(entries) = std::fs::read_dir(&state.dir) {
@@ -143,7 +139,7 @@ impl IconCache {
             }
             state.entries.remove(pos);
         }
-        if let Err(err) = ensure_safe_dir(&state.dir) {
+        if let Err(err) = private_dir(&state.dir) {
             tracing::debug!(why = %crate::logsafe::kind(&err), "notification icon directory unavailable");
             return None;
         }
@@ -163,8 +159,9 @@ impl IconCache {
                 std::process::id(),
                 state.next_tmp
             ));
-            if let Err(err) =
-                write_private_file(&tmp, &png).and_then(|()| std::fs::rename(&tmp, &path))
+            if let Err(err) = create_new(&tmp)
+                .and_then(|mut file| file.write_all(&png))
+                .and_then(|()| std::fs::rename(&tmp, &path))
             {
                 let _ = std::fs::remove_file(&tmp);
                 tracing::debug!(why = %crate::logsafe::kind(&err), "could not write notification icon file");
@@ -181,39 +178,10 @@ impl IconCache {
     }
 }
 
-fn ensure_safe_dir(dir: &Path) -> std::io::Result<()> {
-    match std::fs::symlink_metadata(dir) {
-        Ok(meta) => {
-            if !meta.file_type().is_dir() {
-                return Err(std::io::Error::other("icon cache path is not a directory"));
-            }
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir_all(dir)?;
-            let meta = std::fs::symlink_metadata(dir)?;
-            if !meta.file_type().is_dir() {
-                return Err(std::io::Error::other("icon cache path is not a directory"));
-            }
-        }
-        Err(err) => return Err(err),
-    }
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-    Ok(())
-}
-
-fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)?;
-    file.write_all(bytes)?;
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
     use crate::notify::TILE_SIZE;
     use crate::notify::tests::TempDir;

@@ -68,6 +68,15 @@ pub fn sleep_until(deadline: Instant) -> tokio::time::Sleep {
     tokio::time::sleep_until(deadline.into())
 }
 
+/// Ends at `at` (at once if it has passed), or never without one: the branch of a `select!`
+/// for a deadline that is not always there.
+pub async fn until(at: Option<crate::time::Instant>) {
+    match at {
+        Some(at) => sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
 /// `future`'s output, or `Elapsed` if it is not ready by `deadline`.
 #[cfg(not(target_family = "wasm"))]
 pub fn timeout_at<F: IntoFuture>(
@@ -191,5 +200,33 @@ mod browser {
         }
 
         gloo_timers::future::TimeoutFuture::new(0).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::{sleep, until};
+    use crate::time::Instant;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_ends_at_its_moment_and_never_without_one() {
+        let now = Instant::now();
+        tokio::select! {
+            biased;
+            () = until(None) => panic!("no moment came"),
+            () = until(Some(now + Duration::from_secs(60))) => panic!("a minute is not over"),
+            () = sleep(Duration::from_secs(50)) => {}
+        }
+        // Passed already: at once, before a timer of this length.
+        tokio::select! {
+            () = until(Some(now)) => {}
+            () = sleep(Duration::from_secs(1)) => panic!("the moment had passed"),
+        }
+        tokio::select! {
+            () = until(Some(now + Duration::from_secs(60))) => {}
+            () = sleep(Duration::from_secs(20)) => panic!("the minute was over"),
+        }
     }
 }

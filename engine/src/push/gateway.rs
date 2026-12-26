@@ -48,7 +48,6 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use matrix_sdk::reqwest;
 use tokio::net::TcpListener;
-use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 
@@ -56,6 +55,7 @@ use self::deliver::{Allowlist, Message, Outcome, Subscription};
 use self::vapid::VapidKey;
 use crate::logsafe;
 use crate::push::{NOTIFY_PATH, WELL_KNOWN_KEY};
+use crate::runtime::StopSignals;
 
 pub use self::vapid::{keygen, public_key};
 
@@ -113,22 +113,6 @@ impl Default for Doors {
     }
 }
 
-/// base64url, with or without its padding (browsers write it either way).
-mod b64 {
-    use base64::Engine as _;
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD_INDIFFERENT;
-
-    /// The bytes of `text`, if it is base64url of at most `max` bytes. Longer text is
-    /// not decoded at all.
-    pub fn decode(text: &str, max: usize) -> Option<Vec<u8>> {
-        if text.len() > max.div_ceil(3) * 4 {
-            return None;
-        }
-        let bytes = URL_SAFE_NO_PAD_INDIFFERENT.decode(text).ok()?;
-        (bytes.len() <= max).then_some(bytes)
-    }
-}
-
 /// What `matrix-rat push-gateway run` is given, checked.
 pub struct Config {
     listen: SocketAddr,
@@ -178,7 +162,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         key,
         subject,
     } = config;
-    let mut signals = Signals::new().context("could not listen for signals")?;
+    let mut signals = StopSignals::new().context("could not listen for signals")?;
     let listener = TcpListener::bind(listen)
         .await
         .context("could not listen on the address of --listen")?;
@@ -203,32 +187,6 @@ fn stopped(served: std::io::Result<()>) -> anyhow::Result<()> {
         Err(err) => {
             tracing::error!(why = %logsafe::kind(&err), "push gateway: the server failed");
             Err(anyhow::Error::new(err).context("the push gateway's server failed"))
-        }
-    }
-}
-
-/// The signals that end the gateway (those that end `serve` too: a hangup ends a
-/// program without a terminal that does not handle it, without its drain).
-struct Signals {
-    terminate: Signal,
-    interrupt: Signal,
-    hangup: Signal,
-}
-
-impl Signals {
-    fn new() -> std::io::Result<Self> {
-        Ok(Self {
-            terminate: signal(SignalKind::terminate())?,
-            interrupt: signal(SignalKind::interrupt())?,
-            hangup: signal(SignalKind::hangup())?,
-        })
-    }
-
-    async fn stop(&mut self) {
-        tokio::select! {
-            _ = self.terminate.recv() => {}
-            _ = self.interrupt.recv() => {}
-            _ = self.hangup.recv() => {}
         }
     }
 }

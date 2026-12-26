@@ -7,6 +7,8 @@ use std::collections::{HashMap, HashSet};
 
 use matrix_rat_engine::engine::{App, AvatarKind, AvatarPlacement, BackdropRect};
 
+use crate::slots::{self, SlotDiff};
+
 /// Pure clip-path memoization key for `#avatars`'s `--mr-avatars-clip` custom property.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AvatarsClipKey {
@@ -238,23 +240,6 @@ impl SlotGeometry {
     }
 }
 
-/// Filters `placements` to those whose ids did not fail slot creation, so failed avatars
-/// are never counted as placed in `last_placements`.
-pub fn placed_without_failed(
-    placements: &[AvatarPlacement],
-    failed_ids: &[u64],
-) -> Vec<AvatarPlacement> {
-    if failed_ids.is_empty() {
-        placements.to_vec()
-    } else {
-        placements
-            .iter()
-            .copied()
-            .filter(|p| !failed_ids.contains(&p.id))
-            .collect()
-    }
-}
-
 /// Maps a frame's placements to unique [`AvatarKey`]s and [`SlotGeometry`] values.
 pub fn keyed_slots(placements: &[AvatarPlacement]) -> Vec<(AvatarKey, SlotGeometry)> {
     let mut seen: HashMap<u64, u16> = HashMap::with_capacity(placements.len());
@@ -274,16 +259,6 @@ pub fn keyed_slots(placements: &[AvatarPlacement]) -> Vec<(AvatarKey, SlotGeomet
     out
 }
 
-/// Result of reconciling the previous frame's active keys against the current frame's
-/// placements.
-#[cfg_attr(test, derive(Debug))]
-#[derive(Default, PartialEq, Eq)]
-pub struct AvatarDiff {
-    pub remove: Vec<AvatarKey>,
-    pub create: Vec<(AvatarKey, SlotGeometry)>,
-    pub update: Vec<(AvatarKey, SlotGeometry)>,
-}
-
 /// Computes the minimal DOM changes between `last_placements` (already mirrored in
 /// `active_keys`) and `next_placements`.
 ///
@@ -293,27 +268,15 @@ pub fn diff_placements(
     last_placements: &[AvatarPlacement],
     active_keys: &HashSet<AvatarKey>,
     next_placements: &[AvatarPlacement],
-) -> Option<AvatarDiff> {
+) -> Option<SlotDiff<AvatarKey, (AvatarKey, SlotGeometry)>> {
     if last_placements == next_placements {
         return None;
     }
-    let next_slots = keyed_slots(next_placements);
-    let mut keep = HashSet::with_capacity(next_slots.len());
-    let mut diff = AvatarDiff::default();
-    for (key, geom) in next_slots {
-        keep.insert(key);
-        if active_keys.contains(&key) {
-            diff.update.push((key, geom));
-        } else {
-            diff.create.push((key, geom));
-        }
-    }
-    for &key in active_keys {
-        if !keep.contains(&key) {
-            diff.remove.push(key);
-        }
-    }
-    Some(diff)
+    Some(slots::diff(
+        active_keys,
+        keyed_slots(next_placements),
+        |slot| slot.0,
+    ))
 }
 
 /// Minimal view of the engine's [`App`] needed by [`AvatarSlots`] (implemented by [`App`]
@@ -691,7 +654,7 @@ impl<S, U> AvatarSlots<S, U> {
         self.urls
             .evict_inactive(&active_ids, |url| ops.revoke_url(url));
 
-        self.last_placements = placed_without_failed(placements, &failed);
+        self.last_placements = slots::placed_without_failed(placements, &failed, |p| p.id);
         (true, failed)
     }
 }

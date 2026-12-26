@@ -2,12 +2,12 @@
 //! app's runtime folder, under random names that say nothing about the file (only an
 //! ending from its type), removed when done, and swept at start and exit.
 
-use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use super::{TempAudio, extension};
+use crate::paths::private_files::{self, Leftover, new_file, private_dir, random_hex};
 
 /// How the names of our own files start: nothing else in the folder is touched.
 const SOUND: &str = "play-";
@@ -33,28 +33,11 @@ impl TempAudio {
 
     fn create_named(dir: &Path, start: &str, ending: &str, bytes: &[u8]) -> io::Result<Self> {
         private_dir(dir)?;
-        let mut last = io::Error::from(io::ErrorKind::AlreadyExists);
-        for _ in 0..8 {
-            let path = dir.join(format!("{start}{}.{ending}", random_hex()));
-            // `create_new` never follows a link someone else put there.
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&path)
-            {
-                Ok(mut file) => {
-                    // Removed by `Drop` also if writing fails.
-                    let sound = Self { path };
-                    file.write_all(bytes)?;
-                    file.flush()?;
-                    return Ok(sound);
-                }
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => last = err,
-                Err(err) => return Err(err),
-            }
-        }
-        Err(last)
+        let (path, mut file) = new_file(|_| dir.join(format!("{start}{}.{ending}", random_hex())))?;
+        // Removed by `Drop` also if writing fails.
+        let sound = Self { path };
+        file.write_all(bytes)?;
+        Ok(sound)
     }
 }
 
@@ -62,50 +45,6 @@ impl Drop for TempAudio {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
     }
-}
-
-/// Makes `dir` if it is not there, owner-only, and checks that it is a folder of this
-/// user's (not a link to one elsewhere). A folder that is not is refused with an error
-/// of the kind `Other`. (The agent socket's folder is checked with this too.)
-pub fn private_dir(dir: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(dir) {
-        Ok(meta) => {
-            // SAFETY: a plain system call without arguments.
-            let me = unsafe { libc::geteuid() };
-            if !meta.file_type().is_dir() || meta.uid() != me {
-                return Err(io::Error::other("not a private folder"));
-            }
-            if meta.mode() & 0o077 != 0 {
-                fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-            }
-            Ok(())
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(dir)?;
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-        }
-        Err(err) => Err(err),
-    }
-}
-
-/// Sixteen random hex digits, from the system's random source (or, should it not be
-/// there, from the standard library's randomly seeded hasher).
-pub(crate) fn random_hex() -> String {
-    let mut bytes = [0u8; 8];
-    let random = fs::File::open("/dev/urandom")
-        .and_then(|mut source| source.read_exact(&mut bytes))
-        .map(|()| u64::from_ne_bytes(bytes))
-        .unwrap_or_else(|_| {
-            use std::hash::BuildHasher;
-            let nanos = crate::time::SystemTime::now()
-                .duration_since(crate::time::UNIX_EPOCH)
-                .map_or(0, |since| since.as_nanos());
-            std::hash::RandomState::new().hash_one((nanos, std::process::id()))
-        });
-    format!("{random:016x}")
 }
 
 /// A new name for mpv's control socket in `dir`, if a path that long can be a socket's
@@ -116,24 +55,15 @@ pub fn socket_path(dir: &Path) -> Option<PathBuf> {
 }
 
 /// Removes what an earlier run left in `dir` (killed, or ended while a sound played or
-/// a recording waited to be sent): sound files and sockets by our own names only. A
-/// folder that is not there is fine.
+/// a recording waited to be sent): sound files and sockets by our own names only.
 pub fn remove_leftovers(dir: &Path) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        let ours = name.starts_with(SOUND) || name.starts_with(SOCKET) || name.starts_with(VOICE);
-        if ours && entry.file_type().is_ok_and(|kind| !kind.is_dir()) {
-            let _ = fs::remove_file(entry.path());
-        }
-    }
+    private_files::remove_leftovers(dir, Leftover::Files, &[SOUND, SOCKET, VOICE]);
 }
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
     use crate::audio::tests::Dir;
 

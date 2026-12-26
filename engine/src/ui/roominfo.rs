@@ -2461,52 +2461,11 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
     }
 }
 
-/// Wraps `text` on whitespace boundaries so trailing punctuation stays attached to its
-/// word (avoiding orphan `.` lines); single tokens wider than `max` fall back to [`wrap`].
+/// [`wrap_at_spaces`] for a hint, where a newline or a tab ends a word as a space does and
+/// starts no line of its own.
 fn wrap_words(text: &str, max: usize) -> Vec<String> {
-    let max = max.max(1);
-    let mut lines = Vec::new();
-    let mut current = String::new();
-    let mut cur_w = 0usize;
-    for token in text.split_whitespace() {
-        let tok_w = width(token);
-        if cur_w == 0 {
-            if tok_w <= max {
-                current.push_str(token);
-                cur_w = tok_w;
-            } else {
-                let mut pieces = wrap(token, max);
-                if let Some(last) = pieces.pop() {
-                    lines.extend(pieces);
-                    cur_w = width(&last);
-                    current = last;
-                }
-            }
-        } else if cur_w + 1 + tok_w <= max {
-            current.push(' ');
-            current.push_str(token);
-            cur_w += 1 + tok_w;
-        } else {
-            lines.push(std::mem::take(&mut current));
-            if tok_w <= max {
-                current.push_str(token);
-                cur_w = tok_w;
-            } else {
-                let mut pieces = wrap(token, max);
-                if let Some(last) = pieces.pop() {
-                    lines.extend(pieces);
-                    cur_w = width(&last);
-                    current = last;
-                } else {
-                    cur_w = 0;
-                }
-            }
-        }
-    }
-    if !current.is_empty() || lines.is_empty() {
-        lines.push(current);
-    }
-    lines
+    let words: Vec<&str> = text.split_whitespace().collect();
+    wrap_at_spaces(&words.join(" "), max)
 }
 
 /// Wraps a Room Info hint across up to `max_rows` rows of `room` columns while keeping
@@ -5724,7 +5683,27 @@ mod tests {
     use crate::matrix::RoomDetails;
     use crate::modal::Modal;
 
-    /// Two names at most, and every other condition counted.
+    /// A newline or a tab in a hint ends a word as a space does, and no blank line and no
+    /// orphan comes of it.
+    #[test]
+    fn a_hint_is_wrapped_at_its_words_whatever_stands_between_them() {
+        assert_eq!(
+            wrap_words("one\ttwo\nthree  four", 9),
+            ["one two", "three", "four"]
+        );
+        assert_eq!(
+            wrap_words("\n one\ttwo\r\n\nthree four\n", 40),
+            ["one two three four"]
+        );
+        // What is wider than a line by itself is split, and what follows goes on its last.
+        assert_eq!(
+            wrap_words("ab abcdefghij\nc", 4),
+            ["ab", "abcd", "efgh", "ij c"]
+        );
+        assert_eq!(wrap_words("", 9), [""]);
+        assert_eq!(wrap_words("\t\n ", 9), [""]);
+    }
+
     #[test]
     fn a_join_request_still_partly_in_sight_is_brought_back_by_a_resize() {
         let mut app = App::demo();
@@ -5769,6 +5748,7 @@ mod tests {
         assert!(popup(&mut app).1 <= first);
     }
 
+    /// Two names at most, and every other condition counted.
     #[test]
     fn the_spaces_of_a_join_rule_fit_one_line_and_none_is_left_out_unsaid() {
         let line = |names: &[Option<&str>], others| {
