@@ -1887,6 +1887,9 @@ function runScaffold({
   // Seconds the clock stands at, instead of the time now.
   clock = null,
   sessionForgets = false,
+  // What this tab's storage has from the page before, and whether it lets go of it.
+  session = {},
+  sessionKeeps = false,
 } = {}) {
   const attrsMap = new Map();
   let activeElement = null;
@@ -1941,20 +1944,25 @@ function runScaffold({
         return other === el || String(other.id || "").startsWith("overlay-");
       },
       pause() { el.paused = true; },
-      click() {
+      // Whether the browser goes on with the click (follows a link).
+      click(how = {}) {
         let stoppedNow = false;
         const ev = {
+          isTrusted: true, button: 0, ctrlKey: false, metaKey: false, shiftKey: false, altKey: false,
+          defaultPrevented: false,
           stopImmediatePropagation() { stoppedNow = true; },
-          preventDefault() {},
+          preventDefault() { ev.defaultPrevented = true; },
+          ...how,
         };
         for (const fn of captureListeners.get("click") || []) {
           fn(ev);
-          if (stoppedNow) return;
+          if (stoppedNow) return !ev.defaultPrevented;
         }
         for (const fn of bubbleListeners.get("click") || []) {
           fn(ev);
-          if (stoppedNow) return;
+          if (stoppedNow) return !ev.defaultPrevented;
         }
+        return !ev.defaultPrevented;
       },
     };
     attrsMap.set(id, el);
@@ -1986,14 +1994,17 @@ function runScaffold({
   };
   let ownerRemoved = () => {};
   let reloading = () => {};
-  const sessionStore = new Map();
+  const sessionStore = new Map(Object.entries(session));
   const sessionStorage = {
     getItem(k) { return sessionStore.has(k) ? sessionStore.get(k) : null; },
     setItem(k, v) {
       if (failStorage || failSessionStorage) throw new Error("QuotaExceededError");
       if (!sessionForgets) sessionStore.set(k, String(v));
     },
-    removeItem(k) { sessionStore.delete(k); },
+    removeItem(k) {
+      if (sessionKeeps) throw new Error("SecurityError");
+      sessionStore.delete(k);
+    },
   };
   let clipboardText = null;
   const domMedia = [attrsMap.get("video-player"), makeEl("extra-audio")];
@@ -2959,6 +2970,62 @@ async function checkBarReload() {
     for (const fn of run.swMessageListeners) fn({ data, ports });
   }
   assert.strictEqual(JSON.stringify(answers), JSON.stringify([{ owns: false, ready: false, pending: false }]));
+}
+
+// 6d. "Reload" on a page that another tab took the session from: the tap leaves its time for the
+// start it leads to, and the link does its work. Not on another stopped page, nor for a click
+// of a script's, nor for one that opens another tab, which would get a copy of the mark.
+{
+  const now = 1700000000;
+  const tap = ({ of = "", how = {}, ...env } = {}) => {
+    const run = runScaffold({ clock: now, ...env });
+    const link = run.byId("overlay-link");
+    if (of !== null) link.setAttribute("data-take-back", of);
+    assert.strictEqual(link.click(how), true, "the link is a plain link");
+    return run.sessionStore.get("mr.take_back");
+  };
+  assert.strictEqual(tap(), String(now * 1000));
+  assert.strictEqual(tap({ of: null }), undefined, "a page that stopped for another reason");
+  for (const how of [
+    { isTrusted: false }, { button: 1 }, { ctrlKey: true }, { metaKey: true }, { shiftKey: true }, { altKey: true },
+  ]) {
+    assert.strictEqual(tap({ how }), undefined, JSON.stringify(how));
+  }
+  assert.strictEqual(tap({ failSessionStorage: true }), undefined, "a storage that takes nothing");
+  // A page that crashed has a link too, and no session to take back.
+  const crashed = runScaffold({ clock: now });
+  crashed.api.recordTrap("wasm-oom-or-trap");
+  assert.strictEqual(crashed.byId("overlay-link").hidden, false);
+  assert.strictEqual(crashed.byId("overlay-link").click(), true);
+  assert.strictEqual(crashed.sessionStore.has("mr.take_back"), false);
+}
+
+// 6e. The start it leads to: the mark is out of the storage before anything else runs, counts
+// once, and only for a few seconds.
+{
+  const now = 1700000000;
+  const start = (at, env = {}) => runScaffold({ clock: now, session: { "mr.take_back": at }, ...env });
+  const fresh = start(String(now * 1000 - 1500));
+  assert.strictEqual(fresh.sessionStore.has("mr.take_back"), false, "gone before it is asked for");
+  assert.strictEqual(fresh.api.takeBackAsked(), true);
+  assert.strictEqual(fresh.api.takeBackAsked(), false, "once");
+  for (const [at, counts] of [
+    [String(now * 1000), true], [String(now * 1000 - 10000), true], [String(now * 1000 - 10001), false],
+    // The clock was set back, or it is no time at all.
+    [String(now * 1000 + 1), false], ["", false], ["1", false], ["true", false],
+    ["-5", false], [`${now * 1000} `, false], ["9".repeat(40), false],
+  ]) {
+    const run = start(at);
+    assert.strictEqual(run.sessionStore.has("mr.take_back"), false, at);
+    assert.strictEqual(run.api.takeBackAsked(), counts, at);
+  }
+  assert.strictEqual(runScaffold({ clock: now }).api.takeBackAsked(), false, "no mark");
+  // One that stays in the storage would count for the next start too.
+  assert.strictEqual(start(String(now * 1000), { sessionKeeps: true }).api.takeBackAsked(), false);
+  // The start that says that the login ended elsewhere starts nothing, and uses it up as well.
+  const ended = start(String(now * 1000), { session: { "mr.take_back": String(now * 1000), "mr.logged_out_elsewhere": "1" } });
+  assert.strictEqual(ended.api.showLoggedOutElsewhere(), true);
+  assert.strictEqual(ended.sessionStore.size, 0);
 }
 
 Promise.all([checkBarReload(), checkRegisterStop(), checkOrder()]).catch((err) => { console.error(err); process.exit(1); });

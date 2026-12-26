@@ -191,9 +191,10 @@ no analytics, and nothing loaded from another origin. It needs Safari 16.4 (iOS 
   live locally; a second tab offers **Use here** to hand the session over cleanly (with a
   12-second timeout offering **Retry** / **Cancel**, Chromium `freeze`/`resume` fencing,
   and a best-effort tab-channel fallback with a one-tab warning where Web Locks are
-  absent). If a session crashes, the overlay offers **Reload & reset message cache** (and
-  resets the message cache automatically after two runtime crashes within a minute) while
-  keeping your login and encryption keys intact.
+  absent), and one tap on **Reload** in the tab that stopped takes it back. If a session
+  crashes, the overlay offers **Reload & reset message cache** (and resets the message
+  cache automatically after two runtime crashes within a minute) while keeping your login
+  and encryption keys intact.
 - **Media, voice, video & 100 MiB uploads:** Real `<canvas>` pictures, voice/audio playback
   (with `1×`–`2×` speed and lock-screen privacy), opt-in voice recording, inline video
   playback, and streaming encrypted uploads up to **100 MiB** (large files and multi-file
@@ -894,7 +895,9 @@ There is no command that lists or removes profiles; a profile is its two folders
   tab keeps a mark for that moment there, too (`mr.logged_out_elsewhere`, nothing of the
   account). A tab that loaded itself again because the browser had put it to sleep in the
   middle of its work keeps the times of that there (`mr.load_again`), so that it does not do
-  so again and again. A profile last used by a newer
+  so again and again. A tap on **Reload** in a tab that another one took the session from
+  leaves its time there (`mr.take_back`), and the start it leads to takes that out again.
+  A profile last used by a newer
   matrix-rat (it marks the profile's form in a `format` file beside `session.json`, in
   the browser under `mr.format`) is left alone: nothing of it is opened or changed, the
   login screen offers only **Try again** and names the version to use, and `serve`
