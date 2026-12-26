@@ -1932,7 +1932,7 @@ impl Manager {
                         match on_server::encrypted(&room).await {
                             Some(true) => Err("Encryption is already enabled in this room.".into()),
                             None => Err("Could not enable encryption: the server does not say \
-                                         whether it is on already"
+                                         whether it is on already."
                                 .into()),
                             Some(false) => room
                                 .enable_encryption()
@@ -5043,7 +5043,7 @@ pub(super) mod tests {
                     unanswered(&server, &mut manager, &mut received, command, asks).await;
                 assert_eq!(
                     told(event),
-                    "Could not enable encryption: the server does not say whether it is on already"
+                    "Could not enable encryption: the server does not say whether it is on already."
                 );
                 assert!(took < Duration::from_secs(6), "{took:?}");
                 assert!(server.sent_state(ROOM).is_empty());

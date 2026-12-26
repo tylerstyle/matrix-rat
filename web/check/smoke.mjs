@@ -1142,6 +1142,15 @@ async function serverHasCatchPlace(server) {
 // 700 ms): a press in it waits this long, as somebody does who reads the window first.
 const WINDOW_READ = 800;
 
+// The settings' own words, without what is beside them, on one line.
+function settingsWords(text) {
+  const lines = text.split("\n");
+  const top = lines.find((line) => line.includes("╭ Settings")) ?? "";
+  const left = Math.max(top.indexOf("╭ Settings"), 0);
+  const right = top.indexOf("╮", left);
+  return lines.map((line) => line.slice(left + 1, right < 0 ? 0 : right)).join(" ").replace(/\s+/g, " ");
+}
+
 // "Log out" in the palette opens the settings at that row, and Enter there asks. `open` opens
 // the palette. Whether it asked.
 async function askLogOut(page, open = () => page.key("p", "KeyP", 80, 2)) {
@@ -1153,7 +1162,7 @@ async function askLogOut(page, open = () => page.key("p", "KeyP", 80, 2)) {
   if (!(await page.waitText("╭ Settings", 10000))) return false;
   await sleep(WINDOW_READ);
   await page.key("Enter", "Enter", 13);
-  return page.waitFor((t) => /(Enter|Tap) again logs out/.test(t.replace(/[│\s]+/g, " ")), "the logout's question", 10000);
+  return page.waitFor((t) => /(Enter|Tap) again logs out/.test(settingsWords(t)), "the logout's question", 10000);
 }
 
 // The same, and the next Enter logs out.
@@ -12194,14 +12203,7 @@ if (sessionUrl && part("old-logins")) {
 
     // The logout still takes the newest one with it, and says so.
     const asks = await askLogOut(page);
-    // The settings' own words, without what is beside them, on one line.
-    const words = (text) => {
-      const lines = text.split("\n");
-      const left = lines.find((line) => line.includes("╭ Settings"))?.indexOf("╭ Settings") ?? 0;
-      const right = lines.find((line) => line.includes("╭ Settings"))?.indexOf("╮", left) ?? 0;
-      return lines.map((line) => line.slice(left + 1, right)).join(" ").replace(/\s+/g, " ");
-    };
-    const counts = words(await page.text()).match(/Logging out also deletes the .*? login/)?.[0] ?? "";
+    const counts = settingsWords(await page.text()).match(/Logging out also deletes the .*? login/)?.[0] ?? "";
     await page.key("Enter", "Enter", 13);
     const out = await page.waitText("Log in to Matrix", 60000);
     const none = await waitKeeps((now) => now.stores === "" && now.noted === "");

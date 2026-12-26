@@ -996,7 +996,7 @@ impl App {
     }
 
     fn submit_preview_button(&mut self, button: PreviewButton) {
-        match button {
+        let knock = match button {
             PreviewButton::Cancel => {
                 let from_browse = matches!(
                     &self.modal,
@@ -1046,6 +1046,7 @@ impl App {
                     }
                     return;
                 }
+                false
             }
             PreviewButton::Withdraw => {
                 let room_id = match &self.modal {
@@ -1076,8 +1077,9 @@ impl App {
                 self.close_manage();
                 return self.ask_to_leave(knocked);
             }
-            PreviewButton::Join | PreviewButton::Knock => {}
-        }
+            PreviewButton::Join => false,
+            PreviewButton::Knock => true,
+        };
 
         let request = self.next_request();
         let Some(Modal::New(popup)) = &mut self.modal else {
@@ -1096,34 +1098,29 @@ impl App {
             })
             .unwrap_or_else(|| popup.preview_target.clone());
         let via = popup.preview_via.clone();
-        let (command, busy) = match button {
-            PreviewButton::Knock => {
-                let clean = sanitize_line(popup.preview_reason.as_str())
-                    .trim()
-                    .to_owned();
-                let reason = (!clean.is_empty()).then_some(clean);
-                (
-                    ManageCmd::Knock {
-                        request,
-                        target,
-                        via,
-                        reason,
-                    },
-                    "Asking to join…",
-                )
-            }
-            PreviewButton::Join
-            | PreviewButton::Open
-            | PreviewButton::Accept
-            | PreviewButton::Withdraw
-            | PreviewButton::Cancel => (
+        let (command, busy) = if knock {
+            let clean = sanitize_line(popup.preview_reason.as_str())
+                .trim()
+                .to_owned();
+            let reason = (!clean.is_empty()).then_some(clean);
+            (
+                ManageCmd::Knock {
+                    request,
+                    target,
+                    via,
+                    reason,
+                },
+                "Asking to join…",
+            )
+        } else {
+            (
                 ManageCmd::Join {
                     request,
                     target,
                     via,
                 },
                 "Joining…",
-            ),
+            )
         };
         popup.error = None;
         popup.busy = Some(busy);

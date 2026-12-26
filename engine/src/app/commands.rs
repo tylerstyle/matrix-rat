@@ -76,7 +76,11 @@ impl RoomCommand {
             Self::Topic => ("some text", "<new topic>"),
             Self::RoomName => ("a name", "<new room name>"),
             Self::Goto => return "/goto needs a date: /goto YYYY-MM-DD".into(),
-            Self::Leave => return "/leave takes nothing after it: it leaves the open room".into(),
+            Self::Leave => {
+                return "/leave takes nothing after it: it leaves the open room, declines the \
+                        invitation or withdraws your request to join"
+                    .into();
+            }
             Self::Help => return "/help takes nothing after it".into(),
             Self::Archive => {
                 return "/archive takes nothing after it: it asks how far back".into();
@@ -1152,7 +1156,11 @@ mod tests {
             let clock = crate::time::given::GivenClock::start();
             let (mut app, mut commands) = connected(false);
             run(&mut app, "/leave #mice:example.org");
-            assert!(toast(&app).starts_with("/leave takes nothing after it"));
+            assert_eq!(
+                toast(&app),
+                "/leave takes nothing after it: it leaves the open room, declines the invitation \
+                 or withdraws your request to join"
+            );
             assert!(app.modal.is_none());
             run(&mut app, "/leave");
             let Some(Modal::RoomInfo(info)) = &app.modal else {

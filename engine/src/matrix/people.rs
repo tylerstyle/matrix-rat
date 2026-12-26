@@ -1916,7 +1916,7 @@ pub(super) async fn set_avatar(
     // (The SDK makes it the account's picture, too.)
     changed(
         UPLOAD_TIMEOUT,
-        "upload your avatar",
+        "update your avatar",
         "your avatar was changed",
         client.account().upload_avatar(&mime, bytes),
     )
@@ -2415,6 +2415,45 @@ mod tests {
             assert!(took < most + Duration::from_secs(21), "{command}: {took:?}");
             tokio::time::resume();
         }
+    }
+
+    /// The picture is uploaded, and then made the account's: which of the two was refused is
+    /// not said.
+    #[tokio::test]
+    async fn a_picture_that_was_uploaded_and_refused_as_the_avatar_is_not_called_an_upload() {
+        use crate::matrix::spaces::fake;
+
+        let server = fake::Server::answering(
+            serde_json::json!({}),
+            Box::new(|request| {
+                let refused = r#"{"errcode":"M_FORBIDDEN","error":"no"}"#;
+                if fake::asks_for_the_limit(request) {
+                    Some(fake::Reply::Json(fake::UPLOADS.into()))
+                } else if request.path.contains("/media/v3/upload") {
+                    let uri = r#"{"content_uri":"mxc://localhost/me"}"#;
+                    Some(fake::Reply::Json(uri.into()))
+                } else {
+                    let changes = request.path.contains("/profile/");
+                    changes.then(|| fake::Reply::Status(403, refused.into()))
+                }
+            }),
+        )
+        .await;
+        let client = fake::client(&server).await;
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::new(2, 2)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let picture = Source::Bytes {
+            name: "me.png".to_owned(),
+            mime: "image/png".to_owned(),
+            data: png.into_inner().as_slice().into(),
+            video: None,
+            small: None,
+        };
+        let refused = set_avatar(&client, picture, Metadata::Keep).await;
+        let why = refused.unwrap_err();
+        assert!(why.starts_with("Could not update your avatar: "), "{why}");
     }
 
     #[test]
