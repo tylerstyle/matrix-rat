@@ -16,6 +16,7 @@
 use std::fmt;
 use std::time::Duration;
 
+use crate::lists::Place;
 use crate::model::disambiguated;
 use crate::text::{is_blank, sanitize_line, truncate};
 use crate::time::Instant;
@@ -421,36 +422,15 @@ pub enum Click {
 /// [`Identities::people`]: it changes while the popup is open.
 #[derive(Debug, Clone, Default)]
 pub struct IdentitiesPopup {
-    pub selected: usize,
-    pub scroll: usize,
-    /// List rows as of the last draw; PageUp/PageDown move by it.
-    pub page: usize,
-    pub reveal: bool,
+    pub place: Place,
     /// When Enter came last.
     entered_at: Option<Instant>,
 }
 
 impl IdentitiesPopup {
-    pub fn new() -> Self {
-        Self {
-            reveal: true,
-            ..Self::default()
-        }
-    }
-
-    /// Moves the selection by `delta` rows of `len`.
-    pub fn step(&mut self, delta: isize, len: usize) {
-        self.select(self.selected.saturating_add_signed(delta), len);
-    }
-
-    pub fn select(&mut self, index: usize, len: usize) {
-        self.selected = index.min(len.saturating_sub(1));
-        self.reveal = true;
-    }
-
     /// The selected row, kept within a list that may have become shorter.
     pub fn current(&self, len: usize) -> Option<usize> {
-        (len > 0).then(|| self.selected.min(len - 1))
+        (len > 0).then(|| self.place.selected.min(len - 1))
     }
 
     /// Enter was pressed. Whether it is a new press, and not one held down ([`HELD`]).
@@ -463,11 +443,6 @@ impl IdentitiesPopup {
     #[cfg(test)]
     pub fn let_go(&mut self) {
         self.entered_at = None;
-    }
-
-    pub fn scroll_by(&mut self, lines: isize) {
-        self.scroll = self.scroll.saturating_add_signed(lines);
-        self.reveal = false;
     }
 }
 
@@ -707,12 +682,10 @@ mod tests {
 
     #[test]
     fn the_popup_keeps_its_selection_inside_a_shrinking_list() {
-        let mut popup = IdentitiesPopup::new();
-        popup.step(5, 3);
-        assert_eq!(popup.selected, 2);
+        let mut popup = IdentitiesPopup::default();
+        popup.place.select(2);
+        assert_eq!(popup.current(3), Some(2));
         assert_eq!(popup.current(1), Some(0));
         assert_eq!(popup.current(0), None);
-        popup.step(-9, 3);
-        assert_eq!(popup.selected, 0);
     }
 }

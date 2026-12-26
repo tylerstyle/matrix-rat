@@ -480,20 +480,11 @@ fn sessions_list(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Sessi
     let rows = (list_rows / per).max(list_rows.min(1));
     let per = per.min(list_rows.max(1));
     let selected = state.selected_index(sessions);
-    // Also where fewer fit than before (the phone turned): the buttons below are for the
-    // selected one.
-    if state.reveal || state.page != rows {
-        state.reveal = false;
-        if selected < state.scroll {
-            state.scroll = selected;
-        } else if rows > 0 && selected >= state.scroll + rows {
-            state.scroll = selected + 1 - rows;
-        }
-    }
-    state.page = rows;
-    state.scroll = state.scroll.min(sessions.len().saturating_sub(rows));
-    for (offset, session) in sessions.iter().skip(state.scroll).take(rows).enumerate() {
-        let index = state.scroll + offset;
+    let place = &mut state.place;
+    place.selected = selected;
+    place.show(rows, per, sessions.len());
+    for (offset, session) in sessions.iter().skip(place.scroll).take(rows).enumerate() {
+        let index = place.scroll + offset;
         let at = row(inner, y + (offset * per) as u16);
         if at.width == 0 {
             continue;

@@ -19,10 +19,10 @@ impl App {
                 Some(_) => None,
                 None => Some((&mut info.guard, info.selected)),
             },
-            Some(Modal::IgnoredUsers(popup)) => Some((&mut popup.guard, popup.selected)),
-            Some(Modal::Pinned(popup)) => Some((&mut popup.guard, popup.selected)),
+            Some(Modal::IgnoredUsers(popup)) => Some((&mut popup.guard, popup.place.selected)),
+            Some(Modal::Pinned(popup)) => Some((&mut popup.guard, popup.place.selected)),
             Some(Modal::Saved(popup)) if matches!(popup.stage, Stage::List) => {
-                Some((&mut popup.guard, popup.selected))
+                Some((&mut popup.guard, popup.place.selected))
             }
             _ => None,
         }

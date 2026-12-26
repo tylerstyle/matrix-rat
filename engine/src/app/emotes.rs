@@ -142,16 +142,10 @@ impl App {
         let Some(Modal::Stickers(picker)) = &mut self.modal else {
             return;
         };
-        let page = picker.page.max(1) as isize;
         match (code, mods) {
-            // Keep App::binds in step with any Ctrl/Alt/F-key chord handled here.
-            (KeyCode::Up, _) | (KeyCode::Char('p'), KeyModifiers::CONTROL) => picker.step(-1),
-            (KeyCode::Down, _) | (KeyCode::Char('n'), KeyModifiers::CONTROL) => picker.step(1),
-            (KeyCode::PageUp, _) => picker.step(-page),
-            (KeyCode::PageDown, _) => picker.step(page),
             (KeyCode::Tab, KeyModifiers::NONE) => self.toggle_selected_sticker_pack_global(),
             (KeyCode::Enter, _) => {
-                let selected = picker.selected;
+                let selected = picker.place.selected;
                 self.send_sticker_at(selected);
             }
             _ => {
@@ -173,12 +167,6 @@ impl App {
             && picker.filter.paste(first_line).changed()
         {
             picker.refilter();
-        }
-    }
-
-    pub(super) fn scroll_stickers(&mut self, lines: isize) {
-        if let Some(Modal::Stickers(picker)) = &mut self.modal {
-            picker.scroll_by(lines);
         }
     }
 

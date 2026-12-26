@@ -102,32 +102,19 @@ impl App {
         let Some(Modal::Details(popup)) = &mut self.modal else {
             return;
         };
-        let page = popup.page.saturating_sub(1).max(1) as isize;
+        if popup.lines.key(code, mods) {
+            return;
+        }
         #[expect(
             clippy::wildcard_enum_match_arm,
             reason = "input events stand in for the terminal's (crate::input)"
         )]
         match code {
-            KeyCode::Up => popup.scroll_by(-1),
-            KeyCode::Char('k') if plain => popup.scroll_by(-1),
-            KeyCode::Down => popup.scroll_by(1),
-            KeyCode::Char('j') if plain => popup.scroll_by(1),
-            KeyCode::PageUp => popup.scroll_by(-page),
-            KeyCode::PageDown | KeyCode::Char(' ') => popup.scroll_by(page),
-            KeyCode::Home => popup.scroll = 0,
-            // Brought back to the last page when drawn.
-            KeyCode::End => popup.scroll = usize::MAX,
             KeyCode::Tab | KeyCode::BackTab => popup.flip(),
             KeyCode::Char('v') if plain => popup.flip(),
             KeyCode::Enter if popup.view == DetailsView::Facts => popup.flip(),
             KeyCode::Char('c') if plain => self.copy_details(),
             _ => {}
-        }
-    }
-
-    pub(super) fn scroll_details(&mut self, lines: isize) {
-        if let Some(Modal::Details(popup)) = &mut self.modal {
-            popup.scroll_by(lines);
         }
     }
 
@@ -367,7 +354,11 @@ mod tests {
         assert!(text.contains("Esc back"), "{text}");
         // The wheel scrolls it too, and never past the top.
         for _ in 0..200 {
-            app.scroll_details(-3);
+            app.on_event(InputEvent::Scroll {
+                column: 40,
+                row: 12,
+                lines: -3,
+            });
         }
         let text = screen(&mut app, &mut terminal);
         assert!(text.contains("\"line 0\""), "{text}");

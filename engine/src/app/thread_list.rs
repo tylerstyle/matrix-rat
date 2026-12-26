@@ -109,23 +109,15 @@ impl App {
         let Some(Modal::Threads(popup)) = &mut self.modal else {
             return;
         };
-        let page = popup.page.max(1) as isize;
         match (code, mods) {
             // Typing goes to the filter, so the switch is on Tab.
             (KeyCode::Tab | KeyCode::BackTab, _) => {
                 self.toggle_threads_mine();
-                return;
             }
             (KeyCode::Enter, _) => {
-                let selected = popup.selected;
+                let selected = popup.place.selected;
                 self.activate_thread_row(selected);
-                return;
             }
-            // Keep App::binds in step with any Ctrl/Alt/F-key chord handled here.
-            (KeyCode::Up, _) | (KeyCode::Char('p'), KeyModifiers::CONTROL) => popup.step(-1),
-            (KeyCode::Down, _) | (KeyCode::Char('n'), KeyModifiers::CONTROL) => popup.step(1),
-            (KeyCode::PageUp, _) => popup.step(-page),
-            (KeyCode::PageDown, _) => popup.step(page),
             // Typing narrows what is loaded; it asks the server for nothing.
             _ => {
                 if popup
@@ -135,10 +127,8 @@ impl App {
                 {
                     refilter(popup);
                 }
-                return;
             }
         }
-        self.maybe_load_more_threads(false);
     }
 
     pub(super) fn on_threads_paste(&mut self, first_line: &str) {
@@ -155,14 +145,6 @@ impl App {
         {
             popup.filter.place(column, false);
         }
-    }
-
-    /// The wheel moves the list a thread at a time.
-    pub(super) fn scroll_threads(&mut self, delta: isize) {
-        if let Some(Modal::Threads(popup)) = &mut self.modal {
-            popup.scroll_by(delta.signum());
-        }
-        self.maybe_load_more_threads(true);
     }
 
     /// Lists only the threads the user took part in, or all of them again: the
@@ -193,7 +175,7 @@ impl App {
             return;
         };
         if row < popup.rows() {
-            popup.selected = row;
+            popup.place.selected = row;
         }
         let Some(thread) = popup.thread_at(row) else {
             if row == popup.shown.len() {
@@ -214,7 +196,7 @@ impl App {
         }
     }
 
-    fn maybe_load_more_threads(&mut self, by_view: bool) {
+    pub(super) fn maybe_load_more_threads(&mut self, by_view: bool) {
         let wanted = matches!(
             &self.modal,
             Some(Modal::Threads(popup))
@@ -342,9 +324,7 @@ impl App {
 /// After the filter changed: the first thread that passes it is selected.
 pub(super) fn refilter(popup: &mut ThreadsPopup) {
     popup.refresh();
-    popup.selected = 0;
-    popup.scroll = 0;
-    popup.reveal = true;
+    popup.place.restart();
 }
 
 #[cfg(test)]
@@ -696,7 +676,7 @@ mod tests {
 
         app.on_matrix(page(&app, vec![thread(2, "bob", "two")], Some("t2")));
         // The selection is on the first new thread; below it, the row again.
-        assert_eq!(popup(&app).selected, 1);
+        assert_eq!(popup(&app).place.selected, 1);
         app.on_event(key(KeyCode::Down));
         app.on_event(key(KeyCode::Enter));
         assert_eq!(asked(&mut commands)[0].1.as_deref(), Some("t2"));
@@ -745,7 +725,7 @@ mod tests {
         )));
         app.on_event(InputEvent::Paste("BOB".into()));
         assert_eq!(roots(&app), ["$root2"]);
-        assert_eq!(popup(&app).selected, 0);
+        assert_eq!(popup(&app).place.selected, 0);
         // Nothing was asked of the server for it, also where it has more.
         assert!(asked(&mut commands).is_empty());
         app.on_event(key(KeyCode::Esc));

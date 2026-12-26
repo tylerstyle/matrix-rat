@@ -3,6 +3,7 @@
 //! with the account's other clients; this program stores none of them.
 
 use crate::lineedit::LineEdit;
+use crate::lists::Place;
 use crate::matrix::{MAX_KEYWORDS, shown_keywords};
 use crate::text::{is_blank, sanitize_line, truncate, unsafe_char};
 
@@ -85,11 +86,7 @@ pub struct KeywordsPopup {
     /// How many keywords the account has: more than the list holds when it was cut.
     pub total: usize,
     pub input: LineEdit,
-    pub selected: usize,
-    pub scroll: usize,
-    /// List rows as of the last draw; PageUp/PageDown move by it.
-    pub page: usize,
-    pub reveal: bool,
+    pub place: Place,
     /// The keyword whose removal was asked about: removing it once more does it.
     pub confirm: Option<String>,
     /// The request the worker is busy with, and what it is about.
@@ -103,7 +100,7 @@ impl std::fmt::Debug for KeywordsPopup {
         f.debug_struct("KeywordsPopup")
             .field("listed", &self.list.as_ref().map(Vec::len))
             .field("total", &self.total)
-            .field("selected", &self.selected)
+            .field("selected", &self.place.selected)
             .field("confirm", &self.confirm.is_some())
             .field("pending", &self.pending)
             .field("error", &self.error.is_some())
@@ -126,10 +123,7 @@ impl KeywordsPopup {
             list,
             total,
             input: LineEdit::new().with_max_bytes(Self::INPUT_MAX_BYTES),
-            selected: 0,
-            scroll: 0,
-            page: 0,
-            reveal: true,
+            place: Place::default(),
             confirm: None,
             pending: None,
             error: None,
@@ -141,16 +135,17 @@ impl KeywordsPopup {
     }
 
     pub fn selected_keyword(&self) -> Option<&str> {
-        self.keywords().get(self.selected).map(String::as_str)
+        self.keywords().get(self.place.selected).map(String::as_str)
     }
 
     /// A new list: the selection stays on its keyword, and a question about a
     /// keyword that is gone is dropped.
     pub fn set_list(&mut self, keywords: Vec<String>, total: usize) {
         let keep = self.selected_keyword().map(str::to_owned);
-        self.selected = keep
-            .and_then(|wanted| keywords.iter().position(|keyword| *keyword == wanted))
-            .unwrap_or_else(|| self.selected.min(keywords.len().saturating_sub(1)));
+        let kept = keep.and_then(|wanted| keywords.iter().position(|known| *known == wanted));
+        let last = keywords.len().saturating_sub(1);
+        self.place
+            .select(kept.unwrap_or(self.place.selected.min(last)));
         if let Some(asked) = &self.confirm
             && !keywords.contains(asked)
         {
@@ -158,7 +153,6 @@ impl KeywordsPopup {
         }
         self.list = Some(keywords);
         self.total = total;
-        self.reveal = true;
     }
 
     /// A keyword was added: it shows at once, selected (the worker's list follows).
@@ -171,13 +165,10 @@ impl KeywordsPopup {
             total += 1;
         }
         let (keywords, _) = shown_keywords(keywords);
-        self.selected = keywords
-            .iter()
-            .position(|known| known == keyword)
-            .unwrap_or(self.selected);
+        let row = keywords.iter().position(|known| known == keyword);
+        self.place.select(row.unwrap_or(self.place.selected));
         self.list = Some(keywords);
         self.total = total;
-        self.reveal = true;
     }
 
     /// A keyword was removed: it goes at once (the worker's list follows).
@@ -194,25 +185,15 @@ impl KeywordsPopup {
         if index >= self.keywords().len() {
             return;
         }
-        if self.selected != index {
+        self.place.select(index);
+        self.moved();
+    }
+
+    /// Another row may be highlighted: a question about one that is not is dropped.
+    pub fn moved(&mut self) {
+        if self.confirm.as_deref() != self.selected_keyword() {
             self.confirm = None;
         }
-        self.selected = index;
-        self.reveal = true;
-    }
-
-    pub fn step(&mut self, delta: isize) {
-        let len = self.keywords().len();
-        if len == 0 {
-            return;
-        }
-        let to = (self.selected as isize + delta).clamp(0, len as isize - 1);
-        self.select(to as usize);
-    }
-
-    pub fn scroll_by(&mut self, lines: isize) {
-        self.scroll = (self.scroll as isize + lines).max(0) as usize;
-        self.reveal = false;
     }
 }
 
@@ -324,7 +305,7 @@ mod tests {
     #[test]
     fn the_selection_follows_its_keyword_and_a_question_about_a_gone_one_is_dropped() {
         let mut popup = KeywordsPopup::new(Some((list(&["alpha", "beta", "gamma"]), 3)));
-        popup.step(1);
+        popup.select(1);
         assert_eq!(popup.selected_keyword(), Some("beta"));
         popup.confirm = Some("beta".into());
         popup.set_list(list(&["aardvark", "alpha", "beta", "gamma"]), 4);
@@ -341,10 +322,8 @@ mod tests {
         assert_eq!(popup.total, 4);
         // Moving to another row drops the question.
         popup.confirm = Some("Beta".into());
-        popup.step(-1);
+        popup.select(1);
         assert!(popup.confirm.is_none());
-        popup.step(-10);
-        assert_eq!(popup.selected, 0);
     }
 
     #[test]
