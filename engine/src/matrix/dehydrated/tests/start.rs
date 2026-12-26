@@ -204,8 +204,8 @@ async fn whose_identity_it_is_now_is_asked_before_this_device_is_signed() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_tries_to_sign_this_device_end_with_the_session() {
     // Enough of them for all of `SIGN_TIME`: they do not end by themselves meanwhile.
-    static PAUSES: [Duration; 100] = {
-        let mut pauses = [Duration::from_millis(150); 100];
+    static PAUSES: [Duration; 120] = {
+        let mut pauses = [Duration::from_millis(150); 120];
         pauses[0] = Duration::ZERO;
         pauses
     };
