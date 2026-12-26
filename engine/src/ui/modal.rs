@@ -481,8 +481,7 @@ fn state_role(app: &App, setting: Setting, value: &str) -> Role {
         || (setting == Setting::KeyBackup
             && crate::devices::backup_setting(app.verify.security).1 == crate::devices::Tone::Warn);
     // Who the user is, and that somebody is ignored.
-    let named = (setting == Setting::Profile
-        && !(value.starts_with("not") || value.starts_with("signed out")))
+    let named = setting == Setting::Profile
         || (setting == Setting::IgnoredUsers && !value.eq_ignore_ascii_case("none"));
     if setting == Setting::Keys {
         Role::StatusKey
