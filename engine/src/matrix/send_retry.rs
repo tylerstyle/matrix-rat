@@ -244,7 +244,7 @@ async fn run(client: Client, pauses: &'static [Duration], turns: Arc<AtomicUsize
                     break;
                 }
             }
-            () = super::until(next) => {
+            () = rt::until(next) => {
                 // A timer may wake a little early (the browser's to the millisecond):
                 // what it woke for is due all the same, and not woken for once more.
                 let now = next.map_or_else(Instant::now, |at| Instant::now().max(at));

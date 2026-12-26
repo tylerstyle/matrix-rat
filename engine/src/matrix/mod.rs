@@ -4162,10 +4162,10 @@ impl Worker {
                 let mut recv_cmd: Option<Option<MatrixCmd>> = None;
                 // A room's timeline left unused for long goes (see `rooms::IDLE_TIMELINE`).
                 let timelines_idle = timelines.idle_due();
-                let retry_due = until(retry.next_due());
-                let silence_due = until(retry.silence.next_due());
-                let rooms_now = until(rooms_due.at);
-                let stall_due = until(Some(last_sync_response + self.options.sync_stall));
+                let retry_due = rt::until(retry.next_due());
+                let silence_due = rt::until(retry.silence.next_due());
+                let rooms_now = rt::until(rooms_due.at);
+                let stall_due = rt::until(Some(last_sync_response + self.options.sync_stall));
                 tokio::select! {
                         () = wait_panic_abandon() => {
                             self.fenced.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -6214,14 +6214,6 @@ const SYNC_PAUSE_STOP_TIMEOUT: Duration = Duration::from_secs(30);
 async fn stop_for_pause(stop: impl std::future::Future<Output = ()>, kind: &'static str) {
     if rt::timeout(SYNC_PAUSE_STOP_TIMEOUT, stop).await.is_err() {
         tracing::warn!(kind, "the sync did not stop in time; carrying on as paused");
-    }
-}
-
-/// Ends at `at`, or never.
-async fn until(at: Option<crate::time::Instant>) {
-    match at {
-        Some(at) => rt::sleep_until(at).await,
-        None => std::future::pending().await,
     }
 }
 

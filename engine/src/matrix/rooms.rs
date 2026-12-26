@@ -396,7 +396,7 @@ impl Timelines {
     /// restart timers) in one `select!`-friendly method so `run_session` holds a single
     /// `&mut Timelines` borrow.
     pub(super) async fn next_background(&mut self) -> TimelineBackground {
-        let restart_due = until_opt(self.forwarder_restart_at);
+        let restart_due = rt::until(self.forwarder_restart_at);
         tokio::pin!(restart_due);
         loop {
             tokio::select! {
@@ -897,13 +897,7 @@ impl Timelines {
     /// [`Self::drop_idle`]); never while there is none. Borrows nothing: the session loop
     /// makes it anew each time round.
     pub(super) fn idle_due(&self) -> impl Future<Output = ()> + use<> {
-        let next = self.next_idle();
-        async move {
-            match next {
-                Some(at) => rt::sleep_until(at).await,
-                None => std::future::pending().await,
-            }
-        }
+        rt::until(self.next_idle())
     }
 
     /// Drops the cached timelines that have not been used for [`IDLE_TIMELINE`] at `now`
@@ -4174,13 +4168,6 @@ impl TimelineDue {
     }
 }
 
-async fn until_opt(at: Option<Instant>) {
-    match at {
-        Some(at) => rt::sleep_until(at).await,
-        None => std::future::pending().await,
-    }
-}
-
 fn apply_diff_batches<T: Clone>(items: &mut Vector<T>, batches: Vec<Vec<VectorDiff<T>>>) -> bool {
     let mut saw_clear = false;
     for diffs in batches {
@@ -4599,7 +4586,7 @@ where
     S: futures::Stream<Item = Vec<VectorDiff<T>>>,
     PS: futures::Stream<Item = P>,
 {
-    let flush = until_opt(flush_deadline.map(|(at, _)| at));
+    let flush = rt::until(flush_deadline.map(|(at, _)| at));
     let flush_kind = flush_deadline.map(|(_, kind)| kind);
     tokio::pin!(flush);
     loop {
