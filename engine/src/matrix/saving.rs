@@ -357,7 +357,7 @@ pub(super) async fn see_through<T>(
             Some(event) = urls.recv() => {
                 let _ = events.send(event);
             }
-            () = until(closes_at) => {
+            () = rt::until(closes_at) => {
                 tracing::warn!(
                     why = %crate::logsafe::TIMED_OUT,
                     "the app closed before a login was saved"
@@ -394,12 +394,5 @@ pub(super) async fn see_through<T>(
                 }
             },
         }
-    }
-}
-
-async fn until(deadline: Option<Instant>) {
-    match deadline {
-        Some(at) => rt::sleep_until(at).await,
-        None => std::future::pending().await,
     }
 }

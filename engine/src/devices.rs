@@ -711,7 +711,7 @@ fn keys_count(keys: u64) -> String {
 /// did not answer: then nothing is said about the server's side); the backup state
 /// in `security` is this device's own, kept without asking the server; `upload` is
 /// what the SDK reported of its uploads while the popup was open. Which backup this
-/// device uploads to cannot be compared with the server's (matrix-sdk 0.19.1 does
+/// device uploads to cannot be compared with the server's (matrix-sdk 0.21.0 does
 /// not tell its version), and that is said where it matters.
 pub fn backup_lines(
     security: Option<Security>,

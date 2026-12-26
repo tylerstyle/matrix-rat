@@ -92,7 +92,7 @@ pub fn bind(path: &Path) -> Result<(UnixListener, SocketFile), BindError> {
         return Err(BindError::TooLong);
     }
     let folder = path.parent().ok_or(BindError::NotPrivate)?;
-    crate::audio::private_dir(folder).map_err(|err| {
+    crate::paths::private_files::private_dir(folder).map_err(|err| {
         if err.kind() == io::ErrorKind::Other {
             BindError::NotPrivate
         } else {

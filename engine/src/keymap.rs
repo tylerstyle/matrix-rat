@@ -2012,7 +2012,8 @@ pub struct EditorRow {
 pub struct Editor {
     pub selected: usize,
     pub scroll: usize,
-    /// Lines of the list on the screen, as of the last draw; its headings are among them.
+    /// Rows of the list on the screen that can be chosen, as of the last draw: the headings
+    /// among them are not counted.
     pub page: usize,
     pub follow_selection: bool,
     pub stage: EditorStage,

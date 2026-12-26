@@ -24,7 +24,7 @@ use p256::ecdsa::{Signature, SigningKey};
 use p256::elliptic_curve::Generate;
 use zeroize::Zeroizing;
 
-use super::b64;
+use crate::push::decode;
 
 /// How long a token holds. RFC 8292 allows a day; the common tools sign for 12 hours,
 /// which every push service takes. A token is signed for each message.
@@ -69,7 +69,7 @@ impl VapidKey {
 
     /// The key in a key file's text. What is not one key of P-256 is refused.
     pub fn from_file_text(text: &str) -> anyhow::Result<Self> {
-        let bytes = b64::decode(text.trim(), 64)
+        let bytes = decode(text.trim(), 64)
             .map(Zeroizing::new)
             .ok_or_else(|| anyhow!("the key file holds no key (one line of base64url)"))?;
         if bytes.len() != 32 {

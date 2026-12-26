@@ -373,12 +373,7 @@ async fn look(
                         break;
                     }
                 }
-                () = async {
-                    match retry {
-                        Some(at) => rt::sleep_until(at).await,
-                        None => std::future::pending().await,
-                    }
-                } => {
+                () = rt::until(retry) => {
                     again += 1;
                     break;
                 }

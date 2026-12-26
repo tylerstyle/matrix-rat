@@ -6,6 +6,8 @@ use std::collections::{HashMap, HashSet};
 
 use matrix_rat_engine::engine::{App, PictureKind, PicturePlacement};
 
+use crate::slots;
+
 /// Quantized cell-metric and DPR snapshot used to skip steady-frame DOM work when
 /// neither placements nor backing pixel density changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -530,22 +532,6 @@ pub fn viewer_zoomed_rects(
     })
 }
 
-/// Filters `placements` to those whose ids did not fail canvas creation.
-pub fn placed_without_failed(
-    placements: &[PicturePlacement],
-    failed_ids: &[u64],
-) -> Vec<PicturePlacement> {
-    if failed_ids.is_empty() {
-        placements.to_vec()
-    } else {
-        placements
-            .iter()
-            .copied()
-            .filter(|p| !failed_ids.contains(&p.id))
-            .collect()
-    }
-}
-
 /// Maps a frame's picture placements to unique [`PictureCanvasKey`]s, [`PictureGeometry`]s,
 /// and the underlying still `bitmap_id` (kept separate because playing slots normalize `id`
 /// out of [`PictureCanvasKey`]).
@@ -617,38 +603,6 @@ pub fn keyed_slots(
         ));
     }
     out
-}
-
-/// Result of reconciling the previous frame's active picture keys against the current frame's
-/// placements.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct PictureDiff {
-    pub remove: Vec<PictureCanvasKey>,
-    pub create: Vec<(PictureCanvasKey, PictureGeometry, u64)>,
-    pub update: Vec<(PictureCanvasKey, PictureGeometry, u64)>,
-}
-
-/// Computes minimal DOM changes between `active_keys` and `next_slots`.
-pub fn diff_slots(
-    active_keys: &HashSet<PictureCanvasKey>,
-    next_slots: Vec<(PictureCanvasKey, PictureGeometry, u64)>,
-) -> PictureDiff {
-    let mut keep = HashSet::with_capacity(next_slots.len());
-    let mut diff = PictureDiff::default();
-    for (key, geom, still_id) in next_slots {
-        keep.insert(key);
-        if active_keys.contains(&key) {
-            diff.update.push((key, geom, still_id));
-        } else {
-            diff.create.push((key, geom, still_id));
-        }
-    }
-    for &key in active_keys {
-        if !keep.contains(&key) {
-            diff.remove.push(key);
-        }
-    }
-    diff
 }
 
 /// Minimal view of [`App`] needed by [`PictureSlots`] (implemented by [`App`] in
@@ -1061,14 +1015,14 @@ impl<S> PictureSlots<S> {
             self.last_anim_rev = anim.rev;
             self.last_viewer_zoomed = viewer_zoomed;
             if !failed.is_empty() {
-                self.last_placements = placed_without_failed(placements, &failed);
+                self.last_placements = slots::placed_without_failed(placements, &failed, |p| p.id);
             }
             return (true, failed);
         }
 
         let active: HashSet<PictureCanvasKey> = self.slots.keys().copied().collect();
         let next_slots = keyed_slots(placements, anim.allowed, viewer_zoomed, anim.has_anim);
-        let diff = diff_slots(&active, next_slots);
+        let diff = slots::diff(&active, next_slots, |slot| slot.0);
 
         for key in diff.remove {
             if let Some(slot) = self.slots.remove(&key) {
@@ -1127,7 +1081,7 @@ impl<S> PictureSlots<S> {
         self.last_animate_allowed = anim.allowed;
         self.last_anim_rev = anim.rev;
         self.last_viewer_zoomed = viewer_zoomed;
-        self.last_placements = placed_without_failed(placements, &failed);
+        self.last_placements = slots::placed_without_failed(placements, &failed, |p| p.id);
         self.force_reconcile = false;
         self.update_pinned_anims(anim.has_anim, ops);
         (true, failed)
