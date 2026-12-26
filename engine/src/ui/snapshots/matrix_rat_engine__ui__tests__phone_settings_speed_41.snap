@@ -3,8 +3,7 @@ source: engine/src/ui/mod.rs
 expression: speed_v
 ---
 " ╭ Settings ───────────────────────────╮ "
-"╭│     ◂ 👋 Default ▸                ▲ │╮" Hidden by multi-width symbols: [(10, " ")]
-"││   Big emoji             ● on        ││"
+"╭│   Big emoji             ● on      ▲ │╮"
 "││   Animated pictures     ◂ auto ▸    ││"
 "││ Behaviour                           ││"
 "││   Esc closes the chat   ● on        ││"
@@ -15,7 +14,8 @@ expression: speed_v
 "││   Read markers          ● on        ││"
 "││   Remove picture metadata           ││"
 "││     ○ off                           ││"
-"││   Notifications         ○ off Allow ││"
+"││   Notifications                     ││"
+"││     ○ browser   Allow               ││"
 "││   Notifications when closed         ││"
 "││     ○ not available                 ││"
 "││   Do not disturb        ○ off       ││"

@@ -72,6 +72,16 @@ pub(crate) struct PushState {
     next_request: u64,
 }
 
+impl PushState {
+    /// At the start: what is wanted, before anything is known of the browser and the server.
+    pub(super) fn new(wanted: bool) -> Self {
+        Self {
+            wanted,
+            ..Self::default()
+        }
+    }
+}
+
 /// Hand-written: the offer names the server (and its `Debug` says nothing of it), the
 /// language is the user's.
 impl std::fmt::Debug for PushState {

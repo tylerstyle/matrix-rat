@@ -1362,7 +1362,7 @@ impl App {
         } else {
             demo_rooms()
         };
-        let mut app = Self::with_theme(theme, rooms, probes, storage);
+        let mut app = Self::with_theme(theme, rooms, config, probes, storage);
         app.is_demo = matrix.is_none();
         if matrix.is_some() {
             app.sync = Some(SyncStatus::Connecting);
@@ -1371,22 +1371,9 @@ impl App {
         app.truecolor = truecolor;
         app.no_color = app.probes.no_color();
         app.theme_names = Theme::available(app.storage.as_ref());
-        app.sidebar.width = config.sidebar_width;
-        app.sidebar.hidden = config.sidebar_hidden;
-        app.typing_notices = config.typing_notices;
-        app.read_receipts = config.read_receipts;
-        app.do_not_disturb = config.do_not_disturb;
-        app.window_title = config.window_title;
-        app.read_markers = config.read_markers;
-        app.remove_picture_metadata = config.remove_picture_metadata;
-        app.search_history = config.search_history;
-        app.esc_closes_chat = config.esc_closes_chat;
-        app.rooms_bar = config.rooms_bar;
-        app.mouse = config.mouse;
         app.found.image_mode = config.images;
         app.found.secret_store = config.secret_store;
         app.found.ignored_settings = config.ignored.clone();
-        app.download_dir = config.download_dir.clone();
         app.audio = playback::AudioState::new(
             app.probes.as_ref(),
             &config.audio_player,
@@ -1397,26 +1384,7 @@ impl App {
         app.collect
             .set_summary_setting(&config.summary_command, app.probes.as_ref());
         app.notification_click_command = Some(config.notification_click_command.clone());
-        app.room_previews = config.room_previews;
-        app.link_previews = config.link_previews;
-        app.date_style = config.date_style;
-        app.skin_tone = config.skin_tone;
-        app.big_emoji = config.big_emoji;
-        app.animated_images = config.animated_images;
-        app.images.set_animated_images(config.animated_images);
-        app.quick_reactions_config = config.quick_reactions.clone();
-        app.phone_enter = config.phone_enter;
-        app.text_size = config
-            .text_size
-            .clamp(crate::config::TEXT_SIZE_MIN, crate::config::TEXT_SIZE_MAX);
-        app.record_voice = config.record_voice;
-        app.push.wanted = config.push_when_closed;
-        app.notify_mode = config.notifications;
         app.notify_auto = app.probes.notify_auto();
-        if config.notifications != crate::notify::NotifyMode::Off {
-            app.notify_mode_on = config.notifications;
-        }
-        app.notification_preview = config.notification_preview;
         app.color_scheme = color_scheme;
         app.base_theme = config.theme.clone();
         app.theme_dark = dark.clone();
@@ -1467,21 +1435,43 @@ impl App {
         let mut app = Self::with_theme(
             Theme::builtin(DEFAULT_THEME).expect("default theme"),
             demo_rooms(),
+            &Self::demo_config(),
             Box::new(crate::probes::TestProbes::default()),
             Box::new(crate::storage::FsStorage::default()),
         );
-        // Not the machine's own folder, so screens look the same everywhere.
-        app.download_dir = "~/Downloads".to_owned();
         app.caught_up = true;
         app
     }
 
+    /// The settings of [`Self::demo`]: the defaults, but for what is named here.
+    #[cfg(any(test, feature = "fuzzing"))]
+    fn demo_config() -> Config {
+        Config {
+            // One line a room: most of the screens the tests look at have the list in them.
+            room_previews: false,
+            // Not the machine's own folder, so screens look the same everywhere.
+            download_dir: "~/Downloads".to_owned(),
+            ..Config::default()
+        }
+    }
+
+    /// The app in `theme` with the plain values of `config`. What of it needs the machine
+    /// (programs, themes, keys) is [`Self::new_in_scheme`]'s.
     fn with_theme(
         theme: Theme,
         rooms: Vec<Room>,
+        config: &Config,
         probes: Box<dyn Probes>,
         storage: Box<dyn Storage>,
     ) -> Self {
+        use crate::notify::NotifyMode;
+        let mut images = crate::images::ImageStore::new(crate::images::Graphics::halfblocks());
+        images.set_animated_images(config.animated_images);
+        // What switching the notifications on brings back.
+        let notify_mode_on = match config.notifications {
+            NotifyMode::Off | NotifyMode::Auto => NotifyMode::Auto,
+            on @ (NotifyMode::Desktop | NotifyMode::Terminal) => on,
+        };
         Self {
             platform: crate::platform::Platform::Terminal,
             browser_login: true,
@@ -1510,7 +1500,8 @@ impl App {
             active: 0,
             focus: Pane::Composer,
             sidebar: SidebarState {
-                width: Config::default().sidebar_width,
+                width: config.sidebar_width,
+                hidden: config.sidebar_hidden,
                 ..SidebarState::default()
             },
             timeline: TimelineState::default(),
@@ -1537,8 +1528,8 @@ impl App {
             first_room: Default::default(),
             reopen_room: None,
             chat_closed: false,
-            esc_closes_chat: true,
-            rooms_bar: true,
+            esc_closes_chat: config.esc_closes_chat,
+            rooms_bar: config.rooms_bar,
             active_from: None,
             mention_from: None,
             room_history: Vec::new(),
@@ -1552,39 +1543,41 @@ impl App {
             field_taken: None,
             field_stale: false,
             field_place: None,
-            typing_notices: true,
-            read_receipts: true,
-            do_not_disturb: false,
-            window_title: true,
+            typing_notices: config.typing_notices,
+            read_receipts: config.read_receipts,
+            do_not_disturb: config.do_not_disturb,
+            window_title: config.window_title,
             title_written: None,
             found: Default::default(),
-            read_markers: true,
-            remove_picture_metadata: false,
-            search_history: true,
+            read_markers: config.read_markers,
+            remove_picture_metadata: config.remove_picture_metadata,
+            search_history: config.search_history,
             history_run: crate::matrix::HistoryRun::Off,
-            mouse: true,
+            mouse: config.mouse,
             pending_copy: None,
-            notify_mode: crate::notify::NotifyMode::Off,
-            notify_mode_on: crate::notify::NotifyMode::Auto,
+            notify_mode: config.notifications,
+            notify_mode_on,
             notify_auto: crate::notify::NotifyMode::Terminal,
             notification_permission: crate::notify::NotificationPermission::Default,
-            notification_preview: true,
+            notification_preview: config.notification_preview,
             count_notices: Vec::new(),
             detailed_notices: Default::default(),
             counted_notices: Default::default(),
-            room_previews: false,
-            link_previews: crate::config::LinkPreviews::Off,
-            date_style: crate::dates::DateStyle::DayMonth,
-            skin_tone: crate::emoji::SkinTone::Default,
-            big_emoji: true,
-            animated_images: crate::config::AnimatedImages::Auto,
-            quick_reactions_config: None,
+            room_previews: config.room_previews,
+            link_previews: config.link_previews,
+            date_style: config.date_style,
+            skin_tone: config.skin_tone,
+            big_emoji: config.big_emoji,
+            animated_images: config.animated_images,
+            quick_reactions_config: config.quick_reactions.clone(),
             today: crate::dates::Clock::System.today(),
             date_clock: crate::dates::Clock::System,
-            phone_enter: crate::config::PhoneEnter::Newline,
-            text_size: crate::config::TEXT_SIZE_DEFAULT,
-            record_voice: false,
-            push: Default::default(),
+            phone_enter: config.phone_enter,
+            text_size: config
+                .text_size
+                .clamp(crate::config::TEXT_SIZE_MIN, crate::config::TEXT_SIZE_MAX),
+            record_voice: config.record_voice,
+            push: push::PushState::new(config.push_when_closed),
             doctor_generation: 0,
             previews: crate::previews::PreviewStore::default(),
             spaces: Vec::new(),
@@ -1596,7 +1589,7 @@ impl App {
             logged_out: false,
             session_started: None,
             pending_notices: Vec::new(),
-            download_dir: String::new(),
+            download_dir: config.download_dir.clone(),
             notification_click_command: None,
             saving: Default::default(),
             saved: Default::default(),
@@ -1629,7 +1622,7 @@ impl App {
             suspend_requested: false,
             editor_request: None,
             dirty: true,
-            images: crate::images::ImageStore::new(crate::images::Graphics::halfblocks()),
+            images,
             threads: Default::default(),
             attach: Default::default(),
             big_uploads: Default::default(),
@@ -14716,6 +14709,52 @@ mod tests {
                         assert!(app.modal.is_some() || app.toast.is_some(), "{at}");
                     }
                 }
+            }
+        }
+    }
+
+    /// What the file says is there from the start: with one that changes every setting,
+    /// each says something else than without a file.
+    #[test]
+    fn every_setting_of_the_file_is_the_apps_from_the_start() {
+        let started = |config: &Config, platform: Platform| {
+            assert!(config.ignored.is_empty());
+            let mut app = App::new_in_scheme(
+                config,
+                Box::new(crate::storage::MemStorage::default()),
+                Box::new(crate::probes::NothingHere),
+                None,
+                ColorScheme::Dark,
+            );
+            app.set_platform(platform);
+            app.set_audio_formats(crate::audio::Formats::ALL);
+            app.set_voice_recording_supported(true);
+            app.on_notification_permission(crate::notify::NotificationPermission::Granted);
+            app
+        };
+        let changed = crate::config::EVERY_SETTING_CHANGED.replace("\"desktop\"", "\"off\"");
+        let changed = Config::parse(&changed).unwrap();
+        for platform in [Platform::Terminal, Platform::Browser] {
+            let before = started(&Config::default(), platform);
+            let after = started(&changed, platform);
+            for setting in Setting::ALL {
+                let of_the_file = match setting.kind() {
+                    SettingKind::Switch | SettingKind::Choice | SettingKind::Text(_) => true,
+                    SettingKind::Page | SettingKind::State => false,
+                };
+                if !of_the_file || !setting.available_on(platform) {
+                    continue;
+                }
+                // Its row says what the server offers.
+                if setting == Setting::PushWhenClosed {
+                    assert_eq!((before.push.wanted, after.push.wanted), (false, true));
+                    continue;
+                }
+                assert_ne!(
+                    before.setting_value(setting),
+                    after.setting_value(setting),
+                    "{setting:?} on {platform:?}"
+                );
             }
         }
     }
