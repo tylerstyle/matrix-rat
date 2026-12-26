@@ -70,6 +70,12 @@ impl First {
         let text = self.text.get()?;
         (!self.told.swap(true, Ordering::Relaxed)).then(|| text.clone())
     }
+
+    /// The UI is not told this one any more, whoever still reads it: they may find there what
+    /// the UI wrote since.
+    fn is_over(&self) {
+        self.told.store(true, Ordering::Relaxed);
+    }
 }
 
 /// What a session knows of the stored draft of one conversation.
@@ -80,6 +86,14 @@ struct Conversation {
     asked: bool,
     /// How often it could not be read as a draft was to go below it.
     unread: u8,
+}
+
+impl Conversation {
+    /// `first` it is from now on.
+    fn replace(&mut self, first: First) {
+        self.first.is_over();
+        self.first = Arc::new(first);
+    }
 }
 
 /// The stored drafts of a session's rooms and threads (named as by [`threads::key`]).
@@ -142,7 +156,7 @@ impl StoredDrafts {
         let conversation = self.conversation(room.room_id().as_str(), thread);
         if !below {
             // The UI knows better from here on: there is nothing to tell it.
-            conversation.first = Arc::new(First {
+            conversation.replace(First {
                 told: true.into(),
                 ..First::default()
             });
@@ -158,7 +172,7 @@ impl StoredDrafts {
             Err(err) => {
                 tracing::warn!(why = %logsafe::kind_any(&err), "a stored draft that cannot be read is replaced");
                 // Nothing to go below from now on: what is read next is the user's own text.
-                conversation.first = Arc::new(First {
+                conversation.replace(First {
                     text: OnceCell::new_with(Some(String::new())),
                     ..First::default()
                 });
@@ -168,15 +182,14 @@ impl StoredDrafts {
         save(room, thread, text).await
     }
 
-    /// The room is gone: what is stored for it is told again, should it come back. By a new
-    /// read: one that is under way tells nothing any more, as it may find there what the UI
-    /// wrote since.
+    /// The room is gone: what is stored for it is told again, should it come back, by a new
+    /// read ([`First::is_over`]).
     pub fn forget_room(&mut self, room_id: &str) {
         let in_room = threads::key(room_id, Some(""));
         self.conversations.retain(|key, conversation| {
             let stays = key != room_id && !key.starts_with(&in_room);
             if !stays {
-                conversation.first.told.store(true, Ordering::Relaxed);
+                conversation.first.is_over();
             }
             stays
         });
@@ -277,11 +290,11 @@ mod tests {
         assert_eq!(below_stored("renew", "new"), "renew\n\nnew");
     }
 
-    /// The room went and came back while its draft was still read for the first opening, and
-    /// something was written there meanwhile: the UI is told by the read of the next opening
-    /// alone, and never its own text.
+    /// What is stored was still read for the opening of a conversation as the UI wrote there
+    /// what replaces it, or as it was given up, or as the room went and came back: that read
+    /// tells nothing any more, for it finds the UI's own text.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_read_from_before_the_room_was_forgotten_tells_nothing() {
+    async fn a_read_that_is_overtaken_tells_nothing() {
         const ROOM: &str = "!drafts:localhost";
         let server = Server {
             joined: vec![ROOM],
@@ -292,6 +305,7 @@ mod tests {
             .get_room(&RoomId::parse(ROOM).expect("a room id"))
             .expect("the account is in the room");
         for thread in [None, Some("$root:localhost")] {
+            // The room came back.
             save(&room, thread, "old".to_owned()).await.expect("saved");
             let mut drafts = StoredDrafts::default();
             let before = drafts.tell(ROOM, thread).expect("not told yet");
@@ -303,6 +317,32 @@ mod tests {
             assert_eq!(read.expect("it can be read"), "old\n\nnew");
             assert_eq!(before.to_tell(), None);
             assert_eq!(after.to_tell().as_deref(), Some("old"));
+
+            // Replaced, and given up. (Also where the room goes after that.)
+            for (below, goes) in [(false, false), (false, true), (true, false), (true, true)] {
+                save(&room, thread, "old".to_owned()).await.expect("saved");
+                let mut drafts = StoredDrafts::default();
+                let before = drafts.tell(ROOM, thread).expect("not told yet");
+                if below {
+                    drafts.failing.store(READS + 1, Ordering::SeqCst);
+                    for _ in 0..READS {
+                        let saved = drafts.save(&room, thread, "new".to_owned(), true).await;
+                        assert!(saved.is_err());
+                    }
+                }
+                let written = drafts.save(&room, thread, "new".to_owned(), below).await;
+                written.expect("saved");
+                if goes {
+                    drafts.forget_room(ROOM);
+                }
+                let read = before.read(&room, thread).await;
+                assert_eq!(read.expect("it can be read"), "new");
+                assert_eq!(
+                    before.to_tell(),
+                    None,
+                    "below: {below}, the room goes: {goes}"
+                );
+            }
         }
     }
 
