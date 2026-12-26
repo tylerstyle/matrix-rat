@@ -803,8 +803,8 @@ pub(crate) fn query_terms(query: &str) -> Vec<&str> {
 pub(super) mod testing {
     use matrix_sdk::Room;
     use matrix_sdk::deserialized_responses::{
-        AlgorithmInfo, DecryptedRoomEvent, EncryptionInfo, TimelineEvent, UnsignedDecryptionResult,
-        UnsignedEventLocation, VerificationState,
+        AlgorithmInfo, DecryptedRoomEvent, EncryptionInfo, TimelineEvent, UnableToDecryptInfo,
+        UnableToDecryptReason, UnsignedDecryptionResult, UnsignedEventLocation, VerificationState,
     };
     use matrix_sdk::ruma::serde::Raw;
     use matrix_sdk_base::event_cache::store::EventCacheStoreLockState;
@@ -876,6 +876,30 @@ pub(super) mod testing {
                 None,
             ),
         }
+    }
+
+    /// The message `id` as it comes when there is no key for it.
+    pub fn locked(id: &str) -> TimelineEvent {
+        let mut event = message(
+            id,
+            json!({
+                "algorithm": "m.megolm.v1.aes-sha2",
+                "ciphertext": "sealed",
+                "device_id": "DEVICE",
+                "sender_key": "key",
+                "session_id": "session",
+            }),
+        );
+        event["type"] = json!("m.room.encrypted");
+        TimelineEvent::from_utd(
+            Raw::from_json_string(event.to_string()).unwrap(),
+            UnableToDecryptInfo {
+                session_id: Some("session".into()),
+                reason: UnableToDecryptReason::MissingMegolmSession {
+                    withheld_code: None,
+                },
+            },
+        )
     }
 
     /// `message` with `edit` sent along by the server. `edit_came` is what the SDK found

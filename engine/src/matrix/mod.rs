@@ -6450,26 +6450,12 @@ async fn latest_message(
     direct: bool,
     ignored: &tokio::sync::watch::Receiver<safety::IgnoredSet>,
 ) -> Option<String> {
-    use matrix_sdk_ui::timeline::{LatestEventValue, RoomExt};
-    let (own, sender, profile, content) = match room.latest_event().await {
-        LatestEventValue::Remote {
-            is_own,
-            sender,
-            profile,
-            content,
-            ..
-        } => {
-            let content = latest::as_it_counts(room, content).await?;
-            (is_own, sender, profile, content)
-        }
-        LatestEventValue::Local {
-            sender,
-            profile,
-            content,
-            ..
-        } => (true, sender, profile, content),
-        LatestEventValue::RemoteInvite { .. } | LatestEventValue::None => return None,
-    };
+    let latest::Latest {
+        own,
+        sender,
+        profile,
+        content,
+    } = latest::message(room).await?;
     if !own && safety::is_ignored_in(ignored, &sender) {
         return None;
     }
@@ -7577,11 +7563,11 @@ mod tests {
         assert_eq!(after[0].preview.as_deref(), Some("bob: newest message"));
     }
 
-    /// The room list's line of `room` when the SDK takes `latest` for its latest message.
-    async fn line_of(
+    /// Has the SDK take `latest` for the latest message of `room`.
+    async fn has_latest(
         room: &matrix_sdk::Room,
         latest: &matrix_sdk::deserialized_responses::TimelineEvent,
-    ) -> Option<String> {
+    ) {
         use matrix_sdk::latest_events::LatestEventValue;
         use matrix_sdk_base::RoomInfoNotableUpdateReasons;
 
@@ -7591,22 +7577,48 @@ mod tests {
             (info, RoomInfoNotableUpdateReasons::NONE)
         })
         .await;
+    }
+
+    /// It is known from now on whether `room` is encrypted.
+    async fn encryption_is_known(room: &matrix_sdk::Room) {
+        use matrix_sdk_base::RoomInfoNotableUpdateReasons;
+
+        room.update_room_info(|mut info| {
+            info.mark_encryption_state_synced();
+            (info, RoomInfoNotableUpdateReasons::NONE)
+        })
+        .await;
+    }
+
+    /// The room list's line of `room` when the SDK takes `latest` for its latest message.
+    async fn line_of(
+        room: &matrix_sdk::Room,
+        latest: &matrix_sdk::deserialized_responses::TimelineEvent,
+    ) -> Option<String> {
+        has_latest(room, latest).await;
         let (_ignore, ignored) = tokio::sync::watch::channel(safety::IgnoredSet::default());
         latest_message(&RoomListItem::from(room.clone()), false, &ignored).await
     }
 
-    /// An encrypted room and one that is not (`!sealed:localhost`, `!open:localhost`).
-    async fn sealed_and_open() -> (super::spaces::fake::Server, Client) {
+    /// The rooms of [`sealed_and_open`].
+    fn sealed_and_open_rooms() -> serde_json::Value {
         use super::spaces::fake;
         use serde_json::json;
 
         let encryption = json!({ "algorithm": "m.megolm.v1.aes-sha2" });
         let encryption = fake::state("m.room.encryption", "", encryption);
-        let server = fake::Server::start(json!({ "join": {
+        json!({ "join": {
             "!sealed:localhost": fake::joined(false, vec![encryption]),
             "!open:localhost": fake::joined(false, vec![]),
-        } }))
-        .await;
+        } })
+    }
+
+    /// An encrypted room and one that is not, which is not known yet (`!sealed:localhost`,
+    /// `!open:localhost`).
+    async fn sealed_and_open() -> (super::spaces::fake::Server, Client) {
+        use super::spaces::fake;
+
+        let server = fake::Server::start(sealed_and_open_rooms()).await;
         let client = fake::client(&server).await;
         (server, client)
     }
@@ -7646,7 +7658,6 @@ mod tests {
         use super::search::testing::Came::{Encrypted, InTheClear};
         use super::search::testing::{edit, event, text};
         use matrix_sdk::ruma::room_id;
-        use matrix_sdk_base::RoomInfoNotableUpdateReasons;
 
         let (_server, client) = sealed_and_open().await;
         let is = |says: &str| Some(format!("ann: {says}"));
@@ -7659,12 +7670,106 @@ mod tests {
         // Whether this room is encrypted is not known yet, then it is known not to be.
         let open = client.get_room(room_id!("!open:localhost")).unwrap();
         assert_eq!(line_of(&open, &in_the_clear).await, None);
-        open.update_room_info(|mut info| {
-            info.mark_encryption_state_synced();
-            (info, RoomInfoNotableUpdateReasons::NONE)
-        })
-        .await;
+        encryption_is_known(&open).await;
         assert_eq!(line_of(&open, &in_the_clear).await, is("in the clear"));
+    }
+
+    /// A message that cannot be decrypted was encrypted, whatever is known of its room.
+    #[tokio::test]
+    async fn a_line_shows_no_edit_in_the_clear_of_a_message_that_cannot_be_decrypted() {
+        use super::search::testing::Came::{Encrypted, InTheClear};
+        use super::search::testing::{edit, event, keep, locked, text};
+        use matrix_sdk::ruma::room_id;
+
+        let (_server, client) = sealed_and_open().await;
+        let is = |says: &str| Some(format!("ann: {says}"));
+        let edited = edit("$2", "$1", 2_000, text("as edited"));
+        let mut by_bob = edit("$3", "$1", 2_000, text("as edited by bob"));
+        by_bob["sender"] = "@bob:localhost".into();
+        let in_the_clear = event(&edit("$4", "$1", 3_000, text("in the clear")), InTheClear);
+
+        let open = client.get_room(room_id!("!open:localhost")).unwrap();
+        encryption_is_known(&open).await;
+        for id in ["!open:localhost", "!sealed:localhost"] {
+            let room = client.get_room(id.try_into().unwrap()).unwrap();
+            keep(&room, &[locked("$1"), in_the_clear.clone()]).await;
+            let lines = [
+                line_of(&room, &in_the_clear).await,
+                line_of(&room, &event(&by_bob, Encrypted)).await,
+                line_of(&room, &event(&edited, Encrypted)).await,
+            ];
+            let wanted = [
+                is("encrypted message"),
+                is("encrypted message"),
+                is("as edited"),
+            ];
+            assert_eq!(lines, wanted, "{id}");
+        }
+    }
+
+    /// An edit that counts is shown also where the cache has only the message it is of.
+    #[tokio::test]
+    async fn a_line_shows_an_edit_that_counts_though_the_cache_does_not_have_it() {
+        use super::search::testing::Came::{Encrypted, InTheClear};
+        use super::search::testing::{edit, event, keep, message, text};
+        use matrix_sdk::ruma::room_id;
+
+        let (_server, client) = sealed_and_open().await;
+        let sealed = client.get_room(room_id!("!sealed:localhost")).unwrap();
+        keep(
+            &sealed,
+            &[event(&message("$1", text("as sent")), Encrypted)],
+        )
+        .await;
+        let edited = edit("$2", "$1", 2_000, text("as edited"));
+        for (came, says) in [(Encrypted, "ann: as edited"), (InTheClear, "ann: as sent")] {
+            let line = line_of(&sealed, &event(&edited, came)).await;
+            assert_eq!(line.as_deref(), Some(says));
+        }
+    }
+
+    /// Who wrote it and what it says are of one event, also when the next one comes while
+    /// the line is worked out (that one gets a line of its own).
+    #[tokio::test]
+    async fn a_line_is_made_of_one_event_though_the_next_one_comes_meanwhile() {
+        use super::search::testing::Came::{Encrypted, InTheClear};
+        use super::search::testing::{edit, event, keep, message, text};
+        use super::spaces::fake;
+        use matrix_sdk::ruma::room_id;
+
+        let folder = std::env::temp_dir().join(format!(
+            "matrix-rat-test-{}-line-of-one-event",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let server = fake::Server::start(sealed_and_open_rooms()).await;
+        let client = fake::client_with_databases(&server, &folder).await;
+        let sealed = client.get_room(room_id!("!sealed:localhost")).unwrap();
+        let sent = event(&message("$1", text("as sent")), Encrypted);
+        let in_the_clear = event(&edit("$2", "$1", 2_000, text("in the clear")), InTheClear);
+        let mut hello = message("$3", text("hello"));
+        hello["sender"] = "@bob:localhost".into();
+        let hello = event(&hello, Encrypted);
+        keep(&sealed, &[sent, in_the_clear.clone(), hello.clone()]).await;
+
+        let (_ignore, ignored) = tokio::sync::watch::channel(safety::IgnoredSet::default());
+        let item = RoomListItem::from(sealed.clone());
+        let mut lines = Vec::new();
+        for (latest, next) in [(&in_the_clear, &hello), (&hello, &in_the_clear)] {
+            has_latest(&sealed, latest).await;
+            let mut line = Box::pin(latest_message(&item, false, &ignored));
+            // It waits for the database.
+            assert!(
+                futures::poll!(line.as_mut()).is_pending(),
+                "the line is there at once: this test shows nothing"
+            );
+            has_latest(&sealed, next).await;
+            lines.push(line.await.unwrap());
+        }
+        assert_eq!(lines, ["ann: as sent", "bob: hello"]);
+        drop((item, sealed, client));
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     /// The session loop hydrates a room's line as soon as the room list has the room,
