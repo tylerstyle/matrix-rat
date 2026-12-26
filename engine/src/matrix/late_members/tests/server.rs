@@ -30,8 +30,6 @@ use crate::matrix::{
     MatrixCmd, MatrixEvent, MatrixEventRx, MatrixHandle, SecretStoreMode, WorkerOptions, spawn_with,
 };
 
-mod devices;
-
 /// The app's folder, gone with the stage, also when a test fails.
 struct Folder(PathBuf);
 
@@ -48,8 +46,6 @@ struct Stage {
     /// Ann somewhere else: makes the rooms and invites. It never syncs again.
     elsewhere: Client,
     bob: Client,
-    /// Bob's name and password.
-    bobs: (String, String),
     /// What bob could read.
     read: UnboundedReceiver<String>,
     had: HashSet<String>,
@@ -67,11 +63,6 @@ fn app(root: &std::path::Path) -> (MatrixHandle, MatrixEventRx) {
 
 impl Stage {
     async fn new(what: &str) -> Self {
-        Self::at(what, homeserver()).await
-    }
-
-    /// With the server at `address` for ann's app.
-    async fn at(what: &str, address: String) -> Self {
         trace();
         let (ann_name, ann_password) = new_account("lateann").await;
         let (bob_name, bob_password) = new_account("latebob").await;
@@ -106,7 +97,7 @@ impl Stage {
         });
         let (ann, mut events) = app(&root.0);
         ann.send(MatrixCmd::LoginPassword {
-            homeserver: address,
+            homeserver: homeserver(),
             username: ann_name,
             password: ann_password.into(),
         });
@@ -119,7 +110,6 @@ impl Stage {
             events,
             elsewhere,
             bob,
-            bobs: (bob_name, bob_password),
             read,
             had: HashSet::new(),
             keys,
