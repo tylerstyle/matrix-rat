@@ -1,7 +1,7 @@
 //! Room bridge state (`m.bridge` and `uk.half-shot.bridge`, MSC2346) and UI-only
 //! suppression of [`Shield::SenderMismatch`] for the room's own bridge bot.
 //!
-//! `matrix-sdk-ui 0.20.0`'s `SyncService` hardcodes `DEFAULT_REQUIRED_STATE` without
+//! `matrix-sdk-ui 0.21.0`'s `SyncService` hardcodes `DEFAULT_REQUIRED_STATE` without
 //! `m.bridge` or `uk.half-shot.bridge`, and under MSC4186 (`State::After`) `matrix-sdk-base`
 //! only writes `required_state` into the room state store (not live state events arriving
 //! in `timeline`). This module therefore:
@@ -20,7 +20,7 @@
 //! 5. Caches each bridge bot's non-blacklisted Curve25519 keys per bot in memory (filled
 //!    lazily from the local crypto store, never the network), invalidated by
 //!    `devices_stream` updates (`new`/`changed`), room bot changes, and `Lagged`.
-//!    (`matrix-sdk-crypto 0.20.0`'s `DeviceUpdates` maps `new` and `changed` only and
+//!    (`matrix-sdk-crypto 0.21.0`'s `DeviceUpdates` maps `new` and `changed` only and
 //!    omits `DeviceChanges::deleted`; rotations/blacklisting still invalidate via
 //!    `new`/`changed`, while pure deletion without replacement refreshes on bot-set
 //!    change, `Lagged`, or restart.)

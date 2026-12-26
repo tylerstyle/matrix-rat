@@ -1140,7 +1140,7 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
         })?;
     }
 
-    // Hidden file picker (step 16): chosen files are read into `App::on_files`, cancel
+    // Hidden file picker (step 16): chosen files are read into `App::on_files_for`, cancel
     // resets the input and leaves the app as it was.
     let picker: EventTarget = shell.files().picker().clone().into();
     on(&picker, "change", {
@@ -1153,7 +1153,7 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
     })?;
 
     // Step 16: drops anywhere on the page always prevent navigation while the app runs;
-    // dropped files go to `App::on_files` and drops without files (links, text) are
+    // dropped files go to `App::on_files_for` and drops without files (links, text) are
     // ignored.
     for kind in ["dragenter", "dragover"] {
         on(&document, kind, {
@@ -1518,7 +1518,7 @@ fn keydown(shell: &Rc<Shell>, event: &KeyboardEvent) {
     shell.run_gesture(Work::Input(InputEvent::Key(key)), GestureFocus::KeyOrBar);
 }
 
-/// Pasted files and pictures go to `App::on_files`; otherwise pasted text becomes
+/// Pasted files and pictures go to `App::on_files_for`; otherwise pasted text becomes
 /// `InputEvent::Paste(text)` while the grid takes keys and on a computer, or pastes natively
 /// into a phone's `#field` when focused (and `input` carries the result to the engine as `InputEvent::Edit`).
 fn paste(shell: &Rc<Shell>, event: &ClipboardEvent) {

@@ -4451,11 +4451,10 @@ impl Worker {
                         } else if let State::Error(err) = &state
                             && let Some(soft_logout) = token_rejected(err)
                         {
-                            // Since matrix-sdk-ui 0.20 a token the server no longer takes ends
-                            // the service with an error (it went offline before). The session
-                            // change below says the same and comes first; this ends the
-                            // session the same way should that one be missed, so that it never
-                            // just stops with "sync error".
+                            // A token the server no longer takes ends the service with an
+                            // error, as every failure does. The session change below says the
+                            // same and comes first; this ends the session the same way should
+                            // that one be missed, so that it never just stops with "sync error".
                             tracing::warn!(
                                 soft_logout,
                                 "the server no longer accepts this session"
@@ -5841,10 +5840,6 @@ async fn restart_stalled(sync: std::sync::Arc<SyncService>, started: SyncStarted
 /// How often a failed save of refreshed tokens is tried again.
 const TOKENS_RETRY: Duration = Duration::from_secs(30);
 
-/// Saves the session each time the SDK refreshed its tokens (`save` says whether it
-/// worked). A save that failed is tried again every `retry` until one works, and `tell`
-/// hears when it starts to fail (`false`) and when it works again (`true`), for the app
-/// to say so until then.
 /// What a save of the session's tokens needs.
 #[derive(Clone)]
 struct TokenSave {
@@ -5936,6 +5931,10 @@ async fn save_unless_fenced(
     }
 }
 
+/// Saves the session each time the SDK refreshed its tokens (`save` says whether it
+/// worked). A save that failed is tried again every `retry` until one works, and `tell`
+/// hears when it starts to fail (`false`) and when it works again (`true`), for the app
+/// to say so until then.
 #[cfg(test)]
 async fn keep_tokens_saved<F: Future<Output = TokensSave>>(
     changes: tokio::sync::broadcast::Receiver<SessionChange>,
@@ -6100,7 +6099,7 @@ async fn start_sync(sync: &SyncService, started: &SyncStarted) {
 /// encryption's) have ended: no sync request starts after it. `started` is when the sync
 /// last started ([`start_sync`]).
 ///
-/// `SyncService::stop` alone can miss (matrix-sdk-ui 0.20): the SDK tells each loop to stop
+/// `SyncService::stop` alone can miss (matrix-sdk-ui 0.21.0): the SDK tells each loop to stop
 /// on a channel that keeps the word only for a loop that already listens, and a loop
 /// listens once it has had its first turn. Stopped right after a start, the word is lost,
 /// and `stop` waits for that loop while it syncs on, until the sync fails (a test of
@@ -6111,7 +6110,7 @@ async fn start_sync(sync: &SyncService, started: &SyncStarted) {
 /// - should the room list's loop miss the word all the same, it is told again while the
 ///   stop is under way, with `RoomListService::stop_sync`. The SDK hides that one from its
 ///   documentation ("only for testing") but sends just that itself; the SDK is pinned
-///   (`=0.20.0`), so a change of it shows here first. Once that loop has ended, the SDK
+///   (`=0.21.0`), so a change of it shows here first. Once that loop has ended, the SDK
 ///   stops the encryption's;
 /// - a stop cut short before (by a timeout, or with the task of [`SyncOpRunner`] it ran
 ///   in) has left the SDK's supervisor ending the loops on its own, and `stop` then finds
@@ -6239,9 +6238,9 @@ fn sync_why(err: &matrix_sdk_ui::sync_service::Error) -> crate::logsafe::Why {
     }
 }
 
-/// Whether the sync failed in the event cache. matrix-sdk 0.20 puts a room's new events
-/// into its chain in memory before it stores them (`RoomEventCacheStateLock::handle_sync`)
-/// and keeps them there when the store fails; every later sync of that room then fails
+/// Whether the sync failed in the event cache. matrix-sdk 0.21.0 puts a room's new events
+/// into its chain in memory before it stores them (`handle_sync` in its room event cache's
+/// state) and keeps them there when the store fails; every later sync of that room then fails
 /// against the store ("item not found"), until the event cache starts anew. On an iPhone a
 /// reload of the page did that (2026-12-03, agy's Task 211: one aborted IndexedDB
 /// transaction was enough).

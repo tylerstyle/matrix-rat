@@ -129,7 +129,7 @@ mod user_fs;
 #[cfg(not(target_family = "wasm"))]
 mod watch;
 
-/// What a shell outside this crate drives (the web app's shell in phase 2); the terminal
+/// What a shell outside this crate drives (the web app's shell); the terminal
 /// shell inside the crate (`shell::terminal`) uses the same items. The app is made with
 /// [`App::new_in_scheme`](engine::App::new_in_scheme) from a [`Config`](engine::Config),
 /// a [`Storage`](engine::Storage) of the shell's, the [`Probes`](engine::Probes) (in

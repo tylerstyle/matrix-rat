@@ -815,8 +815,8 @@ impl Shell {
                     }));
                 }
             }
-            // Step 18: notes (`keep_notes_stored`) have nothing to keep in the browser
-            // until its notifications and recordings come.
+            // No `keep_notes_stored`: notes are what the user's own programs wrote, and
+            // the browser has none to run.
         }
 
         let coarse = dom::coarse_pointer();
@@ -3181,8 +3181,6 @@ impl Shell {
                 OsRequest::DownloadSecret { name, text } => {
                     files_dom::download_text(&name, &text);
                 }
-                // Composer menu "Paste" fallback on mobile: read plain text inside the
-                // user's tap gesture via `navigator.clipboard.readText()`.
                 OsRequest::EstimateStorage { generation } => {
                     let weak = Rc::downgrade(self);
                     wasm_bindgen_futures::spawn_local(async move {
@@ -3196,6 +3194,8 @@ impl Shell {
                         );
                     });
                 }
+                // Composer menu "Paste" fallback on mobile: read plain text inside the
+                // user's tap gesture via `navigator.clipboard.readText()`.
                 OsRequest::ReadClipboard { id } => {
                     let weak_ok = Rc::downgrade(self);
                     let weak_err = Rc::downgrade(self);
