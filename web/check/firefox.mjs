@@ -2414,8 +2414,9 @@ parts.offline = async () => {
       chatOf(await tab.text()).includes("written without a network"),
     );
     await tab.shot("no-network");
-    // The page loaded again without a network: from what the browser kept. (The page that was there shows
-    // the same, so it has to be another one.)
+    // The page loaded again without a network: from what the service worker kept. (The page that was there
+    // shows the same, so it has to be another one. And the browser's own cache can open the app for a
+    // while, too, so the service worker has to be the one in charge of it.)
     await tab.eval("window.__beforeReload = true");
     const loaded = await tab.page.reload({ waitUntil: "commit", timeout: 15000 }).then(
       () => "yes",
@@ -2427,10 +2428,11 @@ parts.offline = async () => {
       "the kept room",
     );
     const other = await tab.eval("window.__beforeReload === undefined").catch(() => false);
+    const worker = await tab.eval("!!navigator.serviceWorker.controller").catch(() => false);
     ok(
       "loaded again without a network, the app opens and shows the room",
-      loaded === "yes" && other && kept && kept.split("\n")[0].includes(name),
-      `loaded: ${loaded}, another page: ${other}, ${kept ? word(kept) : "no room"}`,
+      loaded === "yes" && other && worker && kept && kept.split("\n")[0].includes(name),
+      `loaded: ${loaded}, another page: ${other}, by the service worker: ${worker}, ${kept ? word(kept) : "no room"}`,
     );
     await tab.shot("no-network-reload");
     if (await back("no network", () => network(context, true), "written while no network")) {
