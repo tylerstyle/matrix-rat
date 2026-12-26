@@ -698,6 +698,8 @@ async fn measure_worker_cost_of_an_open_room() {
         .len();
     drop(messages);
     drop((items, changes, items2, changes2));
+    // They hold the first timeline's items as well.
+    drop((forward, changed));
     let h5 = settled().await;
     drop(second);
     let h6 = settled().await;
