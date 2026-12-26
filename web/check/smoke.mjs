@@ -26241,7 +26241,10 @@ if (sessionUrl && part("phone-live")) {
         topButtonsAfter = afterText.includes("[Create") && afterText.includes("[Publish");
         if (del2) movedPx = Math.hypot(del2[0] - del1[0], del2[1] - del1[1]);
         await aPage.tap(del1[0], del1[1], touchId());
-        deleted = !!(await pollEval(async () => !(await findCenter(aPage, delLabel)), 15000, 100));
+        // The button is gone as soon as the server has been asked. Until it has answered the
+        // app takes no tap on a row of the room's window: the next step waits for the answer.
+        deleted = await aPage.waitText("Local address deleted", 15000) &&
+          !!(await pollEval(async () => !(await findCenter(aPage, delLabel)), 15000, 100));
       }
       addrOk = addrSubOpen && aliasListed && topButtonsBefore && confirmWhole && topButtonsAfter && movedPx <= 2 && deleted;
       addrDiag = { addrSubOpen, aliasListed, createBtn, delLabel, topButtonsBefore, confirmWhole, topButtonsAfter, movedPx, deleted };
@@ -26254,7 +26257,15 @@ if (sessionUrl && part("phone-live")) {
     let encDiag = {};
     const joinBefore = await findCenter(aPage, "  Who can join");
     if (await tapText(aPage, "  Encryption")) {
-      const encOpen = await aPage.waitText("Turn encryption ON", 6000);
+      // Where the tap does nothing, these say why: the rows had just changed, or the app was
+      // still waiting for an answer of the server.
+      let refused = false;
+      let busy = false;
+      const encOpen = await aPage.waitFor((t) => {
+        refused ||= t.includes("The list just changed");
+        busy ||= t.includes("Deleting local address");
+        return t.includes("Turn encryption ON");
+      }, "the question before encryption is turned on", 6000);
       // An update comes under it that moves no row, and the phone is turned: a tap on a row
       // counts at once after that, though the rows are on other lines than before.
       await cs("PUT",
@@ -26270,7 +26281,7 @@ if (sessionUrl && part("phone-live")) {
         encShortFlat.includes("Turning on encryption cannot be undone.");
       await setPhoneMetrics(aPage, 390, 844);
       encOk = encOpen && upWhole && shortWhole;
-      encDiag = { encOpen, upWhole, shortWhole };
+      encDiag = { encOpen, refused, busy, upWhole, shortWhole };
       await aPage.key("Escape", "Escape", 27);
       await aPage.waitText("Room settings", 6000);
     }
