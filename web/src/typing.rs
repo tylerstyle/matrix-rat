@@ -779,13 +779,17 @@ mod tests {
             self.sync();
         }
 
+        /// A frame, and the app's next tick: a frame can change the text target (the filter of
+        /// the room info is one only while it is seen), and the page follows with the tick.
         fn draw(&mut self) -> Buffer {
             let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
-            terminal
+            let screen = terminal
                 .draw(|frame| draw(frame, &mut self.app))
                 .unwrap()
                 .buffer
-                .clone()
+                .clone();
+            self.sync();
+            screen
         }
     }
 
