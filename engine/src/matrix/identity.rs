@@ -18,10 +18,11 @@
 //! the pinned one. For that, an identity that is verified gets pinned ([`keep_verified`]),
 //! which the SDK leaves out.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::{pending, ready};
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use futures::StreamExt;
 use matrix_sdk::encryption::identities::IdentityUpdates;
@@ -44,6 +45,9 @@ const WARNED_MAX: usize = 10_000;
 
 /// At most this many people are remembered as looked at ([`Looked`]): some megabytes.
 const LOOKED_MAX: usize = 50_000;
+
+/// How long the server has to say what a person's identity is ([`ask_anew`]).
+const ANEW_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Shown when the store could not be written: the SDK's own words name the person.
 const NOT_SAVED: &str = "Could not save that: the encryption store failed.";
@@ -334,12 +338,19 @@ fn watchable(client: &Client, room_id: &str) -> Option<Room> {
 /// or one that is not encrypted is open. So the people who were looked at are forgotten here,
 /// too, while the user's own identity is not known for sure. That goes by how it is now, not by
 /// the update: when it is known again already, somebody may have been looked at since.
+///
+/// It also finds out who lost a change ([`Heard`]), and has them asked for by a task of its own,
+/// which ends with this one: the updates do not wait for the server.
 async fn keep(client: Client, looked: Looked) {
     let Ok(updates) = client.encryption().user_identities_stream().await else {
         return;
     };
     let own = client.user_id().map(ToOwned::to_owned);
     let mut updates = pin!(updates);
+    let mut heard = Heard::default();
+    let (anew, people) = mpsc::channel(WARNED_MAX);
+    let mut asking = JoinSet::new();
+    asking.spawn(ask_anew(client.clone(), people));
     while let Some(updates) = updates.next().await {
         if own.as_deref().is_some_and(|own| holds(&updates, own))
             && super::verify::own_identity_verified(&client).await == Some(false)
@@ -348,6 +359,56 @@ async fn keep(client: Client, looked: Looked) {
         }
         for user_id in verified(&updates, own.as_deref()) {
             verified_here(&client, &user_id).await;
+        }
+        for (user_id, identity) in &updates.changed {
+            if Some(user_id) != own.as_ref()
+                && let Some(key) = key_of(identity.master_key())
+                && heard.another(user_id, key)
+                && kept(&client, user_id).await
+            {
+                // (Full: so many wait already that this one's turn would come too late.)
+                let _ = anew.try_send(user_id.clone());
+            }
+        }
+    }
+}
+
+/// The main key each person had in the last change of their identity.
+///
+/// The SDK pins an identity by writing all of it as it was read. Where the server's answer with
+/// another one is stored in between, that one is lost, and the SDK asks for this person again
+/// only when the server next mentions a change of theirs. Both writes are told, so it shows: the
+/// key becomes another one, and the one in the store is the pinned one.
+#[derive(Default)]
+struct Heard(HashMap<OwnedUserId, IdentityKey>);
+
+impl Heard {
+    /// `user_id` has `key` now: whether that was another one the last time. (Beyond the bound
+    /// nobody new is remembered.)
+    fn another(&mut self, user_id: &UserId, key: IdentityKey) -> bool {
+        if let Some(last) = self.0.get_mut(user_id) {
+            return std::mem::replace(last, key) != key;
+        }
+        if self.0.len() < LOOKED_MAX {
+            self.0.insert(user_id.to_owned(), key);
+        }
+        false
+    }
+}
+
+/// Asks the server for the identity of each of `people`, one after the other: the SDK stores
+/// what it answers, and says so where it is another one.
+async fn ask_anew(client: Client, mut people: mpsc::Receiver<OwnedUserId>) {
+    while let Some(user_id) = people.recv().await {
+        let keys = client.encryption();
+        match rt::timeout(ANEW_TIMEOUT, keys.request_user_identity(&user_id)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
+                tracing::warn!(why = %crate::logsafe::kind(&err), "could not ask for an identity");
+            }
+            Err(_) => {
+                tracing::warn!(why = %crate::logsafe::TIMED_OUT, "could not ask for an identity");
+            }
         }
     }
 }
@@ -638,7 +699,6 @@ async fn keep_verified_in(room: &Room, user_id: &UserId) {
 }
 
 /// Whether the identity `user_id` has now is the one a change is measured by.
-#[cfg(test)]
 pub(super) async fn kept(client: &Client, user_id: &UserId) -> bool {
     match seen(client, user_id).await {
         Some(identity) => pinned(&identity) == Some(true),
@@ -793,7 +853,7 @@ fn step(warning: Warning, now: Option<Warning>) -> Step {
 /// The person's identity as a room hands it out, for anyone, member or not: so any room will
 /// do. It says whether the identity changed since it was pinned, which the SDK's own
 /// `UserIdentity` does not. `None` without a room, or if it cannot be read.
-async fn seen(client: &Client, user_id: &UserId) -> Option<OtherUserIdentity> {
+pub(super) async fn seen(client: &Client, user_id: &UserId) -> Option<OtherUserIdentity> {
     let room = client.rooms().into_iter().next()?;
     match RoomIdentityProvider::user_identity(&room, user_id).await? {
         UserIdentity::Other(identity) => Some(identity),
@@ -828,6 +888,20 @@ pub(in crate::matrix) mod tests {
             user_id: user_id.to_owned(),
             changed_to: to,
         }
+    }
+
+    #[test]
+    fn another_key_than_the_last_one_is_noticed_for_each_person() {
+        let bob = user_id!("@bob:example.org");
+        let carol = user_id!("@carol:example.org");
+        let (first, second) = (IdentityKey([1; 32]), IdentityKey([2; 32]));
+        let mut heard = Heard::default();
+        assert!(!heard.another(bob, first), "nothing was heard before");
+        assert!(!heard.another(bob, first));
+        assert!(heard.another(bob, second));
+        assert!(!heard.another(carol, first), "of nobody else");
+        assert!(heard.another(bob, first), "and back");
+        assert!(!heard.another(bob, first));
     }
 
     #[test]

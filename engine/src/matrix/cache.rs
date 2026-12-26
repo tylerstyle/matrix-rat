@@ -8,8 +8,11 @@
 
 use std::sync::Arc;
 
-use matrix_sdk::event_cache::{EventCache, EventCacheDropHandles, RoomEventCache};
+use matrix_sdk::event_cache::{
+    EventCache, EventCacheDropHandles, RoomEventCache, RoomEventCacheGenericUpdate,
+};
 use matrix_sdk::{Client, Room};
+use tokio::sync::broadcast::Receiver;
 
 use crate::logsafe::Why;
 
@@ -23,6 +26,11 @@ pub(super) fn of(client: &Client) -> Option<&EventCache> {
         tracing::warn!(why = %OFF, "the client has no event cache");
     }
     cache
+}
+
+/// Which rooms' caches get something, from now on; `None`, logged, without a cache.
+pub(super) fn changes(client: &Client) -> Option<Receiver<RoomEventCacheGenericUpdate>> {
+    of(client).map(EventCache::subscribe_to_room_generic_updates)
 }
 
 /// The event cache of `room` (`Room::event_cache` before matrix-sdk 0.20), with the
