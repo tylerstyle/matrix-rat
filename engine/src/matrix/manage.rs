@@ -2913,6 +2913,28 @@ async fn notification_mode_as(
     )
 }
 
+/// When the SDK gives up a request that nobody answers: in the browser never.
+#[cfg(not(target_family = "wasm"))]
+const SDK_GIVES_UP: Option<Duration> = Some(STEP);
+#[cfg(target_family = "wasm")]
+const SDK_GIVES_UP: Option<Duration> = None;
+
+/// What comes of `change`, and whether that is because the SDK gave a request up, for errors
+/// that do not say why a request failed: one that nobody answered takes all the time that the
+/// SDK gives it (`gives_up`), and a refusal is there long before. Where it has no end of its
+/// own, whatever comes is an answer, however late.
+async fn noting_time<T>(change: impl Future<Output = T>, gives_up: Option<Duration>) -> (T, bool) {
+    let Some(gives_up) = gives_up else {
+        return (change.await, false);
+    };
+    let mut change = std::pin::pin!(change);
+    let soon = gives_up.saturating_sub(Duration::from_secs(1));
+    match rt::timeout(soon, &mut change).await {
+        Ok(changed) => (changed, false),
+        Err(_) => (change.await, true),
+    }
+}
+
 async fn set_notify(
     settings: &NotificationSettings,
     client: &Client,
@@ -2925,14 +2947,8 @@ async fn set_notify(
         NotifyLevel::Mentions => RoomNotificationMode::MentionsAndKeywordsOnly,
         NotifyLevel::Mute => RoomNotificationMode::Mute,
     };
-    // The SDK does not keep why a request failed. One that nobody answered takes all the time
-    // that one gets, though, and a refusal is there long before.
-    let mut change = std::pin::pin!(settings.set_room_notification_mode(room.room_id(), mode));
-    let soon = STEP.saturating_sub(Duration::from_secs(1));
-    let (changed, timed_out) = match rt::timeout(soon, &mut change).await {
-        Ok(changed) => (changed, false),
-        Err(_) => (change.await, true),
-    };
+    let change = settings.set_room_notification_mode(room.room_id(), mode);
+    let (changed, timed_out) = noting_time(change, SDK_GIVES_UP).await;
     changed.map_err(|err| {
         let why = if timed_out {
             crate::logsafe::TIMED_OUT
@@ -4903,6 +4919,28 @@ pub(super) mod tests {
             let asked = server.requests();
             let forgotten = asked.iter().filter(|r| r.path.ends_with("/forget"));
             assert_eq!(forgotten.count(), usize::from(told_by_sync), "{was}");
+        }
+    }
+
+    /// An error that does not say why it came is a missing answer only where the SDK gives a
+    /// request up, and then: in the browser it waits, and a refusal may come late.
+    #[tokio::test(start_paused = true)]
+    async fn a_late_refusal_is_a_refusal_where_the_sdk_waits_for_ever() {
+        for (after, gives_up, timed_out) in [
+            (Duration::from_millis(29_500), Some(STEP), true),
+            (Duration::from_secs(5), Some(STEP), false),
+            (Duration::from_millis(29_500), None, false),
+            (Duration::from_secs(50), None, false),
+        ] {
+            let refused = async {
+                tokio::time::sleep(after).await;
+                "refused"
+            };
+            assert_eq!(
+                noting_time(refused, gives_up).await,
+                ("refused", timed_out),
+                "{after:?}, {gives_up:?}"
+            );
         }
     }
 
