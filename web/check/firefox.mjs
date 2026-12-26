@@ -20,24 +20,49 @@ import { promisify } from "node:util";
 
 // --- What is asked for ---
 
-const args = process.argv.slice(2);
-const option = (name, otherwise = null) => {
-  const at = args.indexOf(`--${name}`);
-  if (at < 0) return otherwise;
-  return args.splice(at, 2)[1] ?? otherwise;
-};
-const asked = option("only")?.split(",").filter(Boolean) ?? [];
-const kind = option("browser", "firefox");
-const shots = option("shots");
-const sitePort = Number(option("port", "8391"));
-const wholeConsole = args.includes("--console") && !!args.splice(args.indexOf("--console"), 1);
-const [distArg, serverPort] = args;
-if (!distArg || !serverPort || !["firefox", "chromium"].includes(kind)) {
-  console.error(
-    "usage: firefox.mjs <dist> <homeserver port> [--only part,part] [--browser firefox|chromium] [--shots folder] [--port n] [--console]",
-  );
+const USAGE =
+  "usage: firefox.mjs <dist> <homeserver port> [--only part,part] [--browser firefox|chromium] [--shots folder] [--port n] [--console]";
+const usage = (why) => {
+  if (why) console.error(`firefox.mjs: ${why}`);
+  console.error(USAGE);
   process.exit(2);
+};
+const parsePort = (label, raw) => {
+  if (!/^\d+$/.test(raw)) usage(`${label} must be a port number, got ${JSON.stringify(raw)}`);
+  const port = Number(raw);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) usage(`${label} out of range: ${raw}`);
+  return port;
+};
+
+let onlyArg = null;
+let kind = "firefox";
+let shots = null;
+let sitePort = 8391;
+let wholeConsole = false;
+const positional = [];
+const argv = process.argv.slice(2);
+for (let i = 0; i < argv.length; i++) {
+  const arg = argv[i];
+  const take = (flag) => {
+    const value = argv[++i];
+    if (value === undefined || value === "" || value.startsWith("-"))
+      usage(`${flag} requires a value`);
+    return value;
+  };
+  if (arg === "--only") onlyArg = take(arg);
+  else if (arg === "--browser") kind = take(arg);
+  else if (arg === "--shots") shots = take(arg);
+  else if (arg === "--port") sitePort = parsePort("--port", take(arg));
+  else if (arg === "--console") wholeConsole = true;
+  else if (arg.startsWith("-")) usage(`unknown option ${arg}`);
+  else positional.push(arg);
 }
+if (positional.length !== 2) usage("expected <dist> and <homeserver port>");
+const [distArg, serverPortRaw] = positional;
+const serverPort = String(parsePort("homeserver port", serverPortRaw));
+if (!["firefox", "chromium"].includes(kind)) usage(`unknown browser ${JSON.stringify(kind)}`);
+const asked = onlyArg === null ? [] : onlyArg.split(",").filter(Boolean);
+if (onlyArg !== null && asked.length === 0) usage("--only requires at least one part");
 const dist = resolve(distArg);
 if (shots) mkdirSync(shots, { recursive: true });
 
@@ -110,7 +135,7 @@ const origin = `http://127.0.0.1:${sitePort}`;
 const pageUrl = origin + base;
 // How the homeserver answers: "well", "gone" (connections break), "silent" (no answer), or
 // "bad" (a proxy without its server: 502). `all`: "gone" stands for no network at all.
-const site = { server: "well", all: "well", asked: [], open: new Set() };
+const site = { server: "well", all: "well", cutEnded: 0, badEnded: 0, asked: [], open: new Set() };
 const web = http.createServer(async (ask, answer) => {
   const path = ask.url.split("?")[0];
   site.asked.push({ at: Date.now(), method: ask.method, path, by: ask.headers.authorization });
@@ -178,13 +203,19 @@ web.on("connection", (socket) => {
   site.open.add(socket);
   socket.once("close", () => site.open.delete(socket));
 });
+const isCut = () => site.all === "gone" || site.server === "gone";
+const isBad = () => site.server === "bad";
 // The homeserver goes away (its open connections with it), or is back.
 const serverIs = (how) => {
+  const now = Date.now();
+  if (isCut() && how !== "gone") site.cutEnded = now;
+  if (isBad() && how !== "bad") site.badEnded = now;
   site.server = how;
   if (how === "gone") for (const socket of site.open) socket.destroy();
 };
 // No network at all for `context`: the browser knows (`navigator.onLine`), and nothing answers.
 const network = async (context, on) => {
+  if (isCut() && on) site.cutEnded = Date.now();
   site.all = on ? "well" : "gone";
   if (!on) for (const socket of site.open) socket.destroy();
   await context.setOffline(!on);
@@ -413,7 +444,17 @@ class Tab {
     this.page = page;
     this.lines = [];
     const keep = (level, text, url = "") => {
-      const line = { at: Date.now(), part: partNow, tab: name, level, text: String(text).slice(0, 400), url };
+      const now = Date.now();
+      const line = {
+        at: now,
+        part: partNow,
+        tab: name,
+        level,
+        text: String(text).slice(0, 400),
+        url,
+        duringCut: isCut() || now - site.cutEnded < 3000,
+        duringBad: isBad() || now - site.badEnded < 3000,
+      };
       this.lines.push(line);
       consoleLines.push(line);
     };
@@ -2483,6 +2524,7 @@ parts.away = async () => {
     45000,
     () => {
       serverIs("bad");
+      site.cutEnded = Date.now();
       for (const socket of site.open) socket.destroy();
     },
     5,
@@ -3098,12 +3140,26 @@ function knownError(line) {
   // (Firefox names the address in the text, Chromium beside it.)
   const push = "https://localhost/.well-known/matrix/client";
   if (line.url === push || line.text.includes(push)) return true;
+  // Homeserver requests only (never the page's own files or app console.error lines).
+  if (pathOf(line.url) === "" || ownFile(line.url)) return false;
   // The homeserver's word for what an account has not (yet).
-  return /status of 40[14]\b/.test(line.text) && pathOf(line.url) !== "" && !ownFile(line.url);
+  if (/status of 40[14]\b/.test(line.text)) return true;
+  // Intentional network/socket cuts (`offline`: setOffline / serverIs("gone"), or sockets dropped entering `bad`).
+  if (
+    line.duringCut &&
+    /net::ERR_(?:INTERNET_DISCONNECTED|EMPTY_RESPONSE|CONNECTION_RESET|CONNECTION_CLOSED)\b/.test(line.text)
+  )
+    return true;
+  // Intentional 502 responses (`away`: serverIs("bad")).
+  if (line.duringBad && /status of 502\b/.test(line.text)) return true;
+  return false;
 }
 // What a part may leave behind, however it ended: an answer held back, a browser without a network, and
 // contexts that are no seat's. A part need not close its own.
 async function tidy() {
+  const now = Date.now();
+  if (isCut()) site.cutEnded = now;
+  if (isBad()) site.badEnded = now;
   site.server = site.all = "well";
   site.slow = null;
   const stay = new Set([...seats.values()].map((one) => one.context));
@@ -3160,6 +3216,17 @@ ok(
     .map((line) => `${line.part}/${line.tab}: ${line.text}`)
     .join(" | "),
 );
+const formatConsoleError = (line) => {
+  const where = pathOf(line.url) || line.url;
+  return `${line.part}/${line.tab}: ${line.text} ${where && !line.text.includes(where) ? where : ""}`.trim();
+};
+const errors = consoleLines.filter((line) => line.level === "error" && !knownError(line));
+ok(
+  "no unexpected error on the console in any page",
+  errors.length === 0,
+  errors.slice(0, 5).map(formatConsoleError).join(" | "),
+);
+if (errors.length > 5) for (const line of errors) info(`unexpected error ${formatConsoleError(line)}`);
 const told = [...secrets].filter((value) => consoleLines.some((line) => line.text.includes(value)));
 ok("no password and no token on the console", told.length === 0, `${secrets.size} looked for`);
 if (wholeConsole)
