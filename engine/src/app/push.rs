@@ -97,12 +97,26 @@ impl PushState {
 
     /// A session ended: what it had offered, set and asked goes; the setting stays.
     pub(super) fn reset_session(&mut self) {
-        self.offer = None;
-        self.asking = None;
-        self.busy = None;
-        self.tidying = None;
-        self.active = false;
-        self.trouble = None;
+        let Self {
+            offer,
+            asking,
+            busy,
+            tidying,
+            active,
+            trouble,
+            // The setting, and what this browser can do.
+            wanted: _,
+            support: _,
+            lang: _,
+            // Counts on: a late answer is not the next session's.
+            next_request: _,
+        } = self;
+        *offer = None;
+        *asking = None;
+        *busy = None;
+        *tidying = None;
+        *active = false;
+        *trouble = None;
     }
 }
 

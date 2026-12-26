@@ -87,10 +87,6 @@ impl App {
         self.sync_completion();
     }
 
-    pub(super) fn reset_emotes(&mut self) {
-        self.emotes = EmoteState::default();
-    }
-
     /// Handles `/sticker [filter]` on Enter in the composer. Returns `true` if handled.
     pub(super) fn sticker_command(&mut self) -> bool {
         let text = self.composer.text().to_owned();

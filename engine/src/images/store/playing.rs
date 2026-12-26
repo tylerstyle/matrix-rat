@@ -193,22 +193,48 @@ impl Default for Playing {
 impl Playing {
     /// Forgets everything but the settings.
     pub(super) fn clear(&mut self) {
-        self.motions.clear();
-        self.known.clear();
-        self.moving.clear();
-        self.still.clear();
-        self.too_large.clear();
-        self.full_anim_requested.clear();
-        self.anim_ids.clear();
-        self.anim_keys.clear();
-        self.browser_anim_ready.clear();
-        self.browser_anim_in_decode.clear();
-        self.browser_anim_no_room.clear();
-        self.browser_anim_unplayable.clear();
-        self.browser_anim_retry.clear();
-        self.started.clear();
-        self.requests.clear();
-        self.browser_requests.clear();
+        let Self {
+            motions,
+            known,
+            moving,
+            still,
+            too_large,
+            full_anim_requested,
+            anim_ids,
+            anim_keys,
+            browser_anim_ready,
+            browser_anim_in_decode,
+            browser_anim_no_room,
+            browser_anim_unplayable,
+            browser_anim_retry,
+            started,
+            requests,
+            browser_requests,
+            mode: _,
+            browser: _,
+            reduced_motion: _,
+            browser_max_bytes: _,
+            rest: _,
+            most_bytes: _,
+            // Counts on.
+            next_anim_id: _,
+        } = self;
+        motions.clear();
+        known.clear();
+        moving.clear();
+        still.clear();
+        too_large.clear();
+        full_anim_requested.clear();
+        anim_ids.clear();
+        anim_keys.clear();
+        browser_anim_ready.clear();
+        browser_anim_in_decode.clear();
+        browser_anim_no_room.clear();
+        browser_anim_unplayable.clear();
+        browser_anim_retry.clear();
+        started.clear();
+        requests.clear();
+        browser_requests.clear();
     }
 
     /// Clears any pending transient retry deadline and `no_room` mark for `key` (e.g. on

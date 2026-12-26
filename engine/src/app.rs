@@ -629,6 +629,34 @@ pub struct SidebarState {
     pub reveal_cursor: bool,
 }
 
+impl SidebarState {
+    /// The session ended: what was looked for in the list, and the place in it, are not the
+    /// next one's. The look of the list stays.
+    fn reset_session(&mut self) {
+        let Self {
+            cursor,
+            filter,
+            filter_active,
+            filter_opened,
+            unread_only,
+            people_only,
+            scroll,
+            // The settings.
+            width: _,
+            hidden: _,
+            // Only asks the next draw for the cursor's row.
+            reveal_cursor: _,
+        } = self;
+        *cursor = 0;
+        filter.clear();
+        *filter_active = false;
+        *filter_opened = false;
+        *unread_only = false;
+        *people_only = false;
+        *scroll = 0;
+    }
+}
+
 #[derive(Default)]
 pub struct TimelineState {
     pub selected: Option<usize>,
@@ -4406,6 +4434,9 @@ impl App {
     }
 
     /// Nothing of a previous session may linger behind the login form.
+    ///
+    /// Every field of the app is named here, so that a new one has to be placed: either it
+    /// goes with the session, or it stays (`_`), in the group that says why.
     pub(crate) fn reset_session(&mut self) {
         // The sound and video belong to a room of the session, and so does a recording.
         self.stop_audio();
@@ -4415,109 +4446,314 @@ impl App {
         // So do a summary that is being made and an archive that is being written.
         self.forget_collections();
         self.cancel_recording();
-        self.rooms.clear();
+        let Self {
+            // What goes with the session, or in part.
+            session_unsaved,
+            earlier_stores,
+            session_restarting,
+            worker_state,
+            worker_restarted,
+            fs_queries,
+            pending_pastes,
+            rooms,
+            active,
+            sidebar,
+            timeline,
+            composer,
+            compose_mode,
+            modal,
+            matrix,
+            sync,
+            sync_trouble,
+            user_id,
+            own_profile,
+            recovery_prompted,
+            recovery_due,
+            first_room,
+            chat_closed,
+            active_from,
+            mention_from,
+            room_history,
+            edit_stash,
+            typing_sent,
+            history_run,
+            pending_copy,
+            count_notices,
+            detailed_notices,
+            counted_notices,
+            push,
+            previews,
+            spaces,
+            space,
+            space_at,
+            space_rooms,
+            shown_notices,
+            logged_out,
+            session_started,
+            pending_notices,
+            saving,
+            saved,
+            confirm_large,
+            row_cache,
+            verify,
+            toast,
+            toast_truncated,
+            toast_room,
+            tell_later,
+            images,
+            threads,
+            attach,
+            big_uploads,
+            drafts,
+            offline_drafts,
+            #[cfg(not(target_family = "wasm"))]
+            pending_drafts_load_user,
+            unread,
+            complete,
+            manage,
+            replaced,
+            search_gen,
+            pending_jump,
+            pending_date_jump,
+            rooms_received,
+            caught_up,
+            ignored_users,
+            user_search_gen,
+            user_search_debounce,
+            dir_search_gen,
+            dir_search_debounce,
+            devices,
+            keywords,
+            identities,
+            bookmarks,
+            recent_emoji,
+            emotes,
+            gallery_behind,
+            timeline_viewer,
+            ringing_call,
+            os_requests,
+
+            // Ended above, by functions of their own. The rest of them is of the settings and
+            // of what this machine or browser can do.
+            audio: _,
+            video: _,
+            notes: _,
+            collect: _,
+
+            // Where the app runs, and what was found out about it.
+            platform: _,
+            browser_login: _,
+            key_bar: _,
+            coarse_pointer: _,
+            preview_commit: _,
+            update_banner: _,
+            page_note: _,
+            crash_note: _,
+            crash_pill_hidden: _,
+            crash_note_this_run: _,
+            is_demo: _,
+            window_focused: _,
+            focus_lost_at: _,
+            clock_seen: _,
+            found: _,
+            notification_permission: _,
+            today: _,
+            date_clock: _,
+            screen: _,
+            truecolor: _,
+            no_color: _,
+            probes: _,
+            storage: _,
+
+            // The settings and the theme: this device's, whoever is logged in.
+            esc_closes_chat: _,
+            rooms_bar: _,
+            typing_notices: _,
+            read_receipts: _,
+            do_not_disturb: _,
+            window_title: _,
+            read_markers: _,
+            remove_picture_metadata: _,
+            search_history: _,
+            mouse: _,
+            notify_mode: _,
+            notify_mode_on: _,
+            notify_auto: _,
+            notification_preview: _,
+            room_previews: _,
+            link_previews: _,
+            date_style: _,
+            skin_tone: _,
+            big_emoji: _,
+            animated_images: _,
+            quick_reactions_config: _,
+            phone_enter: _,
+            text_size: _,
+            record_voice: _,
+            download_dir: _,
+            notification_click_command: _,
+            keymap: _,
+            config_stored: _,
+            color_scheme: _,
+            base_theme: _,
+            theme_dark: _,
+            theme_light: _,
+            wanted_theme: _,
+            config_theme: _,
+            config_theme_dark: _,
+            config_theme_light: _,
+            theme: _,
+            theme_names: _,
+
+            // They count on, so that nothing late is taken for the next session's.
+            modal_gen: _,
+            next_paste_id: _,
+            user_info_requests: _,
+            generation: _,
+            next_gen: _,
+            doctor_generation: _,
+            theme_rev: _,
+            timeline_rev: _,
+
+            // Where the user's hands are: the login form, too, must know that somebody was
+            // just typing. (`field_place` and `keys_went` may hold a room's id, until the
+            // next input.)
+            focus: _,
+            help_open: _,
+            help_scroll: _,
+            key_bar_latch: _,
+            dragging_splitter: _,
+            typing_from: _,
+            keys_went: _,
+            field_taken: _,
+            field_stale: _,
+            field_place: _,
+
+            // Of the last frame: made anew with the next.
+            composer_view: _,
+            title_written: _,
+            hits: _,
+            video_bottom_rows: _,
+            backdrop_dim: _,
+            jumbo: _,
+            overlay_cutouts: _,
+            browser_quick_react: _,
+            repaint: _,
+            dirty: _,
+
+            // For the shell, which takes them at its next turn, before it hears of any event.
+            should_quit: _,
+            suspend_requested: _,
+            editor_request: _,
+            #[cfg(not(target_family = "wasm"))]
+                pending_drafts_remove_requested: _,
+
+            // Set by a logout and by the worker's end, and taken back by the next login or
+            // worker.
+            explicit_logout: _,
+            worker_crashing: _,
+            worker_restart_requested: _,
+
+            // For the login to come. What the user named at the start of the program, and the
+            // room to open again after a reload ("Log out" forgets that one).
+            startup_target: _,
+            startup_room: _,
+            startup_missing_since: _,
+            startup_room_wait: _,
+            reopen_room: _,
+            // Written with the first room that the next list of rooms opens.
+            auto_opened: _,
+        } = self;
+        rooms.clear();
         // The whole list kept for a replaced room that was open would list them again.
-        self.replaced = Default::default();
-        self.active = 0;
+        *replaced = Default::default();
+        *active = 0;
         // The next session starts as every one does: its first room opens by itself.
-        self.chat_closed = false;
-        self.first_room = Default::default();
-        self.active_from = None;
-        self.mention_from = None;
-        self.room_history.clear();
-        self.timeline = TimelineState::default();
-        self.composer.take();
-        self.compose_mode = ComposeMode::Normal;
-        self.edit_stash = None;
-        self.typing_sent = None;
-        self.threads = Default::default();
-        self.user_id = None;
-        self.recovery_prompted = false;
-        self.recovery_due = false;
-        self.session_unsaved = false;
-        self.earlier_stores = 0;
+        *chat_closed = false;
+        *first_room = Default::default();
+        *active_from = None;
+        *mention_from = None;
+        room_history.clear();
+        *timeline = TimelineState::default();
+        composer.take();
+        *compose_mode = ComposeMode::Normal;
+        *edit_stash = None;
+        *typing_sent = None;
+        *threads = Default::default();
+        *user_id = None;
+        *recovery_prompted = false;
+        *recovery_due = false;
+        *session_unsaved = false;
+        *earlier_stores = 0;
         // (Not that the user is typing: none of it is for the login form that opens now.)
-        self.verify = crate::verify::VerifyState {
-            last_key: self.verify.last_key,
+        *verify = crate::verify::VerifyState {
+            last_key: verify.last_key,
             ..Default::default()
         };
-        self.tell_later.clear();
-        self.logged_out = true;
-        self.spaces.clear();
-        self.space = None;
-        self.space_at = None;
-        self.space_rooms.clear();
-        self.sidebar.filter_active = false;
-        self.sidebar.filter_opened = false;
-        self.sidebar.unread_only = false;
-        self.sidebar.people_only = false;
-        // What was looked for in the list, and the place in it, are not the next one's.
-        self.sidebar.filter.clear();
-        self.sidebar.cursor = 0;
-        self.sidebar.scroll = 0;
-        self.session_started = None;
-        self.pending_notices.clear();
+        tell_later.clear();
+        *logged_out = true;
+        spaces.clear();
+        *space = None;
+        *space_at = None;
+        space_rooms.clear();
+        sidebar.reset_session();
+        *session_started = None;
+        pending_notices.clear();
         // So do the icon files of its desktop notifications, the shell's.
-        self.os_requests.push(OsRequest::ClearNoticeIcons);
-        self.count_notices.clear();
-        self.detailed_notices.clear();
-        self.counted_notices.clear();
-        self.shown_notices.clear();
-        self.row_cache = None;
-        self.session_restarting = false;
-        if self.matrix.is_some() {
+        os_requests.push(OsRequest::ClearNoticeIcons);
+        count_notices.clear();
+        detailed_notices.clear();
+        counted_notices.clear();
+        shown_notices.clear();
+        *row_cache = None;
+        *session_restarting = false;
+        if matrix.is_some() {
             // A respawned worker that landed on login/reauth/blocked is running and
             // awaiting user input, not still restarting.
-            self.worker_state = WorkerState::Running;
-            self.worker_restarted = false;
+            *worker_state = WorkerState::Running;
+            *worker_restarted = false;
         }
         #[cfg(not(target_family = "wasm"))]
         {
-            self.pending_drafts_load_user = None;
+            *pending_drafts_load_user = None;
         }
-        self.fs_queries.clear_all();
-        self.saving.clear();
-        self.saved.clear();
-        self.confirm_large = None;
-        self.images.clear();
-        self.previews.clear();
-        self.attach.clear();
+        fs_queries.clear_all();
+        saving.clear();
+        saved.clear();
+        *confirm_large = None;
+        images.clear();
+        previews.clear();
+        attach.clear();
         // The worker stops them with the session.
-        self.big_uploads.clear();
-        self.drafts.clear();
-        self.offline_drafts.clear_owner_if_empty();
-        self.unread = Default::default();
-        self.complete.reset_session();
-        self.manage = Default::default();
-        self.own_profile = None;
-        self.pending_pastes.clear();
-        self.pending_jump = None;
-        self.pending_date_jump = None;
-        self.rooms_received = false;
-        self.caught_up = false;
-        self.search_gen += 1;
+        big_uploads.clear();
+        drafts.clear();
+        offline_drafts.clear_owner_if_empty();
+        *unread = Default::default();
+        *complete = Default::default();
+        *manage = Default::default();
+        *own_profile = None;
+        pending_pastes.clear();
+        *pending_jump = None;
+        *pending_date_jump = None;
+        *rooms_received = false;
+        *caught_up = false;
+        *search_gen += 1;
         // The next session's worker says again how far its fetch is.
-        self.history_run = crate::matrix::HistoryRun::Off;
-        self.ignored_users.clear();
-        bump_search_gen(&mut self.user_search_gen, &mut self.user_search_debounce);
-        bump_search_gen(&mut self.dir_search_gen, &mut self.dir_search_debounce);
-        self.devices = Default::default();
+        *history_run = crate::matrix::HistoryRun::Off;
+        ignored_users.clear();
+        bump_search_gen(user_search_gen, user_search_debounce);
+        bump_search_gen(dir_search_gen, dir_search_debounce);
+        *devices = Default::default();
         // A copy not sent yet may be the account's recovery key: wiped as it goes.
-        self.pending_copy = None;
-        // The worker's watch ended with the session.
-        self.keywords.watch = None;
-        self.push.reset_session();
-        self.identities.reset();
-        // No reminder comes due over the login form, and what is saved there belongs
-        // to the account that left: the list is read again when a session is up.
-        self.bookmarks.store = Default::default();
-        self.bookmarks.waiting.clear();
-        self.bookmarks.notices.clear();
-        self.bookmarks.confirm = None;
-        self.recent_emoji = Default::default();
-        self.reset_emotes();
-        self.ringing_call = None;
-        if let Some(Modal::New(popup)) = &mut self.modal {
+        *pending_copy = None;
+        keywords.reset_session();
+        push.reset_session();
+        identities.reset();
+        bookmarks.reset_session();
+        *recent_emoji = Default::default();
+        *emotes = Default::default();
+        *ringing_call = None;
+        if let Some(Modal::New(popup)) = modal {
             popup.clear_user_search();
             popup.clear_dir_search();
             // What was written to somebody goes with the account it was written from
@@ -4525,44 +4761,60 @@ impl App {
             popup.stop_waiting();
             popup.message.clear();
         }
-        // Popups that show the session's rooms or messages go with it (an archive or a
-        // catch-up among them: what ran for it was forgotten above).
-        if matches!(
-            self.modal,
-            Some(
-                Modal::GlobalSearch(_)
-                    | Modal::IgnoredUsers(_)
-                    | Modal::Report(_)
-                    | Modal::Pinned(_)
-                    | Modal::ReasonConfirm(_)
-                    | Modal::Sessions(_)
-                    | Modal::Keys(_)
-                    | Modal::UserInfo(_)
-                    | Modal::OwnProfile(_)
-                    | Modal::PollForm(_)
-                    | Modal::PollVote(_)
-                    | Modal::Stickers(_)
-                    | Modal::Emoji(_)
-                    | Modal::QuickReact(_)
-                    | Modal::Details(_)
-                    | Modal::Threads(_)
-                    | Modal::Keywords(_)
-                    | Modal::Identities(_)
-                    | Modal::Saved(_)
-                    | Modal::Collect(_)
-                    | Modal::Gallery(_)
-                    | Modal::Toast(_)
-            )
-        ) {
-            self.modal = None;
+        if modal.as_ref().is_some_and(Self::closes_with_the_session) {
+            *modal = None;
         }
-        self.gallery_behind = None;
-        self.timeline_viewer = None;
-        self.toast = None;
-        self.toast_truncated = false;
-        self.toast_room = None;
-        self.sync = Some(SyncStatus::Stopped);
-        self.sync_trouble = None;
+        *gallery_behind = None;
+        *timeline_viewer = None;
+        *toast = None;
+        *toast_truncated = false;
+        *toast_room = None;
+        *sync = Some(SyncStatus::Stopped);
+        *sync_trouble = None;
+    }
+
+    /// Popups that show the session's rooms or messages go with it. Every popup is named, so
+    /// that a new one has to be placed.
+    fn closes_with_the_session(modal: &Modal) -> bool {
+        match modal {
+            Modal::GlobalSearch(_)
+            | Modal::IgnoredUsers(_)
+            | Modal::Report(_)
+            | Modal::Pinned(_)
+            | Modal::ReasonConfirm(_)
+            | Modal::Sessions(_)
+            | Modal::Keys(_)
+            | Modal::UserInfo(_)
+            | Modal::OwnProfile(_)
+            | Modal::PollForm(_)
+            | Modal::PollVote(_)
+            | Modal::Stickers(_)
+            | Modal::Emoji(_)
+            | Modal::QuickReact(_)
+            | Modal::Details(_)
+            | Modal::Threads(_)
+            | Modal::Keywords(_)
+            | Modal::Identities(_)
+            | Modal::Saved(_)
+            // (What ran for an archive or a catch-up was forgotten before.)
+            | Modal::Collect(_)
+            | Modal::Gallery(_)
+            | Modal::Toast(_) => true,
+            // Whoever ends a session closes these before, or opens the login form in their
+            // place.
+            Modal::Login(_)
+            | Modal::Recovery(_)
+            | Modal::New(_)
+            | Modal::RoomInfo(_)
+            | Modal::Settings(_)
+            | Modal::Verify(_)
+            | Modal::Palette(_)
+            | Modal::Menu(_)
+            | Modal::Keybinds(_)
+            | Modal::Search(_)
+            | Modal::Doctor(_)
+            | Modal::CrashNote(_) => false,
+        }
     }
 
     fn set_focus(&mut self, pane: Pane) {
