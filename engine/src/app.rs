@@ -117,7 +117,9 @@ use crate::matrix::{
     MatrixCmd, MatrixEvent, MatrixHandle, Recovered, RecoveryStatus, RoomCategory, RoomSummary,
     SyncStatus,
 };
-use crate::modal::{EmojiPicker, LoginForm, Modal, Pick, ReportForm, Setting, SettingsMenu};
+use crate::modal::{
+    EmojiPicker, LoginForm, Modal, Pick, ReportForm, Setting, SettingKind, SettingsMenu,
+};
 use crate::model::{
     ItemRef, Message, MsgKind, OWN_NAME, Reaction, Room, RoomKind, SendState, demo_rooms,
 };
@@ -1388,7 +1390,7 @@ impl App {
         } else {
             demo_rooms()
         };
-        let mut app = Self::with_theme(theme, rooms, probes, storage);
+        let mut app = Self::with_theme(theme, rooms, config, probes, storage);
         app.is_demo = matrix.is_none();
         if matrix.is_some() {
             app.sync = Some(SyncStatus::Connecting);
@@ -1397,22 +1399,9 @@ impl App {
         app.truecolor = truecolor;
         app.no_color = app.probes.no_color();
         app.theme_names = Theme::available(app.storage.as_ref());
-        app.sidebar.width = config.sidebar_width;
-        app.sidebar.hidden = config.sidebar_hidden;
-        app.typing_notices = config.typing_notices;
-        app.read_receipts = config.read_receipts;
-        app.do_not_disturb = config.do_not_disturb;
-        app.window_title = config.window_title;
-        app.read_markers = config.read_markers;
-        app.remove_picture_metadata = config.remove_picture_metadata;
-        app.search_history = config.search_history;
-        app.esc_closes_chat = config.esc_closes_chat;
-        app.rooms_bar = config.rooms_bar;
-        app.mouse = config.mouse;
         app.found.image_mode = config.images;
         app.found.secret_store = config.secret_store;
         app.found.ignored_settings = config.ignored.clone();
-        app.download_dir = config.download_dir.clone();
         app.audio = playback::AudioState::new(
             app.probes.as_ref(),
             &config.audio_player,
@@ -1423,26 +1412,7 @@ impl App {
         app.collect
             .set_summary_setting(&config.summary_command, app.probes.as_ref());
         app.notification_click_command = Some(config.notification_click_command.clone());
-        app.room_previews = config.room_previews;
-        app.link_previews = config.link_previews;
-        app.date_style = config.date_style;
-        app.skin_tone = config.skin_tone;
-        app.big_emoji = config.big_emoji;
-        app.animated_images = config.animated_images;
-        app.images.set_animated_images(config.animated_images);
-        app.quick_reactions_config = config.quick_reactions.clone();
-        app.phone_enter = config.phone_enter;
-        app.text_size = config
-            .text_size
-            .clamp(crate::config::TEXT_SIZE_MIN, crate::config::TEXT_SIZE_MAX);
-        app.record_voice = config.record_voice;
-        app.push.wanted = config.push_when_closed;
-        app.notify_mode = config.notifications;
         app.notify_auto = app.probes.notify_auto();
-        if config.notifications != crate::notify::NotifyMode::Off {
-            app.notify_mode_on = config.notifications;
-        }
-        app.notification_preview = config.notification_preview;
         app.color_scheme = color_scheme;
         app.base_theme = config.theme.clone();
         app.theme_dark = dark.clone();
@@ -1493,21 +1463,43 @@ impl App {
         let mut app = Self::with_theme(
             Theme::builtin(DEFAULT_THEME).expect("default theme"),
             demo_rooms(),
+            &Self::demo_config(),
             Box::new(crate::probes::TestProbes::default()),
             Box::new(crate::storage::FsStorage::default()),
         );
-        // Not the machine's own folder, so screens look the same everywhere.
-        app.download_dir = "~/Downloads".to_owned();
         app.caught_up = true;
         app
     }
 
+    /// The settings of [`Self::demo`]: the defaults, but for what is named here.
+    #[cfg(any(test, feature = "fuzzing"))]
+    fn demo_config() -> Config {
+        Config {
+            // One line a room: most of the screens the tests look at have the list in them.
+            room_previews: false,
+            // Not the machine's own folder, so screens look the same everywhere.
+            download_dir: "~/Downloads".to_owned(),
+            ..Config::default()
+        }
+    }
+
+    /// The app in `theme` with the plain values of `config`. What of it needs the machine
+    /// (programs, themes, keys) is [`Self::new_in_scheme`]'s.
     fn with_theme(
         theme: Theme,
         rooms: Vec<Room>,
+        config: &Config,
         probes: Box<dyn Probes>,
         storage: Box<dyn Storage>,
     ) -> Self {
+        use crate::notify::NotifyMode;
+        let mut images = crate::images::ImageStore::new(crate::images::Graphics::halfblocks());
+        images.set_animated_images(config.animated_images);
+        // What switching the notifications on brings back.
+        let notify_mode_on = match config.notifications {
+            NotifyMode::Off | NotifyMode::Auto => NotifyMode::Auto,
+            on @ (NotifyMode::Desktop | NotifyMode::Terminal) => on,
+        };
         Self {
             platform: crate::platform::Platform::Terminal,
             browser_login: true,
@@ -1536,7 +1528,8 @@ impl App {
             active: 0,
             focus: Pane::Composer,
             sidebar: SidebarState {
-                width: Config::default().sidebar_width,
+                width: config.sidebar_width,
+                hidden: config.sidebar_hidden,
                 ..SidebarState::default()
             },
             timeline: TimelineState::default(),
@@ -1563,8 +1556,8 @@ impl App {
             first_room: Default::default(),
             reopen_room: None,
             chat_closed: false,
-            esc_closes_chat: true,
-            rooms_bar: true,
+            esc_closes_chat: config.esc_closes_chat,
+            rooms_bar: config.rooms_bar,
             active_from: None,
             mention_from: None,
             room_history: Vec::new(),
@@ -1578,39 +1571,41 @@ impl App {
             field_taken: None,
             field_stale: false,
             field_place: None,
-            typing_notices: true,
-            read_receipts: true,
-            do_not_disturb: false,
-            window_title: true,
+            typing_notices: config.typing_notices,
+            read_receipts: config.read_receipts,
+            do_not_disturb: config.do_not_disturb,
+            window_title: config.window_title,
             title_written: None,
             found: Default::default(),
-            read_markers: true,
-            remove_picture_metadata: false,
-            search_history: true,
+            read_markers: config.read_markers,
+            remove_picture_metadata: config.remove_picture_metadata,
+            search_history: config.search_history,
             history_run: crate::matrix::HistoryRun::Off,
-            mouse: true,
+            mouse: config.mouse,
             pending_copy: None,
-            notify_mode: crate::notify::NotifyMode::Off,
-            notify_mode_on: crate::notify::NotifyMode::Auto,
+            notify_mode: config.notifications,
+            notify_mode_on,
             notify_auto: crate::notify::NotifyMode::Terminal,
             notification_permission: crate::notify::NotificationPermission::Default,
-            notification_preview: true,
+            notification_preview: config.notification_preview,
             count_notices: Vec::new(),
             detailed_notices: Default::default(),
             counted_notices: Default::default(),
-            room_previews: false,
-            link_previews: crate::config::LinkPreviews::Off,
-            date_style: crate::dates::DateStyle::DayMonth,
-            skin_tone: crate::emoji::SkinTone::Default,
-            big_emoji: true,
-            animated_images: crate::config::AnimatedImages::Auto,
-            quick_reactions_config: None,
+            room_previews: config.room_previews,
+            link_previews: config.link_previews,
+            date_style: config.date_style,
+            skin_tone: config.skin_tone,
+            big_emoji: config.big_emoji,
+            animated_images: config.animated_images,
+            quick_reactions_config: config.quick_reactions.clone(),
             today: crate::dates::Clock::System.today(),
             date_clock: crate::dates::Clock::System,
-            phone_enter: crate::config::PhoneEnter::Newline,
-            text_size: crate::config::TEXT_SIZE_DEFAULT,
-            record_voice: false,
-            push: Default::default(),
+            phone_enter: config.phone_enter,
+            text_size: config
+                .text_size
+                .clamp(crate::config::TEXT_SIZE_MIN, crate::config::TEXT_SIZE_MAX),
+            record_voice: config.record_voice,
+            push: push::PushState::new(config.push_when_closed),
             doctor_generation: 0,
             previews: crate::previews::PreviewStore::default(),
             spaces: Vec::new(),
@@ -1622,7 +1617,7 @@ impl App {
             logged_out: false,
             session_started: None,
             pending_notices: Vec::new(),
-            download_dir: String::new(),
+            download_dir: config.download_dir.clone(),
             notification_click_command: None,
             saving: Default::default(),
             saved: Default::default(),
@@ -1655,7 +1650,7 @@ impl App {
             suspend_requested: false,
             editor_request: None,
             dirty: true,
-            images: crate::images::ImageStore::new(crate::images::Graphics::halfblocks()),
+            images,
             threads: Default::default(),
             attach: Default::default(),
             big_uploads: Default::default(),
@@ -3325,6 +3320,10 @@ impl App {
         if !setting.available_on(self.platform) {
             return;
         }
+        // ◂ ▸ are for a value: a field and a window open with Enter.
+        if delta != 0 && !matches!(setting.kind(), SettingKind::Switch | SettingKind::Choice) {
+            return;
+        }
         match setting {
             Setting::Theme => self.step_theme(if delta < 0 { -1 } else { 1 }),
             Setting::ThemePairing => self.toggle_theme_pairing(),
@@ -3538,65 +3537,36 @@ impl App {
             | Setting::TranslateCommand
             | Setting::TranslateLanguage
             | Setting::SummaryCommand => {
-                if delta == 0
-                    && let Some(text) = self.setting_text(setting)
-                    && let Some(Modal::Settings(menu)) = &mut self.modal
-                {
-                    menu.editing = Some(LineEdit::from(text.as_str()));
+                if let SettingKind::Text(typed) = setting.kind() {
+                    let text = self.setting_text(typed);
+                    if let Some(Modal::Settings(menu)) = &mut self.modal {
+                        menu.editing = Some(LineEdit::from(text.as_str()));
+                    }
                 }
             }
             Setting::KeepNotes => self.toggle_keep_notes(),
-            Setting::Keys => {
-                if delta == 0 {
-                    self.open_keybinds_editor();
-                }
-            }
+            Setting::Keys => self.open_keybinds_editor(),
             Setting::Connection => {}
             Setting::Doctor => {
-                if delta == 0 {
-                    // In the settings' place; any other popup stays.
-                    if matches!(self.modal, Some(Modal::Settings(_))) {
-                        self.modal = None;
-                    }
-                    self.open_doctor();
+                // In the settings' place; any other popup stays.
+                if matches!(self.modal, Some(Modal::Settings(_))) {
+                    self.modal = None;
                 }
+                self.open_doctor();
             }
             Setting::Profile => {
-                if delta == 0 {
-                    self.modal = None;
-                    self.open_own_profile();
-                }
+                self.modal = None;
+                self.open_own_profile();
             }
             Setting::Encryption => {
-                if delta == 0 {
-                    self.modal = None;
-                    self.start_verification();
-                }
+                self.modal = None;
+                self.start_verification();
             }
-            Setting::IgnoredUsers => {
-                if delta == 0 {
-                    self.open_ignored_users();
-                }
-            }
-            Setting::Sessions => {
-                if delta == 0 {
-                    self.open_sessions();
-                }
-            }
-            Setting::Keywords => {
-                if delta == 0 {
-                    self.open_keywords();
-                }
-            }
-            Setting::KeyBackup => {
-                if delta == 0 {
-                    self.open_keys();
-                }
-            }
+            Setting::IgnoredUsers => self.open_ignored_users(),
+            Setting::Sessions => self.open_sessions(),
+            Setting::Keywords => self.open_keywords(),
+            Setting::KeyBackup => self.open_keys(),
             Setting::Logout => {
-                if delta != 0 {
-                    return;
-                }
                 if self.is_demo() {
                     self.show_toast("The demo has no account to log out of");
                     return;
@@ -7439,54 +7409,8 @@ impl App {
                 match code {
                     KeyCode::Enter => {
                         let text = menu.editing.take().unwrap_or_default();
-                        #[warn(clippy::wildcard_enum_match_arm)]
-                        match menu.current() {
-                            Setting::DownloadDir => self.set_download_dir(&text),
-                            Setting::AudioPlayer => self.set_audio_player(&text),
-                            Setting::AudioRecorder => self.set_audio_recorder(&text),
-                            Setting::TranscribeCommand => self.set_transcribe_command(&text),
-                            Setting::TranscribeModel => self.set_transcribe_model(&text),
-                            Setting::TranslateCommand => self.set_translate_command(&text),
-                            Setting::TranslateLanguage => self.set_translate_language(&text),
-                            Setting::SummaryCommand => self.set_summary_command(&text),
-                            Setting::Theme
-                            | Setting::SidebarWidth
-                            | Setting::TextSize
-                            | Setting::RoomPreviews
-                            | Setting::LinkPreviews
-                            | Setting::DateStyle
-                            | Setting::SkinTone
-                            | Setting::BigEmoji
-                            | Setting::AnimatedImages
-                            | Setting::PhoneEnter
-                            | Setting::Mouse
-                            | Setting::EscClosesChat
-                            | Setting::RoomsBar
-                            | Setting::TypingNotices
-                            | Setting::ReadReceipts
-                            | Setting::DoNotDisturb
-                            | Setting::Notifications
-                            | Setting::Keywords
-                            | Setting::KeepNotes
-                            | Setting::RecordVoice
-                            | Setting::PushWhenClosed
-                            | Setting::Keys
-                            | Setting::Connection
-                            | Setting::Encryption
-                            | Setting::Profile
-                            | Setting::Logout
-                            | Setting::ReadMarkers
-                            | Setting::RemovePictureMetadata
-                            | Setting::SearchHistory
-                            | Setting::ThemeDark
-                            | Setting::ThemeLight
-                            | Setting::ThemePairing
-                            | Setting::IgnoredUsers
-                            | Setting::Sessions
-                            | Setting::KeyBackup
-                            | Setting::WindowTitle
-                            | Setting::PlaybackSpeed
-                            | Setting::Doctor => {}
+                        if let SettingKind::Text(setting) = menu.current().kind() {
+                            self.set_setting_text(setting, &text);
                         }
                     }
                     _ => {
@@ -10304,6 +10228,7 @@ fn written_again(kind: MsgKind, body: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::modal::RecoveryForm;
+    use crate::platform::Platform;
     use crate::ui;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -14822,7 +14747,7 @@ mod tests {
         let mut app = started();
         let setting = Setting::RemovePictureMetadata;
         assert_eq!(app.setting_value(setting), "off");
-        assert!(app.setting_text(setting).is_none());
+        assert_eq!(setting.kind(), SettingKind::Switch);
         app.perform(Action::Setting(setting));
         assert_eq!(app.setting_value(setting), "on");
         assert_eq!(
@@ -14852,6 +14777,243 @@ mod tests {
         let config = Config::load(&file).unwrap();
         assert!(!config.remove_picture_metadata && config.ignored.is_empty());
         let _ = std::fs::remove_file(&file);
+    }
+
+    /// The settings of the demo, open at `setting`, where everything can be changed: a
+    /// theme for dark terminals, a page that records and plays, notifications allowed.
+    fn at_setting(platform: Platform, setting: Setting) -> App {
+        let mut app = App::demo();
+        app.screen = Rect::new(0, 0, 110, 75);
+        app.set_platform(platform);
+        app.set_audio_formats(crate::audio::Formats::ALL);
+        app.set_voice_recording_supported(true);
+        app.on_notification_permission(crate::notify::NotificationPermission::Granted);
+        app.theme_dark = Some(app.theme.name.clone());
+        let menu = SettingsMenu::select_on(setting, app.has_theme_pair(), platform);
+        assert_eq!(menu.current(), setting, "no row on {platform:?}");
+        app.modal = Some(Modal::Settings(menu));
+        app
+    }
+
+    /// The row of `setting` as it is drawn.
+    fn setting_row(app: &mut App, setting: Setting) -> String {
+        let (width, height) = (app.screen.width, app.screen.height);
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        redraw(app, &mut terminal);
+        let index = Setting::ALL.iter().position(|s| *s == setting).unwrap();
+        let rect = app.hits.rect_of(ui::hit::HitId::Setting(index, 0)).unwrap();
+        let buffer = terminal.backend().buffer();
+        rect.positions().map(|at| buffer[at].symbol()).collect()
+    }
+
+    /// Every setting there is, as what it says it is ([`Setting::kind`]): how its row is
+    /// drawn, and what Enter, Space and the arrows do on it.
+    #[test]
+    fn every_setting_is_drawn_and_answers_its_keys_as_its_kind_says() {
+        let settings = |app: &App| match &app.modal {
+            Some(Modal::Settings(menu)) => {
+                Some(menu.editing.as_ref().map(|text| text.as_str().to_owned()))
+            }
+            _ => None,
+        };
+        let mut seen = 0;
+        for platform in [Platform::Terminal, Platform::Browser] {
+            for setting in Setting::ALL {
+                if !setting.available_on(platform) {
+                    continue;
+                }
+                seen += 1;
+                let at = format!("{setting:?} on {platform:?}");
+                let pressed = |codes: &[KeyCode]| {
+                    let mut app = at_setting(platform, setting);
+                    for code in codes {
+                        app.on_event(key(*code));
+                    }
+                    app
+                };
+                let row = |codes: &[KeyCode]| setting_row(&mut pressed(codes), setting);
+                let value = |codes: &[KeyCode]| pressed(codes).setting_value(setting);
+                let (enter, space) = (KeyCode::Enter, KeyCode::Char(' '));
+                let (left, right) = (KeyCode::Left, KeyCode::Right);
+                let first = value(&[]);
+                match setting.kind() {
+                    SettingKind::Switch => {
+                        let on = |codes: &[KeyCode]| match (
+                            row(codes).contains("● "),
+                            row(codes).contains("○ "),
+                        ) {
+                            (true, false) => true,
+                            (false, true) => false,
+                            _ => panic!("{at}: {}", row(codes)),
+                        };
+                        // Goes through the browser and the server, which the demo has not
+                        // (`app::push`).
+                        if setting == Setting::PushWhenClosed {
+                            assert!(!on(&[]));
+                            continue;
+                        }
+                        for code in [enter, space, left] {
+                            assert_ne!(on(&[code]), on(&[]), "{at}: {code:?}");
+                            assert_eq!(value(&[code, code]), first, "{at}: {code:?}");
+                            for codes in [&[][..], &[code][..]] {
+                                // What is on says it in other words here.
+                                let says = match setting {
+                                    Setting::SearchHistory => "3 months",
+                                    Setting::Notifications if platform.is_browser() => "allowed",
+                                    _ => "on",
+                                };
+                                let says = if on(codes) { says } else { "off" };
+                                assert_eq!(value(codes), says, "{at}: {codes:?}");
+                            }
+                        }
+                    }
+                    SettingKind::Choice => {
+                        let drawn = row(&[]);
+                        assert!(drawn.contains('◂') && drawn.contains('▸'), "{at}: {drawn}");
+                        assert_ne!(value(&[right]), first, "{at}");
+                        assert_eq!(value(&[right, left]), first, "{at}");
+                        for code in [enter, space] {
+                            // A number has no next one: only the arrows step it.
+                            let next = match setting {
+                                Setting::SidebarWidth | Setting::TextSize => first.clone(),
+                                _ => value(&[right]),
+                            };
+                            assert_eq!(value(&[code]), next, "{at}: {code:?}");
+                        }
+                    }
+                    SettingKind::Text(typed) => {
+                        for code in [enter, space] {
+                            let app = pressed(&[code]);
+                            assert_eq!(settings(&app), Some(Some(app.setting_text(typed))), "{at}");
+                        }
+                        for code in [left, right] {
+                            assert_eq!(settings(&pressed(&[code])), Some(None), "{at}");
+                        }
+                        // What is typed is that setting's and no other's.
+                        let app = pressed(&[enter, KeyCode::Char('x'), enter]);
+                        assert_eq!(settings(&app), Some(None), "{at}");
+                        for other in Setting::ALL {
+                            if let SettingKind::Text(other) = other.kind() {
+                                let mut wanted = pressed(&[]).setting_text(other);
+                                if other == typed {
+                                    wanted.push('x');
+                                }
+                                assert_eq!(app.setting_text(other), wanted, "{at}: {other:?}");
+                            }
+                        }
+                    }
+                    kind @ (SettingKind::Page | SettingKind::State) => {
+                        assert_eq!(first == "Enter to view", kind == SettingKind::Page, "{at}");
+                        for code in [left, right] {
+                            let app = pressed(&[code]);
+                            assert_eq!(settings(&app), Some(None), "{at}: {code:?}");
+                            assert!(app.toast.is_none(), "{at}: {code:?}");
+                        }
+                        for code in [enter, space] {
+                            let app = pressed(&[code]);
+                            match setting {
+                                // There is no more to it than its row.
+                                Setting::Connection => {
+                                    assert_eq!(settings(&app), Some(None));
+                                    assert!(app.toast.is_none());
+                                }
+                                // Or it is said why not: the demo has no account.
+                                _ => assert!(
+                                    settings(&app).is_none() || app.toast.is_some(),
+                                    "{at}: {code:?}"
+                                ),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Each at least once, most on both.
+        assert!(seen > Setting::ALL.len());
+    }
+
+    /// The same settings chosen in the palette: a value changes at once, the rest opens.
+    #[test]
+    fn every_setting_chosen_in_the_palette_does_what_its_kind_says() {
+        for platform in [Platform::Terminal, Platform::Browser] {
+            for setting in Setting::ALL {
+                if !setting.available_on(platform) {
+                    continue;
+                }
+                let at = format!("{setting:?} on {platform:?}");
+                let mut app = at_setting(platform, setting);
+                app.modal = None;
+                let first = app.setting_value(setting);
+                app.perform(Action::Setting(setting));
+                let open = match &app.modal {
+                    Some(Modal::Settings(menu)) => Some((menu.current(), menu.editing.is_some())),
+                    _ => None,
+                };
+                match setting.kind() {
+                    // What came of it is said later (`app::push`).
+                    SettingKind::Switch if setting == Setting::PushWhenClosed => {}
+                    SettingKind::Switch | SettingKind::Choice => {
+                        assert_eq!(open, None, "{at}");
+                        assert_ne!(app.setting_value(setting), first, "{at}");
+                    }
+                    SettingKind::Text(_) => assert_eq!(open, Some((setting, true)), "{at}"),
+                    // Read in its row.
+                    SettingKind::State if setting == Setting::Connection => {
+                        assert_eq!(open, Some((setting, false)));
+                    }
+                    SettingKind::Page | SettingKind::State => {
+                        assert_eq!(open, None, "{at}");
+                        assert!(app.modal.is_some() || app.toast.is_some(), "{at}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// What the file says is there from the start: with one that changes every setting,
+    /// each says something else than without a file.
+    #[test]
+    fn every_setting_of_the_file_is_the_apps_from_the_start() {
+        let started = |config: &Config, platform: Platform| {
+            assert!(config.ignored.is_empty());
+            let mut app = App::new_in_scheme(
+                config,
+                Box::new(crate::storage::MemStorage::default()),
+                Box::new(crate::probes::NothingHere),
+                None,
+                ColorScheme::Dark,
+            );
+            app.set_platform(platform);
+            app.set_audio_formats(crate::audio::Formats::ALL);
+            app.set_voice_recording_supported(true);
+            app.on_notification_permission(crate::notify::NotificationPermission::Granted);
+            app
+        };
+        let changed = crate::config::EVERY_SETTING_CHANGED.replace("\"desktop\"", "\"off\"");
+        let changed = Config::parse(&changed).unwrap();
+        for platform in [Platform::Terminal, Platform::Browser] {
+            let before = started(&Config::default(), platform);
+            let after = started(&changed, platform);
+            for setting in Setting::ALL {
+                let of_the_file = match setting.kind() {
+                    SettingKind::Switch | SettingKind::Choice | SettingKind::Text(_) => true,
+                    SettingKind::Page | SettingKind::State => false,
+                };
+                if !of_the_file || !setting.available_on(platform) {
+                    continue;
+                }
+                // Its row says what the server offers.
+                if setting == Setting::PushWhenClosed {
+                    assert_eq!((before.push.wanted, after.push.wanted), (false, true));
+                    continue;
+                }
+                assert_ne!(
+                    before.setting_value(setting),
+                    after.setting_value(setting),
+                    "{setting:?} on {platform:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -18441,22 +18603,6 @@ mod tests {
             &app.modal,
             Some(Modal::Settings(menu)) if menu.editing.is_none()
         ));
-
-        // Every text-editable setting exposes its text; non-text settings return None.
-        for setting in [
-            Setting::DownloadDir,
-            Setting::AudioPlayer,
-            Setting::AudioRecorder,
-            Setting::TranscribeCommand,
-            Setting::TranscribeModel,
-            Setting::TranslateCommand,
-            Setting::TranslateLanguage,
-            Setting::SummaryCommand,
-        ] {
-            assert!(app.setting_text(setting).is_some(), "{setting:?}");
-        }
-        assert!(app.setting_text(Setting::Theme).is_none());
-        assert!(app.setting_text(Setting::Doctor).is_none());
     }
 
     #[test]

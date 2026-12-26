@@ -13,7 +13,7 @@ expression: speed_v
 "││   Remove picture metadata      ││"
 "││     ○ off                      ││"
 "││   Notifications                ││"
-"││     ○ off   Allow              ││"
+"││     ○ browser   Allow          ││"
 "││   Notifications when closed    ││"
 "││     ○ not available            ││"
 "││   Do not disturb        ○ off  ││"
