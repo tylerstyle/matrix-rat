@@ -628,7 +628,7 @@ async fn who_is_ignored_is_not_told_of_when_the_first_answer_says_so() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a local homeserver"]
 async fn what_is_written_right_after_we_joined_is_told_and_counted_once_on_a_server() {
-    use matrix_sdk::ruma::api::client::room::create_room::v3::Request as CreateRoom;
+    use matrix_sdk::ruma::api::client::room::create_room::v3::{Request as CreateRoom, RoomPreset};
     use matrix_sdk::ruma::events::Mentions;
     use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
 
@@ -641,7 +641,9 @@ async fn what_is_written_right_after_we_joined_is_told_and_counted_once_on_a_ser
         let room = async |name: String| {
             let mut create = CreateRoom::new();
             create.name = Some(name);
-            create.invite = vec![me.clone()];
+            // (Open to all. Had the app heard of an invitation, the room could look like one for
+            // half a minute more, see `still_joined`.)
+            create.preset = Some(RoomPreset::PublicChat);
             let room = bob.create_room(create).await.expect("a room");
             elsewhere
                 .join_room_by_id(room.room_id())
@@ -734,7 +736,7 @@ async fn what_is_written_after_we_joined_again_is_told_and_counted_once_on_a_ser
         let room = bob.create_room(create).await.expect("a room");
         let id = room.room_id().to_string();
         // How the room list has the room: not at all, as an invitation, or as joined.
-        let listed = async |events: &mut MatrixEventRx, wanted: Option<bool>| {
+        let listed = async |events: &mut MatrixEventRx, wanted: Option<bool>, secs: u64| {
             let look = async {
                 loop {
                     let event = events.recv().await.expect("the worker stopped");
@@ -747,18 +749,17 @@ async fn what_is_written_after_we_joined_again_is_told_and_counted_once_on_a_ser
                     }
                 }
             };
-            tokio::time::timeout(Duration::from_secs(40), look)
-                .await
-                .unwrap_or_else(|_| panic!("never listed so: {wanted:?}, leaves: {leaves}"));
+            let ended = tokio::time::timeout(Duration::from_secs(secs), look).await;
+            ended.is_ok()
         };
         let join = || {
             worker.send(MatrixCmd::Join {
                 room_id: room.room_id().to_string(),
             });
         };
-        listed(&mut events, Some(true)).await;
+        assert!(listed(&mut events, Some(true), 40).await, "invited");
         join();
-        listed(&mut events, Some(false)).await;
+        assert!(listed(&mut events, Some(false), 40).await, "joined");
         // The worker sees to who is in the room.
         tokio::time::sleep(Duration::from_secs(3)).await;
         if leaves {
@@ -768,11 +769,14 @@ async fn what_is_written_after_we_joined_again_is_told_and_counted_once_on_a_ser
         } else {
             room.kick_user(&me, None).await.expect("ann is out");
         }
-        listed(&mut events, None).await;
+        // (Of being put out Continuwuity says nothing, so there the room is listed until the next
+        // invitation.)
+        let gone = listed(&mut events, None, if leaves { 40 } else { 5 }).await;
+        assert!(gone || !leaves, "left, and still listed");
         room.invite_user_by_id(&me).await.expect("ann is invited");
-        listed(&mut events, Some(true)).await;
+        assert!(listed(&mut events, Some(true), 40).await, "invited");
         join();
-        listed(&mut events, Some(false)).await;
+        assert!(listed(&mut events, Some(false), 40).await, "joined");
         let mut content = RoomMessageEventContent::text_plain("hello");
         content.mentions = Some(Mentions::with_user_ids([me.clone()]));
         room.send(content).await.expect("bob writes");
