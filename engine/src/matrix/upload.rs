@@ -242,6 +242,8 @@ pub struct Uploads {
     /// The notes of files of sends under way that waited their turn behind a big upload:
     /// what is left of them goes when a send is stopped.
     noted: Vec<SentNotes>,
+    /// Looks at a room's list of members before a file is queued there.
+    late_members: super::late_members::LateMembers,
 }
 
 /// Waits up to `wait` for every task in `tasks` to finish, then aborts and drains any
@@ -288,7 +290,12 @@ impl Uploads {
             limit_task,
             sends: JoinSet::new(),
             noted: Vec::new(),
+            late_members: Default::default(),
         }
+    }
+
+    pub(super) fn set_late_members(&mut self, late_members: super::late_members::LateMembers) {
+        self.late_members = late_members;
     }
 
     /// Files are made ready by `prepare` from now on.
@@ -350,6 +357,7 @@ impl Uploads {
         let client = self.client.clone();
         let events = self.events.clone();
         let prepare = Arc::clone(&self.prepare);
+        let late_members = self.late_members.clone();
         let count = files.len();
         // Stopped before the first file is in the send queue (the session ends): none
         // was sent, and they and their caption go back to the composer.
@@ -409,6 +417,7 @@ impl Uploads {
                             config.caption = caption.take();
                             config.mentions = caption_mentions.take();
                             config.in_reply_to = reply_to.take();
+                            late_members.before_queueing(timeline.room()).await;
                             timeline
                                 .send_attachment(source, mime, config)
                                 .use_send_queue()

@@ -1,0 +1,587 @@
+//! With a stand-in for the server that sends its lists of members one after another, and
+//! counts how often it is asked for one.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use matrix_sdk::config::SyncSettings;
+use matrix_sdk::ruma::{UserId, room_id, user_id};
+use serde_json::{Value, json};
+use tokio::sync::Semaphore;
+
+use super::*;
+use crate::matrix::MatrixCmd;
+use crate::matrix::left::testing::BOB;
+use crate::matrix::rooms::tests::{
+    fake_client_with_cache, in_memory, live_timelines_of, timeline_where,
+};
+use crate::matrix::spaces::fake;
+
+mod server;
+mod worker;
+
+const ROOM: &str = "!late:localhost";
+const EVE: &str = "@eve:localhost";
+
+fn member_event(person: &str, membership: &str) -> Value {
+    let mut event = fake::state("m.room.member", person, json!({ "membership": membership }));
+    event["sender"] = json!(person);
+    event
+}
+
+/// A list of members as a server answers it.
+fn list(people: &[(&str, &str)]) -> String {
+    let chunk: Vec<Value> = people
+        .iter()
+        .map(|(person, membership)| {
+            let mut event = member_event(person, membership);
+            event["room_id"] = json!(ROOM);
+            event
+        })
+        .collect();
+    json!({ "chunk": chunk }).to_string()
+}
+
+fn lists_asked_for(server: &fake::Server) -> usize {
+    let asked = server.requests();
+    asked
+        .iter()
+        .filter(|request| request.path.ends_with("/members"))
+        .count()
+}
+
+/// A room of ours whose list of members is `lists(n)` the `n`th time it is asked for, fetched
+/// once. The server counts `joined` people in it, and one more with every sync.
+async fn stage(
+    encrypted: bool,
+    joined: u64,
+    lists: impl Fn(usize) -> fake::Reply + Send + Sync + 'static,
+) -> (fake::Server, Room, LateMembers) {
+    let encryption = fake::state(
+        "m.room.encryption",
+        "",
+        json!({ "algorithm": "m.megolm.v1.aes-sha2" }),
+    );
+    let room = fake::joined(false, encrypted.then_some(encryption).into_iter().collect());
+    let (asked, syncs) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let server = fake::Server::answering(
+        json!({}),
+        Box::new(move |request| {
+            if request.path.ends_with("/members") {
+                return Some(lists(asked.fetch_add(1, Ordering::SeqCst)));
+            }
+            if request.method == "PUT" && request.path.contains("/send/") {
+                let sent = json!({ "event_id": "$sent:localhost" });
+                return Some(fake::Reply::Json(sent.to_string()));
+            }
+            if request.path.ends_with("/media/config") {
+                let limit = json!({ "m.upload.size": 1_000_000 });
+                return Some(fake::Reply::Json(limit.to_string()));
+            }
+            if request.path.ends_with("/media/v3/upload") {
+                let uploaded = json!({ "content_uri": "mxc://localhost/uploaded" });
+                return Some(fake::Reply::Json(uploaded.to_string()));
+            }
+            if !request.path.ends_with("/sync") {
+                return None;
+            }
+            let n = syncs.fetch_add(1, Ordering::SeqCst);
+            let mut room = match n {
+                0 => room.clone(),
+                _ => json!({ "timeline": { "events": [], "limited": false } }),
+            };
+            room["summary"] = json!({
+                "m.joined_member_count": joined + n as u64,
+                "m.invited_member_count": 0,
+            });
+            let news = json!({
+                "next_batch": format!("s{n}"),
+                "rooms": { "join": { ROOM: room } },
+            });
+            Some(fake::Reply::Json(news.to_string()))
+        }),
+    )
+    .await;
+    let client = fake_client_with_cache(&server.url).await;
+    let room = client.get_room(room_id!("!late:localhost")).unwrap();
+    about_to_send(&room).await;
+    assert_eq!(lists_asked_for(&server), 1);
+    (server, room, LateMembers::default())
+}
+
+/// What the SDK does with the members before it encrypts a message.
+async fn about_to_send(room: &Room) {
+    room.sync_members().await.unwrap();
+}
+
+fn raw<T>(event: &Value) -> Raw<T> {
+    Raw::from_json(serde_json::value::to_raw_value(event).unwrap())
+}
+
+/// What a sync answer has of the room: these events in its timeline, those in its state.
+fn answer(timeline: &[Value], state: &[Value]) -> JoinedRoomUpdate {
+    let events = timeline
+        .iter()
+        .map(|e| TimelineEvent::from_plaintext(raw(e)));
+    let state: Vec<Raw<AnySyncStateEvent>> = state.iter().map(raw).collect();
+    let mut update = JoinedRoomUpdate::default();
+    update.timeline.events = events.collect();
+    update.state = SyncState::After(state);
+    update
+}
+
+/// Has `late` work in an answer, as it does for the session.
+async fn hear(late: &LateMembers, room: &Room, update: &JoinedRoomUpdate) {
+    if late.heard(room, update).await {
+        tokio::spawn(late.clone().look_again(room.clone()));
+    }
+}
+
+/// Until the last list that came was looked at.
+async fn looked_at(late: &LateMembers, room: &Room) {
+    for _ in 0..500 {
+        if !room.are_members_synced() || !late.known().awaited.contains_key(room.room_id()) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the list was never looked at");
+}
+
+async fn membership(room: &Room, person: &str) -> Option<MembershipState> {
+    let person = UserId::parse(person).unwrap();
+    let member = room.get_member_no_sync(&person).await.unwrap();
+    member.map(|member| member.membership().clone())
+}
+
+#[tokio::test]
+async fn who_came_is_in_the_list_the_next_message_is_encrypted_for() {
+    let (server, room, late) = stage(true, 1, |n| {
+        fake::Reply::Json(match n {
+            0 => list(&[(fake::ME, "join")]),
+            _ => list(&[(fake::ME, "join"), (BOB, "join")]),
+        })
+    })
+    .await;
+    hear(&late, &room, &answer(&[member_event(BOB, "join")], &[])).await;
+    assert_eq!(membership(&room, BOB).await, Some(MembershipState::Join));
+    // Nobody asks before there is something to send, and then once.
+    assert_eq!(lists_asked_for(&server), 1);
+    for _ in 0..3 {
+        about_to_send(&room).await;
+        looked_at(&late, &room).await;
+    }
+    assert_eq!(membership(&room, BOB).await, Some(MembershipState::Join));
+    assert_eq!(lists_asked_for(&server), 2);
+}
+
+#[tokio::test]
+async fn who_went_is_gone_from_the_list_the_next_message_is_encrypted_for() {
+    let (server, room, late) = stage(true, 2, |n| {
+        fake::Reply::Json(list(&[
+            (fake::ME, "join"),
+            (BOB, if n == 0 { "join" } else { "leave" }),
+        ]))
+    })
+    .await;
+    hear(&late, &room, &answer(&[member_event(BOB, "leave")], &[])).await;
+    assert_eq!(membership(&room, BOB).await, Some(MembershipState::Leave));
+    about_to_send(&room).await;
+    looked_at(&late, &room).await;
+    about_to_send(&room).await;
+    assert_eq!(membership(&room, BOB).await, Some(MembershipState::Leave));
+    assert_eq!(lists_asked_for(&server), 2);
+}
+
+/// The list was asked for before bob came, a message waits for it, and it arrives after him.
+/// The next message has a new one asked for: from the old one the SDK does not know that it is to
+/// follow bob's devices, and would ask for them with each message.
+#[tokio::test]
+async fn a_message_that_waits_for_a_list_from_before_somebody_came_goes_to_them_too() {
+    let way = Arc::new(Semaphore::new(0));
+    let held = way.clone();
+    let (server, room, late) = stage(true, 1, move |n| match n {
+        0 => fake::Reply::Json(list(&[(fake::ME, "join")])),
+        1 => fake::Reply::Held(held.clone(), list(&[(fake::ME, "join")])),
+        _ => fake::Reply::Json(list(&[(fake::ME, "join"), (BOB, "join")])),
+    })
+    .await;
+    room.mark_members_missing();
+    let message = tokio::spawn({
+        let room = room.clone();
+        async move {
+            about_to_send(&room).await;
+            membership(&room, BOB).await
+        }
+    });
+    while lists_asked_for(&server) < 2 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    hear(&late, &room, &answer(&[member_event(BOB, "join")], &[])).await;
+    way.add_permits(1);
+    assert_eq!(message.await.unwrap(), Some(MembershipState::Join));
+    assert_eq!(lists_asked_for(&server), 2);
+
+    for _ in 0..3 {
+        looked_at(&late, &room).await;
+        about_to_send(&room).await;
+    }
+    let followed = room.client().encryption().tracked_users().await.unwrap();
+    assert!(followed.contains(user_id!("@bob:localhost")));
+    assert_eq!(lists_asked_for(&server), 3);
+    assert!(late.known().awaited.is_empty());
+}
+
+/// The list was asked for before bob went, and arrives after it.
+#[tokio::test]
+async fn a_list_from_before_somebody_went_is_not_the_last() {
+    let way = Arc::new(Semaphore::new(0));
+    let held = way.clone();
+    let with_bob = |how| list(&[(fake::ME, "join"), (BOB, how)]);
+    let (server, room, late) = stage(true, 2, move |n| match n {
+        0 => fake::Reply::Json(with_bob("join")),
+        1 => fake::Reply::Held(held.clone(), with_bob("join")),
+        _ => fake::Reply::Json(with_bob("leave")),
+    })
+    .await;
+    room.mark_members_missing();
+    let on_its_way = tokio::spawn({
+        let room = room.clone();
+        async move { about_to_send(&room).await }
+    });
+    while lists_asked_for(&server) < 2 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    hear(&late, &room, &answer(&[member_event(BOB, "leave")], &[])).await;
+    way.add_permits(1);
+    on_its_way.await.unwrap();
+    looked_at(&late, &room).await;
+    assert!(
+        !room.are_members_synced(),
+        "a list with bob still in it counts as whole"
+    );
+    about_to_send(&room).await;
+    looked_at(&late, &room).await;
+    about_to_send(&room).await;
+    assert_eq!(membership(&room, BOB).await, Some(MembershipState::Leave));
+    assert_eq!(lists_asked_for(&server), 3);
+}
+
+#[tokio::test]
+async fn a_server_that_never_agrees_with_itself_is_not_asked_for_each_message() {
+    // Bob went, it says and counts, and lists him for ever.
+    let (server, room, late) = stage(true, 1, |_| {
+        fake::Reply::Json(list(&[(fake::ME, "join"), (BOB, "join")]))
+    })
+    .await;
+    let news = answer(&[member_event(BOB, "leave")], &[]);
+    hear(&late, &room, &news).await;
+    for _ in 0..20 {
+        late.compare(&room).await;
+        about_to_send(&room).await;
+        looked_at(&late, &room).await;
+    }
+    // The list of the start, one because of bob, the tries after it, and one for the counts.
+    assert_eq!(lists_asked_for(&server), 3 + usize::from(TRIES));
+    assert!(late.known().awaited.is_empty());
+}
+
+/// Every fetch of the list has the SDK start a new room key.
+#[tokio::test]
+async fn only_who_is_in_the_room_is_a_reason_to_ask_again() {
+    let (server, room, late) = stage(true, 2, |_| {
+        fake::Reply::Json(list(&[(fake::ME, "join"), (BOB, "join")]))
+    })
+    .await;
+    let mut renamed = member_event(BOB, "join");
+    renamed["content"]["displayname"] = json!("Bobby");
+    let eve = |membership| member_event(EVE, membership);
+    for news in [
+        // A new name; somebody who went before the list was fetched; somebody who came and
+        // went; somebody who is not let in.
+        answer(&[renamed], &[]),
+        answer(&[eve("leave")], &[]),
+        answer(&[eve("join"), eve("leave")], &[]),
+        answer(&[eve("ban")], &[]),
+        answer(&[eve("knock")], &[]),
+        // The room's state is newer than its timeline.
+        answer(&[eve("join")], &[eve("leave")]),
+        // No member event, and one that cannot be read.
+        answer(
+            &[fake::state("m.room.topic", "", json!({ "topic": "bob" }))],
+            &[],
+        ),
+        answer(&[fake::state("m.room.member", EVE, json!({}))], &[]),
+        // The store would file this one, and not have eve among the members.
+        answer(
+            &[json!({
+                "type": "m.room.member",
+                "state_key": EVE,
+                "content": { "membership": "join" },
+            })],
+            &[],
+        ),
+    ] {
+        hear(&late, &room, &news).await;
+        about_to_send(&room).await;
+    }
+    assert_eq!(lists_asked_for(&server), 1);
+    assert!(matches!(
+        membership(&room, EVE).await,
+        None | Some(MembershipState::Leave)
+    ));
+    // An invitation gives the keys too, and so does one that was accepted.
+    hear(&late, &room, &answer(&[eve("invite")], &[])).await;
+    assert!(!room.are_members_synced());
+}
+
+/// The members are in the store already where the server sends them among the state.
+#[tokio::test]
+async fn nothing_is_asked_where_the_store_has_who_came() {
+    let (server, room, late) = stage(true, 2, |_| {
+        fake::Reply::Json(list(&[(fake::ME, "join"), (BOB, "join")]))
+    })
+    .await;
+    let came = member_event(BOB, "join");
+    let news = answer(std::slice::from_ref(&came), std::slice::from_ref(&came));
+    hear(&late, &room, &news).await;
+    hear(&late, &room, &answer(&[came], &[])).await;
+    about_to_send(&room).await;
+    assert_eq!(lists_asked_for(&server), 1);
+    assert!(late.known().awaited.is_empty());
+
+    // As at a first start, where no room has its list yet: nothing waits for those either.
+    room.mark_members_missing();
+    let came = member_event(BOB, "join");
+    assert!(!late.heard(&room, &answer(&[], &[came])).await);
+    assert!(late.known().awaited.is_empty());
+}
+
+/// The answers are worked in after the SDK took them in, so it may have the next one already.
+#[tokio::test]
+async fn an_answer_worked_in_late_is_put_right_by_the_next() {
+    // Bob came, and went again: the store has that he went.
+    let (server, room, late) = stage(true, 1, |_| {
+        fake::Reply::Json(list(&[(fake::ME, "join"), (BOB, "leave")]))
+    })
+    .await;
+    hear(&late, &room, &answer(&[member_event(BOB, "join")], &[])).await;
+    assert_eq!(membership(&room, BOB).await, Some(MembershipState::Join));
+    hear(&late, &room, &answer(&[], &[member_event(BOB, "leave")])).await;
+    assert_eq!(membership(&room, BOB).await, Some(MembershipState::Leave));
+    for _ in 0..3 {
+        about_to_send(&room).await;
+        looked_at(&late, &room).await;
+    }
+    assert_eq!(lists_asked_for(&server), 2);
+    assert!(late.known().awaited.is_empty());
+}
+
+/// The counts changed and nobody heard, as after a missed answer: whatever is written in the room
+/// that is open has them looked at first.
+#[tokio::test(flavor = "multi_thread")]
+async fn whatever_is_written_in_an_open_room_goes_to_who_came_unheard() {
+    let (server, room, late) =
+        stage(true, 1, |_| fake::Reply::Json(list(&[(fake::ME, "join")]))).await;
+    let client = room.client();
+    let (timelines, mut events, _watches) =
+        live_timelines_of(client.clone(), &crate::matrix::left::LeftRooms::default());
+    let mut timelines = timelines.with_late_members(late);
+    timelines
+        .handle(MatrixCmd::OpenRoom {
+            room_id: ROOM.to_owned(),
+            generation: 1,
+        })
+        .await;
+    timeline_where(&mut events, ROOM, 1, |_| true).await;
+    assert_eq!(lists_asked_for(&server), 1);
+    let room_id = || ROOM.to_owned();
+    for (n, command) in [
+        MatrixCmd::Send {
+            send: 1,
+            room_id: room_id(),
+            message: crate::format::parse("hello"),
+            reply_to: None,
+        },
+        MatrixCmd::SendFiles {
+            metadata: crate::picture_metadata::Metadata::Keep,
+            send: 2,
+            room_id: room_id(),
+            files: vec![in_memory("one.txt")],
+            caption: None,
+            reply_to: None,
+            noted: Vec::new(),
+        },
+        MatrixCmd::VotePoll {
+            room_id: room_id(),
+            poll_event_id: "$poll:localhost".to_owned(),
+            answers: vec!["yes".to_owned()],
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        client.sync_once(SyncSettings::default()).await.unwrap();
+        timelines.handle(command).await;
+        let sent = || {
+            let asked = server.requests();
+            let sent = |request: &&fake::Request| request.path.contains("/send/m.room.encrypted/");
+            asked.iter().filter(sent).count()
+        };
+        for _ in 0..1000 {
+            if sent() > n {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(sent(), n + 1, "message {n} has to go out");
+        assert_eq!(lists_asked_for(&server), n + 2, "before message {n}");
+    }
+}
+
+/// The sync is down, and the list was missing before that already. The one that is fetched then
+/// has bob, of whom the counts do not know yet: it is not held against them.
+#[tokio::test]
+async fn a_list_fetched_while_the_sync_is_down_is_not_held_against_older_counts() {
+    let (server, room, mut late) = stage(true, 1, |n| {
+        let people = [(fake::ME, "join"), (BOB, "join")];
+        fake::Reply::Json(list(&people[..=n.min(1)]))
+    })
+    .await;
+    // One that is never started.
+    let rooms = RoomListService::new(room.client()).await.unwrap();
+    late.list = Some((Arc::new(rooms), Instant::now()));
+    room.mark_members_missing();
+    for _ in 0..3 {
+        late.before_sending(&room).await;
+        about_to_send(&room).await;
+        assert_eq!(lists_asked_for(&server), 2);
+    }
+    assert_eq!(membership(&room, BOB).await, Some(MembershipState::Join));
+}
+
+#[tokio::test]
+async fn a_room_counts_until_it_is_known_not_to_be_encrypted() {
+    let only_us = |_| fake::Reply::Json(list(&[(fake::ME, "join")]));
+    let (_server, room, late) = stage(false, 2, only_us).await;
+    room.update_room_info(|mut info| {
+        info.mark_encryption_state_synced();
+        (info, RoomInfoNotableUpdateReasons::empty())
+    })
+    .await;
+    let news = answer(&[member_event(BOB, "join")], &[]);
+    hear(&late, &room, &news).await;
+    late.compare(&room).await;
+    assert!(room.are_members_synced(), "nobody is given a key there");
+
+    room.update_room_info(|mut info| {
+        info.mark_encryption_state_missing();
+        (info, RoomInfoNotableUpdateReasons::empty())
+    })
+    .await;
+    assert!(room.encryption_state().is_unknown());
+    hear(&late, &room, &news).await;
+    assert!(!room.are_members_synced());
+}
+
+#[tokio::test]
+async fn counts_that_differ_from_the_list_cost_one_fetch_and_no_more() {
+    // Two, says the server, and lists one for ever.
+    let (server, room, late) =
+        stage(true, 2, |_| fake::Reply::Json(list(&[(fake::ME, "join")]))).await;
+    for _ in 0..10 {
+        late.compare(&room).await;
+        about_to_send(&room).await;
+    }
+    assert_eq!(lists_asked_for(&server), 2);
+    // With the next change of its counts, once more.
+    room.client()
+        .sync_once(SyncSettings::default())
+        .await
+        .unwrap();
+    assert_eq!(room.joined_members_count(), 3);
+    for _ in 0..10 {
+        hear(&late, &room, &answer(&[], &[])).await;
+        about_to_send(&room).await;
+    }
+    assert_eq!(lists_asked_for(&server), 3);
+}
+
+#[tokio::test]
+async fn counts_that_agree_with_the_list_ask_for_nothing() {
+    let (server, room, late) =
+        stage(true, 1, |_| fake::Reply::Json(list(&[(fake::ME, "join")]))).await;
+    late.compare(&room).await;
+    about_to_send(&room).await;
+    assert_eq!(lists_asked_for(&server), 1);
+}
+
+/// A room that was opened while its list was on its way is looked at like the others.
+#[tokio::test]
+async fn a_room_is_compared_with_later_counts_also_if_its_list_was_missing_first() {
+    let (server, room, late) =
+        stage(true, 1, |_| fake::Reply::Json(list(&[(fake::ME, "join")]))).await;
+    room.mark_members_missing();
+    late.compare(&room).await;
+    about_to_send(&room).await;
+    assert_eq!(lists_asked_for(&server), 2);
+    room.client()
+        .sync_once(SyncSettings::default())
+        .await
+        .unwrap();
+    hear(&late, &room, &answer(&[], &[])).await;
+    assert!(!room.are_members_synced());
+}
+
+/// One came and one went, so the counts are what they were: only what was saved tells.
+#[tokio::test]
+async fn that_a_list_is_missing_is_saved() {
+    let (_server, room, late) = stage(true, 2, |_| {
+        fake::Reply::Json(list(&[(fake::ME, "join"), (BOB, "join")]))
+    })
+    .await;
+    let saved = async |room: &Room| {
+        let infos = room
+            .client()
+            .state_store()
+            .get_room_infos(&matrix_sdk_base::store::RoomLoadSettings::default())
+            .await
+            .unwrap();
+        infos[0].are_members_synced()
+    };
+    assert!(saved(&room).await);
+    let news = answer(
+        &[member_event(BOB, "leave"), member_event(EVE, "join")],
+        &[],
+    );
+    hear(&late, &room, &news).await;
+    assert!(!saved(&room).await);
+
+    // Not in a tab whose stores may be another's by now.
+    about_to_send(&room).await;
+    assert!(saved(&room).await);
+    late.fenced.store(true, Ordering::SeqCst);
+    late.known().awaited.clear();
+    hear(&late, &room, &news).await;
+    assert!(!room.are_members_synced());
+    assert!(saved(&room).await);
+}
+
+#[tokio::test]
+async fn the_people_of_one_answer_are_bounded() {
+    let (_server, room, late) =
+        stage(true, 1, |_| fake::Reply::Json(list(&[(fake::ME, "join")]))).await;
+    let many: Vec<Value> = (0..PEOPLE * 2)
+        .map(|n| member_event(&format!("@p{n}:localhost"), "join"))
+        .collect();
+    let (people, _) = late.told(&room, &answer(&many, &[]));
+    assert_eq!(people.len(), PEOPLE);
+    // The latest of them.
+    let last = UserId::parse(format!("@p{}:localhost", PEOPLE * 2 - 1)).unwrap();
+    assert!(people.contains_key(&last));
+    assert!(!people.contains_key(user_id!("@p0:localhost")));
+    // A long state does not crowd out whom the timeline alone tells of.
+    let (people, _) = late.told(&room, &answer(&[member_event(BOB, "join")], &many));
+    assert_eq!(people.len(), PEOPLE);
+    assert!(people.contains_key(user_id!("@bob:localhost")));
+}
