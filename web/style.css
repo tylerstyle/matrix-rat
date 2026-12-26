@@ -842,6 +842,75 @@ body.mr-kbd-open {
   user-select: none;
   -webkit-touch-callout: none;
 }
+/* The message as it grows, where the window covers the message box (the phone sheet): one line,
+   as high when it is empty, with a mark where the next emoji goes in. */
+#emoji-draft {
+  display: none;
+  box-sizing: border-box;
+  align-items: center;
+  min-width: 0;
+  height: 32px;
+  overflow: hidden;
+  border-radius: 8px;
+  background: var(--mr-bg);
+  color: var(--mr-fg);
+  font-size: 16px;
+  line-height: 32px;
+  white-space: pre;
+}
+/* Holds on to its end: what does not fit goes out at the start, under the fade in the padding.
+   A short text leaves that empty. */
+.mr-ep-draft-side {
+  display: flex;
+  flex: 0 1 auto;
+  justify-content: flex-end;
+  min-width: 0;
+  overflow: hidden;
+  padding-left: 12px;
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 12px);
+  mask-image: linear-gradient(to right, transparent, #000 12px);
+}
+#emoji-draft-before {
+  flex: none;
+}
+.mr-ep-draft-caret {
+  flex: none;
+  width: 2px;
+  height: 20px;
+  margin: 0 1px;
+  border-radius: 1px;
+  background: var(--mr-primary);
+}
+/* What stands after the mark gives way first, down to a few letters. */
+#emoji-draft-after {
+  flex: 0 1000 auto;
+  box-sizing: border-box;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding-right: 10px;
+}
+#emoji-draft-after:not(:empty) {
+  min-width: 56px;
+}
+#emoji-draft.mr-ep-draft-empty::after {
+  content: "Your message appears here";
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--mr-muted);
+  font-size: 14px;
+}
+/* For screen readers alone. */
+#emoji-said {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
 #emoji-tabs {
   order: 2;
   flex: none;
@@ -987,6 +1056,60 @@ body.mr-kbd-open {
   background: color-mix(in srgb, var(--mr-primary) 18%, transparent);
   box-shadow: inset 0 0 0 1.5px var(--mr-primary);
 }
+/* An emoji that went into the message lights up: a layer behind it, at first a little larger than
+   the tile, so it is seen around a finger, draws in and fades. The browser moves a layer without
+   drawing the grid anew. The two classes are the same: put on in turn, the second tap on an emoji
+   starts it anew. */
+.mr-ep-cell.mr-ep-picked-a,
+.mr-ep-cell.mr-ep-picked-b {
+  position: relative;
+  isolation: isolate;
+}
+.mr-ep-cell.mr-ep-picked-a::before,
+.mr-ep-cell.mr-ep-picked-b::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  background: var(--mr-primary);
+  opacity: 0;
+  pointer-events: none;
+}
+@keyframes mr-ep-lit-a {
+  from {
+    opacity: 1;
+  }
+}
+@keyframes mr-ep-lit-b {
+  from {
+    opacity: 1;
+  }
+}
+@keyframes mr-ep-pop-a {
+  from {
+    transform: scale(1.18);
+  }
+}
+@keyframes mr-ep-pop-b {
+  from {
+    transform: scale(1.18);
+  }
+}
+.mr-ep-cell.mr-ep-picked-a::before {
+  animation: mr-ep-lit-a 150ms ease-in;
+}
+.mr-ep-cell.mr-ep-picked-b::before {
+  animation: mr-ep-lit-b 150ms ease-in;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .mr-ep-cell.mr-ep-picked-a::before {
+    animation: mr-ep-lit-a 150ms ease-in, mr-ep-pop-a 150ms ease-out;
+  }
+  .mr-ep-cell.mr-ep-picked-b::before {
+    animation: mr-ep-lit-b 150ms ease-in, mr-ep-pop-b 150ms ease-out;
+  }
+}
 .mr-ep-emote-img {
   width: 78%;
   height: 78%;
@@ -1044,13 +1167,19 @@ body.mr-kbd-open {
 }
 
 /* Phone bottom sheet mode (coarse pointer or viewport width < 600px). */
+#emoji-overlay.mr-ep-sheet {
+  container: emoji-sheet / size;
+}
 #emoji-overlay.mr-ep-sheet #emoji-panel {
+  /* The line with the message comes on top of the sheet's height: the emoji keep theirs. */
+  --mr-ep-line: 38px;
   left: 0;
   right: 0;
   top: auto;
   bottom: var(--mr-ep-bottom, 0px);
   width: 100%;
-  height: min(74%, 560px);
+  height: calc(min(74%, 560px) + var(--mr-ep-line));
+  max-height: 100%;
   border-left: 0;
   border-right: 0;
   border-bottom: 0;
@@ -1058,6 +1187,39 @@ body.mr-kbd-open {
 }
 #emoji-overlay.mr-ep-sheet .mr-ep-handle {
   display: flex;
+}
+#emoji-overlay.mr-ep-sheet #emoji-head {
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+#emoji-overlay.mr-ep-sheet #emoji-draft {
+  display: flex;
+  order: 1;
+  flex: 1 0 100%;
+}
+/* A reaction closes the window: there is no message to show. */
+#emoji-overlay.mr-ep-react #emoji-panel {
+  --mr-ep-line: 0px;
+}
+#emoji-overlay.mr-ep-react #emoji-draft {
+  display: none;
+}
+/* Little height (a phone held sideways, or with its keyboard up): the line stands beside the
+   search field and takes none from the emoji. */
+@container emoji-sheet (max-height: 440px) {
+  #emoji-overlay.mr-ep-sheet #emoji-panel {
+    --mr-ep-line: 0px;
+  }
+  #emoji-overlay.mr-ep-sheet #emoji-head {
+    flex-wrap: nowrap;
+  }
+  #emoji-overlay.mr-ep-sheet #emoji-search {
+    flex: 1 1 0;
+  }
+  #emoji-overlay.mr-ep-sheet:not(.mr-ep-react) #emoji-draft {
+    order: 0;
+    flex: 1 1 0;
+  }
 }
 #emoji-overlay.mr-ep-sheet #emoji-tabs {
   order: 4;
@@ -1101,7 +1263,7 @@ body.mr-kbd-open {
 }
 @media (max-height: 500px) {
   #emoji-overlay.mr-ep-sheet #emoji-panel {
-    height: min(86%, 560px);
+    height: calc(min(86%, 560px) + var(--mr-ep-line));
   }
   #emoji-overlay.mr-ep-sheet .mr-ep-handle {
     padding: 5px 0 1px;
