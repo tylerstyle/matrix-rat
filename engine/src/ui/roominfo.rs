@@ -5734,7 +5734,7 @@ mod tests {
             .map(|i| RoomKnockRequest {
                 user_id: format!("@k{i:02}:example.org"),
                 name: format!("K{i:02}"),
-                reason: Some("Let me in".into()),
+                reason: Some("Let me in, please. ".repeat(20)),
                 acceptable: true,
                 declinable: true,
                 bannable: true,
