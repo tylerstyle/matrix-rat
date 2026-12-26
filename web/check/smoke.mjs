@@ -19021,13 +19021,16 @@ if (sessionUrl && part("emoji-web")) {
       const line = () => emotePage.eval(`({ open: !document.getElementById('emoji-overlay').hidden,
         text: ['emoji-draft', 'emoji-said', 'emoji-footer', 'emoji-scroll'].map((id) => document.getElementById(id).textContent.length),
         draft: document.getElementById('emoji-draft-before').textContent.length })`);
+      // The message box shows the text behind the open window, too, and the window keeps the
+      // keys until it is gone.
+      await pollEval(async () => !(await line()).open, 5000);
       await emotePage.key("e", "KeyE", 69, 1);
-      await pollEval(async () => (await line()).open, 5000);
-      const spot = await emotePage.eval(`(() => {
-        const r = document.querySelector('#emoji-scroll .mr-ep-cell').getBoundingClientRect();
-        return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
-      })()`);
-      await emotePage.tap(spot.x, spot.y);
+      let spot = null;
+      await pollEval(async () => (spot = await emotePage.eval(`(() => {
+        const r = document.querySelector('#emoji-overlay:not([hidden]) .mr-ep-cell')?.getBoundingClientRect();
+        return r ? { x: r.left + r.width / 2, y: r.top + r.height / 2 } : null;
+      })()`)) !== null, 5000);
+      if (spot) await emotePage.tap(spot.x, spot.y);
       await pollEval(() => emotePage.eval(`document.getElementById('emoji-said').textContent !== ''`), 5000);
       const written = await line();
       const kept = await emotePage.eval("JSON.parse(localStorage.getItem('mr.session'))?.tokens?.access ?? ''");
