@@ -10,15 +10,15 @@ use std::time::Duration;
 
 use matrix_sdk::deserialized_responses::RawAnySyncOrStrippedState;
 use matrix_sdk::ruma::api::client::room::Visibility;
-use matrix_sdk::ruma::api::client::state::get_state_event_for_key;
-use matrix_sdk::ruma::api::error::ErrorKind;
 use matrix_sdk::ruma::events::StateEventType;
 use matrix_sdk::ruma::events::room::guest_access::{GuestAccess, RoomGuestAccessEventContent};
 use matrix_sdk::ruma::{OwnedRoomId, RoomId, RoomVersionId};
 use matrix_sdk::{Client, Room, RoomState};
+use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 
 use super::manage::{ManageEvent, RoomJoinRule, failed, room};
+use super::on_server::{self, NoState};
 use super::{MatrixEvent, requests};
 use crate::rt;
 use crate::text::{sanitize_line, truncate};
@@ -300,33 +300,21 @@ fn edited(
 /// The content of a state event of the room's, as the server has it now; `None` if there
 /// is none.
 async fn state_on_server(
-    client: &Client,
     room: &Room,
     kind: StateEventType,
     limit: Duration,
     what: &'static str,
-) -> Result<Option<String>, String> {
-    let request =
-        get_state_event_for_key::v3::Request::new(room.room_id().to_owned(), kind, String::new());
-    match rt::timeout(limit, client.send(request)).await {
-        Ok(Ok(response)) => Ok(Some(response.event_or_content.get().to_owned())),
-        Ok(Err(err)) if matches!(err.client_api_error_kind(), Some(ErrorKind::NotFound)) => {
-            Ok(None)
-        }
-        Ok(Err(err)) => Err(failed(what, &err.into())),
-        Err(_) => Err(late(what)),
+) -> Result<Option<Box<RawValue>>, String> {
+    match on_server::state(room, kind, "", limit).await {
+        Ok(content) => Ok(Some(content.into_json())),
+        Err(NoState::NotThere(_)) => Ok(None),
+        Err(no) => Err(no.told(what)),
     }
-}
-
-fn late(what: &'static str) -> String {
-    tracing::warn!(why = %crate::logsafe::TIMED_OUT, "could not {what}");
-    format!("Could not {what}: {}", requests::TOO_SLOW)
 }
 
 /// Changes the join rule. The one the server has now is what is changed, not the one the
 /// view showed: what others added to it meanwhile, or the store does not have yet, stays.
 pub(super) async fn set_join_rule(
-    client: &Client,
     room: &Room,
     rule: RoomJoinRule,
     add: &[String],
@@ -334,8 +322,9 @@ pub(super) async fn set_join_rule(
 ) -> Result<(), String> {
     const WHAT: &str = "update who can join";
     let kind = StateEventType::RoomJoinRules;
-    let current = state_on_server(client, room, kind, ASK_TIMEOUT, WHAT).await?;
-    let content = edited(current.as_deref().unwrap_or("{}"), rule, add, remove)?;
+    let current = state_on_server(room, kind, ASK_TIMEOUT, WHAT).await?;
+    let current = current.as_ref().map_or("{}", |content| content.get());
+    let content = edited(current, rule, add, remove)?;
     room.send_state_event_raw("m.room.join_rules", "", content)
         .await
         .map(|_| ())
@@ -376,27 +365,26 @@ async fn listed(room: &Room, limit: Duration) -> Result<bool, String> {
             Err("The server's answer about its public directory is not known here.".into())
         }
         Ok(Err(err)) => Err(failed(WHAT, &err)),
-        Err(_) => Err(late(WHAT)),
+        Err(_) => Err(requests::late(WHAT)),
     }
 }
 
 /// Guest access as the server has it: the sync does not ask for this event, so the store
 /// cannot tell a room that forbids guests from one it knows nothing about.
-async fn guests(client: &Client, room: &Room, limit: Duration) -> Result<RoomGuestAccess, String> {
+async fn guests(room: &Room, limit: Duration) -> Result<RoomGuestAccess, String> {
     let kind = StateEventType::RoomGuestAccess;
-    let content = state_on_server(client, room, kind, limit, "read guest access").await?;
+    let content = state_on_server(room, kind, limit, "read guest access").await?;
     Ok(content.map_or_else(RoomGuestAccess::default, |content| {
-        RoomGuestAccess::from_content(&content).unwrap_or(RoomGuestAccess::Custom)
+        RoomGuestAccess::from_content(content.get()).unwrap_or(RoomGuestAccess::Custom)
     }))
 }
 
 /// What only the server knows, both asked at once, each for `limit` at most.
 async fn ask(
-    client: &Client,
     room: &Room,
     limit: Duration,
 ) -> (Result<bool, String>, Result<RoomGuestAccess, String>) {
-    futures::join!(listed(room, limit), guests(client, room, limit))
+    futures::join!(listed(room, limit), guests(room, limit))
 }
 
 /// Answers [`super::manage::ManageCmd::Access`].
@@ -407,7 +395,7 @@ pub(super) async fn answer(
     room_id: String,
 ) {
     let (listed, guests) = match room(&client, &room_id) {
-        Ok(room) => ask(&client, &room, ASK_TIMEOUT).await,
+        Ok(room) => ask(&room, ASK_TIMEOUT).await,
         Err(err) => (Err(err.clone()), Err(err)),
     };
     let _ = events.send(MatrixEvent::Manage(ManageEvent::Access {
@@ -631,7 +619,7 @@ mod tests {
     /// The room of a client whose server first asks `answer`.
     async fn room_on(
         answer: impl Fn(&fake::Request) -> Option<fake::Reply> + Send + Sync + 'static,
-    ) -> (fake::Server, Client, Room) {
+    ) -> (fake::Server, Room) {
         let server = fake::Server::answering(
             json!({ "join": { ROOM: fake::joined(false, Vec::new()) } }),
             Box::new(answer),
@@ -639,7 +627,7 @@ mod tests {
         .await;
         let client = fake::client(&server).await;
         let room = room(&client, ROOM).unwrap();
-        (server, client, room)
+        (server, room)
     }
 
     fn missing() -> fake::Reply {
@@ -657,7 +645,7 @@ mod tests {
     #[tokio::test]
     async fn a_join_rule_is_changed_from_what_the_server_has_not_from_what_was_shown() {
         // Changed by someone else since the last sync, which knew of no list.
-        let (server, client, room) = room_on(|request| {
+        let (server, room) = room_on(|request| {
             reads(request, "m.room.join_rules").then(|| {
                 fake::Reply::Json(
                     json!({
@@ -669,15 +657,9 @@ mod tests {
             })
         })
         .await;
-        set_join_rule(
-            &client,
-            &room,
-            RoomJoinRule::Restricted,
-            &strings(&["!ours:x"]),
-            &[],
-        )
-        .await
-        .unwrap();
+        set_join_rule(&room, RoomJoinRule::Restricted, &strings(&["!ours:x"]), &[])
+            .await
+            .unwrap();
         let sent = server.sent_state(ROOM);
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert_eq!(sent[0].0, "m.room.join_rules");
@@ -693,13 +675,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_join_rule_that_cannot_be_read_is_not_replaced() {
-        let (server, client, room) = room_on(|request| {
+        let (server, room) = room_on(|request| {
             reads(request, "m.room.join_rules")
                 .then(|| fake::Reply::Status(502, "bad gateway".into()))
         })
         .await;
         let add = strings(&["!ours:x"]);
-        let result = set_join_rule(&client, &room, RoomJoinRule::Restricted, &add, &[]).await;
+        let result = set_join_rule(&room, RoomJoinRule::Restricted, &add, &[]).await;
         assert!(
             result
                 .unwrap_err()
@@ -708,9 +690,9 @@ mod tests {
         assert!(server.sent_state(ROOM).is_empty());
 
         // None at all is another matter: the first one is made.
-        let (server, client, room) =
+        let (server, room) =
             room_on(|request| reads(request, "m.room.join_rules").then(missing)).await;
-        set_join_rule(&client, &room, RoomJoinRule::Restricted, &add, &[])
+        set_join_rule(&room, RoomJoinRule::Restricted, &add, &[])
             .await
             .unwrap();
         assert_eq!(
@@ -722,7 +704,7 @@ mod tests {
     #[tokio::test]
     async fn the_directory_and_guest_access_are_as_the_server_says() {
         let limit = Duration::from_secs(10);
-        let (_server, client, room) = room_on(|request| {
+        let (_server, room) = room_on(|request| {
             if request.path.contains("/directory/list/room/") {
                 Some(fake::Reply::Json(r#"{"visibility":"public"}"#.into()))
             } else if reads(request, "m.room.guest_access") {
@@ -733,12 +715,12 @@ mod tests {
         })
         .await;
         assert_eq!(
-            ask(&client, &room, limit).await,
+            ask(&room, limit).await,
             (Ok(true), Ok(RoomGuestAccess::CanJoin))
         );
 
         // A room that never said anything about guests forbids them.
-        let (_server, client, room) = room_on(|request| {
+        let (_server, room) = room_on(|request| {
             if request.path.contains("/directory/list/room/") {
                 Some(fake::Reply::Json(r#"{"visibility":"private"}"#.into()))
             } else {
@@ -747,14 +729,14 @@ mod tests {
         })
         .await;
         assert_eq!(
-            ask(&client, &room, limit).await,
+            ask(&room, limit).await,
             (Ok(false), Ok(RoomGuestAccess::Forbidden))
         );
     }
 
     #[tokio::test]
     async fn a_server_that_does_not_say_is_not_waited_for_and_costs_only_its_own_answer() {
-        let (_server, client, room) = room_on(|request| {
+        let (_server, room) = room_on(|request| {
             if request.path.contains("/directory/list/room/") {
                 Some(fake::Reply::Never)
             } else {
@@ -764,7 +746,7 @@ mod tests {
         .await;
         let (listed, guests) = tokio::time::timeout(
             Duration::from_secs(20),
-            ask(&client, &room, Duration::from_millis(500)),
+            ask(&room, Duration::from_millis(500)),
         )
         .await
         .expect("waited for ever");
@@ -780,7 +762,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_server_that_refuses_to_list_a_room_is_quoted_and_the_change_not_made() {
-        let (server, _client, room) = room_on(|request| {
+        let (server, room) = room_on(|request| {
             (request.method == "PUT" && request.path.contains("/directory/list/room/")).then(|| {
                 fake::Reply::Status(
                     403,
@@ -811,7 +793,7 @@ mod tests {
 
     #[tokio::test]
     async fn guest_access_is_sent_as_the_rooms_state() {
-        let (server, _client, room) = room_on(|_| None).await;
+        let (server, room) = room_on(|_| None).await;
         set_guest_access(&room, RoomGuestAccess::CanJoin)
             .await
             .unwrap();

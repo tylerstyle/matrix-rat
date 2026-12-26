@@ -35,6 +35,14 @@ pub const TAKEN_OVER: &str = "matrix-rat was opened in another tab or window; th
 /// Said by a frozen tab when it resumes after another tab took over the session (`H1`).
 pub const MOVED_TO_ANOTHER_TAB: &str =
     "This session moved to another tab; this page stopped. Reload to use it here.";
+/// Whether a stopped page that says `text` had its session taken by another tab: then the tap
+/// on its Reload takes it back, and the start asks nothing ([`OPEN_ELSEWHERE`]).
+pub fn reload_takes_back(text: &str) -> bool {
+    // What is lost may follow ([`with_what_is_lost`]).
+    [TAKEN_OVER, MOVED_TO_ANOTHER_TAB]
+        .iter()
+        .any(|said| text.starts_with(said))
+}
 /// Said by a page that was frozen in the middle of its work and still has the session, for
 /// the moment until it loads again: what it was about to store was refused, so it does not
 /// run on.
@@ -787,6 +795,35 @@ mod tests {
             for detail in ["http", "@", "mr.", "{"] {
                 assert!(!note.contains(detail), "{note}");
             }
+        }
+    }
+
+    /// Only the page that another tab took the session from: any other start may find a tab
+    /// that has it, and asks.
+    #[test]
+    fn reload_takes_the_session_back_only_where_another_tab_took_it() {
+        let loses = ReloadLoses {
+            files: true,
+            edit: true,
+            ..ReloadLoses::default()
+        };
+        for said in [TAKEN_OVER, MOVED_TO_ANOTHER_TAB] {
+            assert!(reload_takes_back(said), "{said}");
+            assert!(reload_takes_back(&with_what_is_lost(said, loses)), "{said}");
+        }
+        for said in [
+            "",
+            "matrix-rat stopped.",
+            "Closed. Reload to start again.",
+            LOADING_AGAIN,
+            NOT_TAKEN_OVER,
+            NO_LOCK,
+            OPEN_ELSEWHERE,
+            RELOAD_TO_CONTINUE,
+            TAKEOVER_CANCELLED,
+            &reload_to_continue(loses),
+        ] {
+            assert!(!reload_takes_back(said), "{said}");
         }
     }
 

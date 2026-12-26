@@ -34,6 +34,8 @@ use crate::model::ItemRef;
 use crate::rt::{self, JoinHandle};
 use crate::time::Instant;
 
+mod polls;
+
 /// Returns `(max_timelines, idle_expiry)` for the worker's room-timeline cache. Tighter
 /// on wasm32 so a phone tab keeps fewer SDK room event caches resident at once (`A1-3`).
 const fn timeline_cache_limits(browser: bool) -> (usize, Duration) {
@@ -278,6 +280,10 @@ pub struct Timelines {
     late_members: super::late_members::LateMembers,
     /// Has a room's send queue started once more, by the session loop.
     queues: super::send_retry::Asks,
+    /// Votes and edits of polls on their way to the send queue, which the end of a poll waits
+    /// for.
+    poll_changes: polls::Changes,
+    ended_polls: polls::Ended,
 }
 
 impl Timelines {
@@ -333,6 +339,8 @@ impl Timelines {
             late_members: Default::default(),
             // (Nobody listens before `with_queues`.)
             queues: unbounded_channel().0,
+            poll_changes: polls::Changes::default(),
+            ended_polls: polls::Ended::default(),
             events,
         }
     }
@@ -590,6 +598,7 @@ impl Timelines {
             self.bridges.clone(),
             self.bridge_fetcher.clone(),
             self.left.clone(),
+            self.ended_polls.subscribe(),
             ctl_rx,
         )));
     }
@@ -1663,7 +1672,12 @@ impl Timelines {
         self.settle_open().await;
     }
 
+    /// What the session loop has no arm for itself ([`super::home::Home::Timelines`]).
     pub async fn handle_in_session(&mut self, command: MatrixCmd) {
+        #[expect(
+            clippy::wildcard_enum_match_arm,
+            reason = "says so of whatever has no arm here"
+        )]
         match command {
             // Polls and stickers have a function of their own, on the heap: the SDK calls
             // in them are large, and everything in this function adds to the stack it
@@ -2642,54 +2656,7 @@ impl Timelines {
                     tracing::warn!(why = %logsafe::kind_any(&err), "could not remove the drafts of a room");
                 }
             }
-            // Handled by the session loop.
-            MatrixCmd::LoginPassword { .. }
-            | MatrixCmd::LoginBrowser { .. }
-            | MatrixCmd::LoginQr { .. }
-            | MatrixCmd::LoginQrDigits { .. }
-            | MatrixCmd::ReauthPassword { .. }
-            | MatrixCmd::ReauthBrowser
-            | MatrixCmd::CancelLogin
-            | MatrixCmd::RetryRestore
-            | MatrixCmd::Recover { .. }
-            | MatrixCmd::Logout
-            | MatrixCmd::Previews(_)
-            | MatrixCmd::NudgeSync
-            | MatrixCmd::NudgeSyncAfterFocus
-            | MatrixCmd::NetworkGone
-            | MatrixCmd::PauseSync
-            | MatrixCmd::ResumeSync
-            | MatrixCmd::Abandon
-            | MatrixCmd::Shutdown
-            | MatrixCmd::Verification(_)
-            | MatrixCmd::Manage(_)
-            | MatrixCmd::SearchMessages { .. }
-            | MatrixCmd::CancelSearch
-            | MatrixCmd::SearchHistory { .. }
-            | MatrixCmd::IgnoreUser { .. }
-            | MatrixCmd::UnignoreUser { .. }
-            | MatrixCmd::ReportContent { .. }
-            | MatrixCmd::SearchUsers { .. }
-            | MatrixCmd::Devices(_)
-            | MatrixCmd::Keywords(_)
-            | MatrixCmd::Push(_)
-            | MatrixCmd::Identity(_)
-            | MatrixCmd::Collect(_)
-            | MatrixCmd::MeasureStores { .. }
-            | MatrixCmd::DeclineCall { .. }
-            | MatrixCmd::OpenCallLink { .. }
-            | MatrixCmd::CancelUserSearch
-            | MatrixCmd::SearchDirectory { .. }
-            | MatrixCmd::DirectoryNextPage { .. }
-            | MatrixCmd::CancelDirectorySearch
-            | MatrixCmd::EnsureEmotePacks { .. }
-            | MatrixCmd::SetImagePackEnabledGlobally { .. }
-            | MatrixCmd::FetchUserProfile { .. }
-            | MatrixCmd::SetOwnDisplayName { .. }
-            | MatrixCmd::SetOwnAvatar { .. }
-            | MatrixCmd::RemoveOwnAvatar => {}
-            #[cfg(not(target_family = "wasm"))]
-            MatrixCmd::Agent(_) => {}
+            command => command.has_no_arm(),
         }
     }
 
@@ -2854,7 +2821,7 @@ impl Timelines {
                 )
                 .await;
             }
-            _ => {}
+            command => command.has_no_arm(),
         }
     }
 
@@ -2932,7 +2899,7 @@ impl Timelines {
             MatrixCmd::BigUpload(BigUploadCmd::Keep { uploads }) => {
                 self.big_uploads.keep(&uploads).await;
             }
-            _ => {}
+            command => command.has_no_arm(),
         }
     }
 
@@ -2989,10 +2956,15 @@ impl Timelines {
                 disclosed,
                 max_selections,
             } => {
+                let change = match &item {
+                    ItemRef::Event(poll) => Some(self.poll_changes.begin(poll)),
+                    ItemRef::Transaction(_) => None,
+                };
                 self.with_active_timeline(
                     &room_id,
                     "Could not edit poll",
                     move |timeline| async move {
+                        let _change = change;
                         let (block, fallback) =
                             poll_start_block(&question, &answers, disclosed, max_selections)?;
                         let edited = EditedContent::PollStart {
@@ -3010,7 +2982,9 @@ impl Timelines {
                 poll_event_id,
                 answers,
             } => {
+                let change = self.poll_changes.begin(&poll_event_id);
                 self.with_active_timeline(&room_id, "Could not vote", move |timeline| async move {
+                    let _change = change;
                     let poll_id = EventId::parse(&poll_event_id)
                         .map_err(|_| anyhow!("invalid poll event id"))?;
                     let content = matrix_sdk::ruma::events::poll::unstable_response::UnstablePollResponseEventContent::new(
@@ -3025,19 +2999,23 @@ impl Timelines {
                 room_id,
                 poll_event_id,
             } => {
-                self.with_active_timeline(&room_id, "Could not end poll", move |timeline| async move {
-                    let poll_id = EventId::parse(&poll_event_id)
-                        .map_err(|_| anyhow!("invalid poll event id"))?;
-                    let fallback = end_poll_fallback(&timeline, &poll_id).await;
-                    let content = matrix_sdk::ruma::events::poll::unstable_end::UnstablePollEndEventContent::new(
-                        fallback, poll_id,
-                    );
-                    timeline.send(content.into()).await.sdk()?;
-                    Ok(())
-                })
+                let before = self.poll_changes.of(&poll_event_id);
+                let ended = self.ended_polls.clone();
+                let late_members = self.late_members.clone();
+                self.with_active_timeline(
+                    &room_id,
+                    "Could not end poll",
+                    move |timeline| async move {
+                        let poll_id = EventId::parse(&poll_event_id)
+                            .map_err(|_| anyhow!("invalid poll event id"))?;
+                        polls::end(&timeline, &poll_id, before, &late_members).await?;
+                        ended.add(poll_event_id);
+                        Ok(())
+                    },
+                )
                 .await;
             }
-            _ => {}
+            command => command.has_no_arm(),
         }
     }
 }
@@ -5086,6 +5064,7 @@ struct RoomForwardHooks {
     dedup: super::convert::EventDedup,
     reuse: super::convert::Reuse,
     requests: super::asked::Requests,
+    ended_polls: polls::EndedRx,
     read_threads: threads::ReadThreads,
     asked: HashSet<OwnedEventId>,
     reply_fetches: rt::JoinSet<()>,
@@ -5239,7 +5218,7 @@ impl RoomForwardHooks {
         events: &crate::matrix::MatrixEventTx,
     ) -> bool {
         let marks = self.unread(items).await;
-        let messages = prepare_messages(
+        let mut messages = prepare_messages(
             &self.room,
             items,
             &self.own,
@@ -5253,6 +5232,7 @@ impl RoomForwardHooks {
             &mut self.requests,
         )
         .await;
+        self.ended_polls.mark(&mut messages);
         events.send(self.snapshot(items, marks, messages)).is_ok()
     }
 }
@@ -5348,7 +5328,10 @@ impl ForwardHooks for RoomForwardHooks {
     }
 
     async fn more_to_say(&mut self) {
-        self.requests.found().await;
+        tokio::select! {
+            () = self.requests.found() => {}
+            () = self.ended_polls.changed() => {}
+        }
     }
 
     async fn on_live_diffs(
@@ -5417,6 +5400,7 @@ async fn forward(
     bridges: super::bridge::BridgeStates,
     bridge_fetcher: Option<super::bridge::BridgeFetcher>,
     left: super::left::LeftRooms,
+    ended_polls: polls::EndedRx,
     ctl: UnboundedReceiver<ForwardCtl>,
 ) {
     if !is_joined(&room, &left) {
@@ -5463,6 +5447,7 @@ async fn forward(
         dedup: super::convert::EventDedup::default(),
         reuse: super::convert::Reuse::default(),
         requests: super::asked::Requests::default(),
+        ended_polls,
         read_threads: threads::ReadThreads::default(),
         asked: HashSet::new(),
         reply_fetches: rt::JoinSet::new(),

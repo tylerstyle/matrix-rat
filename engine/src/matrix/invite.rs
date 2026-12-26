@@ -30,15 +30,14 @@ use matrix_sdk::ruma::UserId;
 use matrix_sdk::ruma::api::client::membership::invite_user::v3::{
     InvitationRecipient, InviteUserId, Request as InviteRequest,
 };
-use matrix_sdk::ruma::api::client::state::get_state_event_for_key;
 use matrix_sdk::ruma::api::error::ErrorKind;
-use matrix_sdk::ruma::events::StateEventType;
 use matrix_sdk::ruma::events::room::history_visibility::HistoryVisibility;
 use matrix_sdk::ruma::events::room::member::MembershipState;
 use matrix_sdk::{Client, HttpError, Room, RoomState};
 use matrix_sdk_base::crypto::{CryptoStoreError, OlmError, SessionRecipientCollectionError};
 
 use super::manage::{explain, failed, room};
+use super::on_server::{self, NoState};
 use crate::rt;
 
 /// How long it may take to find out what a room shows of its past. Everything is in the
@@ -686,30 +685,20 @@ fn another_identity(
 /// Whether the server has `user` as invited to the room, or in it; nothing if it gave no
 /// answer to that within `limit`.
 async fn is_in(room: &Room, user: &UserId, limit: Duration) -> Option<bool> {
-    let request = get_state_event_for_key::v3::Request::new(
-        room.room_id().to_owned(),
-        StateEventType::RoomMember,
-        user.to_string(),
-    );
-    let why = match rt::timeout(limit, room.client().send(request)).await {
-        Ok(Ok(answer)) => {
-            let content = answer.into_content();
-            match content.get_field::<MembershipState>("membership") {
-                Ok(Some(membership)) => {
-                    return Some(matches!(
-                        membership,
-                        MembershipState::Invite | MembershipState::Join
-                    ));
-                }
-                Ok(None) | Err(_) => crate::logsafe::Why::Word("no membership in the answer"),
+    let why = match on_server::member(room, user, limit).await {
+        // Their membership alone: whatever else is wrong with the event, they are there.
+        Ok(content) => match content.get_field::<MembershipState>("membership") {
+            Ok(Some(membership)) => {
+                return Some(matches!(
+                    membership,
+                    MembershipState::Invite | MembershipState::Join
+                ));
             }
-        }
+            Ok(None) | Err(_) => crate::logsafe::Why::Word("no membership in the answer"),
+        },
         // They never had anything to do with the room.
-        Ok(Err(err)) if err.client_api_error_kind() == Some(&ErrorKind::NotFound) => {
-            return Some(false);
-        }
-        Ok(Err(err)) => crate::logsafe::kind(&err),
-        Err(_) => crate::logsafe::TIMED_OUT,
+        Err(NoState::NotThere(_)) => return Some(false),
+        Err(no) => no.why(),
     };
     tracing::debug!(%why, "could not tell whether someone is invited");
     None
@@ -1216,6 +1205,42 @@ pub(in crate::matrix) mod tests {
         room.send(RoomMessageEventContent::text_plain(text))
             .await
             .unwrap();
+    }
+
+    /// A name of theirs that is none does not hide that they are there.
+    #[tokio::test]
+    async fn whether_someone_is_invited_is_told_by_their_membership_alone() {
+        for (answer, expected) in [
+            (json!({ "membership": "invite" }), Some(true)),
+            (
+                json!({ "membership": "join", "displayname": 7 }),
+                Some(true),
+            ),
+            (json!({ "membership": "ban" }), Some(false)),
+            (json!({ "membership": 7 }), None),
+            (json!({}), None),
+        ] {
+            let (server, _client, room) = alice_in(Vec::new(), None, move |request| {
+                is_membership(request).then(|| Reply::Json(answer.to_string()))
+            })
+            .await;
+            let bob = <&UserId>::try_from(BOB).unwrap();
+            assert_eq!(is_in(&room, bob, LOOK).await, expected);
+            assert_eq!(count(&server, is_membership), 1);
+        }
+        for (reply, expected) in [
+            (error(404, "M_NOT_FOUND"), Some(false)),
+            (error(404, "M_UNRECOGNIZED"), None),
+            (error(403, "M_FORBIDDEN"), None),
+        ] {
+            let (server, _client, room) = alice_in(Vec::new(), None, move |request| {
+                is_membership(request).then(|| reply.clone())
+            })
+            .await;
+            let bob = <&UserId>::try_from(BOB).unwrap();
+            assert_eq!(is_in(&room, bob, LOOK).await, expected);
+            assert_eq!(count(&server, is_membership), 1);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

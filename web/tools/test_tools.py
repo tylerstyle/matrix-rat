@@ -1441,12 +1441,119 @@ class SmokeScriptTests(unittest.TestCase):
             f"missing={sorted(all_parts - shard_set)} extra={sorted(shard_set - all_parts)}",
         )
 
+    def test_every_guarded_smoke_part_registers_when_its_guard_is_unset(self) -> None:
+        smoke_mjs = (REPO_ROOT / "web" / "check" / "smoke.mjs").read_text(encoding="utf-8")
+        known_match = re.search(r"const knownParts = new Set\(\[([^\]]*)\]\);", smoke_mjs)
+        self.assertIsNotNone(known_match, "missing initial knownParts set in smoke.mjs")
+        preseeded = set(re.findall(r'"([^"]+)"', known_match.group(1)))
+        guarded = re.findall(r"&&\s*part\(\"([^\"]+)\"\)", smoke_mjs)
+        self.assertGreaterEqual(len(guarded), 20, "expected guarded parts in smoke.mjs")
+        else_parts = set(re.findall(r"else\s+if\s*\(\s*part\(\"([^\"]+)\"\)\s*\)", smoke_mjs))
+        missing = sorted({name for name in guarded if name not in preseeded and name not in else_parts})
+        self.assertEqual(
+            missing,
+            [],
+            f"guarded smoke.mjs parts missing else-if registration or knownParts entry: {missing}",
+        )
+        for fixed in ("leftovers-live", "files", "olm-unwedge", "wake"):
+            self.assertIn(fixed, else_parts)
+
     def test_the_parts_of_the_firefox_round_are_the_ones_its_script_names(self) -> None:
         check = REPO_ROOT / "web" / "check"
         parts = re.findall(r"^parts\.(\w+) = async", (check / "firefox.mjs").read_text(encoding="utf-8"), re.MULTILINE)
         said = re.search(r"^# The parts, in this order: ([^.]+)\.", (check / "firefox.sh").read_text(encoding="utf-8"), re.MULTILINE)
         self.assertIsNotNone(said, "check/firefox.sh does not name the parts")
         self.assertEqual(said.group(1).replace("\n#", " ").split(), parts)
+
+    def test_firefox_cli_rejects_missing_values_unknown_flags_and_bad_ports(self) -> None:
+        node = shutil.which("node")
+        self.assertIsNotNone(node, "node must be on PATH")
+        script = str(REPO_ROOT / "web" / "check" / "firefox.mjs")
+        bad_invocations = [
+            ["dist", "6167", "--only"],
+            ["dist", "6167", "--browser"],
+            ["dist", "6167", "--shots"],
+            ["dist", "6167", "--port"],
+            ["dist", "6167", "--only", "--browser", "firefox"],
+            ["dist", "6167", "--shots", "--console"],
+            ["dist", "6167", "--port", "--console"],
+            ["dist", "6167", "--only", ""],
+            ["dist", "6167", "--only", ",,"],
+            ["dist", "6167", "--port", "abc"],
+            ["dist", "6167", "--port", "0"],
+            ["dist", "6167", "--port", "65536"],
+            ["dist", "abc"],
+            ["dist", "6167", "--bogus"],
+            ["dist", "6167", "--browser", "safari"],
+            ["dist", "6167", "extra"],
+            ["dist"],
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            for cli_args in bad_invocations:
+                with self.subTest(args=cli_args):
+                    done = subprocess.run(
+                        [node, script, *cli_args],
+                        cwd=td,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(
+                        done.returncode,
+                        2,
+                        f"args={cli_args} rc={done.returncode} stderr={done.stderr!r}",
+                    )
+                    self.assertIn("usage: firefox.mjs", done.stderr)
+            # `--shots --console` must exit 2 before creating any folder named `--console`.
+            self.assertFalse((Path(td) / "--console").exists())
+
+    def test_firefox_end_of_run_checks_console_errors_and_known_error_rules(self) -> None:
+        node = shutil.which("node")
+        self.assertIsNotNone(node, "node must be on PATH")
+        src = (REPO_ROOT / "web" / "check" / "firefox.mjs").read_text(encoding="utf-8")
+        # End-of-run `console` section must filter consoleLines for level === "error" with !knownError(line).
+        console_tail = src.split('partNow = "console";', 1)[1]
+        self.assertRegex(
+            console_tail,
+            r'consoleLines\.filter\(\s*\(line\)\s*=>\s*line\.level === "error" && !knownError\(line\)\s*\)',
+        )
+        # Extract real pathOf, ownFile, and knownError definitions from firefox.mjs and test them in Node.
+        path_of_m = re.search(r"^const pathOf = .*;$", src, re.MULTILINE)
+        own_file_m = re.search(r"^const ownFile = .*;$", src, re.MULTILINE)
+        known_m = re.search(r"^function knownError\(line\) \{[\s\S]*?^\}", src, re.MULTILINE)
+        self.assertIsNotNone(path_of_m)
+        self.assertIsNotNone(own_file_m)
+        self.assertIsNotNone(known_m)
+        harness = f"""
+const assert = require("assert");
+const origin = "http://127.0.0.1:8391";
+{path_of_m.group(0)}
+{own_file_m.group(0)}
+{known_m.group(0)}
+
+const hs = origin + "/_matrix/client/v3/sync";
+const pageJs = origin + "/matrix-rat-web-1234.js";
+// Known errors
+assert.strictEqual(knownError({{ level: "error", url: "https://localhost/.well-known/matrix/client", text: "CORS" }}), true);
+assert.strictEqual(knownError({{ level: "error", url: "", text: "blocked https://localhost/.well-known/matrix/client" }}), true);
+assert.strictEqual(knownError({{ level: "error", url: hs, text: "status of 404 (Not Found)" }}), true);
+assert.strictEqual(knownError({{ level: "error", url: hs, text: "status of 401 (Unauthorized)" }}), true);
+assert.strictEqual(knownError({{ level: "error", url: hs, text: "Failed to load resource: net::ERR_INTERNET_DISCONNECTED", duringCut: true }}), true);
+assert.strictEqual(knownError({{ level: "error", url: hs, text: "Failed to load resource: net::ERR_EMPTY_RESPONSE", duringCut: true }}), true);
+assert.strictEqual(knownError({{ level: "error", url: hs, text: "Failed to load resource: the server responded with a status of 502 (Bad Gateway)", duringBad: true }}), true);
+
+// Unexpected errors must NEVER be excused
+assert.strictEqual(knownError({{ level: "error", url: "", text: "unexpected app console.error", duringCut: true, duringBad: true }}), false);
+assert.strictEqual(knownError({{ level: "error", url: pageJs, text: "status of 404 (Not Found)", duringCut: true, duringBad: true }}), false);
+assert.strictEqual(knownError({{ level: "error", url: pageJs, text: "Failed to load resource: net::ERR_EMPTY_RESPONSE", duringCut: true }}), false);
+assert.strictEqual(knownError({{ level: "error", url: hs, text: "Failed to load resource: net::ERR_INTERNET_DISCONNECTED", duringCut: false }}), false);
+assert.strictEqual(knownError({{ level: "error", url: hs, text: "Failed to load resource: net::ERR_EMPTY_RESPONSE", duringCut: false }}), false);
+assert.strictEqual(knownError({{ level: "error", url: hs, text: "status of 502 (Bad Gateway)", duringBad: false }}), false);
+assert.strictEqual(knownError({{ level: "error", url: hs, text: "status of 500 (Internal Server Error)", duringBad: true }}), false);
+assert.strictEqual(knownError({{ level: "exception", url: hs, text: "status of 404" }}), false);
+"""
+        done = subprocess.run([node, "-e", harness], capture_output=True, text=True, check=False)
+        self.assertEqual(done.returncode, 0, msg=f"stdout={done.stdout}\nstderr={done.stderr}")
 
     def test_smoke_parallel_runs_disjoint_shards_and_aggregates_failures(self) -> None:
         if shutil.which("bash") is None:
@@ -1887,6 +1994,9 @@ function runScaffold({
   // Seconds the clock stands at, instead of the time now.
   clock = null,
   sessionForgets = false,
+  // What this tab's storage has from the page before, and whether it lets go of it.
+  session = {},
+  sessionKeeps = false,
 } = {}) {
   const attrsMap = new Map();
   let activeElement = null;
@@ -1941,20 +2051,25 @@ function runScaffold({
         return other === el || String(other.id || "").startsWith("overlay-");
       },
       pause() { el.paused = true; },
-      click() {
+      // Whether the browser goes on with the click (follows a link).
+      click(how = {}) {
         let stoppedNow = false;
         const ev = {
+          isTrusted: true, button: 0, ctrlKey: false, metaKey: false, shiftKey: false, altKey: false,
+          defaultPrevented: false,
           stopImmediatePropagation() { stoppedNow = true; },
-          preventDefault() {},
+          preventDefault() { ev.defaultPrevented = true; },
+          ...how,
         };
         for (const fn of captureListeners.get("click") || []) {
           fn(ev);
-          if (stoppedNow) return;
+          if (stoppedNow) return !ev.defaultPrevented;
         }
         for (const fn of bubbleListeners.get("click") || []) {
           fn(ev);
-          if (stoppedNow) return;
+          if (stoppedNow) return !ev.defaultPrevented;
         }
+        return !ev.defaultPrevented;
       },
     };
     attrsMap.set(id, el);
@@ -1986,14 +2101,17 @@ function runScaffold({
   };
   let ownerRemoved = () => {};
   let reloading = () => {};
-  const sessionStore = new Map();
+  const sessionStore = new Map(Object.entries(session));
   const sessionStorage = {
     getItem(k) { return sessionStore.has(k) ? sessionStore.get(k) : null; },
     setItem(k, v) {
       if (failStorage || failSessionStorage) throw new Error("QuotaExceededError");
       if (!sessionForgets) sessionStore.set(k, String(v));
     },
-    removeItem(k) { sessionStore.delete(k); },
+    removeItem(k) {
+      if (sessionKeeps) throw new Error("SecurityError");
+      sessionStore.delete(k);
+    },
   };
   let clipboardText = null;
   const domMedia = [attrsMap.get("video-player"), makeEl("extra-audio")];
@@ -2959,6 +3077,62 @@ async function checkBarReload() {
     for (const fn of run.swMessageListeners) fn({ data, ports });
   }
   assert.strictEqual(JSON.stringify(answers), JSON.stringify([{ owns: false, ready: false, pending: false }]));
+}
+
+// 6d. "Reload" on a page that another tab took the session from: the tap leaves its time for the
+// start it leads to, and the link does its work. Not on another stopped page, nor for a click
+// of a script's, nor for one that opens another tab, which would get a copy of the mark.
+{
+  const now = 1700000000;
+  const tap = ({ of = "", how = {}, ...env } = {}) => {
+    const run = runScaffold({ clock: now, ...env });
+    const link = run.byId("overlay-link");
+    if (of !== null) link.setAttribute("data-take-back", of);
+    assert.strictEqual(link.click(how), true, "the link is a plain link");
+    return run.sessionStore.get("mr.take_back");
+  };
+  assert.strictEqual(tap(), String(now * 1000));
+  assert.strictEqual(tap({ of: null }), undefined, "a page that stopped for another reason");
+  for (const how of [
+    { isTrusted: false }, { button: 1 }, { ctrlKey: true }, { metaKey: true }, { shiftKey: true }, { altKey: true },
+  ]) {
+    assert.strictEqual(tap({ how }), undefined, JSON.stringify(how));
+  }
+  assert.strictEqual(tap({ failSessionStorage: true }), undefined, "a storage that takes nothing");
+  // A page that crashed has a link too, and no session to take back.
+  const crashed = runScaffold({ clock: now });
+  crashed.api.recordTrap("wasm-oom-or-trap");
+  assert.strictEqual(crashed.byId("overlay-link").hidden, false);
+  assert.strictEqual(crashed.byId("overlay-link").click(), true);
+  assert.strictEqual(crashed.sessionStore.has("mr.take_back"), false);
+}
+
+// 6e. The start it leads to: the mark is out of the storage before anything else runs, counts
+// once, and only for a few seconds.
+{
+  const now = 1700000000;
+  const start = (at, env = {}) => runScaffold({ clock: now, session: { "mr.take_back": at }, ...env });
+  const fresh = start(String(now * 1000 - 1500));
+  assert.strictEqual(fresh.sessionStore.has("mr.take_back"), false, "gone before it is asked for");
+  assert.strictEqual(fresh.api.takeBackAsked(), true);
+  assert.strictEqual(fresh.api.takeBackAsked(), false, "once");
+  for (const [at, counts] of [
+    [String(now * 1000), true], [String(now * 1000 - 10000), true], [String(now * 1000 - 10001), false],
+    // The clock was set back, or it is no time at all.
+    [String(now * 1000 + 1), false], ["", false], ["1", false], ["true", false],
+    ["-5", false], [`${now * 1000} `, false], ["9".repeat(40), false],
+  ]) {
+    const run = start(at);
+    assert.strictEqual(run.sessionStore.has("mr.take_back"), false, at);
+    assert.strictEqual(run.api.takeBackAsked(), counts, at);
+  }
+  assert.strictEqual(runScaffold({ clock: now }).api.takeBackAsked(), false, "no mark");
+  // One that stays in the storage would count for the next start too.
+  assert.strictEqual(start(String(now * 1000), { sessionKeeps: true }).api.takeBackAsked(), false);
+  // The start that says that the login ended elsewhere starts nothing, and uses it up as well.
+  const ended = start(String(now * 1000), { session: { "mr.take_back": String(now * 1000), "mr.logged_out_elsewhere": "1" } });
+  assert.strictEqual(ended.api.showLoggedOutElsewhere(), true);
+  assert.strictEqual(ended.sessionStore.size, 0);
 }
 
 Promise.all([checkBarReload(), checkRegisterStop(), checkOrder()]).catch((err) => { console.error(err); process.exit(1); });

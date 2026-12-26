@@ -8,6 +8,7 @@ use super::hit::{HitId, InputTarget};
 use super::modal::{centered, field, popup, row};
 use crate::app::App;
 use crate::modal::StickerPicker;
+use crate::scroll::keep_in_sight;
 use crate::text::{truncate, width};
 use crate::theme::Role;
 
@@ -107,19 +108,15 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, picker: &mut St
 
     let list_y = 2u16;
     let rows = inner.height.saturating_sub(list_y) as usize;
-    picker.page = rows;
+    keep_in_sight(
+        &mut picker.scroll,
+        &mut picker.page,
+        &mut picker.reveal,
+        picker.selected,
+        rows,
+        picker.filtered.len(),
+    );
     if rows > 0 {
-        if picker.reveal {
-            picker.reveal = false;
-            if picker.selected < picker.scroll {
-                picker.scroll = picker.selected;
-            } else if picker.selected >= picker.scroll + rows {
-                picker.scroll = picker.selected + 1 - rows;
-            }
-        }
-        picker.scroll = picker
-            .scroll
-            .min(picker.filtered.len().saturating_sub(rows));
         if picker.filtered.is_empty() && !picker.all.is_empty() {
             frame.render_widget(
                 Line::from(Span::styled(

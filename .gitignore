@@ -1,5 +1,6 @@
 /target
 *.log
+*.snap.new
 .claude/
 /.agents/
 /web/dist

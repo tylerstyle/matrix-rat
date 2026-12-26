@@ -156,14 +156,12 @@ pub trait WebEventHandler {
     ///
     /// # Note
     ///
-    ///  Some backends (e.g., [`WebGl2Backend`]) do not support key events
-    /// and will silently succeed without registering any handlers.
+    /// Some backends do not support key events and will silently succeed
+    /// without registering any handlers.
     ///
     /// # Errors
     ///
     /// Returns an error if event listener attachment fails.
-    ///
-    /// [`WebGl2Backend`]: crate::WebGl2Backend
     fn on_key_event<F>(&mut self, callback: F) -> Result<(), Error>
     where
         F: FnMut(KeyEvent) + 'static;

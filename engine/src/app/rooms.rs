@@ -1222,6 +1222,25 @@ impl App {
         self.manage(ManageCmd::Info { room_id });
     }
 
+    /// "Decline" at the invitation that is open: asks as "Decline invitation" in its Room
+    /// info does, and there.
+    pub(super) fn ask_to_decline(&mut self) {
+        let invited = self
+            .room()
+            .is_some_and(|room| room.kind == RoomKind::Invite);
+        if !invited || self.modal.is_some() {
+            return;
+        }
+        if !self.is_demo() && !self.worker_live() {
+            self.show_toast("Not connected; try again once reconnected");
+            return;
+        }
+        self.open_info(self.open_index(), Some(InfoRow::Leave));
+        if let Some(Modal::RoomInfo(info)) = &mut self.modal {
+            info.ask_from_outside(Confirm::Leave);
+        }
+    }
+
     /// Closes either room popup. What is under way on the server carries on.
     pub(super) fn close_manage(&mut self) {
         if matches!(self.modal, Some(Modal::New(_))) {
@@ -1876,7 +1895,7 @@ impl App {
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
             return;
         };
-        if info.busy.is_some() {
+        if info.busy.is_some() || info.just_asked() {
             return;
         }
         info.error = None;
