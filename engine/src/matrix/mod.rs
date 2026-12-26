@@ -9823,6 +9823,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// Waits until the server has a vote in the poll and this machine's clock is past the
+    /// time it gave that vote. The SDK keeps the time of the end that it gave it when it was
+    /// sent, by the clock here, and leaves out the votes with a later one: with the vote on
+    /// its way, or this clock a little behind the server's, it could be left out.
+    async fn until_voted(client: &Client, room: &str, poll: &str) {
+        use matrix_sdk::ruma::api::client::relations::get_relating_events::v1::Request;
+        use matrix_sdk::ruma::{EventId, MilliSecondsSinceUnixEpoch, RoomId};
+
+        let (room, poll) = (RoomId::parse(room).unwrap(), EventId::parse(poll).unwrap());
+        loop {
+            let request = Request::new(room.clone(), poll.clone());
+            let votes = client.send(request).await.expect("the votes").chunk;
+            let last = votes
+                .iter()
+                .filter_map(|vote| vote.get_field::<u64>("origin_server_ts").ok().flatten())
+                .max();
+            let now = MilliSecondsSinceUnixEpoch::now();
+            if last.is_some_and(|at| at < u64::from(now.0)) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     /// A poll from start to end, and a sticker, against a real server: what the worker
     /// sends must come back through the SDK's timeline as what the UI shows.
     #[tokio::test(flavor = "multi_thread")]
@@ -9857,8 +9881,6 @@ mod tests {
             .expect("the sticker's picture is uploaded")
             .content_uri
             .to_string();
-        // Its device is not needed any more; what it uploaded stays.
-        let _ = uploader.logout().await;
         let root = std::env::temp_dir().join(format!("matrix-rat-poll-{}", std::process::id()));
         let paths = Paths {
             config_dir: root.join("config"),
@@ -9963,6 +9985,7 @@ mod tests {
                             if poll.answers[1].own && poll.answers[1].votes == 1 {
                                 assert_eq!(poll.total_voters, 1);
                                 assert!(!poll.answers[0].own);
+                                until_voted(&uploader, &room_id, &poll_event_id).await;
                                 ended = true;
                                 handle.send(MatrixCmd::EndPoll {
                                     room_id,
@@ -9982,6 +10005,8 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(40), wait)
             .await
             .expect("timed out waiting for the poll and the sticker");
+        // Its device is not needed any more; what it uploaded stays.
+        let _ = uploader.logout().await;
         handle.send(MatrixCmd::Shutdown);
         while events.recv().await.is_some() {}
         let _ = std::fs::remove_dir_all(root);
