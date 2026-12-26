@@ -431,7 +431,7 @@ impl<'a> EditHistoryCollector<'a> {
 
 /// Fetches the edit history of `item` via paged `Room::relations` (`m.replace`), newest
 /// first in server `dir=b` order with the original last, enforcing the Matrix replacement
-/// validity rules (`matrix_sdk::check_validity_of_replacement_events`),
+/// validity rules ([`valid_edit`]),
 /// [`MAX_EDIT_VERSIONS`], [`MAX_EDIT_PAGES`], and one end-to-end [`EDIT_HISTORY_BUDGET`].
 pub(super) async fn fetch_edit_history(
     timeline: &Timeline,
@@ -687,12 +687,26 @@ pub(super) fn parse_original_event(
     ))
 }
 
-/// Parses and validates one `m.replace` relation event, enforcing all Matrix replacement
-/// rules via [`matrix_sdk::check_validity_of_replacement_events`] (same sender, same
-/// event type, no `state_key`, original not itself a replacement, encrypted replacement
-/// for an encrypted original, valid `m.relates_to` and `m.new_content`).
+/// Whether `edit` counts as an edit of `original`, by the rule the timeline goes by
+/// ([`matrix_sdk::check_validity_of_replacement_events`]): it names it, is by the same
+/// sender and of the same type, neither is a state event, the original is no edit
+/// itself, and the edit of an encrypted message is encrypted too. Each comes with its
+/// encryption: `None` for an event that came in the clear.
 ///
-/// Undecryptable edits cannot run `check_validity_of_replacement_events` (their outer
+/// Every place that applies an edit by itself asks this.
+pub(super) fn valid_edit(
+    original: &Raw<AnySyncTimelineEvent>,
+    original_enc: Option<&EncryptionInfo>,
+    edit: &Raw<AnySyncTimelineEvent>,
+    edit_enc: Option<&EncryptionInfo>,
+) -> bool {
+    matrix_sdk::check_validity_of_replacement_events(original, original_enc, edit, edit_enc).is_ok()
+}
+
+/// Parses and validates one `m.replace` relation event, enforcing all Matrix replacement
+/// rules (see [`valid_edit`]).
+///
+/// Undecryptable edits cannot run that check (their outer
 /// type is `m.room.encrypted` with no `m.new_content`), so they are validated on sender,
 /// target event ID, `rel_type == "m.replace"`, and absent `state_key`.
 #[expect(
@@ -748,14 +762,7 @@ pub(super) fn parse_edit_relation(
         ));
     }
 
-    if matrix_sdk::check_validity_of_replacement_events(
-        original_raw,
-        original_enc,
-        edit_raw,
-        edit_enc,
-    )
-    .is_err()
-    {
+    if !valid_edit(original_raw, original_enc, edit_raw, edit_enc) {
         return None;
     }
 
