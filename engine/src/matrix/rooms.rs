@@ -278,6 +278,8 @@ pub struct Timelines {
     left: super::left::LeftRooms,
     /// Looks at a room's list of members before something is sent there.
     late_members: super::late_members::LateMembers,
+    /// How far the user has read, for what is announced late.
+    read_here: super::notify::ReadHere,
     /// Has a room's send queue started once more, by the session loop.
     queues: super::send_retry::Asks,
     /// Votes and edits of polls on their way to the send queue, which the end of a poll waits
@@ -337,6 +339,7 @@ impl Timelines {
             lookups: rt::JoinSet::new(),
             left,
             late_members: Default::default(),
+            read_here: Default::default(),
             // (Nobody listens before `with_queues`.)
             queues: unbounded_channel().0,
             poll_changes: polls::Changes::default(),
@@ -349,6 +352,12 @@ impl Timelines {
     /// is up.
     pub(super) fn with_write_fence(mut self, fence: Arc<AtomicBool>) -> Self {
         self.big_uploads.set_write_fence(fence);
+        self
+    }
+
+    /// Where it says how far the user has read.
+    pub(super) fn with_read_here(mut self, read_here: super::notify::ReadHere) -> Self {
+        self.read_here = read_here;
         self
     }
 
@@ -2406,18 +2415,22 @@ impl Timelines {
                     let marks = self.read_marks.clone();
                     let flags = self.unread_flags.clone();
                     let left = self.left.clone();
+                    let read_here = self.read_here.clone();
+                    let root = self.thread.clone();
                     self.spawn_action(async move {
                         if !is_joined(timeline.room(), &left) {
                             return;
                         }
                         let Some((key, ticket, newest)) = mark else {
                             // The room itself: the read marker follows the receipt.
-                            if let Err(err) = mark_room_read(&timeline, receipt, &flags, &left).await
-                            {
+                            let read =
+                                mark_room_read(&timeline, receipt, &flags, &left, &read_here);
+                            if let Err(err) = read.await {
                                 tracing::debug!(why = %logsafe::kind_any(&err), "could not mark the room as read");
                             }
                             return;
                         };
+                        note_read(&timeline, root.as_deref(), &read_here).await;
                         match timeline.mark_as_read(receipt).await {
                             // Also when nothing had to be sent: it was read already.
                             Ok(_) => {
@@ -2458,6 +2471,7 @@ impl Timelines {
                     .collect();
                 let flags = self.unread_flags.clone();
                 let left = self.left.clone();
+                let read_here = self.read_here.clone();
                 self.spawn("Could not mark everything as read", async move {
                     let mut failed = 0;
                     for (room, open) in rooms {
@@ -2476,7 +2490,8 @@ impl Timelines {
                                 Some(timeline) => timeline,
                                 None => Arc::new(room_timeline(&room).await?),
                             };
-                            mark_room_read(&timeline, receipt.clone(), &flags, &left).await
+                            mark_room_read(&timeline, receipt.clone(), &flags, &left, &read_here)
+                                .await
                         };
                         if let Err(err) = done.await {
                             tracing::debug!(why = %logsafe::kind_any(&err), "could not mark a room as read");
@@ -3442,6 +3457,14 @@ fn is_joined(room: &Room, left: &super::left::LeftRooms) -> bool {
     room.state() == matrix_sdk::RoomState::Joined && !left.gone(room)
 }
 
+/// Remembers that what `timeline` shows, of a room or its thread `root`, was read here: the
+/// receipt comes back from the server later, if it gets there at all.
+async fn note_read(timeline: &Timeline, root: Option<&str>, read_here: &super::notify::ReadHere) {
+    if let Some(newest) = timeline.latest_event_id().await {
+        read_here.read(timeline.room().room_id(), root, newest);
+    }
+}
+
 /// Marks a room as read up to its newest message: the receipt (public or private),
 /// the read marker (`m.fully_read`, which only the user's own clients see: it is
 /// where the "new" line of the next visit comes from) and the "marked as unread"
@@ -3453,6 +3476,7 @@ async fn mark_room_read(
     receipt: ReceiptType,
     flags: &UnreadFlags,
     left: &super::left::LeftRooms,
+    read_here: &super::notify::ReadHere,
 ) -> Result<()> {
     if !is_joined(timeline.room(), left) {
         return Ok(());
@@ -3504,6 +3528,7 @@ async fn mark_room_read(
     if !is_joined(timeline.room(), left) {
         return Ok(());
     }
+    note_read(timeline, None, read_here).await;
     let receipt = timeline.mark_as_read(receipt).await;
     if !is_joined(timeline.room(), left) {
         return Ok(());
