@@ -1215,6 +1215,9 @@ fn describe(event: &AnySyncTimelineEvent) -> String {
 }
 
 #[cfg(test)]
+mod known_first;
+
+#[cfg(test)]
 mod tests {
     use matrix_sdk::config::SyncSettings;
     use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
