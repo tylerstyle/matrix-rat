@@ -4176,6 +4176,7 @@ impl App {
             self.timeline_rev += 1;
         }
         self.forget_collections();
+        self.devices.key_at_work = false;
         self.devices.recovery_request = None;
         self.devices.catch_request = None;
         self.devices.catch_again = false;
@@ -6489,20 +6490,17 @@ impl App {
             Action::Newline => self.insert_composer_text("\n"),
             Action::CancelCompose => self.cancel_compose(),
 
-            Action::AcceptInvite | Action::DeclineInvite => {
+            Action::AcceptInvite => {
                 let invited = self.room().filter(|room| room.kind == RoomKind::Invite);
                 if let Some(room_id) = invited.map(|room| room.id.clone()) {
                     if !self.is_demo() && !self.worker_live() {
                         self.show_toast("Not connected; try again once reconnected");
                         return;
                     }
-                    self.send_matrix(if action == Action::AcceptInvite {
-                        MatrixCmd::Join { room_id }
-                    } else {
-                        MatrixCmd::Leave { room_id }
-                    });
+                    self.send_matrix(MatrixCmd::Join { room_id });
                 }
             }
+            Action::DeclineInvite => self.ask_to_decline(),
             Action::WithdrawKnock => {
                 let knocked = self.room().filter(|room| room.kind == RoomKind::Knock);
                 if let Some(room_id) = knocked.map(|room| room.id.clone()) {
@@ -6844,6 +6842,7 @@ impl App {
         form.error = None;
         // Not kept in the form once it is on its way.
         let key = form.key.take_secret();
+        self.devices.key_at_work = true;
         self.send_matrix(MatrixCmd::Recover { key });
     }
 
@@ -7624,6 +7623,7 @@ impl App {
                 self.recovery_prompt_tick();
             }
             MatrixEvent::RecoverResult(Ok(recovered)) => {
+                self.devices.key_at_work = false;
                 if matches!(self.modal, Some(Modal::Recovery(_))) {
                     self.modal = None;
                 }
@@ -7640,13 +7640,16 @@ impl App {
                 });
                 self.maybe_open_startup_target();
             }
-            MatrixEvent::RecoverResult(Err(error)) => match &mut self.modal {
-                Some(Modal::Recovery(form)) => {
-                    form.busy = false;
-                    form.error = Some(error);
+            MatrixEvent::RecoverResult(Err(error)) => {
+                self.devices.key_at_work = false;
+                match &mut self.modal {
+                    Some(Modal::Recovery(form)) => {
+                        form.busy = false;
+                        form.error = Some(error);
+                    }
+                    _ => self.show_toast(format!("Recovery failed: {error}")),
                 }
-                _ => self.show_toast(format!("Recovery failed: {error}")),
-            },
+            }
             MatrixEvent::Timeline {
                 room_id,
                 generation,
@@ -9200,7 +9203,8 @@ impl App {
                             // A stray tap beside Login, Recovery or Verify must not cancel
                             // a login, dismiss the recovery key, decline a running
                             // verification or stop a device that is being added; UserInfo and
-                            // OwnProfile ignore a stray tap while waiting for the server.
+                            // OwnProfile ignore a stray tap while waiting for the server,
+                            // and RoomInfo right after a button beside it opened it.
                             // Every other popup steps back or closes through the same
                             // `close_modal()` path as Esc.
                             let stray_ignored = matches!(
@@ -9212,6 +9216,9 @@ impl App {
                             ) || matches!(
                                 &self.modal,
                                 Some(Modal::OwnProfile(p)) if p.busy.is_some()
+                            ) || matches!(
+                                &self.modal,
+                                Some(Modal::RoomInfo(p)) if p.just_asked()
                             ) || self.grant_running();
                             if !stray_ignored {
                                 self.close_modal();

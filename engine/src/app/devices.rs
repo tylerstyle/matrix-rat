@@ -4254,6 +4254,132 @@ pub(super) mod tests {
         assert_eq!(shown(&app), format!("{old} Verify this device to read it"));
     }
 
+    /// The labels in the menu of the message that could not be decrypted, which is the newest.
+    /// The menu is closed again.
+    fn menu_of_the_locked_one(app: &mut App) -> Vec<String> {
+        app.timeline.selected = None;
+        app.perform(Action::SelectOlder);
+        app.perform(Action::ContextMenu);
+        let Some(Modal::Menu(menu)) = &app.modal else {
+            panic!("no menu: {:?}", app.modal);
+        };
+        let labels = menu.items.iter().map(|item| item.label.clone()).collect();
+        app.on_event(key(KeyCode::Esc));
+        labels
+    }
+
+    const TRY_AGAIN: &str = "Try decrypting again";
+    const ENTER_KEY: &str = "Enter recovery key…";
+
+    /// The recovery key verifies a device as another device does, and opens the backup: the
+    /// message goes on asking for the one, and its menu leads to the other.
+    #[test]
+    fn a_device_that_is_not_verified_gets_to_the_recovery_key_from_an_unreadable_message() {
+        for why in [
+            UtdWhy::HistoryNeedsVerification,
+            UtdWhy::NoKey,
+            UtdWhy::WithheldUnverified,
+        ] {
+            let (mut app, mut terminal, mut commands) = connected();
+            app.on_matrix(MatrixEvent::Security(security(
+                DeviceTrust::Unverified,
+                BackupStatus::Inactive,
+                RecoveryStatus::NeedsKey,
+            )));
+            app.on_matrix(locked(&app, why));
+            assert_eq!(app.messages()[1].body, why.text());
+            let labels = menu_of_the_locked_one(&mut app);
+            let at = labels.iter().position(|label| label == TRY_AGAIN);
+            assert_eq!(
+                at.and_then(|at| labels.get(at + 1)).map(String::as_str),
+                Some(ENTER_KEY),
+                "{why:?}: {labels:?}"
+            );
+            app.perform(Action::ContextMenu);
+            let (col, row) = find(&screen(&mut app, &mut terminal), ENTER_KEY);
+            drain(&mut commands);
+            app.on_event(click(col, row));
+            assert!(matches!(app.modal, Some(Modal::Recovery(_))), "{why:?}");
+        }
+    }
+
+    #[test]
+    fn the_recovery_key_is_not_offered_at_a_message_it_cannot_help_with() {
+        let (mut app, _terminal, _commands) = connected();
+        let status = |recovery| {
+            let device = DeviceTrust::Unverified;
+            MatrixEvent::Security(security(device, BackupStatus::Inactive, recovery))
+        };
+        // Without a recovery key there is none to enter, and none is asked for where that is
+        // not known yet, or where everything is open already.
+        for recovery in [
+            RecoveryStatus::NotSetUp,
+            RecoveryStatus::Unknown,
+            RecoveryStatus::Ready,
+        ] {
+            app.on_matrix(status(recovery));
+            app.on_matrix(locked(&app, UtdWhy::HistoryNeedsVerification));
+            let labels = menu_of_the_locked_one(&mut app);
+            assert!(labels.iter().any(|label| label == TRY_AGAIN), "{labels:?}");
+            assert!(
+                !labels.iter().any(|label| label == ENTER_KEY),
+                "{recovery:?}: {labels:?}"
+            );
+        }
+        app.on_matrix(status(RecoveryStatus::NeedsKey));
+        for why in [
+            UtdWhy::SentBeforeJoin,
+            UtdWhy::HistoryNoBackup,
+            UtdWhy::Withheld,
+            UtdWhy::SenderIdentityChanged,
+            UtdWhy::SenderDeviceUnsigned,
+            UtdWhy::SenderDeviceUnknown,
+            UtdWhy::Unsupported,
+            UtdWhy::Malformed,
+        ] {
+            app.on_matrix(locked(&app, why));
+            let labels = menu_of_the_locked_one(&mut app);
+            assert!(labels.iter().any(|label| label == TRY_AGAIN), "{labels:?}");
+            assert!(
+                !labels.iter().any(|label| label == ENTER_KEY),
+                "{why:?}: {labels:?}"
+            );
+        }
+    }
+
+    /// Its window can be closed while a key is at work: another one is not asked for until the
+    /// worker has said how it went, or can say it no more.
+    #[test]
+    fn the_recovery_key_is_not_offered_while_one_is_at_work() {
+        let ends: [fn() -> MatrixEvent; 2] = [
+            || MatrixEvent::RecoverResult(Err("bad key".into())),
+            || MatrixEvent::SessionRestarting,
+        ];
+        for end in ends {
+            let (mut app, _terminal, mut commands) = connected();
+            app.on_matrix(MatrixEvent::Security(security(
+                DeviceTrust::Unverified,
+                BackupStatus::Inactive,
+                RecoveryStatus::NeedsKey,
+            )));
+            app.on_matrix(locked(&app, UtdWhy::HistoryNeedsVerification));
+            let offered = |app: &mut App| {
+                let labels = menu_of_the_locked_one(app);
+                labels.iter().any(|label| label == ENTER_KEY)
+            };
+            assert!(offered(&mut app));
+            app.open_modal(Modal::Recovery(crate::modal::RecoveryForm::default()));
+            type_text(&mut app, "EsTx 1234");
+            app.on_event(key(KeyCode::Enter));
+            app.on_event(key(KeyCode::Esc));
+            assert!(app.modal.is_none(), "{:?}", app.modal);
+            drain(&mut commands);
+            assert!(!offered(&mut app));
+            app.on_matrix(end());
+            assert!(offered(&mut app));
+        }
+    }
+
     #[test]
     fn news_for_a_popup_that_was_closed_is_dropped_also_when_it_was_reopened_at_once() {
         let (mut app, mut terminal, mut commands) = with_sessions();
