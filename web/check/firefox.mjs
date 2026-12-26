@@ -138,7 +138,8 @@ const pageUrl = origin + base;
 const site = { server: "well", all: "well", cutEnded: 0, badEnded: 0, asked: [], open: new Set() };
 const web = http.createServer(async (ask, answer) => {
   const path = ask.url.split("?")[0];
-  site.asked.push({ at: Date.now(), method: ask.method, path, by: ask.headers.authorization });
+  const record = { at: Date.now(), method: ask.method, path, by: ask.headers.authorization };
+  site.asked.push(record);
   if (site.all === "gone") {
     answer.socket.destroy();
     return;
@@ -157,9 +158,12 @@ const web = http.createServer(async (ask, answer) => {
     if (site.slow && site.slow.path.test(path) && (site.slow.who?.(ask) ?? true) && !ask.waited) {
       ask.waited = true;
       ask.pause();
-      site.slow.seen++;
-      await sleep(site.slow.ms);
+      const slow = site.slow;
+      slow.seen++;
+      if (slow.wait) await slow.wait(ask);
+      else await sleep(slow.ms);
     }
+    record.sent = Date.now();
     const on = http.request(
       {
         host: "127.0.0.1",
@@ -169,6 +173,7 @@ const web = http.createServer(async (ask, answer) => {
         headers: { ...ask.headers, host: `127.0.0.1:${serverPort}` },
       },
       (said) => {
+        record.done = Date.now();
         answer.writeHead(said.statusCode, said.headers);
         said.pipe(answer);
       },
@@ -3072,24 +3077,42 @@ parts.together = async () => {
   await sleep(1500);
   for (const pair of pairs) {
     pair.by = `Bearer ${(await kept(pair.second)).token}`;
-    pair.press = [];
-    for (const tab of [pair.first, pair.second]) {
-      const at = await tab.find("They match", { last: true });
-      pair.press.push(() => tab.page.mouse.click(at.x, at.y));
-    }
+    const firstAt = await pair.first.find("They match", { last: true });
+    const secondAt = await pair.second.find("They match", { last: true });
+    pair.pressFirst = () => pair.first.page.mouse.click(firstAt.x, firstAt.y);
+    pair.pressSecond = () => pair.second.page.mouse.click(secondAt.x, secondAt.y);
   }
   const step = (name) => new RegExp(`/sendToDevice/m\\.key\\.verification\\.${name}/`);
-  const held = 400;
   site.asked.length = 0;
-  site.slow = {
+  const slow = {
     path: step("mac"),
-    ms: held,
     seen: 0,
     who: (ask) => pairs.some((p) => p.by === ask.headers.authorization),
+    wait: async (ask) => {
+      const by = ask.headers.authorization;
+      // Hold each new browser's `mac` until its own `done` has reached and been answered by
+      // the homeserver (plus 200 ms so `done` arrives ahead of `mac`), bounded at 10 s.
+      const hit = await until(
+        () =>
+          site.slow !== slow ||
+          site.asked.some((e) => e.by === by && step("done").test(e.path) && e.done !== undefined),
+        10000,
+        20,
+      );
+      if (hit && site.slow === slow) await sleep(200);
+    },
   };
-  const from = Date.now();
+  site.slow = slow;
+  let from = Date.now();
   try {
-    await Promise.all(pairs.flatMap((pair) => pair.press.map((press) => press())));
+    // Click the new browsers first and wait until their `mac` requests are parked in `site.slow`
+    // before clicking the old ones. Otherwise an old browser's `mac` can arrive before the new
+    // browser's `Sas::confirm()` runs, making the SDK send `[mac, done]` sequentially in one loop
+    // (where holding `mac` would block `done` instead of letting `done` overtake `mac`).
+    await Promise.all(pairs.map((pair) => pair.pressSecond()));
+    await until(() => slow.seen >= pairs.length, 15000, 20);
+    from = Date.now();
+    await Promise.all(pairs.map((pair) => pair.pressFirst()));
     // Until the keys were asked for a second time, should the first time have been too early.
     const stands = (t) =>
       /verified/i.test(t) && !/unverified/.test(bottom(t)) && !/Not verified yet|Waiting for/.test(t);
@@ -3098,8 +3121,13 @@ parts.together = async () => {
         (await second.wait(stands, 15000, "a good end")) ? Date.now() - from : null,
       ),
     );
-    const sent = (by, name) => site.asked.find((ask) => ask.by === by && step(name).test(ask.path))?.at;
-    const early = pairs.filter(({ by }) => sent(by, "done") < sent(by, "mac") + held).length;
+    const forwarded = (by, name) =>
+      site.asked.find((ask) => ask.by === by && step(name).test(ask.path))?.sent;
+    const early = pairs.filter(({ by }) => {
+      const done = forwarded(by, "done");
+      const mac = forwarded(by, "mac");
+      return Number.isFinite(done) && Number.isFinite(mac) && done < mac;
+    }).length;
     ok(
       "the new ones' `done` goes ahead of their `mac`",
       early === pairs.length,
