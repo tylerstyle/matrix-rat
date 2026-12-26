@@ -284,8 +284,8 @@ sessions on the other device. An earlier login in the same profile stays as it i
 the new one is complete.
 
 `F1` shows every key, `F2` opens the settings, `Ctrl-P` finds any command by name. Where the keys do
-not all fit, `↑` `↓`, `PgUp` `PgDn` (or `Space`), `Home` `End` and the wheel move the list, and its title
-says which lines are in sight.
+not all fit, `↑` `↓` (or `k` `j`), `PgUp` `PgDn` (or `Space`), `Home` `End` and the wheel move the
+list, and its title says which lines are in sight.
 
 ## Everyday keys
 
@@ -1351,7 +1351,8 @@ There is no command that lists or removes profiles; a profile is its two folders
   such as Cinny or FluffyChat). They are loaded the first time something needs them
   (typing `:` and two letters, the emoji picker, the sticker picker, or a room with a
   reaction made with a custom emoji), not at start. One whose name is longer than the 100
-  characters that Matrix allows is left out.
+  bytes that Matrix allows (100 plain letters, or fewer with accents and other scripts) is left
+  out.
   With the kitty graphics protocol, custom emoji in messages and on reactions show as
   small pictures, two columns wide like any emoji. Until a picture has arrived, when it
   cannot be loaded, in other terminals and with pictures off, an emoji shows as its
