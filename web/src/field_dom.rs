@@ -13,7 +13,7 @@
 
 use std::cell::Cell;
 
-use matrix_rat_engine::engine::{TextFocus, TextKind};
+use matrix_rat_engine::engine::{SelectedText, TextFocus, TextKind, Zeroizing};
 use wasm_bindgen::JsCast;
 use web_sys::{
     Element, Event, EventTarget, HtmlButtonElement, HtmlElement, HtmlInputElement,
@@ -61,6 +61,24 @@ pub(crate) struct TextField {
     wanted: Cell<bool>,
     /// On a computer: which keys were the field's.
     typing: Cell<Typing>,
+}
+
+/// Text selected in the field ([`TextField::selected`]): the bytes `start..end`, never none,
+/// of all its `text`, which may be a password.
+pub(crate) struct Selected {
+    text: Zeroizing<String>,
+    start: usize,
+    end: usize,
+}
+
+impl Selected {
+    pub(crate) fn as_text(&self) -> SelectedText<'_> {
+        SelectedText {
+            text: &self.text,
+            start: self.start,
+            end: self.end,
+        }
+    }
 }
 
 /// A control of the field on a computer, whichever it is. That for a secret is written, but
@@ -496,6 +514,36 @@ impl TextField {
         };
         let selection = field::field_selection_state(&value, start, end)?;
         Some((kind, value, selection))
+    }
+
+    /// What is selected in a phone's field while it has the focus: a field without it keeps
+    /// its range, but nothing shows it. None within a composition, and none on a computer,
+    /// whose field has only a caret.
+    pub(crate) fn selected(&self) -> Option<Selected> {
+        if self.is_desktop() || self.is_composing() || !self.is_dom_focused() {
+            return None;
+        }
+        let (_, text, selection) = self.read_selection()?;
+        let text = Zeroizing::new(text);
+        match selection {
+            FieldSelection::Range(start, end) => Some(Selected { text, start, end }),
+            FieldSelection::Caret(_) => None,
+        }
+    }
+
+    /// Puts the caret of the control that has the focus where byte `at` of the app's `text` is,
+    /// also over a selected range. (Another text there is for the next sync to write, with its
+    /// caret.)
+    pub(crate) fn put_caret(&self, text: &str, at: usize) {
+        let at = field::byte_to_utf16(text, at);
+        match self.focused_control() {
+            Some(FieldElement::TextArea) => Control::Area(&self.textarea).set_caret(at),
+            Some(FieldElement::LineInput) => Control::Input(&self.line).set_caret(at),
+            Some(secret @ (FieldElement::SecretInput | FieldElement::ShownSecretInput)) => {
+                Control::Secret(self.secret_el(secret)).set_caret(at);
+            }
+            None => {}
+        }
     }
 
     /// Attaches `next` before `#field-send` without detaching any currently mounted

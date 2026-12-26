@@ -28,9 +28,10 @@ use matrix_rat_engine::engine::{
     MAX_SYNTAX_PACK_BYTES, MatrixEvent, MatrixHandle, MissedTickBehavior, NothingHere,
     NotificationFailure, NotificationPermission, OsRequest, PageColors, Paths, Picked, PictureKind,
     Platform, PlayerEvent, PlayerUpdate, PushSubscribeFailure, PushSubscription, ReadyNotices,
-    RecordUpdate, ReloadLoses, SecretStoreMode, Storage, StorageEstimate, SyncStatus, TextKind,
-    UpdateBanner, VideoEvent, VideoUpdate, WorkerOptions, Zeroizing, browser_login_offered, draw,
-    install_syntaxes, interval, set_browser_write_fenced, sleep_until, spawn_with, yield_turn,
+    RecordUpdate, ReloadLoses, SecretStoreMode, ShellCommand, Storage, StorageEstimate, SyncStatus,
+    TextKind, UpdateBanner, VideoEvent, VideoUpdate, WorkerOptions, Zeroizing,
+    browser_login_offered, draw, install_syntaxes, interval, set_browser_write_fenced, sleep_until,
+    spawn_with, yield_turn,
 };
 use ratzilla::CellSized;
 use ratzilla::DomBackend;
@@ -2432,6 +2433,16 @@ impl Shell {
                 pictures.release_anim_ids(&[anim_id], &mut store);
             }
         }
+        // A key or a paste that the app gets goes for what is selected in the field. Read
+        // before the app is borrowed.
+        let selected = matches!(
+            work,
+            Work::ClipboardPaste { .. }
+                | Work::Input(InputEvent::Key(_) | InputEvent::Shell(ShellCommand::Enter))
+        )
+        .then(|| self.field.selected())
+        .flatten();
+        let mut given_up = false;
         let (effects, room_changed) = {
             let mut app = self.app.borrow_mut();
             match work {
@@ -2439,7 +2450,11 @@ impl Shell {
                     // The permission may have been changed in the browser's own
                     // settings while another window had the focus.
                     let gained = matches!(event, InputEvent::FocusGained);
-                    app.on_event(event);
+                    if let Some(selected) = &selected {
+                        given_up = app.on_event_selected(event, selected.as_text());
+                    } else {
+                        app.on_event(event);
+                    }
                     if gained {
                         app.on_notification_permission(dom::notification_permission());
                     }
@@ -2469,7 +2484,13 @@ impl Shell {
                 Work::OpenRefused => app.on_open_refused(),
                 Work::CrashNoteCleared(cleared) => app.finish_clear_crash_note(cleared),
                 Work::CopyFailed => app.on_copy_failed(),
-                Work::ClipboardPaste { id, text } => app.on_clipboard_paste(id, text),
+                Work::ClipboardPaste { id, text } => {
+                    if let Some(selected) = &selected {
+                        given_up = app.on_clipboard_paste_selected(id, text, selected.as_text());
+                    } else {
+                        app.on_clipboard_paste(id, text);
+                    }
+                }
                 Work::PasteFailed { id } => app.on_paste_failed(id),
                 Work::StorageEstimate {
                     generation,
@@ -2553,6 +2574,11 @@ impl Shell {
                 Work::CancelRecording => app.cancel_browser_recording(),
             }
             let room_changed = self.note_room_changed(&app);
+            // The sync below never writes over a range, which the user may have selected just now:
+            // one that is given up goes here.
+            if given_up && let Some(now) = app.text_focus() {
+                self.field.put_caret(now.text(), now.cursor());
+            }
             (self.take_effects(&mut app), room_changed)
         };
         if room_changed {

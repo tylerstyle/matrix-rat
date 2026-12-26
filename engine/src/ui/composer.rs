@@ -427,14 +427,9 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         0
     };
     let focused = app.focus == Pane::Composer;
-    // The cursor and the selection only with nothing over the message box: no popup,
-    // help, picture viewer or video (which leave the focus where it was). Else the
-    // cursor shows through them, or stays lit under them.
-    let typing_here = focused
-        && !app.help_open
-        && app.modal.is_none()
-        && !app.images.viewer_open()
-        && !app.video_open();
+    // The cursor and the selection only with nothing over the message box. Else the
+    // cursor shows through it, or stays lit under it.
+    let typing_here = app.typing_in_composer();
     let selection = typing_here.then(|| app.composer.selection()).flatten();
     let cursor_pos = (typing_here && selection.is_none()).then(|| {
         let x = text_area.x + (cursor_col as u16).min(text_area.width.saturating_sub(1));

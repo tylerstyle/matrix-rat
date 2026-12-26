@@ -56,6 +56,7 @@ mod rowguard;
 mod safety;
 mod saved;
 pub mod search;
+mod selected;
 mod spaces;
 mod text_field;
 mod thread;
@@ -87,6 +88,7 @@ pub(crate) use media::ViewerNav;
 pub use notes::WavRequest;
 pub use picked::FilePlace;
 pub use playback::{AudioState, AudioView};
+pub use selected::SelectedText;
 pub use text_field::{EnterHint, LineKind, SecretKind, TextFocus, TextKind, TextPlace};
 pub use transcode::ConvertView;
 pub use voice::{RecordingView, TakePhase};
@@ -2699,13 +2701,7 @@ impl App {
             self.dirty = true;
             return;
         }
-        let is_composer = current.as_ref().is_some_and(|t| t.is_composer());
-        let empty = if is_composer {
-            text.is_empty()
-        } else {
-            text.trim().is_empty()
-        };
-        if empty {
+        if expected.pastes_nothing(&text) {
             self.show_toast("The clipboard is empty");
             self.dirty = true;
             return;
@@ -7038,6 +7034,7 @@ impl App {
     /// it is sent as its picture. It is set apart from a word before it: a shortcode
     /// in the middle of a word stays text.
     fn insert_custom_emoji(&mut self, emoji: &crate::matrix::CustomEmoji) {
+        self.delete_selected();
         let cursor = self.composer.cursor();
         let after_word = self.composer.text()[..cursor]
             .chars()
@@ -8490,15 +8487,20 @@ impl App {
         self.note_keys_went(input, &before);
     }
 
-    /// Mirrors a non-collapsed DOM text selection (or clears it) in the focused composer
-    /// without moving the engine's caret.
-    pub fn set_composer_selection(&mut self, range: Option<(usize, usize)>) {
-        let allowed = self.focus == Pane::Composer
+    /// Whether what is typed goes into the message box: it has the focus, and nothing is over
+    /// it (a popup, the help, the picture viewer or a video, which leave the focus there).
+    pub(crate) fn typing_in_composer(&self) -> bool {
+        self.focus == Pane::Composer
             && self.modal.is_none()
             && !self.help_open
             && !self.images.viewer_open()
-            && !self.video_open();
-        let next = if allowed { range } else { None };
+            && !self.video_open()
+    }
+
+    /// Mirrors a non-collapsed DOM text selection (or clears it) in the focused composer
+    /// without moving the engine's caret.
+    pub fn set_composer_selection(&mut self, range: Option<(usize, usize)>) {
+        let next = range.filter(|_| self.typing_in_composer());
         if self.composer.set_selection(next) {
             self.dirty = true;
         }
@@ -8780,9 +8782,11 @@ impl App {
             return;
         }
         let width = self.composer_view.width;
+        // Up goes on from the start of what is selected, and no farther than that if it is in
+        // the first row.
         if self.focus == Pane::Composer
             && (code, mods) == (KeyCode::Up, KeyModifiers::NONE)
-            && !self.composer.on_first_row(width)
+            && (self.leave_selected(false) || !self.composer.on_first_row(width))
         {
             self.cancel_pending_jump();
             self.composer.up(width);
@@ -8889,6 +8893,16 @@ impl App {
         let width = self.composer_view.width;
         let ctrl = mods.contains(KeyModifiers::CONTROL);
         let alt = mods.contains(KeyModifiers::ALT);
+        let all = self.composer.text().len();
+        if self.key_on_selected(code, mods) {
+            self.cancel_pending_jump();
+            if self.composer.text().len() == all {
+                self.sync_completion();
+            } else {
+                self.allow_text_edit_reopen_completion();
+            }
+            return;
+        }
         // Each key below inserts at the cursor or deletes, never both: the text changed
         // just when its length did. (No copy of it a key; tests compare the text too.)
         let before_len = self.composer.text().len();

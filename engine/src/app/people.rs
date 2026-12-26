@@ -854,6 +854,7 @@ impl App {
         if is_blank(&label) {
             label = fallback_localpart(user_id);
         }
+        self.delete_selected();
         let cursor = self.composer.cursor().min(self.composer.text().len());
         let before = &self.composer.text()[..cursor];
         let after = &self.composer.text()[cursor..];
