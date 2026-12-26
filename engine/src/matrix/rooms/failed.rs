@@ -116,6 +116,17 @@ impl Stage {
         let client = fake_client_with_cache(&server.url).await;
         let (mut timelines, mut events, watches) =
             live_timelines_of(client.clone(), &crate::matrix::left::LeftRooms::default());
+        // The session loop's part.
+        let (queues, mut due) = tokio::sync::mpsc::unbounded_channel();
+        timelines = timelines.with_queues(queues);
+        tokio::spawn({
+            let client = client.clone();
+            async move {
+                while let Some(rooms) = due.recv().await {
+                    crate::matrix::send_retry::restart(&client, rooms);
+                }
+            }
+        });
         timelines
             .handle(MatrixCmd::OpenRoom {
                 room_id: ROOM.to_owned(),
@@ -563,11 +574,11 @@ async fn nothing_to_retry_or_discard_is_said() {
     );
 }
 
-/// Back online: once the sync is through again after it was offline (the sync arm
-/// calls `back_online` then), every room's queue is on again, and a message that failed
+/// Back online: once the sync is through again after it was offline (the sync arm has
+/// the `Starter` start them then), every room's queue is on again, and a message that failed
 /// for now goes out by itself, with the one held up behind it. Called directly: the
 /// stand-in server does not speak sliding sync, so the sync's state cannot come from
-/// it.
+/// it, and the starter waits for the room list in vain.
 #[tokio::test(flavor = "multi_thread")]
 async fn back_online_sends_what_failed_for_now() {
     let mut stage = Stage::new(Refused::Message("first"), 503).await;
@@ -580,15 +591,14 @@ async fn back_online_sends_what_failed_for_now() {
     assert!(!stage.queue_on());
     stage.accept();
 
-    // Search history switched off: only the send queues are left to it.
-    let (events, _received) = crate::matrix::matrix_event_channel();
-    let mut history = crate::matrix::search_history::SearchHistory::new(
+    let list = matrix_sdk_ui::RoomListService::new(stage.client.clone());
+    let starter = crate::matrix::send_retry::Starter::new(
         stage.client.clone(),
-        events,
-        false,
-        None,
+        Arc::new(list.await.unwrap()),
+        Default::default(),
+        std::time::Duration::from_millis(100),
     );
-    crate::matrix::back_online(&stage.client, &mut history).await;
+    starter.every_queue().await;
     assert!(stage.queue_on());
     stage
         .until(|messages| gone_out(messages, "first") && gone_out(messages, "after"))
@@ -1091,6 +1101,9 @@ impl Stage {
     /// The store holds the draft "old" for the room, which was opened already: as if it had
     /// just come (back), and nobody been told.
     async fn holds_an_old_draft(&mut self) -> matrix_sdk::Room {
+        // The first opening looks its draft up beside everything else. A late one would read
+        // "old" too, or take a failure that is meant for a later opening.
+        while self.timelines.lookups.join_next().await.is_some() {}
         let id = matrix_sdk::ruma::RoomId::parse(ROOM).expect("a room id");
         let room = self.client.get_room(&id).expect("the room is known");
         crate::matrix::drafts::save(&room, None, "old".to_owned())

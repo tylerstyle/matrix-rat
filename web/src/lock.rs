@@ -547,10 +547,11 @@ impl Here {
         let shell = self.shell.borrow_mut().take();
         match shell {
             Some(shell) => {
+                let message = shell.taken_over(message);
                 if already_released_worker {
-                    shell.abandon(message);
+                    shell.abandon(&message);
                 } else {
-                    shell.lose(message);
+                    shell.lose(&message);
                 }
                 shell.worker_stopped().await;
             }
@@ -1195,10 +1196,11 @@ impl PeerSession {
         let shell = self.shell.borrow_mut().take();
         match shell {
             Some(shell) => {
+                let message = shell.taken_over(message);
                 if abandon {
-                    shell.abandon(message);
+                    shell.abandon(&message);
                 } else {
-                    shell.lose(message);
+                    shell.lose(&message);
                 }
                 shell.worker_stopped().await;
             }

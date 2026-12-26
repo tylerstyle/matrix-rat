@@ -23,7 +23,8 @@
 //!    moment.
 //! 7. A button that asks to be pressed again stays under the pointer that pressed it.
 //! 8. A window with a list shows a row of it: its buttons are for the selected one.
-//! 9. The palette opens from the main view and from the find bar.
+//! 9. The palette opens from the main view and from the find bar, by its button on the key
+//!    bar too, except while the bar rests: the app has just taken a text field away.
 //! 10. While a button waits to be pressed again, the words that say so can be read whole.
 //! 11. A new recovery key can be read whole where its window has the rows for it and for a
 //!     button (two, where they do not fit beside each other); in a lower one it says that it
@@ -667,6 +668,7 @@ impl<'a> Run<'a> {
         self.say(format_args!("{button:?} click on {target:?}"));
         let palette = button == MouseButton::Left
             && target == Some(HitId::KeyBar(BarKey::Palette))
+            && !self.app.key_bar_rests()
             && self.palette_can_open();
         // (One that opens a window with its question, as `/leave` sent with the mouse, is not
         // the button to press again.)

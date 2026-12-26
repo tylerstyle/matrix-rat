@@ -494,6 +494,13 @@ impl OfflineDrafts {
 /// to the store costs little next to that; it was 3 s.)
 pub(super) const IDLE: Duration = Duration::from_secs(1);
 
+/// So long after the last change in the shell's own text field ([`InputEvent::Edit`]) a stored
+/// draft stays away from what is written there ([`App::draft_told`]). A phone's keyboard
+/// corrects a word by its place in the text, which it knows from a moment before: a text put
+/// above just then would be written over. Longer than anybody pauses between two keys, and
+/// shorter than [`IDLE`].
+const TYPING_PAUSE: Duration = Duration::from_millis(700);
+
 /// How often the user is told at most that a draft could not be stored (it is tried
 /// again after each pause meanwhile).
 const TELL_UNSAVED_AGAIN: Duration = Duration::from_secs(60);
@@ -635,6 +642,11 @@ pub struct Drafts {
     /// yet, and what is written there goes below it (`MatrixCmd::SaveDraft`). Stays over
     /// a restart of the worker, which tells every draft again: what is here is newer.
     told: HashSet<Scope>,
+    /// When the composer's text was last changed in the shell's own field.
+    edited: Option<Instant>,
+    /// Stored drafts the worker told while the user was typing there, in this order: they
+    /// come at the next pause ([`App::hear_late_drafts`]), as if they were told then.
+    late: Vec<(Scope, String)>,
     /// The stored draft that came into the open conversation last, until the user has
     /// had a look at it.
     unseen: Option<Unseen>,
@@ -681,6 +693,8 @@ impl std::fmt::Debug for Drafts {
             .field("touched", &self.touched)
             .field("changed", &self.changed.is_some())
             .field("told", &self.told.len())
+            .field("edited", &self.edited.is_some())
+            .field("late", &self.late.len())
             .field("unseen", &self.unseen.is_some())
             .field("unseen_elsewhere", &self.unseen_elsewhere.len())
             .field("aside", &self.aside.len())
@@ -710,10 +724,17 @@ impl Drafts {
         self.sends
     }
 
-    /// Since when the user could have seen the stored draft that came by itself.
+    /// Since when the user could have seen the stored draft that came by itself, and when they
+    /// last typed in the shell's own field.
     #[cfg(test)]
-    pub(super) fn unseen_shown(&mut self) -> Option<&mut Instant> {
-        self.unseen.as_mut()?.shown.as_mut()
+    pub(super) fn unseen_shown_and_edited(&mut self) -> impl Iterator<Item = &mut Instant> {
+        let shown = self.unseen.as_mut().and_then(|it| it.shown.as_mut());
+        shown.into_iter().chain(self.edited.as_mut())
+    }
+
+    /// The composer's text was changed in the shell's own field.
+    pub(super) fn edited_now(&mut self) {
+        self.edited = Some(Instant::now());
     }
 
     /// The number of the message handed to the worker last.
@@ -2561,6 +2582,41 @@ impl App {
         }
     }
 
+    /// The worker tells the stored draft of `scope`. While the user types there in the shell's
+    /// own field it waits for a pause ([`TYPING_PAUSE`]). For the app it is on its way until
+    /// then: what is stored meanwhile goes below it, as whenever it comes late.
+    pub(super) fn draft_told(&mut self, scope: Scope, text: String) {
+        if self.types_in(&scope) {
+            self.drafts.late.push((scope, text));
+        } else {
+            self.on_stored_draft(scope.0, scope.1, text);
+        }
+    }
+
+    /// Whether the user is typing in `scope` just now, in the shell's own field. (Into an
+    /// empty composer anything may come.)
+    fn types_in(&self, scope: &Scope) -> bool {
+        let edited = self.drafts.edited;
+        edited.is_some_and(|at| at.elapsed() < TYPING_PAUSE)
+            && self.draft_scope().as_ref() == Some(scope)
+            && !self.composer.text().is_empty()
+    }
+
+    /// Every tick: the stored drafts that waited for a pause in the typing, once that is there.
+    pub(super) fn hear_late_drafts(&mut self) {
+        for (scope, text) in std::mem::take(&mut self.drafts.late) {
+            // (Waits on, if the user still types.)
+            self.draft_told(scope, text);
+        }
+    }
+
+    /// The session or its worker ends: the stored drafts that waited come first, typing or
+    /// not. Afterwards nobody could tell what was written below them.
+    pub(super) fn hear_all_late_drafts(&mut self) {
+        self.drafts.edited = None;
+        self.hear_late_drafts();
+    }
+
     /// The worker reports the draft the store holds for a room or thread that was
     /// opened for the first time. The user has not seen it yet, so whatever they did there
     /// meanwhile it is not lost: it goes above what is written there now, into the empty
@@ -2582,6 +2638,8 @@ impl App {
         if !self.drafts.told.insert(scope.clone()) {
             return;
         }
+        // (A tick, which may bring it, draws nothing by itself.)
+        self.dirty = true;
         if self.offline_drafts.file_due.is_some() {
             self.offline_drafts
                 .first_told
@@ -2653,6 +2711,7 @@ impl App {
             .sent_by_us
             .retain(|(room, _), _| room != room_id);
         self.drafts.aside.retain(|(room, _), _| room != room_id);
+        self.drafts.late.retain(|((room, _), _)| room != room_id);
         self.drafts
             .unseen_elsewhere
             .retain(|(room, _), _| room != room_id);
@@ -3799,6 +3858,31 @@ mod tests {
         assert_eq!(app.composer.text(), "draft");
         app.shut_down_worker();
         assert_eq!(saves(&mut commands), Vec::<String>::new());
+    }
+
+    /// A page that stops names an open edit among what its Reload loses. The browser does not
+    /// ask about it, and with nothing written there is nothing to lose.
+    #[test]
+    fn an_open_edit_is_lost_by_a_reload() {
+        let (mut app, _commands) = connected();
+        type_text(&mut app, "draft");
+        assert!(!app.reload_loses().edit);
+        app.timeline.selected = Some(1);
+        app.perform(Action::Edit);
+        type_text(&mut app, " changed");
+        let edit = crate::app::ReloadLoses {
+            edit: true,
+            ..Default::default()
+        };
+        assert_eq!(app.reload_loses(), edit);
+        assert!(!app.reload_held());
+        // What the stopped page's button copies is the edit's text.
+        assert_eq!(app.composer_text(), "line 1 changed");
+        app.composer.set_text(" ");
+        assert_eq!(app.reload_loses(), Default::default());
+        app.composer.set_text("line 1 changed");
+        app.on_event(key(KeyCode::Enter));
+        assert!(!app.reload_loses().edit);
     }
 
     #[test]

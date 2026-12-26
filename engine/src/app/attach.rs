@@ -103,11 +103,19 @@ pub struct ReloadLoses {
     pub kept_chat: bool,
     /// A room archive being made.
     pub archive: bool,
+    /// The text of a message being edited, which is stored nowhere either. The browser does
+    /// not ask about it ([`Self::anything`]); a page that stopped names it.
+    pub edit: bool,
 }
 
 impl ReloadLoses {
+    /// Whether the browser asks before the page goes.
     pub fn anything(self) -> bool {
-        self != Self::default()
+        let asked_about = Self {
+            edit: false,
+            ..self
+        };
+        asked_about != Self::default()
     }
 }
 
@@ -451,6 +459,8 @@ impl App {
             begun_chat: begun_chat && self.message_written(),
             kept_chat: begun_chat && !self.message_written(),
             archive: self.archive_runs(),
+            edit: matches!(self.compose_mode, ComposeMode::Edit(_))
+                && !self.composer.text().trim().is_empty(),
         }
     }
 

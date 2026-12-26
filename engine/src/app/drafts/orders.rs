@@ -88,6 +88,8 @@ struct World {
     dice: Dice,
     /// The worker is quick: mostly all it was told is done before anything else happens.
     quick: bool,
+    /// The user types into the browser's text field: a stored draft waits for a pause then.
+    field: bool,
     /// The user begins with a command more often than others do.
     commands_often: bool,
     /// What the store holds is in the drafts file as well. That is read soon, and the store
@@ -188,6 +190,7 @@ impl World {
         let mut dice = Dice(seed);
         let mut world = Self {
             quick: dice.one_in(2),
+            field: false,
             commands_often: false,
             from_both: false,
             dice,
@@ -495,8 +498,16 @@ impl World {
         true
     }
 
+    /// A tick, for the stored drafts that wait for a pause in the typing.
+    fn late_ones_come(&mut self) {
+        self.may_give_back(App::hear_late_drafts);
+        self.one_of_two(&[]);
+        self.drain();
+    }
+
     /// What the terminal's loop does each time around (`PendingDraftsIo::start_requested`).
     fn turn(&mut self) {
+        self.late_ones_come();
         if self.change.is_none() {
             self.change = self.app.take_pending_drafts_left();
         }
@@ -894,7 +905,16 @@ impl World {
 
     fn type_text(&mut self, text: &str) {
         for c in text.chars() {
-            self.key(KeyCode::Char(c), KeyModifiers::NONE);
+            if self.field {
+                let mut text = self.app.composer.text().to_owned();
+                let at = self.app.composer.cursor();
+                text.insert(at, c);
+                let cursor = at + c.len_utf8();
+                self.app.on_event(InputEvent::Edit { text, cursor });
+                self.drain();
+            } else {
+                self.key(KeyCode::Char(c), KeyModifiers::NONE);
+            }
         }
     }
 
@@ -1219,6 +1239,9 @@ impl World {
 
     /// Time goes by: the user sees what is there, and what is written is stored.
     fn time_passes(&mut self) {
+        self.app.after_a_pause();
+        // (What waited for that comes, and the user looks at it.)
+        self.late_ones_come();
         self.app.after_a_pause();
         self.see();
         if self.dice.one_in(3) {
@@ -1654,8 +1677,9 @@ impl World {
     }
 }
 
-/// Goes through an order of up to 60 steps for each number.
-fn go_through(seeds: impl ExactSizeIterator<Item = u64>) {
+/// Goes through an order of up to 60 steps for each number. `field`: typed in the browser.
+/// (Nothing else is another then: each number stands for the same order as ever.)
+fn go_through(seeds: impl ExactSizeIterator<Item = u64>, field: bool) {
     let orders = seeds.len();
     let begun = Instant::now();
     // The shortest of each kind of failure (what, and after which step), and how many.
@@ -1663,6 +1687,7 @@ fn go_through(seeds: impl ExactSizeIterator<Item = u64>) {
     let go = |seed: u64, tell: bool| {
         std::panic::catch_unwind(|| {
             let mut world = World::new(seed, tell);
+            world.field = field;
             for _ in 0..10 + world.dice.below(50) {
                 world.step();
             }
@@ -1715,7 +1740,9 @@ const ORDERS: u32 = 200;
 /// Whatever comes first, no word of a draft is lost, doubled, or sent unseen.
 #[test]
 fn a_draft_survives_whatever_order_things_happen_in() {
-    go_through((0..ORDERS).map(u64::from));
+    for field in [false, true] {
+        go_through((0..ORDERS).map(u64::from), field);
+    }
 }
 
 /// Orders that lost a word, doubled one or sent it unseen, at one time or another. (A change of
@@ -1732,5 +1759,7 @@ const FAILED_ONCE: [u64; 83] = [
 
 #[test]
 fn a_draft_survives_the_orders_that_lost_one_before() {
-    go_through(FAILED_ONCE.into_iter());
+    for field in [false, true] {
+        go_through(FAILED_ONCE.into_iter(), field);
+    }
 }

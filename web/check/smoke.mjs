@@ -23534,13 +23534,20 @@ if (sessionUrl && part("session-end")) {
       shown === 3 && Object.values(stay).every((count) => count === 3), JSON.stringify({ shown, ...stay }));
 
     // 9c. Another tab takes the session over: the stopped tab offers what was being
-    //     written, and the page holds none of the chat's text.
+    //     written, names what its Reload loses, and holds none of the chat's text.
     await afterStart(tabA, "bob");
     const roomAgain = await openRoom(tabA, roomName, marker);
     await tabA.key("3", "Digit3", 51, 1);
     await sleep(100);
     await tabA.type(draft);
     const typed = await tabA.waitText(draft, 5000);
+    await tabA.eval(`(() => {
+      const dt = new DataTransfer();
+      dt.items.add(new File(["a note"], "end-note.txt", { type: "text/plain" }));
+      document.getElementById("term").dispatchEvent(
+        new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt }));
+    })()`);
+    const fileWaits = await tabA.waitText("end-note.txt", 8000);
     tabB = await Page.open("end-b", sessionUrl, 1280, 800, "dark", tabA.browserContextId);
     const choice = await tabB.waitOverlay((o) => o.shown && o.button === "Use here", "Use here");
     if (choice?.button === "Use here") await tabB.clickOverlayButton();
@@ -23554,6 +23561,10 @@ if (sessionUrl && part("session-end")) {
     ok("session-end: a tab that stopped keeps nothing of the chat on the page, and offers the unsent draft",
       roomAgain && typed && running && !!stopped?.shown && afterStop.term === 0 && !afterStop.marker && afterStop.draft,
       JSON.stringify({ roomAgain, typed, running, stopped: !!stopped?.shown, ...afterStop }));
+    ok("session-end: a tab that stopped for another names the file its Reload loses",
+      fileWaits && stopped?.text === "matrix-rat was opened in another tab or window; this page stopped. Reload to use it here. " +
+        "Files or a recording that were not sent have to be added again.",
+      JSON.stringify({ fileWaits, text: stopped?.text }));
     await tabA.screenshot("end-stopped.png");
 
     // 9d. The logout in the other tab. (A third tab waits at "Use here" meanwhile: for 9f.)

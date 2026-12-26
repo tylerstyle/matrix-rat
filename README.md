@@ -382,12 +382,14 @@ you are told, and it is kept and tried again). A crash of the terminal app store
 you were writing before it ends; a browser page that stops (a crash, or another tab taking
 over) offers **Copy unsent draft**, which puts what you were writing on the clipboard
 without showing it (and says **Copied**; where the browser refuses, it shows the text,
-selected, for you to copy by hand). A reply comes back as its text, without what it
+selected, for you to copy by hand). Where another tab took over, the page also names
+what its **Reload** would lose, such as a file you had not sent or a message you were
+editing. A reply comes back as its text, without what it
 answered.
 After a restart you need not wait for it: whatever you write, send, run or delete in a room
-or thread before its stored text has come, that text is put above what you are writing, or
-into the composer once that is empty again; while you change an earlier message or write a
-command it waits until that is done. Enter sends it only once you could see it: until then only
+or thread before its stored text has come, that text is put above what you are writing (in the
+browser once you stop typing for a moment), or into the composer once that is empty again;
+while you change an earlier message or write a command it waits until that is done. Enter sends it only once you could see it: until then only
 what you wrote yourself goes, and with files attached, whose caption it would be, Enter asks you
 to press it again.
 A message you send stays stored that way until it is in the send queue, which keeps it

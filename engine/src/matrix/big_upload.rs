@@ -208,6 +208,8 @@ pub struct BigUploads {
     /// is in the send queue is kept after its task ended, for a cancel that crossed the
     /// news of it on its way to the app.
     running: HashMap<u64, Running>,
+    /// Looks at a room's list of members before the message about a file is queued there.
+    late_members: super::late_members::LateMembers,
 }
 
 /// An upload of the session.
@@ -225,7 +227,12 @@ impl BigUploads {
             events,
             tasks: JoinSet::new(),
             running: HashMap::new(),
+            late_members: Default::default(),
         }
+    }
+
+    pub(super) fn set_late_members(&mut self, late_members: super::late_members::LateMembers) {
+        self.late_members = late_members;
     }
 
     /// Starts an upload into `timeline` (the room's, or the thread's the command was
@@ -244,6 +251,7 @@ impl BigUploads {
         let client = self.client.clone();
         let events = self.events.clone();
         let under_way = self.under_way.clone();
+        let late_members = self.late_members.clone();
         let (upload, attempt) = (command.upload, command.attempt);
         under_way
             .note(Noted {
@@ -265,7 +273,8 @@ impl BigUploads {
                         state,
                     }));
                 };
-                let outcome = send(&client, &timeline, command, &tell, &control).await;
+                let ready = || late_members.before_queueing(timeline.room());
+                let outcome = send(&client, &timeline, command, &tell, &control, ready).await;
                 if let Some(state) = control.end(outcome) {
                     // Sent or cancelled: nothing is left to tell at the next start. One
                     // that failed stays noted: its page may still go before it is tried
@@ -928,13 +937,14 @@ pub struct Started {
     pub metadata: Metadata,
 }
 
-/// Uploads the file and hands the message about it to the send queue; or why not.
+/// Uploads the file and hands the message about it to the send queue, after `ready`; or why not.
 async fn send(
     client: &Client,
     timeline: &Timeline,
     command: Started,
     tell: &impl Fn(BigUploadState),
     control: &Control,
+    ready: impl AsyncFnOnce(),
 ) -> Result<(), String> {
     let room = timeline.room();
     if room.state() != matrix_sdk::RoomState::Joined {
@@ -1012,6 +1022,7 @@ async fn send(
     if let Some(mentions) = mentions {
         content = content.add_mentions(mentions);
     }
+    ready().await;
     // From here it goes: a cancel that comes now is answered once it is in the queue.
     if !control.begin_queueing() {
         return Err("cancelled".to_owned());
