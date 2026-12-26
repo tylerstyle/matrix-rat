@@ -2775,23 +2775,32 @@ async fn create(
 
 async fn leave(client: &Client, room_id: &str) -> Result<(), Failed> {
     let room = room(client, room_id)?;
+    let before = room.state();
+    let mut forget = true;
     if matches!(
-        room.state(),
+        before,
         RoomState::Joined | RoomState::Invited | RoomState::Knocked
     ) {
-        match rt::timeout(STEPS, room.leave()).await {
-            Ok(left) => left.map_err(|err| failed("leave", &err))?,
-            // What takes long may be what comes after leaving: forgetting an invitation, or
-            // leaving the rooms before this one.
-            Err(_) if matches!(room.state(), RoomState::Left | RoomState::Banned) => {}
+        let answer = rt::timeout(STEPS, room.leave()).await;
+        // Out all the same: then only something that comes after leaving got no answer, or the
+        // sync has told of it.
+        let out = matches!(room.state(), RoomState::Left | RoomState::Banned);
+        match &answer {
+            Ok(Ok(())) => {}
+            _ if out => {}
+            Ok(Err(err)) => return Err(failed("leave", err)),
             Err(_) => return Err(requests::unsure("you left the room").into()),
         }
+        // An invitation that was declined is forgotten by the SDK, or it tried to: once is
+        // enough.
+        forget = before != RoomState::Invited || matches!(answer, Ok(Err(_)));
     }
-    cleanup_left_room(client, &room).await;
+    cleanup_left_room(client, &room, forget).await;
     Ok(())
 }
 
-async fn cleanup_left_room(client: &Client, room: &Room) {
+/// `forget`: ask the server to forget the room, too.
+async fn cleanup_left_room(client: &Client, room: &Room, forget: bool) {
     // Forgetting does not remove the room's unsent text from the store. The UI asks
     // for that (with the threads it knows) when the room leaves its list; the room's
     // own draft goes here already, while there still is a room to ask.
@@ -2810,6 +2819,9 @@ async fn cleanup_left_room(client: &Client, room: &Room) {
     if matches!(room.state(), RoomState::Left | RoomState::Banned) {
         if let Some(cache) = super::cache::of(client) {
             let _ = cache.forget_room(room.room_id()).await;
+        }
+        if !forget {
+            return;
         }
         let why = match rt::timeout(STEP, room.forget()).await {
             Ok(Ok(())) => return,
@@ -4762,17 +4774,18 @@ pub(super) mod tests {
     }
 
     /// Leaving is done when the server let go of the user; that it forgets the room is asked
-    /// for after that, and changes nothing about it.
+    /// for after that, once, and changes nothing about it.
     #[tokio::test]
     async fn a_room_that_was_left_counts_as_left_although_nobody_answers_about_forgetting_it() {
         use crate::matrix::spaces::fake;
 
         let forgets = |request: &fake::Request| request.path.ends_with("/forget");
-        for (was, room, most) in [
-            ("join", fake::joined(false, vec![]), 31),
-            // An invitation is forgotten by the SDK as well.
-            ("invite", fake::invited(false), 91),
-            ("knock", fake::knocked(false), 31),
+        for (was, room, patience, most) in [
+            ("join", fake::joined(false, vec![]), None, 31),
+            // An invitation is forgotten by the SDK itself.
+            ("invite", fake::invited(false), None, 61),
+            ("invite", fake::invited(false), Some(30), 32),
+            ("knock", fake::knocked(false), None, 31),
         ] {
             let rooms = serde_json::json!({ was: { "!room:localhost": room } });
             let server = fake::Server::answering(
@@ -4780,7 +4793,10 @@ pub(super) mod tests {
                 Box::new(move |request| forgets(request).then_some(fake::Reply::Never)),
             )
             .await;
-            let client = fake::waiting_client(&server).await;
+            let client = match patience {
+                Some(secs) => fake::impatient_client(&server, Duration::from_secs(secs)).await,
+                None => fake::waiting_client(&server).await,
+            };
             let left = LeftRooms::default();
             let (mut manager, mut received) = commands(&client, &left).await;
             let room = client.get_room(room_id!("!room:localhost")).unwrap();
@@ -4795,6 +4811,83 @@ pub(super) mod tests {
             );
             assert!(took < Duration::from_secs(most), "{was}: {took:?}");
             assert!(left.gone(&room));
+            let asked = server.requests();
+            let asked = asked.iter().filter(|r| forgets(r)).count();
+            assert_eq!(asked, 1, "{was}, {patience:?}");
+        }
+    }
+
+    /// The sync tells of a room that was left also where nobody answers that it was. A server
+    /// that refuses something else is believed.
+    #[tokio::test]
+    async fn a_room_that_the_sync_shows_as_left_was_left_although_leaving_got_no_answer() {
+        use crate::matrix::spaces::fake;
+
+        const ROOM: &str = "!room:localhost";
+        let leaves = |request: &fake::Request| request.path.ends_with("/leave");
+        for (was, room, told_by_sync) in [
+            ("invite", fake::invited(false), true),
+            ("join", fake::joined(false, vec![]), true),
+            ("join", fake::joined(false, vec![]), false),
+        ] {
+            let syncs = std::sync::atomic::AtomicUsize::new(0);
+            let server = fake::Server::answering(
+                serde_json::json!({ was: { ROOM: room } }),
+                Box::new(move |request| {
+                    if leaves(request) {
+                        return Some(fake::Reply::Never);
+                    }
+                    let nth = || syncs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    (told_by_sync && request.path.ends_with("/sync") && nth() > 0).then(|| {
+                        let gone = serde_json::json!({
+                            "next_batch": "s2",
+                            "rooms": { "leave": { ROOM: {} } },
+                        });
+                        fake::Reply::Json(gone.to_string())
+                    })
+                }),
+            )
+            .await;
+            let client = fake::impatient_client(&server, Duration::from_secs(30)).await;
+            let left = LeftRooms::default();
+            let (mut manager, mut received) = commands(&client, &left).await;
+            let room = client.get_room(room_id!("!room:localhost")).unwrap();
+            manager.handle(ManageCmd::Leave {
+                room_id: ROOM.into(),
+            });
+            let asked = async {
+                while !server.requests().iter().any(leaves) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(20), asked)
+                .await
+                .expect("it was not left");
+            client
+                .sync_once(matrix_sdk::config::SyncSettings::default())
+                .await
+                .unwrap();
+            tokio::time::pause();
+            let result = loop {
+                if let MatrixEvent::Manage(ManageEvent::Left { result, .. }) =
+                    received.recv().await.expect("events closed")
+                {
+                    break result;
+                }
+            };
+            tokio::time::resume();
+            let unsure = "It is not known whether you left the room: the server did not answer \
+                          in time";
+            let says = if told_by_sync {
+                Ok(())
+            } else {
+                Err(unsure.to_owned())
+            };
+            assert_eq!(result, says, "{was}");
+            assert_eq!(left.gone(&room), told_by_sync, "{was}");
+            let asked = server.requests();
+            let forgotten = asked.iter().filter(|r| r.path.ends_with("/forget"));
+            assert_eq!(forgotten.count(), usize::from(told_by_sync), "{was}");
         }
     }
 
