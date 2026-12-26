@@ -31,6 +31,7 @@ mod keybinds;
 mod keywords;
 #[cfg(test)]
 mod late_news;
+mod lists;
 #[cfg(test)]
 mod measure;
 mod media;
@@ -79,7 +80,7 @@ pub use drafts::{
     load_pending_drafts_for_user, write_pending_drafts,
 };
 pub use emoji_browser::{
-    BrowserEmojiEntry, BrowserEmojiSection, BrowserEmojiState, BrowserQuickReact,
+    BrowserDraftLine, BrowserEmojiEntry, BrowserEmojiSection, BrowserEmojiState, BrowserQuickReact,
 };
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use fs_query::AVATAR_PREPARE_TIMEOUT;
@@ -627,6 +628,34 @@ pub struct SidebarState {
     pub hidden: bool,
     pub scroll: usize,
     pub reveal_cursor: bool,
+}
+
+impl SidebarState {
+    /// The session ended: what was looked for in the list, and the place in it, are not the
+    /// next one's. The look of the list stays.
+    fn reset_session(&mut self) {
+        let Self {
+            cursor,
+            filter,
+            filter_active,
+            filter_opened,
+            unread_only,
+            people_only,
+            scroll,
+            // The settings.
+            width: _,
+            hidden: _,
+            // Only asks the next draw for the cursor's row.
+            reveal_cursor: _,
+        } = self;
+        *cursor = 0;
+        filter.clear();
+        *filter_active = false;
+        *filter_opened = false;
+        *unread_only = false;
+        *people_only = false;
+        *scroll = 0;
+    }
 }
 
 #[derive(Default)]
@@ -4406,6 +4435,9 @@ impl App {
     }
 
     /// Nothing of a previous session may linger behind the login form.
+    ///
+    /// Every field of the app is named here, so that a new one has to be placed: either it
+    /// goes with the session, or it stays (`_`), in the group that says why.
     pub(crate) fn reset_session(&mut self) {
         // The sound and video belong to a room of the session, and so does a recording.
         self.stop_audio();
@@ -4415,109 +4447,319 @@ impl App {
         // So do a summary that is being made and an archive that is being written.
         self.forget_collections();
         self.cancel_recording();
-        self.rooms.clear();
+        let Self {
+            // What goes with the session, or in part.
+            session_unsaved,
+            earlier_stores,
+            session_restarting,
+            worker_state,
+            worker_restarted,
+            fs_queries,
+            pending_pastes,
+            rooms,
+            active,
+            sidebar,
+            timeline,
+            composer,
+            compose_mode,
+            modal,
+            matrix,
+            sync,
+            sync_trouble,
+            user_id,
+            own_profile,
+            recovery_prompted,
+            recovery_due,
+            first_room,
+            chat_closed,
+            active_from,
+            mention_from,
+            room_history,
+            edit_stash,
+            typing_sent,
+            history_run,
+            pending_copy,
+            count_notices,
+            detailed_notices,
+            counted_notices,
+            push,
+            previews,
+            spaces,
+            space,
+            space_at,
+            space_rooms,
+            shown_notices,
+            logged_out,
+            session_started,
+            pending_notices,
+            saving,
+            saved,
+            confirm_large,
+            row_cache,
+            verify,
+            toast,
+            toast_truncated,
+            toast_room,
+            tell_later,
+            images,
+            threads,
+            attach,
+            big_uploads,
+            drafts,
+            offline_drafts,
+            #[cfg(not(target_family = "wasm"))]
+            pending_drafts_load_user,
+            unread,
+            complete,
+            manage,
+            replaced,
+            search_gen,
+            pending_jump,
+            pending_date_jump,
+            rooms_received,
+            caught_up,
+            ignored_users,
+            user_search_gen,
+            user_search_debounce,
+            dir_search_gen,
+            dir_search_debounce,
+            devices,
+            keywords,
+            identities,
+            bookmarks,
+            recent_emoji,
+            emotes,
+            gallery_behind,
+            timeline_viewer,
+            ringing_call,
+            os_requests,
+            audio,
+            video,
+
+            // Ended above, by functions of their own. The rest of them is of the settings and
+            // of what this machine or browser can do.
+            notes: _,
+            collect: _,
+
+            // Where the app runs, and what was found out about it.
+            platform: _,
+            browser_login: _,
+            key_bar: _,
+            coarse_pointer: _,
+            preview_commit: _,
+            update_banner: _,
+            page_note: _,
+            crash_note: _,
+            crash_pill_hidden: _,
+            crash_note_this_run: _,
+            is_demo: _,
+            window_focused: _,
+            focus_lost_at: _,
+            clock_seen: _,
+            found: _,
+            notification_permission: _,
+            today: _,
+            date_clock: _,
+            screen: _,
+            truecolor: _,
+            no_color: _,
+            probes: _,
+            storage: _,
+
+            // The settings and the theme: this device's, whoever is logged in.
+            esc_closes_chat: _,
+            rooms_bar: _,
+            typing_notices: _,
+            read_receipts: _,
+            do_not_disturb: _,
+            window_title: _,
+            read_markers: _,
+            remove_picture_metadata: _,
+            search_history: _,
+            mouse: _,
+            notify_mode: _,
+            notify_mode_on: _,
+            notify_auto: _,
+            notification_preview: _,
+            room_previews: _,
+            link_previews: _,
+            date_style: _,
+            skin_tone: _,
+            big_emoji: _,
+            animated_images: _,
+            quick_reactions_config: _,
+            phone_enter: _,
+            text_size: _,
+            record_voice: _,
+            download_dir: _,
+            notification_click_command: _,
+            keymap: _,
+            config_stored: _,
+            color_scheme: _,
+            base_theme: _,
+            theme_dark: _,
+            theme_light: _,
+            wanted_theme: _,
+            config_theme: _,
+            config_theme_dark: _,
+            config_theme_light: _,
+            theme: _,
+            theme_names: _,
+
+            // They count on, so that nothing late is taken for the next session's.
+            modal_gen: _,
+            next_paste_id: _,
+            user_info_requests: _,
+            generation: _,
+            next_gen: _,
+            doctor_generation: _,
+            theme_rev: _,
+            timeline_rev: _,
+
+            // Where the user's hands are: the login form, too, must know that somebody was
+            // just typing. (`field_place` and `keys_went` may hold the ids of a room and of
+            // its open thread, until the next input.)
+            focus: _,
+            help_open: _,
+            help_scroll: _,
+            key_bar_latch: _,
+            dragging_splitter: _,
+            typing_from: _,
+            keys_went: _,
+            field_taken: _,
+            field_stale: _,
+            field_place: _,
+
+            // Of the last frame: made anew with the next.
+            composer_view: _,
+            title_written: _,
+            hits: _,
+            video_bottom_rows: _,
+            backdrop_dim: _,
+            jumbo: _,
+            overlay_cutouts: _,
+            browser_quick_react: _,
+            repaint: _,
+            dirty: _,
+
+            // For the shell, which takes them at its next turn, before it hears of any event.
+            should_quit: _,
+            suspend_requested: _,
+            editor_request: _,
+            #[cfg(not(target_family = "wasm"))]
+                pending_drafts_remove_requested: _,
+
+            // Set by a logout and by the worker's end, and taken back by the next login or
+            // worker.
+            explicit_logout: _,
+            worker_crashing: _,
+            worker_restart_requested: _,
+
+            // For the login to come: what the user named at the start of the program.
+            startup_target: _,
+            startup_room: _,
+            startup_missing_since: _,
+            startup_room_wait: _,
+            // The account's, but not the session's: the room to open again after a reload. It
+            // stays where the same login goes on, and goes where that is over (`NeedLogin`,
+            // `forget_what_the_account_kept`).
+            reopen_room: _,
+            // Written with the first room that the next list of rooms opens.
+            auto_opened: _,
+        } = self;
+        // What ran of them was stopped above.
+        audio.reset_session();
+        video.reset_session();
+        rooms.clear();
         // The whole list kept for a replaced room that was open would list them again.
-        self.replaced = Default::default();
-        self.active = 0;
+        *replaced = Default::default();
+        *active = 0;
         // The next session starts as every one does: its first room opens by itself.
-        self.chat_closed = false;
-        self.first_room = Default::default();
-        self.active_from = None;
-        self.mention_from = None;
-        self.room_history.clear();
-        self.timeline = TimelineState::default();
-        self.composer.take();
-        self.compose_mode = ComposeMode::Normal;
-        self.edit_stash = None;
-        self.typing_sent = None;
-        self.threads = Default::default();
-        self.user_id = None;
-        self.recovery_prompted = false;
-        self.recovery_due = false;
-        self.session_unsaved = false;
-        self.earlier_stores = 0;
+        *chat_closed = false;
+        *first_room = Default::default();
+        *active_from = None;
+        *mention_from = None;
+        room_history.clear();
+        *timeline = TimelineState::default();
+        composer.take();
+        *compose_mode = ComposeMode::Normal;
+        *edit_stash = None;
+        *typing_sent = None;
+        *threads = Default::default();
+        *user_id = None;
+        *recovery_prompted = false;
+        *recovery_due = false;
+        *session_unsaved = false;
+        *earlier_stores = 0;
         // (Not that the user is typing: none of it is for the login form that opens now.)
-        self.verify = crate::verify::VerifyState {
-            last_key: self.verify.last_key,
+        *verify = crate::verify::VerifyState {
+            last_key: verify.last_key,
             ..Default::default()
         };
-        self.tell_later.clear();
-        self.logged_out = true;
-        self.spaces.clear();
-        self.space = None;
-        self.space_at = None;
-        self.space_rooms.clear();
-        self.sidebar.filter_active = false;
-        self.sidebar.filter_opened = false;
-        self.sidebar.unread_only = false;
-        self.sidebar.people_only = false;
-        // What was looked for in the list, and the place in it, are not the next one's.
-        self.sidebar.filter.clear();
-        self.sidebar.cursor = 0;
-        self.sidebar.scroll = 0;
-        self.session_started = None;
-        self.pending_notices.clear();
+        tell_later.clear();
+        *logged_out = true;
+        spaces.clear();
+        *space = None;
+        *space_at = None;
+        space_rooms.clear();
+        sidebar.reset_session();
+        *session_started = None;
+        pending_notices.clear();
         // So do the icon files of its desktop notifications, the shell's.
-        self.os_requests.push(OsRequest::ClearNoticeIcons);
-        self.count_notices.clear();
-        self.detailed_notices.clear();
-        self.counted_notices.clear();
-        self.shown_notices.clear();
-        self.row_cache = None;
-        self.session_restarting = false;
-        if self.matrix.is_some() {
+        os_requests.push(OsRequest::ClearNoticeIcons);
+        count_notices.clear();
+        detailed_notices.clear();
+        counted_notices.clear();
+        shown_notices.clear();
+        *row_cache = None;
+        *session_restarting = false;
+        if matrix.is_some() {
             // A respawned worker that landed on login/reauth/blocked is running and
             // awaiting user input, not still restarting.
-            self.worker_state = WorkerState::Running;
-            self.worker_restarted = false;
+            *worker_state = WorkerState::Running;
+            *worker_restarted = false;
         }
         #[cfg(not(target_family = "wasm"))]
         {
-            self.pending_drafts_load_user = None;
+            *pending_drafts_load_user = None;
         }
-        self.fs_queries.clear_all();
-        self.saving.clear();
-        self.saved.clear();
-        self.confirm_large = None;
-        self.images.clear();
-        self.previews.clear();
-        self.attach.clear();
+        fs_queries.clear_all();
+        saving.clear();
+        saved.clear();
+        *confirm_large = None;
+        images.clear();
+        previews.clear();
+        attach.clear();
         // The worker stops them with the session.
-        self.big_uploads.clear();
-        self.drafts.clear();
-        self.offline_drafts.clear_owner_if_empty();
-        self.unread = Default::default();
-        self.complete.reset_session();
-        self.manage = Default::default();
-        self.own_profile = None;
-        self.pending_pastes.clear();
-        self.pending_jump = None;
-        self.pending_date_jump = None;
-        self.rooms_received = false;
-        self.caught_up = false;
-        self.search_gen += 1;
+        big_uploads.clear();
+        drafts.clear();
+        offline_drafts.clear_owner_if_empty();
+        *unread = Default::default();
+        *complete = Default::default();
+        *manage = Default::default();
+        *own_profile = None;
+        pending_pastes.clear();
+        *pending_jump = None;
+        *pending_date_jump = None;
+        *rooms_received = false;
+        *caught_up = false;
+        *search_gen += 1;
         // The next session's worker says again how far its fetch is.
-        self.history_run = crate::matrix::HistoryRun::Off;
-        self.ignored_users.clear();
-        bump_search_gen(&mut self.user_search_gen, &mut self.user_search_debounce);
-        bump_search_gen(&mut self.dir_search_gen, &mut self.dir_search_debounce);
-        self.devices = Default::default();
+        *history_run = crate::matrix::HistoryRun::Off;
+        ignored_users.clear();
+        bump_search_gen(user_search_gen, user_search_debounce);
+        bump_search_gen(dir_search_gen, dir_search_debounce);
+        *devices = Default::default();
         // A copy not sent yet may be the account's recovery key: wiped as it goes.
-        self.pending_copy = None;
-        // The worker's watch ended with the session.
-        self.keywords.watch = None;
-        self.push.reset_session();
-        self.identities.reset();
-        // No reminder comes due over the login form, and what is saved there belongs
-        // to the account that left: the list is read again when a session is up.
-        self.bookmarks.store = Default::default();
-        self.bookmarks.waiting.clear();
-        self.bookmarks.notices.clear();
-        self.bookmarks.confirm = None;
-        self.recent_emoji = Default::default();
-        self.reset_emotes();
-        self.ringing_call = None;
-        if let Some(Modal::New(popup)) = &mut self.modal {
+        *pending_copy = None;
+        keywords.reset_session();
+        push.reset_session();
+        identities.reset();
+        bookmarks.reset_session();
+        *recent_emoji = Default::default();
+        *emotes = Default::default();
+        *ringing_call = None;
+        if let Some(Modal::New(popup)) = modal {
             popup.clear_user_search();
             popup.clear_dir_search();
             // What was written to somebody goes with the account it was written from
@@ -4525,44 +4767,60 @@ impl App {
             popup.stop_waiting();
             popup.message.clear();
         }
-        // Popups that show the session's rooms or messages go with it (an archive or a
-        // catch-up among them: what ran for it was forgotten above).
-        if matches!(
-            self.modal,
-            Some(
-                Modal::GlobalSearch(_)
-                    | Modal::IgnoredUsers(_)
-                    | Modal::Report(_)
-                    | Modal::Pinned(_)
-                    | Modal::ReasonConfirm(_)
-                    | Modal::Sessions(_)
-                    | Modal::Keys(_)
-                    | Modal::UserInfo(_)
-                    | Modal::OwnProfile(_)
-                    | Modal::PollForm(_)
-                    | Modal::PollVote(_)
-                    | Modal::Stickers(_)
-                    | Modal::Emoji(_)
-                    | Modal::QuickReact(_)
-                    | Modal::Details(_)
-                    | Modal::Threads(_)
-                    | Modal::Keywords(_)
-                    | Modal::Identities(_)
-                    | Modal::Saved(_)
-                    | Modal::Collect(_)
-                    | Modal::Gallery(_)
-                    | Modal::Toast(_)
-            )
-        ) {
-            self.modal = None;
+        if modal.as_ref().is_some_and(Self::closes_with_the_session) {
+            *modal = None;
         }
-        self.gallery_behind = None;
-        self.timeline_viewer = None;
-        self.toast = None;
-        self.toast_truncated = false;
-        self.toast_room = None;
-        self.sync = Some(SyncStatus::Stopped);
-        self.sync_trouble = None;
+        *gallery_behind = None;
+        *timeline_viewer = None;
+        *toast = None;
+        *toast_truncated = false;
+        *toast_room = None;
+        *sync = Some(SyncStatus::Stopped);
+        *sync_trouble = None;
+    }
+
+    /// Popups that show the session's rooms or messages go with it. Every popup is named, so
+    /// that a new one has to be placed.
+    fn closes_with_the_session(modal: &Modal) -> bool {
+        match modal {
+            Modal::GlobalSearch(_)
+            | Modal::IgnoredUsers(_)
+            | Modal::Report(_)
+            | Modal::Pinned(_)
+            | Modal::ReasonConfirm(_)
+            | Modal::Sessions(_)
+            | Modal::Keys(_)
+            | Modal::UserInfo(_)
+            | Modal::OwnProfile(_)
+            | Modal::PollForm(_)
+            | Modal::PollVote(_)
+            | Modal::Stickers(_)
+            | Modal::Emoji(_)
+            | Modal::QuickReact(_)
+            | Modal::Details(_)
+            | Modal::Threads(_)
+            | Modal::Keywords(_)
+            | Modal::Identities(_)
+            | Modal::Saved(_)
+            // (What ran for an archive or a catch-up was forgotten before.)
+            | Modal::Collect(_)
+            | Modal::Gallery(_)
+            | Modal::Toast(_) => true,
+            // Whoever ends a session closes these before, or opens the login form in their
+            // place.
+            Modal::Login(_)
+            | Modal::Recovery(_)
+            | Modal::New(_)
+            | Modal::RoomInfo(_)
+            | Modal::Settings(_)
+            | Modal::Verify(_)
+            | Modal::Palette(_)
+            | Modal::Menu(_)
+            | Modal::Keybinds(_)
+            | Modal::Search(_)
+            | Modal::Doctor(_)
+            | Modal::CrashNote(_) => false,
+        }
     }
 
     fn set_focus(&mut self, pane: Pane) {
@@ -6985,6 +7243,9 @@ impl App {
         let is_react = picker.react_to.is_some();
         let staying_open = !is_react && keep_open;
         let react_to = if staying_open {
+            if let Some(Modal::Emoji(picker)) = &mut self.modal {
+                picker.note_pick(at);
+            }
             None
         } else {
             let Some(Modal::Emoji(picker)) = self.modal.take() else {
@@ -7076,6 +7337,16 @@ impl App {
             }
             return;
         }
+        if self.closes_again(key) {
+            // A search still on its way ends with its window.
+            self.close_global_search();
+            self.modal = None;
+            return;
+        }
+        if let Some(to) = self.list_move(key) {
+            self.move_in_list(to);
+            return;
+        }
         let plain = !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         match self.modal.as_mut() {
             Some(Modal::Login(form)) if form.code.is_some() => self.on_qr_login_key(code, mods),
@@ -7126,7 +7397,6 @@ impl App {
                 }
             }
             Some(Modal::Emoji(picker)) => {
-                let page = picker.rows.max(1) as isize;
                 #[expect(
                     clippy::wildcard_enum_match_arm,
                     reason = "input events stand in for the terminal's (crate::input)"
@@ -7146,10 +7416,6 @@ impl App {
                     }
                     KeyCode::Left if plain => picker.step(-1),
                     KeyCode::Right if plain => picker.step(1),
-                    KeyCode::Up => picker.step_rows(-1),
-                    KeyCode::Down => picker.step_rows(1),
-                    KeyCode::PageUp => picker.step_rows(-page),
-                    KeyCode::PageDown => picker.step_rows(page),
                     _ => {
                         // Plain Left/Right step the emoji grid; word motion and
                         // line-edit shortcuts still edit the search query.
@@ -7239,8 +7505,6 @@ impl App {
                 match code {
                     // Keep App::binds in step with any Ctrl/Alt/F-key chord handled here.
                     KeyCode::F(2) => self.close_modal(),
-                    KeyCode::Up | KeyCode::BackTab => menu.step(-1),
-                    KeyCode::Down | KeyCode::Tab => menu.step(1),
                     KeyCode::Left | KeyCode::Right | KeyCode::Enter | KeyCode::Char(' ')
                         if !menu.selected_visible =>
                     {
@@ -7266,7 +7530,7 @@ impl App {
             Some(Modal::Search(_)) => self.on_search_key(code, mods),
             Some(Modal::GlobalSearch(_)) => self.on_global_search_key(code, mods),
             Some(Modal::New(_) | Modal::RoomInfo(_)) => self.on_manage_key(code, mods),
-            Some(Modal::Menu(_)) => self.on_menu_key(key, code, mods),
+            Some(Modal::Menu(_)) => self.on_menu_key(code, mods),
             Some(Modal::Keybinds(_)) => self.on_keybinds_key(key, code, mods),
             Some(Modal::IgnoredUsers(_)) => self.on_ignored_users_key(code, mods),
             Some(Modal::Report(_)) => self.on_report_key(code, mods),
@@ -7288,23 +7552,16 @@ impl App {
             Some(Modal::CrashNote(_)) => self.on_crash_note_key(code, mods),
             Some(Modal::Collect(_)) => self.on_collect_key(code, mods),
             Some(Modal::Gallery(_)) => self.on_gallery_key(code, mods),
-            Some(Modal::Toast(popup)) => {
-                let page = popup.page.saturating_sub(1).max(1) as isize;
-                match (code, mods) {
-                    (KeyCode::Enter, KeyModifiers::NONE) => self.close_modal(),
-                    // One that opened by itself can come between two words.
-                    (KeyCode::Char(' ' | 'q'), KeyModifiers::NONE) if !popup.is_unasked() => {
-                        self.close_modal();
-                    }
-                    (KeyCode::Up, _) => popup.scroll_by(-1),
-                    (KeyCode::Down, _) => popup.scroll_by(1),
-                    (KeyCode::PageUp, _) => popup.scroll_by(-page),
-                    (KeyCode::PageDown, _) => popup.scroll_by(page),
-                    (KeyCode::Home, _) => popup.scroll = 0,
-                    (KeyCode::End, _) => popup.scroll = usize::MAX,
-                    _ => {}
+            Some(Modal::Toast(popup)) => match (code, mods) {
+                (KeyCode::Enter, KeyModifiers::NONE) => self.close_modal(),
+                // One that opened by itself can come between two words: what is typed
+                // neither closes nor scrolls it.
+                (KeyCode::Char(_), _) if popup.is_unasked() => {}
+                (KeyCode::Char(' ' | 'q'), KeyModifiers::NONE) => self.close_modal(),
+                _ => {
+                    popup.lines.key(code, mods);
                 }
-            }
+            },
             None => {}
         }
     }
@@ -7376,8 +7633,10 @@ impl App {
                 self.stash_for_session_reset(false);
                 self.reset_session();
                 self.remove_notes_file();
-                // The session ended for good: a login again is a new device.
+                // The session ended for good: a login again is a new device, and may be
+                // another account's.
                 self.forget_push();
+                self.reopen_room = None;
                 let mut form = LoginForm::new(reason)
                     .browser_login(self.browser_login)
                     .code_login(Action::LoginQr.available_on(self.platform));
@@ -8533,6 +8792,15 @@ impl App {
         }
     }
 
+    /// Whose keys count where the focus is.
+    fn focus_context(&self) -> Context {
+        match self.focus {
+            Pane::Sidebar => Context::Sidebar,
+            Pane::Timeline => Context::Timeline,
+            Pane::Composer => Context::Composer,
+        }
+    }
+
     /// Whether this key has a meaning in the current screen on [`self.platform`], so the
     /// browser shell should call `preventDefault` and hand it to [`Self::on_event`]
     /// instead of leaving it to the browser (docs/WEB-PHASE-2.md §2, "Keys and mouse").
@@ -8555,12 +8823,13 @@ impl App {
         {
             return true;
         }
-        let context = match self.focus {
-            Pane::Sidebar => Context::Sidebar,
-            Pane::Timeline => Context::Timeline,
-            Pane::Composer => Context::Composer,
-        };
+        let context = self.focus_context();
         if let Some(modal) = &self.modal {
+            // The other chords with an arrow or the like are the browser's.
+            let moves = matches!(code, KeyCode::Char(_)) && self.list_move(key).is_some();
+            if moves || self.closes_again(key) {
+                return true;
+            }
             let modal_chord = match modal {
                 Modal::Settings(menu) => menu.editing.is_none() && code == KeyCode::F(2),
                 Modal::Keybinds(editor) => {
@@ -8580,41 +8849,20 @@ impl App {
                     (code, mods) == (KeyCode::Char('f'), KeyModifiers::CONTROL)
                         || self.find_bar_way_out(code, mods).is_some()
                 }
-                Modal::Palette(_) => matches!(
-                    (code, mods),
-                    (KeyCode::Char('p' | 'n'), KeyModifiers::CONTROL)
-                        | (KeyCode::Char('p'), KeyModifiers::ALT)
-                ),
-                Modal::GlobalSearch(_) => {
-                    matches!(
-                        (code, mods),
-                        (KeyCode::Char('n'), KeyModifiers::CONTROL)
-                            | (KeyCode::Char('p'), KeyModifiers::ALT)
-                    ) || (self.keymap.lookup(Context::Global, key)
-                        == Some(Action::SearchEverywhere)
-                        && Action::SearchEverywhere.available_on(self.platform))
-                }
-                Modal::Threads(_) | Modal::Keywords(_) | Modal::Stickers(_) | Modal::Gallery(_) => {
-                    matches!(
-                        (code, mods),
-                        (KeyCode::Char('p' | 'n'), KeyModifiers::CONTROL)
-                    )
-                }
-                Modal::IgnoredUsers(_) => matches!(
-                    (code, mods),
-                    (KeyCode::Char('p'), KeyModifiers::ALT)
-                        | (KeyCode::Char('n'), KeyModifiers::CONTROL)
-                ),
+                Modal::Palette(_) => (code, mods) == (KeyCode::Char('p'), KeyModifiers::CONTROL),
                 Modal::PollForm(_) => (code, mods) == (KeyCode::Delete, KeyModifiers::CONTROL),
-                Modal::Menu(_) => {
-                    self.keymap.lookup(context, key) == Some(Action::ContextMenu)
-                        && Action::ContextMenu.available_on(self.platform)
-                }
                 Modal::Emoji(_) => {
                     mods == KeyModifiers::ALT && matches!(code, KeyCode::Left | KeyCode::Right)
                 }
-                Modal::QuickReact(_) => false,
-                Modal::Login(_)
+                Modal::QuickReact(_)
+                | Modal::GlobalSearch(_)
+                | Modal::Threads(_)
+                | Modal::Keywords(_)
+                | Modal::Stickers(_)
+                | Modal::Gallery(_)
+                | Modal::IgnoredUsers(_)
+                | Modal::Menu(_)
+                | Modal::Login(_)
                 | Modal::Recovery(_)
                 | Modal::Verify(_)
                 | Modal::New(_)
@@ -8709,11 +8957,7 @@ impl App {
             || self.help_open
             || self.images.viewer_open()
             || self.video_open();
-        let context = match self.focus {
-            Pane::Sidebar => Context::Sidebar,
-            Pane::Timeline => Context::Timeline,
-            Pane::Composer => Context::Composer,
-        };
+        let context = self.focus_context();
         !covered && self.keymap.is_own(context, key) && self.binds(key)
     }
 
@@ -8749,11 +8993,7 @@ impl App {
             return;
         }
 
-        let context = match self.focus {
-            Pane::Sidebar => Context::Sidebar,
-            Pane::Timeline => Context::Timeline,
-            Pane::Composer => Context::Composer,
-        };
+        let context = self.focus_context();
         if self.help_open {
             if self.keymap.lookup(context, key) == Some(Action::ToggleHelp) {
                 self.help_open = false;
@@ -9525,6 +9765,18 @@ impl App {
         }
     }
 
+    /// The text of the open window, where that is all it scrolls.
+    fn modal_text(&mut self) -> Option<&mut crate::scroll::Text> {
+        match &mut self.modal {
+            Some(Modal::Details(popup)) => Some(&mut popup.lines),
+            Some(Modal::Doctor(popup)) => Some(&mut popup.lines),
+            Some(Modal::CrashNote(popup)) => Some(&mut popup.lines),
+            Some(Modal::Collect(collect::Popup::CatchUp(popup))) => Some(&mut popup.lines),
+            Some(Modal::Toast(popup)) => Some(&mut popup.lines),
+            _ => None,
+        }
+    }
+
     /// Unified vertical scroll dispatch shared by terminal wheel notches
     /// ([`MouseEventKind::ScrollUp`] / [`MouseEventKind::ScrollDown`]) and exact browser
     /// line-counted scrolls ([`InputEvent::Scroll`]).
@@ -9533,100 +9785,7 @@ impl App {
             return;
         }
         let up = amount.is_up();
-        if let Some(Modal::Menu(menu)) = &mut self.modal {
-            // A menu taller than the window scrolls with its selection.
-            if let Some(last) = menu.items.len().checked_sub(1) {
-                let step = amount.abs_lines(1);
-                let to = if up {
-                    menu.selected.saturating_sub(step)
-                } else {
-                    menu.selected.saturating_add(step).min(last)
-                };
-                menu.select(to);
-                self.dirty = true;
-            }
-            return;
-        }
-        if matches!(
-            self.modal,
-            Some(
-                Modal::Emoji(_)
-                    | Modal::Palette(_)
-                    | Modal::GlobalSearch(_)
-                    | Modal::RoomInfo(_)
-                    | Modal::Keybinds(_)
-                    | Modal::IgnoredUsers(_)
-                    | Modal::Pinned(_)
-                    | Modal::Sessions(_)
-                    | Modal::UserInfo(_)
-                    | Modal::Settings(_)
-                    | Modal::PollForm(_)
-                    | Modal::PollVote(_)
-                    | Modal::Stickers(_)
-                    | Modal::Details(_)
-                    | Modal::Threads(_)
-                    | Modal::Keywords(_)
-                    | Modal::Identities(_)
-                    | Modal::Saved(_)
-                    | Modal::Doctor(_)
-                    | Modal::CrashNote(_)
-                    | Modal::Collect(_)
-                    | Modal::Gallery(_)
-                    | Modal::Verify(_)
-                    | Modal::Toast(_)
-            )
-        ) {
-            let delta = amount.delta(2);
-            match &mut self.modal {
-                Some(Modal::Emoji(picker)) => picker.scroll_by(delta),
-                Some(Modal::Palette(palette)) => palette.scroll_by(delta),
-                Some(Modal::GlobalSearch(search)) => search.scroll_by(delta),
-                Some(Modal::RoomInfo(_)) => self.manage_scroll(delta),
-                Some(Modal::Keybinds(editor)) => editor.scroll_by(delta),
-                Some(Modal::IgnoredUsers(_)) => self.scroll_ignored_users(delta),
-                Some(Modal::Pinned(_)) => self.scroll_pinned(delta),
-                Some(Modal::Sessions(popup)) => {
-                    if matches!(popup.stage, crate::devices::SessionStage::List) {
-                        popup.step(self.devices.sessions(), delta.signum());
-                    }
-                }
-                Some(Modal::UserInfo(_)) => self.scroll_user_info(delta),
-                Some(Modal::PollForm(_) | Modal::PollVote(_)) => {
-                    self.scroll_poll_modal(delta);
-                }
-                Some(Modal::Stickers(_)) => self.scroll_stickers(delta),
-                Some(Modal::Details(_)) => self.scroll_details(delta),
-                Some(Modal::Threads(_)) => self.scroll_threads(delta),
-                Some(Modal::Keywords(_)) => self.scroll_keywords(delta),
-                Some(Modal::Identities(popup)) => popup.scroll_by(delta),
-                Some(Modal::Verify(popup)) => popup.scroll_by(delta),
-                Some(Modal::Saved(_)) => self.scroll_saved(delta),
-                Some(Modal::Doctor(_)) => self.scroll_doctor(delta),
-                Some(Modal::CrashNote(_)) => self.scroll_crash_note(delta),
-                Some(Modal::Collect(_)) => self.scroll_collect(delta),
-                Some(Modal::Gallery(_)) => self.scroll_gallery(delta),
-                Some(Modal::Toast(popup)) => popup.scroll_by(delta),
-                // Visual lines, clamped at top and bottom without wrapping around.
-                // Not while a value is being typed.
-                Some(Modal::Settings(menu)) if menu.editing.is_none() => {
-                    menu.scroll_by(delta);
-                }
-                _ => {}
-            }
-            self.dirty = true;
-            return;
-        }
-        if matches!(
-            self.modal,
-            Some(Modal::New(ref popup)) if popup.stage == crate::manage::Stage::Browse
-        ) {
-            self.scroll_dir_browse(amount.delta(1).signum());
-            self.dirty = true;
-            return;
-        }
-        if let Some(Modal::New(popup)) = &mut self.modal {
-            // The other windows of this kind list nothing but the people found.
-            popup.scroll_user_search(amount.delta(1));
+        if self.wheel_in_window(amount) {
             self.dirty = true;
             return;
         }
@@ -12022,6 +12181,37 @@ mod tests {
         app.on_event(key(KeyCode::Esc));
         assert!(app.modal.is_none());
         assert_eq!(app.composer.text(), format!("a👍{expected}b"));
+    }
+
+    /// In the terminal Shift keeps the window open, which stands above the message box.
+    #[test]
+    fn with_shift_the_emoji_window_stays_and_marks_what_was_picked() {
+        let (mut app, mut terminal) = drawn();
+        app.on_event(alt('e'));
+        redraw(&mut app, &mut terminal);
+        let (col, row) = find(&terminal, "😃");
+        let InputEvent::Mouse(mut press) = click(col, row) else {
+            unreachable!()
+        };
+        press.modifiers = KeyModifiers::SHIFT;
+        app.on_event(InputEvent::Mouse(press));
+        redraw(&mut app, &mut terminal);
+        let Some(Modal::Emoji(picker)) = &app.modal else {
+            panic!("the window is closed");
+        };
+        assert!(matches!(
+            picker.selected(),
+            Some(crate::modal::Pick::Unicode(emoji)) if emoji.as_str() == "😃"
+        ));
+        assert_eq!(find(&terminal, "😃"), (col, row), "the grid stays");
+        assert_eq!(app.composer.text(), "😃");
+        // The box below shows it already.
+        let area = app.composer_view.area;
+        assert_eq!(terminal.backend().buffer()[(area.x, area.y)].symbol(), "😃");
+        // Enter goes on from there.
+        app.on_event(key_mod(KeyCode::Enter, KeyModifiers::SHIFT));
+        assert!(app.modal.is_some());
+        assert_eq!(app.composer.text(), "😃😃");
     }
 
     #[test]
@@ -17585,6 +17775,14 @@ mod tests {
         assert!(app.complete.active.is_some());
         shown.push(format!("{app:?} {:?}", app.text_focus()));
         app.on_event(key(KeyCode::Esc));
+        // The same draft as the browser's emoji window shows it.
+        app.set_platform(crate::platform::Platform::Browser);
+        app.perform(Action::OpenEmoji);
+        let line = app.browser_emoji_state().and_then(|state| state.draft());
+        assert!(line.as_ref().is_some_and(|line| !line.is_empty()));
+        shown.push(format!("{app:?} {line:?}"));
+        app.modal = None;
+        app.set_platform(crate::platform::Platform::Terminal);
         // A draft from the store above what was typed, not looked at yet.
         if let Some((room_id, thread)) = app.attach_scope() {
             app.on_stored_draft(room_id, thread, "my private draft of before".into());
@@ -19306,7 +19504,7 @@ mod tests {
         app.open_palette();
         let palette_scroll = |app: &App| -> usize {
             match &app.modal {
-                Some(Modal::Palette(p)) => p.scroll,
+                Some(Modal::Palette(p)) => p.place.scroll,
                 _ => panic!("expected Palette modal"),
             }
         };

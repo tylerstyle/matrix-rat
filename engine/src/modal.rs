@@ -4,10 +4,10 @@ use emojis::Emoji;
 
 use crate::emoji;
 use crate::lineedit::LineEdit;
+use crate::lists::{Move, Place};
 use crate::matrix::{CustomEmoji, EmoteCatalog, Hold, ReauthKind, ReauthTarget, StickerItem};
 use crate::qr_login::QrLogin;
-use crate::rowguard::{ALL_THE_WAY, RowGuard};
-use crate::scroll::keep_in_sight;
+use crate::rowguard::RowGuard;
 use crate::time::Instant;
 use crate::verify::GUARD;
 
@@ -716,6 +716,9 @@ pub struct EmojiPicker {
     /// skin tone, or pack global toggles change (used by the browser HTML overlay to skip
     /// DOM work on steady frames).
     rev: u64,
+    /// How many emoji were put into the message since the window opened, while it stayed
+    /// open. The browser's window answers each once, also the same emoji twice in a row.
+    picks: u64,
     /// Result indices of custom emoji currently in or near the browser picker viewport
     /// (`None` until the browser DOM reports its first layout, requesting 0 emotes).
     pub(crate) browser_visible_emotes: Option<Vec<usize>>,
@@ -798,6 +801,7 @@ impl EmojiPicker {
             reveal_header: None,
             goal: None,
             rev: 0,
+            picks: 0,
             browser_visible_emotes: None,
             #[cfg(test)]
             refilter_count: 0,
@@ -856,6 +860,18 @@ impl EmojiPicker {
             self.selected = index.min(self.results.len() - 1);
             self.goal = None;
         }
+    }
+
+    /// Result `index` went into the message and the window stays open: the selection goes to
+    /// it, and the grid stays where it is.
+    pub fn note_pick(&mut self, index: usize) {
+        self.set_selected_index(index);
+        self.picks = self.picks.wrapping_add(1);
+    }
+
+    /// Counts up with each [`Self::note_pick`].
+    pub fn picks(&self) -> u64 {
+        self.picks
     }
 
     /// Updates the highlighted category tab from browser scroll-spy without scrolling.
@@ -2142,6 +2158,8 @@ pub struct SettingsMenu {
     pub drawn: Option<crate::scroll::Drawn>,
     /// First visual line drawn when the settings list scrolls.
     pub scroll: usize,
+    /// How many settings were on the screen as of the last draw: a page.
+    pub page: usize,
     /// Whether the next draw should scroll the selected setting into view.
     pub reveal: bool,
     /// Whether the selected setting was on screen in the last draw (defaults to `true`
@@ -2161,6 +2179,7 @@ impl Default for SettingsMenu {
             platform: crate::platform::Platform::default(),
             drawn: None,
             scroll: 0,
+            page: 0,
             reveal: false,
             selected_visible: true,
         }
@@ -2215,18 +2234,13 @@ impl SettingsMenu {
         }
     }
 
-    pub fn step(&mut self, delta: isize) {
-        if delta != 0 {
-            let count = Setting::ALL.len() as isize;
-            let mut idx = self.selected.min(Setting::ALL.len() - 1) as isize;
-            for _ in 0..Setting::ALL.len() {
-                idx = (idx + delta).rem_euclid(count);
-                if self.shows(Setting::ALL[idx as usize]) {
-                    self.selected = idx as usize;
-                    break;
-                }
-            }
-        }
+    /// A key moves through the settings shown, round at the ends.
+    pub fn go(&mut self, to: Move) {
+        let mut shown: Vec<usize> = (0..Setting::ALL.len()).collect();
+        shown.retain(|&index| self.shows(Setting::ALL[index]));
+        let at = shown.iter().position(|&index| index == self.selected);
+        let to = to.round_from(at.unwrap_or(0), self.page, shown.len());
+        self.selected = shown.get(to).copied().unwrap_or(0);
         self.reveal = true;
         self.stay_logged_in();
         self.editing = None;
@@ -2262,12 +2276,10 @@ pub struct IgnoredUsersPopup {
     pub filter: LineEdit,
     pub all: Vec<String>,
     pub filtered: Vec<usize>,
-    /// Index into `filtered`: who is highlighted, unless nobody is (see `Self::selected_user`).
-    pub selected: usize,
+    /// In `filtered`. Whether its highlighted row counts, `guard` says: see
+    /// `Self::selected_user`.
+    pub place: Place,
     pub guard: RowGuard,
-    pub scroll: usize,
-    pub page: usize,
-    pub reveal: bool,
 }
 
 impl std::fmt::Debug for IgnoredUsersPopup {
@@ -2275,7 +2287,7 @@ impl std::fmt::Debug for IgnoredUsersPopup {
         f.debug_struct("IgnoredUsersPopup")
             .field("count", &self.all.len())
             .field("shown", &self.filtered.len())
-            .field("selected", &self.selected)
+            .field("selected", &self.place.selected)
             .finish()
     }
 }
@@ -2290,11 +2302,8 @@ impl IgnoredUsersPopup {
             filter: LineEdit::new().with_max_bytes(256),
             all,
             filtered,
-            selected: 0,
+            place: Place::default(),
             guard: RowGuard::default(),
-            scroll: 0,
-            page: 0,
-            reveal: false,
         }
     }
 
@@ -2307,8 +2316,8 @@ impl IgnoredUsersPopup {
         self.all = all;
         self.filtered = self.matching();
         let now = self.shown_users();
-        self.selected = self.guard.changed(&before, &now, self.selected);
-        self.reveal = true;
+        let selected = self.guard.changed(&before, &now, self.place.selected);
+        self.place.select(selected);
     }
 
     /// The filter was typed: the highlight stays with its user while they match.
@@ -2317,9 +2326,9 @@ impl IgnoredUsersPopup {
         self.filtered = self.matching();
         let kept = keep.and_then(|user| self.shown_users().iter().position(|u| *u == user));
         let last = self.filtered.len().saturating_sub(1);
-        self.selected = kept.unwrap_or(self.selected.min(last));
+        self.place
+            .select(kept.unwrap_or(self.place.selected.min(last)));
         self.guard.narrowed();
-        self.reveal = true;
     }
 
     /// Who is listed, from the top.
@@ -2347,7 +2356,7 @@ impl IgnoredUsersPopup {
     }
 
     pub fn selected_user(&self) -> Option<&str> {
-        self.user_at(self.guard.highlighted(self.selected)?)
+        self.user_at(self.guard.highlighted(self.place.selected)?)
     }
 
     pub fn user_at(&self, row: usize) -> Option<&str> {
@@ -2358,25 +2367,9 @@ impl IgnoredUsersPopup {
     /// The user in this row is highlighted.
     pub fn point_at(&mut self, row: usize) {
         if row < self.filtered.len() {
-            self.selected = row;
+            self.place.selected = row;
             self.guard.chosen(row);
         }
-    }
-
-    pub fn step(&mut self, delta: isize) {
-        self.selected = self.guard.step(self.selected, delta, self.filtered.len());
-        self.reveal = true;
-    }
-
-    /// A page of `delta` users up or down.
-    pub fn step_page(&mut self, delta: isize) {
-        self.guard.paging();
-        self.step(delta);
-    }
-
-    pub fn scroll_by(&mut self, lines: isize) {
-        self.scroll = (self.scroll as isize + lines).max(0) as usize;
-        self.reveal = false;
     }
 }
 
@@ -2464,12 +2457,9 @@ pub struct PinnedPopup {
     pub loading: bool,
     pub error: Option<String>,
     pub can_pin: bool,
-    /// The highlighted message, unless none is: see `Self::selected_item`.
-    pub selected: usize,
+    /// Whether its highlighted row counts, `guard` says: see `Self::selected_item`.
+    pub place: Place,
     pub guard: RowGuard,
-    pub scroll: usize,
-    pub page: usize,
-    pub reveal: bool,
 }
 
 /// Hand-written: which room, its name and the pinned messages stay out of logs.
@@ -2492,11 +2482,8 @@ impl PinnedPopup {
             loading: true,
             error: None,
             can_pin,
-            selected: 0,
+            place: Place::default(),
             guard: RowGuard::default(),
-            scroll: 0,
-            page: 10,
-            reveal: true,
         }
     }
 
@@ -2508,15 +2495,15 @@ impl PinnedPopup {
         let (before, now) = (ids(&self.items), ids(&items));
         self.items = items;
         self.error = error;
-        self.selected = self.guard.changed(&before, &now, self.selected);
+        let selected = self.guard.changed(&before, &now, self.place.selected);
+        self.place.select(selected);
         if std::mem::take(&mut self.loading) {
             self.guard.loaded();
         }
-        self.reveal = true;
     }
 
     pub fn selected_item(&self) -> Option<&crate::model::PinnedMessage> {
-        self.items.get(self.guard.highlighted(self.selected)?)
+        self.items.get(self.guard.highlighted(self.place.selected)?)
     }
 
     pub fn remove_event(&mut self, event_id: &str) {
@@ -2528,44 +2515,9 @@ impl PinnedPopup {
     /// The message in this row is highlighted.
     pub fn point_at(&mut self, row: usize) {
         if row < self.items.len() {
-            self.selected = row;
+            self.place.selected = row;
             self.guard.chosen(row);
         }
-    }
-
-    pub fn step(&mut self, delta: isize) {
-        self.selected = self.guard.step(self.selected, delta, self.items.len());
-        self.reveal = true;
-    }
-
-    pub fn scroll_by(&mut self, lines: isize) {
-        self.scroll = (self.scroll as isize + lines).max(0) as usize;
-        self.reveal = false;
-    }
-
-    pub fn select_first(&mut self) {
-        self.step(-ALL_THE_WAY);
-    }
-
-    pub fn select_last(&mut self) {
-        self.step(ALL_THE_WAY);
-    }
-
-    pub fn clamp_scroll(&mut self, visible: usize) {
-        if self.items.is_empty() {
-            self.selected = 0;
-            self.scroll = 0;
-            return;
-        }
-        self.selected = self.selected.min(self.items.len() - 1);
-        keep_in_sight(
-            &mut self.scroll,
-            &mut self.page,
-            &mut self.reveal,
-            self.selected,
-            visible,
-            self.items.len(),
-        );
     }
 }
 
@@ -2605,13 +2557,8 @@ pub struct ThreadsPopup {
     pub load: ThreadsLoad,
     /// What the list shows: what passes the filter.
     pub shown: Vec<crate::model::ThreadInfo>,
-    /// The selected row; the row after the threads is the one that loads more.
-    pub selected: usize,
-    /// First thread on screen.
-    pub scroll: usize,
-    /// Threads that fit on screen as of the last draw; PageUp/PageDown move by it.
-    pub page: usize,
-    pub reveal: bool,
+    /// The row after the threads is the one that loads more.
+    pub place: Place,
 }
 
 /// Hand-written: the room, names, text and the server's token stay out of logs.
@@ -2624,7 +2571,7 @@ impl std::fmt::Debug for ThreadsPopup {
             .field("local", &self.local.len())
             .field("shown", &self.shown.len())
             .field("load", &self.load)
-            .field("selected", &self.selected)
+            .field("selected", &self.place.selected)
             .finish_non_exhaustive()
     }
 }
@@ -2659,10 +2606,7 @@ impl ThreadsPopup {
                 ThreadsLoad::Done
             },
             shown: Vec::new(),
-            selected: 0,
-            scroll: 0,
-            page: 0,
-            reveal: true,
+            place: Place::default(),
         };
         popup.refresh();
         popup
@@ -2679,8 +2623,7 @@ impl ThreadsPopup {
         } else {
             ThreadsLoad::Done
         };
-        self.selected = 0;
-        self.scroll = 0;
+        self.place.restart();
         self.refresh();
     }
 
@@ -2740,7 +2683,7 @@ impl ThreadsPopup {
     /// of the loaded messages that the server did not list are added once its list
     /// is complete, or when it has none.
     pub fn refresh(&mut self) {
-        let keep = self.thread_at(self.selected).map(|t| t.root.clone());
+        let keep = self.thread_at(self.place.selected).map(|t| t.root.clone());
         let words: Vec<String> = self
             .filter
             .as_str()
@@ -2765,35 +2708,21 @@ impl ThreadsPopup {
             .cloned()
             .collect();
         // On the row that loads more, the selection lands on the first new thread.
-        self.selected = keep
-            .and_then(|root| self.shown.iter().position(|t| t.root == root))
-            .unwrap_or_else(|| self.selected.min(self.rows().saturating_sub(1)));
-        self.reveal = true;
-    }
-
-    pub fn step(&mut self, delta: isize) {
-        let rows = self.rows();
-        if rows == 0 {
-            self.selected = 0;
-            return;
-        }
-        self.selected = (self.selected as isize + delta).clamp(0, rows as isize - 1) as usize;
-        self.reveal = true;
-    }
-
-    pub fn scroll_by(&mut self, lines: isize) {
-        self.scroll = (self.scroll as isize + lines).max(0) as usize;
-        self.reveal = false;
+        let kept = keep.and_then(|root| self.shown.iter().position(|t| t.root == root));
+        let last = self.rows().saturating_sub(1);
+        self.place
+            .select(kept.unwrap_or(self.place.selected.min(last)));
     }
 
     /// The selection has come near the end of what is loaded, and the server has more.
     pub fn wants_more(&self) -> bool {
-        self.load == ThreadsLoad::More && self.selected + 3 >= self.rows()
+        self.load == ThreadsLoad::More && self.place.selected + 3 >= self.rows()
     }
 
     /// The end of what is loaded is on screen, and the server has more.
     pub fn shows_end(&self) -> bool {
-        self.load == ThreadsLoad::More && self.scroll + self.page.max(1) >= self.shown.len()
+        self.load == ThreadsLoad::More
+            && self.place.scroll + self.place.page.max(1) >= self.shown.len()
     }
 }
 
@@ -3291,11 +3220,7 @@ pub struct StickerPicker {
     pack_targets: Vec<Option<(String, String, bool)>>,
     /// Indices into `all` that match the filter.
     pub filtered: Vec<usize>,
-    pub selected: usize,
-    pub scroll: usize,
-    /// List rows as of the last draw; PageUp/PageDown move by it.
-    pub page: usize,
-    pub reveal: bool,
+    pub place: Place,
     /// The packs have not arrived yet.
     pub loading: bool,
 }
@@ -3306,7 +3231,7 @@ impl std::fmt::Debug for StickerPicker {
         f.debug_struct("StickerPicker")
             .field("count", &self.all.len())
             .field("shown", &self.filtered.len())
-            .field("selected", &self.selected)
+            .field("selected", &self.place.selected)
             .field("loading", &self.loading)
             .finish_non_exhaustive()
     }
@@ -3320,10 +3245,7 @@ impl StickerPicker {
             all: Vec::new(),
             pack_targets: Vec::new(),
             filtered: Vec::new(),
-            selected: 0,
-            scroll: 0,
-            page: 0,
-            reveal: true,
+            place: Place::default(),
             loading,
         };
         picker.filter.set(filter.to_owned());
@@ -3344,7 +3266,7 @@ impl StickerPicker {
     /// The `(room_id, state_key, is_enabled_globally)` of the selected sticker's stable
     /// `m.room.image_pack` pack, or `None` for legacy/personal packs or no selection.
     pub fn selected_global_target(&self) -> Option<(&str, &str, bool)> {
-        let all_idx = *self.filtered.get(self.selected)?;
+        let all_idx = *self.filtered.get(self.place.selected)?;
         let (room_id, state_key, enabled) = self.pack_targets.get(all_idx)?.as_ref()?;
         Some((room_id.as_str(), state_key.as_str(), *enabled))
     }
@@ -3359,7 +3281,7 @@ impl StickerPicker {
 
     pub fn refilter(&mut self) {
         self.refilter_keeping(None);
-        self.scroll = 0;
+        self.place.scroll = 0;
     }
 
     /// A sticker matches when every word of the filter is in its name, shortcode or
@@ -3386,39 +3308,21 @@ impl StickerPicker {
             })
             .map(|(index, _)| index)
             .collect();
-        self.selected = keep
-            .and_then(|url| {
-                self.filtered
-                    .iter()
-                    .position(|&i| self.all.get(i).is_some_and(|s| s.url == url))
-            })
-            .unwrap_or(0);
-        self.reveal = true;
+        let kept = keep.and_then(|url| {
+            self.filtered
+                .iter()
+                .position(|&i| self.all.get(i).is_some_and(|s| s.url == url))
+        });
+        self.place.select(kept.unwrap_or(0));
     }
 
     pub fn selected_sticker(&self) -> Option<&StickerItem> {
-        self.sticker_at(self.selected)
+        self.sticker_at(self.place.selected)
     }
 
     /// The sticker on row `index` of the filtered list.
     pub fn sticker_at(&self, index: usize) -> Option<&StickerItem> {
         self.filtered.get(index).and_then(|&i| self.all.get(i))
-    }
-
-    pub fn step(&mut self, delta: isize) {
-        let len = self.filtered.len();
-        if len == 0 {
-            self.selected = 0;
-            return;
-        }
-        let max = (len - 1) as isize;
-        self.selected = (self.selected as isize + delta).clamp(0, max) as usize;
-        self.reveal = true;
-    }
-
-    pub fn scroll_by(&mut self, lines: isize) {
-        self.scroll = (self.scroll as isize + lines).max(0) as usize;
-        self.reveal = false;
     }
 }
 
@@ -3492,21 +3396,15 @@ pub enum Modal {
 #[derive(Clone, PartialEq, Eq)]
 pub struct CrashNotePopup {
     pub note: crate::crash::CrashNote,
-    pub scroll: usize,
-    pub page: usize,
+    pub lines: crate::scroll::Text,
 }
 
 impl CrashNotePopup {
     pub fn new(note: crate::crash::CrashNote) -> Self {
         Self {
             note,
-            scroll: 0,
-            page: 0,
+            lines: crate::scroll::Text::default(),
         }
-    }
-
-    pub fn scroll_by(&mut self, lines: isize) {
-        self.scroll = self.scroll.saturating_add_signed(lines);
     }
 }
 
@@ -3516,7 +3414,7 @@ impl std::fmt::Debug for CrashNotePopup {
         f.debug_struct("CrashNotePopup")
             .field("platform", &self.note.platform)
             .field("part", &self.note.part)
-            .field("scroll", &self.scroll)
+            .field("scroll", &self.lines.scroll)
             .finish_non_exhaustive()
     }
 }
@@ -3531,10 +3429,7 @@ pub struct ToastPopup {
     /// key meant for what was there before does not close it unread. And never by a key that
     /// somebody presses who goes on writing.
     unasked: Option<Instant>,
-    /// First row shown, where the text has more than fit ([`Self::page`]).
-    pub scroll: usize,
-    /// Rows shown at once (set by the UI renderer).
-    pub page: usize,
+    pub lines: crate::scroll::Text,
 }
 
 impl ToastPopup {
@@ -3543,8 +3438,7 @@ impl ToastPopup {
         Self {
             text: text.into(),
             unasked: None,
-            scroll: 0,
-            page: 0,
+            lines: crate::scroll::Text::default(),
         }
     }
 
@@ -3564,10 +3458,6 @@ impl ToastPopup {
     /// Nobody can have read it yet.
     pub fn just_opened(&self) -> bool {
         self.unasked.is_some_and(|since| since.elapsed() < GUARD)
-    }
-
-    pub fn scroll_by(&mut self, lines: isize) {
-        self.scroll = self.scroll.saturating_add_signed(lines);
     }
 
     /// The guard time is over.
@@ -4042,7 +3932,7 @@ pub(crate) mod tests {
             Modal::Details(Box::new(details)),
             Modal::Threads(threads),
             Modal::Keywords(keywords),
-            Modal::Identities(crate::identity::IdentitiesPopup::new()),
+            Modal::Identities(crate::identity::IdentitiesPopup::default()),
             Modal::Doctor(Box::new(
                 crate::doctor::Popup::new(&crate::doctor::sample()),
             )),
@@ -4068,8 +3958,7 @@ pub(crate) mod tests {
                         cut: false,
                         of: crate::app::collect::Of::Unread,
                     },
-                    scroll: 0,
-                    page: 0,
+                    lines: crate::scroll::Text::default(),
                 },
             )),
             Modal::Gallery(Box::new(crate::gallery::GalleryPopup::new(
@@ -4754,16 +4643,14 @@ pub(crate) mod tests {
             None,
         );
         assert_eq!(pinned.selected_item().unwrap().event_id, "$ev1:example.org");
-        pinned.select_last();
+        pinned.point_at(1);
         assert_eq!(pinned.selected_item().unwrap().event_id, "$ev2:example.org");
-        pinned.clamp_scroll(1);
-        assert!(pinned.scroll <= 1);
-        pinned.select_first();
-        assert_eq!(pinned.selected, 0);
+        pinned.point_at(0);
         pinned.remove_event("$ev1:example.org");
         assert_eq!(pinned.items.len(), 1);
         assert!(pinned.selected_item().is_none());
-        pinned.step(1);
+        let (place, guard) = (&mut pinned.place, &mut pinned.guard);
+        place.go(Move::Down, pinned.items.len(), Some(guard));
         assert_eq!(pinned.selected_item().unwrap().event_id, "$ev2:example.org");
 
         let mut redact = ReasonConfirmPopup::redact(

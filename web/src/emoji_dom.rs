@@ -5,14 +5,17 @@
 //! (zero inline `style=` attributes, zero `innerHTML`). Custom emoji pictures use a
 //! bounded `AvatarUrlCache<String>` of `blob:` URLs revoked on eviction, logout, session
 //! end, `Shell::stop`, and `pagehide`. Nothing of an emoji pick, search query, shortcode,
-//! or `mxc://` URL is logged.
+//! `mxc://` URL or the message being written is logged; the message leaves the DOM when the
+//! picker closes.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use js_sys::{Object, Reflect};
-use matrix_rat_engine::engine::{App, BrowserEmojiEntry, BrowserQuickReact, EmojiCategory};
+use matrix_rat_engine::engine::{
+    App, BrowserDraftLine, BrowserEmojiEntry, BrowserQuickReact, EmojiCategory,
+};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{
@@ -210,6 +213,12 @@ pub(crate) struct EmojiOverlay {
     tabs: HtmlElement,
     scroll: HtmlElement,
     footer: HtmlElement,
+    /// The line with the message as it grows, on the phone sheet (it covers the message box).
+    draft: HtmlElement,
+    draft_before: HtmlElement,
+    draft_after: HtmlElement,
+    /// Tells a screen reader which emoji went into the message.
+    said: HtmlElement,
     pill: HtmlElement,
     backdrop_down: Cell<bool>,
     picker_open: Cell<bool>,
@@ -219,6 +228,10 @@ pub(crate) struct EmojiOverlay {
     last_rendered_rev: Cell<Option<u64>>,
     last_emote_rev: Cell<Option<u64>>,
     last_selected: Cell<Option<usize>>,
+    last_picks: Cell<u64>,
+    /// The name of the emoji in `said`, and how many times in a row it was picked.
+    last_said: RefCell<Option<(String, u32)>>,
+    last_draft: RefCell<Option<BrowserDraftLine>>,
     last_category: Cell<Option<EmojiCategory>>,
     last_query_synced: RefCell<String>,
     last_anchor_pos: Cell<Option<(i32, i32)>>,
@@ -262,6 +275,10 @@ impl EmojiOverlay {
         let tabs = el("emoji-tabs")?.dyn_into::<HtmlElement>().ok()?;
         let scroll = el("emoji-scroll")?.dyn_into::<HtmlElement>().ok()?;
         let footer = el("emoji-footer")?.dyn_into::<HtmlElement>().ok()?;
+        let draft = el("emoji-draft")?.dyn_into::<HtmlElement>().ok()?;
+        let draft_before = el("emoji-draft-before")?.dyn_into::<HtmlElement>().ok()?;
+        let draft_after = el("emoji-draft-after")?.dyn_into::<HtmlElement>().ok()?;
+        let said = el("emoji-said")?.dyn_into::<HtmlElement>().ok()?;
         let pill = el("quick-react-pill")?.dyn_into::<HtmlElement>().ok()?;
         Some(Self {
             overlay,
@@ -271,6 +288,10 @@ impl EmojiOverlay {
             tabs,
             scroll,
             footer,
+            draft,
+            draft_before,
+            draft_after,
+            said,
             pill,
             backdrop_down: Cell::new(false),
             picker_open: Cell::new(false),
@@ -280,6 +301,9 @@ impl EmojiOverlay {
             last_rendered_rev: Cell::new(None),
             last_emote_rev: Cell::new(None),
             last_selected: Cell::new(None),
+            last_picks: Cell::new(0),
+            last_said: RefCell::new(None),
+            last_draft: RefCell::new(None),
             last_category: Cell::new(None),
             last_query_synced: RefCell::new(String::new()),
             last_anchor_pos: Cell::new(None),
@@ -1018,6 +1042,9 @@ impl EmojiOverlay {
         let selected_idx = state.selected;
         let anchor_rect = state.anchor_rect;
         let react_mode = state.react_mode;
+        let picks = state.picks;
+        // Beside the popover of a computer the message box itself is in sight.
+        let draft = if sheet { state.draft() } else { None };
         let needs_rebuild =
             newly_opened || self.last_picker_key.borrow().as_ref() != Some(&next_key);
         let needs_emote_patch = !needs_rebuild && self.last_emote_rev.get() != Some(emote_rev);
@@ -1186,6 +1213,16 @@ impl EmojiOverlay {
             if self.last_selected.get() != resolved {
                 self.apply_resolved_selection(selected_idx);
             }
+        }
+
+        self.show_draft(draft);
+        // Every pick that leaves the window open is answered in the frame that shows it. A
+        // window that has just opened counts from nothing.
+        if picks > self.last_picks.replace(picks)
+            && let Some(index) = self.last_selected.get()
+        {
+            self.light_up(index);
+            self.say_picked(index);
         }
 
         // Position desktop popover (clamped inside viewport); sheet sits at CSS bottom.
@@ -1830,6 +1867,58 @@ impl EmojiOverlay {
         self.update_footer(index);
     }
 
+    /// Writes the message as it is now into its line, if it changed. `None` empties it.
+    fn show_draft(&self, line: Option<BrowserDraftLine>) {
+        let mut shown = self.last_draft.borrow_mut();
+        if *shown == line {
+            return;
+        }
+        let (before, after) = line
+            .as_ref()
+            .map_or(("", ""), |line| (line.before.as_str(), line.after.as_str()));
+        self.draft_before.set_text_content(Some(before));
+        self.draft_after.set_text_content(Some(after));
+        let empty = line.as_ref().is_some_and(BrowserDraftLine::is_empty);
+        let _ = self
+            .draft
+            .class_list()
+            .toggle_with_force("mr-ep-draft-empty", empty);
+        *shown = line;
+    }
+
+    /// Lets the tile of an emoji that went into the message light up. The two classes do the
+    /// same: the animation starts anew when the other one comes, without a layout in between.
+    fn light_up(&self, index: usize) {
+        let buttons = self.item_buttons.borrow();
+        let Some(classes) = buttons.get(&index).map(|btn| btn.class_list()) else {
+            return;
+        };
+        let (on, off) = if classes.contains("mr-ep-picked-a") {
+            ("mr-ep-picked-b", "mr-ep-picked-a")
+        } else {
+            ("mr-ep-picked-a", "mr-ep-picked-b")
+        };
+        let _ = classes.remove_1(off);
+        let _ = classes.add_1(on);
+    }
+
+    /// Says which emoji went into the message, by its name. Said twice with the same words, a
+    /// screen reader would keep quiet the second time: it is counted then.
+    fn say_picked(&self, index: usize) {
+        let meta = self.item_meta.borrow();
+        let Some((_, name, _, _)) = meta.get(&index) else {
+            return;
+        };
+        let mut last = self.last_said.borrow_mut();
+        let times = match last.as_ref() {
+            Some((said, times)) if said == name => times.saturating_add(1),
+            _ => 1,
+        };
+        self.said
+            .set_text_content(Some(&emoji::picked_words(name, times)));
+        *last = Some((name.clone(), times));
+    }
+
     fn update_footer(&self, index: usize) {
         let meta = self.item_meta.borrow();
         let Some((glyph, name, extra, is_recent)) = meta.get(&index) else {
@@ -1950,6 +2039,10 @@ impl EmojiOverlay {
         self.scroll.set_text_content(Some(""));
         self.tabs.set_text_content(Some(""));
         self.footer.set_text_content(Some(""));
+        self.show_draft(None);
+        self.said.set_text_content(Some(""));
+        *self.last_said.borrow_mut() = None;
+        self.last_picks.set(0);
         self.section_headers.borrow_mut().clear();
         self.item_buttons.borrow_mut().clear();
         self.item_meta.borrow_mut().clear();

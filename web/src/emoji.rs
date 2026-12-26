@@ -98,6 +98,16 @@ pub fn custom_fallback_label(shortcode: &str) -> String {
     }
 }
 
+/// What a screen reader says of an emoji that went into the message, the `times`th time in a
+/// row.
+pub fn picked_words(name: &str, times: u32) -> String {
+    if times > 1 {
+        format!("{name} added, {times} times")
+    } else {
+        format!("{name} added")
+    }
+}
+
 /// Pixel signature of a glyph rendered on a tiny offscreen `<canvas>`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct GlyphProbe {
@@ -825,5 +835,14 @@ mod tests {
         assert_eq!(custom_fallback_label("partyblob"), "pa");
         assert_eq!(custom_fallback_label(":hi:"), "hi");
         assert_eq!(custom_fallback_label("_!"), "::");
+    }
+
+    #[test]
+    fn an_emoji_added_twice_is_said_with_other_words_the_second_time() {
+        assert_eq!(picked_words("grinning face", 1), "grinning face added");
+        assert_eq!(
+            picked_words("grinning face", 2),
+            "grinning face added, 2 times"
+        );
     }
 }

@@ -92,18 +92,6 @@ impl std::fmt::Debug for CompleteState {
 }
 
 impl CompleteState {
-    pub(super) fn reset_session(&mut self) {
-        self.active = None;
-        self.marks.clear();
-        self.edit_had_mentions = false;
-        self.draft_marks.clear();
-        self.thread_marks.clear();
-        self.edit_stash_marks = None;
-        self.room_members.clear();
-        self.opened_for_room = None;
-        self.dismissed_start = None;
-    }
-
     pub(super) fn close_popup(&mut self) {
         self.active = None;
         self.dismissed_start = None;

@@ -96,7 +96,7 @@ impl App {
             && let Some(selected) = selected
             && let Some(index) = people.iter().position(|person| person.user_id == selected)
         {
-            popup.select(index, people.len());
+            popup.place.select(index);
         }
         changed
     }
@@ -227,7 +227,7 @@ impl App {
             return;
         }
         self.identities.rearm();
-        self.open_modal(Modal::Identities(IdentitiesPopup::new()));
+        self.open_modal(Modal::Identities(IdentitiesPopup::default()));
     }
 
     /// A control of the list, clicked or chosen by key, or the banner's button.
@@ -237,7 +237,7 @@ impl App {
             return;
         };
         if let Some(Modal::Identities(popup)) = &mut self.modal {
-            popup.select(index, self.identities.people.len());
+            popup.place.select(index);
         }
         // Details only show something, and about the very person they were asked for.
         if matches!(click, Click::Resolve(_)) && !self.identities.armed() {
@@ -271,7 +271,6 @@ impl App {
         if mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
             return;
         }
-        let page = popup.page.max(2) as isize - 1;
         let selected = popup.current(count);
         let selected = selected.map(|index| self.identities.people[index].number);
         #[expect(
@@ -279,12 +278,6 @@ impl App {
             reason = "input events stand in for the terminal's (crate::input)"
         )]
         match code {
-            KeyCode::Up | KeyCode::Char('k') => popup.step(-1, count),
-            KeyCode::Down | KeyCode::Char('j') => popup.step(1, count),
-            KeyCode::PageUp => popup.step(-page, count),
-            KeyCode::PageDown => popup.step(page, count),
-            KeyCode::Home => popup.select(0, count),
-            KeyCode::End => popup.select(count.saturating_sub(1), count),
             // Held down, it decides nothing. A press that comes too early for a decision
             // counts for that, too: the key may be down until it no longer is.
             KeyCode::Enter => {

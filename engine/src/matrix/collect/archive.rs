@@ -83,8 +83,7 @@ use crate::archive::Stamp;
 use crate::collect::{Cut, Span};
 use crate::logsafe;
 use crate::model::{
-    DeletedBy, Deletion, ImageInfo, ImageSource, ItemRef, MediaKind, MediaRef, Message, MsgKind,
-    Reaction, SendState, ThreadSummary,
+    DeletedBy, Deletion, ItemRef, MediaKind, Message, MsgKind, Reaction, SendState, ThreadSummary,
 };
 use crate::rt;
 use crate::text::{sanitize, sanitize_line, truncate};
@@ -3142,49 +3141,7 @@ fn convert_agg_item(
                         )
                     }
                     MessageType::Video(c) => {
-                        let info = c.info.as_deref();
-                        let summary = convert::attach_media(
-                            &mut message,
-                            MediaKind::Video,
-                            "🎞 ",
-                            &c.source,
-                            c.filename(),
-                            c.caption(),
-                            info.and_then(|i| i.size),
-                            info.and_then(|i| i.duration),
-                            None,
-                        );
-                        if let Some(thumb_src) = info.and_then(|i| i.thumbnail_source.clone()) {
-                            let thumb_info = info.and_then(|i| i.thumbnail_info.as_deref());
-                            let dimensions = thumb_info
-                                .and_then(|ti| convert::parse_dimensions(ti.width, ti.height))
-                                .or_else(|| {
-                                    info.and_then(|i| convert::parse_dimensions(i.width, i.height))
-                                });
-                            let size = thumb_info.and_then(|ti| ti.size).map(u64::from);
-                            let name = message
-                                .file
-                                .as_ref()
-                                .map_or_else(|| "video".to_owned(), |f| f.name.clone());
-                            message.image = Some(ImageInfo {
-                                key: sanitize_line(&convert::media_source_key(&thumb_src)),
-                                source: ImageSource::Matrix(Box::new(MediaRef {
-                                    full: thumb_src,
-                                    thumbnail: None,
-                                })),
-                                name,
-                                caption: None,
-                                dimensions,
-                                size,
-                                mime: thumb_info.and_then(|ti| ti.mimetype.clone()),
-                                sticker: false,
-                                blurhash: convert::blurhash(
-                                    info.and_then(|i| i.blurhash.as_deref()),
-                                ),
-                                animated: Some(false),
-                            });
-                        }
-                        summary
+                        convert::attach_video(&mut message, c, Some(&item.raw))
                     }
                     MessageType::Audio(c) => {
                         let is_voice = c.voice.is_some();

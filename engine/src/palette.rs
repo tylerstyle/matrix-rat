@@ -10,6 +10,7 @@ use crate::app::ComposeMode;
 use crate::identity::{Offer, Warning};
 use crate::keymap;
 use crate::lineedit::LineEdit;
+use crate::lists::Place;
 use crate::modal::Setting;
 use crate::model::SpaceUnread;
 use crate::platform::Platform;
@@ -665,12 +666,8 @@ pub struct Palette {
     pub entries: Vec<Entry>,
     /// Indices into `entries`, ordered best match first.
     pub filtered: Vec<usize>,
-    pub selected: usize,
-    pub scroll: usize,
-    /// List rows drawn on the last frame, used by PageUp/PageDown.
-    pub rows: usize,
-    /// Keeps keyboard selection in view on the next draw.
-    pub reveal: bool,
+    /// In `filtered`.
+    pub place: Place,
     /// When `Some`, the palette picks a room for this.
     pub pick: Option<Pick>,
     /// Selected message captured when the palette opened, so message actions resolve
@@ -692,10 +689,7 @@ impl std::fmt::Debug for Palette {
             .field("query", &self.query)
             .field("entries", &self.entries.len())
             .field("filtered", &self.filtered.len())
-            .field("selected", &self.selected)
-            .field("scroll", &self.scroll)
-            .field("rows", &self.rows)
-            .field("reveal", &self.reveal)
+            .field("place", &self.place)
             .field("pick", &self.pick)
             .field("message_target", &self.message_target)
             .field("audio_is_stop", &self.audio_is_stop)
@@ -731,10 +725,7 @@ impl Palette {
             query: LineEdit::new(),
             entries,
             filtered: Vec::new(),
-            selected: 0,
-            scroll: 0,
-            rows: 10,
-            reveal: false,
+            place: Place::default(),
             pick: None,
             message_target: None,
             audio_is_stop: stop_audio,
@@ -785,10 +776,7 @@ impl Palette {
             query: LineEdit::new(),
             entries,
             filtered: Vec::new(),
-            selected: 0,
-            scroll: 0,
-            rows: 10,
-            reveal: false,
+            place: Place::default(),
             pick: Some(pick),
             message_target: None,
             audio_is_stop: false,
@@ -808,35 +796,13 @@ impl Palette {
     }
 
     pub fn on_query_changed(&mut self) {
-        self.selected = 0;
-        self.scroll = 0;
-        self.reveal = true;
+        self.place.restart();
         self.refilter();
-    }
-
-    /// Moves the selection by `delta`, clamping to the filtered results.
-    pub fn step(&mut self, delta: isize) {
-        if self.filtered.is_empty() {
-            return;
-        }
-        let max = self.filtered.len() - 1;
-        let next = (self.selected as isize + delta).clamp(0, max as isize) as usize;
-        if next != self.selected {
-            self.selected = next;
-            self.reveal = true;
-        }
-    }
-
-    /// Scrolls the viewport without changing selection (mouse wheel).
-    pub fn scroll_by(&mut self, delta: isize) {
-        let max = self.filtered.len().saturating_sub(self.rows.max(1));
-        self.scroll = (self.scroll as isize + delta).clamp(0, max as isize) as usize;
-        self.reveal = false;
     }
 
     #[cfg(test)]
     pub fn selected_entry(&self) -> Option<&Entry> {
-        self.entry_at(self.selected)
+        self.entry_at(self.place.selected)
     }
 
     pub fn entry_at(&self, filtered_index: usize) -> Option<&Entry> {
@@ -3831,22 +3797,6 @@ mod tests {
             p.selected_entry().map(|e| e.title.as_str()),
             Some("Find a room")
         );
-    }
-
-    #[test]
-    fn step_and_scroll_clamp_to_bounds() {
-        let mut p = Palette::open(sample_context());
-        p.rows = 5;
-        p.step(-10);
-        assert_eq!(p.selected, 0);
-        p.step(10_000);
-        assert_eq!(p.selected, p.filtered.len() - 1);
-
-        p.set_query("zzzz_unlikely".into());
-        assert!(p.filtered.is_empty());
-        p.step(1);
-        p.scroll_by(5);
-        assert!(p.selected_entry().is_none());
     }
 
     #[test]

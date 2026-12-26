@@ -1997,6 +1997,38 @@ mod tests {
     }
 
     #[test]
+    fn the_browsers_emoji_window_shows_the_caption_of_files_and_adds_to_it() {
+        let scratch = Scratch::new("app-emoji-caption");
+        let photo = scratch.file("photo.png", &[0; 1500]);
+        let (mut app, mut commands) = connected();
+        app.on_event(InputEvent::Paste(photo.display().to_string()));
+        assert_eq!(paths(&app), [photo]);
+        type_text(&mut app, "at the lake ");
+        app.set_platform(crate::platform::Platform::Browser);
+        app.perform(Action::OpenEmoji);
+        let line = app.browser_emoji_state().unwrap().draft().unwrap();
+        assert_eq!(
+            (line.before.as_str(), line.after.as_str()),
+            ("at the lake ", "")
+        );
+        let state = app.browser_emoji_state().unwrap();
+        let (index, rev) = (state.selected, state.rev);
+        app.emoji_pick_at(index, rev, true);
+        let line = app.browser_emoji_state().unwrap().draft().unwrap();
+        assert_eq!(line.before, "at the lake 😀");
+        app.emoji_close();
+        app.on_event(key(KeyCode::Enter));
+        let commands = sent(&mut commands);
+        let [(_, _, caption, _)] = commands.as_slice() else {
+            panic!("expected one command, got {}", commands.len());
+        };
+        assert!(matches!(
+            caption,
+            Some(Outgoing::Text { plain, .. }) if plain == "at the lake 😀"
+        ));
+    }
+
+    #[test]
     fn files_without_a_caption_and_as_a_reply() {
         let scratch = Scratch::new("app-reply");
         let notes = scratch.file("notes.txt", b"hello");

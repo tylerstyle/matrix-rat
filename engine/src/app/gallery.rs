@@ -137,8 +137,7 @@ impl App {
             .as_ref()
             .and_then(|item| list.found.position(&item.id))
         {
-            list.selected = at;
-            list.reveal = true;
+            list.place.select(at);
         }
         match shown {
             Some(item) => self.view_gallery_item(&item),
@@ -199,8 +198,7 @@ impl App {
         match shown {
             Some(item) => {
                 if let Some(at) = list.found.position(&item.id) {
-                    list.selected = at;
-                    list.reveal = true;
+                    list.place.select(at);
                 }
                 self.view_gallery_item(&item);
             }
@@ -316,11 +314,9 @@ impl App {
         let Some(Modal::Gallery(list)) = &mut self.modal else {
             return;
         };
-        let page = list.page.max(1) as isize;
-        let last = list.rows() as isize;
         match (code, mods) {
             (KeyCode::Enter, _) => {
-                let selected = list.selected;
+                let selected = list.place.selected;
                 self.activate_gallery_row(selected);
             }
             (KeyCode::Char('s'), KeyModifiers::NONE) => {
@@ -328,25 +324,7 @@ impl App {
                     self.save_gallery_item(&item, false, "s");
                 }
             }
-            // Keep App::binds in step with any Ctrl/Alt/F-key chord handled here.
-            (KeyCode::Up, _)
-            | (KeyCode::Char('k'), KeyModifiers::NONE)
-            | (KeyCode::Char('p'), KeyModifiers::CONTROL) => list.step(-1),
-            (KeyCode::Down, _)
-            | (KeyCode::Char('j'), KeyModifiers::NONE)
-            | (KeyCode::Char('n'), KeyModifiers::CONTROL) => list.step(1),
-            (KeyCode::PageUp, _) => list.step(-page),
-            (KeyCode::PageDown, _) => list.step(page),
-            (KeyCode::Home, _) => list.step(-last),
-            (KeyCode::End, _) => list.step(last),
             _ => {}
-        }
-    }
-
-    /// The wheel moves the list, not the selection.
-    pub(super) fn scroll_gallery(&mut self, delta: isize) {
-        if let Some(Modal::Gallery(list)) = &mut self.modal {
-            list.scroll_by(delta.signum());
         }
     }
 
@@ -361,8 +339,7 @@ impl App {
             return;
         };
         if row < list.rows() {
-            list.selected = row;
-            list.reveal = true;
+            list.place.select(row);
         }
         let Some(item) = list.found.get(row).cloned() else {
             if row == list.found.len() && list.can_walk_on() {
@@ -470,8 +447,7 @@ impl App {
             let end = gallery_end(list, older);
             return self.show_toast(end);
         };
-        list.selected = at;
-        list.reveal = true;
+        list.place.select(at);
         let item = list.found.items()[at].clone();
         self.view_gallery_item(&item);
     }
@@ -748,7 +724,7 @@ mod tests {
         assert!(screen(&mut app, 80).contains("Look further back (4 so far)"));
         // Enter on the last row goes on from there.
         app.on_event(key(KeyCode::End));
-        assert_eq!(list(&app).selected, 4);
+        assert_eq!(list(&app).place.selected, 4);
         app.on_event(key(KeyCode::Enter));
         assert_eq!(asked(&mut commands), (vec![(2, Some("t9".to_owned()))], 0));
         // What is left of the walk before is no longer taken.
@@ -787,7 +763,7 @@ mod tests {
         app.on_event(key(KeyCode::Left));
         app.on_event(key(KeyCode::Esc));
         assert!(!app.images.viewer_open());
-        assert_eq!(list(&app).selected, 2);
+        assert_eq!(list(&app).place.selected, 2);
         assert_eq!(list(&app).viewing, None);
         app.on_event(key(KeyCode::Esc));
         assert!(app.modal.is_none());
@@ -1049,7 +1025,7 @@ mod tests {
         assert_eq!(toast(&app), "That message is a file now");
         let view = app.gallery_view().unwrap();
         assert_eq!((view.at, view.of, view.newer), (2, 2, false));
-        assert_eq!(app.gallery_behind.as_ref().unwrap().selected, 2);
+        assert_eq!(app.gallery_behind.as_ref().unwrap().place.selected, 2);
         // Deleted while shown.
         page(&mut app, 1, Vec::new(), &["$v"]);
         assert_eq!(shown_key(&app), Some("mxc://example.org/$p1.png"));
@@ -1317,7 +1293,7 @@ mod tests {
         assert_eq!(shown_key(&app), Some("mxc://example.org/$v-still.jpg"));
         // Esc then goes back to the list, on the video.
         app.on_event(key(KeyCode::Esc));
-        assert_eq!(list(&app).selected, 2);
+        assert_eq!(list(&app).place.selected, 2);
         assert_eq!(toast(&app), "");
     }
 
@@ -1343,7 +1319,7 @@ mod tests {
         // It was still on its way: given up.
         assert_eq!(downloads(&mut commands), ["cancel"]);
         assert!(!app.images.viewer_open());
-        assert_eq!(list(&app).selected, 2);
+        assert_eq!(list(&app).place.selected, 2);
         assert_eq!(list(&app).viewing, None);
         assert_eq!(toast(&app), "");
         // Enter on a file still saves it.
@@ -1354,6 +1330,30 @@ mod tests {
             ["save mxc://example.org/$f.bin true"]
         );
         assert!(!app.video_open());
+    }
+
+    /// A bridge's GIF plays from the gallery as it does from the chat, silent and over and
+    /// over: as the entry says that the walk put in the place of the held one.
+    #[test]
+    fn a_bridges_gif_found_by_the_walk_loops_in_the_player() {
+        for gif_loop in [true, false] {
+            let (mut app, _commands) = browser_with(held(), false);
+            app.perform(Action::OpenGallery);
+            let mut video = with_video("$v", NOON - 3 * HOUR, true);
+            video.file.as_mut().unwrap().gif_loop = gif_loop;
+            page(&mut app, 1, entries(&[video]), &[]);
+            for code in [KeyCode::Down, KeyCode::Down, KeyCode::Enter, KeyCode::Enter] {
+                app.on_event(key(code));
+            }
+            plays(&mut app, 1);
+            let looped = app.take_os_requests().into_iter().find_map(|request| {
+                let OsRequest::PlayVideo { gif_loop, .. } = request else {
+                    return None;
+                };
+                Some(gif_loop)
+            });
+            assert_eq!(looped, Some(gif_loop));
+        }
     }
 
     /// The gallery's video has the player's caps (100 MB on a phone, 250 MB on a
@@ -1582,7 +1582,7 @@ mod tests {
         app.on_tick();
         assert_eq!(asked(&mut commands), (vec![], 0), "the walk goes on");
         app.on_event(key(KeyCode::Esc));
-        assert_eq!(list(&app).selected, 2);
+        assert_eq!(list(&app).place.selected, 2);
 
         // Something else picked in the palette instead: the gallery does not come back.
         let (mut app, mut commands) = app_with(held());
@@ -1656,7 +1656,7 @@ mod tests {
         assert!(app.modal.is_none());
         app.on_event(key(KeyCode::Esc));
         assert!(!app.help_open);
-        assert_eq!(list(&app).selected, 2);
+        assert_eq!(list(&app).place.selected, 2);
     }
 
     /// A video of the gallery goes with the gallery, not with the open room (the
@@ -2278,7 +2278,7 @@ mod tests {
                 _ => panic!("palette should be open"),
             };
             if let Some(Modal::Palette(palette)) = &mut app.modal {
-                palette.selected = idx;
+                palette.place.selected = idx;
             }
             app.on_event(key(KeyCode::Enter));
             (is_stop, title)

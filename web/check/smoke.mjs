@@ -314,7 +314,7 @@ async function evalInWorker(browserContextId, urlPrefix, expression) {
 const versionStates = new Map();
 const workerLog = [];
 // SMOKE_ONLY=<part[,part...]>: one or more comma-separated parts (plain, leftovers, old-logins, demo,
-// gif-browser, touch, keybar, viewport, field, kb, desktop-typing, doctor, framed, scheme, session,
+// emoji-tap, gif-browser, touch, keybar, viewport, field, kb, desktop-typing, doctor, framed, scheme, session,
 // leftovers-live, avatars, decode, playback, video-poster, send-memory, big-upload,
 // download-memory, picture-metadata, video, emoji-web, voice, links, files, push, worker,
 // olm-unwedge, crash-note, browser-crash-safety, session-end, wake, phone-live, new-chat,
@@ -3550,6 +3550,399 @@ if (part("demo")) {
       JSON.stringify({ openState, landscapeState, stayedOpen, scrolledTab, closedByDone, reopenState, closedAgain }));
   } finally {
     await phoneEmoji.close();
+  }
+}
+
+// --- 2a'. The emoji window of a phone answers a tap: the outline, the flash and the line with
+// the message (demo) ---
+
+if (part("emoji-tap")) {
+  // What the window shows, and where.
+  const look = (page) => page.eval(`(() => {
+    const el = (id) => document.getElementById(id);
+    const box = (node) => { const r = node?.getBoundingClientRect() ?? new DOMRect();
+      return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height }; };
+    const line = el('emoji-draft');
+    const marked = [...document.querySelectorAll('#emoji-scroll .mr-ep-cell.selected')];
+    return {
+      open: !el('emoji-overlay').hidden,
+      sheet: el('emoji-overlay').classList.contains('mr-ep-sheet'),
+      line: line && getComputedStyle(line).display !== 'none' ? box(line) : null,
+      caret: box(line?.querySelector('.mr-ep-draft-caret')),
+      dir: line ? getComputedStyle(line).direction : '',
+      sides: [box(el('emoji-draft-before')), box(el('emoji-draft-after'))],
+      before: el('emoji-draft-before')?.textContent ?? '',
+      after: el('emoji-draft-after')?.textContent ?? '',
+      hint: line ? getComputedStyle(line, '::after').content : '',
+      said: el('emoji-said')?.textContent ?? '',
+      marked: marked.map((cell) => Number(cell.getAttribute('data-emoji-idx'))),
+      panel: box(el('emoji-panel')),
+      search: box(el('emoji-search')),
+      done: box(el('emoji-close')),
+      scrollTop: el('emoji-scroll').scrollTop,
+      gridHeight: el('emoji-scroll').clientHeight,
+      footer: getComputedStyle(el('emoji-footer')).display !== 'none' ? el('emoji-footer').textContent : null,
+      flashes: window.__flashes ?? [],
+    };
+  })()`);
+  const lookUntil = async (page, good, ms = 4000) => {
+    const end = Date.now() + ms;
+    let now = await look(page);
+    while (!good(now) && Date.now() < end) {
+      await sleep(25);
+      now = await look(page);
+    }
+    return now;
+  };
+  // The n-th tile in sight of a group (its title), or of the search's results.
+  const tile = (page, group, n) => page.eval(`(() => {
+    const scroll = document.getElementById('emoji-scroll');
+    const all = [...scroll.querySelectorAll('.mr-ep-section')];
+    const from = ${JSON.stringify(group)} === null ? scroll
+      : all.find((sec) => sec.querySelector('.mr-ep-sec-head')?.textContent?.toUpperCase().includes(${JSON.stringify((group ?? "").toUpperCase())}));
+    if (!from) return null;
+    const cells = [...from.querySelectorAll('.mr-ep-cell')].filter((cell) => {
+      const r = cell.getBoundingClientRect();
+      return document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)?.closest('.mr-ep-cell') === cell;
+    });
+    const cell = cells[${n}];
+    if (!cell) return null;
+    const r = cell.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2, index: Number(cell.getAttribute('data-emoji-idx')),
+      glyph: cell.textContent, name: cell.getAttribute('aria-label') };
+  })()`);
+  // Where the tiles are laid out (the flash's own movement is none of that) and how far it is scrolled.
+  const places = (page) => page.eval(`document.getElementById('emoji-scroll').scrollTop + ':' +
+    [...document.querySelectorAll('#emoji-scroll .mr-ep-cell')].slice(0, 80)
+      .map((cell) => cell.textContent + cell.offsetLeft + ',' + cell.offsetTop).join(' ')`);
+  const boxText = (page) => page.eval(`(() => {
+    const g = ${GRID}; if (!g) return '';
+    const rows = [...g.children].map((r) => [...r.children].map((c) => c.textContent || '').join(''));
+    const start = rows.findIndex((r) => /Message|Thread reply/.test(r) && r.includes('╭'));
+    const end = rows.findIndex((r, i) => i > start && r.includes('╰'));
+    return start < 0 ? '' : rows.slice(start + 1, end > start ? end : rows.length).join('').replace(/[│\\s]/g, '');
+  })()`);
+  // The fonts that drew the text of an element, each with its number of glyphs.
+  const fontsOf = async (page, selector) => {
+    await page.cmd("DOM.enable");
+    await page.cmd("CSS.enable");
+    const { root } = await page.cmd("DOM.getDocument", { depth: 0 });
+    const { nodeId } = await page.cmd("DOM.querySelector", { nodeId: root.nodeId, selector });
+    if (!nodeId) return [];
+    const { fonts } = await page.cmd("CSS.getPlatformFontsForNode", { nodeId });
+    return fonts.map((font) => [font.familyName, font.glyphCount]);
+  };
+  const metrics = (page, width, height) => page.cmd("Emulation.setDeviceMetricsOverride", {
+    width, height, deviceScaleFactor: 2, mobile: true,
+  });
+  const openPhone = async (name, width, height, scheme = "dark") => {
+    const page = await Page.open(name, null, width, height, scheme);
+    await metrics(page, width, height);
+    await page.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
+    await page.navigate(demoUrl);
+    await page.waitText("Rooms");
+    await page.eval(`(() => { window.__flashes = [];
+      document.getElementById('emoji-scroll').addEventListener('animationstart', (e) => window.__flashes.push(e.animationName)); })()`);
+    return page;
+  };
+  const openWindow = async (page) => {
+    await page.key("e", "KeyE", 69, 1);
+    return lookUntil(page, (now) => now.open && now.marked.length === 1);
+  };
+  const closeWindow = async (page) => {
+    const { done } = await look(page);
+    await page.tap(done.left + done.width / 2, done.top + done.height / 2);
+    return lookUntil(page, (now) => !now.open);
+  };
+
+  const phone = await openPhone("emoji-tap", 390, 844);
+  try {
+    const empty = await openWindow(phone);
+    await phone.screenshot("emoji-tap-390-dark-0.png");
+    ok("emoji tap: the sheet has a line for the message from the start, empty with a hint",
+      empty.sheet && empty.line?.height >= 28 && empty.before === "" && empty.after === "" &&
+        empty.hint.includes("Your message appears here") && empty.said === "",
+      JSON.stringify({ sheet: empty.sheet, line: empty.line, hint: empty.hint }));
+
+    const before = await places(phone);
+    const first = await tile(phone, "Smileys", 9);
+    await phone.tap(first.x, first.y);
+    const one = await lookUntil(phone, (now) => now.before !== "");
+    ok("emoji tap: the outline goes to the emoji that was tapped, and the line shows it in the message",
+      one.marked.length === 1 && one.marked[0] === first.index && one.marked[0] !== empty.marked[0] &&
+        one.before === first.glyph && one.hint === "none" && one.open,
+      JSON.stringify({ tapped: first.index, was: empty.marked, marked: one.marked, same: one.before === first.glyph, hint: one.hint }));
+    ok("emoji tap: nothing moves with the first emoji: the sheet, the line, the grid",
+      JSON.stringify([one.panel, one.line, one.scrollTop, one.gridHeight]) ===
+        JSON.stringify([empty.panel, empty.line, empty.scrollTop, empty.gridHeight]) && (await places(phone)) === before,
+      JSON.stringify({ panel: one.panel, line: one.line, scrollTop: one.scrollTop }));
+    const { flashes: lit } = await lookUntil(phone, (now) => now.flashes.length >= 2);
+    ok("emoji tap: the emoji lights up and moves a little",
+      lit.length === 2 && lit.some((n) => n.includes("lit")) && lit.some((n) => n.includes("pop")), lit.join(","));
+
+    await phone.tap(first.x, first.y);
+    const two = await lookUntil(phone, (now) => now.before.length > one.before.length && now.flashes.length === 4);
+    ok("emoji tap: the same emoji once more lights up again and is told from the first",
+      two.before === first.glyph.repeat(2) && two.marked[0] === first.index && two.flashes.length === 4 &&
+        one.said === `${first.name} added` && two.said === `${first.name} added, 2 times`,
+      JSON.stringify({ flashes: two.flashes.length, said: [one.said, two.said] }));
+
+    // Another group, further down.
+    await phone.eval(`[...document.querySelectorAll('#emoji-tabs .mr-ep-tab')]
+      .find((tab) => tab.textContent === '🐾')?.click()`);
+    const there = await lookUntil(phone, (now) => now.scrollTop > 0);
+    const animal = await tile(phone, "Animals", 3);
+    if (!animal) throw new Error(`no animal in sight at ${there.scrollTop}`);
+    await phone.tap(animal.x, animal.y);
+    const three = await lookUntil(phone, (now) => now.before.endsWith(animal.glyph));
+    await phone.screenshot("emoji-tap-390-dark-1.png");
+    const written = first.glyph.repeat(2) + animal.glyph;
+    ok("emoji tap: in another group too, and the grid stays where it was scrolled to",
+      three.before === written && three.marked.length === 1 && three.marked[0] === animal.index &&
+        three.scrollTop === there.scrollTop && three.said === `${animal.name} added`,
+      JSON.stringify({ tapped: animal.index, marked: three.marked, scrollTop: [there.scrollTop, three.scrollTop] }));
+
+    const closed = await closeWindow(phone);
+    await sleep(100);
+    const inBox = await boxText(phone);
+    ok("emoji tap: after Done the message box holds what the line showed, and the window nothing of it",
+      !closed.open && inBox.startsWith(written) && closed.before === "" && closed.after === "" && closed.said === "",
+      JSON.stringify({ open: closed.open, same: inBox.startsWith(written), left: closed.before.length + closed.after.length + closed.said.length }));
+
+    // Now it stands among the recent ones as well: the outline goes to the one that was tapped,
+    // and the recent row keeps its order under the finger.
+    const again = await openWindow(phone);
+    const row = await places(phone);
+    const recent = await tile(phone, "Recent", 1);
+    const twin = await phone.eval(`Number([...document.querySelectorAll('#emoji-scroll .mr-ep-cell')]
+      .filter((cell) => cell.textContent === ${JSON.stringify(recent?.glyph ?? "")})[1]?.getAttribute('data-emoji-idx') ?? -1)`);
+    await phone.tap(recent.x, recent.y);
+    const onRecent = await lookUntil(phone, (now) => now.before.endsWith(recent.glyph) && now.before !== again.before);
+    const rowAfter = await places(phone);
+    ok("emoji tap: of an emoji that stands twice the tapped one has the outline, and the recent row stays as it is",
+      again.before === written && twin > recent.index && onRecent.marked.length === 1 && onRecent.marked[0] === recent.index &&
+        rowAfter === row,
+      JSON.stringify({ kept: again.before === written, tapped: recent.index, twin, marked: onRecent.marked, row: rowAfter === row }));
+
+    // Many: the line is cut at its start, and the place of the next one stays in sight.
+    for (let i = 0; i < 24; i++) await phone.tap(recent.x, recent.y);
+    const many = await lookUntil(phone, (now) => now.before.length >= onRecent.before.length + 24 * recent.glyph.length);
+    const cut = await phone.eval(`document.getElementById('emoji-draft-before')?.getBoundingClientRect().left ?? 0`);
+    await phone.screenshot("emoji-tap-390-dark-2.png");
+    ok("emoji tap: a long message is cut at its start, with the place of the next emoji in sight",
+      !!many.line && many.before === onRecent.before + recent.glyph.repeat(24) && cut < many.line.left &&
+        many.line.height === empty.line?.height && many.caret.left > many.line.left && many.caret.right <= many.line.right,
+      JSON.stringify({ taps: 24, start: Math.round(cut), line: many.line, caret: many.caret }));
+    await closeWindow(phone);
+
+    // The caret within the text: the next emoji goes in there.
+    for (let i = 0; i < 2; i++) await phone.key("ArrowLeft", "ArrowLeft", 37);
+    const within = await openWindow(phone);
+    const next = await tile(phone, "Smileys", 3);
+    await phone.tap(next.x, next.y);
+    const put = await lookUntil(phone, (now) => now.before !== within.before);
+    ok("emoji tap: with the caret within the text, the mark stands there and the emoji goes in before it",
+      within.after === recent.glyph.repeat(2) && put.before === within.before + next.glyph && put.after === within.after &&
+        put.caret.right <= (put.line?.right ?? 0) - 20,
+      JSON.stringify({ after: within.after.length, grew: put.before.length - within.before.length, caret: put.caret, line: put.line }));
+
+    // The page goes away with the window open: nothing of the message stays in it, and a draw
+    // after that does not open it again.
+    await phone.eval(`window.dispatchEvent(new PageTransitionEvent('pagehide'))`);
+    const gone = await look(phone);
+    await phone.eval("window.dispatchEvent(new Event('resize')); true");
+    await sleep(300);
+    const drawn = await look(phone);
+    ok("emoji tap: when the page is left, the window closes with the message, and stays closed when the app draws again",
+      put.open && put.before.length > 0 && gone.before === "" && gone.after === "" && gone.said === "" &&
+        !gone.open && !drawn.open && drawn.before === "" && drawn.said === "" && drawn.flashes.length === put.flashes.length,
+      JSON.stringify({ left: gone.before.length + gone.after.length + gone.said.length, open: [put.open, gone.open, drawn.open],
+        said: drawn.said.length, flashes: [put.flashes.length, drawn.flashes.length] }));
+    // Left for another page with the window open, and back with the browser's own button.
+    await openWindow(phone);
+    await phone.navigate("about:blank");
+    await phone.eval("history.back(); true").catch(() => {});
+    const back = await phone.waitText("Rooms", 30000);
+    const shut = await look(phone);
+    const anew = await openWindow(phone);
+    ok("emoji tap: back from another page the app is there with the window closed, and it opens again",
+      back && !shut.open && shut.before === "" && anew.open && anew.marked.length === 1 && anew.said === "",
+      JSON.stringify({ back, open: [shut.open, anew.open], marked: anew.marked.length }));
+  } finally {
+    await phone.close();
+  }
+
+  // Digits, # and * stay the text's, and an emoji comes from the font of the tiles.
+  const fonts = await openPhone("emoji-tap-fonts", 390, 844);
+  try {
+    await fonts.key("3", "Digit3", 51, 1);
+    await fonts.type("a1234567890#*");
+    const typed = await openWindow(fonts);
+    const text = await fontsOf(fonts, "#emoji-draft-before");
+    const wanted = await fonts.eval(`getComputedStyle(document.getElementById('emoji-draft') ?? document.body).fontVariantEmoji`);
+    const at = await tile(fonts, "Smileys", 1);
+    const onTile = await fontsOf(fonts, `#emoji-scroll [data-emoji-idx="${at.index}"]`);
+    await fonts.tap(at.x, at.y);
+    const tapped = await lookUntil(fonts, (now) => now.before !== typed.before);
+    const both = await fontsOf(fonts, "#emoji-draft-before");
+    const coloured = onTile.length === 1 && /emoji/i.test(onTile[0][0]);
+    await fonts.screenshot("emoji-tap-fonts.png");
+    ok("emoji tap: in the line digits, # and * are drawn by the text's font, and a smiley by the tiles' where that has colour",
+      typed.before === "a1234567890#*" && wanted === "unicode" && text.length === 1 && text[0][1] === 13 && !/emoji/i.test(text[0][0]) &&
+        tapped.before === typed.before + at.glyph && both.some(([name, count]) => name === text[0][0] && count >= 13) &&
+        (!coloured || both.some(([name, count]) => name === onTile[0][0] && count === 1)),
+      JSON.stringify({ wanted, text, tile: onTile, both }));
+  } finally {
+    await fonts.close();
+  }
+
+  // Text that runs from right to left: the line does, too, and holds on to its end.
+  const hebrew = await openPhone("emoji-tap-rtl", 390, 844);
+  try {
+    await hebrew.key("3", "Digit3", 51, 1);
+    await hebrew.type("שלום");
+    const short = await openWindow(hebrew);
+    await closeWindow(hebrew);
+    await hebrew.type(" נביא את הגבינה ואת היין ואתם תביאו את הלחם אל האגם");
+    const long = await openWindow(hebrew);
+    const at = await tile(hebrew, "Smileys", 1);
+    await hebrew.tap(at.x, at.y);
+    const tapped = await lookUntil(hebrew, (now) => now.before !== long.before);
+    await hebrew.screenshot("emoji-tap-rtl.png");
+    await closeWindow(hebrew);
+    // (Which of the two keys goes back in such a text is the browser's business.)
+    for (let i = 0; i < 9; i++) await hebrew.key("ArrowLeft", "ArrowLeft", 37);
+    let within = await openWindow(hebrew);
+    if (within.after === "") {
+      await closeWindow(hebrew);
+      for (let i = 0; i < 9; i++) await hebrew.key("ArrowRight", "ArrowRight", 39);
+      within = await openWindow(hebrew);
+    }
+    await hebrew.screenshot("emoji-tap-rtl-within.png");
+    // The end of what stands before the mark is at its left side, right at the mark.
+    const ends = (now) => now.dir === "rtl" && now.caret.left >= now.line.left && now.caret.right <= now.line.right &&
+      Math.abs(now.sides[0].left - now.caret.right) <= 2;
+    ok("emoji tap: a message in Hebrew starts at the right, and a long one is cut there, with its end and the mark in sight",
+      !!short.line && ends(short) && short.line.right - short.sides[0].right <= 14 && short.sides[0].width > 0 &&
+        ends(long) && long.sides[0].right > long.line.right && ends(tapped) && tapped.before === long.before + at.glyph &&
+        tapped.caret.left < tapped.line.left + 20,
+      JSON.stringify({ dir: long.dir, short: short.sides[0], long: long.sides[0], caret: tapped.caret, line: tapped.line }));
+    ok("emoji tap: with the mark within it, the two sides of the text do not overlap",
+      !!within.line && ends(within) && within.after !== "" && within.before + within.after === tapped.before && within.sides[1].width >= 40 &&
+        within.sides[1].right <= within.caret.left + 2 && within.sides[1].left >= within.line.left - 0.5,
+      JSON.stringify({ after: within.after.length, sides: within.sides, caret: within.caret, line: within.line }));
+    // The fade is at the start of the text; a browser that cannot be asked which side that is
+    // (:dir) gets none, not one over the mark.
+    const fades = await hebrew.eval(`(() => {
+      const found = [];
+      const look = (rules, asked) => { for (const rule of rules) {
+        if (rule.selectorText?.includes(".mr-ep-draft-side") && rule.style.maskImage) found.push(asked);
+        else if (rule.cssRules) look(rule.cssRules, asked || (rule instanceof CSSSupportsRule && rule.conditionText.includes(":dir(rtl)")));
+      } };
+      for (const sheet of document.styleSheets) look(sheet.cssRules, false);
+      return { found, now: getComputedStyle(document.querySelector(".mr-ep-draft-side")).maskImage };
+    })()`);
+    ok("emoji tap: the fade of the line is at the side the text starts from, and only where the browser can tell",
+      fades.found.length === 2 && fades.found.every((asked) => asked) && fades.now.includes("to left"), JSON.stringify(fades));
+  } finally {
+    await hebrew.close();
+  }
+
+  // Less movement asked for: the colour alone. And a reaction has no line.
+  const calm = await openPhone("emoji-tap-calm", 390, 844);
+  try {
+    await calm.cmd("Emulation.setEmulatedMedia", { features: [
+      { name: "prefers-color-scheme", value: "dark" }, { name: "prefers-reduced-motion", value: "reduce" },
+    ] });
+    await openWindow(calm);
+    const at = await tile(calm, "Smileys", 9);
+    await calm.tap(at.x, at.y);
+    const lit = await lookUntil(calm, (now) => now.flashes.length > 0);
+    await sleep(60);
+    const flashes = (await look(calm)).flashes;
+    ok("emoji tap: with less motion asked for, the emoji lights up and does not move",
+      lit.marked[0] === at.index && flashes.length === 1 && flashes[0].includes("lit"), flashes.join(","));
+    await closeWindow(calm);
+    await calm.key("2", "Digit2", 50, 1);
+    await calm.key("r", "KeyR", 82, 0, "r");
+    await lookUntil(calm, () => false, 200);
+    await calm.eval(`document.querySelector('#quick-react-pill [data-qr-more]')?.click()`);
+    const react = await lookUntil(calm, (now) => now.open);
+    ok("emoji tap: a reaction closes the window at the tap, so it has no line and nothing of the message",
+      react.open && react.line === null && react.before === "" && !react.hint.includes("Your message"),
+      JSON.stringify({ open: react.open, line: react.line, text: react.before.length }));
+  } finally {
+    await calm.close();
+  }
+
+  // Small and low screens, with and without the keyboard of the search field: the line takes
+  // no height from the emoji, and everything stays inside.
+  for (const [what, width, height, name] of [
+    ["375x667", 375, 667, "se"],
+    ["375x667 with the keyboard up", 375, 387, "se-keyboard"],
+    ["667x375", 667, 375, "667"],
+    ["667x375 with the keyboard up", 667, 190, "667-keyboard"],
+  ]) {
+    const page = await openPhone(`emoji-tap-${name}`, width, height);
+    try {
+      const opened = await openWindow(page);
+      await page.screenshot(`emoji-tap-${name}-dark-0.png`);
+      const at = await tile(page, "Smileys", 2);
+      if (at) await page.tap(at.x, at.y);
+      const tapped = await lookUntil(page, (now) => now.before !== "");
+      await page.screenshot(`emoji-tap-${name}-dark-1.png`);
+      const cut = await page.eval(`getComputedStyle(document.getElementById('emoji-search')).textOverflow`);
+      // The window for a reaction is the one without the line.
+      const without = await page.eval(`(() => { const o = document.getElementById('emoji-overlay'); o.classList.add('mr-ep-react');
+        const h = document.getElementById('emoji-scroll').clientHeight; o.classList.remove('mr-ep-react'); return h; })()`);
+      ok(`emoji tap: at ${what} the line costs the emoji no height, and a hint without room ends in dots`,
+        !!opened.line && tapped.gridHeight >= without && tapped.gridHeight === opened.gridHeight && opened.panel.top >= 0 &&
+          opened.line.right <= width && opened.line.width >= 100 && opened.search.width >= 100 && cut === "ellipsis" &&
+          tapped.before === at?.glyph && tapped.caret.right <= tapped.line.right,
+        JSON.stringify({ cut, grid: tapped.gridHeight, without, panel: opened.panel.top, line: opened.line, search: opened.search.width }));
+    } finally {
+      await page.close();
+    }
+  }
+  for (const [name, width, height] of [["390", 390, 844], ["667", 667, 375]]) {
+    const page = await openPhone(`emoji-tap-${name}-light`, width, height, "light");
+    try {
+      await openWindow(page);
+      await page.screenshot(`emoji-tap-${name}-light-0.png`);
+      for (const n of [1, 9, 4]) {
+        const at = await tile(page, "Smileys", n);
+        if (at) await page.tap(at.x, at.y);
+      }
+      await lookUntil(page, (now) => now.said !== "");
+      await sleep(250);
+      await page.screenshot(`emoji-tap-${name}-light-1.png`);
+    } finally {
+      await page.close();
+    }
+  }
+
+  // At a computer the message box is in sight beside the window: no line, and the footer names
+  // the emoji as before. Shift keeps the window open, and the outline goes to the click.
+  const desk = await Page.open("emoji-tap-desk", demoUrl, 1280, 800);
+  try {
+    await desk.waitText("Rooms");
+    const opened = await openWindow(desk);
+    const at = await tile(desk, null, 11);
+    for (const type of ["mousePressed", "mouseReleased"]) {
+      await desk.cmd("Input.dispatchMouseEvent", {
+        type, x: at.x, y: at.y, button: "left", buttons: type === "mousePressed" ? 1 : 0, clickCount: 1, modifiers: 8,
+      });
+    }
+    const picked = await lookUntil(desk, (now) => now.marked[0] === at.index);
+    await sleep(100);
+    const inBox = await boxText(desk);
+    await desk.screenshot("emoji-tap-desk-1.png");
+    ok("emoji tap: Shift+click at a computer moves the outline to the emoji, the footer names it, and the box shows it",
+      !opened.sheet && picked.open && picked.marked.length === 1 && picked.marked[0] === at.index &&
+        picked.footer?.includes(at.name) && picked.line === null && picked.before === "" && inBox.startsWith(at.glyph),
+      JSON.stringify({ tapped: at.index, marked: picked.marked, line: picked.line, box: inBox.startsWith(at.glyph) }));
+  } finally {
+    await desk.close();
   }
 }
 
@@ -17536,6 +17929,8 @@ if (sessionUrl && part("video")) {
       paused: player ? player.paused : true,
       ended: player ? player.ended : false,
       t: player ? player.currentTime : -1,
+      loop: !!player && player.loop,
+      muted: !!player && player.muted,
       message: msg && !msg.hidden ? (msg.textContent || "") : "",
       downloadVisible: !!dl && !dl.hidden,
       title: ms && ms.metadata ? ms.metadata.title : null,
@@ -17694,6 +18089,7 @@ if (sessionUrl && part("video")) {
     secrets.push(
       "Video Play Room",
       "demo-clip.webm",
+      "bridge-gif.webm",
       "clip.mov",
       "broken.webm",
       "no-track.bin",
@@ -17756,6 +18152,11 @@ if (sessionUrl && part("video")) {
       ? await uploadEncryptedVideo("vid-good", "demo-clip.webm", webmBytes, {
         mimetype: "video/webm", size: webmBytes.length, w: 320, h: 240,
       }) : { ok: false };
+    // As a bridge sends a GIF: a video with its mark.
+    const sentGif = roomId && webmBytes.length > 256
+      ? await uploadEncryptedVideo("vid-gif", "bridge-gif.webm", webmBytes, {
+        mimetype: "video/webm", size: webmBytes.length, w: 320, h: 240, "fi.mau.gif": true,
+      }) : { ok: false };
     const sentMov = !movBytes ? { ok: true }
       : (roomId ? await uploadEncryptedVideo("vid-mov", "clip.mov", movBytes, {
         mimetype: "video/quicktime", size: movBytes.length, w: 320, h: 240,
@@ -17783,7 +18184,7 @@ if (sessionUrl && part("video")) {
       mimetype: "video/webm", size: 300_000_000,
     }) : { ok: false };
     ok("video: encrypted video fixtures posted to test room",
-      !!(sentGood.ok && sentMov.ok && sentBad.ok && sentAudioOnly.ok && sentAvi.ok && sentSlow.ok && sentPhoneBig.ok && sentGiant.ok),
+      !!(sentGood.ok && sentGif.ok && sentMov.ok && sentBad.ok && sentAudioOnly.ok && sentAvi.ok && sentSlow.ok && sentPhoneBig.ok && sentGiant.ok),
       `webm=${webmBytes.length} B mov=${movBytes ? movBytes.length : "none"}`);
 
     const loginAndOpen = async (page) => {
@@ -18219,6 +18620,16 @@ if (sessionUrl && part("video")) {
     await deskPage.key("Escape", "Escape", 27);
     await waitVid(deskPage, (s) => !s.overlayVisible && !s.hasSrc, 5000);
 
+    // A bridge's GIF plays over and over in silence (from the gallery too, below).
+    const gifPlays = (s) => s.overlayVisible && !s.failed && !s.playerHidden && s.videoWidth === 320 && s.t > 0;
+    await selectMsg(deskPage, "bridge-gif.webm");
+    const chatGif = await waitVid(deskPage, gifPlays, 15000);
+    ok("video: a bridge's GIF (fi.mau.gif) loops in silence, played from the chat",
+      !!chatGif && gifPlays(chatGif) && chatGif.loop && chatGif.muted,
+      JSON.stringify({ vis: chatGif?.overlayVisible, loop: chatGif?.loop, muted: chatGif?.muted, t: chatGif?.t }));
+    await deskPage.key("Escape", "Escape", 27);
+    await waitVid(deskPage, (s) => !s.overlayVisible && !s.hasSrc, 5000);
+
     // 1.5 (polish-15): Play on a video of the gallery ("Media and files") plays it in the
     // same player over the chat; Esc comes back to the gallery's viewer on that entry, and
     // Esc again to its list. demo-clip.webm went first: it is the list's last entry.
@@ -18283,6 +18694,48 @@ if (sessionUrl && part("video")) {
         closed: galleryClosed && { vis: galleryClosed.overlayVisible, src: galleryClosed.hasSrc },
         viewerAgain: !!backInViewer, list: !!backInList,
       }));
+
+    // The walk's entries, which took the place of the chat's, say the same of a video: the
+    // GIF above that one loops in silence, and that one did not; a kind the browser cannot
+    // play is refused before anything is fetched.
+    await deskPage.key("ArrowUp", "ArrowUp", 38);
+    await sleep(80);
+    await deskPage.key("Enter", "Enter", 13);
+    const gifViewer = !!await deskPage.waitText("· bridge-gif.webm", 8000);
+    await deskPage.key("Enter", "Enter", 13);
+    const galleryGif = await waitVid(deskPage, gifPlays, 15000);
+    await deskPage.key("Escape", "Escape", 27);
+    await waitVid(deskPage, (s) => !s.overlayVisible && !s.hasSrc, 5000);
+    const gifViewerAgain = !!await deskPage.waitText("· bridge-gif.webm", 5000);
+    ok("video: a bridge's GIF loops in silence, played from the gallery (an ordinary video does not)",
+      gifViewer && !!galleryGif && gifPlays(galleryGif) && galleryGif.loop && galleryGif.muted &&
+        !!galleryPlaying && !galleryPlaying.loop && !galleryPlaying.muted && gifViewerAgain,
+      JSON.stringify({
+        viewer: gifViewer, again: gifViewerAgain,
+        gif: galleryGif && { vis: galleryGif.overlayVisible, loop: galleryGif.loop, muted: galleryGif.muted, t: galleryGif.t },
+        ordinary: galleryPlaying && { loop: galleryPlaying.loop, muted: galleryPlaying.muted },
+      }));
+    // Newer ones, one by one, up to the video that says it is an AVI.
+    let aviViewer = false;
+    for (let i = 0; i < 6 && !aviViewer; i++) {
+      await deskPage.key("ArrowRight", "ArrowRight", 39);
+      await sleep(150);
+      aviViewer = (await deskPage.text()).includes("· legacy.avi");
+    }
+    const beforeGalleryAvi = await vidState(deskPage);
+    await deskPage.key("Enter", "Enter", 13);
+    const galleryAvi = await waitVid(deskPage, (s) => s.overlayVisible && s.failed, 8000);
+    ok("video: a video labelled AVI is refused before fetch from the gallery too, in the chat's words",
+      aviViewer && !!galleryAvi && galleryAvi.failed && galleryAvi.downloadVisible &&
+        galleryAvi.message === aviState?.message &&
+        galleryAvi.mediaFetches === beforeGalleryAvi.mediaFetches &&
+        galleryAvi.videoUrlsCreated === beforeGalleryAvi.videoUrlsCreated,
+      `viewer=${aviViewer} msg=${galleryAvi?.message} fetches=${galleryAvi?.mediaFetches}/${beforeGalleryAvi.mediaFetches} blobs=${galleryAvi?.videoUrlsCreated}/${beforeGalleryAvi.videoUrlsCreated}`);
+    await deskPage.key("Escape", "Escape", 27);
+    await waitVid(deskPage, (s) => !s.overlayVisible, 5000);
+    await deskPage.waitText("· legacy.avi", 5000);
+    await deskPage.key("Escape", "Escape", 27);
+    await deskPage.waitText("Enter open · s save · Esc close", 5000);
     await deskPage.key("Escape", "Escape", 27);
     await deskPage.waitGone("Media and files —", 5000);
 
@@ -18679,7 +19132,57 @@ if (sessionUrl && part("emoji-web")) {
         h: r ? r.height : 0,
       };
     })()`);
+    // Tapped there, a custom emoji stands in the line as it does in the message box.
+    const customTile = await emotePage.eval(`(() => {
+      const cell = document.querySelectorAll('#emoji-scroll .mr-ep-cell-custom')[1];
+      const r = cell?.getBoundingClientRect();
+      return r ? { x: r.left + r.width / 2, y: r.top + r.height / 2, name: cell.getAttribute('aria-label') } : null;
+    })()`);
+    if (customTile) await emotePage.tap(customTile.x, customTile.y);
+    const customShown = !!customTile && await pollEval(() => emotePage.eval(`(() => {
+      const marked = [...document.querySelectorAll('#emoji-scroll .mr-ep-cell.selected')];
+      return marked.length === 1 && marked[0].getAttribute('aria-label') === ${JSON.stringify(customTile.name)}
+        && document.getElementById('emoji-draft-before').textContent.trimEnd().endsWith(':' + ${JSON.stringify(customTile.name)} + ':');
+    })()`), 5000);
     await emotePage.key("Escape", "Escape", 27);
+    const customInBox = !!customTile && await emotePage.waitText(`:${customTile.name}:`, 5000);
+    ok("emoji-web: a tapped custom emoji has the outline and stands in the line and in the message box by its name",
+      customShown && customInBox, JSON.stringify({ tile: !!customTile, customShown, customInBox }));
+    // The login ends elsewhere while the window is open on a written message (at the end, below).
+    const endWithWindow = async () => {
+      const ENDED = "emoji-web: a login that ends with the window open leaves nothing of the message in it";
+      // Only until this check has been said: the page is closed before that.
+      const allowed = (path) => expectedFailures.push({ ...path,
+        after: "emoji-web: equal-index search switch loads new custom emoji pictures without scrolling" });
+      const line = () => emotePage.eval(`({ open: !document.getElementById('emoji-overlay').hidden,
+        text: ['emoji-draft', 'emoji-said', 'emoji-footer', 'emoji-scroll'].map((id) => document.getElementById(id).textContent.length),
+        draft: document.getElementById('emoji-draft-before').textContent.length })`);
+      // The message box shows the text behind the open window, too, and the window keeps the
+      // keys until it is gone.
+      await pollEval(async () => !(await line()).open, 5000);
+      await emotePage.key("e", "KeyE", 69, 1);
+      let spot = null;
+      await pollEval(async () => (spot = await emotePage.eval(`(() => {
+        const r = document.querySelector('#emoji-overlay:not([hidden]) .mr-ep-cell')?.getBoundingClientRect();
+        return r ? { x: r.left + r.width / 2, y: r.top + r.height / 2 } : null;
+      })()`)) !== null, 5000);
+      if (spot) await emotePage.tap(spot.x, spot.y);
+      await pollEval(() => emotePage.eval(`document.getElementById('emoji-said').textContent !== ''`), 5000);
+      const written = await line();
+      const kept = await emotePage.eval("JSON.parse(localStorage.getItem('mr.session'))?.tokens?.access ?? ''");
+      if (kept) secret(kept);
+      // (Whatever the app asks for just then is refused, with the sync.)
+      allowed({ under: "/_matrix/client/", status: 401 });
+      const out = kept ? await cs("POST", "/_matrix/client/v3/logout", kept, {}) : { ok: false };
+      const asked = await emotePage.waitFor((t) => t.includes("Log in to Matrix") || t.includes("Re-authenticate session"), "the login's end", 60000);
+      if ((await emotePage.text()).includes("Re-authenticate session")) {
+        allowed({ path: "/_matrix/client/v3/refresh", status: 403 });
+      }
+      const left = await line();
+      await emotePage.close();
+      ok(ENDED, written.open && written.draft > 0 && out.ok && asked && !left.open && left.text.every((length) => length === 0),
+        JSON.stringify({ written, out: out.ok, asked, left }));
+    };
 
     ok("emoji-web: custom emoji renders as square blob: <img> in timeline and #emoji-overlay",
       !!timelineEmote && !!pickerEmote,
@@ -18693,6 +19196,7 @@ if (sessionUrl && part("emoji-web")) {
     ok("emoji-web: equal-index search switch loads new custom emoji pictures without scrolling",
       !!alphaLoaded && !!betaLoaded && distinctSrcs && betaScrollCount === 0,
       JSON.stringify({ alphaLoaded, betaLoaded, distinctSrcs, betaScrollCount, alphaLabels: alphaState.labels, betaLabels: betaState.labels }));
+    await endWithWindow();
   } finally {
     await emotePage.close().catch(() => {});
     if (bobToken) {
@@ -21290,6 +21794,98 @@ if (sessionUrl && part("olm-unwedge")) {
 
 // --- H10: Local crash note (#overlay pure-JS scaffold + next-start surfacing + Doctor) ---
 
+// Where a word still stands in a page: in its text (also cut into the grid's cells), in any
+// attribute (labels, titles, alternatives) or in a field. Each place by the elements around it.
+const placesOf = (page, word) => page.eval(`(() => {
+  const word = ${JSON.stringify(word)};
+  const place = (el) => {
+    const path = [];
+    for (let at = el; at && path.length < 3; at = at.parentElement) path.unshift(at.id ? "#" + at.id : at.localName);
+    return path.join(" ");
+  };
+  return [...document.querySelectorAll("*")].filter((el) =>
+    [...el.attributes].some((attr) => attr.value.includes(word)) ||
+    (typeof el.value === "string" && el.value.includes(word)) ||
+    (el.textContent.includes(word) && ![...el.children].some((child) => child.textContent.includes(word)))).map(place);
+})()`);
+// A crash with the emoji window open on a phone, over a message, with something searched for:
+// nothing of the app is left on the page, only the crash window and the bar above it. `crash` is
+// the text of an expression that lets the page crash.
+async function crashWithEmojiWindow(name, crash) {
+  const [written, sought] = ["zwetschgenkompott", "quittengelee"];
+  const page = await Page.open(name, null, 390, 844);
+  try {
+    await page.cmd("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+    await page.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
+    await page.navigate(demoUrl);
+    await page.waitText("Rooms", 30000);
+    await send("Browser.grantPermissions", {
+      permissions: ["clipboardReadWrite", "clipboardSanitizedWrite"],
+      origin: new URL(pageUrl).origin,
+      browserContextId: page.browserContextId,
+    });
+    await page.key("3", "Digit3", 51, 1);
+    await page.type(written);
+    await page.waitText(written, 5000);
+    await page.key("e", "KeyE", 69, 1);
+    const until = async (expression) => {
+      let is = false;
+      for (let i = 0; i < 100 && !is; i++) {
+        is = await page.eval(expression);
+        if (!is) await sleep(50);
+      }
+      return is;
+    };
+    const middle = (selector) => page.eval(`(() => {
+      const r = document.querySelector(${JSON.stringify(selector)})?.getBoundingClientRect() ?? new DOMRect();
+      return [r.left + r.width / 2, r.top + r.height / 2]; })()`);
+    await until("!document.getElementById('emoji-overlay').hidden && !!document.querySelector('#emoji-scroll .mr-ep-cell')");
+    await page.tap(...(await middle("#emoji-scroll .mr-ep-cell")));
+    await until("document.getElementById('emoji-said').textContent !== ''");
+    const said = await page.eval("document.getElementById('emoji-said').textContent");
+    await page.tap(...(await middle("#emoji-search")));
+    await page.type(sought);
+    await until(`document.getElementById('emoji-search').value === ${JSON.stringify(sought)}`);
+    await sleep(200);
+    const words = [written, sought, ...(said ? [said] : [])];
+    const before = {};
+    for (const word of words) before[word] = await placesOf(page, word);
+    await page.screenshot(`${name}-before.png`);
+    const crashed = await page.eval(crash);
+    // What still lives of the app draws once more.
+    await page.eval("window.dispatchEvent(new Event('resize')); true");
+    await sleep(400);
+    const left = [];
+    for (const word of words) left.push(...(await placesOf(page, word)));
+    const after = await page.eval(`(() => ({
+      body: [...document.body.children].map((el) => el.id || el.localName),
+      shown: !document.getElementById('overlay').hidden,
+      modal: document.querySelectorAll('[aria-modal]').length,
+      focus: document.activeElement?.id ?? '',
+      draft: !document.getElementById('overlay-draft').hidden,
+    }))()`);
+    await page.screenshot(`${name}-after.png`);
+    let copied = null;
+    if (after.draft) {
+      await page.tap(...(await middle("#overlay-draft")));
+      await until("document.getElementById('overlay-draft').textContent === 'Copied'");
+      copied = await page.eval("navigator.clipboard.readText()");
+    }
+    const here = (word, id) => before[word].some((place) => place.includes(id));
+    return {
+      ok: here(written, "#emoji-draft-before") && here(written, "term") && here(sought, "#emoji-search") &&
+        !!said && here(said, "#emoji-said") &&
+        crashed && after.shown && left.length === 0 && JSON.stringify(after.body) === '["bar","overlay"]' &&
+        after.modal === 0 && after.focus === "overlay-copy",
+      // What "Copy unsent draft" gave, where it is offered.
+      draftCopied: copied !== null && copied.startsWith(written),
+      told: JSON.stringify({ before: Object.values(before), crashed, left, ...after, copied: copied !== null }),
+    };
+  } finally {
+    await page.close().catch(() => {});
+  }
+}
+
 if (part("crash-note")) {
   const sampleNote = [
     "matrix-rat crash note",
@@ -21442,7 +22038,7 @@ if (part("crash-note")) {
     ok("crash-note: non-demo startup surfaces status pill without hijacking the Login modal",
       loginShown && pillOnLogin);
 
-    // 4b. Failed Wasm load hides #splash and shows unobstructed #bar + #overlay.
+    // 4b. Failed Wasm load takes #splash away and shows unobstructed #bar + #overlay.
     const noWasmPage = await Page.open("crash-note-no-wasm", null, 1280, 800);
     const wasmBlocked = [];
     const onWasmPaused = (params) => {
@@ -21478,21 +22074,20 @@ if (part("crash-note")) {
         return false;
       })();
       const noWasmState = await noWasmPage.eval(`(() => {
-        const splash = document.getElementById('splash');
         const bar = document.getElementById('bar');
         const br = bar ? bar.getBoundingClientRect() : null;
         const hit = br && br.width > 0 && br.height > 0
           ? document.elementFromPoint(br.left + br.width / 2, br.top + br.height / 2)
           : null;
         return {
-          splashHidden: !!splash && splash.hidden === true,
+          splashGone: !document.getElementById('splash'),
           barHidden: !bar || bar.hidden === true,
           barUnobstructed: !!hit && !!bar && (hit === bar || bar.contains(hit)),
           hitId: hit?.id ?? hit?.tagName ?? '',
         };
       })()`);
-      ok("crash-note: failed Wasm load hides #splash and leaves #bar visible and unobstructed",
-        wasmBlocked.length > 0 && overlayShown && noWasmState.splashHidden &&
+      ok("crash-note: failed Wasm load takes #splash away and leaves #bar visible and unobstructed",
+        wasmBlocked.length > 0 && overlayShown && noWasmState.splashGone &&
         !noWasmState.barHidden && noWasmState.barUnobstructed,
         JSON.stringify({ wasmBlocked: wasmBlocked.length, overlayShown, ...noWasmState }));
       // Its Reload is a plain link that needs no module, and leaves no mark: nobody took a
@@ -21512,6 +22107,16 @@ if (part("crash-note")) {
     }
   } finally {
     await page.close().catch(() => {});
+  }
+
+  // 4c. The module is gone (what the page asks of it throws) while the emoji window is open.
+  {
+    const it = await crashWithEmojiWindow("crash-note-emoji", `(() => {
+      window.__mrCrashOverlay.registerStop(() => { throw new WebAssembly.RuntimeError("unreachable"); });
+      window.dispatchEvent(new ErrorEvent("error", { error: new WebAssembly.RuntimeError("unreachable") }));
+      return true;
+    })()`);
+    ok("crash-note: a trap with the emoji window open leaves nothing on the page but the crash window, which has the focus", it.ok, it.told);
   }
 
   // 5. Logged-in session: click View pill -> Modal::CrashNote (Copy + Esc) -> Doctor read-only ->
@@ -21740,6 +22345,7 @@ if (only?.has("crash-note-panic")) {
         const sec = document.getElementById('field-secret');
         if (fld) fld.hidden = false;
         if (sec) { sec.hidden = false; sec.value = 'CANARY_FIELD_SECRET_PANIC'; sec.focus(); }
+        window.__secretField = sec;
       })()`);
       const trapped = await page.eval(`(() => {
         try {
@@ -21779,8 +22385,8 @@ if (only?.has("crash-note-panic")) {
           hintShown: !document.getElementById('overlay-hint').hidden,
           actionsShown: !document.getElementById('overlay-actions').hidden,
           resetShown: !document.getElementById('overlay-reset-cache').hidden,
-          fieldHidden: !!document.getElementById('field')?.hidden,
-          secretVal: document.getElementById('field-secret')?.value ?? 'x',
+          fieldGone: !document.getElementById('field'),
+          secretVal: window.__secretField?.value ?? 'x',
           noteText: document.getElementById('overlay-note').textContent || '',
           hintText: document.getElementById('overlay-hint').textContent || '',
           stored: localStorage.getItem('mr.crash_note'),
@@ -21818,14 +22424,14 @@ if (only?.has("crash-note-panic")) {
         !afterPanic.noteText.includes("/home/alice") &&
         !afterPanic.noteText.includes("CANARY_FIELD_SECRET_PANIC");
 
-      ok("crash-note-panic: real Rust panic saves note, wipes #field-secret, hides #field, keeps first note byte-for-byte & 1 log line, Copy/Clear work with dead Wasm",
+      ok("crash-note-panic: real Rust panic saves note, wipes #field-secret, takes #field away, keeps first note byte-for-byte & 1 log line, Copy/Clear work with dead Wasm",
         trapped.trapped && trapped.name === "RuntimeError" &&
         trapped2.trapped && trapped2.name === "RuntimeError" &&
         firstStored === afterPanic.stored && firstStored === afterPanic.noteText &&
         afterPanic.overlayShown && afterPanic.overlayRole === "alert" &&
         afterPanic.recordedAttr === "1" && afterPanic.noteShown && afterPanic.hintShown &&
         afterPanic.actionsShown && !afterPanic.resetShown &&
-        afterPanic.fieldHidden && afterPanic.secretVal === "" &&
+        afterPanic.fieldGone && afterPanic.secretVal === "" &&
         /^[0-9]+$/.test(afterPanic.crashLoop) &&
         afterPanic.noteText.startsWith("matrix-rat crash note\n") &&
         afterPanic.noteText.includes("part: web-shell\n") &&
@@ -21837,7 +22443,7 @@ if (only?.has("crash-note-panic")) {
         afterClear.stored === null && afterClear.noteHidden && afterClear.hintHidden &&
         afterClear.actionsHidden && afterClear.resetHidden && afterClear.activeId === "overlay-link" &&
         sanitizedLogs.length === 1,
-        `trapped=${trapped.name}/${trapped2.name}, sameNote=${firstStored === afterPanic.stored}, resetShown=${afterPanic.resetShown}, fieldHidden=${afterPanic.fieldHidden}, secretEmpty=${afterPanic.secretVal === ""}, loop=${afterPanic.crashLoop}, logs=${sanitizedLogs.length}`);
+        `trapped=${trapped.name}/${trapped2.name}, sameNote=${firstStored === afterPanic.stored}, resetShown=${afterPanic.resetShown}, fieldGone=${afterPanic.fieldGone}, secretEmpty=${afterPanic.secretVal === ""}, loop=${afterPanic.crashLoop}, logs=${sanitizedLogs.length}`);
     }
   } finally {
     await page.close().catch(() => {});
@@ -21862,18 +22468,13 @@ if (only?.has("crash-note-panic")) {
     })()`);
     await sleep(1100);
     const afterRust = await jsFirstPage.eval(`(() => {
-      const fld = document.getElementById('field');
-      let sec = document.getElementById('field-secret');
-      if (fld) fld.hidden = false;
-      // Normal stop inside recordTrap detaches #field-secret; mount one solely to exercise
-      // the Rust panic hook's own wipe path on a still-mounted secret input.
-      if (!sec && fld) {
-        sec = document.createElement('input');
-        sec.id = 'field-secret';
-        sec.type = 'password';
-        fld.appendChild(sec);
-      }
-      if (sec) { sec.hidden = false; sec.value = 'CANARY_JS_THEN_RUST_SECRET'; }
+      // recordTrap took the app's fields away; one is put back for the panic hook to find.
+      const goneBefore = !document.getElementById('field') && !document.getElementById('field-secret');
+      const sec = document.createElement('input');
+      sec.id = 'field-secret';
+      sec.type = 'password';
+      sec.value = 'CANARY_JS_THEN_RUST_SECRET';
+      document.body.appendChild(sec);
       let trapped = false;
       try {
         window.wasmBindings.test_crash_hook_panic();
@@ -21884,19 +22485,29 @@ if (only?.has("crash-note-panic")) {
         trapped,
         stored: localStorage.getItem('mr.crash_note') || '',
         noteText: document.getElementById('overlay-note')?.textContent || '',
-        fieldHidden: !!document.getElementById('field')?.hidden,
-        secretVal: document.getElementById('field-secret')?.value ?? 'x',
+        fieldGone: goneBefore && !sec.isConnected,
+        secretVal: sec.value,
       };
     })()`);
     const logsAfter = consoleLines.filter((l) => /stopped by a panic/.test(l)).length;
     ok("crash-note-panic: Browser N4 JS-then-Rust preserves first JS-trap note byte-for-byte while still wiping #field-secret",
       afterRust.trapped && jsNote.includes("where: js-error\n") &&
       afterRust.stored === jsNote && afterRust.noteText === jsNote &&
-      afterRust.fieldHidden && afterRust.secretVal === "" &&
+      afterRust.fieldGone && afterRust.secretVal === "" &&
       logsAfter === logsBefore,
-      `trapped=${afterRust.trapped}, preserved=${afterRust.stored === jsNote}, wiped=${afterRust.secretVal === ""}, panicLogsDelta=${logsAfter - logsBefore}`);
+      `trapped=${afterRust.trapped}, preserved=${afterRust.stored === jsNote}, gone=${afterRust.fieldGone}, wiped=${afterRust.secretVal === ""}, panicLogsDelta=${logsAfter - logsBefore}`);
   } finally {
     await jsFirstPage.close().catch(() => {});
+  }
+
+  // 2b. A panic with the emoji window open. (The module's last act offers the unsent draft.)
+  {
+    const it = await crashWithEmojiWindow("crash-note-panic-emoji", `(() => {
+      try { window.wasmBindings.test_crash_hook_panic(); } catch (_) { return true; }
+      return false;
+    })()`);
+    ok("crash-note-panic: a panic with the emoji window open leaves nothing on the page but the crash window, which has the focus and still copies the draft",
+      it.ok && it.draftCopied, it.told);
   }
 
   // 3. Real Wasm panic when localStorage.setItem throws (quota / private mode, Finding #18):
@@ -22441,11 +23052,11 @@ if (part("browser-crash-safety")) {
           overlayShown: !document.getElementById('overlay')?.hidden,
           noteText: document.getElementById('overlay-note')?.textContent || '',
           stored: localStorage.getItem('mr.crash_note') || '',
-          fieldHidden: !!document.getElementById('field')?.hidden,
+          fieldGone: !document.getElementById('field'),
           hadSecretBefore,
           secretVal: sec?.value ?? 'x',
           secretDetached: !document.getElementById('field-secret') && sec?.isConnected === false,
-          videoHidden: !!document.getElementById('video-overlay')?.hidden,
+          videoGone: !document.getElementById('video-overlay'),
           resetHiddenNoSession: !!document.getElementById('overlay-reset-cache')?.hidden,
           crashLoop: sessionStorage.getItem('mr.crash_loop') || '',
         };
@@ -22466,11 +23077,11 @@ if (part("browser-crash-safety")) {
         trapRes.audioDetached && trapRes.audioPlayingBefore && trapRes.audioPausedAfter &&
         trapRes.overlayShown && trapRes.noteText.includes("where: wasm-oom-or-trap\n") &&
         trapRes.stored === trapRes.noteText && noCanary &&
-        trapRes.fieldHidden && trapRes.hadSecretBefore && trapRes.secretVal === "" &&
-        trapRes.secretDetached && trapRes.videoHidden &&
+        trapRes.fieldGone && trapRes.hadSecretBefore && trapRes.secretVal === "" &&
+        trapRes.secretDetached && trapRes.videoGone &&
         trapRes.resetHiddenNoSession && /^[0-9]+$/.test(trapRes.crashLoop) &&
         tabBStarted && tabBElapsed < 15000,
-        `before=${JSON.stringify(beforeLocks)}, after=${JSON.stringify(afterLocks)}, detached=${trapRes.audioDetached}, audio=${trapRes.audioPlayingBefore}->${trapRes.audioPausedAfter}, overlay=${trapRes.overlayShown}, storedMatch=${trapRes.stored === trapRes.noteText}, noCanary=${noCanary}, fieldHidden=${trapRes.fieldHidden}, sec=${trapRes.hadSecretBefore}/${JSON.stringify(trapRes.secretVal)}/detached=${trapRes.secretDetached}, videoHidden=${trapRes.videoHidden}, resetHidden=${trapRes.resetHiddenNoSession}, loop=${JSON.stringify(trapRes.crashLoop)}, tabB=${tabBStarted} (${tabBElapsed}ms)`);
+        `before=${JSON.stringify(beforeLocks)}, after=${JSON.stringify(afterLocks)}, detached=${trapRes.audioDetached}, audio=${trapRes.audioPlayingBefore}->${trapRes.audioPausedAfter}, overlay=${trapRes.overlayShown}, storedMatch=${trapRes.stored === trapRes.noteText}, noCanary=${noCanary}, fieldGone=${trapRes.fieldGone}, sec=${trapRes.hadSecretBefore}/${JSON.stringify(trapRes.secretVal)}/detached=${trapRes.secretDetached}, videoGone=${trapRes.videoGone}, resetHidden=${trapRes.resetHiddenNoSession}, loop=${JSON.stringify(trapRes.crashLoop)}, tabB=${tabBStarted} (${tabBElapsed}ms)`);
     } finally {
       if (tabB) await tabB.close().catch(() => {});
       await tabA.close().catch(() => {});
@@ -22628,7 +23239,7 @@ if (part("browser-crash-safety")) {
           overlayShown: !document.getElementById('overlay')?.hidden,
           stored: localStorage.getItem('mr.crash_note') || '',
           secretVal: sec?.value ?? 'x',
-          fieldHidden: !!fld?.hidden,
+          fieldGone: !!fld && !fld.isConnected,
           barShown,
           activated: window.__swActivated || 0,
           deadWasmClickCalled,
@@ -22637,7 +23248,7 @@ if (part("browser-crash-safety")) {
       ok("browser-crash-safety: unhandledrejection records stack-overflow without leaks and #bar-reload activates waiting SW in pure JS without dead Wasm",
         swCheck.overlayShown && swCheck.stored.includes("where: stack-overflow\n") &&
         !swCheck.stored.includes("CANARY_H4") && !swCheck.stored.includes("evil.invalid") &&
-        swCheck.secretVal === "" && swCheck.fieldHidden &&
+        swCheck.secretVal === "" && swCheck.fieldGone &&
         swCheck.barShown && swCheck.activated === 1 && !swCheck.deadWasmClickCalled,
         JSON.stringify(swCheck));
     } finally {
@@ -23553,7 +24164,8 @@ if (part("browser-crash-safety")) {
 // Tokens refreshed while the page was frozen are in the record once it runs again; the
 // notifications go with the login (and only with it); a tab that stopped shows nothing of
 // the chat any more, and lets go of all it held when the login ends in the other tab (a
-// logout, or the server's end of it), and only then.
+// logout, or the server's end of it), and only then. A page whose own session ends goes on
+// as it is, and holds nothing of the chat behind its login screen.
 if (sessionUrl && part("session-end")) {
   const homeserver = new URL(sessionUrl).origin;
   const inOldDocument = "window.__endOld === 1";
@@ -23790,7 +24402,7 @@ if (sessionUrl && part("session-end")) {
     const running = (await tabB.waitFor((t) => isSyncedScreen(t), "the session in the other tab", 60000)) &&
       (await afterStart(tabB, "bob"));
     const stopped = await tabA.waitOverlay((o) => o.shown && o.text.includes("this page stopped"), "the first tab's stop");
-    const left = `(() => ({ term: document.getElementById('term').textContent.length,
+    const left = `(() => ({ term: document.getElementById('term')?.textContent.length ?? 0,
       marker: document.body.textContent.includes(${JSON.stringify(marker)}),
       draft: !document.getElementById('overlay-draft').hidden }))()`;
     const afterStop = await tabA.eval(left);
@@ -23902,6 +24514,33 @@ if (sessionUrl && part("session-end")) {
     await tabC.type(draft);
     const typedAgain = await tabC.waitText(draft, 5000);
     await tabC.eval("window.__endOld = 1");
+    // What this page makes of pictures and lets go of again, for 9g.
+    await tabB.cmd("Page.addScriptToEvaluateOnNewDocument", {
+      source: `(() => {
+        const held = window.__endHeld = { bitmaps: new Set(), urls: new Set() };
+        const make = window.createImageBitmap;
+        window.createImageBitmap = async function () {
+          const bitmap = await make.apply(this, arguments);
+          held.bitmaps.add(bitmap);
+          return bitmap;
+        };
+        const close = ImageBitmap.prototype.close;
+        ImageBitmap.prototype.close = function () {
+          held.bitmaps.delete(this);
+          return close.apply(this, arguments);
+        };
+        const [create, revoke] = [URL.createObjectURL, URL.revokeObjectURL];
+        URL.createObjectURL = function () {
+          const url = create.apply(this, arguments);
+          held.urls.add(url);
+          return url;
+        };
+        URL.revokeObjectURL = function (url) {
+          held.urls.delete(url);
+          return revoke.apply(this, arguments);
+        };
+      })()`,
+    });
     await tabB.navigate(sessionUrl);
     const choiceB = await tabB.waitOverlay((o) => o.shown && o.button === "Use here", "Use here");
     await tabB.cmd("Page.bringToFront");
@@ -23922,11 +24561,72 @@ if (sessionUrl && part("session-end")) {
     //     tell that from a login that only has to be confirmed, and asks for the password of
     //     the same device. That login may live, so the stopped tab stays as it is, with its
     //     draft; logged out there, it is over for both.
+    //     That tab goes on in the same page. It has a picture, a draft and the emoji picker
+    //     open as its session ends, and the picture was just saved: the page alone keeps the
+    //     address of a download, for a minute.
+    const holds = () => tabB.eval(`(() => {
+      const hidden = (id) => document.getElementById(id).hidden;
+      return {
+        text: document.body.textContent.includes(${JSON.stringify(marker)}),
+        draft: document.body.textContent.includes(${JSON.stringify(draft)}) ||
+          [...document.querySelectorAll("input, textarea")].some((el) => el.value.includes(${JSON.stringify(draft)})),
+        layers: document.getElementById("avatars").children.length,
+        picker: document.getElementById("emoji-scroll").children.length,
+        open: ["emoji-overlay", "quick-react-pill", "backdrop", "video-overlay"].filter((id) => !hidden(id)),
+        bitmaps: window.__endHeld.bitmaps.size,
+        urls: window.__endHeld.urls.size,
+      };
+    })()`);
+    const picture = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAATklEQVR42u3PMQ0AAAgDsEmb/wtJSOAmaVIDzbSvRUBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEDgsuHaATwYqCyFAAAAAElFTkSuQmCC", "base64");
+    const uploaded = await fetch(`${homeserver}/_matrix/media/v3/upload?filename=end.png`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${laterToken}`, "Content-Type": "image/png" },
+      body: picture,
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!uploaded.ok) throw new Error(`session-end: the server took no picture (${uploaded.status})`);
+    await api("PUT", `rooms/${encodeURIComponent(roomId)}/send/m.room.message/end_picture_${Date.now()}`, {
+      msgtype: "m.image", body: "end.png", url: (await uploaded.json()).content_uri,
+      info: { mimetype: "image/png", w: 64, h: 64, size: picture.length },
+    }, laterToken);
+    const openInB = await openRoom(tabB, roomName, marker);
+    let before = await holds();
+    for (let i = 0; i < 100 && before.bitmaps === 0; i++) {
+      await sleep(100);
+      before = await holds();
+    }
+    await send("Browser.setDownloadBehavior", { behavior: "deny", browserContextId: tabB.browserContextId });
+    const urlsAtFirst = before.urls;
+    await tabB.key("2", "Digit2", 50, 1);
+    await tabB.key("End", "End", 35);
+    await tabB.key("s", "KeyS", 83);
+    for (let i = 0; i < 100 && before.urls === urlsAtFirst; i++) {
+      await sleep(100);
+      before = await holds();
+    }
+    const savedInB = before.urls > urlsAtFirst;
+    await tabB.key("3", "Digit3", 51, 1);
+    await sleep(100);
+    if (!(await tabB.text()).includes(draft)) await tabB.type(draft);
+    await tabB.waitText(draft, 5000);
+    const typedInB = (await holds()).draft;
+    await tabB.key("e", "KeyE", 69, 1); // Alt-E
+    for (let i = 0; i < 30 && before.picker === 0; i++) {
+      await sleep(100);
+      before = await holds();
+    }
     // (Whatever the app asks for just then is refused, with the sync.)
     const TAKEN_LATER = "session-end: a tab that saw a logout and was logged in to again keeps its unsent draft at a later takeover";
     expectedFailures.push({ under: "/_matrix/client/", status: 401, after: TAKEN_LATER });
     await api("POST", "logout", {}, laterToken);
     await tabB.waitFor((t) => t.includes("Log in to Matrix") || t.includes("Re-authenticate session"), "the login's end", 60000);
+    // (The login form has a backdrop of its own.)
+    const opened = (held) => held.open.some((id) => id !== "backdrop");
+    let after = await holds();
+    for (let i = 0; i < 30 && (after.layers || after.bitmaps || after.urls || after.picker || opened(after)); i++) {
+      await sleep(100);
+      after = await holds();
+    }
     const asksAgain = (await tabB.text()).includes("Re-authenticate session");
     if (asksAgain) {
       expectedFailures.push({ path: "/_matrix/client/v3/refresh", status: 403, after: TAKEN_LATER });
@@ -23953,6 +24653,27 @@ if (sessionUrl && part("session-end")) {
     ok("session-end: a login that the server ended loads the stopped tab again, too",
       sameC === true && endedInB && tabCReloaded && !!saidC?.shown && afterEndC.term === 0 && !afterEndC.marker && !afterEndC.draft,
       JSON.stringify({ asksAgain, endedInB, tabCReloaded, text: saidC?.text, ...afterEndC }));
+    ok("session-end: a page whose session the server ended holds nothing of the chat behind its login screen",
+      openInB && savedInB && typedInB && before.text && before.layers > 0 && before.bitmaps > 0 && before.picker > 0 &&
+        before.open.includes("emoji-overlay") &&
+        !after.text && !after.draft && after.layers === 0 && after.picker === 0 && !opened(after) &&
+        after.bitmaps === 0 && after.urls === 0,
+      JSON.stringify({ openInB, savedInB, typedInB, before, after }));
+    // A page that is loaded with a room to open again and finds nobody logged in forgets that
+    // room. When it loaded itself again stays, or it could do that without end.
+    const loadedAt = await tabB.eval(`(() => {
+      const now = String(Math.floor(Date.now() / 1000));
+      sessionStorage.setItem("mr.open_room", ${JSON.stringify(roomId)});
+      sessionStorage.setItem("mr.load_again", now);
+      return now;
+    })()`);
+    await tabB.navigate(sessionUrl);
+    const loginAsked = await tabB.waitText("Log in to Matrix", 60000);
+    const remembered = await tabB.eval(
+      "({ room: sessionStorage.getItem('mr.open_room') !== null, times: sessionStorage.getItem('mr.load_again') })");
+    ok("session-end: a page loaded where the login is over forgets the room it had open",
+      loginAsked && !remembered.room && remembered.times === loadedAt,
+      JSON.stringify({ loginAsked, room: remembered.room, times: remembered.times === loadedAt }));
   } finally {
     if (spacer) await spacer.close().catch(() => {});
     if (tabC) await tabC.close().catch(() => {});
@@ -24155,8 +24876,8 @@ async function raceOnce({ tabA, reader, record, mode, news, user, settle }) {
     stopped: !!stop?.shown,
   };
 }
-// Put before a page's own scripts: its gate before the stores (`DB_GATE_JS` in
-// tools/post_build.py) is never armed, so that nothing is refused.
+// Put before a page's own scripts: its gate before the stores (`web/db_gate.js`) is never
+// armed, so that nothing is refused.
 const UNGATED = `(() => {
   let gate = null;
   Object.defineProperty(window, "__mrDbGate", {

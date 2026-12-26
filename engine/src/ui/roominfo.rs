@@ -450,13 +450,16 @@ fn starting_chat(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPop
 }
 
 fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
-    let people_before = std::mem::take(&mut form.user_page);
     if form.takes_message() {
+        form.no_people_shown();
         return starting_chat(frame, app, area, form);
     }
     let show_search = matches!(form.stage, Stage::Direct | Stage::Invite)
         && form.busy.is_none()
         && (!form.user_results.is_empty() || form.user_searching || form.user_more);
+    if !show_search {
+        form.no_people_shown();
+    }
     let list_rows = if show_search {
         let people = form.user_results.len().min(USER_SEARCH_MAX_ROWS);
         (people + usize::from(form.user_more)).max(1) as u16
@@ -641,10 +644,11 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
         app.hits
             .add(value_rect, HitId::Input(InputTarget::NewField(0)));
     }
-    if show_search && shown_list_rows > 0 {
+    // On no rows too: they are back where they were with the next one.
+    if show_search {
         let rows = Rect::new(inner.x, inner.y + input_y + 1, inner.width, shown_list_rows)
             .intersection(inner);
-        user_search_rows(frame, app, &theme, rows, people_before, form);
+        user_search_rows(frame, app, &theme, rows, form);
     }
     if kept {
         let at = row(inner, past_y);
@@ -903,17 +907,9 @@ fn browse(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
     let avail = inner.height.saturating_sub(list_top) as usize;
     let per_page = (avail / 2).max(1);
     let len = form.dir_results.len();
-    form.dir_selected = form.dir_selected.min(len.saturating_sub(1));
-    scroll::keep_in_sight(
-        &mut form.dir_scroll,
-        &mut form.dir_page,
-        &mut form.dir_reveal,
-        form.dir_selected,
-        per_page,
-        len,
-    );
+    form.dir_place.show(per_page, 2, len);
 
-    for (offset, idx) in (form.dir_scroll..len).take(per_page).enumerate() {
+    for (offset, idx) in (form.dir_place.scroll..len).take(per_page).enumerate() {
         let top = list_top + offset as u16 * 2;
         if top >= inner.height {
             break;
@@ -921,7 +917,7 @@ fn browse(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
         let r1 = row(inner, top);
         let r2 = row(inner, top + 1);
         let entry = &form.dir_results[idx];
-        let selected = idx == form.dir_selected;
+        let selected = idx == form.dir_place.selected;
         let marker = if selected { "› " } else { "  " };
         let clean_name = entry.name.as_deref().map(sanitize_line);
         let clean_alias = entry.alias.as_deref().map(sanitize_line);
@@ -1299,20 +1295,15 @@ fn preview(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
 }
 
 /// The people found, below the field: as many as there is room for, with the highlighted one
-/// among them, until the wheel or a swipe goes on through them. `page_before`: how many the
-/// last draw had room for.
+/// among them, until the wheel or a swipe goes on through them.
 fn user_search_rows(
     frame: &mut Frame,
     app: &mut App,
     theme: &Theme,
     rows: Rect,
-    page_before: usize,
     form: &mut NewPopup,
 ) {
     let max_rows = usize::from(rows.height);
-    if max_rows == 0 {
-        return;
-    }
     let found = form.user_results.len();
     if found == 0 && form.user_searching {
         let r = row(rows, 0);
@@ -1338,16 +1329,18 @@ fn user_search_rows(
         let at = row(rows, visible as u16);
         crate::ui::draw_line(frame.buffer_mut(), at, &line);
     }
-    if let Some(selected) = form.user_selected
-        && (form.user_in_view != form.user_selected || page_before != visible)
-    {
-        form.user_scroll =
-            scroll::to_show(form.user_scroll, selected..selected + 1, visible, found);
-    }
+    let another = form.user_in_view != form.user_selected;
     form.user_in_view = form.user_selected;
-    form.user_page = visible;
-    let start = form.user_scroll.min(found - visible);
-    form.user_scroll = start;
+    scroll::keep_in_sight(
+        &mut form.user_scroll,
+        &mut form.user_page,
+        &mut (another && form.user_selected.is_some()),
+        // Nobody is highlighted: a row that is in no list.
+        form.user_selected.unwrap_or(usize::MAX),
+        visible,
+        found,
+    );
+    let start = form.user_scroll;
     for (offset, (i, person)) in form
         .user_results
         .iter()
@@ -2254,9 +2247,13 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
         // Decide once before the hint-height loop whether to scroll the selected row into view,
         // so changing `status_rows` between passes cannot flip reveal on/off or leave `info.scroll`
         // stale when the loop finishes its iterations.
-        let reveal = info.reveal
-            || info.page != initial_page
-            || info.drawn.is_some_and(|drawn| drawn.inner != inner);
+        // Another height or width brings it back only where it was in sight.
+        let seen = info.line.is_none_or(|(first, last)| {
+            (first..=last)
+                .any(|line| scroll::was_in_sight(line, info.scroll, info.page, entries.len()))
+        });
+        let turned = info.drawn.is_some_and(|drawn| drawn.inner != inner);
+        let reveal = info.reveal || ((info.page != initial_page || turned) && seen);
         let compute_scroll = |base_scroll: usize, cur_page: usize| -> usize {
             let mut scroll = base_scroll;
             if reveal && let Some(line) = selected_line {
@@ -2310,6 +2307,7 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
         }
     };
     info.reveal = false;
+    info.line = selected_line.map(|line| (line, selected_end));
     let mut drawn = Drawn {
         inner,
         first: info.scroll,
@@ -5728,6 +5726,50 @@ mod tests {
 
     /// Two names at most, and every other condition counted.
     #[test]
+    fn a_join_request_still_partly_in_sight_is_brought_back_by_a_resize() {
+        let mut app = App::demo();
+        let mut info = InfoPopup::new("!room:example.org", "Room", crate::model::RoomKind::Room);
+        let mut details = full_settings_details();
+        details.knock_requests = (0..30)
+            .map(|i| RoomKnockRequest {
+                user_id: format!("@k{i:02}:example.org"),
+                name: format!("K{i:02}"),
+                reason: Some("Let me in, please. ".repeat(20)),
+                acceptable: true,
+                declinable: true,
+                bannable: true,
+            })
+            .collect();
+        info.details = Some(details);
+        info.selected = info
+            .rows()
+            .iter()
+            .position(|r| matches!(r, InfoRow::KnockRequest(5)))
+            .expect("knock row");
+        info.reveal = true;
+        app.modal = Some(Modal::RoomInfo(Box::new(info)));
+        let draw = |app: &mut App, height| {
+            let mut terminal = Terminal::new(TestBackend::new(80, height)).unwrap();
+            terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+        };
+        let popup = |app: &mut App| match &mut app.modal {
+            Some(Modal::RoomInfo(info)) => (info.line, info.scroll),
+            _ => panic!("closed"),
+        };
+        draw(&mut app, 24);
+        let (first, last) = popup(&mut app).0.expect("drawn");
+        assert!(last > first);
+        // Scrolled by the wheel: its first line has left, the others are still there.
+        if let Some(Modal::RoomInfo(info)) = &mut app.modal {
+            info.scroll = first + 1;
+        }
+        draw(&mut app, 24);
+        assert_eq!(popup(&mut app).1, first + 1);
+        draw(&mut app, 30);
+        assert!(popup(&mut app).1 <= first);
+    }
+
+    #[test]
     fn the_spaces_of_a_join_rule_fit_one_line_and_none_is_left_out_unsaid() {
         let line = |names: &[Option<&str>], others| {
             allowed_spaces(&RoomAllow {
@@ -8409,7 +8451,7 @@ mod tests {
         {
             let mut app = App::demo();
             let mut popup = KeywordsPopup::new(Some((vec!["alpha".into(), "beta".into()], 2)));
-            popup.selected = 1;
+            popup.place.selected = 1;
             popup.confirm = Some("beta".into());
             app.modal = Some(Modal::Keywords(popup));
             check_screen(

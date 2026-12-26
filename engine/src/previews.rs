@@ -214,11 +214,18 @@ impl PreviewStore {
     /// Forgets everything (another account, or logging out). What is still on its way
     /// is ignored when it arrives.
     pub fn clear(&mut self) {
-        self.slots.clear();
-        self.order.clear();
-        self.queue.clear();
-        self.loading = 0;
-        self.rev += 1;
+        let Self {
+            slots,
+            order,
+            queue,
+            loading,
+            rev,
+        } = self;
+        slots.clear();
+        order.clear();
+        queue.clear();
+        *loading = 0;
+        *rev += 1;
     }
 
     /// Keeps to [`MAX_ENTRIES`], dropping the oldest that are not waiting for an answer.
