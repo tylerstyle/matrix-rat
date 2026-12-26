@@ -10,8 +10,9 @@ in its place.
 
 **Drop all of this** when a release of `eyeball-im-util` that `matrix-sdk-ui` uses breaks ties itself, or when `imbl`'s
 sort no longer goes one call deeper for each equal item (7.1.0, of December 2026, still does): take the two `[patch]`
-lines out and see that the tests in `engine/src/matrix/many_rooms.rs` stay green. An update of the SDK that needs
-another version of this crate leaves the patch unused (cargo only warns); the first of those tests then fails.
+lines out and see that `many_rooms_that_are_alike_are_listed_on_a_small_stack` stays green. It goes through the SDK's
+own room list, so it also fails when an update of the SDK needs another version of this crate and leaves the patch
+unused (cargo only warns). `rooms_that_are_alike_keep_their_order` holds the patch itself and goes with it.
 
 ## 1. Items that are equal are sorted by their place
 - **File:** `src/vector/sort.rs`, the three calls of `sort_by` (first values, `Append`, `Reset`)
