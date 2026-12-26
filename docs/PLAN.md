@@ -296,7 +296,7 @@ robustness, run as this one was: research, a joint report, a review, a locked pl
   able to support bridges, too, somehow": to watch whether the mautrix bridges learn calls). What the research for
   1.6 found (Tuwunel 2.1 issues LiveKit tokens itself, MSC4195; LiveKit, coturn and Element Call are in nixpkgs;
   matrix-sdk's `experimental-widgets`) is in [`history/1.5-plan.md`](history/1.5-plan.md).
-- **Replacing the picture or file of a sent message** by an edit (matrix-sdk 0.20,
+- **Replacing the picture or file of a sent message** by an edit (matrix-sdk since 0.20,
   `edit_with_attachment`): 1.4.0 at the earliest, if it proves useful (the user, 2026-11-27). Left out of 1.6:
   Signal and WhatsApp edit only text, so an edited attachment never reaches a bridged chat.
 - **macOS**: notifications and their click, the secret store and following dark/light are
