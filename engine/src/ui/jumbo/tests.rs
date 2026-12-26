@@ -380,8 +380,8 @@ impl Screen {
                 x + cols <= self.width,
                 "{symbol:?} is past the end of row {y}"
             );
-            for x in x..x + cols {
-                if let Glyph::Large { y: down, .. } = self.cells[y][x].glyph {
+            for shown in &self.cells[y][x..x + cols] {
+                if let Glyph::Large { y: down, .. } = shown.glyph {
                     assert_eq!(down, 0, "{symbol:?} is written under a large emoji");
                 }
             }
