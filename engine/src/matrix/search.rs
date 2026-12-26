@@ -12,29 +12,28 @@ use jiff::ZonedDateTime;
 use matrix_sdk::RoomState;
 use matrix_sdk::deserialized_responses::TimelineEvent;
 use matrix_sdk::event_cache::RoomEventCache;
-#[cfg(any(not(target_family = "wasm"), test))]
-use matrix_sdk::ruma::OwnedEventId;
 use matrix_sdk::ruma::events::relation::RelationType;
 use matrix_sdk::ruma::events::room::encrypted::OriginalSyncRoomEncryptedEvent;
-use matrix_sdk::ruma::events::room::message::{
-    MessageType, Relation, RoomMessageEventContent, SyncRoomMessageEvent,
+use matrix_sdk::ruma::events::room::message::{MessageType, Relation, SyncRoomMessageEvent};
+use matrix_sdk::ruma::events::{AnySyncMessageLikeEvent, AnySyncTimelineEvent};
+use matrix_sdk::ruma::serde::Raw;
+use matrix_sdk::ruma::{
+    EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId,
 };
-use matrix_sdk::ruma::events::{
-    AnySyncMessageLikeEvent, AnySyncTimelineEvent, OriginalSyncMessageLikeEvent,
-};
-use matrix_sdk::ruma::{EventId, OwnedRoomId, OwnedUserId, RoomId, UserId};
 use matrix_sdk::{Client, Room};
 use matrix_sdk_base::event_cache::store::EventCacheStoreLockState;
 use tokio::sync::watch;
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::MatrixEvent;
+use super::collect::{bundled_edit_encryption_info, extract_bundled_edit_json};
 #[cfg(any(not(target_family = "wasm"), test))]
 use super::convert;
 use super::left::LeftRooms;
 use super::safety::IgnoredSet;
 #[cfg(any(not(target_family = "wasm"), test))]
 use super::safety::is_ignored_in;
+use super::source::valid_edit;
 use crate::rt::{self, JoinHandle};
 
 #[cfg(any(not(target_family = "wasm"), test))]
@@ -435,18 +434,9 @@ async fn resolve_hit(
     })
 }
 
-#[cfg(any(not(target_family = "wasm"), test))]
-fn replacement_target(event: &TimelineEvent) -> Option<OwnedEventId> {
-    let Ok(AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomMessage(msg))) =
-        event.raw().deserialize()
-    else {
-        return None;
-    };
-    let orig = msg.as_original()?;
-    match &orig.content.relates_to {
-        Some(Relation::Replacement(re)) => Some(re.event_id.clone()),
-        _ => None,
-    }
+/// The message that `event` is an edit of; `None` if it is none.
+pub(super) fn replacement_target(event: &TimelineEvent) -> Option<OwnedEventId> {
+    Some(replacement(event.raw())?.of)
 }
 
 #[cfg(any(not(target_family = "wasm"), test))]
@@ -537,10 +527,10 @@ pub(super) fn extract_event_text(
     match msg {
         AnySyncMessageLikeEvent::RoomMessage(msg) => {
             let orig = msg.as_original()?;
-            // Prefer the latest replacement from the original sender in the event cache
-            // or in the event's bundled relations so edits show the current text.
-            let replaced = latest_replacement(relations, &orig.event_id, &orig.sender)
-                .or_else(|| bundled_replacement(&orig.unsigned.relations.replace, &orig.sender));
+            // The current text: of the newest edit that counts in the event cache, else of
+            // the one in the event's bundled relations.
+            let replaced =
+                latest_replacement(event, relations).or_else(|| bundled_replacement(event));
             let msgtype = replaced.as_ref().unwrap_or(&orig.content.msgtype);
             Some(msgtype.body().to_owned())
         }
@@ -567,46 +557,80 @@ pub(super) fn extract_event_text(
     }
 }
 
-pub(super) fn latest_replacement(
-    relations: &[TimelineEvent],
-    target_id: &EventId,
-    orig_sender: &UserId,
-) -> Option<MessageType> {
-    let mut best: Option<(u64, MessageType)> = None;
-    for rel in relations {
-        let Ok(AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomMessage(
-            SyncRoomMessageEvent::Original(ev),
-        ))) = rel.raw().deserialize()
-        else {
-            continue;
-        };
-        if ev.sender != orig_sender {
-            continue;
-        }
-        if let Some(Relation::Replacement(re)) = ev.content.relates_to
-            && re.event_id == target_id
-        {
-            let ts: u64 = ev.origin_server_ts.get().into();
-            if best.as_ref().is_none_or(|(best_ts, _)| ts >= *best_ts) {
-                best = Some((ts, re.new_content.msgtype));
-            }
-        }
-    }
-    best.map(|(_, msgtype)| msgtype)
+/// The edit among `relations` that `original` (a text message or a file) shows: the newest
+/// one that counts (see [`super::source::valid_edit`]). One that does not count hides no
+/// other, and of two from the same moment the later in the list is taken, as in the
+/// timeline.
+pub(super) fn latest_edit<'a>(
+    original: &TimelineEvent,
+    relations: &'a [TimelineEvent],
+) -> Option<&'a TimelineEvent> {
+    relations
+        .iter()
+        .filter(|edit| {
+            valid_edit(
+                original.raw(),
+                original.encryption_info().map(|info| &**info),
+                edit.raw(),
+                edit.encryption_info().map(|info| &**info),
+            )
+        })
+        .filter_map(|edit| Some((replacement(edit.raw())?.sent, edit)))
+        // (Of equal ones the last.)
+        .max_by_key(|(sent, _)| *sent)
+        .map(|(_, edit)| edit)
 }
 
-pub(super) fn bundled_replacement(
-    replace: &Option<Box<OriginalSyncMessageLikeEvent<RoomMessageEventContent>>>,
-    orig_sender: &UserId,
+/// What `original` says by the [`latest_edit`] of `relations`.
+pub(super) fn latest_replacement(
+    original: &TimelineEvent,
+    relations: &[TimelineEvent],
 ) -> Option<MessageType> {
-    let ev = replace.as_deref()?;
-    if ev.sender != orig_sender {
+    let edit = latest_edit(original, relations)?;
+    Some(replacement(edit.raw())?.says)
+}
+
+/// What `original` says by the edit the server sent along with it, if that one counts. How
+/// it was encrypted is known only for one the SDK decrypted together with `original`: any
+/// other counts as come in the clear.
+pub(super) fn bundled_replacement(original: &TimelineEvent) -> Option<MessageType> {
+    let edit = extract_bundled_edit_json(original.raw())?;
+    let edit_enc = bundled_edit_encryption_info(original.kind.unsigned_encryption_map());
+    let counts = valid_edit(
+        original.raw(),
+        original.encryption_info().map(|info| &**info),
+        &edit,
+        edit_enc.as_deref(),
+    );
+    counts
+        .then(|| replacement(&edit))
+        .flatten()
+        .map(|edit| edit.says)
+}
+
+/// An edit of a message, as its JSON has it.
+struct Replacement {
+    of: OwnedEventId,
+    sent: MilliSecondsSinceUnixEpoch,
+    says: MessageType,
+}
+
+/// `event` read as an edit of a message; `None` if it is something else.
+fn replacement(event: &Raw<AnySyncTimelineEvent>) -> Option<Replacement> {
+    let Ok(AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomMessage(
+        SyncRoomMessageEvent::Original(event),
+    ))) = event.deserialize()
+    else {
         return None;
-    }
-    match &ev.content.relates_to {
-        Some(Relation::Replacement(re)) => Some(re.new_content.msgtype.clone()),
-        _ => None,
-    }
+    };
+    let Some(Relation::Replacement(replacement)) = event.content.relates_to else {
+        return None;
+    };
+    Some(Replacement {
+        of: replacement.event_id,
+        sent: event.origin_server_ts,
+        says: replacement.new_content.msgtype,
+    })
 }
 
 #[cfg(any(not(target_family = "wasm"), test))]
@@ -774,6 +798,119 @@ pub(crate) fn query_terms(query: &str) -> Vec<&str> {
         .collect()
 }
 
+/// Messages and their edits as the SDK hands them over, made up for tests.
+#[cfg(test)]
+pub(super) mod testing {
+    use matrix_sdk::Room;
+    use matrix_sdk::deserialized_responses::{
+        AlgorithmInfo, DecryptedRoomEvent, EncryptionInfo, TimelineEvent, UnsignedDecryptionResult,
+        UnsignedEventLocation, VerificationState,
+    };
+    use matrix_sdk::ruma::serde::Raw;
+    use matrix_sdk_base::event_cache::store::EventCacheStoreLockState;
+    use serde_json::{Value, json};
+
+    /// Who wrote all of it.
+    pub const ANN: &str = "@ann:localhost";
+
+    /// How an event came.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Came {
+        Encrypted,
+        InTheClear,
+    }
+
+    pub fn encryption() -> EncryptionInfo {
+        EncryptionInfo {
+            sender: ANN.try_into().unwrap(),
+            sender_device: None,
+            forwarder: None,
+            algorithm_info: AlgorithmInfo::MegolmV1AesSha2 {
+                curve25519_key: "key".into(),
+                sender_claimed_keys: Default::default(),
+                session_id: Some("session".into()),
+            },
+            verification_state: VerificationState::Verified,
+        }
+    }
+
+    pub fn text(body: &str) -> Value {
+        json!({ "msgtype": "m.text", "body": body })
+    }
+
+    /// The message `id`.
+    pub fn message(id: &str, content: Value) -> Value {
+        json!({
+            "type": "m.room.message",
+            "event_id": id,
+            "sender": ANN,
+            "origin_server_ts": 1_000,
+            "content": content,
+        })
+    }
+
+    /// The edit `id`, sent at `at`, that makes `content` of the message `of`.
+    pub fn edit(id: &str, of: &str, at: u64, content: Value) -> Value {
+        let mut whole = content.clone();
+        whole["body"] = json!(format!(
+            "* {}",
+            content["body"].as_str().unwrap_or_default()
+        ));
+        whole["m.new_content"] = content;
+        whole["m.relates_to"] = json!({ "rel_type": "m.replace", "event_id": of });
+        let mut event = message(id, whole);
+        event["origin_server_ts"] = json!(at);
+        event
+    }
+
+    pub fn event(event: &Value, came: Came) -> TimelineEvent {
+        let json = event.to_string();
+        match came {
+            Came::InTheClear => TimelineEvent::from_plaintext(Raw::from_json_string(json).unwrap()),
+            Came::Encrypted => TimelineEvent::from_decrypted(
+                DecryptedRoomEvent {
+                    event: Raw::from_json_string(json).unwrap(),
+                    encryption_info: encryption().into(),
+                    unsigned_encryption_info: None,
+                },
+                None,
+            ),
+        }
+    }
+
+    /// `message` with `edit` sent along by the server. `edit_came` is what the SDK found
+    /// when it decrypted the edit together with an encrypted message.
+    pub fn with_edit_along(
+        mut message: Value,
+        came: Came,
+        edit: &Value,
+        edit_came: Option<UnsignedDecryptionResult>,
+    ) -> TimelineEvent {
+        message["unsigned"] = json!({ "m.relations": { "m.replace": edit } });
+        let mut event = event(&message, came);
+        if let matrix_sdk::deserialized_responses::TimelineEventKind::Decrypted(decrypted) =
+            &mut event.kind
+        {
+            decrypted.unsigned_encryption_info =
+                edit_came.map(|came| [(UnsignedEventLocation::RelationsReplace, came)].into());
+        }
+        event
+    }
+
+    /// Puts `events` into the event cache of `room`.
+    pub async fn keep(room: &Room, events: &[TimelineEvent]) {
+        let client = room.client();
+        let (EventCacheStoreLockState::Clean(store) | EventCacheStoreLockState::Dirty(store)) =
+            client.event_cache_store().lock().await.unwrap();
+        for event in events {
+            store
+                .save_event(room.room_id(), event.clone())
+                .await
+                .unwrap();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -784,8 +921,15 @@ mod tests {
     use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
     use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
 
+    use matrix_sdk::deserialized_responses::{
+        UnableToDecryptInfo, UnableToDecryptReason, UnsignedDecryptionResult,
+    };
+
+    use super::testing::Came::{Encrypted, InTheClear};
+    use super::testing::{edit, encryption, event, keep, message, text, with_edit_along};
     use super::*;
     use crate::matrix::left::testing::{BOB, Server};
+    use crate::matrix::spaces::fake;
     use crate::matrix::{MatrixCmd, MatrixHandle, spawn};
     use crate::model::MsgKind;
     use matrix_sdk::ruma::room_id;
@@ -832,6 +976,163 @@ mod tests {
         assert!(joined.contains(kept.as_str()) && !joined.contains(gone.as_str()));
     }
     use crate::paths::Paths;
+
+    /// What `message` says with `edits` in the cache.
+    fn says(message: &TimelineEvent, edits: &[TimelineEvent]) -> String {
+        extract_event_text(message, edits).unwrap()
+    }
+
+    #[test]
+    fn an_encrypted_message_is_changed_by_an_encrypted_edit_only() {
+        let sent = message("$1", text("as sent"));
+        let edited = edit("$2", "$1", 2_000, text("as edited"));
+        for (came, edit_came, wanted) in [
+            (Encrypted, Encrypted, "as edited"),
+            (Encrypted, InTheClear, "as sent"),
+            (InTheClear, InTheClear, "as edited"),
+            // The room was made an encrypted one in between.
+            (InTheClear, Encrypted, "as edited"),
+        ] {
+            let kept = [event(&edited, edit_came)];
+            assert_eq!(
+                says(&event(&sent, came), &kept),
+                wanted,
+                "{came:?}, the edit {edit_came:?}"
+            );
+        }
+    }
+
+    /// The same for an edit that the server sends along with the message.
+    #[test]
+    fn an_edit_sent_along_with_an_encrypted_message_counts_if_it_was_decrypted_with_it() {
+        let sent = message("$1", text("as sent"));
+        let edited = edit("$2", "$1", 2_000, text("as edited"));
+        let along = |came, edit_came| {
+            says(
+                &with_edit_along(sent.clone(), came, &edited, edit_came),
+                &[],
+            )
+        };
+        let decrypted = UnsignedDecryptionResult::Decrypted(encryption().into());
+        assert_eq!(along(Encrypted, Some(decrypted)), "as edited");
+        assert_eq!(along(Encrypted, None), "as sent");
+        assert_eq!(along(InTheClear, None), "as edited");
+        // How it came cannot be told.
+        let locked = UnsignedDecryptionResult::UnableToDecrypt(UnableToDecryptInfo {
+            session_id: None,
+            reason: UnableToDecryptReason::Unknown,
+        });
+        assert_eq!(along(Encrypted, Some(locked)), "as sent");
+        // One of another message, or by somebody else.
+        for (key, value) in [("sender", BOB), ("event_id", "$other")] {
+            let mut edited = edited.clone();
+            if key == "sender" {
+                edited[key] = value.into();
+            } else {
+                edited["content"]["m.relates_to"][key] = value.into();
+            }
+            let message = with_edit_along(sent.clone(), InTheClear, &edited, None);
+            assert_eq!(says(&message, &[]), "as sent", "{key}");
+        }
+    }
+
+    #[test]
+    fn an_edit_by_somebody_else_or_of_something_else_or_of_an_edit_changes_nothing() {
+        let sent = event(&message("$1", text("as sent")), InTheClear);
+        let edited = edit("$2", "$1", 2_000, text("as edited"));
+        let mut by_bob = edited.clone();
+        by_bob["sender"] = BOB.into();
+        let of_another = edit("$2", "$other", 2_000, text("as edited"));
+        for other in [by_bob, of_another] {
+            assert_eq!(says(&sent, &[event(&other, InTheClear)]), "as sent");
+        }
+        let edited_again = edit("$3", "$2", 3_000, text("once more"));
+        assert_eq!(
+            says(
+                &event(&edited, InTheClear),
+                &[event(&edited_again, InTheClear)]
+            ),
+            "* as edited"
+        );
+    }
+
+    #[test]
+    fn the_newest_edit_that_counts_is_shown_whatever_came_after_it() {
+        let sent = message("$1", text("as sent"));
+        let first = edit("$2", "$1", 2_000, text("first"));
+        let second = edit("$3", "$1", 3_000, text("second"));
+        let third = edit("$4", "$1", 4_000, text("third"));
+        let message = event(&sent, Encrypted);
+        let (first, second) = (event(&first, Encrypted), event(&second, Encrypted));
+        let in_the_clear = event(&third, InTheClear);
+        for edits in [
+            [first.clone(), second.clone(), in_the_clear.clone()],
+            [in_the_clear.clone(), second.clone(), first.clone()],
+        ] {
+            assert_eq!(says(&message, &edits), "second");
+        }
+        // From the same moment: the later in the list, which has them as the timeline does.
+        let as_well = event(&edit("$5", "$1", 3_000, text("as well")), Encrypted);
+        let edits = [second.clone(), as_well.clone(), in_the_clear.clone()];
+        assert_eq!(says(&message, &edits), "as well");
+        assert_eq!(says(&message, &[as_well, second]), "second");
+        // None that is kept counts: the one sent along does.
+        let decrypted = UnsignedDecryptionResult::Decrypted(encryption().into());
+        let along = edit("$2", "$1", 2_000, text("first"));
+        let message = with_edit_along(sent, Encrypted, &along, Some(decrypted));
+        assert_eq!(says(&message, &[in_the_clear]), "first");
+    }
+
+    /// A hit says what the timeline shows, found by the message or by its edit.
+    #[tokio::test]
+    async fn a_search_hit_says_what_the_edits_that_count_make_of_a_message() {
+        let server = fake::Server::start(serde_json::json!({ "join": {
+            "!sealed:localhost": fake::joined(false, vec![]),
+            "!open:localhost": fake::joined(false, vec![]),
+        } }))
+        .await;
+        let client = fake::client(&server).await;
+        let sent = message("$1", text("words as sent"));
+        let in_the_clear = edit("$2", "$1", 3_000, text("words in the clear"));
+        let edited = edit("$3", "$1", 2_000, text("words as edited"));
+        let (_, ignored) = watch::channel(IgnoredSet::default());
+        let left = LeftRooms::default();
+        let hit = async |room: &Room, id: &str| {
+            let hit = resolve_hit(
+                &client,
+                &ignored,
+                &left,
+                &room.room_id().to_owned(),
+                <&EventId>::try_from(id).unwrap(),
+                "words",
+                &crate::time::Zone::Local.now(),
+                &mut HashMap::new(),
+                &mut HashMap::new(),
+            )
+            .await
+            .unwrap();
+            (hit.event_id, hit.snippet)
+        };
+        let is = |snippet: &str| ("$1".to_owned(), snippet.to_owned());
+
+        let sealed = client.get_room(room_id!("!sealed:localhost")).unwrap();
+        let kept = [event(&sent, Encrypted), event(&in_the_clear, InTheClear)];
+        keep(&sealed, &kept).await;
+        for id in ["$1", "$2"] {
+            assert_eq!(hit(&sealed, id).await, is("words as sent"), "{id}");
+        }
+        keep(&sealed, &[event(&edited, Encrypted)]).await;
+        for id in ["$1", "$2", "$3"] {
+            assert_eq!(hit(&sealed, id).await, is("words as edited"), "{id}");
+        }
+
+        let open = client.get_room(room_id!("!open:localhost")).unwrap();
+        let kept = [event(&sent, InTheClear), event(&in_the_clear, InTheClear)];
+        keep(&open, &kept).await;
+        for id in ["$1", "$2"] {
+            assert_eq!(hit(&open, id).await, is("words in the clear"), "{id}");
+        }
+    }
 
     #[test]
     fn sanitize_query_handles_syntax_characters() {
