@@ -314,7 +314,7 @@ async function evalInWorker(browserContextId, urlPrefix, expression) {
 const versionStates = new Map();
 const workerLog = [];
 // SMOKE_ONLY=<part[,part...]>: one or more comma-separated parts (plain, leftovers, old-logins, demo,
-// gif-browser, touch, keybar, viewport, field, kb, desktop-typing, doctor, framed, scheme, session,
+// emoji-tap, gif-browser, touch, keybar, viewport, field, kb, desktop-typing, doctor, framed, scheme, session,
 // leftovers-live, avatars, decode, playback, video-poster, send-memory, big-upload,
 // download-memory, picture-metadata, video, emoji-web, voice, links, files, push, worker,
 // olm-unwedge, crash-note, browser-crash-safety, session-end, wake, phone-live, new-chat,
@@ -3541,6 +3541,294 @@ if (part("demo")) {
       JSON.stringify({ openState, landscapeState, stayedOpen, scrolledTab, closedByDone, reopenState, closedAgain }));
   } finally {
     await phoneEmoji.close();
+  }
+}
+
+// --- 2a'. The emoji window of a phone answers a tap: the outline, the flash and the line with
+// the message (demo) ---
+
+if (part("emoji-tap")) {
+  // What the window shows, and where.
+  const look = (page) => page.eval(`(() => {
+    const el = (id) => document.getElementById(id);
+    const box = (node) => { const r = node?.getBoundingClientRect() ?? new DOMRect();
+      return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height }; };
+    const line = el('emoji-draft');
+    const marked = [...document.querySelectorAll('#emoji-scroll .mr-ep-cell.selected')];
+    return {
+      open: !el('emoji-overlay').hidden,
+      sheet: el('emoji-overlay').classList.contains('mr-ep-sheet'),
+      line: line && getComputedStyle(line).display !== 'none' ? box(line) : null,
+      caret: box(line?.querySelector('.mr-ep-draft-caret')),
+      before: el('emoji-draft-before')?.textContent ?? '',
+      after: el('emoji-draft-after')?.textContent ?? '',
+      hint: line ? getComputedStyle(line, '::after').content : '',
+      said: el('emoji-said')?.textContent ?? '',
+      marked: marked.map((cell) => Number(cell.getAttribute('data-emoji-idx'))),
+      panel: box(el('emoji-panel')),
+      search: box(el('emoji-search')),
+      done: box(el('emoji-close')),
+      scrollTop: el('emoji-scroll').scrollTop,
+      gridHeight: el('emoji-scroll').clientHeight,
+      footer: getComputedStyle(el('emoji-footer')).display !== 'none' ? el('emoji-footer').textContent : null,
+      flashes: window.__flashes ?? [],
+    };
+  })()`);
+  const lookUntil = async (page, good, ms = 4000) => {
+    const end = Date.now() + ms;
+    let now = await look(page);
+    while (!good(now) && Date.now() < end) {
+      await sleep(25);
+      now = await look(page);
+    }
+    return now;
+  };
+  // The n-th tile in sight of a group (its title), or of the search's results.
+  const tile = (page, group, n) => page.eval(`(() => {
+    const scroll = document.getElementById('emoji-scroll');
+    const all = [...scroll.querySelectorAll('.mr-ep-section')];
+    const from = ${JSON.stringify(group)} === null ? scroll
+      : all.find((sec) => sec.querySelector('.mr-ep-sec-head')?.textContent?.toUpperCase().includes(${JSON.stringify((group ?? "").toUpperCase())}));
+    if (!from) return null;
+    const cells = [...from.querySelectorAll('.mr-ep-cell')].filter((cell) => {
+      const r = cell.getBoundingClientRect();
+      return document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)?.closest('.mr-ep-cell') === cell;
+    });
+    const cell = cells[${n}];
+    if (!cell) return null;
+    const r = cell.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2, index: Number(cell.getAttribute('data-emoji-idx')),
+      glyph: cell.textContent, name: cell.getAttribute('aria-label') };
+  })()`);
+  // Where the tiles are laid out (the flash's own movement is none of that) and how far it is scrolled.
+  const places = (page) => page.eval(`document.getElementById('emoji-scroll').scrollTop + ':' +
+    [...document.querySelectorAll('#emoji-scroll .mr-ep-cell')].slice(0, 80)
+      .map((cell) => cell.textContent + cell.offsetLeft + ',' + cell.offsetTop).join(' ')`);
+  const boxText = (page) => page.eval(`(() => {
+    const g = ${GRID}; if (!g) return '';
+    const rows = [...g.children].map((r) => [...r.children].map((c) => c.textContent || '').join(''));
+    const start = rows.findIndex((r) => /Message|Thread reply/.test(r) && r.includes('╭'));
+    const end = rows.findIndex((r, i) => i > start && r.includes('╰'));
+    return start < 0 ? '' : rows.slice(start + 1, end > start ? end : rows.length).join('').replace(/[│\\s]/g, '');
+  })()`);
+  const metrics = (page, width, height) => page.cmd("Emulation.setDeviceMetricsOverride", {
+    width, height, deviceScaleFactor: 2, mobile: true,
+  });
+  const openPhone = async (name, width, height, scheme = "dark") => {
+    const page = await Page.open(name, null, width, height, scheme);
+    await metrics(page, width, height);
+    await page.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
+    await page.navigate(demoUrl);
+    await page.waitText("Rooms");
+    await page.eval(`(() => { window.__flashes = [];
+      document.getElementById('emoji-scroll').addEventListener('animationstart', (e) => window.__flashes.push(e.animationName)); })()`);
+    return page;
+  };
+  const openWindow = async (page) => {
+    await page.key("e", "KeyE", 69, 1);
+    return lookUntil(page, (now) => now.open && now.marked.length === 1);
+  };
+  const closeWindow = async (page) => {
+    const { done } = await look(page);
+    await page.tap(done.left + done.width / 2, done.top + done.height / 2);
+    return lookUntil(page, (now) => !now.open);
+  };
+
+  const phone = await openPhone("emoji-tap", 390, 844);
+  try {
+    const empty = await openWindow(phone);
+    await phone.screenshot("emoji-tap-390-dark-0.png");
+    ok("emoji tap: the sheet has a line for the message from the start, empty with a hint",
+      empty.sheet && empty.line?.height >= 28 && empty.before === "" && empty.after === "" &&
+        empty.hint.includes("Your message appears here") && empty.said === "",
+      JSON.stringify({ sheet: empty.sheet, line: empty.line, hint: empty.hint }));
+
+    const before = await places(phone);
+    const first = await tile(phone, "Smileys", 9);
+    await phone.tap(first.x, first.y);
+    const one = await lookUntil(phone, (now) => now.before !== "");
+    ok("emoji tap: the outline goes to the emoji that was tapped, and the line shows it in the message",
+      one.marked.length === 1 && one.marked[0] === first.index && one.marked[0] !== empty.marked[0] &&
+        one.before === first.glyph && one.hint === "none" && one.open,
+      JSON.stringify({ tapped: first.index, was: empty.marked, marked: one.marked, same: one.before === first.glyph, hint: one.hint }));
+    ok("emoji tap: nothing moves with the first emoji: the sheet, the line, the grid",
+      JSON.stringify([one.panel, one.line, one.scrollTop, one.gridHeight]) ===
+        JSON.stringify([empty.panel, empty.line, empty.scrollTop, empty.gridHeight]) && (await places(phone)) === before,
+      JSON.stringify({ panel: one.panel, line: one.line, scrollTop: one.scrollTop }));
+    const { flashes: lit } = await lookUntil(phone, (now) => now.flashes.length >= 2);
+    ok("emoji tap: the emoji lights up and moves a little",
+      lit.length === 2 && lit.some((n) => n.includes("lit")) && lit.some((n) => n.includes("pop")), lit.join(","));
+
+    await phone.tap(first.x, first.y);
+    const two = await lookUntil(phone, (now) => now.before.length > one.before.length && now.flashes.length === 4);
+    ok("emoji tap: the same emoji once more lights up again and is told from the first",
+      two.before === first.glyph.repeat(2) && two.marked[0] === first.index && two.flashes.length === 4 &&
+        one.said === `${first.name} added` && two.said === `${first.name} added, 2 times`,
+      JSON.stringify({ flashes: two.flashes.length, said: [one.said, two.said] }));
+
+    // Another group, further down.
+    await phone.eval(`[...document.querySelectorAll('#emoji-tabs .mr-ep-tab')]
+      .find((tab) => tab.textContent === '🐾')?.click()`);
+    const there = await lookUntil(phone, (now) => now.scrollTop > 0);
+    const animal = await tile(phone, "Animals", 3);
+    if (!animal) throw new Error(`no animal in sight at ${there.scrollTop}`);
+    await phone.tap(animal.x, animal.y);
+    const three = await lookUntil(phone, (now) => now.before.endsWith(animal.glyph));
+    await phone.screenshot("emoji-tap-390-dark-1.png");
+    const written = first.glyph.repeat(2) + animal.glyph;
+    ok("emoji tap: in another group too, and the grid stays where it was scrolled to",
+      three.before === written && three.marked.length === 1 && three.marked[0] === animal.index &&
+        three.scrollTop === there.scrollTop && three.said === `${animal.name} added`,
+      JSON.stringify({ tapped: animal.index, marked: three.marked, scrollTop: [there.scrollTop, three.scrollTop] }));
+
+    const closed = await closeWindow(phone);
+    await sleep(100);
+    const inBox = await boxText(phone);
+    ok("emoji tap: after Done the message box holds what the line showed, and the window nothing of it",
+      !closed.open && inBox.startsWith(written) && closed.before === "" && closed.after === "" && closed.said === "",
+      JSON.stringify({ open: closed.open, same: inBox.startsWith(written), left: closed.before.length + closed.after.length + closed.said.length }));
+
+    // Now it stands among the recent ones as well: the outline goes to the one that was tapped,
+    // and the recent row keeps its order under the finger.
+    const again = await openWindow(phone);
+    const row = await places(phone);
+    const recent = await tile(phone, "Recent", 1);
+    const twin = await phone.eval(`Number([...document.querySelectorAll('#emoji-scroll .mr-ep-cell')]
+      .filter((cell) => cell.textContent === ${JSON.stringify(recent?.glyph ?? "")})[1]?.getAttribute('data-emoji-idx') ?? -1)`);
+    await phone.tap(recent.x, recent.y);
+    const onRecent = await lookUntil(phone, (now) => now.before.endsWith(recent.glyph) && now.before !== again.before);
+    const rowAfter = await places(phone);
+    ok("emoji tap: of an emoji that stands twice the tapped one has the outline, and the recent row stays as it is",
+      again.before === written && twin > recent.index && onRecent.marked.length === 1 && onRecent.marked[0] === recent.index &&
+        rowAfter === row,
+      JSON.stringify({ kept: again.before === written, tapped: recent.index, twin, marked: onRecent.marked, row: rowAfter === row }));
+
+    // Many: the line is cut at its start, and the place of the next one stays in sight.
+    for (let i = 0; i < 24; i++) await phone.tap(recent.x, recent.y);
+    const many = await lookUntil(phone, (now) => now.before.length >= onRecent.before.length + 24 * recent.glyph.length);
+    const cut = await phone.eval(`document.getElementById('emoji-draft-before')?.getBoundingClientRect().left ?? 0`);
+    await phone.screenshot("emoji-tap-390-dark-2.png");
+    ok("emoji tap: a long message is cut at its start, with the place of the next emoji in sight",
+      !!many.line && many.before === onRecent.before + recent.glyph.repeat(24) && cut < many.line.left &&
+        many.line.height === empty.line?.height && many.caret.left > many.line.left && many.caret.right <= many.line.right,
+      JSON.stringify({ taps: 24, start: Math.round(cut), line: many.line, caret: many.caret }));
+    await closeWindow(phone);
+
+    // The caret within the text: the next emoji goes in there.
+    for (let i = 0; i < 2; i++) await phone.key("ArrowLeft", "ArrowLeft", 37);
+    const within = await openWindow(phone);
+    const next = await tile(phone, "Smileys", 3);
+    await phone.tap(next.x, next.y);
+    const put = await lookUntil(phone, (now) => now.before !== within.before);
+    ok("emoji tap: with the caret within the text, the mark stands there and the emoji goes in before it",
+      within.after === recent.glyph.repeat(2) && put.before === within.before + next.glyph && put.after === within.after &&
+        put.caret.right <= (put.line?.right ?? 0) - 20,
+      JSON.stringify({ after: within.after.length, grew: put.before.length - within.before.length, caret: put.caret, line: put.line }));
+
+    // The page goes away with the window open: nothing of the message stays in it.
+    await phone.eval(`window.dispatchEvent(new PageTransitionEvent('pagehide'))`);
+    const gone = await look(phone);
+    ok("emoji tap: when the page is left, the message leaves the window",
+      put.before.length > 0 && gone.before === "" && gone.after === "" && gone.said === "",
+      `left=${gone.before.length + gone.after.length + gone.said.length}`);
+  } finally {
+    await phone.close();
+  }
+
+  // Less movement asked for: the colour alone. And a reaction has no line.
+  const calm = await openPhone("emoji-tap-calm", 390, 844);
+  try {
+    await calm.cmd("Emulation.setEmulatedMedia", { features: [
+      { name: "prefers-color-scheme", value: "dark" }, { name: "prefers-reduced-motion", value: "reduce" },
+    ] });
+    await openWindow(calm);
+    const at = await tile(calm, "Smileys", 9);
+    await calm.tap(at.x, at.y);
+    const lit = await lookUntil(calm, (now) => now.flashes.length > 0);
+    await sleep(60);
+    const flashes = (await look(calm)).flashes;
+    ok("emoji tap: with less motion asked for, the emoji lights up and does not move",
+      lit.marked[0] === at.index && flashes.length === 1 && flashes[0].includes("lit"), flashes.join(","));
+    await closeWindow(calm);
+    await calm.key("2", "Digit2", 50, 1);
+    await calm.key("r", "KeyR", 82, 0, "r");
+    await lookUntil(calm, () => false, 200);
+    await calm.eval(`document.querySelector('#quick-react-pill [data-qr-more]')?.click()`);
+    const react = await lookUntil(calm, (now) => now.open);
+    ok("emoji tap: a reaction closes the window at the tap, so it has no line and nothing of the message",
+      react.open && react.line === null && react.before === "" && !react.hint.includes("Your message"),
+      JSON.stringify({ open: react.open, line: react.line, text: react.before.length }));
+  } finally {
+    await calm.close();
+  }
+
+  // Small and low screens, with and without the keyboard of the search field: the line takes
+  // no height from the emoji, and everything stays inside.
+  for (const [what, width, height, name] of [
+    ["375x667", 375, 667, "se"],
+    ["375x667 with the keyboard up", 375, 387, "se-keyboard"],
+    ["667x375", 667, 375, "667"],
+    ["667x375 with the keyboard up", 667, 190, "667-keyboard"],
+  ]) {
+    const page = await openPhone(`emoji-tap-${name}`, width, height);
+    try {
+      const opened = await openWindow(page);
+      await page.screenshot(`emoji-tap-${name}-dark-0.png`);
+      const at = await tile(page, "Smileys", 2);
+      if (at) await page.tap(at.x, at.y);
+      const tapped = await lookUntil(page, (now) => now.before !== "");
+      await page.screenshot(`emoji-tap-${name}-dark-1.png`);
+      // The window for a reaction is the one without the line.
+      const without = await page.eval(`(() => { const o = document.getElementById('emoji-overlay'); o.classList.add('mr-ep-react');
+        const h = document.getElementById('emoji-scroll').clientHeight; o.classList.remove('mr-ep-react'); return h; })()`);
+      ok(`emoji tap: at ${what} the line costs the emoji no height`,
+        !!opened.line && tapped.gridHeight >= without && tapped.gridHeight === opened.gridHeight && opened.panel.top >= 0 &&
+          opened.line.right <= width && opened.line.width >= 100 && opened.search.width >= 100 &&
+          tapped.before === at?.glyph && tapped.caret.right <= tapped.line.right,
+        JSON.stringify({ grid: tapped.gridHeight, without, panel: opened.panel.top, line: opened.line, search: opened.search.width }));
+    } finally {
+      await page.close();
+    }
+  }
+  for (const [name, width, height] of [["390", 390, 844], ["667", 667, 375]]) {
+    const page = await openPhone(`emoji-tap-${name}-light`, width, height, "light");
+    try {
+      await openWindow(page);
+      await page.screenshot(`emoji-tap-${name}-light-0.png`);
+      for (const n of [1, 9, 4]) {
+        const at = await tile(page, "Smileys", n);
+        if (at) await page.tap(at.x, at.y);
+      }
+      await lookUntil(page, (now) => now.said !== "");
+      await sleep(250);
+      await page.screenshot(`emoji-tap-${name}-light-1.png`);
+    } finally {
+      await page.close();
+    }
+  }
+
+  // At a computer the message box is in sight beside the window: no line, and the footer names
+  // the emoji as before. Shift keeps the window open, and the outline goes to the click.
+  const desk = await Page.open("emoji-tap-desk", demoUrl, 1280, 800);
+  try {
+    await desk.waitText("Rooms");
+    const opened = await openWindow(desk);
+    const at = await tile(desk, null, 11);
+    for (const type of ["mousePressed", "mouseReleased"]) {
+      await desk.cmd("Input.dispatchMouseEvent", {
+        type, x: at.x, y: at.y, button: "left", buttons: type === "mousePressed" ? 1 : 0, clickCount: 1, modifiers: 8,
+      });
+    }
+    const picked = await lookUntil(desk, (now) => now.marked[0] === at.index);
+    await sleep(100);
+    const inBox = await boxText(desk);
+    await desk.screenshot("emoji-tap-desk-1.png");
+    ok("emoji tap: Shift+click at a computer moves the outline to the emoji, the footer names it, and the box shows it",
+      !opened.sheet && picked.open && picked.marked.length === 1 && picked.marked[0] === at.index &&
+        picked.footer?.includes(at.name) && picked.line === null && picked.before === "" && inBox.startsWith(at.glyph),
+      JSON.stringify({ tapped: at.index, marked: picked.marked, line: picked.line, box: inBox.startsWith(at.glyph) }));
+  } finally {
+    await desk.close();
   }
 }
 
@@ -18630,7 +18918,22 @@ if (sessionUrl && part("emoji-web")) {
         h: r ? r.height : 0,
       };
     })()`);
+    // Tapped there, a custom emoji stands in the line as it does in the message box.
+    const customTile = await emotePage.eval(`(() => {
+      const cell = document.querySelectorAll('#emoji-scroll .mr-ep-cell-custom')[1];
+      const r = cell?.getBoundingClientRect();
+      return r ? { x: r.left + r.width / 2, y: r.top + r.height / 2, name: cell.getAttribute('aria-label') } : null;
+    })()`);
+    if (customTile) await emotePage.tap(customTile.x, customTile.y);
+    const customShown = !!customTile && await pollEval(() => emotePage.eval(`(() => {
+      const marked = [...document.querySelectorAll('#emoji-scroll .mr-ep-cell.selected')];
+      return marked.length === 1 && marked[0].getAttribute('aria-label') === ${JSON.stringify(customTile.name)}
+        && document.getElementById('emoji-draft-before').textContent.trimEnd().endsWith(':' + ${JSON.stringify(customTile.name)} + ':');
+    })()`), 5000);
     await emotePage.key("Escape", "Escape", 27);
+    const customInBox = !!customTile && await emotePage.waitText(`:${customTile.name}:`, 5000);
+    ok("emoji-web: a tapped custom emoji has the outline and stands in the line and in the message box by its name",
+      customShown && customInBox, JSON.stringify({ tile: !!customTile, customShown, customInBox }));
 
     ok("emoji-web: custom emoji renders as square blob: <img> in timeline and #emoji-overlay",
       !!timelineEmote && !!pickerEmote,
