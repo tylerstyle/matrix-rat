@@ -16,9 +16,10 @@ type. No new features.
 
 - **The browser app starts sooner.** @NUMBERS from the timed run: 1.9.1 against 1.9.2, 1x and 4x@
   Chromium now uses the compiled code it has kept from the last visit.
-- **The first visit loads @SIZE@** (@SIZE 1.9.1@ with 1.9.1).
+- **The first visit loads 5.14 MiB** (5.23 MiB with 1.9.1), or 7.12 MiB (7.45 MiB) where the web server compresses
+  the files itself.
 - **Saving and playing big files in the browser** goes in small pieces: saving 50 MB takes about 1 MB
-  of the app's memory instead of 50. @iPhone round, if there was one@
+  of the app's memory instead of 50.
 - **The terminal app keeps less memory** after a busy start (Linux with glibc): on an account with 200
   rooms about 102 MB a minute later, instead of 165.
 - **Photos on Android**: getting one ready takes about 0.3 seconds. In Chrome it could take 5 seconds
@@ -40,7 +41,8 @@ type. No new features.
 - **What you type while a new chat is being made** lands in that chat and in no other. The window has a
   **Message** field for it, and closing it asks first if there is something in it.
 - **A draft from last time never gets lost behind what you type now.** If it comes a moment later, it
-  goes above your text, and `Enter` does not send it before you could see it.
+  goes above your text, in the browser once you stop typing for a moment, and `Enter` does not send it
+  before you could see it.
 - **Terminal: what you wrote without a connection** is there after the next start, also when you have
   already begun to write something else, when you had to log in again, or when the store could not take
   it for a while. If matrix-rat cannot tell whether it already has a text, it shows it twice rather than
@@ -75,6 +77,8 @@ type. No new features.
 - **Two tabs:** a page the browser froze in the middle of saving no longer writes over what another tab
   did meanwhile. It loads itself again if nothing is lost by that, and otherwise asks. This was the
   point still open in 1.9.1. A page you come back to with the browser's **Back** loads itself again.
+  A page that stopped because another tab took over names what its **Reload** would lose: an open edit
+  or attached files.
 - **"Later" right after a login**, when matrix-rat asks for the recovery key, opens the topmost room on slow
   devices too.
 

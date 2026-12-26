@@ -101,7 +101,7 @@ fuzz targets run 30 minutes each before the release;
 4560 and 134 at 1.9.1, with 55 tests of the browser build's tools, 29 of the release workflow, 22 of the fuzz
 runner, 20 of the typing measurement and 531 headless browser checks (14 more around a deliberate crash), and
 18 fuzz targets run 30 minutes each before the release;
-@UNIT@ and @SERVER@ at 1.9.2, with 64 tests of the browser build's tools, 29 of the release workflow, 22 of the fuzz
+@UNIT@ and @SERVER@ at 1.9.2, with 66 tests of the browser build's tools, 29 of the release workflow, 22 of the fuzz
 runner, 20 of the typing measurement and @BROWSER@ headless browser checks (@CRASH@ more around a deliberate crash), and
 18 fuzz targets run 30 minutes each before the release;
 besides 16 measurements that are run by hand, 14 at 1.8.0).
