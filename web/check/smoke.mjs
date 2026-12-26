@@ -3743,7 +3743,8 @@ if (part("emoji-tap")) {
     const within = await openWindow(phone);
     const next = await tile(phone, "Smileys", 3);
     await phone.tap(next.x, next.y);
-    const put = await lookUntil(phone, (now) => now.before !== within.before);
+    // (With the two animations of this tap, or they would count as the draw's below.)
+    const put = await lookUntil(phone, (now) => now.before !== within.before && now.flashes.length >= within.flashes.length + 2);
     ok("emoji tap: with the caret within the text, the mark stands there and the emoji goes in before it",
       within.after === recent.glyph.repeat(2) && put.before === within.before + next.glyph && put.after === within.after &&
         put.caret.right <= (put.line?.right ?? 0) - 20,

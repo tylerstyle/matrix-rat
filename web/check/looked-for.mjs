@@ -17,10 +17,13 @@ const SHORTEST = 8;
 // Shorter, and looked for all the same: the password of an account of the test server. It is
 // the same in every run, and no word of the page's has it in it.
 const SHORT_BUT_KNOWN = new Set(["bobpass"]);
+// What can stand between two groups of a recovery key: nothing, a space, a new line, and what a
+// list or an address makes of it (`","`, `+`, `%20`). No letter and no digit, so no word.
+const BETWEEN = "(?:%[0-9A-Fa-f]{2}|[^0-9A-Za-z]){0,6}";
 
 export class LookedFor {
-  // Each value with its kind, how it can be written, and whether an address must not hold it
-  // either.
+  // Each value with its kind, how it can be written (texts, or a pattern), and whether an
+  // address must not hold it either.
   #values = new Map();
 
   // In no console line and in no address.
@@ -49,14 +52,15 @@ export class LookedFor {
   }
 
   // A recovery key, in groups of four characters: the whole of it, and every two groups next to
-  // each other, with the space between them and without. One group alone is no use to anybody
-  // and is met by chance.
+  // each other, whatever sign stands between them. One group alone is no use to anybody and is
+  // met by chance.
   recoveryKey(key) {
     const groups = (key ?? "").split(/\s+/).filter(Boolean);
     this.secret("key", key, groups.join(""));
     for (let at = 1; at < groups.length; at++) {
       const two = groups.slice(at - 1, at + 1);
-      this.secret("key", two.join(" "), two.join(""));
+      const pattern = two.map((group) => group.replace(/[^0-9A-Za-z]/g, "\\$&")).join(BETWEEN);
+      this.#values.set(two.join(""), { kind: "key", forms: [new RegExp(pattern, "g")], inAddresses: true });
     }
   }
 
@@ -112,6 +116,12 @@ export class LookedFor {
     for (const [value, one] of this.#values) {
       if (!counts(one)) continue;
       for (const form of one.forms) {
+        if (form instanceof RegExp) {
+          for (const { 0: text, index } of line.matchAll(form)) {
+            places.push({ start: index, end: index + text.length, kind: one.kind, length: text.length });
+          }
+          continue;
+        }
         for (let at = line.indexOf(form); at >= 0; at = line.indexOf(form, at + 1)) {
           places.push({ start: at, end: at + form.length, kind: one.kind, length: value.length });
         }

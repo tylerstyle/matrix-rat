@@ -1476,9 +1476,9 @@ noted.kept({{ store: "mr-0123456789", tokens: {{ access: "tok/access+1" }}, user
 noted.answered(null);
 const found = (...lines) => noted.inConsole(lines);
 
-// Any two neighbouring groups of a key, with the space and without.
+// Any two neighbouring groups of a key, whatever sign stands between them.
 for (let at = 1; at < groups.length; at++) {{
-  for (const between of [" ", ""]) {{
+  for (const between of [" ", "", "+", "%20", "%2B", "\\n", '","', "', '", " - "]) {{
     const two = groups[at - 1] + between + groups[at];
     assert.deepEqual(found("quiet", `before ${{two}} after`),
       [{{ kind: "key", length: two.length, line: "before … after" }}]);
@@ -1491,6 +1491,10 @@ assert.deepEqual(found(`x ${{groups.slice(3, 6).join(" ")}} x`), [{{ kind: "key"
 // One group alone is no find, nor are two that do not stand next to each other.
 for (const group of groups) assert.deepEqual(found(`a word with ${{group}} in it`), []);
 assert.deepEqual(found(`${{groups[0]}} ${{groups[2]}}`), []);
+assert.deepEqual(found(`${{groups[0]}} and ${{groups[1]}}`), []);
+// The whole key as a list of its groups: one find, and none of them is left.
+const listed = found(JSON.stringify(groups));
+assert.deepEqual(listed.map((one) => [one.kind, one.line]), [["key", '["…"]']]);
 assert.equal(noted.masked(`one ${{groups[4]}} stays`), `one ${{groups[4]}} stays`);
 
 // Two values in one line are two finds, and neither shows the other.
@@ -1502,7 +1506,8 @@ assert.deepEqual(found("bobpass for ANNSDEVICE"), [
 // hold, however they are written there.
 const inAddresses = (address) => noted.inAddresses([address]).map((one) => [one.kind, one.length, one.line]);
 assert.deepEqual(inAddresses("http://h/user/%40ann%3Aexample.org/ANNSDEVICE"), []);
-assert.deepEqual(inAddresses(`http://h/?q=${{encodeURIComponent(groups.slice(1, 3).join(" "))}}`), [["key", 9, "http://h/?q=…"]]);
+assert.deepEqual(inAddresses(`http://h/?q=${{encodeURIComponent(groups.slice(1, 3).join(" "))}}`), [["key", 11, "http://h/?q=…"]]);
+assert.deepEqual(inAddresses(`http://h/?${{new URLSearchParams({{ q: key }})}}`), [["key", 9, "http://h/?q=…"]]);
 assert.deepEqual(inAddresses("http://h/?q=tok%2Faccess%2B1&u=%40ann%3Aexample.org"), [["token", 12, "http://h/?q=…&u=…"]]);
 
 // A value that chance can find is told of, and one without a kind is not taken.
