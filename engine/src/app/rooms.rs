@@ -1060,18 +1060,21 @@ impl App {
                     .rooms
                     .iter()
                     .position(|r| r.id == room_id && r.kind == RoomKind::Knock);
-                if knocked.is_some() {
-                    if !self.worker_live() {
-                        let reason = self.offline_or_demo_reason();
-                        if let Some(Modal::New(popup)) = &mut self.modal {
-                            popup.error = Some(reason.to_owned());
-                        }
-                        return;
+                let not_now = if !self.worker_live() {
+                    Some(self.offline_or_demo_reason())
+                } else if knocked.is_none() {
+                    Some("Your join request is not in the room list yet; try again in a moment")
+                } else {
+                    None
+                };
+                if let Some(why) = not_now {
+                    if let Some(Modal::New(popup)) = &mut self.modal {
+                        popup.error = Some(why.to_owned());
                     }
-                    self.close_manage();
-                    self.ask_to_leave(knocked);
                     return;
                 }
+                self.close_manage();
+                return self.ask_to_leave(knocked);
             }
             PreviewButton::Join | PreviewButton::Knock => {}
         }

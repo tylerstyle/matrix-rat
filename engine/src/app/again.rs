@@ -612,6 +612,34 @@ fn withdraw_at_the_preview_of_a_room_asks_too() {
     }
 }
 
+/// The server knows of a request to join before the room list does. Then there is no question
+/// yet, and least of all is the room joined.
+#[test]
+fn withdraw_at_the_preview_of_a_room_that_is_not_in_the_list_yet_joins_nothing() {
+    for by_key in [true, false] {
+        let mut screen = Screen::new((80, 24));
+        let mut form = NewPopup::new(Stage::Preview);
+        form.preview = Some(preview(PreviewMembership::Knocked));
+        screen.app.modal = Some(Modal::New(Box::new(form)));
+        screen.draw();
+        let at = screen.find("Withdraw request").unwrap();
+        screen.sent();
+        match by_key {
+            true => screen.key(KeyCode::Enter),
+            false => screen.tap(at),
+        }
+        let sent = screen.sent();
+        assert!(sent.is_empty(), "{sent:?}");
+        assert!(
+            screen
+                .find("Your join request is not in the room")
+                .is_some(),
+            "{}",
+            screen.text()
+        );
+    }
+}
+
 /// Whatever the question says is lost, with messages that are caught or not.
 #[test]
 fn a_second_tap_on_log_out_logs_out() {
