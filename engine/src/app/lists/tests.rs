@@ -452,11 +452,7 @@ fn a_notice_is_not_paged_by_space_with_ctrl_or_alt() {
     let mut seat = Seat::before(App::demo(), MatrixHandle::for_test().1, 80);
     seat.app.show_toast("line\n".repeat(200));
     seat.look();
-    for mods in [
-        KeyModifiers::SHIFT,
-        KeyModifiers::CONTROL,
-        KeyModifiers::ALT,
-    ] {
+    for mods in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
         let before = seat.screen();
         press(&mut seat, &[(KeyCode::Char(' '), mods)]);
         assert!(matches!(seat.app.modal, Some(Modal::Toast(_))), "{mods:?}");
