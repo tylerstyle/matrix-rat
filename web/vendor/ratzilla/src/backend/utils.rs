@@ -1,16 +1,8 @@
-#[cfg(feature = "canvas")]
-use crate::utils::{get_screen_size, get_window_size, is_mobile};
 use crate::{backend::color::ansi_to_rgb, error::Error};
-#[cfg(feature = "canvas")]
-use compact_str::{format_compact, CompactString};
 use ratatui::{
     buffer::{Cell, CellWidth},
     style::Modifier,
 };
-#[cfg(feature = "canvas")]
-use ratatui::{layout::Size, style::Color};
-#[cfg(feature = "canvas")]
-use web_sys::HtmlCanvasElement;
 use web_sys::{
     wasm_bindgen::{JsCast, JsValue},
     window, CssStyleDeclaration, Document, Element, HtmlElement, Window,
@@ -355,14 +347,6 @@ pub(crate) fn update_css_field(attribute: CssAttribute, elem: &HtmlElement) -> R
     }
 }
 
-/// Converts a Color to a CSS style.
-#[cfg(feature = "canvas")]
-pub(crate) fn get_canvas_color(color: Color, fallback_color: Color) -> CompactString {
-    let color = ansi_to_rgb(color).unwrap_or_else(|| ansi_to_rgb(fallback_color).unwrap());
-
-    format_compact!("rgb({}, {}, {})", color.0, color.1, color.2)
-}
-
 /// Calculates the number of pixels that can fit in the window.
 pub(crate) fn get_raw_window_size() -> (u16, u16) {
     fn js_val_to_int<I: TryFrom<usize>>(val: JsValue) -> Option<I> {
@@ -384,31 +368,6 @@ pub(crate) fn get_raw_window_size() -> (u16, u16) {
 pub(crate) fn get_raw_screen_size() -> (i32, i32) {
     let s = web_sys::window().unwrap().screen().unwrap();
     (s.width().unwrap(), s.height().unwrap())
-}
-
-/// Returns a buffer based on the screen size.
-#[cfg(feature = "canvas")]
-pub(crate) fn get_sized_buffer() -> Vec<Vec<Cell>> {
-    let size = get_size();
-    vec![vec![Cell::default(); size.width as usize]; size.height as usize]
-}
-
-/// Returns a buffer size based on the screen size.
-#[cfg(feature = "canvas")]
-pub(crate) fn get_size() -> Size {
-    if is_mobile() {
-        get_screen_size()
-    } else {
-        get_window_size()
-    }
-}
-
-/// Returns a buffer based on the canvas size.
-#[cfg(feature = "canvas")]
-pub(crate) fn get_sized_buffer_from_canvas(canvas: &HtmlCanvasElement) -> Vec<Vec<Cell>> {
-    let width = canvas.client_width() as u16 / 10_u16;
-    let height = canvas.client_height() as u16 / 19_u16;
-    vec![vec![Cell::default(); width as usize]; height as usize]
 }
 
 /// Returns the document object from the window.
@@ -439,37 +398,6 @@ pub(crate) fn get_element_by_id_or_body(id: Option<&String>) -> Result<web_sys::
             .ok_or(Error::UnableToRetrieveBody)
             .map(|body| body.into()),
     }
-}
-
-/// Returns the performance object from the window.
-#[cfg(feature = "webgl2")]
-pub(crate) fn performance() -> Result<web_sys::Performance, Error> {
-    Ok(get_window()?
-        .performance()
-        .ok_or(Error::UnableToRetrieveComponent("Performance"))?)
-}
-
-/// Creates a new canvas element in the specified parent element with the
-/// given width and height.
-#[cfg(feature = "canvas")]
-pub(crate) fn create_canvas_in_element(
-    parent: &Element,
-    width: u32,
-    height: u32,
-) -> Result<HtmlCanvasElement, Error> {
-    let element = get_document()?.create_element("canvas")?;
-
-    let canvas = element
-        .clone()
-        .dyn_into::<HtmlCanvasElement>()
-        .map_err(|_| ())
-        .expect("Unable to cast canvas element");
-    canvas.set_width(width);
-    canvas.set_height(height);
-
-    parent.append_child(&element)?;
-
-    Ok(canvas)
 }
 
 /// How many cells after `cell` its glyph covers, as ratatui counts them ([`CellWidth`]:

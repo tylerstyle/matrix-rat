@@ -25,10 +25,6 @@ pub use ratatui;
 // Re-export web_sys crate.
 pub use web_sys;
 
-#[cfg(feature = "canvas")]
-pub use backend::canvas::CanvasBackend;
-#[cfg(feature = "webgl2")]
-pub use backend::webgl2::{FontAtlasConfig, SelectionMode, WebGl2Backend};
 pub use backend::{
     cell_sized::CellSized,
     cursor::CursorShape,
