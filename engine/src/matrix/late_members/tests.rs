@@ -439,6 +439,51 @@ async fn whatever_is_written_in_an_open_room_goes_to_who_came_unheard() {
     }
 }
 
+/// The end of a poll does not wait in the send queue, and the queue may be held while the sync is
+/// down: the list is asked for all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_end_of_a_poll_asks_for_the_list_while_the_queue_is_held() {
+    let (server, room, mut late) =
+        stage(true, 1, |_| fake::Reply::Json(list(&[(fake::ME, "join")]))).await;
+    // One that is never started.
+    let rooms = RoomListService::new(room.client()).await.unwrap();
+    late.list = Some((Arc::new(rooms), Instant::now()));
+    let (timelines, mut events, _watches) =
+        live_timelines_of(room.client(), &crate::matrix::left::LeftRooms::default());
+    let mut timelines = timelines.with_late_members(late.clone());
+    timelines
+        .handle(MatrixCmd::OpenRoom {
+            room_id: ROOM.to_owned(),
+            generation: 1,
+        })
+        .await;
+    timeline_where(&mut events, ROOM, 1, |_| true).await;
+    // The room was opened while the room list was up to date.
+    late.known().in_the_dark.clear();
+    about_to_send(&room).await;
+    let asked_before = lists_asked_for(&server);
+    room.send_queue().set_enabled(false);
+    timelines
+        .handle(MatrixCmd::EndPoll {
+            room_id: ROOM.to_owned(),
+            poll_event_id: "$poll:localhost".to_owned(),
+        })
+        .await;
+    let sent = || {
+        let asked = server.requests();
+        let sent = |request: &fake::Request| request.path.contains("/send/m.room.encrypted/");
+        asked.iter().any(sent)
+    };
+    for _ in 0..1000 {
+        if sent() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(sent(), "the end has to go out");
+    assert_eq!(lists_asked_for(&server), asked_before + 1);
+}
+
 /// The sync is down, and the list was missing before that already. The one that is fetched then
 /// has bob, of whom the counts do not know yet: it is not held against them.
 #[tokio::test]
