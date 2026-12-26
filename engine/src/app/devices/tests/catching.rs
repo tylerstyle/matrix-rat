@@ -704,7 +704,8 @@ fn the_question_before_a_logout_says_that_messages_are_caught() {
     };
     let hint = |app: &mut App, terminal: &mut Terminal<TestBackend>| {
         let words = words(app, terminal, "Settings");
-        assert!(words.contains("Enter again logs out"), "{words}");
+        let key = if app.key_bar { "Tap" } else { "Enter" };
+        assert!(words.contains(&format!("{key} again logs out")), "{words}");
         words
     };
 

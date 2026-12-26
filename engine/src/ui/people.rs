@@ -187,7 +187,7 @@ pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut U
         .position(|e| matches!(e, Entry::Row(index, _) if *index == info.selected));
     // The row that asks stays where it was. Where the question cannot be read, the second
     // press must not count.
-    let asked = info.confirm_prompt().and_then(|prompt| {
+    let asked = info.confirm_prompt(app.key_bar).and_then(|prompt| {
         let line = selected_line.unwrap_or(info.scroll);
         let stay = Drawn::stay(info.drawn, inner, Some(line));
         let list = (line, info.scroll, entries.len());
@@ -196,7 +196,7 @@ pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut U
     if asked.is_none() {
         info.confirm = None;
     }
-    let (status_text, status_role) = user_status_text(info, current, &ctx);
+    let (status_text, status_role) = user_status_text(info, current, &ctx, app.key_bar);
 
     let turned = info.drawn.is_some_and(|drawn| drawn.inner != inner);
     let reveal = std::mem::take(&mut info.reveal) || info.page != page || turned;
@@ -398,8 +398,9 @@ fn user_status_text(
     info: &UserInfoPopup,
     current: Option<UserInfoRow>,
     ctx: &UserInfoCtx,
+    touch: bool,
 ) -> (String, Role) {
-    if let Some(prompt) = info.confirm_prompt() {
+    if let Some(prompt) = info.confirm_prompt(touch) {
         return (sanitize_line(&prompt), Role::Error);
     }
     if let Some(busy) = info.busy {
