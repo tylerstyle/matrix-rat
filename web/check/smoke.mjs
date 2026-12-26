@@ -23956,7 +23956,8 @@ if (sessionUrl && part("session-end")) {
       const hidden = (id) => document.getElementById(id).hidden;
       return {
         text: document.body.textContent.includes(${JSON.stringify(marker)}),
-        typed: [...document.querySelectorAll("input, textarea")].some((el) => el.value.includes(${JSON.stringify(draft)})),
+        draft: document.body.textContent.includes(${JSON.stringify(draft)}) ||
+          [...document.querySelectorAll("input, textarea")].some((el) => el.value.includes(${JSON.stringify(draft)})),
         layers: document.getElementById("avatars").children.length,
         picker: document.getElementById("emoji-scroll").children.length,
         open: ["emoji-overlay", "quick-react-pill", "backdrop", "video-overlay"].filter((id) => !hidden(id)),
@@ -23985,7 +23986,7 @@ if (sessionUrl && part("session-end")) {
     await sleep(100);
     if (!(await tabB.text()).includes(draft)) await tabB.type(draft);
     await tabB.waitText(draft, 5000);
-    const typedInB = (await holds()).typed;
+    const typedInB = (await holds()).draft;
     await tabB.key("e", "KeyE", 69, 1); // Alt-E
     for (let i = 0; i < 30 && before.picker === 0; i++) {
       await sleep(100);
@@ -23997,7 +23998,7 @@ if (sessionUrl && part("session-end")) {
     await api("POST", "logout", {}, laterToken);
     await tabB.waitFor((t) => t.includes("Log in to Matrix") || t.includes("Re-authenticate session"), "the login's end", 60000);
     let after = await holds();
-    for (let i = 0; i < 30 && (after.layers || after.bitmaps || after.urls || after.open.length); i++) {
+    for (let i = 0; i < 30 && (after.layers || after.bitmaps || after.urls || after.picker); i++) {
       await sleep(100);
       after = await holds();
     }
@@ -24030,7 +24031,7 @@ if (sessionUrl && part("session-end")) {
     ok("session-end: a page whose session the server ended holds nothing of the chat behind its login screen",
       openInB && typedInB && before.text && before.layers > 0 && before.bitmaps > 0 && before.picker > 0 &&
         before.open.includes("emoji-overlay") &&
-        !after.text && !after.typed && after.layers === 0 && after.picker === 0 && after.open.every((id) => id === "backdrop") &&
+        !after.text && !after.draft && after.layers === 0 && after.picker === 0 && after.open.every((id) => id === "backdrop") &&
         after.bitmaps === 0 && after.urls === 0,
       JSON.stringify({ openInB, typedInB, before, after }));
   } finally {
