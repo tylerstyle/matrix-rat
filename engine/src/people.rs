@@ -3,7 +3,7 @@
 use std::fmt;
 
 use crate::lineedit::LineEdit;
-use crate::manage::{BanPrompt, Confirm, RoleChooser};
+use crate::manage::{BanPrompt, Confirm, RoleChooser, enter_or_tap};
 use crate::matrix::{
     Change, OwnProfile, OwnProfileAction, RoomMember, UserProfile, UserSharedRoom,
     UserVerifyStatus, fallback_localpart,
@@ -412,23 +412,25 @@ impl UserInfoPopup {
         self.role_chooser = Some(chooser);
     }
 
-    pub fn confirm_prompt(&self) -> Option<String> {
+    /// The question that is open, if any. `touch`: see [`enter_or_tap`].
+    pub fn confirm_prompt(&self, touch: bool) -> Option<String> {
         let name = self.display_name();
+        let key = enter_or_tap(touch);
         Some(match self.confirm.as_ref()? {
             Confirm::NewChat(_) => format!(
-                "Enter again to start one, Esc to stay · no chat with {name} yet; they get an invitation"
+                "{key} again to start one, Esc to stay · no chat with {name} yet; they get an invitation"
             ),
             Confirm::Remove(_) => {
-                format!("Enter again to remove, Esc to keep · {name} will be out of the room")
+                format!("{key} again to remove, Esc to keep · {name} will be out of the room")
             }
             Confirm::Unban(_) => {
-                format!("Enter again to unban, Esc to keep · {name} will be allowed back")
+                format!("{key} again to unban, Esc to keep · {name} will be allowed back")
             }
             Confirm::Ignore(_) => {
-                format!("Enter again to ignore, Esc to stay · {name}'s messages will be hidden")
+                format!("{key} again to ignore, Esc to stay · {name}'s messages will be hidden")
             }
             Confirm::Unignore(_) => format!(
-                "Enter again to stop ignoring, Esc to stay · {name}'s messages will show again"
+                "{key} again to stop ignoring, Esc to stay · {name}'s messages will show again"
             ),
             Confirm::DeclineKnock(_)
             | Confirm::Leave
@@ -577,6 +579,29 @@ mod tests {
             bannable: !own,
             unbannable: false,
             role_editable: true,
+        }
+    }
+
+    /// Where fingers press, a question asks for a tap and names no key but Esc (which the key
+    /// bar has).
+    #[test]
+    fn a_question_on_a_phone_asks_for_a_tap() {
+        let bob = || "@bob:hs".to_owned();
+        for confirm in [
+            Confirm::NewChat(bob()),
+            Confirm::Remove(bob()),
+            Confirm::Unban(bob()),
+            Confirm::Ignore(bob()),
+            Confirm::Unignore(bob()),
+        ] {
+            let mut popup =
+                UserInfoPopup::new(bob(), None, Some("Bob".into()), None, false, 0, 1, 1, false);
+            popup.confirm = Some(confirm);
+            let tap = popup.confirm_prompt(true).unwrap();
+            assert!(tap.starts_with("Tap again to "), "{tap}");
+            assert!(!tap.contains("Enter"), "{tap}");
+            let key = popup.confirm_prompt(false).unwrap();
+            assert_eq!(key.replacen("Enter", "Tap", 1), tap);
         }
     }
 

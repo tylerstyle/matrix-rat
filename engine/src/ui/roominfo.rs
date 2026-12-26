@@ -15,7 +15,7 @@ use crate::app::App;
 use crate::manage::{
     BanPrompt, BrowseTarget, Click, Confirm, InfoPopup, InfoRow, NewPopup, PermAction, RoleChooser,
     RoomSetting, SettingSubview, SpaceChoice, Stage, UNKNOWN_SPACE, address_entries, confirm_keys,
-    notify_label, validate_permissions_draft,
+    enter_or_tap, notify_label, validate_permissions_draft,
 };
 use crate::matrix::{
     PreviewMembership, RoomAllow, RoomGuestAccess, RoomHistory, RoomJoinRule, RoomKnockRequest,
@@ -2572,8 +2572,9 @@ pub(super) fn confirm_prompt(info: &InfoPopup, touch: bool) -> Option<String> {
             .unwrap_or_else(|| user_id.clone())
     };
     let key = if touch { "Tap" } else { "Del" };
+    let enter = enter_or_tap(touch);
     Some(match info.confirm.as_ref()? {
-        Confirm::Leave => info.leave_confirm().to_owned(),
+        Confirm::Leave => info.leave_confirm(touch),
         Confirm::Remove(user_id) => format!(
             "{key} again to remove, Esc to keep · {} will be out of the room",
             name(user_id)
@@ -2595,11 +2596,11 @@ pub(super) fn confirm_prompt(info: &InfoPopup, touch: bool) -> Option<String> {
             name(user_id)
         ),
         Confirm::NewChat(user_id) => format!(
-            "Enter again to start one, Esc to stay · no chat with {} yet; they get an invitation",
+            "{enter} again to start one, Esc to stay · no chat with {} yet; they get an invitation",
             name(user_id)
         ),
         Confirm::RemoveFromSpace => format!(
-            "Enter again to remove, Esc to keep · {} will no longer list this room",
+            "{enter} again to remove, Esc to keep · {} will no longer list this room",
             info.in_space
                 .as_ref()
                 .map_or("the space", |space| space.name.as_str())
@@ -3820,7 +3821,13 @@ pub(super) fn role_chooser_rows(chooser: &RoleChooser, room: usize) -> usize {
 }
 
 /// What is asked before the last admin gives it up; the end of the line may be cut.
-pub(super) const LAST_ADMIN: &str = "Last admin! Press Enter again";
+pub(super) fn last_admin(touch: bool) -> &'static str {
+    if touch {
+        "Last admin! Tap again"
+    } else {
+        "Last admin! Press Enter again"
+    }
+}
 
 /// Inline role picker drawn on the last `rows` rows of `area` in Room Info and User Info.
 /// In a low window the line above it goes first; then the options scroll, and the heading
@@ -3851,7 +3858,10 @@ pub(super) fn draw_role_chooser(
     let top = area.bottom() - shown as u16;
     if heading && top > area.y {
         let (head, role) = if chooser.confirm_last_admin {
-            (format!("{LAST_ADMIN} to demote yourself."), Role::Error)
+            (
+                format!("{} to demote yourself.", last_admin(app.key_bar)),
+                Role::Error,
+            )
         } else {
             (
                 format!("Change role for {}", sanitize_line(&chooser.name)),
@@ -7909,6 +7919,48 @@ mod tests {
             }
         }
         assert!(declined, "tapping decline twice did not decline knock");
+    }
+
+    /// Also the questions that Enter answers on a keyboard.
+    #[test]
+    fn every_question_about_a_room_asks_for_a_tap_on_a_phone() {
+        use crate::model::RoomKind::{Invite, Knock, Person, Room};
+        let bob = || "@bob:example.org".to_owned();
+        for (kind, leave) in [
+            (Room, "Tap again to leave, Esc to stay"),
+            (Person, "Tap again to leave, Esc to stay"),
+            (Invite, "Tap again to decline, Esc to keep it"),
+            (Knock, "Tap again to withdraw, Esc to keep waiting"),
+        ] {
+            let mut info = InfoPopup::new("!room:example.org", "Room", kind);
+            info.confirm = Some(Confirm::Leave);
+            let tap = confirm_prompt(&info, true).unwrap();
+            assert_eq!(confirm_keys(&tap), leave);
+            for confirm in [
+                Confirm::Leave,
+                Confirm::Remove(bob()),
+                Confirm::DeclineKnock(bob()),
+                Confirm::Unban(bob()),
+                Confirm::NewChat(bob()),
+                Confirm::RemoveFromSpace,
+                Confirm::RemoveChild("!child:example.org".into()),
+            ] {
+                info.confirm = Some(confirm);
+                let tap = confirm_prompt(&info, true).unwrap();
+                assert!(tap.starts_with("Tap again to "), "{tap}");
+                let key = confirm_prompt(&info, false).unwrap();
+                let (name, rest) = key.split_once(' ').unwrap();
+                assert!(matches!(name, "Enter" | "Del"), "{key}");
+                assert_eq!(tap, format!("Tap {rest}"));
+            }
+        }
+        let mut space = InfoPopup::new("!space:example.org", "Team", Room);
+        space.space = true;
+        space.confirm = Some(Confirm::Leave);
+        assert_eq!(
+            confirm_prompt(&space, true).unwrap(),
+            "Tap again to leave, Esc to stay · the rooms in it are not left"
+        );
     }
 
     #[test]

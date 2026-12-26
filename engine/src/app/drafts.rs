@@ -1299,6 +1299,16 @@ impl App {
         there.then_some(text)
     }
 
+    /// Nothing went out, as the user may not have seen all of it: once more, please. On a
+    /// phone it is the button beside the message box that sends (Enter there may begin a line).
+    pub(super) fn ask_to_send_again(&mut self, what: &str) {
+        let press = match self.key_bar {
+            true => format!("Tap {}", crate::ui::composer::SEND_GLYPH),
+            false => "Press Enter".to_owned(),
+        };
+        self.show_toast(format!("{press} again to send {what}"));
+    }
+
     /// Enter: a stored draft that came into the composer while the user typed goes out only
     /// once they had a look at it ([`Self::look_at_unseen_draft`]). Until then what they
     /// wrote below it goes alone, and the draft is back in the composer after that, as
@@ -1312,7 +1322,7 @@ impl App {
         };
         let text = self.composer.text().to_owned();
         if !self.attachments().is_empty() {
-            self.show_toast("Press Enter again to send the files");
+            self.ask_to_send_again("the files");
             return Hold::Enter;
         }
         if text[draft.len()..].trim().is_empty() {
@@ -1320,7 +1330,7 @@ impl App {
         }
         let reply = self.drafts.unseen.as_ref().is_some_and(|it| it.reply);
         if reply && matches!(self.compose_mode, ComposeMode::Reply(_)) {
-            self.show_toast("Press Enter again to send the reply");
+            self.ask_to_send_again("the reply");
             return Hold::Enter;
         }
         let before = Box::new(BeforeEnter {

@@ -1100,7 +1100,7 @@ impl App {
             if written && files.iter().all(|file| back.contains(&file.source)) {
                 return false;
             }
-            self.show_toast("Press Enter again to send the files");
+            self.ask_to_send_again("the files");
             return true;
         }
         // Never send what is not on the screen.
@@ -1246,7 +1246,7 @@ impl App {
             || now_edit != pending.compose_edit
             || now_reply_id != pending.reply_target_event_id
         {
-            self.show_toast("Press Enter again to send the files");
+            self.ask_to_send_again("the files");
             self.dirty = true;
             return;
         }
@@ -2987,6 +2987,11 @@ mod tests {
         app.on_event(key(KeyCode::Enter));
         assert!(sent(&mut commands).is_empty());
         assert_eq!(toast(&app), "Press Enter again to send the files");
+        app.set_key_bar(true);
+        app.on_event(key(KeyCode::Enter));
+        assert!(sent(&mut commands).is_empty());
+        assert_eq!(toast(&app), "Tap ➤ again to send the files");
+        app.set_key_bar(false);
         assert_eq!(names(&app), ["new.txt", "2.txt"]);
         assert_eq!(app.composer.text(), "of the new one");
         app.after_a_pause();

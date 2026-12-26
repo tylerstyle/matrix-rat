@@ -3076,16 +3076,17 @@ impl InfoPopup {
 
     /// The question before leaving: the keys first, so that a narrow window cuts the
     /// explanation and not them. `Self::confirm_keys` is the part that must fit.
-    pub fn leave_confirm(&self) -> &'static str {
-        if self.invited() {
-            "Enter again to decline, Esc to keep it"
+    pub fn leave_confirm(&self, touch: bool) -> String {
+        let ask = if self.invited() {
+            "to decline, Esc to keep it"
         } else if self.knocked() {
-            "Enter again to withdraw, Esc to keep waiting"
+            "to withdraw, Esc to keep waiting"
         } else if self.space {
-            "Enter again to leave, Esc to stay · the rooms in it are not left"
+            "to leave, Esc to stay · the rooms in it are not left"
         } else {
-            "Enter again to leave, Esc to stay · this device forgets the room"
-        }
+            "to leave, Esc to stay · this device forgets the room"
+        };
+        format!("{} again {ask}", enter_or_tap(touch))
     }
 
     /// The user opens or closes "Room settings". What stands below has other numbers then.
@@ -3145,6 +3146,12 @@ impl InfoPopup {
             RoomSetting::Upgrade => !self.space && self.upgrade_refused().is_none(),
         }
     }
+}
+
+/// What a question calls the second press that says yes. `touch`: the key bar is shown, and
+/// the user has tapped the row.
+pub fn enter_or_tap(touch: bool) -> &'static str {
+    if touch { "Tap" } else { "Enter" }
 }
 
 /// The part of a confirmation that names the keys: `prompt` up to its first `·`.
