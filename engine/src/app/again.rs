@@ -11,6 +11,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use super::App;
 use super::inventory::{extra_sweep_fixtures, fixtures};
 use crate::action::{Action, Pane};
+use crate::images::{Graphics, ImageStore};
 use crate::input::{
     InputEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
     MouseEventKind, ShellCommand,
@@ -1800,4 +1801,85 @@ fn three_quick_enters_on_log_out_only_ask() {
     screen.key(KeyCode::Enter);
     let sent = screen.sent();
     assert!(out(&sent), "{sent:?}");
+}
+
+/// A picture that Enter opened from the gallery stays open while it is down, and so does the
+/// list when Enter closed the picture.
+#[test]
+fn an_enter_that_is_held_down_in_the_gallery_opens_one_picture() {
+    for (platform, kind) in HELD {
+        let clock = GivenClock::start();
+        let mut screen = moderated_on(platform, (80, 24));
+        screen.app.images = ImageStore::new(Graphics::halfblocks());
+        let room = screen.app.active;
+        let picture = crate::gallery::testing::with_picture("$1", 1_796_731_200_000);
+        screen.app.rooms[room].messages = vec![picture];
+        screen.app.perform(Action::OpenGallery);
+        screen.draw();
+        assert!(matches!(screen.app.modal, Some(Modal::Gallery(_))));
+        clock.pass(GUARD);
+        screen.key(KeyCode::Enter);
+        assert!(screen.app.images.viewer_open(), "{}", screen.text());
+        hold_enter(&mut screen, &clock, kind);
+        assert!(screen.app.images.viewer_open(), "{platform:?} {kind:?}");
+        clock.pass(GUARD);
+        screen.key(KeyCode::Enter);
+        assert!(matches!(screen.app.modal, Some(Modal::Gallery(_))));
+        hold_enter(&mut screen, &clock, kind);
+        assert!(!screen.app.images.viewer_open(), "{platform:?} {kind:?}");
+    }
+}
+
+/// Before a large file is saved or opened the app asks for the same key again: held down, it
+/// asks and does not answer, whichever key it is and wherever it was pressed.
+#[test]
+fn a_key_that_is_held_down_asks_about_a_large_file_and_saves_none() {
+    let saves = |sent: &[MatrixCmd]| {
+        let saves = |sent: &&MatrixCmd| matches!(sent, MatrixCmd::SaveFile { .. });
+        sent.iter().filter(saves).count()
+    };
+    let in_chat: Open = |screen| {
+        screen.app.focus = Pane::Timeline;
+        screen.app.timeline.selected = Some(0);
+        // (A key that types nothing asks as well.)
+        let f5 = (KeyCode::F(5), KeyModifiers::NONE);
+        let timeline = crate::keymap::Context::Timeline;
+        let keys = &mut screen.app.keymap;
+        keys.apply_rebind(timeline, Action::Save, f5.0, f5.1);
+    };
+    let in_gallery: Open = |screen| {
+        screen.app.perform(Action::OpenGallery);
+        let shown = screen.text();
+        assert!(
+            matches!(screen.app.modal, Some(Modal::Gallery(_))),
+            "{shown}"
+        );
+    };
+    for (place, open, code) in [
+        ("chat", in_chat, KeyCode::Char('o')),
+        ("chat", in_chat, KeyCode::F(5)),
+        ("gallery", in_gallery, KeyCode::Char('s')),
+        ("gallery", in_gallery, KeyCode::Enter),
+    ] {
+        for kind in [KeyEventKind::Repeat, KeyEventKind::Press] {
+            let clock = GivenClock::start();
+            let mut screen = moderated_on(Platform::Terminal, (80, 24));
+            let room = screen.app.active;
+            let film = crate::app::files::tests::file_message("film.bin", 3_000_000_000);
+            screen.app.rooms[room].messages = vec![film];
+            open(&mut screen);
+            screen.draw();
+            clock.pass(GUARD);
+            screen.sent();
+            screen.key(code);
+            let key = KeyEvent::new(code, KeyModifiers::NONE);
+            hold(&mut screen, &clock, KeyEvent { kind, ..key });
+            let sent = screen.sent();
+            assert_eq!(saves(&sent), 0, "{place}, {code:?} {kind:?}: {sent:?}");
+            clock.pass(GUARD);
+            screen.key(code);
+            let sent = screen.sent();
+            assert_eq!(saves(&sent), 1, "{place}, {code:?} {kind:?}: {sent:?}");
+        }
+    }
 }

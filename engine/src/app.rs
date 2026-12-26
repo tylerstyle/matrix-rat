@@ -843,6 +843,8 @@ pub struct App {
     modal_gen: u64,
     /// Until when an Enter is still the one that opened the window ([`held`]).
     enter_opened: Option<Instant>,
+    /// What the last key or click asked, for the same to answer (see `held`).
+    asked: Option<held::Asked>,
     /// Bounded queue of `(request_id, active text target)` pairs recorded when async
     /// `OsRequest::ReadClipboard { id }` calls were issued, so late or out-of-order
     /// clipboard reads are matched by ID, never mis-paired after a dropped/hung read,
@@ -1526,6 +1528,7 @@ impl App {
             fs_queries: fs_query::FsQueryState::default(),
             modal_gen: 0,
             enter_opened: None,
+            asked: None,
             pending_pastes: std::collections::VecDeque::new(),
             next_paste_id: 1,
             rooms,
@@ -4597,6 +4600,7 @@ impl App {
             help_open: _,
             help_lines: _,
             enter_opened: _,
+            asked: _,
             key_bar_latch: _,
             dragging_splitter: _,
             typing_from: _,
@@ -8902,6 +8906,7 @@ impl App {
         }
         let window = self.window_open();
         self.take_key(key, from);
+        self.note_asked(key);
         if key.code == KeyCode::Enter {
             self.note_enter(window);
         }

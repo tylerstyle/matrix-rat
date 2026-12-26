@@ -27,7 +27,7 @@ use std::time::Duration;
 use super::App;
 use crate::action::Action;
 use crate::devices::{KeysStage, SessionStage};
-use crate::input::{KeyCode, KeyEvent, KeyEventKind};
+use crate::input::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crate::keymap::EditorStage;
 #[cfg(doc)]
 use crate::manage::InfoPopup;
@@ -49,11 +49,18 @@ fn same_press(until: Instant, held: bool) -> Option<Instant> {
     (held || now < until).then(|| until.max(now + APART))
 }
 
-/// The window that is open: which kind (`None` for the help), which of those opened so far, and
-/// which page of it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Modal(Discriminant<Modal>),
+    Help,
+    /// The picture viewer.
+    Viewer,
+}
+
+/// The window that is open: which kind, which of those opened so far, and which page of it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Window {
-    kind: Option<Discriminant<Modal>>,
+    kind: Kind,
     opened: u64,
     stage: Option<Stage>,
     ban: bool,
@@ -88,7 +95,6 @@ fn enter_in(modal: &Modal) -> Enter {
         | Modal::GlobalSearch(_)
         | Modal::Pinned(_)
         | Modal::Threads(_)
-        | Modal::Gallery(_)
         | Modal::Details(_)
         | Modal::Doctor(_)
         | Modal::CrashNote(_) => return Enter::Shows,
@@ -136,7 +142,9 @@ fn enter_in(modal: &Modal) -> Enter {
         Modal::Palette(palette) => palette.pick.is_some(),
         // Else it goes into the draft.
         Modal::Emoji(picker) => picker.react_to.is_some(),
-        Modal::OwnProfile(_) | Modal::Saved(_) | Modal::PollForm(_) => false,
+        // (The gallery saves and opens files, too: what it asks before a large one is for
+        // [`App::asks_for_it_again`].)
+        Modal::Gallery(_) | Modal::OwnProfile(_) | Modal::Saved(_) | Modal::PollForm(_) => false,
         Modal::QuickReact(_)
         | Modal::Stickers(_)
         | Modal::PollVote(_)
@@ -153,12 +161,30 @@ fn enter_in(modal: &Modal) -> Enter {
     if settles { Enter::Settles } else { Enter::Acts }
 }
 
+/// Something was asked that the same key answers, or another way to the same thing: whether to
+/// quit all the same, or to save a large file.
+pub(super) struct Asked {
+    /// `None` until the key that asked is done with, and after a click.
+    by: Option<(KeyCode, KeyModifiers)>,
+    until: Instant,
+}
+
+impl Asked {
+    /// For the tests: until when.
+    #[cfg(test)]
+    pub(super) fn until(&mut self) -> &mut Instant {
+        &mut self.until
+    }
+}
+
 impl App {
     pub(super) fn window_open(&self) -> Option<Window> {
-        let kind = self.modal.as_ref().map(std::mem::discriminant);
-        if kind.is_none() && !self.help_open {
-            return None;
-        }
+        let kind = match &self.modal {
+            Some(modal) => Kind::Modal(std::mem::discriminant(modal)),
+            None if self.help_open => Kind::Help,
+            None if self.images.viewer_open() => Kind::Viewer,
+            None => return None,
+        };
         Some(Window {
             kind,
             opened: self.modal_gen,
@@ -172,10 +198,13 @@ impl App {
         })
     }
 
-    /// Whether `key` goes nowhere: an Enter that is still the one that opened the window, or a
-    /// key that is held and has just asked the question it would answer.
+    /// Whether `key` goes nowhere: it is still the press that asked something or that opened the
+    /// window, or a key that is held and has just asked the question it would answer.
     pub(super) fn is_held(&mut self, key: KeyEvent) -> bool {
         let held = key.kind == KeyEventKind::Repeat;
+        if self.still_asks(key, held) {
+            return true;
+        }
         if key.code != KeyCode::Enter {
             self.enter_let_go();
             return held && self.key_answers(key);
@@ -185,8 +214,8 @@ impl App {
         let opened = self.enter_opened.is_some();
         let enter = match &self.modal {
             Some(modal) => enter_in(modal),
-            // Enter closes the help.
-            None if self.help_open => Enter::Acts,
+            // It closes either, or plays the video that the viewer shows.
+            None if self.help_open || self.images.viewer_open() => Enter::Acts,
             None => return false,
         };
         match enter {
@@ -194,6 +223,33 @@ impl App {
             Enter::Acts => held || (opened && !self.platform.tells_held_keys()),
             Enter::Settles => held || opened,
         }
+    }
+
+    /// Something was asked, and whoever does it once more means it. The key that asked is
+    /// another press only as an Enter is that opened a window, wherever it was pressed: held
+    /// down, it would quit, or save the file, right after it asked.
+    pub(super) fn asks_for_it_again(&mut self) {
+        self.asked = Some(Asked {
+            by: None,
+            until: Instant::now() + GUARD,
+        });
+    }
+
+    /// `key` was done with: what it asked is asked by it.
+    pub(super) fn note_asked(&mut self, key: KeyEvent) {
+        if let Some(asked) = &mut self.asked {
+            asked.by.get_or_insert((key.code, key.modifiers));
+        }
+    }
+
+    /// Whether `key` is still the press that asked something.
+    fn still_asks(&mut self, key: KeyEvent, held: bool) -> bool {
+        let same = |asked: &Asked| asked.by == Some((key.code, key.modifiers));
+        self.asked = self.asked.take().filter(same).and_then(|asked| {
+            let until = same_press(asked.until, held)?;
+            Some(Asked { until, ..asked })
+        });
+        self.asked.is_some()
     }
 
     /// Whether something is asked that `key`, which is not Enter, would answer: the key that
@@ -228,9 +284,10 @@ impl App {
         }
     }
 
-    /// Something else was done than pressing Enter: the next one is another press.
+    /// Something else was done than pressing a key again: the next one is another press.
     pub(super) fn enter_let_go(&mut self) {
         self.enter_opened = None;
+        self.asked = None;
     }
 
     /// Enter was done with, `before` was the window until then: whether it opened another.

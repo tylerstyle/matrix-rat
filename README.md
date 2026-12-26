@@ -359,7 +359,8 @@ that an `Enter` opens, from the palette or a menu: while that one is down it doe
 second `Enter` right after it runs the first entry of a menu, or changes the setting, at once in the
 browser, which tells it from a held one. Most terminals do not, and there it counts after that
 moment, as it does everywhere for a question, a sticker, a reaction, a vote and the room to forward
-a message to. Where the browser or the terminal tells a held key from one that is pressed again, no question
+a message to. The key that asks before a large file is saved is another press only after a moment,
+too. Where the browser or the terminal tells a held key from one that is pressed again, no question
 at all is answered by the key that asked it, be it `Enter`, `Del` or another.
 
 | Command | Does |
