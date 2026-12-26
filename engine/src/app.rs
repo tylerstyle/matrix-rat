@@ -2706,7 +2706,11 @@ impl App {
             self.dirty = true;
             return;
         }
-        self.on_paste(&text);
+        // A secret is taken as it is, as from a paste of the terminal (`on_event`). One
+        // below an empty line is what was meant: not nothing, without a word.
+        if !self.paste_secret(text.trim_start_matches(['\n', '\r'])) {
+            self.on_paste(&text);
+        }
     }
 
     /// The shell could not read text from the clipboard (`OsRequest::ReadClipboard { id }`
@@ -9064,12 +9068,8 @@ impl App {
                 }
                 return;
             }
-            Some(Modal::Recovery(form)) => {
-                if !form.busy {
-                    form.key.paste(devices::key_on_one_line(&text).trim());
-                }
-                return;
-            }
+            // Its key went to its field before this (`paste_secret`), or is at work.
+            Some(Modal::Recovery(_)) => return,
             Some(Modal::Emoji(picker)) => {
                 if picker.query.paste(first_line).changed() {
                     picker.refilter();
@@ -9082,7 +9082,7 @@ impl App {
                 }
                 return;
             }
-            Some(Modal::Verify(_)) => return self.on_verify_paste(first_line),
+            Some(Modal::Verify(popup)) => return popup.still_typed(),
             Some(Modal::Palette(palette)) => {
                 if palette.query.paste(first_line).changed() {
                     palette.on_query_changed();

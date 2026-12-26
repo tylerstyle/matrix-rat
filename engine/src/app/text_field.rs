@@ -2193,7 +2193,11 @@ mod tests {
                 hook: None,
             },
             Case {
-                setup: |app| app.modal = Some(Modal::Login(login(2))),
+                setup: |app| {
+                    let mut form = login(2);
+                    form.set_attempt_error("wrong password".into());
+                    app.modal = Some(Modal::Login(form));
+                },
                 kind: LOGIN_PW,
                 label: "Password",
                 text: "pw",
@@ -2201,7 +2205,9 @@ mod tests {
                 submit: "Log in",
                 enter: EnterHint::Go,
                 typed: " hunter2 ",
-                hook: None,
+                hook: Some(
+                    |app| matches!(&app.modal, Some(Modal::Login(form)) if form.error.is_none()),
+                ),
             },
             Case {
                 setup: |app| {
@@ -2870,6 +2876,32 @@ mod tests {
             },
             Case {
                 setup: |app| {
+                    let mut form = crate::recovery::SetUpForm::new(false, false);
+                    form.step = crate::recovery::SetUpStep::Password {
+                        field: LineEdit::secret(),
+                        rejected: true,
+                    };
+                    app.modal = keys(KeysStage::SetUp(form));
+                },
+                kind: LOGIN_PW,
+                label: "Password",
+                text: "",
+                cursor: 0,
+                submit: "Continue",
+                enter: EnterHint::Go,
+                typed: "hunter2",
+                hook: Some(|app| {
+                    matches!(&app.modal, Some(Modal::Keys(p)) if matches!(
+                        &p.stage,
+                        KeysStage::SetUp(f) if matches!(
+                            f.step,
+                            crate::recovery::SetUpStep::Password { rejected: false, .. }
+                        )
+                    ))
+                }),
+            },
+            Case {
+                setup: |app| {
                     let form = CatchForm::open(Some(crate::matrix::Catching::Off));
                     app.modal = keys(KeysStage::Catch(form));
                 },
@@ -3206,6 +3238,107 @@ mod tests {
         ]
         .into();
         assert_eq!(seen, all);
+    }
+
+    /// A paste of the terminal and one by the "Paste text" button or the key bar put the
+    /// same text into every field that holds a secret: a password or a passphrase as its
+    /// first line came, with every space, a recovery key whole. What was said of the last
+    /// try goes with either.
+    #[test]
+    fn every_secret_is_pasted_the_same_by_the_terminal_and_by_the_buttons() {
+        let by_terminal = |app: &mut App, text: &str| {
+            app.on_event(InputEvent::Paste(text.to_owned()));
+        };
+        // How many of the popups draw the button "Paste text"; the key bar has one always.
+        let drawn = std::cell::Cell::new(0);
+        let by_a_button = |app: &mut App, text: &str, key_bar: bool| {
+            app.set_platform(crate::platform::Platform::Browser);
+            app.set_key_bar(key_bar);
+            draw_at(app, 100, 40);
+            app.take_os_requests();
+            let button = app.hits.rect_of(crate::ui::hit::HitId::PasteText);
+            match button.filter(|_| !key_bar) {
+                Some(rect) => {
+                    drawn.set(drawn.get() + 1);
+                    let left = crate::input::MouseButton::Left;
+                    press(app, left, (rect.x + 1, rect.y));
+                }
+                None => shell(app, ShellCommand::Paste),
+            }
+            let asked = app.take_os_requests();
+            let [crate::app::OsRequest::ReadClipboard { id }] = asked.as_slice() else {
+                panic!("the clipboard was not asked for: {asked:?}");
+            };
+            app.on_clipboard_paste(*id, text.to_owned());
+        };
+        type Way<'a> = (&'static str, &'a dyn Fn(&mut App, &str));
+        let ways: [Way; 3] = [
+            ("the terminal", &by_terminal),
+            ("the key bar", &|app, text| by_a_button(app, text, true)),
+            ("the button", &|app, text| by_a_button(app, text, false)),
+        ];
+        let mut secrets = 0;
+        let mut wrong = Vec::new();
+        for (at, case) in cases().into_iter().enumerate() {
+            if !matches!(case.kind, TextKind::Secret { .. }) {
+                continue;
+            }
+            secrets += 1;
+            let (text, given) = if case.kind == RECOVERY {
+                ("EsTx 1234\n  ABCD EFGH\n", "EsTx 1234 ABCD EFGH")
+            } else {
+                ("  correct horse  \nnot this", "  correct horse  ")
+            };
+            for (way, paste) in ways {
+                let (mut app, _commands) = demo();
+                (case.setup)(&mut app);
+                match app.modal.as_mut() {
+                    Some(Modal::Login(form)) => form.password = LineEdit::secret(),
+                    Some(Modal::Recovery(form)) => form.key = LineEdit::secret(),
+                    Some(Modal::Verify(popup)) => popup.password = Some(LineEdit::secret()),
+                    Some(Modal::Keys(popup)) => {
+                        if let KeysStage::Export(form) = &mut popup.stage {
+                            form.passphrase = LineEdit::secret();
+                        }
+                    }
+                    _ => {}
+                }
+                paste(&mut app, text);
+                let what = format!("{at} {}, by {way}", case.label);
+                let there = app.text_focus().map(|focus| focus.text().to_owned());
+                if there.as_deref() != Some(given) {
+                    wrong.push((what, there));
+                } else if case.hook.is_some_and(|hook| !hook(&app)) {
+                    wrong.push((format!("{what}: the error stayed"), None));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        // The login, the recovery key, setting up cross-signing, signing a session out,
+        // the passphrase of an export (twice) and of an import, setting up recovery, and
+        // catching messages. A new one needs a case above.
+        assert_eq!(secrets, 9);
+        // Not in the file popups of the keys.
+        assert_eq!(drawn.get(), 6);
+    }
+
+    /// A password copied with an empty line before it: the button takes the line it is on,
+    /// as it always did, rather than nothing without a word.
+    #[test]
+    fn an_empty_first_line_is_no_password_to_the_paste_button() {
+        let (mut app, _commands) = demo();
+        app.set_platform(crate::platform::Platform::Browser);
+        let mut form = login(2);
+        form.password = LineEdit::secret();
+        app.modal = Some(Modal::Login(form));
+        app.take_os_requests();
+        shell(&mut app, ShellCommand::Paste);
+        let asked = app.take_os_requests();
+        let [crate::app::OsRequest::ReadClipboard { id }] = asked.as_slice() else {
+            panic!("the clipboard was not asked for: {asked:?}");
+        };
+        app.on_clipboard_paste(*id, "\r\n\nhunter2 \n".to_owned());
+        assert_eq!(app.text_focus().unwrap().text(), "hunter2 ");
     }
 
     /// The popups and states without a text field in focus, and the help and the

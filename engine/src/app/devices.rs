@@ -20,7 +20,7 @@ use crate::verify::{VerifyPopup, keys_missing};
 /// was wrapped it comes in several, and the space between its groups means nothing: they
 /// are put together. One that came on a single line stays as it is. The copy is wiped, and
 /// its buffer never grows (that would leave part of the key behind).
-pub(super) fn key_on_one_line(raw: &str) -> zeroize::Zeroizing<String> {
+fn key_on_one_line(raw: &str) -> zeroize::Zeroizing<String> {
     let lines = || {
         raw.split(['\n', '\r'])
             .filter(|line| !line.trim().is_empty())
@@ -1022,10 +1022,25 @@ impl App {
         let Some(field) = field.filter(|field| field.is_secret()) else {
             return false;
         };
-        if recovery_key {
-            field.paste(&key_on_one_line(raw));
+        let outcome = if recovery_key {
+            field.paste(&key_on_one_line(raw))
         } else {
-            field.paste(raw);
+            field.paste(raw)
+        };
+        // What was said of the last try goes, as with typing.
+        if outcome.changed() {
+            match &mut self.modal {
+                Some(Modal::Login(form)) => form.clear_attempt_error(),
+                Some(Modal::Keys(popup)) => {
+                    if let KeysStage::SetUp(form) = &mut popup.stage
+                        && let crate::recovery::SetUpStep::Password { rejected, .. } =
+                            &mut form.step
+                    {
+                        *rejected = false;
+                    }
+                }
+                _ => {}
+            }
         }
         self.dirty = true;
         true
@@ -1040,13 +1055,6 @@ impl App {
                 SessionStage::Rename(rename) if rename.request.is_none() => {
                     if rename.name.paste(first_line).changed() {
                         rename.error = None;
-                    }
-                }
-                SessionStage::SignOut(sign_out) if sign_out.typing() => {
-                    if let Some(password) = &mut sign_out.password
-                        && password.paste(first_line).changed()
-                    {
-                        sign_out.error = None;
                     }
                 }
                 SessionStage::Grant(grant) => {
