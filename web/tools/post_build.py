@@ -402,12 +402,24 @@ CRASH_OVERLAY_PLACEHOLDERS: tuple[tuple[str, str], ...] = (
 )
 
 
+def strip_leading_comments(code: str) -> str:
+    """Drops the file-top `//` comment block (and any blank lines right after it) so
+    source-level documentation in web/db_gate.js and web/crash_overlay.js is not shipped to
+    every visitor in loader-<hash>.js."""
+    lines = code.splitlines(keepends=True)
+    i = 0
+    while i < len(lines) and (lines[i].startswith("//") or not lines[i].strip()):
+        i += 1
+    return "".join(lines[i:])
+
+
 def load_db_gate(repo_root: Path = REPO_ROOT) -> str:
     """Reads web/db_gate.js, the IndexedDB write gate placed ahead of the crash overlay."""
     try:
         code = (repo_root / "web" / DB_GATE).read_text(encoding="utf-8")
     except OSError as exc:
         raise PostBuildError("db_gate.js could not be read") from exc
+    code = strip_leading_comments(code)
     if not code.strip():
         raise PostBuildError("db_gate.js is empty")
     return code if code.endswith("\n") else code + "\n"
@@ -430,6 +442,7 @@ def load_crash_overlay(repo_root: Path = REPO_ROOT) -> str:
         template = (repo_root / "web" / CRASH_OVERLAY).read_text(encoding="utf-8")
     except OSError as exc:
         raise PostBuildError("crash_overlay.js could not be read") from exc
+    template = strip_leading_comments(template)
     if not template.strip():
         raise PostBuildError("crash_overlay.js is empty")
     overlay = fill_crash_overlay(template)

@@ -1980,6 +1980,14 @@ class PrecompressTests(unittest.TestCase):
             self.assertIn(marker, template)
             self.assertNotIn(marker, filled)
 
+        # File-top `//` documentation headers stay in source files and are not shipped in loader-*.js.
+        loaded_gate = post_build.load_db_gate(REPO_ROOT)
+        loaded_overlay = post_build.load_crash_overlay(REPO_ROOT)
+        self.assertFalse(loaded_gate.startswith("//"))
+        self.assertFalse(loaded_overlay.startswith("//"))
+        self.assertTrue(loaded_overlay.startswith(loaded_gate))
+        self.assertFalse(loaded_overlay[len(loaded_gate) :].startswith("//"))
+
         first_marker = post_build.CRASH_OVERLAY_PLACEHOLDERS[0][0]
         with self.assertRaises(post_build.PostBuildError):
             post_build.fill_crash_overlay(template.replace(first_marker, '""'))
@@ -1998,16 +2006,17 @@ class PrecompressTests(unittest.TestCase):
                     post_build.run_post_build(stage, root, fake_build_env(root))
                 self.assertNotIn(str(root), str(ctx.exception))
 
-            with tempfile.TemporaryDirectory() as td:
-                root = Path(td)
-                make_fake_repo(root)
-                (root / "web" / name).write_text("   \n", encoding="utf-8")
-                stage = root / "stage"
-                stage.mkdir()
-                make_staged_site(stage)
-                with self.assertRaises(post_build.PostBuildError) as ctx:
-                    post_build.run_post_build(stage, root, fake_build_env(root))
-                self.assertNotIn(str(root), str(ctx.exception))
+            for blank in ("   \n", "// only a header comment\n\n"):
+                with tempfile.TemporaryDirectory() as td:
+                    root = Path(td)
+                    make_fake_repo(root)
+                    (root / "web" / name).write_text(blank, encoding="utf-8")
+                    stage = root / "stage"
+                    stage.mkdir()
+                    make_staged_site(stage)
+                    with self.assertRaises(post_build.PostBuildError) as ctx:
+                        post_build.run_post_build(stage, root, fake_build_env(root))
+                    self.assertNotIn(str(root), str(ctx.exception))
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
