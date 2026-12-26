@@ -16,8 +16,9 @@ cargo-fuzz = true
 [workspace]
 members = ["."]
 
-# Same vendored copy the app workspace uses (engine/vendor/ruma-html/PATCHES.md).
+# The same vendored copies as the app workspace uses (the PATCHES.md in each folder).
 [patch.crates-io]
+eyeball-im-util = { path = "../engine/vendor/eyeball-im-util" }
 ruma-html = { path = "../engine/vendor/ruma-html" }
 
 [dependencies]

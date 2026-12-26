@@ -38,6 +38,8 @@ mod late_members;
 mod latest;
 mod left;
 mod manage;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod many_rooms;
 mod media;
 pub(crate) use media::BUSY_DOWNLOAD;
 pub(crate) use media::Checked;

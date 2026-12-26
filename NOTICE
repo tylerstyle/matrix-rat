@@ -23,3 +23,9 @@ The app and the browser's page also contain a locally patched copy of ruma-html 
 (Copyright (c) The Ruma contributors) in engine/vendor/ruma-html/, licensed under the MIT
 License (engine/vendor/ruma-html/LICENSE), with local changes documented in
 engine/vendor/ruma-html/PATCHES.md.
+
+The app and the browser's page also contain a locally patched copy of eyeball-im-util 0.11.0
+(commit 032e8a0, Copyright (c) The eyeball contributors) in engine/vendor/eyeball-im-util/,
+licensed under the Mozilla Public License 2.0 (engine/vendor/eyeball-im-util/LICENSE), with
+local changes documented in engine/vendor/eyeball-im-util/PATCHES.md. Its source is in the
+repository of matrix-rat: https://git.tergelius.de/tylerstyle/matrix-rat
