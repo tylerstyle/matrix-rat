@@ -287,8 +287,25 @@ fn shell_words(text: &str) -> Option<Vec<String>> {
 
 // ----- the /upload command -----------------------------------------------------------
 
-/// The argument of `/upload` (or `/file`) if `input` is that command.
+/// Whether something is written below `text`'s first paragraph. A command with a text below
+/// it is more than a command: what waits in a conversation when a message for it comes along
+/// from elsewhere is above that. The text is a draft like any other, to be kept and stored.
+pub fn has_text_below(text: &str) -> bool {
+    text.trim().contains("\n\n")
+}
+
+/// Whether `text` is an `/upload` command with a text below it: that is not run, as it cannot
+/// be told whether the text is the file's caption.
+pub fn is_command_with_text_below(text: &str) -> bool {
+    let first = text.trim().split("\n\n").next();
+    has_text_below(text) && first.and_then(command_argument).is_some()
+}
+
+/// The argument of `/upload` (or `/file`) if `input` is that command, and nothing else.
 pub fn command_argument(input: &str) -> Option<&str> {
+    if has_text_below(input) {
+        return None;
+    }
     let rest = input.trim_start().strip_prefix('/')?;
     let rest = ["upload", "file"]
         .iter()
@@ -1442,6 +1459,9 @@ pub(crate) mod tests {
         assert_eq!(command_argument("/files"), None);
         assert_eq!(command_argument("//upload x"), None);
         assert_eq!(command_argument("upload x"), None);
+        // With a message below it, it is a text to be kept.
+        assert_eq!(command_argument("/upload x\n\nhello"), None);
+        assert_eq!(command_argument("/upload x\n\n"), Some("x\n\n"));
         assert_eq!(command_argument("/me uploads"), None);
     }
 

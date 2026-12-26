@@ -118,6 +118,7 @@ fn snapshot_of(event: &MatrixEvent) -> Option<Snapshot<'_>> {
         | MatrixEvent::SearchResults { .. }
         | MatrixEvent::Draft { .. }
         | MatrixEvent::DraftNotSaved { .. }
+        | MatrixEvent::DraftSaved { .. }
         | MatrixEvent::IgnoredUsers(_)
         | MatrixEvent::IgnoreResult { .. }
         | MatrixEvent::ReportResult(_)

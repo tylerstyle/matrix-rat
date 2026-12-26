@@ -183,6 +183,11 @@ impl AttachState {
         self.stash.get(scope).map_or("", String::as_str)
     }
 
+    /// Takes the draft that waits in `scope` for an `/upload` command.
+    pub fn take_stashed(&mut self, scope: &Scope) -> String {
+        self.stash.remove(scope).unwrap_or_default()
+    }
+
     /// Prepends `draft` above any draft already stashed for `/upload` in `scope` (or
     /// stashes `draft` alone if the slot is empty), without duplicating identical text.
     pub fn merge_stashed_draft(&mut self, scope: Scope, draft: String) {
@@ -742,11 +747,15 @@ impl App {
         if upload::command_argument(self.composer.text()).is_some() {
             return;
         }
-        let draft = self.composer.take();
+        // (Below what waits there already, if anything does.)
+        let waits = self.attach.take_stashed(&scope);
+        let draft = super::drafts::above(&waits, &self.composer.take());
         if !draft.trim().is_empty() {
             self.attach.stash.insert(scope, draft);
         }
         self.composer.set_text("/upload ");
+        // Suggestions for what was put aside are not for this.
+        self.complete.close_popup();
     }
 
     /// The draft that was put aside for an `/upload` command comes back.
@@ -800,6 +809,10 @@ impl App {
     /// yet) and the draft comes back. False if the composer holds no such command.
     pub(super) fn upload_command(&mut self) -> bool {
         let text = self.composer.text().to_owned();
+        if upload::is_command_with_text_below(&text) {
+            self.show_toast("Take the command or the text below it out first");
+            return true;
+        }
         let Some(argument) = upload::command_argument(&text) else {
             return false;
         };

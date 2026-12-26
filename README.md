@@ -1035,13 +1035,17 @@ There is no command that lists or removes profiles; a profile is its two folders
   in the profile's data folder, readable by you only (mode 0600), **as plain text outside
   the encrypted store**, until that account reconnects and hands them back to the
   encrypted store. So are drafts saved in the last 10 seconds before the connection
-  stopped (they may not have reached the store), and drafts kept when the session ends
-  without a logout (it expired, or another login is asked for). A file left by an earlier
-  run is read before a quit replaces it, and what it holds is kept below this run's
-  edits; one that cannot be read within 2 seconds is left as it is, and this run's drafts
-  are then not written. Once its drafts are back in the store the file is removed; if it
-  cannot be, it is renamed `pending-drafts.json.flushed`, or else emptied where it is, so
-  it is never applied twice. A damaged file is put aside next to it
+  stopped (they may not have reached the store), drafts the store could not take until
+  you quit (the disk is full), and drafts kept when the session ends without a logout (it
+  expired, or another login is asked for). If it ended for good, the next login begins with
+  an empty store, so the drafts of all conversations you had open in that session are kept.
+  At the next start they go where the drafts are; if you have begun to write there
+  meanwhile, above that, with an empty line between. Each stays in the file until the store has it, and then the file is
+  removed; if it cannot be, it is renamed `pending-drafts.json.flushed`, or else emptied
+  where it is, so it is never applied twice. A file left by an earlier run is read before a
+  quit replaces it, and what it holds is kept above this run's edits; one that cannot be
+  read within 2 seconds is left as it is, and this run's drafts are then not written. A
+  damaged file is put aside next to it
   (`pending-drafts.json.damaged`); a file written by a newer matrix-rat is left
   untouched. A file of another account is kept while you are logged in as a different
   one, but a quit while disconnected that has drafts of its own to write replaces it (the

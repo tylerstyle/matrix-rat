@@ -1134,35 +1134,26 @@ fn remove_or_set_aside_pending_drafts_sync(path: &std::path::Path, owner: &str) 
 }
 
 /// Applies the result of a bounded `load_pending_drafts_for_user` read to `app`.
-/// Returns `true` when the drafts were handed to a live worker for `user_id` and the
-/// on-disk file should now be removed (or set aside on unlink failure).
 fn apply_loaded_pending_drafts(
     app: &mut App,
     user_id: &str,
     loaded: Result<crate::app::PendingDraftsLoad, ()>,
-) -> bool {
+) {
     match loaded {
         Ok(crate::app::PendingDraftsLoad::Ready(drafts)) => {
             app.clear_pending_drafts_file_locked();
-            app.restore_and_flush_pending_drafts(user_id, drafts)
+            app.restore_and_flush_pending_drafts(user_id, drafts);
         }
-        Ok(crate::app::PendingDraftsLoad::Locked) => {
-            app.mark_pending_drafts_file_locked();
-            false
-        }
+        Ok(crate::app::PendingDraftsLoad::Locked) => app.mark_pending_drafts_file_locked(),
         Ok(
             crate::app::PendingDraftsLoad::Missing
             | crate::app::PendingDraftsLoad::OtherOwner
             | crate::app::PendingDraftsLoad::DamagedSetAside,
-        ) => {
-            app.clear_pending_drafts_file_locked();
-            false
-        }
+        ) => app.no_pending_drafts_file(),
         Err(()) => {
             tracing::warn!("timed out or failed reading pending offline drafts");
             // Prevent a later quit write from overwriting an unreadable/unread file.
             app.mark_pending_drafts_file_locked();
-            false
         }
     }
 }
@@ -1191,7 +1182,7 @@ async fn load_pending_drafts_bounded(
 type PendingDraftsLoaded = (String, Result<crate::app::PendingDraftsLoad, ()>);
 
 /// The terminal's `pending-drafts.json` work, all of it off the UI loop: the load once
-/// an account is `LoggedIn`, the removal once its drafts reached the store, the removal
+/// an account is `LoggedIn`, what is left of it as the store takes its drafts, the removal
 /// after a logout, and what is still due at quit. The loop and its tests use this one
 /// path.
 struct PendingDraftsIo {
@@ -1201,6 +1192,9 @@ struct PendingDraftsIo {
     /// A load was started and has not come back.
     in_flight: bool,
     tasks: rt::JoinSet<()>,
+    /// What changes the file, one after the other: a late write must not bring back what
+    /// was removed since.
+    change: rt::JoinSet<()>,
 }
 
 impl PendingDraftsIo {
@@ -1212,18 +1206,15 @@ impl PendingDraftsIo {
             loaded,
             in_flight: false,
             tasks: rt::JoinSet::new(),
+            change: rt::JoinSet::new(),
         }
     }
 
-    /// Starts what the app asked for since: the removal after a logout, the load after
-    /// a `LoggedIn` (one at a time).
+    /// Starts what the app asked for since: the change of the file once the store holds
+    /// drafts of it, or its removal after a logout, the load after a `LoggedIn` (one at a
+    /// time).
     fn start_requested(&mut self, app: &mut App) {
-        if app.take_pending_drafts_remove_request() {
-            let sweep = self.path.clone();
-            self.tasks.spawn(async move {
-                remove_pending_drafts_bounded(&sweep).await;
-            });
-        }
+        self.change_file(app);
         if !self.in_flight
             && let Some(user_id) = app.take_pending_drafts_load_user()
         {
@@ -1238,33 +1229,37 @@ impl PendingDraftsIo {
         reap_shell_join_set("shell::pending_drafts", &mut self.tasks);
     }
 
-    /// The next load that came back.
-    async fn next_loaded(&mut self) -> Option<PendingDraftsLoaded> {
-        self.loaded.recv().await
-    }
-
-    /// A load came back: merged into the app, and the file removed once its drafts are
-    /// with the worker.
+    /// A load came back: merged into the app, which hands its drafts to the worker.
     fn on_loaded(&mut self, app: &mut App, (user_id, loaded): PendingDraftsLoaded) {
         self.in_flight = false;
-        if apply_loaded_pending_drafts(app, &user_id, loaded) {
-            let remove_path = self.path.clone();
-            self.tasks.spawn(async move {
-                let _ = rt::timeout(
-                    PENDING_DRAFTS_IO_TIMEOUT,
-                    tokio::task::spawn_blocking(move || {
-                        remove_or_set_aside_pending_drafts_sync(&remove_path, &user_id);
-                    }),
-                )
-                .await;
-            });
+        apply_loaded_pending_drafts(app, &user_id, loaded);
+    }
+
+    /// Removes the file after a logout, or leaves in it what the store does not hold yet,
+    /// once the change before is done.
+    fn change_file(&mut self, app: &mut App) {
+        reap_shell_join_set("shell::pending_drafts", &mut self.change);
+        if !self.change.is_empty() {
+            return;
         }
+        let path = self.path.clone();
+        if app.take_pending_drafts_remove_request() {
+            self.change
+                .spawn(async move { remove_pending_drafts_bounded(&path).await });
+        } else if let Some(left) = app.take_pending_drafts_left() {
+            self.change.spawn(leave_pending_drafts_bounded(path, left));
+        }
+    }
+
+    /// A change of the file has ended: the next can begin.
+    async fn changed(&mut self) -> Option<()> {
+        self.change.join_next().await.map(drop)
     }
 
     /// At quit, before the drafts are written: a load still on its way gets a moment;
     /// a file the quit would write over unread (that load's too, when it is late) is
     /// read now, bounded, its drafts kept below this run's, and one that cannot be read
-    /// counts as locked, so the quit write never replaces unread drafts; what was
+    /// counts as locked, so the quit write never replaces unread drafts; a read that was
     /// started gets up to 500 ms to end.
     async fn finish_at_quit(mut self, app: &mut App) {
         if self.in_flight
@@ -1273,6 +1268,10 @@ impl PendingDraftsIo {
         {
             self.on_loaded(app, loaded);
         }
+        // A change of the file under way ends first, or it could go over what the quit
+        // writes: it takes no longer than its own bound. (What else is to be changed is part
+        // of the quit's write, or done after it.)
+        while self.changed().await.is_some() {}
         if let Some(owner) = app.pending_drafts_to_read_before_quit() {
             match load_pending_drafts_bounded(&self.path, owner.clone()).await {
                 Ok(crate::app::PendingDraftsLoad::Ready(drafts)) => {
@@ -1289,12 +1288,30 @@ impl PendingDraftsIo {
                 ) => {}
             }
         }
-        let tasks = &mut self.tasks;
         let _ = rt::timeout(Duration::from_millis(500), async {
-            while tasks.join_next().await.is_some() {}
+            while self.tasks.join_next().await.is_some() {}
         })
         .await;
     }
+}
+
+/// Writes `left` as `pending-drafts.json`, the drafts of it that the store does not hold yet,
+/// or removes the file if there is none, within a bounded blocking step.
+async fn leave_pending_drafts_bounded(
+    path: std::path::PathBuf,
+    left: crate::app::PendingDraftsFile,
+) {
+    let _ = rt::timeout(
+        PENDING_DRAFTS_IO_TIMEOUT,
+        tokio::task::spawn_blocking(move || {
+            if left.drafts.is_empty() {
+                remove_or_set_aside_pending_drafts_sync(&path, &left.owner);
+            } else {
+                crate::app::write_pending_drafts(&path, &left);
+            }
+        }),
+    )
+    .await;
 }
 
 /// Removes `pending-drafts.json` and any set-aside or half-written sibling files within
@@ -1392,6 +1409,10 @@ async fn finish_worker_shutdown(
         if !demo && app.take_pending_drafts_remove_request() {
             remove_pending_drafts_bounded(pending_drafts_path).await;
         }
+    }
+    // Drafts of the file were stored, just now or before; or some were refused just now.
+    if !demo && let Some(left) = app.take_pending_drafts_at_close() {
+        leave_pending_drafts_bounded(pending_drafts_path.to_path_buf(), left).await;
     }
     if let Some(slot) = final_slot
         && slot.is_alive()
@@ -1933,7 +1954,9 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                 Some(update) = record_back.recv() => app.on_recording(update),
                 Some((request, wav)) = wav_back.recv() => app.on_wav_file(request, wav),
                 Some(reply) = fs_back.recv() => app.on_fs_reply(reply),
-                Some(loaded) = drafts_io.next_loaded() => drafts_io.on_loaded(&mut app, loaded),
+                Some(loaded) = drafts_io.loaded.recv() => drafts_io.on_loaded(&mut app, loaded),
+                // The next change of the file starts at the top of the loop.
+                Some(_) = drafts_io.change.join_next() => {}
                 _ = theme_watch.changed() => app.reload_theme(),
                 scheme = scheme_watch.changed() => app.on_color_scheme(scheme),
                 Some(done) = encoded_images.recv() => app.on_image_encoded(done),
@@ -2051,14 +2074,20 @@ async fn wait_for_text_answers(
 }
 
 /// Once the worker was told to stop: what it says until it has, held events first. A
-/// logout that ends while the app closes still takes along what the account kept here.
+/// logout that ends while the app closes still takes along what the account kept here, and
+/// what is stored meanwhile leaves the drafts file, or comes into it if it is refused.
 async fn drain_at_close(
     app: &mut App,
     held: &mut external_editor::HeldEvents,
     events: &mut crate::matrix::MatrixEventRx,
 ) {
     while let Some(event) = external_editor::next_matrix_event(held, Some(&mut *events)).await {
-        if matches!(event, MatrixEvent::LoggedOut) {
+        if matches!(
+            event,
+            MatrixEvent::LoggedOut
+                | MatrixEvent::DraftSaved { .. }
+                | MatrixEvent::DraftNotSaved { .. }
+        ) {
             app.on_matrix(event);
         }
     }
@@ -3605,10 +3634,11 @@ mod tests {
         let mut io = super::PendingDraftsIo::new(path.to_path_buf());
         io.start_requested(app);
         if io.in_flight {
-            let loaded = io.next_loaded().await.expect("the load answers");
+            let loaded = io.loaded.recv().await.expect("the load answers");
             io.on_loaded(app, loaded);
         }
         while io.tasks.join_next().await.is_some() {}
+        while io.changed().await.is_some() {}
     }
 
     /// A quit while the worker is down, after a `LoggedIn` whose load of
@@ -4149,7 +4179,8 @@ mod tests {
         );
         assert!(file.exists(), "Alice's file must stay on disk for @alice:x");
 
-        // Run 2d: @alice:x logs in -> flushed to live worker, applied to composer, then deleted.
+        // Run 2d: @alice:x logs in -> flushed to live worker, applied to composer, then deleted
+        // once the store has said that it holds the draft.
         let (h5, mut c5) = MatrixHandle::for_test();
         let mut app5 = App::new_in_scheme(
             &Config::default(),
@@ -4163,16 +4194,33 @@ mod tests {
         });
         app5.on_matrix(MatrixEvent::Rooms(make_rooms()));
         reconcile_pending_drafts_on_login(&mut app5, &file).await;
-        assert!(
-            !file.exists(),
-            "pending-drafts.json must be removed once flushed to @alice:x"
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            saved_bytes,
+            "pending-drafts.json must stay until the store holds what is in it"
         );
         let mut alice_drafts = Vec::new();
         while let Ok(cmd) = c5.try_recv() {
-            if let MatrixCmd::SaveDraft { room_id, text, .. } = cmd {
+            if let MatrixCmd::SaveDraft {
+                room_id,
+                text,
+                tell,
+                ..
+            } = cmd
+            {
+                assert!(tell, "the worker is to say so");
+                app5.on_matrix(MatrixEvent::DraftSaved {
+                    room_id: room_id.clone(),
+                    thread: None,
+                });
                 alice_drafts.push((room_id, text));
             }
         }
+        reconcile_pending_drafts_on_login(&mut app5, &file).await;
+        assert!(
+            !file.exists(),
+            "pending-drafts.json must be removed once stored for @alice:x"
+        );
         assert_eq!(
             alice_drafts,
             vec![("!a:x".to_owned(), "unsent draft text".to_owned())]
@@ -4180,6 +4228,200 @@ mod tests {
         assert_eq!(app5.composer.text(), "unsent draft text");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A quit right after the start: the drafts file goes only if the store has said that it
+    /// holds its drafts, be it as the app closes. Else it stays, with what they are now.
+    #[tokio::test]
+    async fn a_quit_leaves_the_drafts_file_until_the_store_holds_its_drafts() {
+        use super::{App, Config};
+        use crate::app::PendingDraftsLoad::{Missing, Ready};
+        use crate::matrix::{MatrixEvent, MatrixHandle, matrix_event_channel};
+
+        let dir = std::env::temp_dir().join(format!(
+            "matrix-rat-pending-drafts-stored-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("pending-drafts.json");
+        for stored in [false, true] {
+            std::fs::write(
+                &file,
+                br#"{"version":1,"owner":"@alice:x","drafts":[{"room_id":"!a:x","thread":null,"text":"kept"}]}"#,
+            )
+            .unwrap();
+            let (matrix, _commands) = MatrixHandle::for_test();
+            let mut app = App::new_in_scheme(
+                &Config::default(),
+                Box::new(crate::storage::MemStorage::default()),
+                Box::new(crate::probes::TestProbes::default()),
+                Some(matrix.clone()),
+                crate::theme::ColorScheme::Dark,
+            );
+            app.on_matrix(MatrixEvent::LoggedIn {
+                user_id: "@alice:x".to_owned(),
+            });
+            let mut io = super::PendingDraftsIo::new(file.clone());
+            io.start_requested(&mut app);
+            let loaded = io.loaded.recv().await.expect("the load answers");
+            io.on_loaded(&mut app, loaded);
+
+            let (events, received) = matrix_event_channel();
+            if stored {
+                let _ = events.send(MatrixEvent::DraftSaved {
+                    room_id: "!a:x".to_owned(),
+                    thread: None,
+                });
+            }
+            drop(events);
+            let worker = super::WorkerLoopState {
+                matrix: Some(matrix),
+                events: Some(received),
+                alive: true,
+                held: super::external_editor::HeldEvents::default(),
+                budget: super::WorkerRestartBudget::default(),
+                restart_at: None,
+                dying_client: None,
+                fence_deadline: None,
+            };
+            super::finish_drafts_and_worker_at_quit(&mut app, worker, io, &file, false).await;
+            match crate::app::load_pending_drafts_for_user(&file, "@alice:x") {
+                Ready(drafts) => {
+                    assert!(!stored);
+                    assert_eq!(drafts.len(), 1);
+                    assert_eq!(drafts[0].text, "kept");
+                }
+                Missing => assert!(stored),
+                _ => panic!("the file is gone, or readable"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The app is quit while the worker is down. The store holds this run's newer draft, so
+    /// there is nothing to write: the older drafts file, which was read for that, goes, or the
+    /// next start would put its text over the newer one. A file of another account, or of a
+    /// newer version, stays as it is.
+    #[tokio::test]
+    async fn a_quit_with_nothing_to_write_removes_the_drafts_file_it_has_read_and_no_other() {
+        use super::{App, Config};
+        use crate::action::Action;
+        use crate::matrix::{MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!(
+            "matrix-rat-pending-drafts-read-quit-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("pending-drafts.json");
+        let room = |id: &str| RoomSummary {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            category: RoomCategory::Room,
+            notifications: 0,
+            preview: None,
+            server_notifications: 0,
+            mention: false,
+            mentions: 0,
+            unread: false,
+            marked_unread: false,
+            avatar: None,
+            alias: None,
+            direct: false,
+            muted: false,
+            encrypted: true,
+            call_participants: 0,
+            lineage: Default::default(),
+        };
+        let one_of = |version: u32, owner: &str| {
+            format!(
+                r#"{{"version":{version},"owner":"{owner}","drafts":[{{"room_id":"!a:x","thread":null,"text":"old"}}]}}"#
+            )
+        };
+        for (written, goes) in [
+            (one_of(1, "@alice:x"), true),
+            (one_of(1, "@bob:x"), false),
+            (one_of(999, "@alice:x"), false),
+        ] {
+            std::fs::write(&file, &written).unwrap();
+            let (handle, _commands) = MatrixHandle::for_test();
+            let mut app = App::new_in_scheme(
+                &Config::default(),
+                Box::new(crate::storage::MemStorage::default()),
+                Box::new(crate::probes::TestProbes::default()),
+                Some(handle),
+                crate::theme::ColorScheme::Dark,
+            );
+            app.on_matrix(MatrixEvent::LoggedIn {
+                user_id: "@alice:x".to_owned(),
+            });
+            app.on_matrix(MatrixEvent::Rooms(vec![room("!a:x"), room("!b:x")]));
+            app.on_matrix(MatrixEvent::Draft {
+                room_id: "!a:x".to_owned(),
+                thread: None,
+                text: "old".to_owned(),
+            });
+            app.composer.set_text("a newer one");
+            app.perform(Action::OpenRoom(1));
+            app.age_sent_draft_for_test("!a:x", Duration::from_secs(60));
+            app.on_worker_crashed(false);
+
+            let mut io = super::PendingDraftsIo::new(file.clone());
+            io.start_requested(&mut app);
+            assert!(!io.in_flight, "no load while the worker is down");
+            let worker = super::WorkerLoopState {
+                matrix: None,
+                events: None,
+                alive: false,
+                held: super::external_editor::HeldEvents::default(),
+                budget: super::WorkerRestartBudget::default(),
+                restart_at: None,
+                dying_client: None,
+                fence_deadline: None,
+            };
+            super::finish_drafts_and_worker_at_quit(&mut app, worker, io, &file, false).await;
+            let left = std::fs::read_to_string(&file).ok();
+            assert_eq!(left, (!goes).then_some(written));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The drafts file is being changed as the app is quit, on a slow disk: that ends before
+    /// the quit writes the file, or it could go over that. If nothing is under way the quit
+    /// does not wait.
+    #[tokio::test(start_paused = true)]
+    async fn a_quit_waits_for_a_slow_change_of_the_drafts_file() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        use std::time::Duration;
+
+        use super::{App, Config};
+
+        for slow in [Some(Duration::from_millis(1500)), None] {
+            let mut app = App::new_in_scheme(
+                &Config::default(),
+                Box::new(crate::storage::MemStorage::default()),
+                Box::new(crate::probes::TestProbes::default()),
+                None,
+                crate::theme::ColorScheme::Dark,
+            );
+            let mut io = super::PendingDraftsIo::new("nowhere/pending-drafts.json".into());
+            let changed = Arc::new(AtomicBool::new(false));
+            if let Some(slow) = slow {
+                let changed = changed.clone();
+                io.change.spawn(async move {
+                    tokio::time::sleep(slow).await;
+                    changed.store(true, Relaxed);
+                });
+            }
+            let begun = tokio::time::Instant::now();
+            io.finish_at_quit(&mut app).await;
+            assert_eq!(changed.load(Relaxed), slow.is_some());
+            assert_eq!(begun.elapsed(), slow.unwrap_or_default());
+        }
     }
 
     #[tokio::test]
@@ -4445,11 +4687,7 @@ mod tests {
             call_participants: 0,
             lineage: Default::default(),
         }]));
-        assert!(!super::apply_loaded_pending_drafts(
-            &mut app,
-            "@alice:x",
-            Err(())
-        ));
+        super::apply_loaded_pending_drafts(&mut app, "@alice:x", Err(()));
         app.on_worker_crashed(false);
         app.composer.set_text("new offline text");
         assert!(
