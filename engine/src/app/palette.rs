@@ -4,7 +4,7 @@ use super::App;
 use crate::action::Action;
 use crate::input::{KeyCode, KeyModifiers};
 use crate::lineedit::{EditKeys, LineEdit};
-use crate::modal::{Modal, Setting, SettingsMenu};
+use crate::modal::{Modal, Setting, SettingKind, SettingsMenu};
 use crate::model::{MsgKind, RoomKind};
 use crate::palette::{
     MessageCaps, Palette, PaletteContext, PaletteMessageTarget, Pick, RoomItem, SpaceItem, Target,
@@ -94,54 +94,27 @@ impl App {
                 .filter(|room| !room.is_pending())
                 .map(|room| room.shows_unread()),
             connected: !self.is_demo(),
-            user_id: self.user_id.clone(),
             own_display_name: self.own_profile_hint(),
-            mouse: self.mouse,
-            esc_closes_chat: self.esc_closes_chat,
-            phone_enter: self.phone_enter,
-            text_size: self.text_size,
-            rooms_bar: self.rooms_bar,
-            typing_notices: self.typing_notices,
-            read_receipts: self.read_receipts,
-            do_not_disturb: self.do_not_disturb,
-            window_title: self.window_title,
-            read_markers: self.read_markers,
-            remove_picture_metadata: self.remove_picture_metadata,
-            room_previews: self.room_previews,
-            link_previews: self.link_previews,
-            date_style: self.date_style,
-            skin_tone: self.skin_tone,
-            big_emoji: self.big_emoji,
-            animated_images: self.animated_images,
-            notifications: self.notify_mode != crate::notify::NotifyMode::Off,
-            notification_permission: self.notification_permission,
-            download_dir: crate::files::display(&self.download_dir()),
-            audio_player: self.audio.setting_text(),
-            audio_recorder: self.audio.recorder_setting_text(),
-            record_voice: self.record_voice,
-            record_voice_supported: self.browser_voice_supported(),
+            setting_values: Setting::ALL
+                .iter()
+                .filter(|setting| setting.available_on(self.platform))
+                .map(|setting| (*setting, self.setting_value(*setting)))
+                .collect(),
+            browser_voice: self.browser_voice_enabled(),
             record_refused: self.recording_refused().map(|why| why.short()),
             push_when_closed: self.push_shown().short,
             push_switchable: self.push_shown().enabled,
-            summary_command: self.summary_setting_text(),
             no_summary: self.summary_command().err().map(|why| why.short()),
             recording: self.recording().is_some(),
             can_play_voice_note: self.can_play_voice_note(),
             playing_voice_note: self.playing_voice_note_here(),
             audio: self.audio_caps_for(selected_idx),
             notes: self.note_caps_for(selected_idx),
-            transcribe_command: self.notes.transcribe_text(),
-            translate_command: self.notes.translate_text(),
-            translate_language: crate::notes::language(&self.notes.translate_language),
-            keep_notes: self.notes.keep,
             connection: crate::ui::sync_status_label(self.sync.as_ref()).2,
-            verify_status: crate::verify::setting_text(self.verify.security),
-            backup_status: crate::devices::backup_setting_text(self.verify.security),
             recovery_set_up_refused: self.recovery_set_up_refusal().map(|why| why.short()),
             recovery_reset_refused: self.recovery_reset_refusal().map(|why| why.short()),
             catch_refused: self.catch_refusal_from_afar().map(|why| why.short()),
             add_device_refused: self.grant_refused().map(|why| why.hint()),
-            ignored_users: self.ignored_users.len(),
             wanted_theme: self.wanted_theme.clone(),
             theme_dark: self.theme_dark.clone(),
             theme_light: self.theme_light.clone(),
@@ -490,37 +463,33 @@ impl App {
         }
     }
 
+    /// What the palette's entry for `setting` does: a value is changed at once, for the
+    /// rest the row or its window opens.
     pub(super) fn perform_setting(&mut self, setting: Setting) {
-        match setting {
-            Setting::Mouse
-            | Setting::EscClosesChat
-            | Setting::RoomsBar
-            | Setting::TypingNotices
-            | Setting::ReadReceipts
-            | Setting::DoNotDisturb
-            | Setting::WindowTitle
-            | Setting::ReadMarkers
-            | Setting::RemovePictureMetadata
-            | Setting::SearchHistory
-            | Setting::RoomPreviews
-            | Setting::LinkPreviews
-            | Setting::DateStyle
-            | Setting::SkinTone
-            | Setting::BigEmoji
-            | Setting::AnimatedImages
-            | Setting::PhoneEnter
-            | Setting::KeepNotes
-            | Setting::RecordVoice
-            | Setting::PushWhenClosed
-            | Setting::PlaybackSpeed
-            | Setting::Notifications => {
-                self.change_setting(setting, 0);
-                // These say themselves what came of it (a switch that waits for the
-                // browser, a refusal, the speed chosen).
-                if !matches!(
+        let kind = setting.kind();
+        match kind {
+            // Nothing to switch on until a theme is chosen for one of the two: their rows.
+            SettingKind::Switch if setting == Setting::ThemePairing && !self.has_theme_pair() => {
+                let menu = SettingsMenu::select_on(Setting::ThemeDark, true, self.platform);
+                self.open_modal(Modal::Settings(menu));
+            }
+            SettingKind::Switch | SettingKind::Choice => {
+                // To the next value: Enter on a number's row leaves it as it is.
+                self.change_setting(setting, i8::from(kind == SettingKind::Choice));
+                let says_it_itself = matches!(
                     setting,
+                    // What came of it: a switch that waits for the browser, a refusal,
+                    // the speed chosen.
                     Setting::RecordVoice | Setting::PushWhenClosed | Setting::PlaybackSpeed
-                ) {
+                    // The whole screen shows it.
+                    | Setting::Theme
+                    | Setting::ThemePairing
+                    | Setting::ThemeDark
+                    | Setting::ThemeLight
+                    | Setting::SidebarWidth
+                    | Setting::TextSize
+                );
+                if !says_it_itself {
                     self.show_toast(format!(
                         "{}: {}",
                         setting.label(),
@@ -528,36 +497,17 @@ impl App {
                     ));
                 }
             }
-            Setting::DownloadDir
-            | Setting::AudioPlayer
-            | Setting::AudioRecorder
-            | Setting::TranscribeCommand
-            | Setting::TranscribeModel
-            | Setting::TranslateCommand
-            | Setting::TranslateLanguage
-            | Setting::SummaryCommand => {
-                let mut menu =
-                    SettingsMenu::select_on(setting, self.has_theme_pair(), self.platform);
-                let text = self.setting_text(setting).unwrap_or_default();
+            SettingKind::Text(typed) => {
+                let text = self.setting_text(typed);
+                let mut menu = self.settings_at(setting);
                 menu.editing = Some(LineEdit::from(text.as_str()));
                 self.open_modal(Modal::Settings(menu));
             }
-            Setting::Keys => self.change_setting(Setting::Keys, 0),
-            Setting::Connection => {
-                self.open_modal(Modal::Settings(SettingsMenu::select_on(
-                    Setting::Connection,
-                    self.has_theme_pair(),
-                    self.platform,
-                )));
+            // Read in its row; there is no more to it.
+            SettingKind::State if setting == Setting::Connection => {
+                self.open_modal(Modal::Settings(self.settings_at(setting)));
             }
-            Setting::Doctor => self.change_setting(Setting::Doctor, 0),
-            Setting::Profile => self.open_own_profile(),
-            Setting::Encryption => self.start_verification(),
-            Setting::IgnoredUsers => self.change_setting(Setting::IgnoredUsers, 0),
-            Setting::Sessions => self.open_sessions(),
-            Setting::Keywords => self.open_keywords(),
-            Setting::KeyBackup => self.open_keys(),
-            Setting::Logout => {
+            SettingKind::State if setting == Setting::Logout => {
                 if self.is_demo() {
                     self.show_toast("The demo has no account to log out of");
                     return;
@@ -569,29 +519,15 @@ impl App {
                 // Select Log out in Settings without arming confirm_logout yet so the
                 // existing two-step confirmation applies and a held/auto-repeated Enter
                 // cannot confirm logout immediately.
-                self.open_modal(Modal::Settings(SettingsMenu::select_on(
-                    Setting::Logout,
-                    self.has_theme_pair(),
-                    self.platform,
-                )));
+                self.open_modal(Modal::Settings(self.settings_at(setting)));
             }
-            Setting::ThemePairing => {
-                if self.has_theme_pair() {
-                    self.change_setting(setting, 0);
-                } else {
-                    self.open_modal(Modal::Settings(SettingsMenu::select_on(
-                        Setting::ThemeDark,
-                        true,
-                        self.platform,
-                    )));
-                }
-            }
-            Setting::Theme
-            | Setting::ThemeDark
-            | Setting::ThemeLight
-            | Setting::SidebarWidth
-            | Setting::TextSize => self.change_setting(setting, 1),
+            SettingKind::Page | SettingKind::State => self.change_setting(setting, 0),
         }
+    }
+
+    /// The settings, open at the row of `setting`.
+    fn settings_at(&self, setting: Setting) -> SettingsMenu {
+        SettingsMenu::select_on(setting, self.has_theme_pair(), self.platform)
     }
 }
 
@@ -741,6 +677,7 @@ mod tests {
     use crate::action::Pane;
     use crate::app::ComposeMode;
     use crate::input::{InputEvent, MouseButton, MouseEvent, MouseEventKind};
+    use crate::platform::Platform;
     use crate::ui;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -751,6 +688,90 @@ mod tests {
 
     fn key_mod(code: KeyCode, mods: KeyModifiers) -> InputEvent {
         InputEvent::Key(crate::input::KeyEvent::new(code, mods))
+    }
+
+    /// Every setting has its entry, which says what its row in the settings says. The
+    /// others are named here, with the reason.
+    #[test]
+    fn every_setting_is_in_the_palette_with_the_words_of_its_row() {
+        for (platform, ignored, in_row, in_entry) in [
+            (Platform::Terminal, None, "None", "none"),
+            (
+                Platform::Browser,
+                Some("@bob:example.org"),
+                "1 user",
+                "1 user",
+            ),
+        ] {
+            let mut app = App::demo();
+            app.set_platform(platform);
+            app.user_id = Some("@alice:example.org".into());
+            app.own_profile = Some(crate::matrix::OwnProfile {
+                display_name: Some("Alice M".into()),
+                avatar: Some("mxc://example.org/av1".into()),
+                ..Default::default()
+            });
+            app.ignored_users = ignored.into_iter().map(str::to_owned).collect();
+            let palette = Palette::open(app.palette_context());
+            let entry = |action: Action| {
+                palette
+                    .entries
+                    .iter()
+                    .find(|entry| entry.target == Target::Action(action))
+            };
+            for setting in Setting::ALL {
+                let found = entry(Action::Setting(setting));
+                if !setting.available_on(platform) {
+                    assert!(found.is_none(), "{setting:?} on {platform:?}");
+                    continue;
+                }
+                let (action, hint) = match setting {
+                    // Every theme is an entry of its own.
+                    Setting::Theme
+                    | Setting::ThemePairing
+                    | Setting::ThemeDark
+                    | Setting::ThemeLight
+                    // Only its arrows change it.
+                    | Setting::SidebarWidth
+                    // The README names only the settings for it.
+                    | Setting::SearchHistory => {
+                        assert!(found.is_none(), "{setting:?} on {platform:?}");
+                        continue;
+                    }
+                    Setting::Doctor => {
+                        assert!(found.is_none());
+                        assert!(entry(Action::Doctor).is_some());
+                        continue;
+                    }
+                    Setting::Encryption => {
+                        (Action::StartVerification, Some(app.setting_value(setting)))
+                    }
+                    // Windows: "Enter to view" is for the row.
+                    Setting::Sessions | Setting::Keywords => (Action::Setting(setting), None),
+                    // A path, read in the row.
+                    Setting::TranscribeModel => (Action::Setting(setting), None),
+                    // Shorter than the row.
+                    Setting::PushWhenClosed => (
+                        Action::Setting(setting),
+                        Some(app.push_shown().short.to_owned()),
+                    ),
+                    Setting::Connection => (Action::Setting(setting), Some("demo data".to_owned())),
+                    // The name alone.
+                    Setting::Profile => {
+                        assert_eq!(app.setting_value(setting), "Alice M · photo");
+                        (Action::Setting(setting), Some("Alice M".to_owned()))
+                    }
+                    Setting::IgnoredUsers => {
+                        assert_eq!(app.setting_value(setting), in_row);
+                        (Action::Setting(setting), Some(in_entry.to_owned()))
+                    }
+                    _ => (Action::Setting(setting), Some(app.setting_value(setting))),
+                };
+                let entry = entry(action)
+                    .unwrap_or_else(|| panic!("{setting:?} is not in the palette on {platform:?}"));
+                assert_eq!(entry.hint, hint, "{setting:?} on {platform:?}");
+            }
+        }
     }
 
     /// Alt-↑: from the composer to the newest message, whatever the composer holds.

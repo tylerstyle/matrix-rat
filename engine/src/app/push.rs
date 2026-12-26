@@ -72,6 +72,16 @@ pub(crate) struct PushState {
     next_request: u64,
 }
 
+impl PushState {
+    /// At the start: what is wanted, before anything is known of the browser and the server.
+    pub(super) fn new(wanted: bool) -> Self {
+        Self {
+            wanted,
+            ..Self::default()
+        }
+    }
+}
+
 /// Hand-written: the offer names the server (and its `Debug` says nothing of it), the
 /// language is the user's.
 impl std::fmt::Debug for PushState {
@@ -97,12 +107,26 @@ impl PushState {
 
     /// A session ended: what it had offered, set and asked goes; the setting stays.
     pub(super) fn reset_session(&mut self) {
-        self.offer = None;
-        self.asking = None;
-        self.busy = None;
-        self.tidying = None;
-        self.active = false;
-        self.trouble = None;
+        let Self {
+            offer,
+            asking,
+            busy,
+            tidying,
+            active,
+            trouble,
+            // The setting, and what this browser can do.
+            wanted: _,
+            support: _,
+            lang: _,
+            // Counts on: a late answer is not the next session's.
+            next_request: _,
+        } = self;
+        *offer = None;
+        *asking = None;
+        *busy = None;
+        *tidying = None;
+        *active = false;
+        *trouble = None;
     }
 }
 

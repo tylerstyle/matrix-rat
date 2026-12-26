@@ -1409,44 +1409,100 @@ impl ImageStore {
     pub fn clear(&mut self) {
         self.close_viewer();
         self.forget_encoded();
-        for entry in self.entries.values() {
+        self.clear_browser_avatars();
+        self.clear_browser_emotes();
+        let Self {
+            entries,
+            learned,
+            requests,
+            layout_rev,
+            unverified,
+            kitty_cells,
+            avatars,
+            avatar_requests,
+            pending_avatar_rescales,
+            avatar_placements,
+            avatar_guards,
+            avatar_retries,
+            picture_placements,
+            picture_guards,
+            picture_retries,
+            emotes,
+            emote_requests,
+            pending_emote_rescales,
+            emote_rev,
+            emotes_painted_over,
+            pending_decodes,
+            released_bitmaps,
+            busy_picture_retries,
+            bitmap_requests,
+            previews,
+            playing,
+            // Emptied just now.
+            viewer: _,
+            avatar_bytes_by_id: _,
+            avatar_bytes_total: _,
+            emote_bytes_by_id: _,
+            emote_bytes_total: _,
+            // What the terminal still holds: it is told to free that with the next frame.
+            garbage: _,
+            // What the terminal or the browser can show, and how.
+            graphics: _,
+            #[cfg(any(not(target_family = "wasm"), test))]
+                encoder: _,
+            browser_avatars_enabled: _,
+            browser_pictures_enabled: _,
+            browser_metrics: _,
+            encode_budget: _,
+            platform: _,
+            // Of the frame.
+            frame: _,
+            spinner: _,
+            animating: _,
+            redraw: _,
+            encoded_this_frame: _,
+            // They count on: a late result is not taken for a new picture's.
+            viewer_seq: _,
+            next_id: _,
+            next_avatar_id: _,
+            next_bitmap_id: _,
+        } = self;
+        for entry in entries.values() {
             if let State::Ready {
                 bitmap_id: Some(id),
                 ..
             } = entry.state
             {
-                self.released_bitmaps.push(id);
+                released_bitmaps.push(id);
             }
         }
-        for (id, _) in self.pending_decodes.drain() {
-            self.released_bitmaps.push(id);
+        for (id, _) in pending_decodes.drain() {
+            released_bitmaps.push(id);
         }
-        self.bitmap_requests.clear();
-        self.entries.clear();
-        self.learned.clear();
-        self.requests.clear();
-        self.unverified.clear();
-        self.kitty_cells.clear();
-        self.avatars.clear();
-        self.avatar_requests.clear();
-        self.clear_browser_avatars();
-        self.pending_avatar_rescales.clear();
-        self.avatar_placements.clear();
-        self.avatar_guards.clear();
-        self.avatar_retries.clear();
-        self.picture_placements.clear();
-        self.picture_guards.clear();
-        self.picture_retries.clear();
-        self.busy_picture_retries.clear();
-        self.emotes.clear();
-        self.emote_requests.clear();
-        self.clear_browser_emotes();
-        self.pending_emote_rescales.clear();
-        self.emotes_painted_over.clear();
-        self.previews.clear();
-        self.playing.clear();
-        self.layout_rev += 1;
-        self.emote_rev += 1;
+        bitmap_requests.clear();
+        entries.clear();
+        learned.clear();
+        requests.clear();
+        unverified.clear();
+        kitty_cells.clear();
+        avatars.clear();
+        avatar_requests.clear();
+        pending_avatar_rescales.clear();
+        avatar_placements.clear();
+        avatar_guards.clear();
+        avatar_retries.clear();
+        picture_placements.clear();
+        picture_guards.clear();
+        picture_retries.clear();
+        busy_picture_retries.clear();
+        emotes.clear();
+        emote_requests.clear();
+        pending_emote_rescales.clear();
+        emotes_painted_over.clear();
+        previews.clear();
+        playing.clear();
+        *layout_rev += 1;
+        *emote_rev += 1;
     }
 
     /// Releases cached inline browser bitmaps (and halfblocks-sampled inline entries in the

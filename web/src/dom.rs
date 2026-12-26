@@ -374,45 +374,36 @@ pub(crate) fn js_defer_crash_lock_release(timeout_ms: u32) -> bool {
     .unwrap_or(false)
 }
 
-/// Invokes the pure-JS crash teardown helper (releasing registered Web Locks, wiping
-/// `#field-secret`, hiding `#field`, blurring `activeElement`, pausing media, stopping
-/// active mic tracks, suppressing `beforeunload`, and refreshing any waiting SW in `#bar`)
-/// plus a direct DOM fallback when running unwrapped in dev mode (`A7-8`, `A7-9`).
+/// Invokes the pure-JS crash teardown helper (releasing registered Web Locks, pausing media,
+/// stopping active mic tracks, taking all but the crash window out of the page, suppressing
+/// `beforeunload`, and refreshing any waiting SW in `#bar`), and empties the page itself where
+/// it runs without that script (`trunk serve` without post_build) (`A7-8`, `A7-9`).
 pub(crate) fn js_crash_teardown() {
     let _ = call_crash_overlay("teardown", None);
-    // Direct DOM fallback in case the page runs unwrapped (e.g. `trunk serve` without post_build).
     if let Some(secret) =
         element("field-secret").and_then(|el| el.dyn_into::<HtmlInputElement>().ok())
     {
         secret.set_value("");
     }
-    for id in ["field-text", "field-line", "field-secret"] {
-        if let Some(el) = element(id).and_then(|el| el.dyn_into::<HtmlElement>().ok()) {
-            let _ = el.set_attribute("disabled", "");
-            let _ = el.blur();
+    empty_page();
+}
+
+/// What stays of the page's body when the app stops (`web/crash_overlay.js` has the same rule).
+const KEPT_WHEN_STOPPED: [&str; 2] = ["bar", "overlay"];
+
+fn empty_page() {
+    let Some(body) = document().and_then(|doc| doc.body()) else {
+        return;
+    };
+    let mut next = body.first_child();
+    while let Some(node) = next {
+        next = node.next_sibling();
+        let kept = node
+            .dyn_ref::<Element>()
+            .is_some_and(|el| KEPT_WHEN_STOPPED.contains(&el.id().as_str()));
+        if !kept {
+            let _ = body.remove_child(&node);
         }
-    }
-    if let Some(active) = document()
-        .and_then(|doc| doc.active_element())
-        .and_then(|el| el.dyn_into::<HtmlElement>().ok())
-    {
-        let inside_overlay =
-            element("overlay").is_some_and(|overlay| overlay.contains(Some(active.as_ref())));
-        if !inside_overlay {
-            let _ = active.blur();
-        }
-    }
-    if let Some(field) = element("field") {
-        let _ = field.set_attribute("hidden", "");
-        let classes = field.class_list();
-        let _ = classes.remove_3("mr-field-overlay", "mr-field-focused", DESKTOP_FIELD);
-    }
-    if let Some(vp) = element("video-player").and_then(|el| el.dyn_into::<HtmlMediaElement>().ok())
-    {
-        let _ = vp.pause();
-    }
-    if let Some(vo) = element("video-overlay") {
-        let _ = vo.set_attribute("hidden", "");
     }
 }
 

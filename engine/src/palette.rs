@@ -11,7 +11,7 @@ use crate::identity::{Offer, Warning};
 use crate::keymap;
 use crate::lineedit::LineEdit;
 use crate::lists::Place;
-use crate::modal::Setting;
+use crate::modal::{Setting, SettingKind};
 use crate::model::SpaceUnread;
 use crate::platform::Platform;
 
@@ -438,39 +438,11 @@ pub struct PaletteContext {
     /// (none open, or an invitation).
     pub open_unread: Option<bool>,
     pub connected: bool,
-    pub user_id: Option<String>,
     pub own_display_name: Option<String>,
-    pub mouse: bool,
-    pub esc_closes_chat: bool,
-    /// The `rooms_bar` setting: the line above the chat while the room list is hidden.
-    pub rooms_bar: bool,
-    pub typing_notices: bool,
-    pub read_receipts: bool,
-    pub do_not_disturb: bool,
-    /// The `window_title` setting: the unread count in the terminal's title.
-    pub window_title: bool,
-    pub read_markers: bool,
-    pub remove_picture_metadata: bool,
-    pub room_previews: bool,
-    pub link_previews: crate::config::LinkPreviews,
-    pub date_style: crate::dates::DateStyle,
-    pub skin_tone: crate::emoji::SkinTone,
-    pub big_emoji: bool,
-    pub animated_images: crate::config::AnimatedImages,
-    pub phone_enter: crate::config::PhoneEnter,
-    pub text_size: u8,
-    pub notifications: bool,
-    /// What the browser said about showing them (`Platform::Browser` only).
-    pub notification_permission: crate::notify::NotificationPermission,
-    pub download_dir: String,
-    /// What the settings show for the audio player.
-    pub audio_player: String,
-    /// What the settings show for the voice recorder.
-    pub audio_recorder: String,
-    /// Browser-only `record_voice` switch (`Platform::Browser` only).
-    pub record_voice: bool,
-    /// Whether the browser supports `MediaRecorder` + `audio/webm;codecs=opus`.
-    pub record_voice_supported: bool,
+    /// What the settings say beside their rows (`App::setting_value`).
+    pub setting_values: Vec<(Setting, String)>,
+    /// Voice messages can be recorded in the browser: it can, and the setting is on.
+    pub browser_voice: bool,
     /// Why recording a voice message is not offered here, in a few words; `None`
     /// where it is.
     pub record_refused: Option<&'static str>,
@@ -479,8 +451,6 @@ pub struct PaletteContext {
     pub push_when_closed: &'static str,
     /// Whether that row can be switched now.
     pub push_switchable: bool,
-    /// What the settings show for the summary command.
-    pub summary_command: String,
     /// Why catching up is not on offer (no summary command, or one that is not
     /// found), in a few words; `None` when it is.
     pub no_summary: Option<&'static str>,
@@ -492,15 +462,8 @@ pub struct PaletteContext {
     pub playing_voice_note: bool,
     pub audio: AudioCaps,
     pub notes: NoteCaps,
-    /// What the settings show for the commands that transcribe and translate, the
-    /// language translated into, and whether notes are kept in a file.
-    pub transcribe_command: String,
-    pub translate_command: String,
-    pub translate_language: String,
-    pub keep_notes: bool,
+    /// How the sync stands, in a word or two.
     pub connection: &'static str,
-    pub verify_status: &'static str,
-    pub backup_status: &'static str,
     /// Why recovery cannot be set up from here, or a new recovery key made, in a few
     /// words; `None` where it can.
     pub recovery_set_up_refused: Option<&'static str>,
@@ -510,7 +473,6 @@ pub struct PaletteContext {
     /// Why no device can be added with a QR code from here, in a few words; `None` where
     /// it can, or where the server has yet to be asked.
     pub add_device_refused: Option<&'static str>,
-    pub ignored_users: usize,
     pub wanted_theme: String,
     pub theme_dark: Option<String>,
     pub theme_light: Option<String>,
@@ -555,8 +517,19 @@ pub struct PaletteContext {
     pub keymap: keymap::Keymap,
 }
 
-/// Hand-written: it holds the user's id and name, the names of rooms, spaces and
-/// themes, and the download folder. Settings, counts and what is possible are shown.
+impl PaletteContext {
+    /// What the settings say beside the row of `setting`, if anything.
+    fn setting_value(&self, setting: Setting) -> Option<String> {
+        self.setting_values
+            .iter()
+            .find(|(of, value)| *of == setting && !value.is_empty())
+            .map(|(_, value)| value.clone())
+    }
+}
+
+/// Hand-written: it holds the user's name, the names of rooms, spaces and themes, and
+/// what the settings say (the user's id, the download folder, commands). Counts and what
+/// is possible are shown.
 impl std::fmt::Debug for PaletteContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PaletteContext")
@@ -573,28 +546,7 @@ impl std::fmt::Debug for PaletteContext {
             .field("can_edit_last", &self.can_edit_last)
             .field("open_unread", &self.open_unread)
             .field("connected", &self.connected)
-            .field("mouse", &self.mouse)
-            .field("esc_closes_chat", &self.esc_closes_chat)
-            .field("rooms_bar", &self.rooms_bar)
-            .field("typing_notices", &self.typing_notices)
-            .field("read_receipts", &self.read_receipts)
-            .field("do_not_disturb", &self.do_not_disturb)
-            .field("window_title", &self.window_title)
-            .field("read_markers", &self.read_markers)
-            .field("remove_picture_metadata", &self.remove_picture_metadata)
-            .field("room_previews", &self.room_previews)
-            .field("link_previews", &self.link_previews)
-            .field("date_style", &self.date_style)
-            .field(
-                "skin_tone_set",
-                &(self.skin_tone != crate::emoji::SkinTone::Default),
-            )
-            .field("big_emoji", &self.big_emoji)
-            .field("animated_images", &self.animated_images)
-            .field("phone_enter", &self.phone_enter)
-            .field("text_size", &self.text_size)
-            .field("notifications", &self.notifications)
-            .field("notification_permission", &self.notification_permission)
+            .field("browser_voice", &self.browser_voice)
             .field("recording", &self.recording)
             .field("push_switchable", &self.push_switchable)
             .field("can_play_voice_note", &self.can_play_voice_note)
@@ -602,13 +554,10 @@ impl std::fmt::Debug for PaletteContext {
             .field("audio", &self.audio)
             .field("no_summary", &self.no_summary)
             .field("connection", &self.connection)
-            .field("verify_status", &self.verify_status)
-            .field("backup_status", &self.backup_status)
             .field("recovery_set_up_refused", &self.recovery_set_up_refused)
             .field("recovery_reset_refused", &self.recovery_reset_refused)
             .field("catch_refused", &self.catch_refused)
             .field("add_device_refused", &self.add_device_refused)
-            .field("ignored_users", &self.ignored_users)
             .field("themes", &self.themes.len())
             .field("filter_unread", &self.filter_unread)
             .field("filter_people", &self.filter_people)
@@ -713,10 +662,8 @@ impl Palette {
         collect_spaces(&ctx, &mut entries);
         collect_settings(&ctx, &mut entries);
         collect_themes(&ctx, &mut entries);
-        let browser_voice =
-            ctx.platform.is_browser() && ctx.record_voice && ctx.record_voice_supported;
         entries.retain(|entry| match entry.target {
-            Target::Action(action) => action.available_with_voice(ctx.platform, browser_voice),
+            Target::Action(action) => action.available_with_voice(ctx.platform, ctx.browser_voice),
             Target::Room(_) | Target::Space(_) | Target::Theme(_) => true,
         });
 
@@ -2607,138 +2554,107 @@ fn collect_room_management(ctx: &PaletteContext, out: &mut Vec<Entry>) {
 }
 
 fn collect_settings(ctx: &PaletteContext, out: &mut Vec<Entry>) {
-    struct SettingItem<'a> {
+    struct SettingItem {
         target: Target,
-        title: &'a str,
+        title: &'static str,
         hint: Option<String>,
-        aliases: &'a [&'a str],
+        aliases: &'static [&'static str],
         enabled: bool,
     }
 
-    let switch = |on: bool| if on { "on" } else { "off" }.to_owned();
+    // The entry of a setting: named as its row in the settings, and saying what it says.
+    let row = |setting: Setting, aliases: &'static [&'static str]| SettingItem {
+        target: Target::Action(Action::Setting(setting)),
+        title: setting.label(),
+        hint: match setting.kind() {
+            // "Enter to view" is for the row.
+            SettingKind::Page => None,
+            SettingKind::Switch
+            | SettingKind::Choice
+            | SettingKind::Text(_)
+            | SettingKind::State => ctx.setting_value(setting),
+        },
+        aliases,
+        enabled: true,
+    };
+
     let items = [
-        SettingItem {
-            target: Target::Action(Action::Setting(Setting::Mouse)),
-            title: Setting::Mouse.label(),
-            hint: Some(switch(ctx.mouse)),
-            aliases: &["toggle mouse", "setting"],
-            enabled: true,
-        },
-        SettingItem {
-            target: Target::Action(Action::Setting(Setting::EscClosesChat)),
-            title: Setting::EscClosesChat.label(),
-            hint: Some(switch(ctx.esc_closes_chat)),
-            aliases: &["escape", "close chat", "no chat open", "setting"],
-            enabled: true,
-        },
-        SettingItem {
-            target: Target::Action(Action::Setting(Setting::TextSize)),
-            title: Setting::TextSize.label(),
-            hint: Some(format!("{} px", ctx.text_size)),
-            aliases: &["font size", "zoom", "pinch", "bigger", "smaller", "setting"],
-            enabled: true,
-        },
-        SettingItem {
-            target: Target::Action(Action::Setting(Setting::PhoneEnter)),
-            title: Setting::PhoneEnter.label(),
-            hint: Some(ctx.phone_enter.label().to_owned()),
-            aliases: &[
+        row(Setting::Mouse, &["toggle mouse", "setting"]),
+        row(
+            Setting::EscClosesChat,
+            &["escape", "close chat", "no chat open", "setting"],
+        ),
+        row(
+            Setting::TextSize,
+            &["font size", "zoom", "pinch", "bigger", "smaller", "setting"],
+        ),
+        row(
+            Setting::PhoneEnter,
+            &[
                 "phone enter",
                 "return key",
                 "line break",
                 "send on enter",
                 "setting",
             ],
-            enabled: true,
-        },
+        ),
+        row(
+            Setting::RecordVoice,
+            &["voice", "record", "microphone", "mic", "audio", "setting"],
+        ),
         SettingItem {
-            target: Target::Action(Action::Setting(Setting::RecordVoice)),
-            title: Setting::RecordVoice.label(),
-            hint: Some(if !ctx.record_voice_supported {
-                "not available".to_owned()
-            } else {
-                switch(ctx.record_voice)
-            }),
-            aliases: &["voice", "record", "microphone", "mic", "audio", "setting"],
-            enabled: true,
-        },
-        SettingItem {
-            target: Target::Action(Action::Setting(Setting::PushWhenClosed)),
-            title: Setting::PushWhenClosed.label(),
+            // Why it cannot be switched, in fewer words than the row has.
             hint: Some(ctx.push_when_closed.to_owned()),
-            aliases: &[
-                "web push",
-                "push notifications",
-                "background notifications",
-                "closed app",
-                "setting",
-            ],
             enabled: ctx.push_switchable,
+            ..row(
+                Setting::PushWhenClosed,
+                &[
+                    "web push",
+                    "push notifications",
+                    "background notifications",
+                    "closed app",
+                    "setting",
+                ],
+            )
         },
-        SettingItem {
-            target: Target::Action(Action::Setting(Setting::RoomsBar)),
-            title: Setting::RoomsBar.label(),
-            hint: Some(switch(ctx.rooms_bar)),
-            aliases: &["rooms bar", "active rooms", "room list hidden", "setting"],
-            enabled: true,
-        },
-        SettingItem {
-            target: Target::Action(Action::Setting(Setting::TypingNotices)),
-            title: Setting::TypingNotices.label(),
-            hint: Some(switch(ctx.typing_notices)),
-            aliases: &["toggle typing notices", "setting"],
-            enabled: true,
-        },
-        SettingItem {
-            target: Target::Action(Action::Setting(Setting::DoNotDisturb)),
-            title: Setting::DoNotDisturb.label(),
-            hint: Some(switch(ctx.do_not_disturb)),
-            aliases: &["dnd", "mute notifications", "quiet", "setting"],
-            enabled: true,
-        },
-        SettingItem {
-            target: Target::Action(Action::Setting(Setting::WindowTitle)),
-            title: Setting::WindowTitle.label(),
-            hint: Some(switch(ctx.window_title)),
-            aliases: if ctx.platform.is_browser() {
+        row(
+            Setting::RoomsBar,
+            &["rooms bar", "active rooms", "room list hidden", "setting"],
+        ),
+        row(
+            Setting::TypingNotices,
+            &["toggle typing notices", "setting"],
+        ),
+        row(
+            Setting::DoNotDisturb,
+            &["dnd", "mute notifications", "quiet", "setting"],
+        ),
+        row(
+            Setting::WindowTitle,
+            if ctx.platform.is_browser() {
                 &["tab title", "window title", "unread count", "setting"]
             } else {
                 &["window title", "terminal title", "unread count", "setting"]
             },
-            enabled: true,
-        },
-        SettingItem {
-            target: Target::Action(Action::Setting(Setting::Keywords)),
-            title: Setting::Keywords.label(),
-            hint: None,
-            aliases: &[
+        ),
+        row(
+            Setting::Keywords,
+            &[
                 "keywords",
                 "highlight words",
                 "mention words",
                 "push rules",
                 "setting",
             ],
-            enabled: true,
-        },
-        SettingItem {
-            target: Target::Action(Action::Setting(Setting::ReadReceipts)),
-            title: Setting::ReadReceipts.label(),
-            hint: Some(switch(ctx.read_receipts)),
-            aliases: &["toggle read receipts", "setting"],
-            enabled: true,
-        },
-        SettingItem {
-            target: Target::Action(Action::Setting(Setting::ReadMarkers)),
-            title: Setting::ReadMarkers.label(),
-            hint: Some(switch(ctx.read_markers)),
-            aliases: &["toggle read markers", "seen by", "who has read", "setting"],
-            enabled: true,
-        },
-        SettingItem {
-            target: Target::Action(Action::Setting(Setting::RemovePictureMetadata)),
-            title: Setting::RemovePictureMetadata.label(),
-            hint: Some(switch(ctx.remove_picture_metadata)),
-            aliases: &[
+        ),
+        row(Setting::ReadReceipts, &["toggle read receipts", "setting"]),
+        row(
+            Setting::ReadMarkers,
+            &["toggle read markers", "seen by", "who has read", "setting"],
+        ),
+        row(
+            Setting::RemovePictureMetadata,
+            &[
                 "toggle picture metadata",
                 "exif",
                 "photo location",
@@ -2746,27 +2662,18 @@ fn collect_settings(ctx: &PaletteContext, out: &mut Vec<Entry>) {
                 "privacy",
                 "setting",
             ],
-            enabled: true,
-        },
-        SettingItem {
-            target: Target::Action(Action::Setting(Setting::RoomPreviews)),
-            title: Setting::RoomPreviews.label(),
-            hint: Some(switch(ctx.room_previews)),
-            aliases: &["toggle room previews", "latest message", "setting"],
-            enabled: true,
-        },
-        SettingItem {
-            target: Target::Action(Action::Setting(Setting::LinkPreviews)),
-            title: Setting::LinkPreviews.label(),
-            hint: Some(ctx.link_previews.label().to_owned()),
-            aliases: &["link preview", "url preview", "website preview", "setting"],
-            enabled: true,
-        },
-        SettingItem {
-            target: Target::Action(Action::Setting(Setting::DateStyle)),
-            title: Setting::DateStyle.label(),
-            hint: Some(ctx.date_style.label().to_owned()),
-            aliases: &[
+        ),
+        row(
+            Setting::RoomPreviews,
+            &["toggle room previews", "latest message", "setting"],
+        ),
+        row(
+            Setting::LinkPreviews,
+            &["link preview", "url preview", "website preview", "setting"],
+        ),
+        row(
+            Setting::DateStyle,
+            &[
                 "date format",
                 "day",
                 "timestamp",
@@ -2774,41 +2681,22 @@ fn collect_settings(ctx: &PaletteContext, out: &mut Vec<Entry>) {
                 "american",
                 "setting",
             ],
-            enabled: true,
-        },
-        SettingItem {
-            target: Target::Action(Action::Setting(Setting::SkinTone)),
-            title: Setting::SkinTone.label(),
-            hint: Some(ctx.skin_tone.label().to_owned()),
-            aliases: &["emoji skin tone", "emoji tone", "hand", "setting"],
-            enabled: true,
-        },
-        SettingItem {
-            target: Target::Action(Action::Setting(Setting::BigEmoji)),
-            title: Setting::BigEmoji.label(),
-            hint: Some(switch(ctx.big_emoji)),
-            aliases: &["toggle big emoji", "jumbo emoji", "large emoji", "setting"],
-            enabled: true,
-        },
-        SettingItem {
-            target: Target::Action(Action::Setting(Setting::AnimatedImages)),
-            title: Setting::AnimatedImages.label(),
-            hint: Some(ctx.animated_images.label().to_owned()),
-            aliases: &["gif", "animated gifs", "autoplay", "animation", "setting"],
-            enabled: true,
-        },
-        SettingItem {
-            target: Target::Action(Action::Setting(Setting::Notifications)),
-            title: Setting::Notifications.label(),
-            hint: Some(
-                crate::notify::setting_label(
-                    ctx.platform,
-                    ctx.notifications,
-                    ctx.notification_permission,
-                )
-                .to_owned(),
-            ),
-            aliases: if ctx.platform.is_browser() {
+        ),
+        row(
+            Setting::SkinTone,
+            &["emoji skin tone", "emoji tone", "hand", "setting"],
+        ),
+        row(
+            Setting::BigEmoji,
+            &["toggle big emoji", "jumbo emoji", "large emoji", "setting"],
+        ),
+        row(
+            Setting::AnimatedImages,
+            &["gif", "animated gifs", "autoplay", "animation", "setting"],
+        ),
+        row(
+            Setting::Notifications,
+            if ctx.platform.is_browser() {
                 &[
                     "toggle notifications",
                     "alerts",
@@ -2824,139 +2712,112 @@ fn collect_settings(ctx: &PaletteContext, out: &mut Vec<Entry>) {
                     "setting",
                 ]
             },
-            enabled: true,
-        },
+        ),
+        row(
+            Setting::DownloadDir,
+            &["download directory", "save folder", "setting"],
+        ),
+        row(
+            Setting::AudioPlayer,
+            &["voice messages", "sound", "mpv", "setting"],
+        ),
         SettingItem {
-            target: Target::Action(Action::Setting(Setting::DownloadDir)),
-            title: Setting::DownloadDir.label(),
-            hint: Some(ctx.download_dir.clone()),
-            aliases: &["download directory", "save folder", "setting"],
-            enabled: true,
-        },
-        SettingItem {
-            target: Target::Action(Action::Setting(Setting::AudioPlayer)),
-            title: Setting::AudioPlayer.label(),
-            hint: Some(ctx.audio_player.clone()),
-            aliases: &["voice messages", "sound", "mpv", "setting"],
-            enabled: true,
-        },
-        SettingItem {
-            target: Target::Action(Action::Setting(Setting::PlaybackSpeed)),
-            title: Setting::PlaybackSpeed.label(),
-            hint: Some(match ctx.audio.speed_refused {
-                Some(why) => format!("{} ({why})", ctx.audio.speed.label()),
-                None => ctx.audio.speed.label().to_owned(),
-            }),
-            aliases: &[
-                "audio speed",
-                "speed",
-                "voice messages",
-                "faster",
-                "1.25x",
-                "1.5x",
-                "2x",
-                "setting",
-            ],
             enabled: ctx.audio.speed_refused.is_none(),
+            ..row(
+                Setting::PlaybackSpeed,
+                &[
+                    "audio speed",
+                    "speed",
+                    "voice messages",
+                    "faster",
+                    "1.25x",
+                    "1.5x",
+                    "2x",
+                    "setting",
+                ],
+            )
         },
+        row(
+            Setting::AudioRecorder,
+            &["voice messages", "microphone", "record", "setting"],
+        ),
+        row(
+            Setting::TranscribeCommand,
+            &["speech to text", "whisper", "transcript", "setting"],
+        ),
         SettingItem {
-            target: Target::Action(Action::Setting(Setting::AudioRecorder)),
-            title: Setting::AudioRecorder.label(),
-            hint: Some(ctx.audio_recorder.clone()),
-            aliases: &["voice messages", "microphone", "record", "setting"],
-            enabled: true,
-        },
-        SettingItem {
-            target: Target::Action(Action::Setting(Setting::TranscribeCommand)),
-            title: Setting::TranscribeCommand.label(),
-            hint: Some(ctx.transcribe_command.clone()),
-            aliases: &["speech to text", "whisper", "transcript", "setting"],
-            enabled: true,
-        },
-        SettingItem {
-            target: Target::Action(Action::Setting(Setting::TranscribeModel)),
-            title: Setting::TranscribeModel.label(),
+            // The path of a file: read in the row.
             hint: None,
-            aliases: &["speech to text", "transcribe", "ggml", "setting"],
-            enabled: true,
+            ..row(
+                Setting::TranscribeModel,
+                &["speech to text", "transcribe", "ggml", "setting"],
+            )
         },
+        row(
+            Setting::TranslateCommand,
+            &["translation", "translator", "setting"],
+        ),
+        row(
+            Setting::TranslateLanguage,
+            &["translation", "language", "setting"],
+        ),
+        row(
+            Setting::KeepNotes,
+            &["keep translations", "notes file", "transcript", "setting"],
+        ),
+        row(
+            Setting::SummaryCommand,
+            &["catch up", "summarise", "summarize", "llm", "setting"],
+        ),
+        row(
+            Setting::Keys,
+            &["shortcuts", "key bindings", "vim", "preset", "setting"],
+        ),
         SettingItem {
-            target: Target::Action(Action::Setting(Setting::TranslateCommand)),
-            title: Setting::TranslateCommand.label(),
-            hint: Some(ctx.translate_command.clone()),
-            aliases: &["translation", "translator", "setting"],
-            enabled: true,
-        },
-        SettingItem {
-            target: Target::Action(Action::Setting(Setting::TranslateLanguage)),
-            title: Setting::TranslateLanguage.label(),
-            hint: Some(ctx.translate_language.clone()),
-            aliases: &["translation", "language", "setting"],
-            enabled: true,
-        },
-        SettingItem {
-            target: Target::Action(Action::Setting(Setting::KeepNotes)),
-            title: Setting::KeepNotes.label(),
-            hint: Some(switch(ctx.keep_notes)),
-            aliases: &["keep translations", "notes file", "transcript", "setting"],
-            enabled: true,
-        },
-        SettingItem {
-            target: Target::Action(Action::Setting(Setting::SummaryCommand)),
-            title: Setting::SummaryCommand.label(),
-            hint: Some(ctx.summary_command.clone()),
-            aliases: &["catch up", "summarise", "summarize", "llm", "setting"],
-            enabled: true,
-        },
-        SettingItem {
-            target: Target::Action(Action::Setting(Setting::Keys)),
-            title: Setting::Keys.label(),
-            hint: Some(ctx.keymap.preset_summary()),
-            aliases: &["shortcuts", "key bindings", "vim", "preset", "setting"],
-            enabled: true,
-        },
-        SettingItem {
-            target: Target::Action(Action::Setting(Setting::Connection)),
-            title: Setting::Connection.label(),
+            // The state alone: the row says what is wrong as well.
             hint: Some(ctx.connection.to_owned()),
-            aliases: &["sync", "status", "offline", "homeserver", "setting"],
-            enabled: true,
+            ..row(
+                Setting::Connection,
+                &["sync", "status", "offline", "homeserver", "setting"],
+            )
         },
         SettingItem {
-            target: Target::Action(Action::Setting(Setting::Profile)),
-            title: Setting::Profile.label(),
+            // The name alone: the row says as well whether there is a picture.
             hint: ctx.own_display_name.clone(),
-            aliases: &[
-                "own profile",
-                "display name",
-                "avatar",
-                "picture",
-                "account",
-                "setting",
-            ],
-            enabled: true,
+            ..row(
+                Setting::Profile,
+                &[
+                    "own profile",
+                    "display name",
+                    "avatar",
+                    "picture",
+                    "account",
+                    "setting",
+                ],
+            )
         },
         SettingItem {
             target: Target::Action(Action::StartVerification),
             title: "Encryption / Verify device",
-            hint: Some(ctx.verify_status.to_owned()),
+            hint: ctx.setting_value(Setting::Encryption),
             aliases: &["cross-signing", "verification", "security", "setting"],
             enabled: true,
         },
         SettingItem {
-            target: Target::Action(Action::Setting(Setting::Sessions)),
             title: "Sessions (devices)",
-            hint: None,
-            aliases: &[
-                "devices",
-                "logins",
-                "sign out session",
-                "rename session",
-                "verify session",
-                "security",
-                "setting",
-            ],
             enabled: ctx.connected,
+            ..row(
+                Setting::Sessions,
+                &[
+                    "devices",
+                    "logins",
+                    "sign out session",
+                    "rename session",
+                    "verify session",
+                    "security",
+                    "setting",
+                ],
+            )
         },
         SettingItem {
             target: Target::Action(Action::Devices(crate::devices::Click::AddDevice)),
@@ -2972,18 +2833,19 @@ fn collect_settings(ctx: &PaletteContext, out: &mut Vec<Entry>) {
             enabled: ctx.connected && ctx.add_device_refused.is_none(),
         },
         SettingItem {
-            target: Target::Action(Action::Setting(Setting::KeyBackup)),
             title: "Key backup and recovery",
-            hint: Some(ctx.backup_status.to_owned()),
-            aliases: &[
-                "recovery key",
-                "key storage",
-                "secure backup",
-                "encryption",
-                "security",
-                "setting",
-            ],
             enabled: ctx.connected,
+            ..row(
+                Setting::KeyBackup,
+                &[
+                    "recovery key",
+                    "key storage",
+                    "secure backup",
+                    "encryption",
+                    "security",
+                    "setting",
+                ],
+            )
         },
         SettingItem {
             target: Target::Action(Action::Devices(crate::devices::Click::SetUpRecovery)),
@@ -3040,22 +2902,22 @@ fn collect_settings(ctx: &PaletteContext, out: &mut Vec<Entry>) {
             enabled: ctx.connected && ctx.platform.has_key_files(),
         },
         SettingItem {
-            target: Target::Action(Action::Setting(Setting::IgnoredUsers)),
-            title: Setting::IgnoredUsers.label(),
-            hint: Some(match ctx.ignored_users {
-                0 => "none".to_owned(),
-                1 => "1 user".to_owned(),
-                n => format!("{n} users"),
-            }),
-            aliases: &["blocked users", "mute", "safety", "setting"],
+            // "none", as the entries around it write.
+            hint: ctx
+                .setting_value(Setting::IgnoredUsers)
+                .map(|value| value.to_lowercase()),
             enabled: ctx.connected,
+            ..row(
+                Setting::IgnoredUsers,
+                &["blocked users", "mute", "safety", "setting"],
+            )
         },
         SettingItem {
-            target: Target::Action(Action::Setting(Setting::Logout)),
-            title: Setting::Logout.label(),
-            hint: ctx.user_id.clone(),
-            aliases: &["logout", "sign out", "account", "setting"],
             enabled: ctx.connected,
+            ..row(
+                Setting::Logout,
+                &["logout", "sign out", "account", "setting"],
+            )
         },
     ];
 
@@ -3213,54 +3075,26 @@ mod tests {
             can_edit_last: true,
             open_unread: Some(false),
             connected: false,
-            user_id: None,
             own_display_name: None,
-            mouse: true,
-            esc_closes_chat: true,
-            rooms_bar: true,
-            typing_notices: true,
-            read_receipts: true,
-            do_not_disturb: false,
-            window_title: true,
-            read_markers: true,
-            remove_picture_metadata: false,
-            room_previews: true,
-            link_previews: crate::config::LinkPreviews::Off,
-            date_style: crate::dates::DateStyle::DayMonth,
-            skin_tone: crate::emoji::SkinTone::Default,
-            big_emoji: true,
-            animated_images: crate::config::AnimatedImages::Auto,
-            phone_enter: crate::config::PhoneEnter::Newline,
-            text_size: crate::config::TEXT_SIZE_DEFAULT,
-            notifications: true,
-            notification_permission: crate::notify::NotificationPermission::Default,
-            download_dir: "~/Downloads".to_owned(),
-            audio_player: "auto: mpv".to_owned(),
-            audio_recorder: "auto: pw-record + opusenc".to_owned(),
-            record_voice: false,
-            record_voice_supported: false,
+            setting_values: Setting::ALL
+                .iter()
+                .map(|setting| (*setting, format!("{setting:?} as it is")))
+                .collect(),
+            browser_voice: false,
             record_refused: None,
             push_when_closed: "not available",
             push_switchable: false,
-            summary_command: "not set".to_owned(),
             no_summary: Some("set summary_command first"),
             recording: false,
             can_play_voice_note: false,
             playing_voice_note: false,
             audio: AudioCaps::default(),
             notes: NoteCaps::default(),
-            transcribe_command: "auto: whisper-cli".to_owned(),
-            translate_command: "(not set)".to_owned(),
-            translate_language: "en".to_owned(),
-            keep_notes: false,
             connection: "demo data",
-            verify_status: "unknown",
-            backup_status: "unknown",
             recovery_set_up_refused: Some("status not known yet"),
             recovery_reset_refused: Some("status not known yet"),
             catch_refused: Some("status not known yet"),
             add_device_refused: None,
-            ignored_users: 0,
             target: Some(("rust".to_owned(), crate::model::RoomKind::Room)),
             update_offer: false,
             has_crash_note: false,
@@ -3322,9 +3156,12 @@ mod tests {
     fn the_palette_and_what_it_is_made_of_keep_names_and_ids_out_of_debug() {
         let mut ctx = sample_context();
         ctx.connected = true;
-        ctx.user_id = Some("@alice:secret.example.org".into());
         ctx.own_display_name = Some("Alice Secret".into());
-        ctx.download_dir = "/home/alice/secret-downloads".into();
+        ctx.setting_values = vec![
+            (Setting::Logout, "@alice:secret.example.org".into()),
+            (Setting::DownloadDir, "/home/alice/secret-downloads".into()),
+            (Setting::SkinTone, "👋🏾 MediumDark".into()),
+        ];
         ctx.wanted_theme = "alice-secret-theme".into();
         ctx.theme_dark = Some("alice-secret-dark".into());
         ctx.theme_light = Some("alice-secret-light".into());
@@ -3344,7 +3181,6 @@ mod tests {
             active: false,
         });
         ctx.space_facts.selected = Some(("Secret Space".into(), true));
-        ctx.skin_tone = crate::emoji::SkinTone::MediumDark;
         let mut palette = Palette::open(ctx.clone());
         palette.query.set("secret");
         let forward = Palette::open_forward(
@@ -3367,7 +3203,6 @@ mod tests {
         for private in ["secret", "Secret", "alice", "Alice", "/home", "MediumDark"] {
             assert!(!shown.contains(private), "{private} in {shown}");
         }
-        assert!(shown.contains("skin_tone_set: true"), "{shown}");
     }
 
     #[test]

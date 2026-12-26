@@ -318,8 +318,6 @@ pub(crate) enum Work {
     Scheme(ColorScheme),
     /// The system's `prefers-reduced-motion: reduce` setting changed.
     ReducedMotion(bool),
-    /// The Matrix worker said something.
-    Matrix(MatrixEvent),
     /// Files from the picker, a paste or a drop: `App::on_files_for`.
     Files(FilePlace, Vec<Picked>),
     /// Count of queued and in-flight picked/pasted/dropped files being read.
@@ -444,6 +442,75 @@ pub(crate) enum Work {
     ResumeSync,
     /// The lazy-fetched `syntaxes-*.packdump` was installed into `highlight`.
     SyntaxesLoaded,
+}
+
+impl Work {
+    /// Whether the page's text field is written anew after it, also in the middle of a
+    /// composition ([`Shell::sync_field`]): after what puts text into the app or takes the keys
+    /// elsewhere. Not after what the field said itself, nor after what comes by itself while
+    /// somebody types. Every work is named, so that a new one has to be placed.
+    fn rewrites_field(&self) -> bool {
+        match self {
+            Self::Input(event) => {
+                !matches!(event, InputEvent::Edit { .. } | InputEvent::Scroll { .. })
+            }
+            Self::Files(..)
+            | Self::ReadingFiles(_)
+            | Self::OpenRefused
+            | Self::CrashNoteCleared(_)
+            | Self::CopyFailed
+            | Self::ClipboardPaste { .. }
+            | Self::PasteFailed { .. }
+            | Self::NotificationPermission(_)
+            | Self::NoticeClick(_)
+            | Self::NotificationFailed(_)
+            | Self::EmojiPick { .. }
+            | Self::EmojiClose
+            | Self::QuickReactPick(_)
+            | Self::QuickReactMore => true,
+            Self::ComposerSelection(_)
+            | Self::ClearRoomFilterActive
+            | Self::Tick
+            | Self::Deadlines
+            | Self::Scheme(_)
+            | Self::ReducedMotion(_)
+            | Self::StorageEstimate { .. }
+            | Self::PushSubscribed { .. }
+            | Self::PushUnsubscribed { .. }
+            | Self::PushChanged
+            | Self::PushShown
+            | Self::UpdateBanner(_)
+            | Self::StepTextSize(_)
+            | Self::BrowserImageDecoded { .. }
+            | Self::BrowserImageRgba { .. }
+            | Self::BrowserAvatarScaled { .. }
+            | Self::AvatarImageLoaded(_)
+            | Self::AvatarImageFailed(_)
+            | Self::BrowserAnimStored(_)
+            | Self::BrowserAnimEvicted(_)
+            | Self::BrowserAnimNoRoom(_)
+            | Self::AnimLoadFailed(_)
+            | Self::FlushDraft
+            | Self::Audio(_)
+            | Self::Video(_)
+            | Self::VideoDownload
+            | Self::CloseVideo
+            | Self::EmojiQuery(_)
+            | Self::EmojiCategory(_)
+            | Self::EmojiScrollCategory(_)
+            | Self::EmojiSelect(_)
+            | Self::EmojiVisibleEmotes(_)
+            | Self::EmojiTogglePack(_)
+            | Self::Recording(_)
+            | Self::StopRecording
+            | Self::CancelRecording
+            | Self::NudgeSync
+            | Self::NetworkGone
+            | Self::PauseSync
+            | Self::ResumeSync
+            | Self::SyntaxesLoaded => false,
+        }
+    }
 }
 
 /// The open room's ID in `sessionStorage`: this tab's alone, gone with it.
@@ -1138,6 +1205,14 @@ impl Shell {
         if let Some(out) = self.emoji() {
             out.clear();
         }
+    }
+
+    /// Takes the emoji window and the quick reactions off the page at once, and closes them in
+    /// the engine too (`pagehide`), so that a draw after it does not open them again, with the
+    /// message, and light up and announce the emoji that was tapped last.
+    pub(crate) fn close_emoji_and_notify(self: &Rc<Self>) {
+        self.clear_emoji();
+        self.run(Work::EmojiClose);
     }
 
     pub(crate) fn video_active(&self) -> bool {
@@ -2188,28 +2263,42 @@ impl Shell {
 
     /// Tears down session-owned DOM and media resources when a session ends at `event`.
     fn on_session_ended(self: &Rc<Self>, event: &MatrixEvent) {
-        if matches!(event, MatrixEvent::LoggedOut) {
+        let nobody_logged_in = page::nobody_logged_in(event);
+        if nobody_logged_in {
             // Also where no room was open since the page was loaded.
             dom::session_remove(OPEN_ROOM_KEY);
+        }
+        if matches!(event, MatrixEvent::LoggedOut) {
+            // Not where a login is needed: every start without one says that, and these
+            // times are what keeps a page from loading itself again without end. They name
+            // nobody and count for half a minute.
             dom::session_remove(LOAD_AGAIN_KEY);
         }
         // What was being written, unless the worker stopped the page.
         crate::written::on_session_end(event);
-        // Sound, video, and any active recording belonged to the session.
+        // The elements that play sound and video stay for the next session.
         self.stop_audio(false);
         self.close_video(false);
+        self.cancel_composition_state();
+        self.release_session_media();
+        if nobody_logged_in {
+            dom::note_own_login(false);
+            notify_dom::close_all_notifications(self);
+        }
+    }
+
+    /// Lets go of all that the page itself holds of a chat: the layers over the grid, the
+    /// pictures and what waits to be decoded or read, the downloads, a recording, the badge.
+    /// The one place for it, for the end of a session and for a page that stops. What the two
+    /// do differently stands with each: sound and video, the text field, the notifications.
+    fn release_session_media(&self) {
         self.clear_emoji();
         self.cancel_recording();
-        self.cancel_composition_state();
         self.clear_badge();
         files_dom::let_go_of_downloads();
         self.files.clear_pending();
         crate::encode_dom::terminate();
         notify_dom::clear_notice_key_cache();
-        if page::nobody_logged_in(event) {
-            dom::note_own_login(false);
-            notify_dom::close_all_notifications(self);
-        }
         if let Ok(mut avatars) = self.avatars.try_borrow_mut() {
             avatars.clear();
         }
@@ -2264,12 +2353,9 @@ impl Shell {
             return true;
         }
         if self.busy.replace(true) {
-            if let Some(event) = held.pop() {
-                self.queue
-                    .borrow_mut()
-                    .push_back((Work::Matrix(event), GestureFocus::None));
-            }
-            return !self.stopped();
+            // Never: a task does not run inside a listener or a frame. They stay in `held`
+            // for its next turn.
+            return true;
         }
         if let Some(event) = held.peek().filter(|event| page::is_session_ended(event)) {
             self.on_session_ended(event);
@@ -2355,61 +2441,10 @@ impl Shell {
     /// and the frame-aligned inertia glide step in [`frame`]).
     fn apply_work(self: &Rc<Self>, work: Work, gesture: GestureFocus) {
         let is_tick = matches!(work, Work::Tick);
-        let logged_in = matches!(work, Work::Matrix(MatrixEvent::LoggedIn { .. }));
-        if let Work::Matrix(event) = &work
-            && page::is_session_ended(event)
-        {
-            self.on_session_ended(event);
-        }
         if matches!(&work, Work::Input(event) if field::cancels_composition(event)) {
             self.cancel_composition_state();
         }
-        let force_sync = !matches!(
-            work,
-            Work::Input(InputEvent::Edit { .. } | InputEvent::Scroll { .. })
-                | Work::ComposerSelection(_)
-                | Work::ClearRoomFilterActive
-                | Work::Tick
-                | Work::Deadlines
-                | Work::Matrix(_)
-                | Work::Scheme(_)
-                | Work::ReducedMotion(_)
-                | Work::StorageEstimate { .. }
-                | Work::PushSubscribed { .. }
-                | Work::PushUnsubscribed { .. }
-                | Work::PushChanged
-                | Work::PushShown
-                | Work::UpdateBanner(_)
-                | Work::StepTextSize(_)
-                | Work::BrowserImageDecoded { .. }
-                | Work::BrowserImageRgba { .. }
-                | Work::BrowserAvatarScaled { .. }
-                | Work::AvatarImageLoaded(_)
-                | Work::AvatarImageFailed(_)
-                | Work::BrowserAnimStored(_)
-                | Work::BrowserAnimEvicted(_)
-                | Work::BrowserAnimNoRoom(_)
-                | Work::AnimLoadFailed(_)
-                | Work::FlushDraft
-                | Work::NudgeSync
-                | Work::NetworkGone
-                | Work::PauseSync
-                | Work::ResumeSync
-                | Work::SyntaxesLoaded
-                | Work::Audio(_)
-                | Work::Video(_)
-                | Work::VideoDownload
-                | Work::CloseVideo
-                | Work::EmojiQuery(_)
-                | Work::EmojiCategory(_)
-                | Work::EmojiScrollCategory(_)
-                | Work::EmojiSelect(_)
-                | Work::EmojiVisibleEmotes(_)
-                | Work::EmojiTogglePack(_)
-                | Work::Recording(_)
-                | Work::StopRecording
-                | Work::CancelRecording
-        );
+        let force_sync = work.rewrites_field();
         let avatar_loaded_active = matches!(
             work,
             Work::AvatarImageLoaded(id)
@@ -2478,7 +2513,6 @@ impl Shell {
                 Work::ReducedMotion(reduced) => {
                     app.set_reduced_motion(reduced);
                 }
-                Work::Matrix(event) => app.on_matrix(event),
                 Work::Files(place, files) => app.on_files_for(&place, files),
                 Work::ReadingFiles(count) => app.set_reading_files(count),
                 Work::OpenRefused => app.on_open_refused(),
@@ -2585,9 +2619,6 @@ impl Shell {
             self.cancel_composition_state();
         }
         self.carry_out(effects);
-        if logged_in {
-            self.on_logged_in();
-        }
         if is_tick
             && self
                 .pictures
@@ -3206,30 +3237,8 @@ impl Shell {
                     let blob = bitmaps::make_blob(&bytes, mime);
                     drop(bytes);
                     match blob {
-                        Ok(blob) => {
-                            let outcome = if let Ok(mut store) = self.bitmaps.try_borrow_mut() {
-                                let outcome = store.insert_anim_blob(anim_id, blob, byte_len);
-                                if !outcome.evicted.is_empty()
-                                    && let Ok(mut pictures) = self.pictures.try_borrow_mut()
-                                {
-                                    pictures.release_anim_ids(&outcome.evicted, &mut store);
-                                }
-                                outcome
-                            } else {
-                                bitmaps::AnimInsertOutcome::default()
-                            };
-                            if !outcome.evicted.is_empty() {
-                                self.run(Work::BrowserAnimEvicted(outcome.evicted));
-                            }
-                            if outcome.stored {
-                                self.run(Work::BrowserAnimStored(anim_id));
-                            } else {
-                                self.run(Work::BrowserAnimNoRoom(anim_id));
-                            }
-                        }
-                        Err(_) => {
-                            self.run(Work::BrowserAnimNoRoom(anim_id));
-                        }
+                        Ok(blob) => self.keep_anim_blob(anim_id, blob, byte_len),
+                        Err(_) => self.run(Work::BrowserAnimNoRoom(anim_id)),
                     }
                     self.grid_draw_needed.set(true);
                     self.ask_frame();
@@ -3596,7 +3605,7 @@ impl Shell {
                     .decode_queue
                     .try_borrow_mut()
                     .is_ok_and(|mut q| q.finish_one(id));
-                let mut anim_outcome: Option<(u64, bitmaps::AnimInsertOutcome)> = None;
+                let mut anim_blob = None;
                 let result = if let Some(shell) = weak.upgrade() {
                     let stale = cancelled
                         || shell.stopped()
@@ -3614,15 +3623,7 @@ impl Shell {
                             let size = (bitmap.width(), bitmap.height());
                             if let Ok(mut store) = shell.bitmaps.try_borrow_mut() {
                                 store.insert(id, bitmap);
-                                if let (Some(aid), Some((blob, byte_len))) = (anim_id, kept) {
-                                    let outcome = store.insert_anim_blob(aid, blob, byte_len);
-                                    if !outcome.evicted.is_empty()
-                                        && let Ok(mut pictures) = shell.pictures.try_borrow_mut()
-                                    {
-                                        pictures.release_anim_ids(&outcome.evicted, &mut store);
-                                    }
-                                    anim_outcome = Some((aid, outcome));
-                                }
+                                anim_blob = anim_id.zip(kept);
                             } else {
                                 drop(kept);
                                 bitmap.close();
@@ -3640,15 +3641,8 @@ impl Shell {
                     None
                 };
                 if let Some(shell) = weak.upgrade() {
-                    if let Some((aid, outcome)) = anim_outcome {
-                        if !outcome.evicted.is_empty() {
-                            shell.run(Work::BrowserAnimEvicted(outcome.evicted));
-                        }
-                        if outcome.stored {
-                            shell.run(Work::BrowserAnimStored(aid));
-                        } else {
-                            shell.run(Work::BrowserAnimNoRoom(aid));
-                        }
+                    if let Some((anim_id, (blob, byte_len))) = anim_blob {
+                        shell.keep_anim_blob(anim_id, blob, byte_len);
                     }
                     if let Some(result) = result {
                         shell.run(Work::BrowserImageDecoded { id, result });
@@ -3657,6 +3651,30 @@ impl Shell {
                 }
             });
         }
+    }
+
+    /// Keeps the data of a picture that moves, lets go of what had to make room for it, and
+    /// tells the app of both.
+    fn keep_anim_blob(self: &Rc<Self>, anim_id: u64, blob: web_sys::Blob, byte_len: usize) {
+        let outcome = if let Ok(mut store) = self.bitmaps.try_borrow_mut() {
+            let outcome = store.insert_anim_blob(anim_id, blob, byte_len);
+            if !outcome.evicted.is_empty()
+                && let Ok(mut pictures) = self.pictures.try_borrow_mut()
+            {
+                pictures.release_anim_ids(&outcome.evicted, &mut store);
+            }
+            outcome
+        } else {
+            bitmaps::AnimInsertOutcome::default()
+        };
+        if !outcome.evicted.is_empty() {
+            self.run(Work::BrowserAnimEvicted(outcome.evicted));
+        }
+        self.run(if outcome.stored {
+            Work::BrowserAnimStored(anim_id)
+        } else {
+            Work::BrowserAnimNoRoom(anim_id)
+        });
     }
 
     /// Drains [`Self::avatar_downscale_queue`] strictly one avatar at a time (`H1`),
@@ -3763,10 +3781,6 @@ impl Shell {
         self.grid_draw_needed.set(false);
         self.viewer_repaint_pending.set(false);
         self.cancel_glide();
-        self.clear_badge();
-        files_dom::let_go_of_downloads();
-        self.files.clear_pending();
-        crate::encode_dom::terminate();
         service_worker::set_listener(None);
         dom::show_bar(true);
         self.pointer_held.set(false);
@@ -3780,40 +3794,9 @@ impl Shell {
             notify_dom.clear();
         }
         notify_dom::detach_shell();
-        notify_dom::clear_notice_key_cache();
-        if let Ok(mut avatars) = self.avatars.try_borrow_mut() {
-            avatars.clear();
-        }
-        if let Ok(mut backdrop) = self.backdrop.try_borrow_mut() {
-            backdrop.clear();
-        }
-        if let Ok(mut jumbo) = self.jumbo.try_borrow_mut() {
-            jumbo.clear();
-        }
-        if let Ok(mut pictures) = self.pictures.try_borrow_mut() {
-            pictures.clear();
-        }
-        if self.viewer_open.replace(false) {
-            dom::set_viewer_open(false);
-        }
-        self.last_viewer_id.set(None);
-        self.last_viewer_gen.set(None);
-        if let Ok(mut vz) = self.viewer_zoom.try_borrow_mut() {
-            vz.reset();
-        }
-        if let Ok(mut queue) = self.decode_queue.try_borrow_mut() {
-            queue.clear();
-        }
-        if let Ok(mut queue) = self.avatar_downscale_queue.try_borrow_mut() {
-            queue.clear();
-        }
-        if let Ok(mut bitmaps) = self.bitmaps.try_borrow_mut() {
-            bitmaps.clear();
-        }
-        // Sound, video, and any active recording stop with the app; mic tracks, Blobs,
-        // and the off-DOM `AudioOut` (which unregisters itself from crash teardown on
-        // drop) are released cleanly.
-        self.voice.cancel();
+        self.release_session_media();
+        // Sound and video stop with the app; their Blobs and the off-DOM `AudioOut` (which
+        // unregisters itself from crash teardown on drop) are released cleanly.
         if let Ok(mut slot) = self.audio.try_borrow_mut()
             && let Some(out) = slot.take()
         {
@@ -3821,7 +3804,6 @@ impl Shell {
             drop(out);
         }
         self.close_video(true);
-        self.clear_emoji();
         self.field.clear_on_stop();
         if let Ok(mut app) = self.app.try_borrow_mut() {
             app.set_key_bar_latch(ModifierLatch::default());

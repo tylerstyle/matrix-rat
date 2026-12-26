@@ -117,6 +117,43 @@ impl Default for AudioState {
     }
 }
 
+impl AudioState {
+    /// What is left of the session goes with it, once [`App::stop_audio`] and
+    /// [`App::cancel_recording`] have ended what ran. Those are the user's own stop, too.
+    pub(super) fn reset_session(&mut self) {
+        let Self {
+            leave_asked,
+            leaving_anyway,
+            shown,
+            // Ended before.
+            current: _,
+            start: _,
+            take: _,
+            record_start: _,
+            // The word to stop is still in them: they go once the page has it
+            // (`App::take_os_requests`).
+            browser_control: _,
+            browser_record_control: _,
+            // Settings, and what they come to on this system.
+            setting: _,
+            player: _,
+            speed: _,
+            recorder_setting: _,
+            recorder: _,
+            // What this machine or browser is and can do.
+            ssh: _,
+            dir: _,
+            browser: _,
+            browser_record_supported: _,
+            // Counts on, so that nothing late is taken for the next sound's.
+            next_id: _,
+        } = self;
+        *leave_asked = None;
+        *leaving_anyway = false;
+        *shown = None;
+    }
+}
+
 /// Hand-written: the setting can name the user's files, and the sound's room and
 /// message are ids.
 impl fmt::Debug for AudioState {
@@ -1695,6 +1732,10 @@ mod tests {
         let request = fetched(&mut app, id, &dir);
         app.reset_session();
         assert!(!app.audio_caps().active);
+        // Nor is anything left of one that had ended by itself.
+        app.audio.shown = Some((3, true));
+        app.reset_session();
+        assert_eq!(app.audio.shown, None);
         drop(app);
         let mut control = request.control;
         assert!(matches!(control.try_recv(), Ok(Control::Stop) | Err(_)));
