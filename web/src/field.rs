@@ -60,10 +60,18 @@ pub fn is_desktop_safari_ua(user_agent: &str, max_touch_points: i32) -> bool {
 
 /// Guards against desktop Safari sending `compositionend` immediately before the confirming
 /// `Enter` `keydown` (with `isComposing == false`).
+///
+/// Only the first key after the composition can be that `Enter`, and only an input method has
+/// candidates to confirm: after an accent from a dead key ("café") an `Enter` as fast is the
+/// user's.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CompositionGuard {
     enabled: bool,
     last_end_ms: Option<f64>,
+    /// The last key was a dead key.
+    dead_key: bool,
+    /// The composition began with a dead key.
+    accent: bool,
 }
 
 impl Default for CompositionGuard {
@@ -78,18 +86,41 @@ impl CompositionGuard {
         Self {
             enabled,
             last_end_ms: None,
+            dead_key: false,
+            accent: false,
         }
+    }
+
+    /// Takes note of a `keydown` in the field, after [`Self::ignores`] was asked about it.
+    pub fn on_key(&mut self, down: &KeyDown<'_>) {
+        if crate::typing::is_modifier(down.key) {
+            return;
+        }
+        self.last_end_ms = None;
+        let dead = down.key == "Dead";
+        self.dead_key = dead && !down.composing;
+        // Some versions of WebKit begin the composition before they send its first key.
+        self.accent |= dead && down.composing;
+    }
+
+    /// Whether `down` is the `Enter` that has just confirmed a candidate.
+    pub fn ignores(self, down: &KeyDown<'_>, now_ms: f64) -> bool {
+        down.key == "Enter"
+            && !(down.ctrl || down.alt || down.shift || down.meta || down.composing)
+            && down.key_code != 229
+            && self.ignores_enter(now_ms)
     }
 
     /// Clears any prior `compositionend` timestamp when a new composition begins.
     pub fn on_composition_start(&mut self) {
         self.last_end_ms = None;
+        self.accent = std::mem::take(&mut self.dead_key);
     }
 
     /// Records the `compositionend` timestamp (`performance.now()` / `Date.now()`) when
     /// enabled.
     pub fn on_composition_end(&mut self, now_ms: f64) {
-        if !self.enabled {
+        if !self.enabled || std::mem::take(&mut self.accent) {
             self.last_end_ms = None;
             return;
         }
@@ -114,7 +145,7 @@ impl CompositionGuard {
 
     /// Resets the guard (on room change, send/submit, Esc, blur, or shell stop).
     pub fn clear(&mut self) {
-        self.last_end_ms = None;
+        *self = Self::new(self.enabled);
     }
 }
 
@@ -298,6 +329,10 @@ pub enum FieldPresentation {
     /// layout height while keeping native soft keyboard, autocorrect, dictation, IME, and
     /// edit callouts).
     Overlay,
+    /// On a computer: as invisible as [`Self::Overlay`], but no tap or click ever reaches it,
+    /// and it has the focus whenever the app takes text. The app takes the keys; only what an
+    /// input method or a dead key makes is typed into the field ([`crate::typing`]).
+    Desktop,
     /// Step 15's visible 52 px row + Send button below `#term` (`mr.text_field=always`).
     Bar,
 }
@@ -332,8 +367,8 @@ pub fn overlay_field_scale(font_px: u8) -> (u8, f64, f64) {
 /// When and how the native HTML text field is shown (docs/WEB-PHASE-2.md §3, Task 129).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FieldMode {
-    /// On coarse pointers (phones), an invisible overlay over the focused text cells; on
-    /// fine pointers (desktop), hidden.
+    /// An invisible field over the focused text cells: the phones' on coarse pointers and
+    /// after a touch, a computer's with a mouse.
     #[default]
     Auto,
     /// Always shows step 15's visible 52 px row and Send button (for desktop IME users /
@@ -376,8 +411,12 @@ impl FieldMode {
             Self::Auto => {
                 if effective_touch {
                     FieldPresentation::Overlay
-                } else {
+                } else if coarse_media {
+                    // A mouse on a tablet: a field with the focus would open the on-screen
+                    // keyboard.
                     FieldPresentation::Hidden
+                } else {
+                    FieldPresentation::Desktop
                 }
             }
             Self::Always => FieldPresentation::Bar,
@@ -421,6 +460,7 @@ const fn apply_keybar_fallback(
         FieldPresentation::Overlay if keybar_suppressed => FieldPresentation::Bar,
         FieldPresentation::Overlay => FieldPresentation::Overlay,
         FieldPresentation::Hidden => FieldPresentation::Hidden,
+        FieldPresentation::Desktop => FieldPresentation::Desktop,
         FieldPresentation::Bar => FieldPresentation::Bar,
     }
 }
@@ -525,6 +565,15 @@ impl FieldElement {
         } else {
             Self::ShownSecretInput
         }
+    }
+
+    /// The control of a secret on a computer, where the app shows it. A password field keeps
+    /// input methods from showing and learning what is typed, but has the browser's password
+    /// manager over the page: Firefox's opens a list there that takes Enter and the arrows from
+    /// the app. Where a text field can keep the input methods away as well (`text_is_private`),
+    /// it is that.
+    pub const fn for_secret_on_a_computer(text_is_private: bool) -> Self {
+        Self::for_secret(!text_is_private)
     }
 }
 
@@ -872,12 +921,7 @@ pub fn route_field_key_guarded(
         return FieldKeyAction::Native;
     }
 
-    if down.key == "Enter"
-        && !down.ctrl
-        && !down.alt
-        && !down.shift
-        && composition_guard.ignores_enter(now_ms)
-    {
+    if composition_guard.ignores(down, now_ms) {
         return FieldKeyAction::Ignore;
     }
 
@@ -1422,11 +1466,11 @@ mod tests {
 
         assert_eq!(
             FieldMode::Auto.presentation(false, false),
-            FieldPresentation::Hidden
+            FieldPresentation::Desktop
         );
         assert_eq!(
             FieldMode::Auto.presentation(false, true),
-            FieldPresentation::Hidden
+            FieldPresentation::Desktop
         );
         assert_eq!(
             FieldMode::Auto.presentation(true, true),
@@ -1459,6 +1503,8 @@ mod tests {
         assert!(!FieldPresentation::Hidden.is_active());
         assert!(FieldPresentation::Overlay.is_active());
         assert!(FieldPresentation::Bar.is_active());
+        assert!(FieldPresentation::Desktop.is_active());
+        assert!(!FieldPresentation::Desktop.takes_layout_height());
         assert!(!FieldPresentation::Overlay.takes_layout_height());
         assert!(FieldPresentation::Bar.takes_layout_height());
     }
@@ -1678,6 +1724,13 @@ mod tests {
         assert_eq!(recovery.autocorrect, "off");
         assert_eq!(recovery.spellcheck, "false");
         assert!(recovery.suppress_password_managers);
+    }
+
+    #[test]
+    fn a_secret_on_a_computer_is_a_password_field_unless_a_text_field_is_as_private() {
+        let control = FieldElement::for_secret_on_a_computer;
+        assert_eq!(control(false), FieldElement::SecretInput);
+        assert_eq!(control(true), FieldElement::ShownSecretInput);
     }
 
     #[test]
@@ -3173,6 +3226,65 @@ mod tests {
     }
 
     #[test]
+    fn the_enter_right_after_an_accent_or_after_another_key_is_the_users() {
+        let enter = KeyDown {
+            key_code: 13,
+            ..down("Enter", "Enter")
+        };
+        let ime = |key| KeyDown {
+            composing: true,
+            key_code: 229,
+            ..down(key, "")
+        };
+        let dead = down("Dead", "Equal");
+        let guard = |before: &[KeyDown<'_>], after: &[KeyDown<'_>]| {
+            let mut guard = CompositionGuard::new(true);
+            for key in before {
+                guard.on_key(key);
+            }
+            guard.on_composition_start();
+            guard.on_key(&ime("e"));
+            guard.on_composition_end(1000.0);
+            for key in after {
+                assert!(!guard.ignores(key, 1005.0), "{}", key.key);
+                guard.on_key(key);
+            }
+            guard.ignores(&enter, 1010.0)
+        };
+        // An input method's candidate: its Enter comes as a key of its own.
+        assert!(guard(&[ime("n")], &[]));
+        assert!(guard(&[ime("n")], &[down("Shift", "ShiftLeft")]));
+        // Safari's usual order: it comes as the input method's, and the next Enter sends.
+        assert!(!guard(
+            &[ime("n")],
+            &[KeyDown {
+                key_code: 229,
+                ..enter
+            }]
+        ));
+        assert!(!guard(&[ime("n")], &[down("a", "KeyA")]));
+        // "é" from a dead key: whoever is quick sends it.
+        assert!(!guard(&[dead], &[]));
+        assert!(!guard(&[dead, down("Shift", "ShiftLeft")], &[]));
+        // A dead key that was given up says nothing about the next word.
+        assert!(guard(&[dead, down("a", "KeyA"), ime("n")], &[]));
+
+        // The composition of a dead key that begins before the key is sent.
+        let mut early = CompositionGuard::new(true);
+        early.on_composition_start();
+        early.on_key(&KeyDown {
+            composing: true,
+            ..dead
+        });
+        early.on_composition_end(1000.0);
+        assert!(!early.ignores(&enter, 1010.0));
+        // And not for the one after it.
+        early.on_composition_start();
+        early.on_composition_end(2000.0);
+        assert!(early.ignores(&enter, 2010.0));
+    }
+
+    #[test]
     fn hybrid_pointer_modality_drives_auto_field_presentation() {
         // Auto follows last_pointer_is_touch over coarse_media:
         // - iPad + mouse: coarse_media=true, last_pointer_is_touch=Some(false) -> Hidden
@@ -3187,7 +3299,11 @@ mod tests {
         );
         assert_eq!(
             FieldMode::Auto.presentation_for(false, None),
-            FieldPresentation::Hidden
+            FieldPresentation::Desktop
+        );
+        assert_eq!(
+            FieldMode::Auto.presentation_for(false, Some(false)),
+            FieldPresentation::Desktop
         );
         assert_eq!(
             FieldMode::Auto.presentation_for(false, Some(true)),
@@ -3224,10 +3340,12 @@ mod tests {
         );
         assert!(modality.observe_pointer_type("mouse"));
         assert!(!modality.effective_touch());
-        assert_eq!(
-            FieldMode::Auto.presentation_for_modality(modality, false),
-            FieldPresentation::Hidden
-        );
+        for keybar_suppressed in [false, true] {
+            assert_eq!(
+                FieldMode::Auto.presentation_for_modality(modality, keybar_suppressed),
+                FieldPresentation::Desktop
+            );
+        }
         modality.on_coarse_media_change(true);
         assert!(modality.effective_touch());
         assert_eq!(modality.last_pointer_is_touch, None);

@@ -87,7 +87,7 @@ pub(crate) use media::ViewerNav;
 pub use notes::WavRequest;
 pub use picked::FilePlace;
 pub use playback::{AudioState, AudioView};
-pub use text_field::{EnterHint, LineKind, SecretKind, TextFocus, TextKind};
+pub use text_field::{EnterHint, LineKind, SecretKind, TextFocus, TextKind, TextPlace};
 pub use transcode::ConvertView;
 pub use voice::{RecordingView, TakePhase};
 
@@ -610,6 +610,10 @@ pub struct SidebarState {
     /// `CloseChat`, `set_focus`, empty sidebar tap, session reset, or when the shell's
     /// native field loses DOM focus).
     pub filter_active: bool,
+    /// Whether the room filter was opened to type into (`Action::FocusRoomFilter`, a click on
+    /// it) and nothing was typed there since. After that its text says whether the keys are
+    /// the filter's or the list's ([`TextPlace::RoomList`]).
+    pub filter_opened: bool,
     /// Session-only quick filter: only show unread rooms (plus the open room).
     pub unread_only: bool,
     /// Session-only quick filter: only show direct chats (plus the open room).
@@ -4439,6 +4443,7 @@ impl App {
         self.space_at = None;
         self.space_rooms.clear();
         self.sidebar.filter_active = false;
+        self.sidebar.filter_opened = false;
         self.sidebar.unread_only = false;
         self.sidebar.people_only = false;
         self.session_started = None;
@@ -4553,6 +4558,7 @@ impl App {
 
     fn set_focus(&mut self, pane: Pane) {
         self.sidebar.filter_active = false;
+        self.sidebar.filter_opened = false;
         if self.chat_closed {
             // No chat is open: there are no messages and no composer to go to, and
             // the list's cursor stays where the user has it.
@@ -6161,6 +6167,7 @@ impl App {
             Action::FocusRoomFilter => {
                 self.set_focus(Pane::Sidebar);
                 self.sidebar.filter_active = true;
+                self.sidebar.filter_opened = true;
                 self.sidebar.filter.clear();
                 self.sidebar.cursor = 0;
             }
@@ -8319,12 +8326,14 @@ impl App {
                 || self.sidebar.people_only)
         {
             self.sidebar.filter.clear();
+            self.sidebar.filter_opened = false;
             self.sidebar.unread_only = false;
             self.sidebar.people_only = false;
             self.sidebar.cursor = 0;
             self.sidebar.reveal_cursor = true;
         } else if self.chat_closed {
             // Nothing is left to step back from: the room list is all there is.
+            self.sidebar.filter_opened = false;
         } else if self.focus != Pane::Composer {
             self.set_focus(Pane::Composer);
         } else if self.compose_mode != ComposeMode::Normal {
@@ -8657,6 +8666,23 @@ impl App {
         Self::is_plain_app_key(code, mods)
     }
 
+    /// Whether `key` does something here because the user said so in `[keys]` (or in the
+    /// key editor), and not because the preset does. A shell on a Mac asks: Option with some
+    /// letters begins an accent there, which goes before the preset's shortcut in a text field,
+    /// but not before the user's own.
+    pub fn binds_by_choice(&self, key: KeyEvent) -> bool {
+        let covered = self.modal.is_some()
+            || self.help_open
+            || self.images.viewer_open()
+            || self.video_open();
+        let context = match self.focus {
+            Pane::Sidebar => Context::Sidebar,
+            Pane::Timeline => Context::Timeline,
+            Pane::Composer => Context::Composer,
+        };
+        !covered && self.keymap.is_own(context, key) && self.binds(key)
+    }
+
     fn on_key(&mut self, key: KeyEvent) {
         self.on_key_from(key, KeyFrom::Keys);
     }
@@ -8786,6 +8812,7 @@ impl App {
                 }
                 if outcome.changed() {
                     self.sidebar.filter_active = true;
+                    self.sidebar.filter_opened = false;
                     self.sidebar.cursor = 0;
                     self.sidebar.reveal_cursor = true;
                 }
@@ -9083,6 +9110,7 @@ impl App {
             Pane::Sidebar => {
                 if self.sidebar.filter.paste(first_line).changed() {
                     self.sidebar.filter_active = true;
+                    self.sidebar.filter_opened = false;
                     self.sidebar.cursor = 0;
                     self.sidebar.reveal_cursor = true;
                 }
@@ -9230,6 +9258,7 @@ impl App {
                         self.cancel_pending_jump();
                         self.set_focus(Pane::Sidebar);
                         self.sidebar.filter_active = true;
+                        self.sidebar.filter_opened = true;
                         if let Some((rect, _)) = hit_rect {
                             let rel_col =
                                 mouse.column.saturating_sub(rect.x.saturating_add(3)) as usize;
