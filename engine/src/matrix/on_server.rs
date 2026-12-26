@@ -56,6 +56,21 @@ impl fmt::Debug for NoState {
     }
 }
 
+/// How long the server gets to say whether a room is encrypted: windows wait for it.
+const ENCRYPTED: Duration = Duration::from_secs(5);
+
+/// Whether `room` is encrypted, or `None` where nobody says. The server is only asked about
+/// a room of which the store does not know it, as just after joining.
+pub(super) async fn encrypted(room: &Room) -> Option<bool> {
+    let why = match rt::timeout(ENCRYPTED, room.latest_encryption_state()).await {
+        Ok(Ok(state)) => return (!state.is_unknown()).then(|| state.is_encrypted()),
+        Ok(Err(err)) => logsafe::kind(&err),
+        Err(_) => logsafe::TIMED_OUT,
+    };
+    tracing::debug!(%why, "could not tell whether a room is encrypted");
+    None
+}
+
 /// The content of the state event `kind` with the state key `key` in `room`.
 pub(super) async fn state(
     room: &Room,

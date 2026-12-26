@@ -9,7 +9,7 @@ use matrix_sdk::ruma::api::client::room::get_summary;
 use matrix_sdk::ruma::api::error::ErrorKind;
 use matrix_sdk::ruma::room::{JoinRuleKind, JoinRuleSummary, RoomType};
 use matrix_sdk::ruma::{OwnedRoomOrAliasId, OwnedServerName, RoomOrAliasId, ServerName};
-use matrix_sdk::{Client, EncryptionState, RoomState};
+use matrix_sdk::{Client, RoomState};
 use tokio::sync::Mutex;
 
 use super::MatrixEvent;
@@ -474,11 +474,7 @@ pub(super) async fn fetch_preview(
 
     let encrypted = match local_room {
         Some(ref room) if room.state() == RoomState::Joined => {
-            match room.latest_encryption_state().await {
-                Ok(EncryptionState::Encrypted) => Some(true),
-                Ok(EncryptionState::NotEncrypted) => Some(false),
-                Ok(EncryptionState::Unknown) | Err(_) => None,
-            }
+            super::on_server::encrypted(room).await
         }
         _ => summary_res
             .as_ref()
@@ -519,7 +515,7 @@ pub(super) async fn knock(
 
     let room = rt::timeout(KNOCK_TIMEOUT, client.knock(target_id, reason, via_servers))
         .await
-        .map_err(|_| "Timed out while asking to join that room.".to_owned())?
+        .map_err(|_| super::requests::unsure("the request to join went out"))?
         .map_err(|err| friendly_knock_error(&err))?;
 
     Ok(room.room_id().to_string())

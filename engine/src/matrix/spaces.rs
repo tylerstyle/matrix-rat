@@ -25,7 +25,7 @@ use matrix_sdk_ui::spaces::SpaceFilter;
 
 use super::MatrixEvent;
 use super::left::LeftRooms;
-use super::manage::{ManageEvent, failed};
+use super::manage::{ManageEvent, change_failed, failed};
 use crate::rt;
 use crate::text::{sanitize, sanitize_line, truncate};
 use crate::time::Instant;
@@ -471,7 +471,7 @@ async fn create_space(
     let created = client
         .create_room(request)
         .await
-        .map_err(|err| failed("create the space", &err))?;
+        .map_err(|err| change_failed("create the space", "the space was created", &err))?;
     Ok(created.room_id().to_string())
 }
 
@@ -575,8 +575,15 @@ async fn parent_content(room: &Room, space: &RoomId) -> Option<SpaceParentEventC
 
 /// The room's own half of the link (`m.space.parent`), where we may set it. The
 /// space alone decides what is in it, so this is a courtesy: failing here is logged,
-/// not reported.
+/// not reported, and it is not waited for longer than for one request.
 async fn link_parent(room: &Room, space: &Room, own: &UserId, add: bool) {
+    let link = set_parent(room, space, own, add);
+    if rt::timeout(super::requests::STEP, link).await.is_err() {
+        tracing::warn!(why = %crate::logsafe::TIMED_OUT, "could not update the room's link to its space");
+    }
+}
+
+async fn set_parent(room: &Room, space: &Room, own: &UserId, add: bool) {
     if room.state() != RoomState::Joined {
         return;
     }

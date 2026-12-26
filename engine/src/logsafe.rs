@@ -61,6 +61,12 @@ impl Why {
         !matches!(self, Self::Word(_))
     }
 
+    /// Whether no answer came in time: in one of our own limits, or in the SDK's for one
+    /// request. What was asked for may have been done.
+    pub fn timed_out(self) -> bool {
+        matches!(self, TIMED_OUT | Self::Network("timed out"))
+    }
+
     /// For the user, after "Could not …: ". Our own words, as the log's: nothing of the
     /// error's text is in them, which is written for programmers.
     pub fn in_words(self) -> &'static str {

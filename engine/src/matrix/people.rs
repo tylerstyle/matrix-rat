@@ -1939,10 +1939,9 @@ pub(super) async fn set_room_display_name(
     let target_name = match clean_name(name.as_deref()) {
         Some(custom) => Some(custom),
         // Clearing a per-room name restores the account's global display name.
-        None => client
-            .account()
-            .get_display_name()
+        None => rt::timeout(requests::STEP, client.account().get_display_name())
             .await
+            .map_err(|_| requests::late(WHAT))?
             .ok()
             .flatten()
             .and_then(|global| clean_name(Some(&global))),
@@ -2225,6 +2224,33 @@ mod tests {
         )
         .await
         .expect("waited for ever");
+        assert_eq!(
+            result,
+            Err(format!(
+                "Could not update your name in this room: {TOO_SLOW}"
+            ))
+        );
+        assert!(began.elapsed() < STEP + Duration::from_secs(1));
+        assert!(server.sent_state(ROOM).is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_name_to_go_back_to_is_not_waited_for_for_ever() {
+        use crate::matrix::requests::{STEP, TOO_SLOW};
+
+        // Clearing a name in a room asks for the account's own first.
+        let server = fake::Server::answering(
+            json!({ "join": { ROOM: fake::joined(false, vec![]) } }),
+            Box::new(|request| request.path.contains("/profile/").then_some(Reply::Never)),
+        )
+        .await;
+        let client = fake::waiting_client(&server).await;
+        tokio::time::pause();
+        let began = tokio::time::Instant::now();
+        let clearing = set_room_display_name(&client, ROOM, None);
+        let result = tokio::time::timeout(STEP * 10, clearing)
+            .await
+            .expect("waited for ever");
         assert_eq!(
             result,
             Err(format!(
