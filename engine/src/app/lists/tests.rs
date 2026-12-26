@@ -450,7 +450,9 @@ fn an_arrow_a_page_key_or_tab_with_ctrl_or_alt_moves_no_list() {
 #[test]
 fn a_notice_is_not_paged_by_space_with_ctrl_or_alt() {
     let mut seat = Seat::before(App::demo(), MatrixHandle::for_test().1, 80);
-    seat.app.show_toast("line\n".repeat(200));
+    let text = (0..200).map(|i| format!("line {i}\n")).collect::<String>();
+    seat.app
+        .open_modal(Modal::Toast(crate::modal::ToastPopup::new(text)));
     seat.look();
     for mods in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
         let before = seat.screen();
