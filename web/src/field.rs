@@ -13,8 +13,8 @@
 //!   popping up unasked when browsing rooms or reading messages.
 
 use matrix_rat_engine::engine::{
-    EnterHint, InputEvent, KeyCode, KeyEvent, KeyModifiers, LineKind, SecretKind, ShellCommand,
-    TextKind, floor_grapheme,
+    EnterHint, InputEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, LineKind, SecretKind,
+    ShellCommand, TextKind, floor_grapheme,
 };
 use sha2::{Digest, Sha256};
 
@@ -968,7 +968,12 @@ pub fn route_field_key_guarded(
                     {
                         FieldKeyAction::Engine(ev)
                     } else if phone_enter_sends && ev.modifiers == KeyModifiers::NONE {
-                        FieldKeyAction::Submit
+                        // (Submit does not say of a key that it is held: it is sent once.)
+                        if ev.kind == KeyEventKind::Repeat {
+                            FieldKeyAction::Ignore
+                        } else {
+                            FieldKeyAction::Submit
+                        }
                     } else {
                         FieldKeyAction::Native
                     }
@@ -978,9 +983,10 @@ pub fn route_field_key_guarded(
                     FieldKeyAction::Native
                 }
             }
-            TextKind::Line(_) | TextKind::Secret { .. } => {
-                FieldKeyAction::Engine(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
-            }
+            TextKind::Line(_) | TextKind::Secret { .. } => FieldKeyAction::Engine(KeyEvent {
+                modifiers: KeyModifiers::NONE,
+                ..ev
+            }),
         },
         KeyCode::Esc
         | KeyCode::Tab
@@ -2926,6 +2932,56 @@ mod tests {
         sends: bool,
     ) -> FieldKeyAction {
         route_field_key_for(ev, latch, kind, false, coarse, completion, hw, sends)
+    }
+
+    /// A Return that stays down, on a keyboard of its own beside a touch screen: the app is
+    /// told so of every field, and a message is sent once.
+    #[test]
+    fn a_return_that_is_held_down_stays_one_in_every_field() {
+        let pressed = KeyDown {
+            key_code: 13,
+            ..down("Enter", "Enter")
+        };
+        let held = KeyDown {
+            repeat: true,
+            ..pressed
+        };
+        let repeats = |modifiers| {
+            FieldKeyAction::Engine(KeyEvent {
+                kind: KeyEventKind::Repeat,
+                ..KeyEvent::new(KeyCode::Enter, modifiers)
+            })
+        };
+        let mut latch = ModifierLatch::default();
+        let mut hw = HardwareKeyboard::default();
+        let lines = [
+            TextKind::Line(LineKind::Prose),
+            TextKind::Secret {
+                masked: true,
+                kind: SecretKind::LoginPassword,
+            },
+        ];
+        for kind in lines {
+            for coarse in [true, false] {
+                let shift = KeyDown {
+                    shift: true,
+                    ..held
+                };
+                for key in [&held, &shift] {
+                    let to = route(key, kind, &mut latch, coarse, false, &mut hw, false);
+                    assert_eq!(to, repeats(NONE), "{kind:?}, coarse: {coarse}");
+                }
+            }
+        }
+        let composer = TextKind::Composer;
+        let completion = route(&held, composer, &mut latch, true, true, &mut hw, true);
+        assert_eq!(completion, repeats(NONE));
+        let desktop = route(&held, composer, &mut latch, false, false, &mut hw, true);
+        assert_eq!(desktop, repeats(NONE));
+        let first = route(&pressed, composer, &mut latch, true, false, &mut hw, true);
+        assert_eq!(first, FieldKeyAction::Submit);
+        let more = route(&held, composer, &mut latch, true, false, &mut hw, true);
+        assert_eq!(more, FieldKeyAction::Ignore);
     }
 
     #[test]
