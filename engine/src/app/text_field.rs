@@ -1249,8 +1249,8 @@ impl App {
                 &popup.filter,
                 "Filter",
                 "Open",
-                popup.thread_at(popup.selected).is_some()
-                    || (popup.selected == popup.shown.len()
+                popup.thread_at(popup.place.selected).is_some()
+                    || (popup.place.selected == popup.shown.len()
                         && popup.load == crate::modal::ThreadsLoad::More
                         && popup.next.is_some()),
                 Go,
@@ -1592,7 +1592,7 @@ impl App {
                     let outcome = set(&mut popup.filter);
                     if outcome.changed() {
                         popup.refilter();
-                        popup.scroll = 0;
+                        popup.place.scroll = 0;
                     }
                     outcome
                 }
@@ -2137,7 +2137,7 @@ mod tests {
             display_name: None,
             avatar: None,
         });
-        popup.step_user_search(1);
+        popup.go_user_search(crate::lists::Move::Down);
     }
 
     fn cases() -> Vec<Case> {
@@ -2644,7 +2644,7 @@ mod tests {
                         "@ann:example.org".to_owned(),
                         "@bob:example.org".to_owned(),
                     ]);
-                    popup.scroll = 1;
+                    popup.place.scroll = 1;
                     app.modal = Some(Modal::IgnoredUsers(popup));
                 },
                 kind: SEARCH,
@@ -2656,7 +2656,7 @@ mod tests {
                 typed: "bob",
                 hook: Some(|app| {
                     matches!(&app.modal, Some(Modal::IgnoredUsers(p))
-                        if p.filtered.len() == 1 && p.scroll == 0)
+                        if p.filtered.len() == 1 && p.place.scroll == 0)
                 }),
             },
             Case {
@@ -3058,7 +3058,7 @@ mod tests {
                         vec![thread("$a", "alpha thread"), thread("$b", "beta thread")],
                         false,
                     );
-                    popup.selected = 1;
+                    popup.place.selected = 1;
                     app.modal = Some(Modal::Threads(popup));
                 },
                 kind: SEARCH,
@@ -3070,7 +3070,7 @@ mod tests {
                 typed: "alpha",
                 hook: Some(|app| {
                     matches!(&app.modal, Some(Modal::Threads(p))
-                        if p.shown.len() == 1 && p.selected == 0)
+                        if p.shown.len() == 1 && p.place.selected == 0)
                 }),
             },
             Case {

@@ -371,36 +371,6 @@ impl App {
 
     pub(super) fn on_pinned_key(&mut self, code: KeyCode, mods: KeyModifiers) {
         match (code, mods) {
-            (KeyCode::Up, KeyModifiers::NONE) | (KeyCode::Char('k'), KeyModifiers::NONE) => {
-                if let Some(Modal::Pinned(popup)) = &mut self.modal {
-                    popup.step(-1);
-                }
-            }
-            (KeyCode::Down, KeyModifiers::NONE) | (KeyCode::Char('j'), KeyModifiers::NONE) => {
-                if let Some(Modal::Pinned(popup)) = &mut self.modal {
-                    popup.step(1);
-                }
-            }
-            (KeyCode::PageUp, KeyModifiers::NONE) => {
-                if let Some(Modal::Pinned(popup)) = &mut self.modal {
-                    popup.step(-5);
-                }
-            }
-            (KeyCode::PageDown, KeyModifiers::NONE) => {
-                if let Some(Modal::Pinned(popup)) = &mut self.modal {
-                    popup.step(5);
-                }
-            }
-            (KeyCode::Home, KeyModifiers::NONE) => {
-                if let Some(Modal::Pinned(popup)) = &mut self.modal {
-                    popup.select_first();
-                }
-            }
-            (KeyCode::End, KeyModifiers::NONE) => {
-                if let Some(Modal::Pinned(popup)) = &mut self.modal {
-                    popup.select_last();
-                }
-            }
             (KeyCode::Enter, KeyModifiers::NONE) => {
                 if self.row_key_counts() {
                     self.activate_pinned_selected();
@@ -410,12 +380,6 @@ impl App {
                 self.unpin_pinned(None)
             }
             _ => {}
-        }
-    }
-
-    pub(super) fn scroll_pinned(&mut self, delta: isize) {
-        if let Some(Modal::Pinned(popup)) = &mut self.modal {
-            popup.scroll_by(delta);
         }
     }
 

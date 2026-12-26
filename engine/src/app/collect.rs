@@ -859,12 +859,6 @@ impl App {
         };
         match popup {
             Popup::Archive(popup) => match (&popup.stage, code) {
-                (ArchiveStage::Asking, KeyCode::Up | KeyCode::BackTab) => {
-                    popup.selected = popup.selected.saturating_sub(1);
-                }
-                (ArchiveStage::Asking, KeyCode::Down | KeyCode::Tab) => {
-                    popup.selected = (popup.selected + 1).min(popup.spans().len() - 1);
-                }
                 (ArchiveStage::Asking, KeyCode::Enter) => self.start_archive(),
                 (ArchiveStage::Done { .. } | ArchiveStage::Failed(_), KeyCode::Enter) => {
                     self.close_collect();

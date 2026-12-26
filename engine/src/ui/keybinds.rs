@@ -106,6 +106,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, editor: &mut Editor) {
         items.push(DisplayItem::Row(idx));
     }
 
+    editor.page = list_height;
     if list_height > 0 {
         let max_scroll = items.len().saturating_sub(list_height);
         if editor.scroll > max_scroll {

@@ -9,6 +9,7 @@ use matrix_sdk::ruma::matrix_uri::MatrixId;
 use matrix_sdk::ruma::{EventId, MatrixToUri, MatrixUri, RoomAliasId, RoomId, ServerName, UserId};
 
 use crate::lineedit::{EditOutcome, LineEdit};
+use crate::lists::{Move, Place};
 use crate::matrix::{
     AllowLock, Doubt, MemberRole, NotifyLevel, RoomAllow, RoomDetails, RoomGuestAccess,
     RoomImagePackInfo, RoomJoinRule, RoomKnockRequest, RoomMember, RoomPermissions, SpaceChild,
@@ -712,14 +713,8 @@ pub struct NewPopup {
     pub dir_default_server: Option<String>,
     /// Public rooms returned so far for the active directory search.
     pub dir_results: Vec<crate::matrix::PublicRoom>,
-    /// Highlighted row inside `dir_results`.
-    pub dir_selected: usize,
-    /// First visible result row in the scrollable directory list.
-    pub dir_scroll: usize,
-    /// Height of the directory list in rows (set by the UI renderer).
-    pub dir_page: usize,
-    /// Keeps `dir_selected` scrolled into view on the next draw.
-    pub dir_reveal: bool,
+    /// Where the user is in `dir_results`.
+    pub dir_place: Place,
     /// Whether another page of directory results exists on the server.
     pub dir_has_more: bool,
     /// True while an initial directory search is pending.
@@ -815,10 +810,7 @@ impl NewPopup {
             dir_server: LineEdit::new().with_max_bytes(FIELD_MAX),
             dir_default_server: None,
             dir_results: Vec::new(),
-            dir_selected: 0,
-            dir_scroll: 0,
-            dir_page: 8,
-            dir_reveal: false,
+            dir_place: Place::default(),
             dir_has_more: false,
             dir_searching: false,
             dir_loading_more: false,
@@ -1157,19 +1149,22 @@ impl NewPopup {
         self.user_search_gen = None;
     }
 
-    pub fn step_user_search(&mut self, delta: isize) {
-        let len = self.user_results.len();
-        if len == 0 {
+    /// A key moves through the people found. Above the first of them nobody is highlighted: Enter
+    /// is for what is in the field then.
+    pub fn go_user_search(&mut self, to: Move) {
+        let Some(last) = self.user_results.len().checked_sub(1) else {
             self.user_selected = None;
             return;
-        }
-        self.user_selected = match self.user_selected {
-            None if delta > 0 => Some(0),
-            None if delta < 0 => Some(len - 1),
-            Some(i) if delta > 0 => Some((i + 1).min(len - 1)),
-            Some(0) if delta < 0 => None,
-            Some(i) if delta < 0 => Some(i - 1),
-            other => other,
+        };
+        self.user_selected = match (self.user_selected, to) {
+            (None, Move::Up) => Some(last),
+            (None | Some(0), Move::Up | Move::PageUp) => None,
+            // From above the first one.
+            (at, _) => {
+                let at = at.map_or(-1, |at| at as isize);
+                let to = at.saturating_add(to.rows(self.user_page));
+                Some(to.clamp(0, last as isize) as usize)
+            }
         };
         self.user_in_view = None;
     }
@@ -1231,8 +1226,7 @@ impl NewPopup {
 
     pub fn clear_dir_search(&mut self) {
         self.dir_results.clear();
-        self.dir_selected = 0;
-        self.dir_scroll = 0;
+        self.dir_place.restart();
         self.dir_has_more = false;
         self.dir_searching = false;
         self.dir_loading_more = false;
@@ -1241,31 +1235,21 @@ impl NewPopup {
         self.dir_fallback = None;
     }
 
-    pub fn step_dir(&mut self, delta: isize) {
+    /// The highlighted room, or with `by_view` the last one on the screen, is near the end of
+    /// what is there, and the server has more.
+    pub fn near_dir_end(&self, by_view: bool) -> bool {
         let len = self.dir_results.len();
-        if len == 0 {
-            self.dir_selected = 0;
-            return;
-        }
-        let next = (self.dir_selected as isize + delta).clamp(0, len as isize - 1) as usize;
-        if next != self.dir_selected {
-            self.dir_selected = next;
-            self.dir_reveal = true;
-        }
-    }
-
-    pub fn scroll_dir(&mut self, lines: isize) {
-        let max = self.dir_results.len().saturating_sub(self.dir_page.max(1));
-        self.dir_scroll = (self.dir_scroll as isize + lines).clamp(0, max as isize) as usize;
-        self.dir_reveal = false;
-    }
-
-    pub fn near_dir_end(&self) -> bool {
+        let place = &self.dir_place;
+        let at = if by_view {
+            place.scroll + place.page.max(1)
+        } else {
+            place.selected
+        };
         self.dir_has_more
             && !self.dir_searching
             && !self.dir_loading_more
-            && !self.dir_results.is_empty()
-            && self.dir_selected.saturating_add(3) >= self.dir_results.len()
+            && (by_view || len > 0)
+            && at + 3 >= len
     }
 
     pub fn preview_buttons(&self) -> Vec<PreviewButton> {
@@ -2808,10 +2792,18 @@ impl InfoPopup {
         self.reveal = !on_the_first;
     }
 
-    /// A page of `delta` rows up or down.
-    pub fn step_page(&mut self, delta: isize) {
-        self.guard.paging();
-        self.step(delta);
+    /// A key moves through the rows.
+    pub fn go(&mut self, to: Move) {
+        if to.is_page() {
+            self.guard.paging();
+        }
+        // The row at the edge of one page is on the next one, too.
+        self.step(to.rows(self.page.saturating_sub(1)));
+        if to == Move::First {
+            // All the way: what stands above the first row, too.
+            self.scroll = 0;
+            self.reveal = false;
+        }
     }
 
     /// Mutates the member filter in place; when the text changes, the first match gets the selection.

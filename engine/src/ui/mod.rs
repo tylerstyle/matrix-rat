@@ -37,7 +37,7 @@ mod qr_login;
 mod roominfo;
 mod rooms_bar;
 #[cfg(test)]
-mod rows_in_view;
+pub(crate) mod rows_in_view;
 mod saved;
 mod search;
 mod sidebar;
@@ -1292,7 +1292,7 @@ mod tests {
         // At the last row: Log out is in view, the mark points up, and asking to
         // confirm fits its column.
         if let Some(Modal::Settings(menu)) = &mut app.modal {
-            menu.step(-1);
+            menu.go(crate::lists::Move::Up);
             menu.confirm_logout = true;
         }
         let bottom = render(&mut app, 80, 24);
@@ -1316,7 +1316,7 @@ mod tests {
             };
             let steps = Setting::ALL.len();
             let reached = (0..steps).any(|_| {
-                menu.step(1);
+                menu.go(crate::lists::Move::Down);
                 menu.current() == Setting::AnimatedImages
             });
             assert!(reached);
@@ -2305,7 +2305,7 @@ mod tests {
                     snippet: "Wait until everyone signs off on the release checklist before moving the deadline into next week".into(),
                 },
             ];
-            s.selected = 0;
+            s.place.selected = 0;
         }
         insta::assert_snapshot!(render(&mut app, 100, 30));
     }
@@ -2612,7 +2612,7 @@ mod tests {
             .map(|modal| (modal, false))
             .chain(
                 [
-                    Modal::Identities(crate::identity::IdentitiesPopup::new()),
+                    Modal::Identities(crate::identity::IdentitiesPopup::default()),
                     Modal::Saved(crate::saved::SavedPopup::list()),
                     Modal::Verify(crate::verify::VerifyPopup::flow()),
                 ]
@@ -3190,7 +3190,7 @@ mod tests {
             display_name: Some("Bob".into()),
             avatar: None,
         });
-        open_profile.step_user_search(1);
+        open_profile.go_user_search(crate::lists::Move::Down);
         app.modal = Some(Modal::New(Box::new(open_profile)));
         insta::assert_snapshot!(
             "phone_keybar_long_open_profile_36",

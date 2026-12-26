@@ -502,12 +502,6 @@ impl App {
         };
         match (code, mods) {
             (KeyCode::Char('q'), KeyModifiers::NONE) => self.modal = None,
-            (KeyCode::Up | KeyCode::Char('k'), KeyModifiers::NONE) | (KeyCode::BackTab, _) => {
-                popup.step(-1);
-            }
-            (KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab, KeyModifiers::NONE) => {
-                popup.step(1);
-            }
             (KeyCode::Char(' '), KeyModifiers::NONE) => {
                 let cursor = popup.cursor;
                 popup.toggle_at(cursor);
@@ -546,19 +540,6 @@ impl App {
         }
         let next = popup.ordered_selection();
         self.apply_poll_vote_by_event(&popup.poll_event_id, next);
-    }
-
-    pub(super) fn scroll_poll_modal(&mut self, delta: isize) {
-        match &mut self.modal {
-            Some(Modal::PollForm(form)) => {
-                let max = form.slots().len().saturating_sub(3);
-                form.scroll = (form.scroll as isize + delta).clamp(0, max as isize) as usize;
-            }
-            Some(Modal::PollVote(popup)) => {
-                popup.step(delta.signum());
-            }
-            _ => {}
-        }
     }
 }
 
@@ -699,7 +680,7 @@ mod tests {
         } else {
             panic!("expected PollVotePopup");
         }
-        app.on_poll_vote_key(KeyCode::Down, KeyModifiers::NONE);
+        app.move_in_list(crate::lists::Move::Down);
         app.on_poll_vote_key(KeyCode::Char(' '), KeyModifiers::NONE);
         app.on_poll_vote_key(KeyCode::Enter, KeyModifiers::NONE);
         match rx.try_recv().expect("VotePoll multi command") {

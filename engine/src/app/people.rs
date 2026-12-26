@@ -412,18 +412,9 @@ impl App {
             }
             return;
         }
-        if let Some(chooser) = &mut popup.role_chooser {
-            #[expect(
-                clippy::wildcard_enum_match_arm,
-                reason = "input events stand in for the terminal's (crate::input)"
-            )]
-            match code {
-                KeyCode::Up => chooser.step(-1),
-                KeyCode::Char('k') if plain => chooser.step(-1),
-                KeyCode::Down => chooser.step(1),
-                KeyCode::Char('j') if plain => chooser.step(1),
-                KeyCode::Enter if plain => self.submit_user_info_role(),
-                _ => {}
+        if popup.role_chooser.is_some() {
+            if code == KeyCode::Enter && plain {
+                self.submit_user_info_role();
             }
             return;
         }
@@ -432,21 +423,6 @@ impl App {
             reason = "input events stand in for the terminal's (crate::input)"
         )]
         match code {
-            KeyCode::Up | KeyCode::BackTab => popup.step(-1, &ctx),
-            KeyCode::Char('k') if plain => popup.step(-1, &ctx),
-            KeyCode::Down | KeyCode::Tab => popup.step(1, &ctx),
-            KeyCode::Char('j') if plain => popup.step(1, &ctx),
-            KeyCode::PageUp => popup.step_page(-1, &ctx),
-            KeyCode::PageDown => popup.step_page(1, &ctx),
-            KeyCode::Home => {
-                popup.select(0, &ctx);
-                popup.scroll = 0;
-                popup.reveal = false;
-            }
-            KeyCode::End => {
-                let last = popup.rows(&ctx).len().saturating_sub(1);
-                popup.select(last, &ctx);
-            }
             KeyCode::Char('c') if plain => self.copy_user_info_id(),
             KeyCode::Enter if plain => {
                 if let Some(row) = popup.current(&ctx) {

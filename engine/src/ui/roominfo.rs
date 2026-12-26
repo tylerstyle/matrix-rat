@@ -903,17 +903,9 @@ fn browse(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
     let avail = inner.height.saturating_sub(list_top) as usize;
     let per_page = (avail / 2).max(1);
     let len = form.dir_results.len();
-    form.dir_selected = form.dir_selected.min(len.saturating_sub(1));
-    scroll::keep_in_sight(
-        &mut form.dir_scroll,
-        &mut form.dir_page,
-        &mut form.dir_reveal,
-        form.dir_selected,
-        per_page,
-        len,
-    );
+    form.dir_place.show(per_page, 2, len);
 
-    for (offset, idx) in (form.dir_scroll..len).take(per_page).enumerate() {
+    for (offset, idx) in (form.dir_place.scroll..len).take(per_page).enumerate() {
         let top = list_top + offset as u16 * 2;
         if top >= inner.height {
             break;
@@ -921,7 +913,7 @@ fn browse(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
         let r1 = row(inner, top);
         let r2 = row(inner, top + 1);
         let entry = &form.dir_results[idx];
-        let selected = idx == form.dir_selected;
+        let selected = idx == form.dir_place.selected;
         let marker = if selected { "› " } else { "  " };
         let clean_name = entry.name.as_deref().map(sanitize_line);
         let clean_alias = entry.alias.as_deref().map(sanitize_line);
@@ -8409,7 +8401,7 @@ mod tests {
         {
             let mut app = App::demo();
             let mut popup = KeywordsPopup::new(Some((vec!["alpha".into(), "beta".into()], 2)));
-            popup.selected = 1;
+            popup.place.selected = 1;
             popup.confirm = Some("beta".into());
             app.modal = Some(Modal::Keywords(popup));
             check_screen(

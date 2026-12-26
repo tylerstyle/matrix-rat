@@ -1020,6 +1020,14 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
     }
     let (words, words_at) = asked.unwrap_or((hint, hint_top..inner.height));
     menu.drawn = Some(drawn);
+    let first_line = |line: &&SettingVisual| {
+        matches!(
+            line,
+            SettingVisual::Inline { .. } | SettingVisual::WrappedLabel { .. }
+        )
+    };
+    let shown = lines.iter().skip(scroll).take(visible);
+    menu.page = shown.filter(first_line).count();
     // Where rows are out of sight, the edge they are beyond says so.
     let (above, below) = (scroll > 0, scroll + visible < lines.len());
     let mut y = blank;
@@ -2745,7 +2753,7 @@ fn ignored_users(
         return;
     };
     popup_state.guard.drawn();
-    let highlighted = popup_state.guard.highlighted(popup_state.selected);
+    let highlighted = popup_state.guard.highlighted(popup_state.place.selected);
     let footer = if highlighted.is_none() && !popup_state.filtered.is_empty() {
         format!("{CHOOSE_ANOTHER} · Esc close")
     } else {
@@ -2792,14 +2800,7 @@ fn ignored_users(
 
     let list_y = 2u16;
     let rows = inner.height.saturating_sub(list_y) as usize;
-    scroll::keep_in_sight(
-        &mut popup_state.scroll,
-        &mut popup_state.page,
-        &mut popup_state.reveal,
-        popup_state.selected,
-        rows,
-        popup_state.filtered.len(),
-    );
+    popup_state.place.show(rows, 1, popup_state.filtered.len());
     if rows == 0 {
         if let Some(cursor) = cursor {
             frame.set_cursor_position(cursor);
@@ -2826,11 +2827,11 @@ fn ignored_users(
         for (offset, &all_idx) in popup_state
             .filtered
             .iter()
-            .skip(popup_state.scroll)
+            .skip(popup_state.place.scroll)
             .take(rows)
             .enumerate()
         {
-            let index = popup_state.scroll + offset;
+            let index = popup_state.place.scroll + offset;
             let rect = row(inner, list_y + offset as u16);
             if rect.width == 0 {
                 continue;
@@ -3082,14 +3083,16 @@ fn pinned(frame: &mut Frame, app: &mut App, area: Rect, popup_state: &mut Pinned
 
     let rows_per_item = 2usize;
     let visible = ((inner.height as usize) / rows_per_item).max(1);
-    popup_state.clamp_scroll(visible);
-    let start = popup_state.scroll;
+    popup_state
+        .place
+        .show(visible, rows_per_item, popup_state.items.len());
+    let start = popup_state.place.scroll;
     let end = (start + visible).min(popup_state.items.len());
 
     for (vis, index) in (start..end).enumerate() {
         let item = &popup_state.items[index];
         let y = inner.y + (vis * rows_per_item) as u16;
-        let selected = popup_state.guard.highlighted(popup_state.selected) == Some(index);
+        let selected = popup_state.guard.highlighted(popup_state.place.selected) == Some(index);
         let row_area = Rect::new(inner.x, y, inner.width, rows_per_item as u16);
         popup_state.guard.row_at(row_area, index);
 

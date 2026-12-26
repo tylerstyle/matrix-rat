@@ -5,6 +5,7 @@
 
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use ratatui::buffer::Buffer;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::action::Action;
@@ -39,7 +40,7 @@ const LOW: u16 = 9;
 const LOWEST: u16 = 5;
 
 /// What the entry `n` of a list is called on the screen, and nothing else is.
-fn rat(n: usize) -> String {
+pub(crate) fn rat(n: usize) -> String {
     format!("rat{n:02}")
 }
 
@@ -47,8 +48,8 @@ fn rats<T>(entry: impl Fn(usize, String) -> T) -> Vec<T> {
     (0..ENTRIES).map(|n| entry(n, rat(n))).collect()
 }
 
-struct List {
-    name: &'static str,
+pub(crate) struct List {
+    pub(crate) name: &'static str,
     /// Opens it, filled with [`rats`].
     open: fn(&mut Seat),
     /// How often to go down from where it opens, to a row that a high window shows without
@@ -59,7 +60,7 @@ struct List {
     leaves: bool,
 }
 
-const LISTS: [List; 15] = [
+pub(crate) const LISTS: [List; 15] = [
     List {
         name: "gallery",
         open: |seat| {
@@ -380,8 +381,8 @@ const LISTS: [List; 15] = [
     },
 ];
 
-struct Seat {
-    app: App,
+pub(crate) struct Seat {
+    pub(crate) app: App,
     terminal: Terminal<TestBackend>,
     _commands: UnboundedReceiver<MatrixCmd>,
 }
@@ -389,7 +390,7 @@ struct Seat {
 impl Seat {
     /// An app with an account and a room, and `list` open in a high window of this width, with
     /// a row highlighted that is not the first one.
-    fn take(list: &List, width: u16) -> Self {
+    pub(crate) fn take(list: &List, width: u16) -> Self {
         let (handle, commands) = MatrixHandle::for_test();
         let config = crate::config::Config::default();
         let mut app = App::new(&config, std::path::PathBuf::new(), Some(handle));
@@ -415,13 +416,7 @@ impl Seat {
             call_participants: 0,
             lineage: Default::default(),
         }]));
-        let terminal = Terminal::new(TestBackend::new(width, HIGH)).unwrap();
-        let mut seat = Self {
-            app,
-            terminal,
-            _commands: commands,
-        };
-        seat.look();
+        let mut seat = Self::before(app, commands, width);
         (list.open)(&mut seat);
         seat.look();
         for _ in 0..list.down {
@@ -431,7 +426,24 @@ impl Seat {
         seat
     }
 
-    fn look(&mut self) {
+    /// This app in a high window of this width.
+    pub(crate) fn before(app: App, commands: UnboundedReceiver<MatrixCmd>, width: u16) -> Self {
+        let mut seat = Self {
+            app,
+            terminal: Terminal::new(TestBackend::new(width, HIGH)).unwrap(),
+            _commands: commands,
+        };
+        seat.look();
+        seat
+    }
+
+    /// All that is on the screen, with its colours.
+    pub(crate) fn screen(&mut self) -> Buffer {
+        self.look();
+        self.terminal.backend().buffer().clone()
+    }
+
+    pub(crate) fn look(&mut self) {
         let app = &mut self.app;
         self.terminal.draw(|frame| super::draw(frame, app)).unwrap();
     }
@@ -442,7 +454,7 @@ impl Seat {
     }
 
     /// The window has this height now.
-    fn resize(&mut self, height: u16) {
+    pub(crate) fn resize(&mut self, height: u16) {
         let width = self.terminal.backend().buffer().area.width;
         self.terminal.backend_mut().resize(width, height);
         self.app.on_event(InputEvent::Resize(width, height));
@@ -452,15 +464,24 @@ impl Seat {
     /// Turns the wheel down over the list, a notch at a time.
     fn wheel(&mut self, notches: usize) {
         for _ in 0..notches {
-            let area = self.terminal.backend().buffer().area;
-            self.app.on_event(InputEvent::Mouse(MouseEvent {
-                kind: MouseEventKind::ScrollDown,
-                column: area.width / 2,
-                row: area.height / 2,
-                modifiers: KeyModifiers::NONE,
-            }));
-            self.look();
+            self.turn(MouseEventKind::ScrollDown);
         }
+    }
+
+    /// Turns the wheel up by a notch.
+    pub(crate) fn wheel_up(&mut self) {
+        self.turn(MouseEventKind::ScrollUp);
+    }
+
+    fn turn(&mut self, kind: MouseEventKind) {
+        let area = self.terminal.backend().buffer().area;
+        self.app.on_event(InputEvent::Mouse(MouseEvent {
+            kind,
+            column: area.width / 2,
+            row: area.height / 2,
+            modifiers: KeyModifiers::NONE,
+        }));
+        self.look();
     }
 
     /// Which of the entries is seen highlighted, by its mark or its colour.
@@ -482,7 +503,7 @@ impl Seat {
 }
 
 /// What went wrong, for all lists at once.
-fn none(wrong: &[String]) {
+pub(crate) fn none(wrong: &[String]) {
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
