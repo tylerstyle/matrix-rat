@@ -1383,6 +1383,106 @@ mod tests {
         }
     }
 
+    /// Each of the encryption row's texts: red for what the user has to do about it, grey for
+    /// the rest, on its line and where it is wrapped. The words name neither.
+    #[test]
+    fn the_encryption_row_is_red_for_everything_that_needs_doing() {
+        use crate::matrix::{DeviceTrust, Identity, RecoveryStatus, Security};
+        use crate::modal::{Modal, Setting, SettingsMenu};
+        use crate::theme::Role;
+        let verified = Security {
+            identity: Identity::Present,
+            device: DeviceTrust::Verified,
+            signing_keys: true,
+            ..Security::default()
+        };
+        let unverified = Security {
+            device: DeviceTrust::Unverified,
+            ..verified
+        };
+        let rows = [
+            (None, "unknown", Role::Muted),
+            (Some(Security::default()), "checking…", Role::Muted),
+            (Some(verified), "this device is verified", Role::Muted),
+            (
+                Some(Security {
+                    identity: Identity::Missing,
+                    ..unverified
+                }),
+                "not set up, Enter to set up",
+                Role::Error,
+            ),
+            (
+                Some(Security {
+                    other_devices: true,
+                    ..unverified
+                }),
+                "not verified, Enter to verify",
+                Role::Error,
+            ),
+            (
+                Some(Security {
+                    recovery: RecoveryStatus::NotSetUp,
+                    ..unverified
+                }),
+                "not verified, Enter for details",
+                Role::Error,
+            ),
+            (
+                Some(Security {
+                    replaced: true,
+                    ..unverified
+                }),
+                "your identity was replaced, Enter for details",
+                Role::Error,
+            ),
+            (
+                Some(Security {
+                    signing_keys: false,
+                    ..verified
+                }),
+                "verified, but without the signing keys, Enter to fix",
+                Role::Error,
+            ),
+        ];
+        let index = Setting::ALL
+            .iter()
+            .position(|setting| *setting == Setting::Encryption)
+            .unwrap();
+        for (security, text, role) in rows {
+            for width in [100, 40] {
+                let mut app = App::demo();
+                app.verify.security = security;
+                assert_eq!(app.setting_value(Setting::Encryption), text);
+                app.modal = Some(Modal::Settings(SettingsMenu::select(
+                    Setting::Logout,
+                    false,
+                )));
+                let mut terminal = Terminal::new(TestBackend::new(width, 90)).unwrap();
+                terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
+                let buffer = terminal.backend().buffer();
+                let row = app
+                    .hits
+                    .rect_of(super::hit::HitId::Setting(index, 0))
+                    .unwrap();
+                // Its last word, wherever that is: on the row, or on the lines below it.
+                let last = text.rsplit(' ').next().unwrap();
+                let (x, y) = (row.y..row.y + 4)
+                    .find_map(|y| {
+                        let line = cells_text(buffer, y, row.x..row.right());
+                        line.find(last)
+                            .map(|at| (row.x + crate::text::width(&line[..at]) as u16, y))
+                    })
+                    .unwrap_or_else(|| panic!("{text}\n{}", render(&mut app, width, 90)));
+                assert_eq!(
+                    buffer[(x, y)].fg,
+                    app.theme.style(role).fg.unwrap(),
+                    "{text}, {width} wide"
+                );
+            }
+        }
+    }
+
     /// Every hint the settings can show is whole in the two lines it has, as ratatui
     /// wraps it in the box at its full width: down to its last words, which are often
     /// what leaves the machine or how a value is cleared.
