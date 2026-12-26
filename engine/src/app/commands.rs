@@ -385,7 +385,10 @@ impl App {
         match typed.command {
             RoomCommand::Join => self.join_command(typed),
             RoomCommand::Leave => {
-                self.open_room_or_say()?;
+                // An invitation or a join request, too: it is declined or withdrawn.
+                if self.room().is_none() {
+                    return Err("No room is open".to_owned());
+                }
                 // Typing the command was the first step; the question is the second.
                 self.ask_to_leave(self.open_index());
                 Ok(false)

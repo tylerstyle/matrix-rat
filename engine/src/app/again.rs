@@ -640,6 +640,28 @@ fn withdraw_at_the_preview_of_a_room_that_is_not_in_the_list_yet_joins_nothing()
     }
 }
 
+/// `/leave` is for these rooms, too.
+#[test]
+fn leave_declines_an_invitation_and_withdraws_a_request() {
+    for room in [INVITATION, REQUEST] {
+        let clock = GivenClock::start();
+        let (mut screen, _) = waits((80, 24), &room);
+        screen.app.composer.set_text("/leave");
+        screen.app.focus = Pane::Composer;
+        screen.key(KeyCode::Enter);
+        let question = screen.asks(room.question);
+        let asked = ui::question_words(&screen.app);
+        assert_eq!(asked.as_deref(), Some(question.as_str()));
+        assert!(screen.app.composer.text().is_empty());
+        let sent = screen.sent();
+        assert!(!answers(&sent), "{sent:?}");
+        clock.pass(GUARD);
+        screen.key(KeyCode::Enter);
+        let sent = screen.sent();
+        assert!(answers(&sent), "{sent:?}\n{}", screen.text());
+    }
+}
+
 /// Whatever the question says is lost, with messages that are caught or not.
 #[test]
 fn a_second_tap_on_log_out_logs_out() {

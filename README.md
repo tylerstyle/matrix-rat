@@ -363,7 +363,7 @@ asked it, be it `Enter`, `Del` or another.
 | Command | Does |
 |---|---|
 | `/join <room>` | opens a room you are in, or shows the preview of one you are not in, to join from; `<room>` is `#name:server`, a room ID or a link |
-| `/leave` | asks, then leaves the open room |
+| `/leave` | asks, then leaves the open room, declines the invitation or withdraws your request to join |
 | `/invite <user>` | opens the invitation to the open room with that person filled in: `Enter` sends it, once it says what of the past goes along |
 | `/kick <user> [reason]` | asks (with the reason filled in), then removes someone from the open room |
 | `/ban <user> [reason]` | asks, then bans someone from the open room |
