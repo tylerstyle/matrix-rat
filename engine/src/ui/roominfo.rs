@@ -2248,9 +2248,10 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
         // so changing `status_rows` between passes cannot flip reveal on/off or leave `info.scroll`
         // stale when the loop finishes its iterations.
         // Another height or width brings it back only where it was in sight.
-        let seen = info
-            .line
-            .is_none_or(|line| scroll::was_in_sight(line, info.scroll, info.page, entries.len()));
+        let seen = info.line.is_none_or(|(first, last)| {
+            (first..=last)
+                .any(|line| scroll::was_in_sight(line, info.scroll, info.page, entries.len()))
+        });
         let turned = info.drawn.is_some_and(|drawn| drawn.inner != inner);
         let reveal = info.reveal || ((info.page != initial_page || turned) && seen);
         let compute_scroll = |base_scroll: usize, cur_page: usize| -> usize {
@@ -2306,7 +2307,7 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
         }
     };
     info.reveal = false;
-    info.line = selected_line;
+    info.line = selected_line.map(|line| (line, selected_end));
     let mut drawn = Drawn {
         inner,
         first: info.scroll,
@@ -5724,6 +5725,50 @@ mod tests {
     use crate::modal::Modal;
 
     /// Two names at most, and every other condition counted.
+    #[test]
+    fn a_join_request_still_partly_in_sight_is_brought_back_by_a_resize() {
+        let mut app = App::demo();
+        let mut info = InfoPopup::new("!room:example.org", "Room", crate::model::RoomKind::Room);
+        let mut details = full_settings_details();
+        details.knock_requests = (0..30)
+            .map(|i| RoomKnockRequest {
+                user_id: format!("@k{i:02}:example.org"),
+                name: format!("K{i:02}"),
+                reason: Some("Let me in".into()),
+                acceptable: true,
+                declinable: true,
+                bannable: true,
+            })
+            .collect();
+        info.details = Some(details);
+        info.selected = info
+            .rows()
+            .iter()
+            .position(|r| matches!(r, InfoRow::KnockRequest(5)))
+            .expect("knock row");
+        info.reveal = true;
+        app.modal = Some(Modal::RoomInfo(Box::new(info)));
+        let draw = |app: &mut App, height| {
+            let mut terminal = Terminal::new(TestBackend::new(80, height)).unwrap();
+            terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+        };
+        let popup = |app: &mut App| match &mut app.modal {
+            Some(Modal::RoomInfo(info)) => (info.line, info.scroll),
+            _ => panic!("closed"),
+        };
+        draw(&mut app, 24);
+        let (first, last) = popup(&mut app).0.expect("drawn");
+        assert!(last > first);
+        // Scrolled by the wheel: its first line has left, the others are still there.
+        if let Some(Modal::RoomInfo(info)) = &mut app.modal {
+            info.scroll = first + 1;
+        }
+        draw(&mut app, 24);
+        assert_eq!(popup(&mut app).1, first + 1);
+        draw(&mut app, 30);
+        assert!(popup(&mut app).1 <= first);
+    }
+
     #[test]
     fn the_spaces_of_a_join_rule_fit_one_line_and_none_is_left_out_unsaid() {
         let line = |names: &[Option<&str>], others| {

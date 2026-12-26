@@ -2278,8 +2278,9 @@ pub struct InfoPopup {
     pub page: usize,
     /// Ask the next draw to bring the selected row into view.
     pub reveal: bool,
-    /// The line the selected row was on as of the last draw. `None` before the first.
-    pub line: Option<usize>,
+    /// The first and last line of the selected row as of the last draw. `None` before the
+    /// first.
+    pub line: Option<(usize, usize)>,
     /// How it was drawn last: a row that asks stays where it was.
     pub drawn: Option<Drawn>,
     /// Whether the collapsible Room settings section above Members is expanded.
