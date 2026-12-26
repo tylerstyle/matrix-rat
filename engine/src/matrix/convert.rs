@@ -6,12 +6,14 @@ use std::hash::{BuildHasher, BuildHasherDefault, Hasher, RandomState};
 use std::sync::Arc;
 
 use jiff::ZonedDateTime;
-use matrix_sdk::ruma::events::StateEventContentChange;
 use matrix_sdk::ruma::events::room::member::MembershipState;
 use matrix_sdk::ruma::events::room::message::{
     AudioMessageEventContent, FormattedBody, LocationMessageEventContent, MessageType,
+    VideoMessageEventContent,
 };
 use matrix_sdk::ruma::events::room::{ImageInfo as RumaImageInfo, MediaSource};
+use matrix_sdk::ruma::events::{AnySyncTimelineEvent, StateEventContentChange};
+use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{MilliSecondsSinceUnixEpoch, OwnedUserId, UInt, UserId};
 use matrix_sdk_base::crypto::types::events::UtdCause;
 use matrix_sdk_ui::eyeball_im::Vector;
@@ -34,6 +36,9 @@ use crate::time::Zone;
 /// Larger payloads (or empty strings left after sanitization stops at its limit) fall
 /// back to the message's plain `body`.
 pub(super) const MAX_MESSAGE_HTML_BYTES: usize = 128 * 1024;
+
+/// Longest type of a sound or a video that is kept, as its sender states it, in characters.
+const MAX_STATED_TYPE: usize = 100;
 
 pub(super) fn bounded_html(formatted: Option<&FormattedBody>) -> Option<String> {
     bounded_html_with_limit(formatted, MAX_MESSAGE_HTML_BYTES)
@@ -764,56 +769,7 @@ pub(super) fn event_message(
                             )
                         }
                         MessageType::Video(c) => {
-                            let info = c.info.as_deref();
-                            let summary = attach_media(
-                                &mut message,
-                                MediaKind::Video,
-                                "🎞 ",
-                                &c.source,
-                                c.filename(),
-                                c.caption(),
-                                info.and_then(|i| i.size),
-                                info.and_then(|i| i.duration),
-                                None,
-                            );
-                            if let Some(file) = &mut message.file {
-                                file.mime = info
-                                    .and_then(|i| i.mimetype.as_deref())
-                                    .map(sanitize_line)
-                                    .filter(|m| !m.is_empty());
-                                file.gif_loop = is_mau_gif(event);
-                            }
-                            if let Some(thumb_src) = info.and_then(|i| i.thumbnail_source.clone()) {
-                                let thumb_info = info.and_then(|i| i.thumbnail_info.as_deref());
-                                let dimensions = thumb_info
-                                    .and_then(|ti| parse_dimensions(ti.width, ti.height))
-                                    .or_else(|| {
-                                        info.and_then(|i| parse_dimensions(i.width, i.height))
-                                    });
-                                let size = thumb_info.and_then(|ti| ti.size).map(u64::from);
-                                let name = message
-                                    .file
-                                    .as_ref()
-                                    .map_or_else(|| "video".to_owned(), |f| f.name.clone());
-                                message.image = Some(ImageInfo {
-                                    key: sanitize_line(&media_source_key(&thumb_src)),
-                                    source: ImageSource::Matrix(Box::new(MediaRef {
-                                        full: thumb_src,
-                                        thumbnail: None,
-                                    })),
-                                    name,
-                                    caption: None,
-                                    dimensions,
-                                    size,
-                                    mime: thumb_info.and_then(|ti| ti.mimetype.clone()),
-                                    sticker: false,
-                                    // A video's is of its preview picture.
-                                    blurhash: blurhash(info.and_then(|i| i.blurhash.as_deref())),
-                                    // It plays as a video, or not at all.
-                                    animated: Some(false),
-                                });
-                            }
-                            summary
+                            attach_video(&mut message, c, event.original_json())
                         }
                         MessageType::Audio(c) => {
                             let is_voice = c.voice.is_some();
@@ -1067,14 +1023,14 @@ fn shield(event: &EventTimelineItem) -> Option<Shield> {
     }
 }
 
-pub(super) fn media_source_key(source: &MediaSource) -> String {
+fn media_source_key(source: &MediaSource) -> String {
     match source {
         MediaSource::Plain(uri) => uri.to_string(),
         MediaSource::Encrypted(file) => file.url.to_string(),
     }
 }
 
-pub(super) fn parse_dimensions(width: Option<UInt>, height: Option<UInt>) -> Option<(u32, u32)> {
+fn parse_dimensions(width: Option<UInt>, height: Option<UInt>) -> Option<(u32, u32)> {
     let width = u32::try_from(u64::from(width?)).ok()?;
     let height = u32::try_from(u64::from(height?)).ok()?;
     (width > 0 && height > 0).then_some((width, height))
@@ -1116,7 +1072,7 @@ pub(super) fn audio_meta(content: &AudioMessageEventContent) -> AudioMeta {
             .info
             .as_ref()
             .and_then(|info| info.mimetype.as_deref())
-            .map(|mime| sanitize_line(mime).chars().take(100).collect()),
+            .map(|mime| sanitize_line(mime).chars().take(MAX_STATED_TYPE).collect()),
     }
 }
 
@@ -1233,31 +1189,79 @@ struct MauGifContent {
     info: Option<MauGifInfo>,
 }
 
-/// Checks whether a Matrix `m.video` event marks itself as a bridged silent looping GIF
+/// Whether an `m.video` event marks itself as a bridged silent looping GIF
 /// via `content.info["fi.mau.gif"] == true` or `content["fi.mau.gif"] == true`.
-fn is_mau_gif(event: &EventTimelineItem) -> bool {
+fn is_mau_gif(event: &Raw<AnySyncTimelineEvent>) -> bool {
     event
-        .original_json()
-        .and_then(|raw| raw.get_field::<MauGifContent>("content").ok().flatten())
+        .get_field::<MauGifContent>("content")
+        .ok()
+        .flatten()
         .is_some_and(|content| {
             content.info.as_ref().and_then(|info| info.gif) == Some(true)
                 || content.gif == Some(true)
         })
 }
 
-#[cfg(test)]
-fn is_mau_gif_json(json: &str) -> bool {
-    #[derive(serde::Deserialize)]
-    struct RawEvent {
-        content: Option<MauGifContent>,
+/// Marks a message as carrying the video `video`: the file with the type its sender
+/// states, whether it loops as a bridged GIF does, and its still picture if it has one.
+/// Returns the summary text.
+///
+/// `sent` is the message's event as it was first sent; `None` while it is on its way.
+/// Whether the video loops is read from it, for an edited message too, whose `video` is
+/// what the edit says: ruma's content does not hold the bridge's mark.
+pub(super) fn attach_video(
+    message: &mut Message,
+    video: &VideoMessageEventContent,
+    sent: Option<&Raw<AnySyncTimelineEvent>>,
+) -> String {
+    let info = video.info.as_deref();
+    let summary = attach_media(
+        message,
+        MediaKind::Video,
+        "🎞 ",
+        &video.source,
+        video.filename(),
+        video.caption(),
+        info.and_then(|i| i.size),
+        info.and_then(|i| i.duration),
+        None,
+    );
+    if let Some(file) = &mut message.file {
+        file.mime = info
+            .and_then(|i| i.mimetype.as_deref())
+            .map(|mime| sanitize_line(mime).chars().take(MAX_STATED_TYPE).collect())
+            .filter(|mime: &String| !mime.is_empty());
+        file.gif_loop = sent.is_some_and(is_mau_gif);
     }
-    serde_json::from_str::<RawEvent>(json)
-        .ok()
-        .and_then(|raw| raw.content)
-        .is_some_and(|content| {
-            content.info.as_ref().and_then(|info| info.gif) == Some(true)
-                || content.gif == Some(true)
-        })
+    if let Some(thumb_src) = info.and_then(|i| i.thumbnail_source.clone()) {
+        let thumb_info = info.and_then(|i| i.thumbnail_info.as_deref());
+        let dimensions = thumb_info
+            .and_then(|ti| parse_dimensions(ti.width, ti.height))
+            .or_else(|| info.and_then(|i| parse_dimensions(i.width, i.height)));
+        let size = thumb_info.and_then(|ti| ti.size).map(u64::from);
+        let name = message
+            .file
+            .as_ref()
+            .map_or_else(|| "video".to_owned(), |f| f.name.clone());
+        message.image = Some(ImageInfo {
+            key: sanitize_line(&media_source_key(&thumb_src)),
+            source: ImageSource::Matrix(Box::new(MediaRef {
+                full: thumb_src,
+                thumbnail: None,
+            })),
+            name,
+            caption: None,
+            dimensions,
+            size,
+            mime: thumb_info.and_then(|ti| ti.mimetype.clone()),
+            sticker: false,
+            // A video's is of its preview picture.
+            blurhash: blurhash(info.and_then(|i| i.blurhash.as_deref())),
+            // It plays as a video, or not at all.
+            animated: Some(false),
+        });
+    }
+    summary
 }
 
 /// What the UI needs to show a picture. Everything in it comes from the sender.
@@ -1303,7 +1307,7 @@ pub(super) fn image_info(
 
 /// The blurred preview a sender put with a picture (`xyz.amorgan.blurhash`), if it is one:
 /// anything else counts as none, and is not kept.
-pub(super) fn blurhash(text: Option<&str>) -> Option<BlurHash> {
+fn blurhash(text: Option<&str>) -> Option<BlurHash> {
     text.and_then(BlurHash::parse)
 }
 
@@ -2423,6 +2427,11 @@ mod tests {
 
     #[test]
     fn mau_gif_flag_detects_bridged_looping_videos_strictly() {
+        let is_mau_gif_json = |json: &str| {
+            is_mau_gif(&Raw::from_json(
+                serde_json::value::RawValue::from_string(json.to_owned()).unwrap(),
+            ))
+        };
         assert!(is_mau_gif_json(
             r#"{"content":{"msgtype":"m.video","info":{"fi.mau.gif":true}}}"#
         ));
@@ -2436,7 +2445,7 @@ mod tests {
             r#"{"content":{"msgtype":"m.video","info":{"fi.mau.gif":"true"}}}"#
         ));
         assert!(!is_mau_gif_json(r#"{"content":{"msgtype":"m.video"}}"#));
-        assert!(!is_mau_gif_json("not json"));
+        assert!(!is_mau_gif_json(r#""not an event""#));
     }
 
     #[test]
