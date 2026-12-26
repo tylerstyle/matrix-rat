@@ -3801,6 +3801,31 @@ mod tests {
         assert_eq!(saves(&mut commands), Vec::<String>::new());
     }
 
+    /// A page that stops names an open edit among what its Reload loses. The browser does not
+    /// ask about it, and with nothing written there is nothing to lose.
+    #[test]
+    fn an_open_edit_is_lost_by_a_reload() {
+        let (mut app, _commands) = connected();
+        type_text(&mut app, "draft");
+        assert!(!app.reload_loses().edit);
+        app.timeline.selected = Some(1);
+        app.perform(Action::Edit);
+        type_text(&mut app, " changed");
+        let edit = crate::app::ReloadLoses {
+            edit: true,
+            ..Default::default()
+        };
+        assert_eq!(app.reload_loses(), edit);
+        assert!(!app.reload_held());
+        // What the stopped page's button copies is the edit's text.
+        assert_eq!(app.composer_text(), "line 1 changed");
+        app.composer.set_text(" ");
+        assert_eq!(app.reload_loses(), Default::default());
+        app.composer.set_text("line 1 changed");
+        app.on_event(key(KeyCode::Enter));
+        assert!(!app.reload_loses().edit);
+    }
+
     #[test]
     fn of_a_reply_the_text_is_stored() {
         let (mut app, mut commands) = connected();
