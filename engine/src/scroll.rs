@@ -42,7 +42,8 @@ impl Text {
             KeyCode::Down => self.wheel(1),
             KeyCode::Char('j') if plain => self.wheel(1),
             KeyCode::PageUp => self.wheel(-page),
-            KeyCode::PageDown | KeyCode::Char(' ') => self.wheel(page),
+            KeyCode::PageDown => self.wheel(page),
+            KeyCode::Char(' ') if plain => self.wheel(page),
             KeyCode::Home => self.scroll = 0,
             // Brought back to the last page when drawn.
             KeyCode::End => self.scroll = usize::MAX,
@@ -202,6 +203,8 @@ mod tests {
         for (code, mods) in [
             (KeyCode::Char('j'), ctrl),
             (KeyCode::Char('k'), KeyModifiers::ALT),
+            (KeyCode::Char(' '), ctrl),
+            (KeyCode::Char(' '), KeyModifiers::ALT),
             (KeyCode::Char('c'), none),
             (KeyCode::Enter, none),
             (KeyCode::Tab, none),

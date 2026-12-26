@@ -442,3 +442,20 @@ fn an_arrow_a_page_key_or_tab_with_ctrl_or_alt_moves_no_list() {
     }
     none(&wrong);
 }
+
+#[test]
+fn a_notice_is_not_paged_by_space_with_another_key_held() {
+    let mut seat = Seat::before(App::demo(), MatrixHandle::for_test().1, 80);
+    seat.app.show_toast("line\n".repeat(200));
+    seat.look();
+    for mods in [
+        KeyModifiers::SHIFT,
+        KeyModifiers::CONTROL,
+        KeyModifiers::ALT,
+    ] {
+        let before = seat.screen();
+        press(&mut seat, &[(KeyCode::Char(' '), mods)]);
+        assert!(matches!(seat.app.modal, Some(Modal::Toast(_))), "{mods:?}");
+        assert_eq!(seat.screen(), before, "{mods:?}");
+    }
+}
