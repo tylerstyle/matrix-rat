@@ -509,19 +509,15 @@ fn a_stored_draft_waits_for_nothing_else() {
         (run.sent.as_slice(), run.composer()),
         (&["quick".to_owned()][..], "")
     );
-    run.app.take_dirty();
     run.app.on_tick();
     assert_eq!(run.composer(), OLD);
-    assert!(run.app.take_dirty(), "it is drawn");
     // Another conversation was opened: it is there when the user comes back.
     let mut run = Run::new(false);
     run.field("quick");
     run.answer();
     run.app.open_room(1);
-    run.app.take_dirty();
     run.app.on_tick();
     assert_eq!(run.composer(), "");
-    assert!(run.app.take_dirty(), "the room list marks it");
     run.app.open_room(0);
     run.work();
     assert_eq!(run.composer(), format!("{OLD}\n\nquick"));
@@ -530,6 +526,34 @@ fn a_stored_draft_waits_for_nothing_else() {
     run.type_text("quick");
     run.answer();
     assert_eq!(run.composer(), format!("{OLD}\n\nquick"));
+}
+
+/// The tick that brings it has the screen drawn: the empty message box, which has it now, and
+/// the room list, which marks the conversation that was left.
+#[test]
+fn a_stored_draft_that_waited_is_drawn() {
+    type Go = fn(&mut Run);
+    let ways: [(&str, Go); 2] = [
+        ("sent", |run| {
+            run.key(KeyCode::Enter);
+            run.work();
+        }),
+        ("left", |run| run.app.open_room(1)),
+    ];
+    for (way, go) in ways {
+        for told in [false, true] {
+            let mut run = Run::new(false);
+            run.app.on_tick();
+            run.field("quick");
+            if told {
+                run.answer();
+            }
+            go(&mut run);
+            run.app.take_dirty();
+            run.app.on_tick();
+            assert_eq!(run.app.take_dirty(), told, "{way}");
+        }
+    }
 }
 
 /// The end of the session or of its worker does not lose it.
