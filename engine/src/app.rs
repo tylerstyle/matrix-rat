@@ -30,6 +30,8 @@ mod inventory;
 mod keybinds;
 mod keywords;
 #[cfg(test)]
+mod late_news;
+#[cfg(test)]
 mod measure;
 mod media;
 mod menu;
@@ -7324,7 +7326,47 @@ impl App {
         }
     }
 
+    /// What is heard between the end of a session and the next [`MatrixEvent::LoggedIn`].
+    /// The rest is of the session that has ended, whose last words come late: none of it is
+    /// kept for the next account or shown over the login form.
+    fn heard_while_logged_out(event: &MatrixEvent) -> bool {
+        matches!(
+            event,
+            // The login screen, and the login that comes.
+            MatrixEvent::NeedLogin { .. }
+                | MatrixEvent::NeedReauth { .. }
+                | MatrixEvent::Blocked { .. }
+                | MatrixEvent::BrowserLoginUrl(_)
+                | MatrixEvent::BrowserLoginBack { .. }
+                | MatrixEvent::LoginQr { .. }
+                | MatrixEvent::LoginFailed(_)
+                | MatrixEvent::LoginTooLateToStop
+                | MatrixEvent::NewLogin
+                | MatrixEvent::LoggedIn { .. }
+                // The new session's tokens can be refreshed before it says `LoggedIn`.
+                | MatrixEvent::SessionSaved(_)
+                // The logout is done; what one from the form for a login again deletes.
+                | MatrixEvent::LoggedOut
+                | MatrixEvent::EarlierStores(_)
+                // The worker's own state. (`Error`: a login went well, and its session does
+                // not start.)
+                | MatrixEvent::SessionRestarting
+                | MatrixEvent::Error(_)
+                | MatrixEvent::WorkerCrashing
+                | MatrixEvent::WorkerCrashed
+                | MatrixEvent::WorkerNeedsRestart
+                // The file of drafts need not hold this one any more.
+                | MatrixEvent::DraftSaved { .. }
+                // An archive that was written is a room in plain text: the user is told
+                // where it is, whatever became of the session (`on_archived`).
+                | MatrixEvent::Collect(crate::matrix::CollectEvent::Archived { .. })
+        )
+    }
+
     fn on_matrix_event(&mut self, event: MatrixEvent) {
+        if self.logged_out && !Self::heard_while_logged_out(&event) {
+            return;
+        }
         self.dirty = true;
         if crate::shell::held_events::HeldEvents::is_session_boundary(&event) {
             self.hear_all_late_drafts();
@@ -7561,8 +7603,6 @@ impl App {
                     self.maybe_open_startup_target();
                 }
             }
-            // News of a session that has ended must not bring its rooms back.
-            MatrixEvent::Rooms(_) if self.logged_out => {}
             MatrixEvent::Rooms(rooms) => {
                 self.rooms_received = true;
                 self.apply_rooms(rooms);
@@ -7575,9 +7615,6 @@ impl App {
                 self.follow_first_room();
                 self.tell_interrupted_uploads();
             }
-            // News of a session that has ended must not ask the next one for its key, nor
-            // keep it from being asked.
-            MatrixEvent::Recovery(_) | MatrixEvent::RecoverResult(_) if self.logged_out => {}
             MatrixEvent::Recovery(status) => {
                 // The latest word counts: a device that got its keys meanwhile (by a
                 // verification) is not asked for the key any more. Asked once a session.
@@ -7799,8 +7836,6 @@ impl App {
                 self.images
                     .on_image_bytes(&key, full, bytes, mime, original, target, moves, from_full);
             }
-            // Of a session that has ended: its pictures were let go.
-            MatrixEvent::BrowserAnim { .. } if self.logged_out => {}
             MatrixEvent::BrowserAnim { key, result } => {
                 self.images.on_browser_anim(&key, result);
                 self.dirty = true;
@@ -7830,12 +7865,7 @@ impl App {
                 self.images.on_emote_bytes(&url, bytes, mime, original);
             }
             MatrixEvent::LinkPreview { url, result } => self.on_link_preview(&url, result),
-            MatrixEvent::Spaces(_) if self.logged_out => {}
             MatrixEvent::Spaces(spaces) => self.apply_spaces(spaces),
-            MatrixEvent::Notice(_)
-            | MatrixEvent::LateNotice(_)
-            | MatrixEvent::SuppressedNotice { .. }
-                if self.logged_out => {}
             MatrixEvent::Notice(notice) => self.on_detailed_notice(notice),
             MatrixEvent::LateNotice(notice) => self.on_late_notice(notice),
             MatrixEvent::SuppressedNotice { room_id } => {
@@ -7870,8 +7900,6 @@ impl App {
                 self.draft_not_sent(drafts::Hand::Text(send), &reason);
             }
             MatrixEvent::BigUpload(update) => self.on_big_upload(update),
-            // The worker keeps what it noted until the app says that it was told.
-            MatrixEvent::BigUploadsInterrupted { .. } if self.logged_out => {}
             MatrixEvent::BigUploadsInterrupted { uploads, more } => {
                 self.on_big_uploads_interrupted(uploads, more);
             }
@@ -7879,28 +7907,16 @@ impl App {
                 room_id,
                 members,
                 can_mention_room,
-            } => {
-                // Not one of a session that has ended.
-                if !self.logged_out {
-                    self.on_room_members(room_id, members, can_mention_room);
-                }
-            }
+            } => self.on_room_members(room_id, members, can_mention_room),
             MatrixEvent::Draft {
                 room_id,
                 thread,
                 text,
-            } => {
-                // Not one of a session that has ended.
-                if !self.logged_out {
-                    self.draft_told((room_id, thread), text);
-                }
-            }
+            } => self.draft_told((room_id, thread), text),
             MatrixEvent::DraftSaved { room_id, thread } => self.on_draft_saved(room_id, thread),
             MatrixEvent::DraftNotSaved { room_id, thread } => {
                 self.on_draft_not_saved(room_id, thread);
             }
-            // Answers to requests of a session that has ended.
-            MatrixEvent::Manage(_) if self.logged_out => {}
             MatrixEvent::Manage(event) => self.on_manage(event),
             MatrixEvent::SearchResults {
                 generation,
@@ -7908,14 +7924,9 @@ impl App {
                 done,
                 note,
             } => self.on_search_results(generation, hits, done, note),
-            // Of a session that has ended.
-            MatrixEvent::SearchHistory(_) if self.logged_out => {}
             MatrixEvent::SearchHistory(run) => self.history_run = run,
-            MatrixEvent::IgnoredUsers(_) | MatrixEvent::IgnoreResult { .. } if self.logged_out => {}
             MatrixEvent::IgnoredUsers(users) => self.on_ignored_users_list(users),
-            MatrixEvent::EmotePacks { .. } if self.logged_out => {}
             MatrixEvent::EmotePacks { room_id, catalog } => self.on_emote_packs(room_id, catalog),
-            MatrixEvent::ImagePackGlobalResult { .. } if self.logged_out => {}
             MatrixEvent::ImagePackGlobalResult {
                 room_id,
                 state_key,
@@ -7970,8 +7981,6 @@ impl App {
                 items,
                 error,
             } => self.on_pinned_list(room_id, items, error),
-            // It names a room of the session that has ended.
-            MatrixEvent::ForwardResult { .. } if self.logged_out => {}
             MatrixEvent::ForwardResult {
                 to_room_id,
                 to_room_name,
@@ -7998,8 +8007,6 @@ impl App {
             MatrixEvent::DecryptionRetried {
                 event_id, result, ..
             } => self.on_decryption_retried(&event_id, result),
-            // The next account must not go by the last one's name and picture.
-            MatrixEvent::OwnProfile(_) if self.logged_out => {}
             MatrixEvent::OwnProfile(profile) => self.on_own_profile(profile),
             MatrixEvent::OwnProfileResult { what, result } => {
                 self.on_own_profile_result(what, result);
@@ -8007,12 +8014,6 @@ impl App {
             MatrixEvent::UserProfile { request, result } => {
                 self.on_user_profile(request, result.map(|p| *p));
             }
-            MatrixEvent::CallRinging(_)
-            | MatrixEvent::CallStoppedRinging { .. }
-            | MatrixEvent::CallDeclineResult { .. }
-            | MatrixEvent::CallLink { .. }
-            | MatrixEvent::DateEvent { .. }
-                if self.logged_out => {}
             MatrixEvent::CallRinging(ring) => {
                 self.ringing_call = Some(ring.clone());
                 if !self.window_focused {
@@ -17218,124 +17219,6 @@ mod tests {
         assert_eq!(app.cursor_room(), app.open_index());
         redraw(&mut app, &mut terminal);
         find(&terminal, "Harbour 00");
-    }
-
-    /// The worker's tasks end with the session, but what they had sent by then, or send
-    /// while the logout is under way, still comes: none of it may be kept for the next
-    /// account, or shown over the login form.
-    #[test]
-    fn what_comes_late_from_an_ended_session_is_neither_kept_nor_shown() {
-        use crate::matrix::{Interrupted, Notice, OwnProfile};
-        let notice = || Notice {
-            room_id: "!a".into(),
-            room: "Alpha".into(),
-            sender: "Ann".into(),
-            thread: None,
-            body: "hello".into(),
-            highlight: false,
-        };
-        let late: Vec<(&str, MatrixEvent)> = vec![
-            (
-                "the own profile",
-                MatrixEvent::OwnProfile(OwnProfile {
-                    display_name: Some("Me Myself".into()),
-                    ..OwnProfile::default()
-                }),
-            ),
-            (
-                "the ignored people",
-                MatrixEvent::IgnoredUsers(vec!["@spam:example.org".into()]),
-            ),
-            (
-                "somebody was ignored",
-                MatrixEvent::IgnoreResult {
-                    user_id: "@spam:example.org".into(),
-                    ignored: true,
-                    result: Ok(()),
-                },
-            ),
-            (
-                "the recovery key was taken",
-                MatrixEvent::RecoverResult(Ok(Recovered::All)),
-            ),
-            (
-                "the recovery key was not taken",
-                MatrixEvent::RecoverResult(Err("bad key".into())),
-            ),
-            (
-                "uploads that were cut off",
-                MatrixEvent::BigUploadsInterrupted {
-                    uploads: vec![Interrupted {
-                        room_id: "!a".into(),
-                        name: "plans.mp4".into(),
-                        size: 5,
-                        waiting: false,
-                    }],
-                    more: 0,
-                },
-            ),
-            ("a notification", MatrixEvent::Notice(notice())),
-            ("a late notification", MatrixEvent::LateNotice(notice())),
-            (
-                "a notification that is not shown",
-                MatrixEvent::SuppressedNotice {
-                    room_id: "!a".into(),
-                },
-            ),
-            (
-                "a message was forwarded",
-                MatrixEvent::ForwardResult {
-                    to_room_id: "!b".into(),
-                    to_room_name: "Beta".into(),
-                    result: Ok(()),
-                },
-            ),
-            (
-                "a moving picture",
-                MatrixEvent::BrowserAnim {
-                    key: "picture".into(),
-                    result: Ok(crate::images::BrowserAnim {
-                        bytes: vec![1, 2, 3],
-                        mime: "image/gif",
-                        moves: true,
-                    }),
-                },
-            ),
-        ];
-        let mut left = Vec::new();
-        for (what, event) in late {
-            let (mut app, _terminal, _commands) = connected();
-            app.on_matrix(MatrixEvent::LoggedIn {
-                user_id: "@me:example.org".into(),
-            });
-            app.on_matrix(MatrixEvent::NeedLogin { reason: None });
-            app.take_os_requests();
-            app.on_matrix(event);
-            if app.own_profile.is_some()
-                || !app.ignored_users.is_empty()
-                || app.recovery_prompted
-                || !app.detailed_notices.is_empty()
-                || app.toast.is_some()
-                || !app.take_os_requests().is_empty()
-            {
-                left.push(what);
-                continue;
-            }
-            // Nor is it told once the next account is there.
-            app.on_matrix(MatrixEvent::LoggedIn {
-                user_id: "@other:example.org".into(),
-            });
-            app.on_matrix(MatrixEvent::Rooms(vec![summary(
-                "!c",
-                "Gamma",
-                RoomCategory::Room,
-                0,
-            )]));
-            if app.toast.is_some() {
-                left.push(what);
-            }
-        }
-        assert!(left.is_empty(), "something is left of: {left:#?}");
     }
 
     #[test]
