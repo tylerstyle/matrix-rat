@@ -1672,7 +1672,12 @@ impl Timelines {
         self.settle_open().await;
     }
 
+    /// What the session loop has no arm for itself ([`super::home::Home::Timelines`]).
     pub async fn handle_in_session(&mut self, command: MatrixCmd) {
+        #[expect(
+            clippy::wildcard_enum_match_arm,
+            reason = "says so of whatever has no arm here"
+        )]
         match command {
             // Polls and stickers have a function of their own, on the heap: the SDK calls
             // in them are large, and everything in this function adds to the stack it
@@ -2651,54 +2656,7 @@ impl Timelines {
                     tracing::warn!(why = %logsafe::kind_any(&err), "could not remove the drafts of a room");
                 }
             }
-            // Handled by the session loop.
-            MatrixCmd::LoginPassword { .. }
-            | MatrixCmd::LoginBrowser { .. }
-            | MatrixCmd::LoginQr { .. }
-            | MatrixCmd::LoginQrDigits { .. }
-            | MatrixCmd::ReauthPassword { .. }
-            | MatrixCmd::ReauthBrowser
-            | MatrixCmd::CancelLogin
-            | MatrixCmd::RetryRestore
-            | MatrixCmd::Recover { .. }
-            | MatrixCmd::Logout
-            | MatrixCmd::Previews(_)
-            | MatrixCmd::NudgeSync
-            | MatrixCmd::NudgeSyncAfterFocus
-            | MatrixCmd::NetworkGone
-            | MatrixCmd::PauseSync
-            | MatrixCmd::ResumeSync
-            | MatrixCmd::Abandon
-            | MatrixCmd::Shutdown
-            | MatrixCmd::Verification(_)
-            | MatrixCmd::Manage(_)
-            | MatrixCmd::SearchMessages { .. }
-            | MatrixCmd::CancelSearch
-            | MatrixCmd::SearchHistory { .. }
-            | MatrixCmd::IgnoreUser { .. }
-            | MatrixCmd::UnignoreUser { .. }
-            | MatrixCmd::ReportContent { .. }
-            | MatrixCmd::SearchUsers { .. }
-            | MatrixCmd::Devices(_)
-            | MatrixCmd::Keywords(_)
-            | MatrixCmd::Push(_)
-            | MatrixCmd::Identity(_)
-            | MatrixCmd::Collect(_)
-            | MatrixCmd::MeasureStores { .. }
-            | MatrixCmd::DeclineCall { .. }
-            | MatrixCmd::OpenCallLink { .. }
-            | MatrixCmd::CancelUserSearch
-            | MatrixCmd::SearchDirectory { .. }
-            | MatrixCmd::DirectoryNextPage { .. }
-            | MatrixCmd::CancelDirectorySearch
-            | MatrixCmd::EnsureEmotePacks { .. }
-            | MatrixCmd::SetImagePackEnabledGlobally { .. }
-            | MatrixCmd::FetchUserProfile { .. }
-            | MatrixCmd::SetOwnDisplayName { .. }
-            | MatrixCmd::SetOwnAvatar { .. }
-            | MatrixCmd::RemoveOwnAvatar => {}
-            #[cfg(not(target_family = "wasm"))]
-            MatrixCmd::Agent(_) => {}
+            command => command.has_no_arm(),
         }
     }
 
@@ -2863,7 +2821,7 @@ impl Timelines {
                 )
                 .await;
             }
-            _ => {}
+            command => command.has_no_arm(),
         }
     }
 
@@ -2941,7 +2899,7 @@ impl Timelines {
             MatrixCmd::BigUpload(BigUploadCmd::Keep { uploads }) => {
                 self.big_uploads.keep(&uploads).await;
             }
-            _ => {}
+            command => command.has_no_arm(),
         }
     }
 
@@ -3057,7 +3015,7 @@ impl Timelines {
                 )
                 .await;
             }
-            _ => {}
+            command => command.has_no_arm(),
         }
     }
 }
