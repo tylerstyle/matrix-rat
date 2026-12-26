@@ -2792,24 +2792,20 @@ fn ignored_users(
 
     let list_y = 2u16;
     let rows = inner.height.saturating_sub(list_y) as usize;
-    popup_state.page = rows;
+    scroll::keep_in_sight(
+        &mut popup_state.scroll,
+        &mut popup_state.page,
+        &mut popup_state.reveal,
+        popup_state.selected,
+        rows,
+        popup_state.filtered.len(),
+    );
     if rows == 0 {
         if let Some(cursor) = cursor {
             frame.set_cursor_position(cursor);
         }
         return;
     }
-    if popup_state.reveal {
-        popup_state.reveal = false;
-        if popup_state.selected < popup_state.scroll {
-            popup_state.scroll = popup_state.selected;
-        } else if popup_state.selected >= popup_state.scroll + rows {
-            popup_state.scroll = popup_state.selected + 1 - rows;
-        }
-    }
-    popup_state.scroll = popup_state
-        .scroll
-        .min(popup_state.filtered.len().saturating_sub(rows));
 
     if popup_state.filtered.is_empty() {
         let empty = if popup_state.all.is_empty() {
@@ -3086,7 +3082,6 @@ fn pinned(frame: &mut Frame, app: &mut App, area: Rect, popup_state: &mut Pinned
 
     let rows_per_item = 2usize;
     let visible = ((inner.height as usize) / rows_per_item).max(1);
-    popup_state.page = visible;
     popup_state.clamp_scroll(visible);
     let start = popup_state.scroll;
     let end = (start + visible).min(popup_state.items.len());

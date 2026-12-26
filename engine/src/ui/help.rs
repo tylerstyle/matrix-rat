@@ -363,6 +363,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
 
     // Dim everything behind the overlay.
     super::dim_backdrop(frame, app, area, Some(popup));
+    super::menu::clear_left_wide_glyph(frame, area, popup);
     frame.render_widget(Clear, popup);
     let title = match app.keymap.preset() {
         Preset::Default => " Keys ".to_owned(),

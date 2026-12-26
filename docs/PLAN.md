@@ -113,7 +113,7 @@ minor release breaks APIs); `ratatui` 0.30 on `crossterm` 0.29; `tokio`;
 for code colours; `nucleo-matcher` for fuzzy search; `toml` and `toml_edit` for the config
 (comments survive a write-back); `zbus` and `notify-rust` for the desktop; `notify` for watching
 theme files; `insta` for snapshots. In the browser: vendored patched `ratzilla` in `web/vendor/ratzilla/`
-(its DOM grid with CSSOM diffing and `webgl2`/`canvas` disabled by default),
+(its DOM grid with CSSOM diffing; its WebGL2 and canvas backends are cut),
 `wasm-bindgen` and `web-sys`, `createImageBitmap` and `<canvas>` overlays for pictures, the SDK's IndexedDB stores; `jpeg-decoder` decodes large photos
 scaled down in both apps. Since 1.6.0 the push gateway (terminal binary only): `axum` for its route, RustCrypto's
 `p256` and `aes-gcm` for Web Push's encryption (RFC 8291) and its signed token (VAPID, RFC 8292).
@@ -322,7 +322,8 @@ robustness, run as this one was: research, a joint report, a review, a locked pl
   moving the terminal-only code out of the engine; a Nix derivation that builds the web app
   from source (the NUR's `matrix-rat-web` packages the release's archive); the headless
   check in CI on every push (today it runs before each merge; the full browser build with
-  the publish checks runs in the release workflow); ratzilla's `WebGl2Backend`.
+  the publish checks runs in the release workflow); ratzilla's `WebGl2Backend` (not in our
+  copy: to be fetched from upstream, `web/vendor/ratzilla/PATCHES.md`, section 1).
 - **Converting HEVC to H.264 in the browser** (WebCodecs; moved out of 1.6 by the user, 2026-12-11). The 1.5
   release check found that Safari hands the page an iPhone's original HEVC video (an earlier reading of WebKit's
   code had said H.264). Chrome, Edge and Safari on computers and the phones play HEVC; desktop Firefox and computers

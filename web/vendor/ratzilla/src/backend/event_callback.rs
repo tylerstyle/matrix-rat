@@ -102,20 +102,6 @@ impl MouseConfig {
             cell_dimensions: None,
         }
     }
-
-    /// Sets the pixel offset from the element edge.
-    #[cfg(any(feature = "canvas", test))]
-    pub fn with_offset(mut self, offset: f64) -> Self {
-        self.offset = Some(offset);
-        self
-    }
-
-    /// Sets the cell dimensions in pixels.
-    #[cfg(any(feature = "canvas", test))]
-    pub fn with_cell_dimensions(mut self, width: f64, height: f64) -> Self {
-        self.cell_dimensions = Some((width, height));
-        self
-    }
 }
 
 /// The event types for keyboard events.
@@ -204,22 +190,5 @@ pub(super) fn create_mouse_event(
         ctrl: event.ctrl_key(),
         alt: event.alt_key(),
         shift: event.shift_key(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_mouse_config_builder() {
-        let config = MouseConfig::new(80, 24)
-            .with_offset(5.0)
-            .with_cell_dimensions(10.0, 19.0);
-
-        assert_eq!(config.grid_width, 80);
-        assert_eq!(config.grid_height, 24);
-        assert_eq!(config.offset, Some(5.0));
-        assert_eq!(config.cell_dimensions, Some((10.0, 19.0)));
     }
 }

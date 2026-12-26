@@ -88,6 +88,7 @@ pub fn draw(
     else {
         return;
     };
+    super::menu::clear_left_wide_glyph(frame, frame.area(), rect);
     frame.render_widget(Clear, rect);
 
     let title = match completion.kind {

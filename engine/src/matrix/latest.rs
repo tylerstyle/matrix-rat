@@ -8,13 +8,22 @@
 //! left without a latest message, in the room list without a line and in a place that goes
 //! by the server's order instead of the time, until something new comes in or the program is
 //! started again. So the rooms are looked at once more, a moment after that answer.
+//!
+//! And what the room list's line is made of is read here ([`message`]): who wrote the latest
+//! message and what it says, by the edit of it that counts.
 
 use std::time::Duration;
 
+use matrix_sdk::deserialized_responses::TimelineEvent;
+use matrix_sdk::latest_events::LatestEventValue;
+use matrix_sdk::ruma::OwnedUserId;
+use matrix_sdk::ruma::events::relation::RelationType;
 use matrix_sdk::ruma::events::room::message::Relation;
 use matrix_sdk::ruma::events::{AnyMessageLikeEventContent, AnySyncTimelineEvent};
-use matrix_sdk::{Client, Room};
+use matrix_sdk::{Client, EncryptionState, Room};
+use matrix_sdk_ui::timeline::{self, Profile, RoomExt, TimelineDetails, TimelineItemContent};
 
+use super::search;
 use crate::rt;
 
 /// How long after the first answer. The SDK has long worked out by then what it heard of.
@@ -71,6 +80,95 @@ async fn has_a_message(room: &Room) -> bool {
                 if !matches!(message.relates_to, Some(Relation::Replacement(_)))
         )
     })
+}
+
+/// The latest message of a room.
+pub(super) struct Latest {
+    pub own: bool,
+    pub sender: OwnedUserId,
+    pub profile: TimelineDetails<Profile>,
+    pub content: TimelineItemContent,
+}
+
+/// The latest message of `room`, if it has one. All of it comes from one event, which is
+/// read once: the next one can come at any time.
+pub(super) async fn message(room: &Room) -> Option<Latest> {
+    // (The room's own function: the timeline's of the same name reads it for itself.)
+    let mut latest = matrix_sdk::BaseRoom::latest_event(room);
+    if matches!(
+        latest,
+        LatestEventValue::LocalIsSending(_)
+            | LatestEventValue::LocalHasBeenSent { .. }
+            | LatestEventValue::LocalCannotBeSent(_)
+    ) {
+        // One of ours on its way, which only the SDK can read, and it looks for itself.
+        if let timeline::LatestEventValue::Local {
+            sender,
+            profile,
+            content,
+            ..
+        } = RoomExt::latest_event(room).await
+        {
+            return Some(Latest {
+                own: true,
+                sender,
+                profile,
+                content,
+            });
+        }
+        // It has arrived meanwhile.
+        latest = matrix_sdk::BaseRoom::latest_event(room);
+    }
+    let LatestEventValue::Remote(latest) = latest else {
+        return None;
+    };
+    let event = as_it_counts(room, latest).await?;
+    let sender = event.sender()?;
+    Some(Latest {
+        own: room.own_user_id() == sender,
+        profile: TimelineDetails::from_initial_value(Profile::load(room, &sender).await),
+        content: TimelineItemContent::from_event(room, event).await?,
+        sender,
+    })
+}
+
+/// The event that says what the message of `latest` says now. `latest` is what the SDK has
+/// for the latest event of `room`: a message, or an edit of one.
+///
+/// For an edit the rule for edits is asked here, as everywhere else (see
+/// `source::valid_edit`) and with the encryption of the edit itself: it is the newest edit
+/// that counts, else the message as it was sent. (Needed as of matrix-sdk 0.21.0:
+/// `latest_events/latest_event/builder.rs`.)
+///
+/// The rule needs the message. One that cannot be decrypted is known to have been encrypted:
+/// an edit by the same sender that was as well counts, no other. If the message is not to be
+/// found, an edit counts that was encrypted, or that is in a room known not to be; `None`
+/// otherwise.
+async fn as_it_counts(room: &Room, latest: TimelineEvent) -> Option<TimelineEvent> {
+    let Some(of) = search::replacement_target(&latest) else {
+        return Some(latest);
+    };
+    let found = match super::cache::room(room).await {
+        Some((cache, _handles)) => cache
+            .find_event_with_relations(&of, Some(vec![RelationType::Replacement]))
+            .await
+            .ok()
+            .flatten(),
+        None => None,
+    };
+    let encrypted = latest.encryption_info().is_some();
+    let Some((message, mut edits)) = found else {
+        let counts = encrypted || matches!(room.encryption_state(), EncryptionState::NotEncrypted);
+        return counts.then_some(latest);
+    };
+    if message.kind.is_utd() {
+        let counts = encrypted && latest.sender() == message.sender();
+        return Some(if counts { latest } else { message });
+    }
+    // (The cache need not have it any more.)
+    edits.push(latest);
+    let counts = search::latest_edit(&message, &edits).cloned();
+    Some(counts.unwrap_or(message))
 }
 
 #[cfg(test)]

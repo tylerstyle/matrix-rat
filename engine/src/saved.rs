@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::lineedit::LineEdit;
 use crate::rowguard::RowGuard;
+use crate::scroll::keep_in_sight;
 use crate::storage::{Aside, Key, Storage};
 use crate::time::Zone;
 
@@ -1026,14 +1027,14 @@ impl SavedPopup {
     /// which `visible` fit.
     pub fn clamp(&mut self, len: usize, visible: usize) {
         self.selected = self.selected.min(len.saturating_sub(1));
-        if std::mem::take(&mut self.reveal) {
-            if self.selected < self.scroll {
-                self.scroll = self.selected;
-            } else if self.selected >= self.scroll + visible {
-                self.scroll = self.selected + 1 - visible;
-            }
-        }
-        self.scroll = self.scroll.min(len.saturating_sub(visible));
+        keep_in_sight(
+            &mut self.scroll,
+            &mut self.page,
+            &mut self.reveal,
+            self.selected,
+            visible,
+            len,
+        );
     }
 }
 

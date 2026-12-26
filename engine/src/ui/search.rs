@@ -27,6 +27,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, bar: &mut SearchBar) {
     app.hits.add(rect, HitId::Overlay);
     register_popup_escape(app, rect, &footer_text, esc_span);
     let theme = &app.theme;
+    super::menu::clear_left_wide_glyph(frame, area, rect);
     frame.render_widget(Clear, rect);
     let block = Block::bordered()
         .border_type(BorderType::Rounded)

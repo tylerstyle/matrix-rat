@@ -1614,23 +1614,25 @@ pub(super) mod fake {
 
     /// A client signed in as `ME`, synced once.
     pub async fn client(server: &Server) -> Client {
-        client_with(server, RequestConfig::new()).await
+        signed_in(server, Client::builder()).await
     }
 
     /// [`client`], whose requests end only with an answer, as the browser's do.
     pub async fn waiting_client(server: &Server) -> Client {
-        client_with(server, RequestConfig::new().timeout(None::<Duration>)).await
+        let requests = RequestConfig::new().timeout(None::<Duration>);
+        signed_in(server, Client::builder().request_config(requests)).await
     }
 
-    async fn client_with(server: &Server, requests: RequestConfig) -> Client {
+    /// [`client`] with what it keeps in databases in the folder `stores`, which it has to
+    /// wait for, and not in memory.
+    pub async fn client_with_databases(server: &Server, stores: &std::path::Path) -> Client {
+        signed_in(server, Client::builder().sqlite_store(stores, None)).await
+    }
+
+    async fn signed_in(server: &Server, builder: matrix_sdk::ClientBuilder) -> Client {
         use matrix_sdk::authentication::SessionTokens;
         use matrix_sdk::authentication::matrix::MatrixSession;
-        let client = Client::builder()
-            .homeserver_url(&server.url)
-            .request_config(requests)
-            .build()
-            .await
-            .unwrap();
+        let client = builder.homeserver_url(&server.url).build().await.unwrap();
         let session = matrix_sdk::AuthSession::Matrix(MatrixSession {
             meta: matrix_sdk::SessionMeta {
                 user_id: ME.try_into().unwrap(),
