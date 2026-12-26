@@ -2088,7 +2088,8 @@ fn every_modal_chord_is_reported_by_app_binds() {
     };
 
     // Every modal with Ctrl/Alt/F-key chords of its own (in step with App::binds and
-    // each handler's `Keep App::binds in step` note).
+    // each handler's `Keep App::binds in step` note). Those that move in its list are asked
+    // for in one place for all of them (`App::list_move`, tested in `app::lists`).
     let cases: &[(&str, &[KeyEvent])] = &[
         ("settings browse", &[plain(KeyCode::F(2))]),
         ("keybinds browse", &[plain(KeyCode::F(2))]),
@@ -2097,12 +2098,7 @@ fn every_modal_chord_is_reported_by_app_binds() {
             &[plain(KeyCode::F(4)), alt('i'), alt('b'), alt('r')],
         ),
         ("find in room", &[ctrl('f')]),
-        ("palette", &[ctrl('p'), ctrl('n'), alt('p')]),
-        ("global search", &[ctrl('n'), alt('p')]),
-        ("threads", &[ctrl('p'), ctrl('n')]),
-        ("keywords", &[ctrl('p'), ctrl('n')]),
-        ("stickers", &[ctrl('p'), ctrl('n')]),
-        ("ignored users", &[alt('p'), ctrl('n')]),
+        ("palette", &[ctrl('p')]),
         ("poll form", &[ctrl_del, alt_bs]),
         ("context menu", &[plain(KeyCode::Menu)]),
         ("emoji picker", &[alt_left, alt_right]),
@@ -2141,12 +2137,9 @@ fn every_modal_chord_is_reported_by_app_binds() {
     assert!(!poll.binds(alt_bs));
     assert!(poll.binds(ctrl_del));
 
-    // Emoji picker (`app.rs`, not `emotes.rs::on_stickers_key`) has no Ctrl-P/Ctrl-N
-    // handler, while line-edit chords like Ctrl-U edit its search query on Terminal
+    // Line-edit chords like Ctrl-U edit the emoji picker's search query on Terminal
     // (on Browser, `#emoji-overlay` owns search editing natively and detaches `#field`).
     let emoji = open("emoji picker", Platform::Terminal);
-    assert!(!emoji.binds(ctrl('p')));
-    assert!(!emoji.binds(ctrl('n')));
     assert!(emoji.binds(ctrl('u')));
     let web_emoji = open("emoji picker", Platform::Browser);
     assert!(web_emoji.text_focus().is_none());

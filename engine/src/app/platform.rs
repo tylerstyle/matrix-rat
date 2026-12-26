@@ -2137,7 +2137,8 @@ fn browser_binds_matches_available_actions_and_active_context() {
 
     web.perform(Action::OpenSettings);
     assert!(web.binds(plain(KeyCode::F(2))));
-    assert!(!web.binds(ctrl('p')));
+    // Up in its list.
+    assert!(web.binds(ctrl('p')));
     assert!(!web.binds(ctrl('g')));
     assert!(!web.binds(plain(KeyCode::F(5))));
     web.on_event(InputEvent::Key(plain(KeyCode::Esc)));

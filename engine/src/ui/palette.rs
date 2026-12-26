@@ -8,7 +8,6 @@ use super::hit::{HitId, InputTarget};
 use super::modal::{centered, popup, row};
 use crate::app::App;
 use crate::palette::{Category, Palette, Pick};
-use crate::scroll::keep_in_sight;
 use crate::text::{truncate, width};
 use crate::theme::Role;
 
@@ -120,15 +119,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, palette: &mut Palette)
         return;
     }
     let total = palette.filtered.len();
-    palette.selected = palette.selected.min(total.saturating_sub(1));
-    keep_in_sight(
-        &mut palette.scroll,
-        &mut palette.rows,
-        &mut palette.reveal,
-        palette.selected,
-        list_height,
-        total,
-    );
+    palette.place.show(list_height, 1, total);
 
     if palette.filtered.is_empty() {
         let nothing = palette
@@ -149,12 +140,12 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, palette: &mut Palette)
         .filtered
         .iter()
         .enumerate()
-        .skip(palette.scroll)
+        .skip(palette.place.scroll)
         .take(list_height)
     {
-        let rect = row(inner, list_y + (vis - palette.scroll) as u16);
+        let rect = row(inner, list_y + (vis - palette.place.scroll) as u16);
         let entry = &palette.entries[entry_idx];
-        let selected = vis == palette.selected;
+        let selected = vis == palette.place.selected;
 
         let marker = if selected { "› " } else { "  " };
         let marker_role = if entry.enabled {

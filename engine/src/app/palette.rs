@@ -295,18 +295,11 @@ impl App {
         let Some(Modal::Palette(palette)) = &mut self.modal else {
             return;
         };
-        let page = palette.rows.max(1) as isize;
         match (code, mods) {
             // Keep App::binds in step with any Ctrl/Alt/F-key chord handled here.
             (KeyCode::Char('p'), m) if m == KeyModifiers::CONTROL => self.close_palette(),
-            (KeyCode::Up, _) => palette.step(-1),
-            (KeyCode::Down, _) => palette.step(1),
-            (KeyCode::Char('p'), m) if m == KeyModifiers::ALT => palette.step(-1),
-            (KeyCode::Char('n'), m) if m == KeyModifiers::CONTROL => palette.step(1),
-            (KeyCode::PageUp, _) => palette.step(-page),
-            (KeyCode::PageDown, _) => palette.step(page),
             (KeyCode::Enter, _) => {
-                let selected = palette.selected;
+                let selected = palette.place.selected;
                 self.run_palette_at(selected);
             }
             _ => {
@@ -1055,7 +1048,7 @@ mod tests {
         app.on_event(ctrl_p());
         type_text(&mut app, "save file");
         let enabled = match &app.modal {
-            Some(Modal::Palette(p)) => p.entry_at(p.selected).is_some_and(|e| e.enabled),
+            Some(Modal::Palette(p)) => p.entry_at(p.place.selected).is_some_and(|e| e.enabled),
             _ => unreachable!(),
         };
         assert!(enabled);
@@ -1263,7 +1256,7 @@ mod tests {
         }));
         redraw(&mut app, &mut terminal);
         let scroll = match &app.modal {
-            Some(Modal::Palette(p)) => p.scroll,
+            Some(Modal::Palette(p)) => p.place.scroll,
             _ => unreachable!(),
         };
         assert!(scroll > 0);

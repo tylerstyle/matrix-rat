@@ -85,14 +85,9 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Key
         status_y.saturating_sub(list_top),
     );
     let rows = list.height as usize;
-    scroll::keep_in_sight(
-        &mut state.scroll,
-        &mut state.page,
-        &mut state.reveal,
-        state.selected,
-        rows,
-        state.list.as_ref().map_or(0, Vec::len),
-    );
+    state
+        .place
+        .show(rows, 1, state.list.as_ref().map_or(0, Vec::len));
     let confirm_block: Option<(Vec<String>, Range<u16>)> =
         state.confirm.as_ref().and_then(|keyword| {
             let prompt = confirm_prompt(keyword, app.key_bar);
@@ -101,7 +96,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Key
                 wrap_at_spaces(confirm_keys(&sanitize_line(&prompt)), inner.width as usize).len();
             let pressed = state.list.as_ref().and_then(|keywords| {
                 let idx = keywords.iter().position(|k| k == keyword)?;
-                let offset = idx.checked_sub(state.scroll)?;
+                let offset = idx.checked_sub(state.place.scroll)?;
                 (offset < rows).then_some(list_top + offset as u16)
             });
             // Keep the Add input row (FocusShown) and the confirmed keyword row
@@ -195,13 +190,18 @@ fn draw_list(
         return;
     }
     let mark_width = width(REMOVE) as u16;
-    for (offset, keyword) in keywords.iter().skip(state.scroll).take(rows).enumerate() {
+    for (offset, keyword) in keywords
+        .iter()
+        .skip(state.place.scroll)
+        .take(rows)
+        .enumerate()
+    {
         if covered.is_some_and(|r| r.contains(&(list_top + offset as u16))) {
             continue;
         }
-        let index = state.scroll + offset;
+        let index = state.place.scroll + offset;
         let at = Rect::new(area.x, area.y + offset as u16, area.width, 1);
-        let selected = index == state.selected;
+        let selected = index == state.place.selected;
         let shows_mark = selected && at.width > mark_width + 6;
         let room = (at.width as usize).saturating_sub(
             2 + if shows_mark {
@@ -303,7 +303,7 @@ mod tests {
                 "delta".to_owned(),
             ];
             let mut popup = KeywordsPopup::new(Some((list, 4)));
-            popup.selected = 2;
+            popup.place.selected = 2;
             app.modal = Some(Modal::Keywords(popup));
             let _ = render_keywords(&mut app, w, h);
             let before = app.hits.rect_of(HitId::KeywordRemove(2));

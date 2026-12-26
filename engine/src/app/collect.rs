@@ -231,9 +231,8 @@ pub struct CatchUpPopup {
     /// what is unread.
     pub last: Option<usize>,
     pub stage: CatchUpStage,
-    /// Lines the summary is scrolled down by, and how many fit (set when drawn).
-    pub scroll: usize,
-    pub page: usize,
+    /// The summary's.
+    pub lines: crate::scroll::Text,
 }
 
 /// The popup of either feature.
@@ -631,8 +630,7 @@ impl App {
             program: command.name(),
             last,
             stage: CatchUpStage::Collecting { request, loaded: 0 },
-            scroll: 0,
-            page: 1,
+            lines: crate::scroll::Text::default(),
         })));
     }
 
@@ -861,12 +859,6 @@ impl App {
         };
         match popup {
             Popup::Archive(popup) => match (&popup.stage, code) {
-                (ArchiveStage::Asking, KeyCode::Up | KeyCode::BackTab) => {
-                    popup.selected = popup.selected.saturating_sub(1);
-                }
-                (ArchiveStage::Asking, KeyCode::Down | KeyCode::Tab) => {
-                    popup.selected = (popup.selected + 1).min(popup.spans().len() - 1);
-                }
                 (ArchiveStage::Asking, KeyCode::Enter) => self.start_archive(),
                 (ArchiveStage::Done { .. } | ArchiveStage::Failed(_), KeyCode::Enter) => {
                     self.close_collect();
@@ -874,7 +866,9 @@ impl App {
                 _ => {}
             },
             Popup::CatchUp(popup) => {
-                let page = popup.page.saturating_sub(1).max(1) as isize;
+                if popup.lines.key(code, mods) {
+                    return;
+                }
                 #[expect(
                     clippy::wildcard_enum_match_arm,
                     reason = "input events stand in for the terminal's (crate::input)"
@@ -892,25 +886,10 @@ impl App {
                             | CatchUpStage::Failed(_) => self.close_collect(),
                         }
                     }
-                    KeyCode::Up => self.scroll_collect(-1),
-                    KeyCode::Char('k') if plain => self.scroll_collect(-1),
-                    KeyCode::Down => self.scroll_collect(1),
-                    KeyCode::Char('j') if plain => self.scroll_collect(1),
-                    KeyCode::PageUp => self.scroll_collect(-page),
-                    KeyCode::PageDown | KeyCode::Char(' ') => self.scroll_collect(page),
-                    KeyCode::Home => popup.scroll = 0,
-                    // Brought back to the last page when drawn.
-                    KeyCode::End => popup.scroll = usize::MAX,
                     KeyCode::Char('c') if plain => self.copy_summary(),
                     _ => {}
                 }
             }
-        }
-    }
-
-    pub(super) fn scroll_collect(&mut self, lines: isize) {
-        if let Some(Modal::Collect(Popup::CatchUp(popup))) = &mut self.modal {
-            popup.scroll = popup.scroll.saturating_add_signed(lines);
         }
     }
 

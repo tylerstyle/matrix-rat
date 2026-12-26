@@ -8,7 +8,6 @@ use super::hit::{HitId, InputTarget};
 use super::modal::{centered, field, popup, row};
 use crate::app::App;
 use crate::modal::StickerPicker;
-use crate::scroll::keep_in_sight;
 use crate::text::{truncate, width};
 use crate::theme::Role;
 
@@ -108,14 +107,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, picker: &mut St
 
     let list_y = 2u16;
     let rows = inner.height.saturating_sub(list_y) as usize;
-    keep_in_sight(
-        &mut picker.scroll,
-        &mut picker.page,
-        &mut picker.reveal,
-        picker.selected,
-        rows,
-        picker.filtered.len(),
-    );
+    picker.place.show(rows, 1, picker.filtered.len());
     if rows > 0 {
         if picker.filtered.is_empty() && !picker.all.is_empty() {
             frame.render_widget(
@@ -126,8 +118,8 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, picker: &mut St
                 row(inner, list_y),
             );
         }
-        for offset in 0..rows.min(picker.filtered.len().saturating_sub(picker.scroll)) {
-            let index = picker.scroll + offset;
+        for offset in 0..rows.min(picker.filtered.len().saturating_sub(picker.place.scroll)) {
+            let index = picker.place.scroll + offset;
             let Some(sticker) = picker.sticker_at(index) else {
                 break;
             };
@@ -135,7 +127,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, picker: &mut St
             if rect.width == 0 {
                 continue;
             }
-            let selected = index == picker.selected;
+            let selected = index == picker.place.selected;
             let style = if selected {
                 theme.style(Role::TitleFocused)
             } else {

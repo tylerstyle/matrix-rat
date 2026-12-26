@@ -76,13 +76,7 @@ impl super::App {
         let Some(Modal::IgnoredUsers(popup)) = &mut self.modal else {
             return;
         };
-        let page = popup.page.max(1) as isize;
         match (code, mods) {
-            // Keep App::binds in step with any Ctrl/Alt/F-key chord handled here.
-            (KeyCode::Up, _) | (KeyCode::Char('p'), KeyModifiers::ALT) => popup.step(-1),
-            (KeyCode::Down, _) | (KeyCode::Char('n'), KeyModifiers::CONTROL) => popup.step(1),
-            (KeyCode::PageUp, _) => popup.step_page(-page),
-            (KeyCode::PageDown, _) => popup.step_page(page),
             (KeyCode::Enter, _) => self.unignore_selected(),
             (KeyCode::Delete, m) if m.is_empty() => self.unignore_selected(),
             _ => {
@@ -94,7 +88,7 @@ impl super::App {
                 };
                 if popup.filter.handle_key(code, mods, keys).changed() {
                     popup.refilter();
-                    popup.scroll = 0;
+                    popup.place.scroll = 0;
                 }
             }
         }
@@ -105,7 +99,7 @@ impl super::App {
             && popup.filter.paste(first_line).changed()
         {
             popup.refilter();
-            popup.scroll = 0;
+            popup.place.scroll = 0;
         }
     }
 
@@ -141,12 +135,6 @@ impl super::App {
         };
         if let Some(user_id) = user_id {
             self.send_ignore_user(user_id, false);
-        }
-    }
-
-    pub(super) fn scroll_ignored_users(&mut self, lines: isize) {
-        if let Some(Modal::IgnoredUsers(popup)) = &mut self.modal {
-            popup.scroll_by(lines);
         }
     }
 

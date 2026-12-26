@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 use crate::action::{Action, Dir, Pane};
 use crate::config::{Config, KeyOverrideEdit, RawKeyConfig, RawKeyValue};
 use crate::input::{KeyCode, KeyEvent, KeyModifiers};
+use crate::lists::Move;
 use crate::platform::Platform;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -2011,6 +2012,8 @@ pub struct EditorRow {
 pub struct Editor {
     pub selected: usize,
     pub scroll: usize,
+    /// Lines of the list on the screen, as of the last draw; its headings are among them.
+    pub page: usize,
     pub follow_selection: bool,
     pub stage: EditorStage,
     /// `(message, is_error)` feedback shown inside the modal.
@@ -2054,6 +2057,7 @@ impl Editor {
         let mut editor = Self {
             selected: 0,
             scroll: 0,
+            page: 0,
             follow_selection: true,
             stage: EditorStage::Browse,
             feedback: None,
@@ -2124,13 +2128,10 @@ impl Editor {
         self.rows.get(self.selected).copied()
     }
 
-    pub fn step(&mut self, delta: isize) {
-        if self.rows.is_empty() {
-            self.selected = 0;
-            return;
-        }
-        let max = self.rows.len() as isize - 1;
-        self.selected = (self.selected as isize + delta).clamp(0, max) as usize;
+    /// A key moves through the rows.
+    pub fn go(&mut self, to: Move) {
+        let page = self.page.saturating_sub(1);
+        self.selected = to.row_from(self.selected, page, self.rows.len());
         self.follow_selection = true;
         self.feedback = None;
     }

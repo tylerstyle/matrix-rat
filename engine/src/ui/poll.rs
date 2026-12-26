@@ -333,7 +333,11 @@ pub(super) fn draw_vote(
     popup_state: &mut PollVotePopup,
 ) {
     let w = area.width.saturating_sub(4).clamp(32, 64);
-    let est_inner_w = w.saturating_sub(4).max(12) as usize;
+    // A window below 34 columns has no room for all of that.
+    let est_inner_w = w
+        .min(area.width.saturating_sub(2))
+        .saturating_sub(4)
+        .max(12) as usize;
     let q_lines = wrap(&popup_state.question, est_inner_w).len().clamp(1, 2);
     let mark_w = if popup_state.is_multi() { 4 } else { 2 };
     let est_answer_rows: usize = popup_state
@@ -639,6 +643,44 @@ mod tests {
                 format!("{}", terminal.backend()).contains("Cannot vote"),
                 "{w}x{h}: the error is nowhere on screen"
             );
+        }
+    }
+
+    #[test]
+    fn a_vote_shows_every_answer_in_a_narrow_window_too() {
+        for w in 24u16..=40 {
+            // What an answer has beside its mark, as the window is drawn: one letter more than
+            // that takes a second line.
+            let room = usize::from((w - 2).min((w - 4).clamp(32, 64)) - 4 - 2);
+            let text = format!("{} {}", "a".repeat(room / 2), "b".repeat(room - room / 2));
+            let answers = ["a", "b", "c"].map(|id| PollAnswer {
+                id: id.into(),
+                text: text.clone(),
+                votes: 0,
+                own: false,
+            });
+            let mut app = App::demo();
+            app.modal = Some(Modal::PollVote(PollVotePopup {
+                room_id: "!room:example.org".into(),
+                poll_event_id: "$poll:example.org".into(),
+                question: "Lunch?".into(),
+                answers: answers.into(),
+                max_selections: 1,
+                disclosed: false,
+                selected_ids: Vec::new(),
+                total_voters: 0,
+                ended: false,
+                cursor: 0,
+                scroll: 0,
+                error: None,
+            }));
+            let mut terminal = Terminal::new(TestBackend::new(w, 23)).unwrap();
+            terminal
+                .draw(|frame| crate::ui::draw(frame, &mut app))
+                .unwrap();
+            let shown = format!("{}", terminal.backend());
+            let last = "b".repeat(room - room / 2);
+            assert_eq!(shown.matches(&last).count(), 3, "{w} columns:\n{shown}");
         }
     }
 
