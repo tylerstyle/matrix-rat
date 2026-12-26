@@ -9,7 +9,7 @@ use super::hit::{HitId, InputTarget};
 use super::image::{Avatar, avatar_tile, draw_avatar};
 use super::modal::{button, centered, field, popup, row};
 use super::roominfo::{
-    BAN_PROMPT_ROWS, Words, ask, draw_ban_prompt, draw_role_chooser, draw_words, fit, more_after,
+    BAN_PROMPT_ROWS, Words, ask, draw_ban_prompt, draw_role_chooser, draw_words, more_after,
     role_chooser_rows,
 };
 use crate::app::App;
@@ -707,5 +707,4 @@ pub fn draw_own_profile(frame: &mut Frame, app: &mut App, area: Rect, form: &mut
     if let Some(at) = cursor {
         frame.set_cursor_position(at);
     }
-    let _ = fit("", 0);
 }
