@@ -11934,9 +11934,12 @@ mod tests {
             profile: "sendpaused".into(),
         };
         paths.create_dirs().unwrap();
-        static PAUSES: [Duration; 2] = [Duration::from_millis(300), Duration::from_millis(300)];
+        // Long enough that the sync is paused well before it is over.
+        const PAUSES: [Duration; 1] = [Duration::from_secs(1)];
         let options = WorkerOptions {
             send_retry_pauses: &PAUSES,
+            // A paused sync brings no room list: a restart would wait that long for it.
+            list_patience: Duration::ZERO,
             ..WorkerOptions::agent(SecretStoreMode::File)
         };
         let (handle, mut events) = spawn_with(paths.clone(), options);
@@ -12009,8 +12012,8 @@ mod tests {
         handle.send(MatrixCmd::PauseSync);
         server.fail_sends.store(false, Ordering::SeqCst);
         let tried = server.messages.load(Ordering::SeqCst);
-        // Past the retry's first pause (300 ms).
-        tokio::time::sleep(Duration::from_millis(800)).await;
+        // Past the retry's first pause (1 s), by as much again.
+        tokio::time::sleep(Duration::from_secs(2)).await;
         assert_eq!(
             server.messages.load(Ordering::SeqCst),
             tried,

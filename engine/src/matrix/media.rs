@@ -3542,10 +3542,11 @@ mod tests {
                             tokio::time::sleep(Duration::from_millis(600)).await;
                         }
                     } else if path.ends_with("/pause") {
-                        // First piece at once, second after 0.2 s, third after 0.9 s.
+                        // The first piece at once, the second after 0.2 s, the third
+                        // after 1.7 s.
                         let extra = "Content-Length: 24576\r\n";
                         let _ = socket.write_all(head("200 OK", extra).as_bytes()).await;
-                        for wait in [0, 200, 700] {
+                        for wait in [0, 200, 1500] {
                             tokio::time::sleep(Duration::from_millis(wait)).await;
                             if socket.write_all(&[b'p'; 8192]).await.is_err() {
                                 return;
@@ -3907,16 +3908,17 @@ mod tests {
     async fn a_download_that_waits_on_a_slow_disk_is_not_given_up_as_idle() {
         let client = serve_on(Arc::default(), Vec::new(), None).await;
         let url = client.homeserver().join("pause").unwrap();
-        // Counted from when the second piece came (0.2 s), the end passes before the
-        // third comes (0.9 s); counted from when the disk took it (0.65 s), it does not.
-        let idle = Duration::from_millis(500);
+        // Counted from when the second piece came (0.2 s), the end passes (1.2 s) before
+        // the third comes (1.7 s); counted from when the disk took it (1.4 s), it does not
+        // (2.4 s). At least half a second lies between any two of these that count.
+        let idle = Duration::from_secs(1);
         let response = open_get(&client, url, false, 1 << 20, idle)
             .await
             .unwrap()
             .unwrap();
         let (pieces, mut received) = tokio::sync::mpsc::channel(1);
         let disk = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(650)).await;
+            tokio::time::sleep(Duration::from_millis(1400)).await;
             let mut written = 0;
             while let Some(piece) = received.recv().await {
                 if let Piece::Bytes(bytes) = piece {

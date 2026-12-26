@@ -3,6 +3,8 @@
 
 use std::path::PathBuf;
 
+use futures::future::join_all;
+
 use super::house::{APP, House, Phone, Trouble};
 use crate::matrix::dehydrated::*;
 use crate::matrix::recovery::tests::answer_and_status;
@@ -201,18 +203,18 @@ async fn whose_identity_it_is_now_is_asked_before_this_device_is_signed() {
 /// The tries are over with the session, however it ends.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_tries_to_sign_this_device_end_with_the_session() {
-    // 20 tries at 150 ms cadence (~3 s window), so retries keep coming well past session
-    // teardown unless the task was aborted with the session.
-    static PAUSES: [Duration; 20] = {
-        let mut p = [Duration::from_millis(150); 20];
-        p[0] = Duration::ZERO;
-        p
+    // Enough of them for all of `SIGN_TIME`: they do not end by themselves meanwhile.
+    static PAUSES: [Duration; 100] = {
+        let mut pauses = [Duration::from_millis(150); 100];
+        pauses[0] = Duration::ZERO;
+        pauses
     };
-    for (name, end) in [
+    let ends_so = [
         ("shutdown", Some(MatrixCmd::Shutdown)),
         ("logout", Some(MatrixCmd::Logout)),
         ("expired", None),
-    ] {
+    ];
+    let runs = ends_so.map(async |(name, end)| {
         let house = House::open().await;
         let app = App::new(name);
         app.is_not_signed(&house).await;
@@ -228,6 +230,7 @@ async fn the_tries_to_sign_this_device_end_with_the_session() {
             }
         };
         rt::timeout(Duration::from_secs(60), first).await.unwrap();
+        let began = Instant::now();
         let left = match end {
             Some(MatrixCmd::Shutdown) => {
                 ends(handle, events).await;
@@ -246,14 +249,23 @@ async fn the_tries_to_sign_this_device_end_with_the_session() {
                 Some((handle, events))
             }
         };
-        let (tried, _) = house.asked_about_keys();
-        // Longer than several retry pauses (150 ms each).
+        // (What was on its way at the end is in by then.)
         rt::sleep(Duration::from_millis(500)).await;
-        assert_eq!(house.asked_about_keys().0, tried, "{name}");
+        // Each try asks for the account's keys first. It gets no further once the session's
+        // store is closed, so the signatures alone would not tell of it.
+        let asked = house.asked_about_keys();
+        // For about ten tries.
+        rt::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(house.asked_about_keys(), asked, "{name}");
+        assert!(
+            began.elapsed() < recovery::SIGN_TIME,
+            "{name}: over by itself"
+        );
         if let Some((handle, events)) = left {
             ends(handle, events).await;
         }
-    }
+    });
+    join_all(runs).await;
 }
 
 /// Signed, or without the key that signs: the server is not asked for anything.

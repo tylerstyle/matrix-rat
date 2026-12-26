@@ -158,7 +158,7 @@ pub(super) const SIGN_PAUSES: [Duration; 4] = [
 ];
 
 /// All of these together, also when the server does not answer.
-const SIGN_TIME: Duration = Duration::from_secs(15);
+pub(super) const SIGN_TIME: Duration = Duration::from_secs(15);
 
 /// Whether this device is signed by the account's identity, as other people see it. Where
 /// it is not, but holds the self-signing key, it is signed now: one try after each of

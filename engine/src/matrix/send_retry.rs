@@ -444,7 +444,7 @@ mod tests {
     /// it itself, in a frozen tab too).
     #[tokio::test(flavor = "multi_thread")]
     async fn a_message_that_failed_on_a_passing_error_is_sent_again_once_the_sync_answers() {
-        static PAUSES: [Duration; 1] = [Duration::from_millis(100)];
+        static PAUSES: [Duration; 1] = [Duration::from_millis(300)];
         let sends = Arc::new(AtomicUsize::new(0));
         // The send queue tries three times (`RequestConfig::short_retry`): all three fail.
         let server = sending(502, 3, sends.clone()).await;
@@ -465,7 +465,7 @@ mod tests {
         .await;
         // The pause is over, but no sync answered since: it waits, asleep.
         let before = turns.load(Ordering::SeqCst);
-        tokio::time::sleep(Duration::from_millis(350)).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(!room.send_queue().is_enabled());
         assert_eq!(sends.load(Ordering::SeqCst), 3);
         let woke = turns.load(Ordering::SeqCst) - before;
@@ -483,7 +483,7 @@ mod tests {
             .expect("the retry runs");
         let stopped = OwnedRoomId::try_from("!r:localhost").unwrap();
         assert_eq!(rooms, vec![stopped]);
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(
             !room.send_queue().is_enabled(),
             "the session loop starts it, not the retry"

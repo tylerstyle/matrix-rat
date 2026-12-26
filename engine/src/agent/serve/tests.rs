@@ -13,8 +13,8 @@ use super::*;
 use crate::agent::client::{ClientError, Conn, Listener, Told};
 use crate::agent::proto::Item;
 use crate::agent::testing::{
-    ANN, BOT, Dir, EVE, Fake, OTHER_ROOM, ROOM, ROOM_NAME, World, doubted, message, own, picture,
-    quick, room,
+    ANN, BOT, Dir, EVE, Fake, OTHER_ROOM, OTHER_ROOM_NAME, ROOM, ROOM_NAME, World, doubted,
+    message, own, picture, quick, room,
 };
 
 /// The refusal a request ended with.
@@ -1153,7 +1153,10 @@ async fn a_reaction_is_told_to_nobody_who_listens() {
 #[tokio::test]
 async fn listen_tells_what_is_new_or_changed_and_nothing_that_was_there_before() {
     let mut fake = Fake::start("listen", quick()).await;
-    fake.tell(MatrixEvent::Rooms(vec![room(ROOM, ROOM_NAME)]));
+    fake.tell(MatrixEvent::Rooms(vec![
+        room(ROOM, ROOM_NAME),
+        room(OTHER_ROOM, OTHER_ROOM_NAME),
+    ]));
     let socket = fake.socket.clone();
     let listening =
         tokio::spawn(async move { Conn::open(&socket).await.unwrap().listen(ROOM_NAME).await });
@@ -1242,9 +1245,23 @@ async fn listen_tells_what_is_new_or_changed_and_nothing_that_was_there_before()
     assert_eq!(next(&mut listener).await.unwrap().event_id, "$older");
     assert_eq!(next(&mut second).await.unwrap().event_id, "$older");
 
-    // When the last listener has gone, the room is no longer watched.
+    // When the last listener has gone, the room is no longer watched. `serve` looks for that
+    // now and then, for all rooms at once: with the only listener of another room gone after
+    // the first one of this, it has looked once that room is let go.
+    let elsewhere = Conn::open(&fake.socket).await.unwrap();
+    let (elsewhere, ()) = tokio::join!(elsewhere.listen(OTHER_ROOM), async {
+        assert!(matches!(fake.asked().await, AgentCmd::Watch { .. }));
+        fake.tell(MatrixEvent::Agent(AgentEvent::Watched {
+            room_id: OTHER_ROOM.to_owned(),
+            messages: Vec::new(),
+        }));
+    });
     drop(listener);
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    drop(elsewhere.expect("listening"));
+    match fake.asked().await {
+        AgentCmd::Unwatch { room_id } => assert_eq!(room_id, OTHER_ROOM),
+        other => panic!("not an unwatch: {other:?}"),
+    }
     assert!(fake.asked_nothing(), "one listener is still there");
     drop(second);
     match fake.asked().await {
@@ -1549,8 +1566,8 @@ async fn a_line_that_is_too_long_is_refused_and_the_connection_closed() {
 #[tokio::test]
 async fn a_line_that_is_not_finished_and_a_silent_connection_are_closed() {
     let limits = Limits {
-        line: Duration::from_millis(80),
-        idle: Duration::from_millis(250),
+        line: Duration::from_millis(500),
+        idle: Duration::from_millis(600),
         ..quick()
     };
     let mut fake = Fake::ready("half", limits).await;
@@ -1565,7 +1582,7 @@ async fn a_line_that_is_not_finished_and_a_silent_connection_are_closed() {
     let mut raw = Raw::open(&fake.socket).await;
     let began = std::time::Instant::now();
     assert_eq!(raw.hear().await, Read::Eof);
-    assert!(began.elapsed() >= Duration::from_millis(200));
+    assert!(began.elapsed() >= Duration::from_millis(500));
     // A stream is not closed for being silent, but ends when the listener speaks.
     let mut raw = Raw::open(&fake.socket).await;
     raw.say(&Request::Listen { room: ROOM.into() }.line()).await;
@@ -1575,7 +1592,7 @@ async fn a_line_that_is_not_finished_and_a_silent_connection_are_closed() {
         proto::parse_header(&raw.line().await),
         Some(Ok(_))
     ));
-    tokio::time::sleep(Duration::from_millis(380)).await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
     fake.watched(vec![message("$1", ANN, "still listening")]);
     assert!(matches!(
         proto::parse_item(&raw.line().await),
