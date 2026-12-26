@@ -46,7 +46,7 @@ use crate::matrix::crypto_handle::tests::{
     up_to_the_emoji_with,
 };
 use crate::matrix::identity::{
-    Identities, IdentityCmd, IdentityEvent, OWN_REPLACED, Watch as IdentityWatch, kept,
+    Identities, IdentityCmd, IdentityEvent, OWN_REPLACED, Watch as IdentityWatch, kept, seen,
 };
 use crate::matrix::invite::tests::encryption;
 use crate::matrix::people::{self, UserVerifyStatus};
@@ -784,6 +784,16 @@ impl Pair {
         let keys = self.client.encryption();
         let them = keys.request_user_identity(room_with().1).await;
         them.unwrap().expect("their identity")
+    }
+
+    /// Until the identity the other person has here is the one a change is measured by.
+    async fn until_kept(&mut self) {
+        let began = std::time::Instant::now();
+        while !kept(&self.client, room_with().1).await {
+            assert!(began.elapsed() < Duration::from_secs(20), "not looked at");
+            self.round().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     /// Until the last word of `warnings` is that nobody (`None`), or only the other person,
@@ -2884,6 +2894,7 @@ async fn verified_with_another_identity(
             pair.warned(&mut warnings, None).await;
         }
     }
+    pair.until_kept().await;
     (pair, people, warnings, first)
 }
 
@@ -2910,6 +2921,31 @@ async fn a_person_back_at_an_identity_from_before_the_verification_has_changed_i
         people.stop();
         pair.verifier.abandon().await;
     }
+}
+
+/// Their identity is written as it was read, by the SDK, to be kept. If another one came from the
+/// server in between, that one is gone from the store then, and comes back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_that_is_written_over_while_an_identity_is_kept_comes_back() {
+    let (mut pair, mut people, mut warnings, _) =
+        verified_with_another_identity(Looked::RoomLater).await;
+    let user = room_with().1;
+    let read = seen(&pair.client, user).await.unwrap();
+    pair.home.lock().unwrap().them = them().await.published();
+    assert!(!pair.they_are_looked_up().await.is_verified());
+    pair.warned(&mut warnings, Some(Warning::VerifiedChanged))
+        .await;
+    read.pin_current_master_key().await.unwrap();
+
+    let began = std::time::Instant::now();
+    while lookup_verify_status(&pair.client, user).await != UserVerifyStatus::Violation {
+        assert!(began.elapsed() < Duration::from_secs(20), "it is lost");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    pair.warned(&mut warnings, Some(Warning::VerifiedChanged))
+        .await;
+    people.stop();
+    pair.verifier.abandon().await;
 }
 
 /// And nothing is said of a change of theirs when only our own identity is replaced.
@@ -3908,11 +3944,7 @@ async fn changes_while_our_own_identity_is_another(open: bool) {
         people.handle(watch());
     }
     pair.warned(&mut warnings, None).await;
-    let began = std::time::Instant::now();
-    while !kept(&pair.client, room_with().1).await {
-        assert!(began.elapsed() < Duration::from_secs(20), "not looked at");
-        pair.round().await;
-    }
+    pair.until_kept().await;
 
     pair.home.lock().unwrap().identity = another;
     pair.until_own(false).await;
