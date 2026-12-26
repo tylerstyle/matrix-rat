@@ -363,9 +363,12 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     app.hits.add(popup, HitId::Overlay);
 
     let visible = (height - 2 - hint_rows) as usize;
-    let max_scroll = rows.saturating_sub(visible);
-    app.help_scroll = app.help_scroll.min(max_scroll);
-    let footer = if max_scroll > 0 {
+    let title = match app.keymap.preset() {
+        Preset::Default => "Keys".to_owned(),
+        preset => format!("Keys ({})", preset.name()),
+    };
+    let title = format!(" {} ", app.help_lines.drawn(visible, rows, &title));
+    let footer = if rows > visible {
         "↑↓ scroll · Esc to close"
     } else {
         "Esc to close"
@@ -377,10 +380,6 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     super::dim_backdrop(frame, app, area, Some(popup));
     super::menu::clear_left_wide_glyph(frame, area, popup);
     frame.render_widget(Clear, popup);
-    let title = match app.keymap.preset() {
-        Preset::Default => " Keys ".to_owned(),
-        preset => format!(" Keys ({}) ", preset.name()),
-    };
     let mut block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(theme.style(Role::OverlayBorder))
@@ -406,7 +405,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     );
     let [keys, hint] =
         Layout::vertical([Constraint::Fill(1), Constraint::Length(hint_rows)]).areas(inner);
-    let scroll = (app.help_scroll as u16, 0);
+    let scroll = (app.help_lines.scroll as u16, 0);
     let count = columns.len() as u16;
     for (n, lines) in columns.into_iter().enumerate() {
         let column = keys.width / count.max(1);

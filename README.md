@@ -283,7 +283,9 @@ says that nothing was kept. Where a device could not be logged out, matrix-rat s
 sessions on the other device. An earlier login in the same profile stays as it is until
 the new one is complete.
 
-`F1` shows every key, `F2` opens the settings, `Ctrl-P` finds any command by name.
+`F1` shows every key, `F2` opens the settings, `Ctrl-P` finds any command by name. Where the keys do
+not all fit, `↑` `↓`, `PgUp` `PgDn` (or `Space`), `Home` `End` and the wheel move the list, and its title
+says which lines are in sight.
 
 ## Everyday keys
 

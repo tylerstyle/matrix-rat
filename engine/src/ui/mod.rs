@@ -2453,7 +2453,44 @@ mod tests {
             app.on_event(key(KeyCode::Esc));
             assert!(!app.help_open);
             app.perform(Action::ToggleHelp);
-            assert_eq!(app.help_scroll, 0);
+            assert_eq!(app.help_lines.scroll, 0);
+        }
+    }
+
+    #[test]
+    fn the_help_pages_by_what_is_in_sight_and_its_title_says_where_it_is() {
+        for (w, h) in [(100, 24), (80, 24), (40, 30)] {
+            let mut app = App::demo();
+            app.perform(Action::ToggleHelp);
+            // The first and the last line in sight, and how many there are.
+            let mut lines = |code: Option<KeyCode>| -> (usize, usize, usize) {
+                if let Some(code) = code {
+                    app.on_event(key(code));
+                }
+                let text = render(&mut app, w, h);
+                let (_, title) = text.split_once(" Keys · ").expect("the title says where");
+                let (first, rest) = title.split_once('–').unwrap();
+                let (last, rest) = rest.split_once(" of ").unwrap();
+                let total = rest.split_once(' ').unwrap().0;
+                let number = |text: &str| text.parse().unwrap();
+                (number(first), number(last), number(total))
+            };
+            let (first, page, total) = lines(None);
+            assert_eq!(first, 1, "{w}x{h}");
+            assert!(page > 11 && total > page + 11, "{w}x{h}: {page} of {total}");
+            // The last line of a page is the first of the next.
+            let next = (page.min(total - page + 1), (2 * page - 1).min(total), total);
+            assert_eq!(lines(Some(KeyCode::PageDown)), next, "{w}x{h}");
+            assert_eq!(lines(Some(KeyCode::Down)).2, total, "{w}x{h}");
+            lines(Some(KeyCode::Up));
+            let end = (total - page + 1, total, total);
+            assert_eq!(lines(Some(KeyCode::End)), end, "{w}x{h}");
+            // Back by a page, not to the top.
+            let before = (total - page + 1).saturating_sub(page - 1).max(1);
+            let back = (before, before + page - 1, total);
+            assert_eq!(lines(Some(KeyCode::PageUp)), back, "{w}x{h}");
+            assert_eq!(lines(Some(KeyCode::End)), end, "{w}x{h}");
+            assert_eq!(lines(Some(KeyCode::Home)), (1, page, total), "{w}x{h}");
         }
     }
 
@@ -6213,7 +6250,7 @@ mod tests {
             app.help_open = true;
             let mut all_visible_lines = Vec::new();
             for scroll in (0..=40).step_by(8) {
-                app.help_scroll = scroll;
+                app.help_lines.scroll = scroll;
                 let v = render(&mut app, width, 36);
                 all_visible_lines.extend(extract_popup_body(&v));
             }

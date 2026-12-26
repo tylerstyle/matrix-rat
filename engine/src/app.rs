@@ -825,8 +825,8 @@ pub struct App {
     pub(crate) compose_mode: ComposeMode,
     pub(crate) composer_view: ComposerView,
     pub(crate) help_open: bool,
-    /// Lines the help is scrolled down by, where it does not fit the window.
-    pub(crate) help_scroll: usize,
+    /// Where the help is scrolled to, where it does not fit the window.
+    pub(crate) help_lines: crate::scroll::Text,
     /// A popup that takes all input while it is open.
     pub(crate) modal: Option<Modal>,
     /// `None` in demo mode.
@@ -1519,7 +1519,7 @@ impl App {
                 ..ComposerView::default()
             },
             help_open: false,
-            help_scroll: 0,
+            help_lines: crate::scroll::Text::default(),
             modal: None,
             matrix: None,
             sync: None,
@@ -6183,7 +6183,7 @@ impl App {
             }
             Action::ToggleHelp => {
                 self.help_open = !self.help_open;
-                self.help_scroll = 0;
+                self.help_lines = crate::scroll::Text::default();
                 if self.help_open {
                     self.composer.set_selection(None);
                 }
@@ -8742,12 +8742,9 @@ impl App {
             match (code, mods) {
                 (KeyCode::Esc | KeyCode::F(1) | KeyCode::Enter, _)
                 | (KeyCode::Char('?' | 'q'), KeyModifiers::NONE) => self.help_open = false,
-                // The drawing keeps this within what there is to scroll.
-                (KeyCode::Up, _) => self.help_scroll = self.help_scroll.saturating_sub(1),
-                (KeyCode::Down, _) => self.help_scroll += 1,
-                (KeyCode::PageUp | KeyCode::Home, _) => self.help_scroll = 0,
-                (KeyCode::PageDown | KeyCode::End, _) => self.help_scroll += 10,
-                _ => {}
+                _ => {
+                    self.help_lines.key(code, mods);
+                }
             }
             return;
         }
@@ -9537,12 +9534,7 @@ impl App {
             return;
         }
         if self.help_open && self.modal.is_none() {
-            let step = amount.abs_lines(2);
-            self.help_scroll = if up {
-                self.help_scroll.saturating_sub(step)
-            } else {
-                self.help_scroll.saturating_add(step)
-            };
+            self.help_lines.wheel(amount.delta(2));
             self.dirty = true;
             return;
         }
