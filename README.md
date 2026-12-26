@@ -353,7 +353,8 @@ it was sent today, else its date as the `date_style` setting writes dates (`16 D
 that is `off`: the list has no day lines).
 
 Commands for rooms and people do what the menus and popups do, and ask the same questions
-before anything changes:
+before anything changes. The `Enter` that runs a command does not answer its question, however long
+it is held down: press it again a moment after the question is there.
 
 | Command | Does |
 |---|---|

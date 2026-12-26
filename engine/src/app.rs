@@ -24,6 +24,7 @@ mod fs_query;
 mod gallery;
 pub mod global_search;
 pub(crate) mod grant;
+mod held;
 mod identity;
 #[cfg(any(test, feature = "fuzzing"))]
 mod inventory;
@@ -810,6 +811,8 @@ pub struct App {
     /// Monotonic generation bumped whenever a modal opens, closes, or is replaced so late
     /// modal-scoped background filesystem replies never apply to a reopened modal.
     modal_gen: u64,
+    /// Until when an Enter is still the one that opened the window ([`held`]).
+    enter_opened: Option<Instant>,
     /// Bounded queue of `(request_id, active text target)` pairs recorded when async
     /// `OsRequest::ReadClipboard { id }` calls were issued, so late or out-of-order
     /// clipboard reads are matched by ID, never mis-paired after a dropped/hung read,
@@ -1502,6 +1505,7 @@ impl App {
             worker_restart_requested: false,
             fs_queries: fs_query::FsQueryState::default(),
             modal_gen: 0,
+            enter_opened: None,
             pending_pastes: std::collections::VecDeque::new(),
             next_paste_id: 1,
             rooms,
@@ -8432,7 +8436,13 @@ impl App {
                 zeroize::Zeroize::zeroize(&mut text);
             }
             InputEvent::Shell(command) => {
+                // (The Enter of an on-screen keyboard, which sends a slash command.)
+                let enter = command == crate::input::ShellCommand::Submit;
+                let window = self.window_open();
                 self.on_shell(command);
+                if enter {
+                    self.note_enter(window);
+                }
                 self.update_typing();
                 self.note_draft();
             }
@@ -8701,6 +8711,17 @@ impl App {
     fn on_key_from(&mut self, key: KeyEvent, from: KeyFrom) {
         self.dirty = true;
         self.verify.last_key = Some(Instant::now());
+        if self.is_held_enter(key) {
+            return;
+        }
+        let window = self.window_open();
+        self.take_key(key, from);
+        if key.code == KeyCode::Enter {
+            self.note_enter(window);
+        }
+    }
+
+    fn take_key(&mut self, key: KeyEvent, from: KeyFrom) {
         let (code, mods) = keymap::normalize(key);
 
         if self.is_keybinds_capturing() {

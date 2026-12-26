@@ -974,7 +974,8 @@ mod tests {
         ));
         assert!(rx.try_recv().is_err());
 
-        // Second Enter confirms and sends MatrixCmd::Logout.
+        // Second Enter confirms and sends MatrixCmd::Logout, a moment after the window opened.
+        app.after_a_pause();
         app.on_event(key(KeyCode::Enter));
         assert!(app.modal.is_none());
         assert!(matches!(
