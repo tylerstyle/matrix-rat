@@ -8412,6 +8412,7 @@ impl App {
                 self.note_draft();
             }
             InputEvent::Paste(mut text) => {
+                self.enter_let_go();
                 // A secret is taken as it is and our copy of it wiped; everything
                 // else goes the usual way.
                 if self.paste_secret(&text) {
@@ -9157,6 +9158,9 @@ impl App {
                 self.on_event(event);
             }
             return;
+        }
+        if matches!(mouse.kind, MouseEventKind::Down(_)) {
+            self.enter_let_go();
         }
         if self.menu_mouse(&mouse, hit) {
             return;

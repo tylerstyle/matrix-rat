@@ -1413,10 +1413,20 @@ impl App {
     pub(super) fn on_edit(&mut self, text: &str, cursor: usize) -> bool {
         let target = match self.text_target() {
             None => return false,
-            Some(Target::Composer { .. }) => return self.edit_composer_text(text, cursor),
+            Some(Target::Composer { .. }) => {
+                let changed = self.edit_composer_text(text, cursor);
+                if changed {
+                    self.enter_let_go();
+                }
+                return changed;
+            }
             Some(Target::Line(target)) => target,
         };
-        if self.edit_line(target, text, cursor) != EditOutcome::Ignored {
+        let outcome = self.edit_line(target, text, cursor);
+        if outcome.changed() {
+            self.enter_let_go();
+        }
+        if outcome != EditOutcome::Ignored {
             self.dirty = true;
             // Typing defers a verification request (as a key does).
             self.verify.last_key = Some(Instant::now());

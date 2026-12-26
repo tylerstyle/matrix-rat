@@ -1138,6 +1138,51 @@ fn enter_answers_at_once_after_another_key() {
     );
 }
 
+/// So does who types into the page's own field, pastes, or presses a button of the mouse. That
+/// the page says once more what is in its field is nothing that was done.
+#[test]
+fn enter_answers_at_once_after_something_was_typed_pasted_or_clicked() {
+    let edit = |text: &str| InputEvent::Edit {
+        text: text.to_owned(),
+        cursor: text.len(),
+    };
+    for (what, event, reason) in [
+        ("typed", edit("spam"), Some("spam")),
+        ("pasted", InputEvent::Paste("spam".into()), Some("spam")),
+        ("nothing", edit(""), None),
+    ] {
+        let _clock = GivenClock::start();
+        let mut screen = moderated((80, 24));
+        screen.app.composer.set_text("/ban @bob:example.org");
+        screen.key(KeyCode::Enter);
+        screen.app.on_event(event);
+        screen.draw();
+        screen.key(KeyCode::Enter);
+        let sent = screen.sent();
+        match (reason, sent.as_slice()) {
+            (Some(typed), [MatrixCmd::Manage(ManageCmd::Ban { reason, .. })]) => {
+                assert_eq!(reason.as_deref(), Some(typed), "{what}");
+            }
+            (None, []) => assert!(screen.app.modal.is_some(), "{what}"),
+            _ => panic!("{what}: {sent:?}\n{}", screen.text()),
+        }
+    }
+    // The window goes with a click beside it, and another one comes by the mouse.
+    let _clock = GivenClock::start();
+    let mut screen = moderated((80, 24));
+    screen.app.composer.set_text("/ban @bob:example.org spam");
+    screen.key(KeyCode::Enter);
+    let asked = screen.app.modal.clone();
+    screen.tap((0, 0));
+    assert!(screen.app.modal.is_none(), "{}", screen.text());
+    screen.app.modal = asked;
+    screen.draw();
+    screen.sent();
+    screen.key(KeyCode::Enter);
+    let sent = screen.sent();
+    assert!(acts(&sent), "{sent:?}\n{}", screen.text());
+}
+
 /// "Log out" on the form of an account that has to sign in again asks first: Enter that stays
 /// down there does not log out.
 #[test]
