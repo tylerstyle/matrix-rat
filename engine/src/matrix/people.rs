@@ -8,6 +8,7 @@ use std::time::Duration;
 use futures::StreamExt;
 use matrix_sdk::deserialized_responses::TimelineEvent;
 use matrix_sdk::ruma::api::client::profile::{AvatarUrl, DisplayName, get_profile};
+use matrix_sdk::ruma::api::error::ErrorKind;
 use matrix_sdk::ruma::events::room::member::{MembershipState, SyncRoomMemberEvent};
 use matrix_sdk::ruma::events::room::power_levels::UserPowerLevel;
 use matrix_sdk::ruma::serde::Raw;
@@ -1939,12 +1940,18 @@ pub(super) async fn set_room_display_name(
     let target_name = match clean_name(name.as_deref()) {
         Some(custom) => Some(custom),
         // Clearing a per-room name restores the account's global display name.
-        None => rt::timeout(requests::STEP, client.account().get_display_name())
-            .await
-            .map_err(|_| requests::late(WHAT))?
-            .ok()
-            .flatten()
-            .and_then(|global| clean_name(Some(&global))),
+        None => {
+            let global = rt::timeout(requests::STEP, client.account().get_display_name())
+                .await
+                .map_err(|_| requests::late(WHAT))?;
+            match global {
+                Ok(global) => clean_name(global.as_deref()),
+                // The account has none.
+                Err(err) if err.client_api_error_kind() == Some(&ErrorKind::NotFound) => None,
+                // (Asked for only: nothing was changed.)
+                Err(err) => return Err(failed(WHAT, &err).could_not().into()),
+            }
+        }
     };
     // Our member event as the server has it now, not as the local store does: the store may not
     // hold it yet (a room just created or joined, before sync brings its state; the SDK's
@@ -2024,7 +2031,6 @@ fn clean_name(raw: Option<&str>) -> Option<String> {
 }
 
 fn profile_error(err: &matrix_sdk::Error) -> String {
-    use matrix_sdk::ruma::api::error::ErrorKind;
     match err.client_api_error_kind() {
         Some(ErrorKind::NotFound) => "User not found.".to_owned(),
         Some(ErrorKind::Forbidden) => "This server does not share that profile.".to_owned(),
@@ -2242,14 +2248,19 @@ mod tests {
         // Clearing a name in a room asks for the account's own first.
         let server = fake::Server::answering(
             json!({ "join": { ROOM: fake::joined(false, vec![]) } }),
-            Box::new(|request| request.path.contains("/profile/").then_some(Reply::Never)),
+            Box::new(|request| {
+                if request.path.contains("/profile/") {
+                    return Some(Reply::Never);
+                }
+                let member = || Reply::Json(r#"{"membership":"join","displayname":"Al"}"#.into());
+                asks_for_a_member(request).then(member)
+            }),
         )
         .await;
         let client = fake::waiting_client(&server).await;
         tokio::time::pause();
         let began = tokio::time::Instant::now();
-        let clearing = named(&client, None);
-        let result = tokio::time::timeout(STEP * 10, clearing)
+        let result = tokio::time::timeout(STEP * 10, named(&client, None))
             .await
             .expect("waited for ever");
         assert_eq!(
@@ -2260,6 +2271,55 @@ mod tests {
         );
         assert!(began.elapsed() < STEP + Duration::from_secs(1));
         assert!(server.sent_state(ROOM).is_empty());
+    }
+
+    /// Clearing a name in a room puts the account's own there. Where nobody says which that is,
+    /// the name stays; an account without one leaves none.
+    #[tokio::test]
+    async fn a_name_in_a_room_is_cleared_only_when_the_accounts_own_is_known() {
+        let own = |name: Option<&str>| {
+            let mut content = json!({ "membership": "join" });
+            if let Some(name) = name {
+                content["displayname"] = json!(name);
+            }
+            content
+        };
+        let could_not = "Could not update your name in this room: not allowed (Not yours.)";
+        for (answer, result, sent) in [
+            (
+                Reply::Json(r#"{"displayname":"Alice"}"#.into()),
+                Ok(Some("Alice".to_owned())),
+                Some(own(Some("Alice"))),
+            ),
+            (
+                error(404, "M_NOT_FOUND", "No name."),
+                Ok(None),
+                Some(own(None)),
+            ),
+            (
+                error(403, "M_FORBIDDEN", "Not yours."),
+                Err(could_not.to_owned()),
+                None,
+            ),
+        ] {
+            let member = Reply::Json(r#"{"membership":"join","displayname":"Al"}"#.into());
+            let server = fake::Server::answering(
+                json!({ "join": { ROOM: fake::joined(false, vec![]) } }),
+                Box::new(move |request| {
+                    if request.path.contains("/profile/") {
+                        Some(answer.clone())
+                    } else {
+                        asks_for_a_member(request).then(|| member.clone())
+                    }
+                }),
+            )
+            .await;
+            let client = fake::client(&server).await;
+            assert_eq!(named(&client, None).await, result);
+            let went: Vec<_> = server.sent_state(ROOM);
+            let went: Vec<_> = went.into_iter().map(|(_, _, content)| content).collect();
+            assert_eq!(went, Vec::from_iter(sent), "{result:?}");
+        }
     }
 
     #[test]
