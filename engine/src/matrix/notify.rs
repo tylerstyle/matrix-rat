@@ -2,6 +2,7 @@
 //! one) into plain notices for the UI, which decides whether to show them.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use matrix_sdk::deserialized_responses::{RawAnySyncOrStrippedTimelineEvent, TimelineEvent};
@@ -14,7 +15,7 @@ use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{
     EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId,
 };
-use matrix_sdk::sync::Notification;
+use matrix_sdk::sync::{Notification, RoomUpdates};
 use matrix_sdk::{Client, Room};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, mpsc, watch};
@@ -63,6 +64,42 @@ struct WatchState {
     armed: Option<crate::time::Instant>,
     /// Rooms whose invitation has been announced.
     invited: std::collections::HashSet<String>,
+    told: Told,
+}
+
+/// The messages that were announced, each for as long as it is news. The server can send one
+/// again, and the SDK tells of it again then, also of one that was announced late.
+#[derive(Clone, Default)]
+pub(super) struct Told(Arc<Mutex<HashMap<OwnedEventId, Instant>>>);
+
+impl Told {
+    /// The most messages remembered; beyond them the oldest goes.
+    const MOST: usize = 500;
+
+    /// Whether the message `id`, which is to be announced now, is so for the first time.
+    fn first(&self, id: &EventId) -> bool {
+        let now = Instant::now();
+        let mut told = lock_or_recover(&self.0);
+        told.retain(|_, at| now.saturating_duration_since(*at) <= FRESH);
+        if !told.contains_key(id) {
+            make_room(&mut told, Self::MOST, |at| *at);
+        }
+        told.insert(id.to_owned(), now).is_none()
+    }
+}
+
+/// Makes room for one more in `map`, which holds `most`: the oldest goes, as `since` tells.
+fn make_room<K, V>(map: &mut HashMap<K, V>, most: usize, since: impl Fn(&V) -> Instant)
+where
+    K: Clone + Eq + std::hash::Hash,
+{
+    if map.len() < most {
+        return;
+    }
+    let oldest = map.iter().min_by_key(|(_, value)| since(value));
+    if let Some(oldest) = oldest.map(|(key, _)| key.clone()) {
+        map.remove(&oldest);
+    }
 }
 
 /// Keeps notices flowing while it lives. The handler itself cannot be removed from
@@ -77,6 +114,11 @@ impl Watch {
     pub fn arm(&self) {
         let mut state = lock_or_recover(&self.0);
         state.armed.get_or_insert_with(crate::time::Instant::now);
+    }
+
+    /// What was announced, for whoever else announces something.
+    pub(super) fn told(&self) -> Told {
+        lock_or_recover(&self.0).told.clone()
     }
 }
 
@@ -104,16 +146,23 @@ pub async fn watch(
                 notification.event,
                 RawAnySyncOrStrippedTimelineEvent::Stripped(_)
             );
-            let events = {
+            let message = match &notification.event {
+                RawAnySyncOrStrippedTimelineEvent::Sync(raw) => {
+                    raw.get_field::<OwnedEventId>("event_id").ok().flatten()
+                }
+                RawAnySyncOrStrippedTimelineEvent::Stripped(_) => None,
+            };
+            let (events, told) = {
                 let mut state = lock_or_recover(&state);
+                let told = state.told.clone();
                 let settled = state.armed.is_some_and(|at| at.elapsed() >= SETTLE);
                 // An invitation is announced once per room, and only as news.
                 if invitation && !(settled && state.invited.insert(room.room_id().to_string())) {
                     // Seen during the start: remember it, so it is not news later.
                     state.invited.insert(room.room_id().to_string());
-                    None
+                    (None, told)
                 } else {
-                    state.events.clone()
+                    (state.events.clone(), told)
                 }
             };
             let (ignored, left) = (ignored.clone(), left.clone());
@@ -123,7 +172,9 @@ pub async fn watch(
                 };
                 match notice(notification, &room, &client, &ignored, &left).await {
                     NoticeOutcome::Show(notice) => {
-                        let _ = events.send(MatrixEvent::Notice(notice));
+                        if message.is_none_or(|id| told.first(&id)) {
+                            let _ = events.send(MatrixEvent::Notice(notice));
+                        }
                     }
                     NoticeOutcome::Suppressed(room_id) => {
                         let _ = events.send(MatrixEvent::SuppressedNotice { room_id });
@@ -183,7 +234,7 @@ async fn notice(
             if !is_fresh(event.origin_server_ts()) {
                 return NoticeOutcome::Ignore;
             }
-            if is_ignored_in(ignored, event.sender()) {
+            if is_ignored(client, ignored, event.sender()) {
                 return NoticeOutcome::Suppressed(room.room_id().to_string());
             }
             if already_read(room, event.event_id(), thread.as_deref()).await {
@@ -200,9 +251,8 @@ async fn notice(
                     .ok()
                     .and_then(|value| value.get("sender")?.as_str()?.try_into().ok()),
             };
-            if inviter
-                .as_ref()
-                .is_some_and(|user| is_ignored_in(ignored, user))
+            if let Some(user) = &inviter
+                && is_ignored(client, ignored, user)
             {
                 return NoticeOutcome::Suppressed(room.room_id().to_string());
             }
@@ -217,6 +267,16 @@ async fn notice(
         highlight,
         thread,
     })
+}
+
+/// Whether `user` is ignored: here, or as the server last said. A new list can come in the same
+/// answer as the message, and this is asked before the tracker has had its turn. The SDK has it
+/// in memory by then: from its store at the start, and from an answer before anybody hears of
+/// the messages in it. (So somebody who is no longer ignored stays quiet until the server has
+/// sent that back.)
+fn is_ignored(client: &Client, ignored: &watch::Receiver<IgnoredSet>, user: &UserId) -> bool {
+    let as_told = client.subscribe_to_ignore_user_list_changes();
+    is_ignored_in(ignored, user) || as_told.read().iter().any(|id| id == user)
 }
 
 /// Whether a message sent at `sent` is news still.
@@ -337,6 +397,46 @@ struct Announcer {
     events: crate::matrix::MatrixEventTx,
     ignored: watch::Receiver<IgnoredSet>,
     left: LeftRooms,
+    read_here: ReadHere,
+    told: Told,
+}
+
+/// How far the user has read in this session, by room and thread. The SDK knows of a receipt
+/// only once the server has sent it back: until then, a message that was just read here is not
+/// to be announced late. Each with the time when it was read.
+#[derive(Clone, Default)]
+pub(super) struct ReadHere(Arc<Mutex<HashMap<ReadIn, (OwnedEventId, Instant)>>>);
+
+/// A room, or the thread in it with this root.
+type ReadIn = (OwnedRoomId, Option<String>);
+
+impl ReadHere {
+    /// The most rooms and threads remembered. Beyond them the one goes that was read longest
+    /// ago: its receipt is back.
+    const MOST: usize = 500;
+
+    /// `room` (or its thread `root`) was read up to `newest`.
+    pub(super) fn read(&self, room: &RoomId, root: Option<&str>, newest: OwnedEventId) {
+        let mut read = lock_or_recover(&self.0);
+        let place = (room.to_owned(), root.map(str::to_owned));
+        if !read.contains_key(&place) {
+            make_room(&mut read, Self::MOST, |(_, at)| *at);
+        }
+        read.insert(place, (newest, Instant::now()));
+    }
+
+    /// Whether the message `id` of `room` (in its thread `root`), one of `events`, was read.
+    pub(super) fn covers(
+        &self,
+        events: &[TimelineEvent],
+        room: &RoomId,
+        root: Option<&str>,
+        id: &EventId,
+    ) -> bool {
+        let place = (room.to_owned(), root.map(str::to_owned));
+        let newest = lock_or_recover(&self.0).get(&place).cloned();
+        newest.is_some_and(|(newest, _)| at_or_before_receipt_in_stream(events, id, &[newest]))
+    }
 }
 
 impl Announcer {
@@ -365,7 +465,8 @@ impl Announcer {
                         return;
                     };
                     let until = Instant::now() + Self::STILL_COMING;
-                    looking.insert(room.clone(), (until, HashSet::new()));
+                    // (Named again: what was looked at stays so.)
+                    looking.entry(room.clone()).or_insert((until, HashSet::new())).0 = until;
                     vec![room]
                 }
                 change = changes.recv() => match change {
@@ -419,9 +520,16 @@ impl Announcer {
             return;
         };
         for event in late {
-            if !event
-                .event_id()
-                .is_some_and(|id| seen.insert(id.to_owned()))
+            let Some(id) = event.event_id() else {
+                continue;
+            };
+            if !seen.insert(id.to_owned()) {
+                continue;
+            }
+            let root = thread_of(event.raw().json().get());
+            if self
+                .read_here
+                .covers(events, room.room_id(), root.as_deref(), id)
             {
                 continue;
             }
@@ -431,13 +539,71 @@ impl Announcer {
             };
             let said =
                 match notice(notification, room, &self.client, &self.ignored, &self.left).await {
-                    NoticeOutcome::Show(notice) => MatrixEvent::LateNotice(notice),
+                    NoticeOutcome::Show(notice) if self.told.first(id) => {
+                        MatrixEvent::LateNotice(notice)
+                    }
+                    NoticeOutcome::Show(_) => continue,
                     NoticeOutcome::Suppressed(room_id) => MatrixEvent::SuppressedNotice { room_id },
                     NoticeOutcome::Ignore => continue,
                 };
             let _ = self.events.send(said);
         }
     }
+}
+
+/// Names the rooms in which somebody wrote a message that the SDK took in without
+/// notification rules, one at least for each answer that has such a message: it applies none
+/// while our own membership is not known. (Of an answer missed here, a room is not named: it
+/// is counted and announced only if its members are fetched by [`OwnMembers`].)
+async fn name_rooms_without_rules(
+    own: OwnedUserId,
+    mut updates: broadcast::Receiver<RoomUpdates>,
+    rooms: mpsc::UnboundedSender<OwnedRoomId>,
+) {
+    loop {
+        let updates = match updates.recv().await {
+            Ok(updates) => updates,
+            Err(RecvError::Lagged(_)) => continue,
+            Err(RecvError::Closed) => return,
+        };
+        for (id, update) in updates.joined {
+            let mut events = update.timeline.events.iter();
+            if events.any(|event| came_without_rules(event, &own)) && rooms.send(id).is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// Whether `event`, as an answer of the server brought it, is a message of somebody else that
+/// the SDK applied no rules to. (To one that cannot be read it applies none either, wherever it
+/// comes.)
+fn came_without_rules(event: &TimelineEvent, own: &UserId) -> bool {
+    event.push_actions().is_none()
+        && is_message(event.raw())
+        && event
+            .raw()
+            .deserialize()
+            .is_ok_and(|event| event.sender() != own)
+}
+
+/// Resolves once the whole list of `room`'s members is there, whoever asked for it (`false`:
+/// nobody will ever tell, or we are no longer in the room).
+async fn members_came(room: Room) -> bool {
+    let mut changes = room.subscribe_info();
+    while !room.are_members_synced() {
+        if room.state() != matrix_sdk::RoomState::Joined || changes.next().await.is_none() {
+            return false;
+        }
+    }
+    true
+}
+
+/// The next room that is named.
+async fn next_named(
+    named: &mut Option<mpsc::UnboundedReceiver<OwnedRoomId>>,
+) -> Option<OwnedRoomId> {
+    named.as_mut()?.recv().await
 }
 
 /// Of a room's messages (`events`, oldest first) those that may have to be announced late:
@@ -468,21 +634,81 @@ fn late_news<'a>(events: &'a [TimelineEvent], own: &UserId) -> Vec<&'a TimelineE
     late
 }
 
-/// Outcome of one local own-membership check in [`OwnMembers`].
-enum CheckOutcome {
-    Checked { room_id: OwnedRoomId, known: bool },
-    Panicked { room_id: OwnedRoomId },
+/// One task that [`OwnMembers`] started for a room; its answer comes with this.
+struct Task {
+    room_id: OwnedRoomId,
+    number: u64,
+}
+
+/// The rooms that a task of one kind runs for, each with the number of that task. A room we are
+/// no longer in is taken out. If we join it again, a task from before can still answer, and
+/// another one can run for the room by then: the number tells them apart.
+#[derive(Default)]
+struct Running {
+    rooms: HashMap<OwnedRoomId, u64>,
+    /// How many were started.
+    started: u64,
+}
+
+impl Running {
+    fn start(&mut self, room_id: OwnedRoomId) -> Task {
+        self.started += 1;
+        self.rooms.insert(room_id.clone(), self.started);
+        Task {
+            room_id,
+            number: self.started,
+        }
+    }
+
+    /// Takes note that `task` has answered: `false` if that is not of interest any more, as we
+    /// were out of the room since it was started.
+    fn ended(&mut self, task: &Task) -> bool {
+        let runs = self.rooms.get(&task.room_id) == Some(&task.number);
+        if runs {
+            self.rooms.remove(&task.room_id);
+        }
+        runs
+    }
 }
 
 /// Outcome of one background late-notification recount.
 struct LateCountOutcome {
-    room_id: OwnedRoomId,
-    counts: (u64, u64),
+    counts: LateCounts,
     known: HashMap<OwnedEventId, Late>,
     done: bool,
 }
 
-type LateStamp = (u64, Option<OwnedEventId>);
+/// What a room's messages without rules add to the SDK's counts.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct LateCounts {
+    /// Notifications and mentions among them.
+    late: (u64, u64),
+    /// What the SDK counted as such by itself when they were counted.
+    beside: (u64, u64),
+}
+
+impl LateCounts {
+    /// What to add to the SDK's counts now that they are `counted`. It can apply the rules to
+    /// a message after all (one that the server sends again, or whose key came): until the
+    /// late ones are counted anew, whatever it counts more may be one of them.
+    fn to_add(self, counted: (u64, u64)) -> (u64, u64) {
+        let left =
+            |late: u64, before: u64, now: u64| late.saturating_sub(now.saturating_sub(before));
+        (
+            left(self.late.0, self.beside.0, counted.0),
+            left(self.late.1, self.beside.1, counted.1),
+        )
+    }
+}
+
+/// What the SDK counts in a room by itself: notifications and mentions.
+fn counted(room: &Room) -> (u64, u64) {
+    (room.num_unread_notifications(), room.num_unread_mentions())
+}
+
+/// What late counts were made from: the SDK's count of unread messages, what it [`counted`]
+/// of them by itself, and what was read last.
+type LateStamp = (u64, (u64, u64), Option<OwnedEventId>);
 
 /// Notification rules can only be applied in a room where our own membership is
 /// known locally. Servers normally send it along with the room; some do not (Continuwuity
@@ -496,19 +722,26 @@ type LateStamp = (u64, Option<OwnedEventId>);
 /// [`Self::compute_late_counts`] applies the rules to what of it is still unread, and an
 /// [`Announcer`] announces what is still news.
 ///
+/// Somebody else can have the members fetched first: whoever opens the room or looks at a
+/// person in it. So the rooms with such messages are named as they come
+/// ([`name_rooms_without_rules`]), and each is seen to once our membership is known there,
+/// however that came about ([`Self::see_to_unruled`]).
+///
 /// The SDK's store gives such messages back with empty rules, which cannot be told from
 /// rules that matched nothing, and the SDK reloads a room from there whenever nobody looks
 /// at it any more, as after fetching back to what was read last. In these rooms the rules
 /// are therefore applied to both kinds, and what the SDK counted but holds no longer is
 /// loaded again ([`Self::counted_events`]). After a restart they are rooms like any other:
 /// one still unread then is counted as the SDK counts it.
+///
+/// All of this is remembered of joined rooms only ([`Self::forget_left`]).
 #[derive(Default)]
 pub struct OwnMembers {
     tried: HashSet<OwnedRoomId>,
     /// Rooms where our membership is known; nothing to do there.
     fine: HashSet<OwnedRoomId>,
     /// Rooms whose local membership check is currently running in [`Self::checks`].
-    checking: HashSet<OwnedRoomId>,
+    checking: Running,
     /// Rooms whose local membership check panicked; held in cooldown so a broken store
     /// entry cannot spin in a tight respawn loop.
     failed_checks: HashMap<OwnedRoomId, Instant>,
@@ -519,29 +752,42 @@ pub struct OwnMembers {
     /// in [`Self::fetches`].
     missing: HashSet<OwnedRoomId>,
     /// Local store checks (`get_member_no_sync`) off the session loop so startup never
-    /// blocks the room list or opening a room.
-    checks: rt::JoinSet<CheckOutcome>,
-    /// Each fetch answers with its room and whether that room has unread messages, or
-    /// `None` if it failed.
-    fetches: rt::JoinSet<Option<(OwnedRoomId, bool)>>,
+    /// blocks the room list or opening a room. Each answers whether our membership is known,
+    /// or `None` if it panicked.
+    checks: rt::JoinSet<(Task, Option<bool>)>,
+    /// Rooms whose members are being fetched in [`Self::fetches`].
+    fetching: Running,
+    /// Each fetch answers whether its room has unread messages, or `None` if it failed.
+    fetches: rt::JoinSet<(Task, Option<bool>)>,
     /// Rooms whose membership was fetched, where unread messages may be without rules,
     /// each with what the rules make of such messages, worked out once. A room goes once
     /// nothing such can be left (see [`Self::cached_late_counts`]).
     late: HashMap<OwnedRoomId, HashMap<OwnedEventId, Late>>,
-    /// Precomputed `(notifications, mentions)` for rooms in [`Self::late`], read
-    /// synchronously by `summarize()` without awaiting the event cache on the session loop.
-    late_cached: HashMap<OwnedRoomId, (u64, u64)>,
-    /// Last `(num_unread_messages, latest_active_receipt)` already computed or in flight per
-    /// room in [`Self::late`], avoiding redundant event-cache reads when nothing changed.
+    /// Precomputed counts for rooms in [`Self::late`], read synchronously by `summarize()`
+    /// without awaiting the event cache on the session loop.
+    late_cached: HashMap<OwnedRoomId, LateCounts>,
+    /// What was already computed from or is in flight per room in [`Self::late`], avoiding
+    /// redundant event-cache reads when nothing changed.
     late_stamp: HashMap<OwnedRoomId, LateStamp>,
     /// Rooms whose late counts are currently being computed in [`Self::late_tasks`].
-    late_counting: HashSet<OwnedRoomId>,
-    /// Background event-cache reads for late counts.
-    late_tasks: rt::JoinSet<Option<LateCountOutcome>>,
+    late_counting: Running,
+    /// Background event-cache reads for late counts (`None`: it panicked).
+    late_tasks: rt::JoinSet<(Task, Option<LateCountOutcome>)>,
     /// Tells the [`Announcer`] of a room whose members came (nobody in most tests).
     announce: Option<mpsc::UnboundedSender<OwnedRoomId>>,
-    /// The announcer, which ends with this.
-    _announcer: rt::JoinSet<()>,
+    /// The rooms that [`name_rooms_without_rules`] names (nobody does in most tests).
+    named: Option<mpsc::UnboundedReceiver<OwnedRoomId>>,
+    /// Those of them that are not seen to yet, [`Self::MOST`] of them.
+    unruled: HashSet<OwnedRoomId>,
+    /// Rooms in [`Self::unruled`] that [`Self::lists`] waits for.
+    awaited: Running,
+    /// Each waits for the member list of one room, and answers whether it came
+    /// ([`members_came`]).
+    lists: rt::JoinSet<(Task, bool)>,
+    /// Knows a room before the room list does.
+    client: Option<Client>,
+    /// The announcer, and who names the rooms: they end with this.
+    _tasks: rt::JoinSet<()>,
 }
 
 /// What the notification rules make of one message.
@@ -570,26 +816,38 @@ impl OwnMembers {
     const MOST_PAGES: usize = 20;
     const PAGE: u16 = 30;
 
-    pub fn new(
+    /// To be made before the sync is started: what comes earlier is not heard of here.
+    pub(super) fn new(
         client: Client,
         events: crate::matrix::MatrixEventTx,
         ignored: watch::Receiver<IgnoredSet>,
         left: LeftRooms,
+        read_here: ReadHere,
+        told: Told,
     ) -> Self {
         let (announce, rooms) = mpsc::unbounded_channel();
+        let (name, named) = mpsc::unbounded_channel();
+        let mut tasks = rt::JoinSet::new();
+        if let Some(own) = client.user_id().map(ToOwned::to_owned) {
+            let updates = client.subscribe_to_all_room_updates();
+            tasks.spawn(name_rooms_without_rules(own, updates, name));
+        }
         let announcer = Announcer {
-            client,
+            client: client.clone(),
             events,
             ignored,
             left,
+            read_here,
+            told,
         };
-        let mut task = rt::JoinSet::new();
         if let Some(changes) = super::cache::changes(&announcer.client) {
-            task.spawn(announcer.run(rooms, changes));
+            tasks.spawn(announcer.run(rooms, changes));
         }
         Self {
             announce: Some(announce),
-            _announcer: task,
+            named: Some(named),
+            client: Some(client),
+            _tasks: tasks,
             ..Self::default()
         }
     }
@@ -597,10 +855,10 @@ impl OwnMembers {
     /// One room's members, asked of the server within `budget`: it holds one of
     /// `AT_ONCE` slots, and a server that asks for minutes of patience (or, in the
     /// browser, one that never answers) holds it no longer. The list of a big room is a
-    /// big answer, so not `requests::STEP`. The room and whether it has unread messages.
-    async fn fetch(room: Room, budget: Duration) -> Option<(OwnedRoomId, bool)> {
+    /// big answer, so not `requests::STEP`. Answers whether the room has unread messages.
+    async fn fetch(room: Room, budget: Duration) -> Option<bool> {
         match rt::timeout(budget, room.sync_members()).await {
-            Ok(Ok(())) => Some((room.room_id().to_owned(), room.num_unread_messages() > 0)),
+            Ok(Ok(())) => Some(room.num_unread_messages() > 0),
             Ok(Err(err)) => {
                 tracing::debug!(
                     why = %crate::logsafe::kind(&err),
@@ -618,15 +876,25 @@ impl OwnMembers {
         }
     }
 
-    /// Resolves when one of the running checks, fetches, or late-count tasks ends, so the
-    /// next rooms can start without waiting for the room list to change: `true` when a
-    /// fetch went through in a room with unread messages or a background late-count task
-    /// changed a room's cached counts. Never resolves while idle.
+    /// Resolves when one of the running checks, fetches, or late-count tasks ends, or a room
+    /// is to be seen to ([`Self::see_to_unruled`]), so the next rooms can start without
+    /// waiting for the room list to change: `true` when a fetch went through in a room with
+    /// unread messages or a background late-count task changed a room's cached counts. Never
+    /// resolves while idle. [`Self::ensure`] is to follow.
     pub async fn finished(&mut self) -> bool {
-        if self.checks.is_empty() && self.fetches.is_empty() && self.late_tasks.is_empty() {
-            std::future::pending::<()>().await;
-        }
         tokio::select! {
+            room_id = next_named(&mut self.named), if self.named.is_some() => {
+                match room_id {
+                    Some(room_id) => self.is_unruled(room_id),
+                    // Nobody names any more.
+                    None => self.named = None,
+                }
+                false
+            }
+            Some(ended) = self.lists.join_next(), if !self.lists.is_empty() => {
+                self.took_list(ended);
+                false
+            }
             ended = self.fetches.join_next(), if !self.fetches.is_empty() => {
                 self.took_fetch(ended)
             }
@@ -637,43 +905,150 @@ impl OwnMembers {
             ended = self.late_tasks.join_next(), if !self.late_tasks.is_empty() => {
                 self.took_late(ended)
             }
+            else => std::future::pending().await,
         }
     }
 
-    /// Takes note of a fetch that ended; `true` as for [`Self::finished`].
-    fn took_fetch<E>(&mut self, ended: Option<Result<Option<(OwnedRoomId, bool)>, E>>) -> bool {
-        let Some(Ok(Some((room_id, unread)))) = ended else {
-            return false;
+    /// Takes note of a room that was named. (Of one too many the messages are still counted and
+    /// announced if its members are fetched here.)
+    fn is_unruled(&mut self, room_id: OwnedRoomId) {
+        if self.unruled.len() < Self::MOST {
+            self.unruled.insert(room_id);
+        }
+    }
+
+    /// Takes note of a wait for a room's member list that ended. If the list came, we are in it.
+    /// If not, it never will: the room is given up.
+    fn took_list<E>(&mut self, ended: Result<(Task, bool), E>) {
+        let Ok((task, came)) = ended else {
+            return;
         };
+        if !self.awaited.ended(&task) {
+            return;
+        }
+        if came {
+            self.fine.insert(task.room_id);
+        } else {
+            self.unruled.remove(&task.room_id);
+        }
+    }
+
+    /// What is remembered of a room goes when we are no longer in it: joined again, it is a new
+    /// one. With the room, or with an invitation to it, the SDK forgets that we were a member.
+    fn forget_left(
+        &mut self,
+        rooms: &matrix_sdk_ui::eyeball_im::Vector<matrix_sdk_ui::room_list_service::RoomListItem>,
+        left: &LeftRooms,
+    ) {
+        let is_in = |room: &Room| room.state() == matrix_sdk::RoomState::Joined && !left.gone(room);
+        let joined: HashSet<&RoomId> = rooms
+            .iter()
+            .filter(|room| is_in(room))
+            .map(|room| room.room_id())
+            .collect();
+        let stays = |id: &OwnedRoomId| joined.contains(&**id);
+        // One that came just now can be named before it is in the list.
+        let client = self.client.as_ref();
+        let known = |id: &OwnedRoomId| client.and_then(|client| client.get_room(id));
+        self.unruled
+            .retain(|id| stays(id) || known(id).is_some_and(|room| is_in(&room)));
+        self.fine.retain(stays);
+        self.tried.retain(stays);
+        self.missing.retain(stays);
+        self.awaited.rooms.retain(|id, _| stays(id));
+        self.checking.rooms.retain(|id, _| stays(id));
+        self.fetching.rooms.retain(|id, _| stays(id));
+        self.late_counting.rooms.retain(|id, _| stays(id));
+        self.failed_checks.retain(|id, _| stays(id));
+        self.panic_counts.retain(|id, _| stays(id));
+        self.late.retain(|id, _| stays(id));
+        self.late_cached.retain(|id, _| stays(id));
+        self.late_stamp.retain(|id, _| stays(id));
+    }
+
+    /// Our membership in a room is known now: what came there before is counted and announced
+    /// from now on.
+    fn members_are_known(&mut self, room_id: OwnedRoomId) {
+        self.fine.insert(room_id.clone());
+        self.unruled.remove(&room_id);
         self.late.entry(room_id.clone()).or_default();
         self.late_stamp.remove(&room_id);
         if let Some(announce) = &self.announce {
-            // (No more than `MOST` rooms are ever told.)
+            // (Each once as a rule: see `Self::unruled`, `Self::tried`.)
             let _ = announce.send(room_id);
         }
+    }
+
+    /// Sees to the rooms where a message came without rules, in those where our membership is
+    /// known by now: from a check, or from the whole member list, whoever asked for it. The
+    /// list of the others is waited for, also where our own fetch of it failed. Whether one of
+    /// them has unread messages.
+    fn see_to_unruled(
+        &mut self,
+        rooms: &matrix_sdk_ui::eyeball_im::Vector<matrix_sdk_ui::room_list_service::RoomListItem>,
+    ) -> bool {
+        if self.unruled.is_empty() {
+            return false;
+        }
+        let mut unread = false;
+        for room in rooms {
+            let id = room.room_id();
+            if !self.unruled.contains(id) {
+                continue;
+            }
+            if room.is_space() {
+                self.unruled.remove(id);
+            } else if self.fine.contains(id) || room.are_members_synced() {
+                unread |= room.num_unread_messages() > 0;
+                self.members_are_known(id.to_owned());
+            } else if self.awaited.rooms.len() < Self::MOST && !self.awaited.rooms.contains_key(id)
+            {
+                let task = self.awaited.start(id.to_owned());
+                let room = Room::clone(room);
+                self.lists.spawn(async move {
+                    let came = crate::crash::catch_unwind_future(members_came(room)).await;
+                    (task, came.unwrap_or(false))
+                });
+            }
+        }
+        unread
+    }
+
+    /// Takes note of a fetch that ended; `true` as for [`Self::finished`].
+    fn took_fetch<E>(&mut self, ended: Option<Result<(Task, Option<bool>), E>>) -> bool {
+        let Some(Ok((task, unread))) = ended else {
+            return false;
+        };
+        let (true, Some(unread)) = (self.fetching.ended(&task), unread) else {
+            return false;
+        };
+        self.members_are_known(task.room_id);
         unread
     }
 
     /// Applies one completed background late-count task; returns `true` when cached counts
     /// changed so `summarize()` should re-emit the room list.
-    fn took_late<E>(&mut self, ended: Option<Result<Option<LateCountOutcome>, E>>) -> bool {
-        let Some(Ok(Some(outcome))) = ended else {
+    fn took_late<E>(&mut self, ended: Option<Result<(Task, Option<LateCountOutcome>), E>>) -> bool {
+        let Some(Ok((task, outcome))) = ended else {
             return false;
         };
-        self.late_counting.remove(&outcome.room_id);
+        let (true, Some(outcome)) = (self.late_counting.ended(&task), outcome) else {
+            return false;
+        };
         if outcome.done {
-            self.late.remove(&outcome.room_id);
-            self.late_stamp.remove(&outcome.room_id);
-            let prev = self.late_cached.remove(&outcome.room_id).unwrap_or((0, 0));
-            return prev != (0, 0);
+            self.late.remove(&task.room_id);
+            self.late_stamp.remove(&task.room_id);
+            let prev = self.late_cached.remove(&task.room_id);
+            return prev.is_some_and(|prev| prev.late != (0, 0));
         }
-        if let Some(known) = self.late.get_mut(&outcome.room_id) {
-            *known = outcome.known;
-        }
+        let Some(known) = self.late.get_mut(&task.room_id) else {
+            return false;
+        };
+        *known = outcome.known;
         let prev = self
             .late_cached
-            .insert(outcome.room_id, outcome.counts)
-            .unwrap_or((0, 0));
+            .insert(task.room_id, outcome.counts)
+            .unwrap_or_default();
         prev != outcome.counts
     }
 
@@ -706,38 +1081,36 @@ impl OwnMembers {
     where
         F: std::future::Future<Output = bool> + matrix_sdk::SendOutsideWasm + 'static,
     {
-        self.checking.insert(id.clone());
+        let task = self.checking.start(id);
         self.checks.spawn(async move {
-            match crate::crash::catch_unwind_future(check).await {
-                Ok(known) => CheckOutcome::Checked { room_id: id, known },
-                Err(_) => {
-                    tracing::warn!("own-member check panicked; backing off room");
-                    CheckOutcome::Panicked { room_id: id }
-                }
+            let known = crate::crash::catch_unwind_future(check).await.ok();
+            if known.is_none() {
+                tracing::warn!("own-member check panicked; backing off room");
             }
+            (task, known)
         });
     }
 
     /// Takes note of a local membership check that ended: known rooms move straight to
     /// [`Self::fine`] without counting against [`Self::MOST`] or asking for a recount;
     /// missing ones queue for a fetch in [`Self::ensure`]; panicked ones enter cooldown.
-    fn took_check<E>(&mut self, ended: Option<Result<CheckOutcome, E>>) {
-        let Some(Ok(outcome)) = ended else {
+    fn took_check<E>(&mut self, ended: Option<Result<(Task, Option<bool>), E>>) {
+        let Some(Ok((task, known))) = ended else {
             return;
         };
-        match outcome {
-            CheckOutcome::Checked { room_id, known } => {
-                self.checking.remove(&room_id);
-                if known {
-                    self.fine.insert(room_id);
-                } else if !self.tried.contains(&room_id) && !self.fine.contains(&room_id) {
-                    self.missing.insert(room_id);
-                }
+        if !self.checking.ended(&task) {
+            return;
+        }
+        let room_id = task.room_id;
+        match known {
+            Some(true) => {
+                self.fine.insert(room_id);
             }
-            CheckOutcome::Panicked { room_id } => {
-                self.checking.remove(&room_id);
-                self.mark_check_panicked(room_id, Instant::now());
+            Some(false) if !self.tried.contains(&room_id) && !self.fine.contains(&room_id) => {
+                self.missing.insert(room_id);
             }
+            Some(false) => {}
+            None => self.mark_check_panicked(room_id, Instant::now()),
         }
     }
 
@@ -750,8 +1123,8 @@ impl OwnMembers {
         }
         self.late_cached
             .get(room.room_id())
-            .copied()
-            .unwrap_or((0, 0))
+            .map(|counts| counts.to_add(counted(room)))
+            .unwrap_or_default()
     }
 
     /// The messages of a room as far back as the SDK counted them as unread. Once it has
@@ -799,19 +1172,18 @@ impl OwnMembers {
         room: Room,
         known: HashMap<OwnedEventId, Late>,
     ) -> LateCountOutcome {
-        let room_id = room.room_id().to_owned();
+        // (Before the messages are read: one that is counted here meanwhile has its rules.)
+        let beside = counted(&room);
         if room.num_unread_messages() == 0 {
             return LateCountOutcome {
-                room_id,
-                counts: (0, 0),
+                counts: LateCounts::default(),
                 known,
                 done: false,
             };
         }
         let Some((cache, _handles)) = super::cache::room(&room).await else {
             return LateCountOutcome {
-                room_id,
-                counts: (0, 0),
+                counts: LateCounts::default(),
                 known,
                 done: false,
             };
@@ -822,8 +1194,7 @@ impl OwnMembers {
             .map(|receipt| receipt.event_id);
         let Some(events) = Self::counted_events(&room, &cache, receipt.as_deref()).await else {
             return LateCountOutcome {
-                room_id,
-                counts: (0, 0),
+                counts: LateCounts::default(),
                 known,
                 done: false,
             };
@@ -833,8 +1204,7 @@ impl OwnMembers {
             // Sync hands the cache its messages in order: once the newest came with
             // rules, nothing taken in without them is still on its way.
             return LateCountOutcome {
-                room_id,
-                counts: (0, 0),
+                counts: LateCounts::default(),
                 known,
                 done: unread.newest_has_rules,
             };
@@ -868,8 +1238,10 @@ impl OwnMembers {
             mentions += u64::from(late.mentions);
         }
         LateCountOutcome {
-            room_id,
-            counts: (notifications, mentions),
+            counts: LateCounts {
+                late: (notifications, mentions),
+                beside,
+            },
             known: still,
             done: false,
         }
@@ -880,22 +1252,16 @@ impl OwnMembers {
     fn refresh_late(
         &mut self,
         rooms: &matrix_sdk_ui::eyeball_im::Vector<matrix_sdk_ui::room_list_service::RoomListItem>,
-        left: &LeftRooms,
     ) {
         if self.late.is_empty() {
             return;
         }
-        if self.late_tasks.is_empty() && !self.late_counting.is_empty() {
-            self.late_counting.clear();
+        if self.late_tasks.is_empty() {
+            self.late_counting.rooms.clear();
         }
         for room in rooms {
             let id = room.room_id();
             if !self.late.contains_key(id) {
-                continue;
-            }
-            if room.state() != matrix_sdk::RoomState::Joined || left.gone(room) {
-                self.late_cached.remove(id);
-                self.late_stamp.remove(id);
                 continue;
             }
             let unread = room.num_unread_messages();
@@ -906,31 +1272,29 @@ impl OwnMembers {
             }
             let stamp: LateStamp = (
                 unread,
+                counted(room),
                 room.read_receipts()
                     .latest_active
                     .map(|receipt| receipt.event_id),
             );
-            if self.late_stamp.get(id) == Some(&stamp) || self.late_counting.contains(id) {
+            if self.late_stamp.get(id) == Some(&stamp) || self.late_counting.rooms.contains_key(id)
+            {
                 continue;
             }
             if self.late_tasks.len() >= Self::CHECKS_AT_ONCE {
                 break;
             }
             let known = self.late.get(id).cloned().unwrap_or_default();
-            let owned_id = id.to_owned();
-            self.late_stamp.insert(owned_id.clone(), stamp);
-            self.late_counting.insert(owned_id);
+            self.late_stamp.insert(id.to_owned(), stamp);
+            let task = self.late_counting.start(id.to_owned());
             let room: Room = (**room).clone();
             self.late_tasks.spawn(async move {
-                match crate::crash::catch_unwind_future(Self::compute_late_counts(room, known))
-                    .await
-                {
-                    Ok(outcome) => Some(outcome),
-                    Err(_) => {
-                        tracing::warn!("own-member late-count task panicked");
-                        None
-                    }
+                let work = Self::compute_late_counts(room, known);
+                let outcome = crate::crash::catch_unwind_future(work).await.ok();
+                if outcome.is_none() {
+                    tracing::warn!("own-member late-count task panicked");
                 }
+                (task, outcome)
             });
         }
     }
@@ -954,15 +1318,23 @@ impl OwnMembers {
         while let Some(ended) = self.late_tasks.try_join_next() {
             recount |= self.took_late(Some(ended));
         }
-        self.refresh_late(rooms, left);
+        while let Some(ended) = self.lists.try_join_next() {
+            self.took_list(ended);
+        }
+        while let Some(room_id) = self.named.as_mut().and_then(|named| named.try_recv().ok()) {
+            self.is_unruled(room_id);
+        }
+        self.forget_left(rooms, left);
+        recount |= self.see_to_unruled(rooms);
+        self.refresh_late(rooms);
         let now = Instant::now();
         self.failed_checks
             .retain(|_, at| now.saturating_duration_since(*at) < Self::PANIC_COOLDOWN);
-        if self.checks.is_empty() && !self.checking.is_empty() {
-            // Belt-and-suspenders: any room left in `checking` after `checks` emptied
-            // died without returning `CheckOutcome` (e.g. panic during drop); back it off
+        if self.checks.is_empty() && !self.checking.rooms.is_empty() {
+            // Belt-and-suspenders: the check of any room left in `checking` after `checks`
+            // emptied died without an answer (e.g. panic during drop); back it off
             // rather than immediately respawning it forever.
-            let stale: Vec<OwnedRoomId> = self.checking.drain().collect();
+            let stale: Vec<OwnedRoomId> = self.checking.rooms.drain().map(|(id, _)| id).collect();
             for id in stale {
                 self.mark_check_panicked(id, now);
             }
@@ -986,16 +1358,15 @@ impl OwnMembers {
                 }
                 if self.fetches.len() < Self::AT_ONCE && self.tried.len() < Self::MOST {
                     self.tried.insert(id.to_owned());
+                    let task = self.fetching.start(id.to_owned());
                     let room = Room::clone(room);
                     self.fetches.spawn(async move {
                         let work = Self::fetch(room, Self::FETCH_BUDGET);
-                        match crate::crash::catch_unwind_future(work).await {
-                            Ok(outcome) => outcome,
-                            Err(_) => {
-                                tracing::warn!("own-member fetch panicked");
-                                None
-                            }
+                        let unread = crate::crash::catch_unwind_future(work).await;
+                        if unread.is_err() {
+                            tracing::warn!("own-member fetch panicked");
                         }
+                        (task, unread.ok().flatten())
                     });
                 } else {
                     remaining.insert(id.to_owned());
@@ -1020,7 +1391,7 @@ impl OwnMembers {
                 || room.is_space()
                 || self.tried.contains(room.room_id())
                 || self.fine.contains(room.room_id())
-                || self.checking.contains(room.room_id())
+                || self.checking.rooms.contains_key(room.room_id())
                 || self.missing.contains(room.room_id())
                 || self.failed_checks.contains_key(room.room_id())
             {
@@ -1213,6 +1584,9 @@ fn describe(event: &AnySyncTimelineEvent) -> String {
         _ => "New activity".to_owned(),
     }
 }
+
+#[cfg(test)]
+mod late_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1495,15 +1869,15 @@ mod tests {
         );
 
         let fetched = OwnMembers::fetch(room.clone(), Duration::from_secs(10)).await;
-        assert_eq!(fetched, Some((room.room_id().to_owned(), true)));
+        assert_eq!(fetched, Some(true));
         let own = room.get_member_no_sync(room.own_user_id()).await.unwrap();
         assert!(own.is_some(), "our membership is known now");
         let late = OwnMembers::compute_late_counts(room.clone(), HashMap::new()).await;
-        assert_eq!(late.counts, (4, 1), "(messages, mentions)");
+        assert_eq!(late.counts.late, (4, 1), "(messages, mentions)");
         assert_eq!(late.known.len(), 4, "only what is unread is kept");
         // Asked again, nothing is worked out anew.
         let again = OwnMembers::compute_late_counts(room.clone(), late.known).await;
-        assert_eq!(again.counts, (4, 1));
+        assert_eq!(again.counts.late, (4, 1));
     }
 
     /// Fetches that end together are all taken in, whichever `finished` reports: one
@@ -1512,25 +1886,34 @@ mod tests {
     /// that failed adds nothing.
     #[tokio::test]
     async fn fetches_that_end_together_are_all_taken_in() {
+        use matrix_sdk_ui::room_list_service::RoomListItem;
+
         let quiet = matrix_sdk::ruma::room_id!("!quiet:localhost").to_owned();
         let unread = matrix_sdk::ruma::room_id!("!unread:localhost").to_owned();
+        let failed = matrix_sdk::ruma::room_id!("!failed:localhost").to_owned();
         let mut own = OwnMembers::default();
-        own.fetches.spawn({
-            let quiet = quiet.clone();
-            async move { Some((quiet, false)) }
-        });
-        own.fetches.spawn({
-            let unread = unread.clone();
-            async move { Some((unread, true)) }
-        });
-        own.fetches.spawn(async { None });
+        for (room, answer) in [
+            (&quiet, Some(false)),
+            (&unread, Some(true)),
+            (&failed, None),
+        ] {
+            let task = own.fetching.start(room.clone());
+            own.fetches.spawn(async move { (task, answer) });
+        }
         for _ in 0..3 {
             tokio::task::yield_now().await;
         }
         let first = own.finished().await;
-        let rest = own.ensure(&Default::default(), &LeftRooms::default());
+        let client = Server {
+            joined: vec!["!quiet:localhost", "!unread:localhost"],
+            ..Server::default()
+        }
+        .client()
+        .await;
+        let rooms = client.rooms().into_iter().map(RoomListItem::from).collect();
+        let rest = own.ensure(&rooms, &LeftRooms::default());
         assert!(first || rest);
-        assert!(own.fetches.is_empty());
+        assert!(own.fetches.is_empty() && own.fetching.rooms.is_empty());
         assert_eq!(own.late.len(), 2);
         assert!(own.late.contains_key(&quiet) && own.late.contains_key(&unread));
     }
@@ -2115,6 +2498,8 @@ mod tests {
             events,
             ignored,
             left: LeftRooms::default(),
+            read_here: ReadHere::default(),
+            told: Told::default(),
         };
         (announcer, said)
     }
@@ -2289,6 +2674,204 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(told(&mut events), [""; 0]);
         work.abort();
+    }
+
+    /// The list of who is ignored comes in the same answer, and the tracker has not taken it in.
+    #[tokio::test]
+    async fn a_message_that_comes_with_the_word_that_its_sender_is_ignored_is_kept_quiet() {
+        use super::super::spaces::fake;
+        use serde_json::json;
+
+        let bob = crate::matrix::left::testing::BOB;
+        for ignores in [false, true] {
+            let mut message = timeline_message_json("$1", now_ms(), "hello", None);
+            message["content"]["m.mentions"] = json!({ "user_ids": [fake::ME] });
+            let mut room = fake::joined(false, vec![]);
+            room["timeline"]["events"] = json!([message]);
+            let mut news = json!({
+                "next_batch": "s2",
+                "rooms": { "join": { "!r:localhost": room } },
+            });
+            if ignores {
+                let content = json!({ "ignored_users": { bob: {} } });
+                news["account_data"] =
+                    json!({ "events": [{ "type": "m.ignored_user_list", "content": content }] });
+            }
+            let news = news.to_string();
+            let syncs = std::sync::atomic::AtomicUsize::new(0);
+            let server = fake::Server::answering(
+                json!({}),
+                Box::new(move |request| {
+                    let second = request.path.ends_with("/sync")
+                        && syncs.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1;
+                    second.then(|| fake::Reply::Json(news.clone()))
+                }),
+            )
+            .await;
+            let client = fake::client(&server).await;
+            let (events, mut said) = crate::matrix::matrix_event_channel();
+            let (_nobody, ignored) = watch::channel(IgnoredSet::default());
+            let _watch = watch(&client, events, ignored, LeftRooms::default()).await;
+            client.sync_once(SyncSettings::default()).await.unwrap();
+            match said.try_recv() {
+                Ok(MatrixEvent::Notice(notice)) if !ignores => assert_eq!(notice.body, "hello"),
+                Ok(MatrixEvent::SuppressedNotice { .. }) if ignores => {}
+                other => panic!("ignores: {ignores}, {other:?}"),
+            }
+            assert!(said.try_recv().is_err());
+        }
+    }
+
+    /// Whoever was ignored before is so from the start, without the server saying it again.
+    #[tokio::test]
+    async fn who_is_ignored_is_known_from_the_store_after_a_restart() {
+        use super::super::spaces::fake;
+        use serde_json::json;
+
+        let bob = crate::matrix::left::testing::BOB;
+        let content = json!({ "ignored_users": { bob: {} } });
+        let first = json!({
+            "next_batch": "s1",
+            "account_data": { "events": [{ "type": "m.ignored_user_list", "content": content }] },
+        });
+        let first = std::sync::Mutex::new(Some(first.to_string()));
+        let server = fake::Server::answering(
+            json!({}),
+            Box::new(move |request| {
+                let sync = request.path.ends_with("/sync");
+                let first = sync.then(|| first.lock().unwrap().take()).flatten();
+                first.map(fake::Reply::Json)
+            }),
+        )
+        .await;
+        let stores =
+            std::env::temp_dir().join(format!("matrix-rat-ignored-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&stores);
+        let (_nobody, ignored) = watch::channel(IgnoredSet::default());
+        for start in ["first", "second"] {
+            let client = fake::client_with_databases(&server, &stores).await;
+            let bob = UserId::parse(bob).unwrap();
+            assert!(is_ignored(&client, &ignored, &bob), "{start} start");
+        }
+        let _ = std::fs::remove_dir_all(&stores);
+    }
+
+    /// Who has the members first is told, and then the worker's own fetch ends: the room is
+    /// named twice, its message is announced once.
+    #[tokio::test]
+    async fn a_room_named_twice_has_its_message_announced_once() {
+        use serde_json::json;
+
+        let late = timeline_message_json("$1", now_ms(), "early", None);
+        let mut ignored = timeline_message_json("$2", now_ms(), "from someone ignored", None);
+        ignored["sender"] = json!("@eve:localhost");
+        let answers = vec![json!({ "timeline": { "events": [late, ignored] } })];
+        let (_server, client, room) = late_room(answers, false).await;
+        room.sync_members().await.unwrap();
+        let (announcer, mut events) = announcer(&client);
+        let (members_came, rooms) = mpsc::unbounded_channel();
+        let changes = crate::matrix::cache::changes(&client).unwrap();
+        let work = tokio::spawn(announcer.run(rooms, changes));
+        for _ in 0..2 {
+            members_came.send(room.room_id().to_owned()).unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert_eq!(told(&mut events), ["early", "suppressed"]);
+        work.abort();
+    }
+
+    /// A message the SDK applied no rules to is one that came before our membership was known;
+    /// one that it cannot read never has any, and what is no message or our own is no news.
+    #[test]
+    fn only_a_message_of_somebody_else_that_can_be_read_came_without_rules() {
+        use serde_json::json;
+
+        let own = matrix_sdk::ruma::user_id!("@alice:localhost");
+        let text = json!({ "msgtype": "m.text", "body": "hi" });
+        let came = |sender: &str, content: &serde_json::Value, rules: bool| {
+            super::came_without_rules(&cached("$1", sender, content.clone(), rules), own)
+        };
+        assert!(came("@bob:localhost", &text, false));
+        assert!(!came("@bob:localhost", &text, true));
+        assert!(!came("@alice:localhost", &text, false));
+        assert!(!came("@bob:localhost", &json!({ "msgtype": 1 }), false));
+        let joined = json!({
+            "type": "m.room.member",
+            "state_key": "@bob:localhost",
+            "event_id": "$2",
+            "sender": "@bob:localhost",
+            "origin_server_ts": 1,
+            "content": { "membership": "join" },
+        });
+        let joined = Raw::from_json_string(joined.to_string()).unwrap();
+        assert!(!super::came_without_rules(
+            &TimelineEvent::from_plaintext(joined),
+            own
+        ));
+    }
+
+    /// What the SDK counts more by itself than when the late ones were counted may be one of
+    /// them: it is not added a second time.
+    #[test]
+    fn late_counts_make_way_for_what_the_sdk_counts_after_all() {
+        let counts = LateCounts {
+            late: (2, 1),
+            beside: (3, 0),
+        };
+        assert_eq!(counts.to_add((3, 0)), (2, 1));
+        assert_eq!(counts.to_add((4, 1)), (1, 0));
+        assert_eq!(counts.to_add((9, 9)), (0, 0));
+        // Something was read: the late ones are counted anew at once.
+        assert_eq!(counts.to_add((0, 0)), (2, 1));
+    }
+
+    /// What was told is told once, whoever tells it, and no more is remembered than may be.
+    #[test]
+    fn a_message_is_told_for_the_first_time_once() {
+        let id = |id: &str| EventId::parse(id).unwrap();
+        let told = Told::default();
+        let elsewhere = told.clone();
+        assert!(told.first(&id("$1")));
+        assert!(!elsewhere.first(&id("$1")));
+        assert!(elsewhere.first(&id("$2")));
+        for n in 0..2 * Told::MOST {
+            told.first(&id(&format!("$more{n}")));
+        }
+        assert!(lock_or_recover(&told.0).len() <= Told::MOST);
+        // The oldest went, one for each that came.
+        for n in Told::MOST..2 * Told::MOST {
+            assert!(!told.first(&id(&format!("$more{n}"))), "{n}");
+        }
+        assert!(told.first(&id("$1")));
+    }
+
+    /// What was read here covers what came before it, in its own thread only.
+    #[test]
+    fn what_was_read_here_covers_what_came_before_it() {
+        let text = serde_json::json!({ "msgtype": "m.text", "body": "hi" });
+        let events: Vec<_> = ["$1", "$2", "$3"]
+            .iter()
+            .map(|id| cached(id, "@bob:localhost", text.clone(), false))
+            .collect();
+        let room = RoomId::parse("!r:localhost").unwrap();
+        let id = |id: &str| EventId::parse(id).unwrap();
+        let here = ReadHere::default();
+        let covers = |root: Option<&str>, of: &str| here.covers(&events, &room, root, &id(of));
+        assert!(!covers(None, "$1"));
+        here.read(&room, None, id("$2"));
+        assert!(covers(None, "$1") && covers(None, "$2") && !covers(None, "$3"));
+        assert!(!covers(Some("$1"), "$2"));
+        here.read(&room, Some("$1"), id("$3"));
+        assert!(covers(Some("$1"), "$2"));
+        assert!(!covers(None, "$3"));
+        for n in 0..2 * ReadHere::MOST {
+            here.read(&room, Some(&format!("${n}")), id("$3"));
+        }
+        assert!(lock_or_recover(&here.0).len() <= ReadHere::MOST);
+        for n in ReadHere::MOST..2 * ReadHere::MOST {
+            assert!(covers(Some(&format!("${n}")), "$3"), "{n}");
+        }
+        assert!(!covers(None, "$1"));
     }
 
     /// So much changed at once that nobody can say in which rooms: the rooms that are waited
@@ -2469,7 +3052,7 @@ mod tests {
         // The same room, not left: its local check runs off the loop without recounting,
         // then `ensure` promotes the missing room into a fetch.
         assert!(!own.ensure(&rooms, &LeftRooms::default()));
-        assert!(own.checking.contains(room));
+        assert!(own.checking.rooms.contains_key(room));
         assert!(own.tried.is_empty());
         assert!(!own.finished().await);
         assert!(own.missing.contains(room));
@@ -2495,7 +3078,7 @@ mod tests {
         let mut own = OwnMembers::default();
         // `ensure` is non-blocking: the local store check runs in `checks`, not inline.
         assert!(!own.ensure(&rooms, &left));
-        assert!(own.checking.contains(room));
+        assert!(own.checking.rooms.contains_key(room));
         assert!(own.fine.is_empty());
         assert!(own.tried.is_empty());
         // A "known" outcome moves the room to `fine` without triggering a recount or
@@ -2505,10 +3088,243 @@ mod tests {
         assert!(own.tried.is_empty());
         assert!(own.missing.is_empty());
         assert!(own.late.is_empty());
-        assert!(own.checking.is_empty());
+        assert!(own.checking.rooms.is_empty());
         assert!(!own.ensure(&rooms, &left));
         assert!(own.checks.is_empty());
         assert!(own.fetches.is_empty());
+    }
+
+    /// What is remembered of a room where we are not any more: nothing.
+    fn assert_nothing_is_remembered(own: &OwnMembers) {
+        let rooms = [&own.unruled, &own.fine, &own.tried, &own.missing];
+        assert_eq!(rooms.map(HashSet::len), [0; 4]);
+        let running = [
+            &own.awaited,
+            &own.checking,
+            &own.fetching,
+            &own.late_counting,
+        ];
+        assert_eq!(running.map(|of| of.rooms.len()), [0; 4]);
+        assert!(own.failed_checks.is_empty() && own.panic_counts.is_empty());
+        assert!(own.late.is_empty() && own.late_cached.is_empty() && own.late_stamp.is_empty());
+    }
+
+    #[tokio::test]
+    async fn nothing_is_remembered_of_a_room_once_we_are_out_of_it() {
+        use matrix_sdk::ruma::room_id;
+        use matrix_sdk_ui::room_list_service::RoomListItem;
+
+        let id = || room_id!("!known:localhost").to_owned();
+        let client = Server {
+            joined: vec!["!known:localhost"],
+            ..Server::default()
+        }
+        .client()
+        .await;
+        let running = || Running {
+            rooms: HashMap::from([(id(), 1)]),
+            started: 1,
+        };
+        let everything = || OwnMembers {
+            unruled: HashSet::from([id()]),
+            awaited: running(),
+            fetching: running(),
+            late_counting: running(),
+            fine: HashSet::from([id()]),
+            tried: HashSet::from([id()]),
+            checking: running(),
+            missing: HashSet::from([id()]),
+            failed_checks: HashMap::from([(id(), Instant::now())]),
+            panic_counts: HashMap::from([(id(), 1)]),
+            late: HashMap::from([(id(), HashMap::new())]),
+            late_cached: HashMap::from([(id(), LateCounts::default())]),
+            late_stamp: HashMap::from([(id(), (1, (1, 1), None))]),
+            client: Some(client.clone()),
+            ..OwnMembers::default()
+        };
+        let rooms = client.rooms().into_iter().map(RoomListItem::from).collect();
+        // Left here, though it looks joined still.
+        let left = LeftRooms::default();
+        left.mark(&id());
+        let mut own = everything();
+        own.ensure(&rooms, &left);
+        assert_nothing_is_remembered(&own);
+        // Left wherever; and then it goes from the list, too.
+        client.rooms().pop().unwrap().leave().await.unwrap();
+        for rooms in [rooms, Default::default()] {
+            let mut own = everything();
+            own.ensure(&rooms, &LeftRooms::default());
+            assert_nothing_is_remembered(&own);
+        }
+    }
+
+    /// What a task that runs for a room can answer.
+    #[derive(Clone, Copy, Debug)]
+    enum Answer {
+        /// Whether the member list came.
+        List(bool),
+        /// The members are fetched, and whether there are unread messages.
+        Fetch(bool),
+        /// Whether our membership is known; nothing, as it panicked.
+        Check(Option<bool>),
+        /// The late messages are counted, or all of them are done with.
+        Count { done: bool },
+    }
+
+    impl Answer {
+        fn start(self, own: &mut OwnMembers, room_id: OwnedRoomId) -> Task {
+            let running = match self {
+                Self::List(_) => &mut own.awaited,
+                Self::Fetch(_) => &mut own.fetching,
+                Self::Check(_) => &mut own.checking,
+                Self::Count { .. } => &mut own.late_counting,
+            };
+            running.start(room_id)
+        }
+
+        fn comes(self, own: &mut OwnMembers, task: Task) {
+            match self {
+                Self::List(came) => own.took_list::<()>(Ok((task, came))),
+                Self::Fetch(unread) => {
+                    own.took_fetch::<()>(Some(Ok((task, Some(unread)))));
+                }
+                Self::Check(known) => own.took_check::<()>(Some(Ok((task, known)))),
+                Self::Count { done } => {
+                    let outcome = LateCountOutcome {
+                        counts: LateCounts {
+                            late: (1, 1),
+                            beside: (0, 0),
+                        },
+                        known: HashMap::new(),
+                        done,
+                    };
+                    own.took_late::<()>(Some(Ok((task, Some(outcome)))));
+                }
+            }
+        }
+    }
+
+    /// A room is left and joined again while a task runs for it, and then that one answers.
+    /// Another of its kind may run for the room by then, whose answer still counts.
+    #[test]
+    fn an_answer_from_before_we_left_a_room_changes_nothing_once_we_joined_it_again() {
+        let id = || matrix_sdk::ruma::room_id!("!r:localhost").to_owned();
+        let remembered = |own: &OwnMembers| {
+            (
+                (own.unruled.clone(), own.fine.clone(), own.missing.clone()),
+                (own.panic_counts.clone(), own.failed_checks.clone()),
+                (own.late.clone(), own.late_stamp.clone()),
+                own.late_cached.get(&id()).map(|counts| counts.late),
+            )
+        };
+        let answers = [
+            Answer::List(true),
+            Answer::List(false),
+            Answer::Fetch(true),
+            Answer::Check(Some(true)),
+            Answer::Check(Some(false)),
+            Answer::Check(None),
+            Answer::Count { done: false },
+            Answer::Count { done: true },
+        ];
+        let mut wrong = Vec::new();
+        for answer in answers {
+            for another in [false, true] {
+                let mut own = OwnMembers::default();
+                let old = answer.start(&mut own, id());
+                own.forget_left(&Default::default(), &LeftRooms::default());
+                assert_nothing_is_remembered(&own);
+                own.unruled.insert(id());
+                own.late.insert(id(), HashMap::new());
+                own.late_stamp.insert(id(), (1, (0, 0), None));
+                let new = another.then(|| answer.start(&mut own, id()));
+                let before = remembered(&own);
+                answer.comes(&mut own, old);
+                if remembered(&own) != before {
+                    wrong.push(format!("{answer:?} was taken, another: {another}"));
+                }
+                if let Some(new) = new {
+                    answer.comes(&mut own, new);
+                    if remembered(&own) == before {
+                        wrong.push(format!("{answer:?} of the new one was not taken"));
+                    }
+                }
+            }
+        }
+        assert_eq!(wrong, [""; 0]);
+    }
+
+    /// Nor is a room waited for that nobody can answer for.
+    #[tokio::test]
+    async fn a_named_room_is_given_up_when_nobody_can_answer_for_it() {
+        use matrix_sdk::ruma::room_id;
+        use matrix_sdk_ui::room_list_service::RoomListItem;
+
+        let (new, gone) = (room_id!("!new:localhost"), room_id!("!gone:localhost"));
+        let client = Server {
+            without_members: vec![new.as_str()],
+            ..Server::default()
+        }
+        .client()
+        .await;
+        let left = LeftRooms::default();
+        let mut own = OwnMembers {
+            client: Some(client.clone()),
+            ..OwnMembers::default()
+        };
+        own.is_unruled(new.to_owned());
+        own.is_unruled(gone.to_owned());
+        // The room list does not have the new one yet.
+        own.ensure(&Default::default(), &left);
+        assert_eq!(own.unruled, HashSet::from([new.to_owned()]));
+        let rooms = client.rooms().into_iter().map(RoomListItem::from).collect();
+        own.ensure(&rooms, &left);
+        let number = own.awaited.rooms[new];
+        let room_id = new.to_owned();
+        own.took_list::<()>(Ok((Task { room_id, number }, false)));
+        assert!(own.awaited.rooms.is_empty() && own.unruled.is_empty() && own.fine.is_empty());
+
+        for n in 0..2 * OwnMembers::MOST {
+            own.is_unruled(RoomId::parse(format!("!r{n}:localhost")).unwrap());
+        }
+        assert_eq!(own.unruled.len(), OwnMembers::MOST);
+    }
+
+    /// The members of a room will not come once we are out of it.
+    #[tokio::test]
+    async fn nobody_waits_for_the_members_of_a_room_that_we_left() {
+        let client = Server {
+            without_members: vec!["!new:localhost"],
+            ..Server::default()
+        }
+        .client()
+        .await;
+        let room = client.rooms().pop().unwrap();
+        let mut wait = std::pin::pin!(members_came(room.clone()));
+        let short = Duration::from_millis(100);
+        assert!(tokio::time::timeout(short, wait.as_mut()).await.is_err());
+        room.leave().await.unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(5), wait).await;
+        assert_eq!(ended, Ok(false));
+    }
+
+    #[tokio::test]
+    async fn once_nobody_names_rooms_nobody_is_asked_for_them() {
+        let id = matrix_sdk::ruma::room_id!("!r:localhost").to_owned();
+        let (name, named) = mpsc::unbounded_channel();
+        let mut own = OwnMembers {
+            named: Some(named),
+            ..OwnMembers::default()
+        };
+        name.send(id.clone()).unwrap();
+        assert!(!own.finished().await);
+        assert!(own.unruled.contains(&id));
+        drop(name);
+        let short = Duration::from_millis(100);
+        let ended = tokio::time::timeout(short, own.finished()).await;
+        assert!(ended.is_ok() && own.named.is_none());
+        let idle = tokio::time::timeout(short, own.finished()).await;
+        assert!(idle.is_err());
     }
 
     #[tokio::test]
@@ -2540,7 +3356,7 @@ mod tests {
         assert!(!own.ensure(&rooms, &left));
         assert!(own.missing.is_empty());
         assert_eq!(own.checks.len(), OwnMembers::CHECKS_AT_ONCE);
-        assert_eq!(own.checking.len(), OwnMembers::CHECKS_AT_ONCE);
+        assert_eq!(own.checking.rooms.len(), OwnMembers::CHECKS_AT_ONCE);
         while !own.checks.is_empty() {
             assert!(!own.finished().await);
             assert!(!own.ensure(&rooms, &left));
@@ -2606,7 +3422,7 @@ mod tests {
         });
         assert_eq!(own.checks.len(), 1);
         assert!(!own.finished().await);
-        assert!(own.checking.is_empty());
+        assert!(own.checking.rooms.is_empty());
         assert!(own.failed_checks.contains_key(room));
         assert!(!own.ensure(&rooms, &left));
         assert!(
@@ -2618,7 +3434,7 @@ mod tests {
         // 2. Belt-and-suspenders: even an uncaught panic directly in `checks` backs off
         // the room once `checks` empties rather than respawning forever.
         own.failed_checks.clear();
-        own.checking.insert(room.to_owned());
+        own.checking.start(room.to_owned());
         own.checks.spawn(async {
             panic!("uncaught raw check panic");
         });

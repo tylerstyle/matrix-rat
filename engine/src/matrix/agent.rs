@@ -39,6 +39,7 @@ pub use single::{Found, HeldFile};
 pub use upload::FileToSend;
 
 use super::MatrixEvent;
+use super::convert::Repeats;
 use super::paging::{self, PageError};
 use super::safety::IgnoredSet;
 use crate::agent::proto::{self, Msg, Page};
@@ -783,6 +784,7 @@ async fn read_latest(
     let give_up = Instant::now() + READ_BUDGET;
     let mut pages = 0;
     let mut done = false;
+    let mut repeats = Repeats::default();
     loop {
         // What the timeline has worked in meanwhile, without waiting for more.
         while let Some(Some(diffs)) = crate::wakers::next_now(changes.as_mut()).await {
@@ -790,7 +792,7 @@ async fn read_latest(
                 diff.apply(&mut items);
             }
         }
-        let found = messages(&items, &own, &ignored.borrow(), limit);
+        let found = messages(&items, &own, &ignored.borrow(), limit, &mut repeats);
         let at_start = items.iter().any(|item| item.is_timeline_start());
         if done || at_start || found.len() >= limit || pages == READ_PAGES {
             return Ok(found);
@@ -886,13 +888,14 @@ async fn watch_timeline(
     // page may hold none: who joined, what was set), within a few pages and a short
     // time, so that what is told first is what the room holds.
     let give_up = Instant::now() + WATCH_LOAD_BUDGET;
+    let mut repeats = Repeats::default();
     for _ in 0..WATCH_LOAD_PAGES {
         while let Some(Some(diffs)) = crate::wakers::next_now(changes.as_mut()).await {
             for diff in diffs {
                 diff.apply(&mut items);
             }
         }
-        if !messages(&items, &own, &ignored.borrow(), 1).is_empty()
+        if !messages(&items, &own, &ignored.borrow(), 1, &mut repeats).is_empty()
             || items.iter().any(|item| item.is_timeline_start())
         {
             break;
@@ -925,7 +928,7 @@ async fn watch_timeline(
         }
     }
     let keep = kept(keep, items.len());
-    Ok(follow(items, changes, &own, ignored, keep, tell).await)
+    Ok(follow(items, changes, &own, ignored, keep, repeats, tell).await)
 }
 
 /// How many items a timeline opened with `opened` of them may grow to before it is let
@@ -950,13 +953,15 @@ enum Followed {
 /// Tells (`tell`) the newest messages among `items` now, and again whenever
 /// `changes` or the ignore list change them, until the changes end, what is told is no
 /// longer taken, or `items` holds more than `keep` (what is told then is what it held
-/// at that point; the changes not taken in go with the timeline).
+/// at that point; the changes not taken in go with the timeline). `repeats` is the
+/// timeline's.
 async fn follow(
     mut items: Vector<Arc<TimelineItem>>,
     changes: impl Stream<Item = Vec<VectorDiff<Arc<TimelineItem>>>> + Unpin,
     own: &UserId,
     ignored: &mut watch::Receiver<IgnoredSet>,
     keep: usize,
+    mut repeats: Repeats,
     mut tell: impl FnMut(Vec<Msg>) -> bool,
 ) -> Followed {
     // A timeline's changes keep a waker on every poll that finds nothing (its skip
@@ -972,7 +977,7 @@ async fn follow(
     // The changes ended right after a batch: that is told first.
     let mut ended = false;
     loop {
-        let newest = messages(&items, own, &ignored.borrow(), WATCH_TAIL);
+        let newest = messages(&items, own, &ignored.borrow(), WATCH_TAIL, &mut repeats);
         if told.as_ref() != Some(&newest) {
             if !tell(newest.clone()) {
                 return Followed::Gone;
@@ -1025,7 +1030,8 @@ async fn follow(
 /// one. Deleted and unreadable messages are told as such. Everything is cleaned for a
 /// terminal and bounded; a message whose own id or whose sender's id cannot be
 /// handed out as it is, is left out (an id is never cut or changed). Each message is
-/// told once, also when the timeline shows it twice (see [`events_once`]).
+/// told once, also when the timeline shows it twice (see [`events_once`]; `repeats` is the
+/// timeline's).
 ///
 /// Only those are made: a timeline can hold far more (what a read loaded, a long
 /// day), and this runs on every change of a watched room.
@@ -1034,13 +1040,14 @@ pub(super) fn messages(
     own: &UserId,
     ignored: &IgnoredSet,
     most: usize,
+    repeats: &mut Repeats,
 ) -> Vec<Msg> {
     let now = crate::time::Zone::Local.now();
     let mut left_out = 0usize;
     // The newest [`SCAN`] items, oldest first, without walking the rest.
     let mut newest: Vec<&Arc<TimelineItem>> = items.iter().rev().take(SCAN).collect();
     newest.reverse();
-    let mut messages: Vec<Msg> = events_once(newest)
+    let mut messages: Vec<Msg> = events_once(newest, repeats)
         .into_iter()
         .rev()
         .filter_map(|item| {
@@ -1101,25 +1108,26 @@ pub(super) fn messages(
 }
 
 /// The events among `items`, each once: where its first copy stands, as its last copy
-/// has it, unless that one is still locked and another was decrypted. When a batch of
-/// events reaches a timeline while matrix-sdk-ui 0.19 builds it (fixed in 0.20.0), or
-/// one that fell behind its updates (fixed in 0.21.0; kept as a safety net, see
-/// `collect::without_repeats`), the timeline can show the batch twice, and what happens
-/// to those events later (an edit, a deletion) reaches only the trailing copy, while a
-/// decryption reaches the copy the SDK finds first; the app keeps them the same way
-/// (`convert::EventDedup`). Told twice, the stale copy would pass for a message changed
-/// back, and the trailing one for a message that is new.
+/// has it, unless that one is still locked and another was decrypted. A safety net, as
+/// `collect::without_repeats` and the app's (`convert::EventDedup`): in a timeline that
+/// shows a batch of events twice, what happens to them later (an edit, a deletion)
+/// reaches only the trailing copy, while a decryption reaches the copy the SDK finds
+/// first. Told twice, the stale copy would pass for a message changed back, and the
+/// trailing one for a message that is new.
 fn events_once<'a>(
     items: impl IntoIterator<Item = &'a Arc<TimelineItem>>,
+    repeats: &mut Repeats,
 ) -> Vec<&'a TimelineItem> {
     let mut events: Vec<&TimelineItem> = Vec::new();
     let mut at: HashMap<&EventId, usize> = HashMap::new();
+    let mut copies = 0;
     for item in items {
         let Some(event_id) = item.as_event().and_then(|event| event.event_id()) else {
             continue;
         };
         match at.entry(event_id) {
             Entry::Occupied(first) => {
+                copies += 1;
                 let kept = &mut events[*first.get()];
                 // Decryption goes one way only, and the SDK decrypts whichever copy
                 // it finds by position (a late key, keys from a file), often the
@@ -1135,6 +1143,7 @@ fn events_once<'a>(
             }
         }
     }
+    repeats.taken_out("agent", copies);
     events
 }
 
@@ -1235,7 +1244,7 @@ fn warning(shield: Shield) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::time::Duration;
 
     use matrix_sdk::RoomState;
@@ -1785,7 +1794,7 @@ mod tests {
 
     /// The items of a timeline of a room that holds the texts `said` (each an event id
     /// and what it says, all by the account itself), as the SDK shows them.
-    async fn shown(said: &[(&str, &str)]) -> Vector<Arc<TimelineItem>> {
+    pub(in crate::matrix) async fn shown(said: &[(&str, &str)]) -> Vector<Arc<TimelineItem>> {
         let me = crate::matrix::spaces::fake::ME;
         let said: Vec<_> = said.iter().map(|(id, body)| (*id, me, *body)).collect();
         let (server, room) = room_saying(&said).await;
@@ -1840,14 +1849,40 @@ mod tests {
         let own = UserId::parse(crate::matrix::spaces::fake::ME).unwrap();
         let none = IgnoredSet::default();
         assert_eq!(
-            said(&messages(&items, &own, &none, 10)),
+            said(&messages(&items, &own, &none, 10, &mut Repeats::default())),
             [("$a", "first"), ("$b", "as it is now")]
         );
         // Only the newest are made, when no more are wanted.
         assert_eq!(
-            said(&messages(&items, &own, &none, 1)),
+            said(&messages(&items, &own, &none, 1, &mut Repeats::default())),
             [("$b", "as it is now")]
         );
+    }
+
+    /// The log hears once of a timeline that shows events twice, however often it is
+    /// looked at, and nothing of the events.
+    #[tokio::test]
+    async fn the_log_says_once_that_a_timeline_shows_events_twice() {
+        let clean = shown(&[("$private-a", "secret words"), ("$private-b", "more")]).await;
+        let mut twice = clean.clone();
+        twice.extend(clean.iter().cloned());
+        let own = UserId::parse(crate::matrix::spaces::fake::ME).unwrap();
+        let none = IgnoredSet::default();
+        let looked = |items: &Vector<Arc<TimelineItem>>| {
+            crate::logging::logged("matrix_rat=debug", || {
+                let mut repeats = Repeats::default();
+                for _ in 0..3 {
+                    messages(items, &own, &none, 10, &mut repeats);
+                }
+            })
+        };
+        assert_eq!(looked(&clean), "");
+        let log = looked(&twice);
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert!(log.contains("net=\"agent\" copies=2"), "{log}");
+        for private in ["private", "secret", "localhost", "$", "@"] {
+            assert!(!log.contains(private), "{private} in the log: {log}");
+        }
     }
 
     /// What nobody sees of a message in an app is not handed to a program either, and the
@@ -1861,7 +1896,13 @@ mod tests {
         ])
         .await;
         let own = UserId::parse(crate::matrix::spaces::fake::ME).unwrap();
-        let told = messages(&items, &own, &IgnoredSet::default(), 10);
+        let told = messages(
+            &items,
+            &own,
+            &IgnoredSet::default(),
+            10,
+            &mut Repeats::default(),
+        );
         assert_eq!(
             said(&told),
             [("$a", "run it"), ("$b", "\u{2764}\u{fe0f} Donaudampfer")]
@@ -1885,7 +1926,13 @@ mod tests {
         let (server, room) = room_holding(vec![question, plain, answer]).await;
         let items = shown_in(server, room, &["$a", "$b", "$c"]).await;
         let own = UserId::parse(me).unwrap();
-        let told = messages(&items, &own, &IgnoredSet::default(), 10);
+        let told = messages(
+            &items,
+            &own,
+            &IgnoredSet::default(),
+            10,
+            &mut Repeats::default(),
+        );
         assert_eq!(
             said(&told),
             [("$a", "shall I delete it?"), ("$b", "no"), ("$c", "no")]
@@ -1917,7 +1964,7 @@ mod tests {
         let own = UserId::parse(me).unwrap();
         let none = IgnoredSet::default();
         let kinds = |items: &Vector<Arc<TimelineItem>>| {
-            messages(items, &own, &none, 10)
+            messages(items, &own, &none, 10, &mut Repeats::default())
                 .into_iter()
                 .map(|message| (message.event_id, message.kind))
                 .collect::<Vec<_>>()
@@ -1940,7 +1987,7 @@ mod tests {
         last_decrypted.extend(events(&readable));
         for items in [first_decrypted, last_decrypted] {
             assert_eq!(
-                said(&messages(&items, &own, &none, 10)),
+                said(&messages(&items, &own, &none, 10, &mut Repeats::default())),
                 [("$a", "first"), ("$b", "readable now")]
             );
             assert_eq!(kinds(&items)[1], ("$b".to_owned(), "text".to_owned()));
@@ -1996,7 +2043,16 @@ mod tests {
             true
         };
         assert_eq!(
-            follow(Vector::new(), changes, &own, &mut ignored, usize::MAX, tell).await,
+            follow(
+                Vector::new(),
+                changes,
+                &own,
+                &mut ignored,
+                usize::MAX,
+                Repeats::default(),
+                tell
+            )
+            .await,
             Followed::Ended
         );
         let told: Vec<_> = told.iter().map(|messages| said(messages)).collect();
@@ -2032,7 +2088,15 @@ mod tests {
             giver.end();
         };
         let (followed, ()) = tokio::join!(
-            follow(Vector::new(), changes, &own, &mut ignored, usize::MAX, tell),
+            follow(
+                Vector::new(),
+                changes,
+                &own,
+                &mut ignored,
+                usize::MAX,
+                Repeats::default(),
+                tell
+            ),
             turns
         );
         assert_eq!(followed, Followed::Ended);
@@ -2071,13 +2135,25 @@ mod tests {
             items.push_back(new.clone());
         }
         assert_eq!(
-            said(&messages(&items, &own, &none, WATCH_TAIL)),
+            said(&messages(
+                &items,
+                &own,
+                &none,
+                WATCH_TAIL,
+                &mut Repeats::default()
+            )),
             [("$new", "now")]
         );
         // One item less after it, and it is among what is looked at.
         items.pop_back();
         assert_eq!(
-            said(&messages(&items, &own, &none, WATCH_TAIL)),
+            said(&messages(
+                &items,
+                &own,
+                &none,
+                WATCH_TAIL,
+                &mut Repeats::default()
+            )),
             [("$old", "long ago"), ("$new", "now")]
         );
     }
@@ -2107,7 +2183,16 @@ mod tests {
             told.push(messages);
             true
         };
-        let followed = follow(Vector::new(), changes, &own, &mut ignored, 50, tell).await;
+        let followed = follow(
+            Vector::new(),
+            changes,
+            &own,
+            &mut ignored,
+            50,
+            Repeats::default(),
+            tell,
+        )
+        .await;
         assert_eq!(followed, Followed::Grown);
         assert_eq!(taken.get(), 51, "taken in beyond what is kept");
         let told: Vec<_> = told.iter().map(|messages| said(messages)).collect();

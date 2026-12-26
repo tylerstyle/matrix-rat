@@ -3,6 +3,8 @@
 
 use std::path::PathBuf;
 
+use futures::future::join_all;
+
 use super::house::{APP, House, Phone, Trouble};
 use crate::matrix::dehydrated::*;
 use crate::matrix::recovery::tests::answer_and_status;
@@ -42,7 +44,10 @@ impl App {
 
     fn starts(&self) -> (MatrixHandle, MatrixEventRx) {
         // As `serve` has it: without anything that is only the app's.
-        let options = WorkerOptions::agent(SecretStoreMode::File);
+        self.starts_with(WorkerOptions::agent(SecretStoreMode::File))
+    }
+
+    fn starts_with(&self, options: WorkerOptions) -> (MatrixHandle, MatrixEventRx) {
         spawn_with(worker_paths(&self.root, "app"), options)
     }
 
@@ -186,7 +191,7 @@ async fn whose_identity_it_is_now_is_asked_before_this_device_is_signed() {
     assert!(!phone.is_signed().await);
     house.identity_made_anew().await;
     let (signatures, _) = house.asked_about_keys();
-    recovery::sign_after_start(phone.client.clone()).await;
+    recovery::sign_after_start(phone.client.clone(), &recovery::SIGN_PAUSES).await;
     assert_eq!(house.asked_about_keys().0, signatures);
     assert!(!house.has_signed("FIRST"));
     assert!(!phone.is_signed().await);
@@ -198,22 +203,34 @@ async fn whose_identity_it_is_now_is_asked_before_this_device_is_signed() {
 /// The tries are over with the session, however it ends.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_tries_to_sign_this_device_end_with_the_session() {
-    for (name, end) in [
+    // Enough of them for all of `SIGN_TIME`: they do not end by themselves meanwhile.
+    static PAUSES: [Duration; 120] = {
+        let mut pauses = [Duration::from_millis(150); 120];
+        pauses[0] = Duration::ZERO;
+        pauses
+    };
+    let ends_so = [
         ("shutdown", Some(MatrixCmd::Shutdown)),
         ("logout", Some(MatrixCmd::Logout)),
         ("expired", None),
-    ] {
+    ];
+    let runs = ends_so.map(async |(name, end)| {
         let house = House::open().await;
         let app = App::new(name);
         app.is_not_signed(&house).await;
         let (signatures, _) = house.asked_about_keys();
-        let (handle, mut events) = app.starts();
+        let options = WorkerOptions {
+            sign_pauses: &PAUSES,
+            ..WorkerOptions::agent(SecretStoreMode::File)
+        };
+        let (handle, mut events) = app.starts_with(options);
         let first = async {
             while house.asked_about_keys().0 == signatures {
                 rt::sleep(Duration::from_millis(10)).await;
             }
         };
         rt::timeout(Duration::from_secs(60), first).await.unwrap();
+        let began = Instant::now();
         let left = match end {
             Some(MatrixCmd::Shutdown) => {
                 ends(handle, events).await;
@@ -232,14 +249,23 @@ async fn the_tries_to_sign_this_device_end_with_the_session() {
                 Some((handle, events))
             }
         };
-        let (tried, _) = house.asked_about_keys();
-        // Longer than the pauses before the second and the third try.
-        rt::sleep(Duration::from_secs(4)).await;
-        assert_eq!(house.asked_about_keys().0, tried, "{name}");
+        // (What was on its way at the end is in by then.)
+        rt::sleep(Duration::from_millis(500)).await;
+        // Each try asks for the account's keys first. It gets no further once the session's
+        // store is closed, so the signatures alone would not tell of it.
+        let asked = house.asked_about_keys();
+        // For about ten tries.
+        rt::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(house.asked_about_keys(), asked, "{name}");
+        assert!(
+            began.elapsed() < recovery::SIGN_TIME,
+            "{name}: over by itself"
+        );
         if let Some((handle, events)) = left {
             ends(handle, events).await;
         }
-    }
+    });
+    join_all(runs).await;
 }
 
 /// Signed, or without the key that signs: the server is not asked for anything.
@@ -252,8 +278,8 @@ async fn a_start_asks_nothing_for_a_device_that_is_signed_or_cannot_sign() {
     without_keys.look_around().await;
     assert!(!without_keys.is_signed().await);
     let before = house.requests();
-    recovery::sign_after_start(signed.client.clone()).await;
-    recovery::sign_after_start(without_keys.client.clone()).await;
+    recovery::sign_after_start(signed.client.clone(), &recovery::SIGN_PAUSES).await;
+    recovery::sign_after_start(without_keys.client.clone(), &recovery::SIGN_PAUSES).await;
     assert_eq!(house.requests(), before);
 }
 
@@ -272,7 +298,7 @@ async fn an_identity_that_is_not_the_accounts_yet_signs_nothing() {
     let status = phone.client.encryption().cross_signing_status().await;
     assert!(status.is_some_and(|status| status.has_self_signing));
     let before = house.asked_about_keys();
-    recovery::sign_after_start(phone.client.clone()).await;
+    recovery::sign_after_start(phone.client.clone(), &recovery::SIGN_PAUSES).await;
     assert_eq!(house.asked_about_keys(), (before.0, before.1 + 1));
     assert!(!house.has_signed("FIRST"));
 }

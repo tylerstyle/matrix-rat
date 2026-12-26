@@ -1,6 +1,6 @@
 //! Local repair for wedged 1-to-1 Olm sessions.
 //!
-//! `matrix-sdk-crypto 0.20.0` leaves two gaps when an incoming `m.room.encrypted`
+//! `matrix-sdk-crypto 0.21.0` leaves two gaps when an incoming `m.room.encrypted`
 //! to-device event fails Olm decryption (`OlmError::SessionWedged`):
 //!
 //! - When no Olm session exists for the sender device (`matrix-rust-sdk` #3427),
@@ -579,17 +579,6 @@ async fn run_worker(
         } else if next_recheck.is_none() {
             next_recheck = Some(Instant::now() + PENDING_RECHECK_INTERVAL);
         }
-        let recheck = async {
-            match next_recheck {
-                None => std::future::pending::<()>().await,
-                Some(deadline) => {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if !remaining.is_zero() {
-                        rt::sleep(remaining).await;
-                    }
-                }
-            }
-        };
         tokio::select! {
             maybe_candidate = rx.recv() => {
                 let Some(candidate) = maybe_candidate else {
@@ -631,7 +620,7 @@ async fn run_worker(
                     .await;
                 }
             }
-            () = recheck => {
+            () = rt::until(next_recheck) => {
                 next_recheck = None;
                 let lookup = ClientPeerLookup(&client);
                 let resolved = Box::pin(recheck_pending(
@@ -1308,32 +1297,7 @@ mod tests {
         }
 
         // Capture all tracing output from `log_outcome` across every branch.
-        #[derive(Clone, Default)]
-        struct Buf(Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for Buf {
-            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(data);
-                Ok(data.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Buf {
-            type Writer = Self;
-            fn make_writer(&'a self) -> Self::Writer {
-                self.clone()
-            }
-        }
-
-        let buf = Buf::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::TRACE)
-            .with_ansi(false)
-            .with_writer(buf.clone())
-            .finish();
-
-        tracing::subscriber::with_default(subscriber, || {
+        let logged = crate::logging::logged("trace", || {
             log_outcome(Ok(Ok(Vec::new())));
             log_outcome(Ok(Ok(vec![(
                 user_id!("@secret_alice:example.org").to_owned(),
@@ -1354,7 +1318,6 @@ mod tests {
             log_outcome(Ok(Err(matrix_sdk::Error::Http(Box::new(http_err)))));
         });
 
-        let logged = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
         assert!(logged.contains("sent unwedge dummy"), "{logged}");
         assert!(logged.contains("undelivered=1"), "{logged}");
         assert!(logged.contains("HTTP 403 M_FORBIDDEN"), "{logged}");
@@ -1409,7 +1372,7 @@ mod tests {
 
     /// Regression test for Bugs 6-D + 6-E (`matrix-rust-sdk` #7488): an existing Olm
     /// session older than `UNWEDGING_INTERVAL` (1 h) rolls back and wedges. Stock
-    /// `matrix-sdk-crypto 0.20` claims and saves a new Olm session `O_new` but never sends
+    /// `matrix-sdk-crypto 0.21.0` claims and saves a new Olm session `O_new` but never sends
     /// a PreKey `m.dummy` over it, leaving `m1` and `m2` (same outbound Megolm session)
     /// stuck on the key-backup copy (`InsecureSource`). With [`Unwedge`], `R2` sends the
     /// PreKey `m.dummy` over `O_new` without writing any chat message, `S` bumps

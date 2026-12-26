@@ -76,8 +76,8 @@ package `matrix-rat-web`, pinned by hash. GitHub mirrors branches and tags only.
 
 ## 3. How it is built
 
-About 500,000 lines of Rust with its tests, in a Cargo workspace since 1.2.0: the package
-`matrix-rat` at the root is the terminal app (`src/main.rs`, the command line),
+About 580,000 lines of Rust with its tests (at 1.9.2), in a Cargo workspace since 1.2.0:
+the package `matrix-rat` at the root is the terminal app (`src/main.rs`, the command line),
 `matrix-rat-engine` in `engine/` the library with everything else, which also builds for the
 browser, and `matrix-rat-web` in `web/` the browser's page around it. Before, one package: a binary crate up to 1.0.3, in 1.1 a library and the binary (945
 unit tests and 43 tests against a real homeserver at 0.7.0; 1034 and 44 at 0.8.0; 1109 and 45
@@ -110,7 +110,7 @@ besides 16 measurements that are run by hand, 14 at 1.8.0).
 and in the browser since 1.5.0 `matrix-sdk-indexeddb` too, all pinned exactly (every
 minor release breaks APIs); `ratatui` 0.30 on `crossterm` 0.29; `tokio`;
 `ratatui-image`, `image` and `imagesize` 0.15.0 for pictures; `comrak` for Markdown; `syntect` (pure-Rust matcher)
-for code colours; `nucleo-matcher` for fuzzy search; `toml` and `toml_edit` for the config
+for code colours; `nucleo-matcher` for fuzzy search; `toml_edit` for the config
 (comments survive a write-back); `zbus` and `notify-rust` for the desktop; `notify` for watching
 theme files; `insta` for snapshots. In the browser: vendored patched `ratzilla` in `web/vendor/ratzilla/`
 (its DOM grid with CSSOM diffing; its WebGL2 and canvas backends are cut),
@@ -289,9 +289,6 @@ robustness, run as this one was: research, a joint report, a review, a locked pl
 
 ### 6.2 Later, after 1.0.0 or by demand
 
-- **Stepping through pictures in the viewer** opened from a message: arrows at its sides and a swipe, to the room's
-  previous or next picture, as the viewer opened from **Media and files** already steps (the user, 2026-12-16, while
-  trying the 1.7 preview).
 - **Calls.** Step 0 shipped in 1.3.0 (`● call` in the room list, `"call in progress"` banner,
   incoming ringing/decline, and `V` / `"Open call"` to open the room's `matrix.to` link in the browser).
   In-app voice and video media wait until the SDK can join calls itself. Moved out of 1.6 by the user on
@@ -299,8 +296,6 @@ robustness, run as this one was: research, a joint report, a review, a locked pl
   able to support bridges, too, somehow": to watch whether the mautrix bridges learn calls). What the research for
   1.6 found (Tuwunel 2.1 issues LiveKit tokens itself, MSC4195; LiveKit, coturn and Element Call are in nixpkgs;
   matrix-sdk's `experimental-widgets`) is in [`history/1.5-plan.md`](history/1.5-plan.md).
-- **QR login.** matrix-sdk 0.20 has it behind `unstable-msc4388`; later (the user,
-  2026-11-27). With matrix-sdk 0.21 (its capability checks for MSC4388).
 - **Replacing the picture or file of a sent message** by an edit (matrix-sdk 0.20,
   `edit_with_attachment`): 1.4.0 at the earliest, if it proves useful (the user, 2026-11-27). Left out of 1.6:
   Signal and WhatsApp edit only text, so an edited attachment never reaches a bridged chat.
@@ -329,16 +324,15 @@ robustness, run as this one was: research, a joint report, a review, a locked pl
   code had said H.264). Chrome, Edge and Safari on computers and the phones play HEVC; desktop Firefox and computers
   without HEVC hardware do not.
 - **Media on the user's server** (the user, 2026-12-11): how long Tuwunel keeps media, pruning, disk limits.
-- **From the feature-parity list of 2026-12-09, not in 1.6:** key export and import in the browser (matrix-sdk
-  0.20 offers them only outside the browser, with a file path); `Ctrl-G` search in the browser (the index is
-  native only); dehydrated devices and history shared on invite (with matrix-sdk 0.21); sending one's location and
-  live location; LaTeX; reporting a person or a room; GIF search; cropping and rotating before sending; gallery
-  messages (MSC4274); animated pictures and stickers; blurhash placeholders; exports beyond `/archive`; more room
-  settings (guest access, server ACLs, the directory, a join rule restricted to a space); custom tags, sorting and
-  sections in the room list, left rooms, push rules beyond keywords; classic SSO, changing the password, 3PIDs, the
-  extended profile, presence; resetting cross-signing, QR verification, excluding insecure devices (MSC4153); the
-  server's own search, thread subscriptions (MSC4306); help with a bridge's login, a bridge's limits, disappearing
-  timers, view-once, vCards, message requests, per-message profiles (MSC4144), bridged link previews.
+- **From the feature-parity list of 2026-12-09, what has not shipped since:** key export and import in the browser
+  (matrix-sdk 0.21 offers them only outside the browser, with a file path); `Ctrl-G` search in the browser (the
+  index is native only); sending one's location and live location; LaTeX; reporting a person or a room; GIF search;
+  cropping and rotating before sending; gallery messages (MSC4274); exports beyond `/archive`; server ACLs in the
+  room settings; custom tags, sorting and sections in the room list, left rooms, push rules beyond keywords; classic
+  SSO, changing the password, 3PIDs, the extended profile, presence; resetting cross-signing, QR verification,
+  excluding insecure devices (MSC4153); the server's own search, thread subscriptions (MSC4306); help with a
+  bridge's login, a bridge's limits, disappearing timers, view-once, vCards, message requests, per-message profiles
+  (MSC4144), bridged link previews.
 
 ### 6.3 Not wanted or not pursued
 
@@ -372,7 +366,7 @@ robustness, run as this one was: research, a joint report, a review, a locked pl
   from a new invitation. Left as it is on the reviewer's advice.
 - **Signing another session out** on a homeserver that has handed its accounts to an
   authentication service goes through that service's page; the app only links there.
-- **Room keys cannot be exported or imported in the browser**: matrix-sdk 0.20 offers both only
+- **Room keys cannot be exported or imported in the browser**: matrix-sdk 0.21 offers both only
   outside the browser, with a file path. There the history is unlocked with the recovery key or
   by verifying from another device. Key backup and recovery are set up here since 1.6, in both
   apps ([`history/1.6-plan.md`](history/1.6-plan.md), item 8); a key backup that another app made without recovery is neither used nor
@@ -384,6 +378,7 @@ robustness, run as this one was: research, a joint report, a review, a locked pl
   the ARM64 glibc of nixpkgs) on 2026-12-04: `--version`, `--help`, `doctor` and the demo's screen and
   keys worked. On real ARM hardware it has still not run.
 - **Running under WSL** is described in the README and untried.
+- **A config file with a bad value** (0.8) has not been tried by the user yet.
 - **The test homeserver** (continuwuity) sends only the text of a thread's newest reply, so the
   threads list shows no "who and when" there; and one test with two accounts waiting for a
   member count failed once in 120 runs, during a network interruption, unexplained.
@@ -431,7 +426,7 @@ robustness, run as this one was: research, a joint report, a review, a locked pl
   loses or rolls back its Olm session with a peer and misses an `m.room_key` to-device event,
   key backup can still decrypt the message (`InsecureSource`), leaving the timeline stuck on
   "sender not confirmed" until the receiver happens to message that peer. `matrix-sdk-crypto
-  0.20.0` leaves two gaps in its own unwedging: when no Olm session exists for the sender
+  0.21.0` still leaves two gaps in its own unwedging: when no Olm session exists for the sender
   device (`matrix-rust-sdk` #3427), `mark_device_as_wedged` does nothing; and when an existing
   session is older than the one-hour `UNWEDGING_INTERVAL`, it claims a fresh one-time key and
   saves the new session, but encrypts its `m.dummy` over the old session before saving the new
@@ -461,8 +456,8 @@ robustness, run as this one was: research, a joint report, a review, a locked pl
 - In a room that holds no message at all, what is written between an agent's first wait or
   read and its next call is not handed over, unless the agent sent something first. The MCP
   server cannot tell an empty room from one whose messages could not be loaded, and taking
-  the second for the first made old history news. `serve` would have to say whether a read
-  reached the room's start.
+  the second for the first made old history news. Since 1.9.1 `serve` says when a read
+  reached the room's start (`"start": true`); the MCP server does not use it for this yet.
 - When the user verifies a device, or a key comes late, messages that were shown as
   untrusted or unreadable before are handed over as theirs, however old; the tool's
   description tells the agent to look at the time.
@@ -471,4 +466,3 @@ robustness, run as this one was: research, a joint report, a review, a locked pl
   before and edited since comes again with the next wait.
 - Seen once and not again in seven tries: a `read` right after the first `send` of a fresh
   `serve` listed the new message twice.
-- A config file with a bad value (0.8) has not been tried by the user yet.

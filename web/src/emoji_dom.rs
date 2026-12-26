@@ -53,6 +53,8 @@ const PROBE_FONT: &str = "16px \"Apple Color Emoji\", \"Segoe UI Emoji\", \"Noto
 struct TofuProbe {
     canvas: HtmlCanvasElement,
     ctx: CanvasRenderingContext2d,
+    /// Whether anything drawn on the canvas can be read back.
+    draws: bool,
     baseline: Option<GlyphProbe>,
     double_baseline: Option<GlyphProbe>,
     single_em_w: f64,
@@ -81,6 +83,9 @@ impl TofuProbe {
         ctx.set_text_align("center");
         ctx.set_text_baseline("middle");
         let init = render_probe_strip(&ctx, &["😀", "\u{10FFFD}", "\u{10FFFD}\u{10FFFD}"]);
+        let draws = init
+            .as_ref()
+            .is_some_and(|probes| probes.iter().any(|probe| probe.ink_pixels > 0));
         let single_em_w = init
             .as_ref()
             .and_then(|v| v.first().copied())
@@ -91,6 +96,7 @@ impl TofuProbe {
         Some(Self {
             canvas,
             ctx,
+            draws,
             baseline,
             double_baseline,
             single_em_w,
@@ -125,6 +131,7 @@ impl TofuProbe {
                 };
                 let hide = emoji::should_hide_glyph(
                     glyph,
+                    self.draws,
                     self.baseline.as_ref(),
                     self.double_baseline.as_ref(),
                     Some(&sample),

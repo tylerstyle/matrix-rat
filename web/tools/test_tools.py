@@ -1460,6 +1460,78 @@ class SmokeScriptTests(unittest.TestCase):
         for fixed in ("leftovers-live", "files", "olm-unwedge", "wake"):
             self.assertIn(fixed, else_parts)
 
+    def test_what_must_not_come_out_is_found_and_told_without_the_value(self) -> None:
+        node = shutil.which("node")
+        self.assertIsNotNone(node, "node must be on PATH")
+        module = (REPO_ROOT / "web" / "check" / "looked-for.mjs").as_uri()
+        harness = f"""
+import assert from "node:assert/strict";
+import {{ LookedFor }} from "{module}";
+const key = "EsT1 aB2c dE3f gH4j kL5m nP6q rS7t uV8w xY9z Ab1C De2F Gh3J";
+const groups = key.split(" ");
+const noted = new LookedFor();
+noted.recoveryKey(key);
+noted.secret("password", "bobpass", undefined, null, "");
+noted.kept({{ store: "mr-0123456789", tokens: {{ access: "tok/access+1" }}, user: "@ann:example.org", device: "ANNSDEVICE" }});
+noted.answered(null);
+const found = (...lines) => noted.inConsole(lines);
+
+// Any two neighbouring groups of a key, whatever sign stands between them.
+for (let at = 1; at < groups.length; at++) {{
+  for (const between of [" ", "", "+", "%20", "%2B", "\\n", '","', "', '", " - "]) {{
+    const two = groups[at - 1] + between + groups[at];
+    assert.deepEqual(found("quiet", `before ${{two}} after`),
+      [{{ kind: "key", length: two.length, line: "before … after" }}]);
+  }}
+}}
+// The whole key and a part of it are one find each, and nothing is left of them in the line.
+assert.deepEqual(found(`x${{key}}x`), [{{ kind: "key", length: 59, line: "x…x" }}]);
+assert.deepEqual(found(`x${{groups.join("")}}x`), [{{ kind: "key", length: 48, line: "x…x" }}]);
+assert.deepEqual(found(`x ${{groups.slice(3, 6).join(" ")}} x`), [{{ kind: "key", length: 9, line: "x … x" }}]);
+// One group alone is no find, nor are two that do not stand next to each other.
+for (const group of groups) assert.deepEqual(found(`a word with ${{group}} in it`), []);
+assert.deepEqual(found(`${{groups[0]}} ${{groups[2]}}`), []);
+assert.deepEqual(found(`${{groups[0]}} and ${{groups[1]}}`), []);
+// The whole key as a list of its groups: one find, and none of them is left.
+const listed = found(JSON.stringify(groups));
+assert.deepEqual(listed.map((one) => [one.kind, one.line]), [["key", '["…"]']]);
+assert.equal(noted.masked(`one ${{groups[4]}} stays`), `one ${{groups[4]}} stays`);
+
+// Two values in one line are two finds, and neither shows the other.
+assert.deepEqual(found("bobpass for ANNSDEVICE"), [
+  {{ kind: "password", length: 7, line: "… for …" }},
+  {{ kind: "device", length: 10, line: "… for …" }},
+]);
+// The addresses of the Matrix API name accounts and devices. A key and a token they must not
+// hold, however they are written there.
+const inAddresses = (address) => noted.inAddresses([address]).map((one) => [one.kind, one.length, one.line]);
+assert.deepEqual(inAddresses("http://h/user/%40ann%3Aexample.org/ANNSDEVICE"), []);
+assert.deepEqual(inAddresses(`http://h/?q=${{encodeURIComponent(groups.slice(1, 3).join(" "))}}`), [["key", 11, "http://h/?q=…"]]);
+assert.deepEqual(inAddresses(`http://h/?${{new URLSearchParams({{ q: key }})}}`), [["key", 9, "http://h/?q=…"]]);
+assert.deepEqual(inAddresses("http://h/?q=tok%2Faccess%2B1&u=%40ann%3Aexample.org"), [["token", 12, "http://h/?q=…&u=…"]]);
+
+// A value that chance can find is told of, and one without a kind is not taken.
+assert.deepEqual(noted.tooShort(), []);
+noted.named("device", "ABCD");
+assert.deepEqual(noted.tooShort(), ["device, 4 characters"]);
+assert.throws(() => noted.secret("a-token-given-alone"), (error) => !error.message.includes("a-token"));
+"""
+        done = subprocess.run(
+            [node, "--input-type=module", "-e", harness], capture_output=True, text=True, check=False
+        )
+        self.assertEqual(done.returncode, 0, msg=f"stdout={done.stdout}\nstderr={done.stderr}")
+
+    def test_every_value_noted_in_the_smoke_check_has_its_kind(self) -> None:
+        check = REPO_ROOT / "web" / "check"
+        module = (check / "looked-for.mjs").read_text(encoding="utf-8")
+        kinds = set(re.findall(r'"(\w+)"', re.search(r"const KINDS = new Set\(\[(.*?)\]\);", module, re.DOTALL).group(1)))
+        smoke_mjs = (check / "smoke.mjs").read_text(encoding="utf-8")
+        given = re.findall(r"\bnoted\.(?:secret|named)\(\s*([^,)]+)", smoke_mjs)
+        self.assertGreater(len(given), 50)
+        self.assertEqual(sorted({one for one in given if one.strip('"') not in kinds or one[0] != '"'}), [])
+        # Nothing is noted past it: not in a list of its own, and no key group by group.
+        self.assertEqual(re.findall(r"\bsecrets\.push\(|(?<![.\w])secret\(|key\.split\(", smoke_mjs), [])
+
     def test_the_parts_of_the_firefox_round_are_the_ones_its_script_names(self) -> None:
         check = REPO_ROOT / "web" / "check"
         parts = re.findall(r"^parts\.(\w+) = async", (check / "firefox.mjs").read_text(encoding="utf-8"), re.MULTILINE)
@@ -2048,6 +2120,10 @@ class PrecompressTests(unittest.TestCase):
             kept.append(re.findall(r'"([^"]+)"', found[1]))
         self.assertEqual(kept[0], kept[1])
         self.assertIn("overlay", kept[0])
+        # The mark that gives them the whole page.
+        self.assertIn('class_list().add_1("mr-stopped")', rust)
+        self.assertIn('classList.add("mr-stopped")', script)
+        self.assertIn("\nbody.mr-stopped {", (REPO_ROOT / "web" / "style.css").read_text(encoding="utf-8"))
 
     def test_crash_overlay_scaffold_enforces_allowlist_first_wins_unsaved_hint_and_focus(self) -> None:
         """Findings #4, #18, #21, A7-8, A7-9, N3/N4: execute web/crash_overlay.js (with db_gate.js) in Node."""
@@ -2082,6 +2158,7 @@ function runScaffold({
     "new-search": "new-window", "new-sound": "new-window",
   };
   const partOf = (id) => PARTS[id] ?? /^(?:bar|overlay)(?=-)/.exec(id)?.[0] ?? id;
+  const bodyClasses = new Set();
   let activeElement = null;
   let lastFocusOpts = null;
   let reloadCount = 0;
@@ -2208,7 +2285,7 @@ function runScaffold({
   let refusedOnce = false;
   const document = {
     get activeElement() { return activeElement; },
-    body: { get childNodes() { return inBody; } },
+    body: { get childNodes() { return inBody; }, classList: { add(...cs) { for (const c of cs) bodyClasses.add(c); } } },
     getElementById(id) { return inBody.includes(attrsMap.get(partOf(id))) ? attrsMap.get(id) : null; },
     querySelector(sel) {
       if (sel === 'meta[name="build"]') {
@@ -2336,6 +2413,8 @@ function runScaffold({
     byId: (id) => attrsMap.get(id),
     onPage: () => inBody.map((node) => node.id ?? "text"),
     putOnPage: (node) => { inBody.push(node); },
+    // The crash window and the bar have the whole page (web/style.css).
+    wholePage: () => bodyClasses.has("mr-stopped"),
     localStorage,
     sessionStorage,
     swMessageListeners,
@@ -3056,11 +3135,12 @@ async function checkBarReload() {
       const about = name + ", " + what;
       const run = start();
       run.api.noteOwnLogin(true);
-      assert.ok(run.onPage().includes("term-wrap"), about);
+      assert.ok(run.onPage().includes("term-wrap") && !run.wholePage(), about);
       run.sessionStore.set("mr.open_room", "a room's ID");
       run.sessionStore.set("mr.load_again", "1");
       stop(run);
       assert.deepStrictEqual(run.onPage(), ["bar", "overlay"], about);
+      assert.ok(run.wholePage(), about);
       for (const other of Object.values(goesOn)) run.touch(other);
       run.windowObj.dispatchEvent("storage", { storageArea: run.localStorage, key: "mr.passphrase", newValue: null });
       assert.strictEqual(run.getReloadCount(), 0, about + ": the login lives");

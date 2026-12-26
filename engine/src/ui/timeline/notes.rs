@@ -99,17 +99,7 @@ fn note_rows(
     let row = |spans: Vec<Span<'static>>| {
         let mut line = vec![Span::raw(INDENT), Span::styled(BAR, quiet)];
         line.extend(spans);
-        Row {
-            line: Line::from(line),
-            msg: Some(msg),
-            source: msg,
-            hits: Vec::new(),
-            image: None,
-            big: None,
-            emotes: Vec::new(),
-            audio: None,
-            free: super::Free::End,
-        }
+        Row::plain(Line::from(line), Some(msg))
     };
     let label = format!("{}: ", kind.label());
     let (text, style) = match &note.state {

@@ -55,9 +55,7 @@ pub use formats::{Format, Formats};
 #[cfg(not(target_family = "wasm"))]
 pub use play::run;
 #[cfg(not(target_family = "wasm"))]
-pub(crate) use temp::random_hex;
-#[cfg(not(target_family = "wasm"))]
-pub use temp::{private_dir, remove_leftovers, socket_path};
+pub use temp::{remove_leftovers, socket_path};
 
 /// The largest file played here: the size at which saving asks first. A larger one is
 /// saved (`s`) and played elsewhere.

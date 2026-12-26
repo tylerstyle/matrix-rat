@@ -74,7 +74,10 @@ fn ignore_list_changes(
 }
 
 impl IgnoreTracker {
+    /// To be started before the sync: what the first answer says of the list is heard of.
     pub(super) async fn start(client: Client, events: crate::matrix::MatrixEventTx) -> Self {
+        // (Here, not in the task: that has its first turn whenever it has.)
+        let mut changes = Some(ignore_list_changes(&client));
         let initial = match read_ignored_content(&client).await {
             Ok(content) => content,
             Err(err) => {
@@ -93,7 +96,9 @@ impl IgnoreTracker {
 
             loop {
                 let run_once = async {
-                    let mut stream = ignore_list_changes(&client);
+                    let mut stream = changes
+                        .take()
+                        .unwrap_or_else(|| ignore_list_changes(&client));
                     loop {
                         tokio::select! {
                             op = op_rx.recv() => {
@@ -500,6 +505,62 @@ mod tests {
             reported,
             Err("the server did not answer in time".to_owned())
         );
+    }
+
+    /// The first answer of the server says who is ignored, and the tracker's task had no turn
+    /// before that.
+    #[test]
+    fn a_change_of_the_ignore_list_before_the_trackers_first_turn_is_heard_of() {
+        use crate::matrix::spaces::fake;
+
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        // The tracker's task is on a runtime of its own, which stands still at first.
+        let (main, trackers) = (runtime(), runtime());
+        let (tracker, _client, _server) = main.block_on(async {
+            let syncs = std::sync::atomic::AtomicUsize::new(0);
+            let server = fake::Server::answering(
+                serde_json::json!({}),
+                Box::new(move |request| {
+                    let sync = request.path.ends_with("/sync");
+                    if !sync || syncs.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                        return None;
+                    }
+                    let list = serde_json::json!({
+                        "type": "m.ignored_user_list",
+                        "content": { "ignored_users": { "@bob:localhost": {} } },
+                    });
+                    let answer = serde_json::json!({
+                        "next_batch": "s2",
+                        "account_data": { "events": [list] },
+                    });
+                    Some(fake::Reply::Json(answer.to_string()))
+                }),
+            )
+            .await;
+            let client = fake::client(&server).await;
+            let (events, _shown) = crate::matrix::matrix_event_channel();
+            let mut start = std::pin::pin!(IgnoreTracker::start(client.clone(), events));
+            let tracker = std::future::poll_fn(|cx| {
+                let _there = trackers.enter();
+                start.as_mut().poll(cx)
+            })
+            .await;
+            client.sync_once(SyncSettings::default()).await.unwrap();
+            (tracker, client, server)
+        });
+        let mut ignored = tracker.subscribe();
+        let heard = trackers.block_on(async {
+            let heard = ignored.wait_for(|ignored| !ignored.is_empty());
+            tokio::time::timeout(Duration::from_secs(2), heard)
+                .await
+                .is_ok()
+        });
+        assert!(heard);
     }
 
     /// A search of the user directory the server never answers ends after its budget,

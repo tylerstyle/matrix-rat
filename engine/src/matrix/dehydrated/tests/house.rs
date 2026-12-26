@@ -212,8 +212,9 @@ impl State {
                 .iter()
                 .map(|(kind, content)| json!({ "type": kind, "content": content }))
                 .collect();
+            // (Another name each time: the SDK takes no answer in twice.)
             return json(json!({
-                "next_batch": "s1",
+                "next_batch": TransactionId::new(),
                 "account_data": { "events": events },
                 "device_one_time_keys_count": { "signed_curve25519": 50 },
             }));

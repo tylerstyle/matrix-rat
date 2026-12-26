@@ -7,10 +7,9 @@
 //! ([`stop_tools`]): the runtime waits for its blocking threads when it is dropped, and
 //! a clipboard owner that does not answer would hold quitting for seconds.
 
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Mutex, PoisonError};
@@ -18,6 +17,7 @@ use std::time::Duration;
 
 use super::{Failure, Kind, Ran, Request, TempPicture, Tool, check, choose, tools};
 use crate::audio::READ_GRACE;
+use crate::paths::private_files::{self, Leftover, new_file, private_dir};
 use crate::time::Instant;
 use crate::upload::FALLBACK_LIMIT;
 
@@ -43,37 +43,20 @@ pub fn tools_from_env() -> Vec<Tool> {
 impl TempPicture {
     /// Writes `bytes` to a new file in `dir` (made if need be, owner-only), named after
     /// the time, such as `pasted-20261115-143012.png`: the name is what the room sees.
-    /// A folder that is not this user's own (a link to one elsewhere, another's) is
-    /// refused (see `audio::private_dir`).
     fn create(dir: &Path, kind: Kind, bytes: &[u8]) -> io::Result<Self> {
-        crate::audio::private_dir(dir)?;
+        private_dir(dir)?;
         // In UTC: a local time would tell the room the sender's time zone.
         let stamp = jiff::Timestamp::now().strftime("%Y%m%d-%H%M%S");
-        let mut last = io::Error::from(io::ErrorKind::AlreadyExists);
-        for n in 1..=8 {
-            let name = match n {
-                1 => format!("{PASTED}{stamp}.{}", kind.extension()),
-                n => format!("{PASTED}{stamp}-{n}.{}", kind.extension()),
-            };
-            let path = dir.join(name);
-            // `create_new` never follows a link someone else put there.
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&path)
-            {
-                Ok(mut file) => {
-                    // Removed by `Drop` also if writing fails.
-                    let picture = Self { path };
-                    file.write_all(bytes)?;
-                    return Ok(picture);
-                }
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => last = err,
-                Err(err) => return Err(err),
-            }
-        }
-        Err(last)
+        let (path, mut file) = new_file(|attempt| {
+            dir.join(match attempt {
+                0 => format!("{PASTED}{stamp}.{}", kind.extension()),
+                n => format!("{PASTED}{stamp}-{}.{}", n + 1, kind.extension()),
+            })
+        })?;
+        // Removed by `Drop` also if writing fails.
+        let picture = Self { path };
+        file.write_all(bytes)?;
+        Ok(picture)
     }
 }
 
@@ -84,21 +67,9 @@ impl Drop for TempPicture {
 }
 
 /// Removes the pictures an earlier run left in `dir` (killed, or ended while one waited
-/// to be sent), by our own names only. A folder that is not there is fine; a link is
-/// not followed.
+/// to be sent), by our own names only.
 pub fn remove_leftovers(dir: &Path) {
-    if !fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()) {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let ours = entry.file_name().to_string_lossy().starts_with(PASTED);
-        if ours && entry.file_type().is_ok_and(|kind| !kind.is_dir()) {
-            let _ = fs::remove_file(entry.path());
-        }
-    }
+    private_files::remove_leftovers(dir, Leftover::Files, &[PASTED]);
 }
 
 /// The tools running now, to be killed at once when the app ends.

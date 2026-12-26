@@ -417,36 +417,49 @@ impl BridgeFetcher {
     }
 }
 
-/// Clears `room_id` from `pending` if `fetch_one` returns early or is aborted on shutdown.
+/// The room `fetch_one` looks up. However the lookup ends (an answer, an early return, a
+/// panic, an abort on shutdown), the room is no longer `pending` then and the open
+/// timelines are woken, so that they apply the real rule, also to a room that turned out
+/// to be unbridged (fail closed). Only a lookup that is queued again leaves both.
 struct PendingGuard {
-    cache: Arc<Mutex<Cache>>,
+    states: BridgeStates,
+    own_refresh: Arc<watch::Sender<u64>>,
     room_id: String,
-    armed: bool,
+    mark: PendingMark,
+}
+
+/// What has become of the room's `pending` mark.
+enum PendingMark {
+    /// Still set.
+    Set,
+    /// Taken off under the lock that stored what the lookup brought. The room may have
+    /// been marked for a new lookup since, which is not this one's to undo.
+    Cleared,
+    /// It stays: the room is in the queue again.
+    Requeued,
 }
 
 impl PendingGuard {
-    fn new(cache: Arc<Mutex<Cache>>, room_id: String) -> Self {
+    fn new(states: &BridgeStates, own_refresh: &Arc<watch::Sender<u64>>, room_id: String) -> Self {
         Self {
-            cache,
+            states: states.clone(),
+            own_refresh: own_refresh.clone(),
             room_id,
-            armed: true,
+            mark: PendingMark::Set,
         }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
     }
 }
 
 impl Drop for PendingGuard {
     fn drop(&mut self) {
-        if self.armed {
-            self.cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .pending
-                .remove(&self.room_id);
+        match self.mark {
+            PendingMark::Set => {
+                self.states.lock().pending.remove(&self.room_id);
+            }
+            PendingMark::Cleared => {}
+            PendingMark::Requeued => return,
         }
+        self.own_refresh.send_modify(|n| *n = n.wrapping_add(1));
     }
 }
 
@@ -804,15 +817,11 @@ async fn fetch_one(
     owned_room_id: OwnedRoomId,
 ) {
     let room_key = owned_room_id.to_string();
-    let mut guard = PendingGuard::new(states.0.clone(), room_key.clone());
+    let mut guard = PendingGuard::new(states, own_refresh, room_key.clone());
     let Some(room) = client.get_room(&owned_room_id) else {
-        drop(guard);
-        own_refresh.send_modify(|n| *n = n.wrapping_add(1));
         return;
     };
     if room.state() != RoomState::Joined || left.gone(&room) {
-        drop(guard);
-        own_refresh.send_modify(|n| *n = n.wrapping_add(1));
         return;
     }
     let started_lag = states.lag_epoch();
@@ -830,14 +839,13 @@ async fn fetch_one(
             cache.record_fetched(&room_key, EntryMap::new());
             cache.merged(&room_key, &store)
         };
-        guard.disarm();
+        guard.mark = PendingMark::Cleared;
         if !merged.networks.is_empty() {
             let _ = events.send(MatrixEvent::RoomBridges {
                 room_id: room_key,
                 networks: merged.networks,
             });
         }
-        own_refresh.send_modify(|n| *n = n.wrapping_add(1));
         return;
     }
     let req = build_bridge_state_request(owned_room_id.clone());
@@ -846,8 +854,6 @@ async fn fetch_one(
     match answer {
         Ok(Ok(response)) => {
             if room.state() != RoomState::Joined || left.gone(&room) {
-                drop(guard);
-                own_refresh.send_modify(|n| *n = n.wrapping_add(1));
                 return;
             }
             let mut parsed = EntryMap::new();
@@ -893,34 +899,26 @@ async fn fetch_one(
                     )
                 }
             };
-            guard.disarm();
             if requeued {
+                guard.mark = PendingMark::Requeued;
                 notify.notify_one();
                 return;
             }
+            guard.mark = PendingMark::Cleared;
             if let Some(networks) = networks_changed {
                 let _ = events.send(MatrixEvent::RoomBridges {
                     room_id: room_key,
                     networks,
                 });
             }
-            // Always wake open timelines so `pending: true -> false` applies the real rule
-            // even when the room turned out to be unbridged (fail closed).
-            own_refresh.send_modify(|n| *n = n.wrapping_add(1));
         }
         Ok(Err(err)) => {
             tracing::debug!(
                 why = %crate::logsafe::kind(&err),
                 "could not fetch bridge state"
             );
-            drop(guard);
-            own_refresh.send_modify(|n| *n = n.wrapping_add(1));
         }
-        Err(_) => {
-            tracing::debug!("timed out fetching bridge state");
-            drop(guard);
-            own_refresh.send_modify(|n| *n = n.wrapping_add(1));
-        }
+        Err(_) => tracing::debug!("timed out fetching bridge state"),
     }
 }
 
@@ -2131,6 +2129,33 @@ mod tests {
         if let Err(panic) = outcome {
             std::panic::resume_unwind(panic);
         }
+    }
+
+    /// However a lookup ends, its room is no longer pending and the open timelines are
+    /// woken; one that is queued again leaves both, and one that already took the mark off
+    /// does not take off that of a lookup asked for since.
+    #[test]
+    fn a_lookup_that_ends_in_any_way_wakes_the_timelines() {
+        const ROOM: &str = "!r1:localhost";
+        let states = BridgeStates::default();
+        let own_refresh = Arc::new(watch::Sender::new(0u64));
+        let ended = |mark: Option<PendingMark>| {
+            states.lock().pending.insert(ROOM.to_owned());
+            let before = *own_refresh.borrow();
+            let mut guard = PendingGuard::new(&states, &own_refresh, ROOM.to_owned());
+            if let Some(mark) = mark {
+                guard.mark = mark;
+            }
+            drop(guard);
+            (
+                states.lock().pending.contains(ROOM),
+                *own_refresh.borrow() - before,
+            )
+        };
+        // Early, by a panic or by an abort.
+        assert_eq!(ended(None), (false, 1));
+        assert_eq!(ended(Some(PendingMark::Cleared)), (true, 1));
+        assert_eq!(ended(Some(PendingMark::Requeued)), (true, 0));
     }
 
     /// A4-5(a): If the bridge fetch loop panics while rooms are queued, `FetcherAliveGuard`
