@@ -756,7 +756,7 @@ mod tests {
             focus.map(|focus| (focus.label(), focus.text().to_owned(), focus.cursor()))
         };
         let app = of(page);
-        assert!(app == of(with_field), "{what}: other text or caret");
+        assert_eq!(app, of(with_field), "{what}");
         let for_secret = with_field.field.as_ref().is_some_and(Field::is_for_secret);
         if with_field.focused() && !for_secret {
             let (_, text, cursor) = app.expect("a text target");
@@ -972,16 +972,24 @@ mod tests {
             let (mut page, mut with_field) = (Page::new(false, ""), Page::new(true, ""));
             let (mut done, mut last_click) = (Vec::new(), (0, 0));
             for nth in 0..150 {
-                // (A one-line field that is full takes no more keys, but of an edit it takes the
-                // beginning, as on a phone.)
                 let field = with_field.field.as_ref().unwrap();
                 let one_line = field
                     .target
                     .is_some_and(|(kind, _)| kind != TextKind::Composer);
-                let full = one_line && with_field.text().len() > 1000;
-                if with_field.focused() && !full && dice.below(3) == 0 {
+                if with_field.focused() && dice.below(3) == 0 {
+                    let before = page.text();
                     page.key(&down("é"), "é");
-                    with_field.compose(&DEAD, dice.of(&[&["´", "é"], &["", "é"], &["é", "é"]]));
+                    // (A search looks for the accent alone, too, while that is shown, and may
+                    // have gone on in the messages by then.)
+                    let shown: &[&[&str]] = &[&["é", "é"], &["", "é"], &["´", "é"]];
+                    let shown = if one_line { &shown[..2] } else { shown };
+                    if one_line && page.text() == before {
+                        // Full: it takes no more keys, but of an edit it takes the beginning, as
+                        // on a phone.
+                        with_field.key(&down("é"), "é");
+                    } else {
+                        with_field.compose(&DEAD, dice.of(shown));
+                    }
                     composed += 1;
                     done.push("accent".to_owned());
                 } else {
