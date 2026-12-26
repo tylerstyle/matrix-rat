@@ -2422,6 +2422,12 @@ pub struct WorkerOptions {
     /// How long what is to be sent waits for the room list ([`LIST_PATIENCE`]; shorter in
     /// tests).
     pub list_patience: Duration,
+    /// The pauses before a send queue that a passing failure stopped is started again
+    /// ([`send_retry::PAUSES`]; shorter in tests).
+    pub send_retry_pauses: &'static [Duration],
+    /// The pauses before each try to get this device signed after the start
+    /// ([`recovery::SIGN_PAUSES`]; shorter in tests).
+    pub sign_pauses: &'static [Duration],
     /// How much longer the worker takes from the start of the sync until it listens to it.
     #[cfg(test)]
     pub start_takes: Duration,
@@ -2444,6 +2450,8 @@ impl WorkerOptions {
             sync_stall: SYNC_STALL,
             sync_patience: sync_retry::PATIENCE,
             list_patience: LIST_PATIENCE,
+            send_retry_pauses: &send_retry::PAUSES,
+            sign_pauses: &recovery::SIGN_PAUSES,
             #[cfg(test)]
             start_takes: Duration::ZERO,
             metadata: Metadata::Keep,
@@ -2463,6 +2471,8 @@ impl WorkerOptions {
             sync_stall: SYNC_STALL,
             sync_patience: sync_retry::PATIENCE,
             list_patience: LIST_PATIENCE,
+            send_retry_pauses: &send_retry::PAUSES,
+            sign_pauses: &recovery::SIGN_PAUSES,
             #[cfg(test)]
             start_takes: Duration::ZERO,
             metadata: Metadata::Keep,
@@ -3710,7 +3720,8 @@ impl Worker {
         // A room's send queue that a passing failure stopped starts again by itself;
         // it ends with the session. It says when (`send_due`), as do the user's tries of a
         // message that failed; this loop starts them.
-        let (send_retries, mut send_due) = send_retry::SendRetry::start(client.clone());
+        let (send_retries, mut send_due) =
+            send_retry::SendRetry::start(client.clone(), self.options.send_retry_pauses);
         // The rooms the store has as joined before the sync brings any, to be checked
         // against the server's list once the first sync is in (a room left in an earlier
         // session can look joined, see `left`).
@@ -4309,7 +4320,10 @@ impl Worker {
                         // them.
                         if !looked_at_signature && !sync_paused && !self.is_fenced() {
                             looked_at_signature = true;
-                            session_tasks.spawn(recovery::sign_after_start(client.clone()));
+                            session_tasks.spawn(recovery::sign_after_start(
+                                client.clone(),
+                                self.options.sign_pauses,
+                            ));
                             // The session works, and the clock is right enough for a server's
                             // certificate: old logins kept beside it may go.
                             #[cfg(target_family = "wasm")]
@@ -11920,8 +11934,15 @@ mod tests {
             profile: "sendpaused".into(),
         };
         paths.create_dirs().unwrap();
-        let (handle, mut events) =
-            spawn_with(paths.clone(), WorkerOptions::agent(SecretStoreMode::File));
+        // Long enough that the sync is paused well before it is over.
+        const PAUSES: [Duration; 1] = [Duration::from_secs(1)];
+        let options = WorkerOptions {
+            send_retry_pauses: &PAUSES,
+            // A paused sync brings no room list: a restart would wait that long for it.
+            list_patience: Duration::ZERO,
+            ..WorkerOptions::agent(SecretStoreMode::File)
+        };
+        let (handle, mut events) = spawn_with(paths.clone(), options);
         assert!(matches!(
             events.recv().await.unwrap(),
             MatrixEvent::NeedLogin { .. }
@@ -11987,12 +12008,12 @@ mod tests {
         })
         .await
         .expect("the send queue's own tries");
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
         handle.send(MatrixCmd::PauseSync);
         server.fail_sends.store(false, Ordering::SeqCst);
         let tried = server.messages.load(Ordering::SeqCst);
-        // Past the retry's first pause (5 s).
-        tokio::time::sleep(Duration::from_secs(8)).await;
+        // Past the retry's first pause (1 s), by as much again.
+        tokio::time::sleep(Duration::from_secs(2)).await;
         assert_eq!(
             server.messages.load(Ordering::SeqCst),
             tried,

@@ -28,8 +28,5 @@ CLIPPY_CONF_DIR="$PWD/scripts/wasm32" \
 cargo test --workspace  # server-backed tests are extra — run against BOTH Continuwuity (`scripts/dev-homeserver.sh`) and Tuwunel (`scripts/dev-homeserver.sh tuwunel`) before each release: cargo test matrix:: -- --ignored --test-threads=1 --skip measure_
 # Patched crates live outside `[workspace.members]`, so `--workspace` skips their own tests.
 cargo test -p ruma-html
-python3 -I -B web/tools/test_tools.py
-python3 -I -B .forgejo/test_release.py
-python3 -I -B fuzz/test_run.py
-python3 -I -B scripts/test_typing_latency.py
+sh scripts/test-tools.sh
 cargo build  # keep target/debug/matrix-rat current for manual runs

@@ -1401,7 +1401,8 @@ mod tests {
             })
             .await
             .expect("the run ended");
-            tokio::time::sleep(Duration::from_millis(1500)).await;
+            // Well past that second.
+            tokio::time::sleep(Duration::from_millis(2500)).await;
             assert_eq!(asked_for_messages(&server), 1);
             let last = std::iter::from_fn(|| shown.try_recv().ok()).last();
             assert_eq!(
