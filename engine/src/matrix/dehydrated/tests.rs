@@ -1709,7 +1709,19 @@ async fn a_change_made_elsewhere_is_noticed_as_it_comes_with_the_sync() {
     let (phone, recovery_key) = house.first().await;
     phone.turns_on(&recovery_key).await;
     let _listening = phone.catcher.listen();
+    let asked = house.asked();
     let looking = tokio::spawn(phone.catcher.clone().look_after());
+    // The look at the start is over before the change is made, or it could find the change
+    // without the sync. It has the lane from before its first request until its end.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while house.asked() == asked {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("it looks at the start");
+    drop(phone.catcher.lane().await);
+    assert!(phone.catcher.own_key().await.ok().flatten().is_some());
     turned_off_elsewhere(&house);
     phone.look_around().await;
     tokio::time::timeout(Duration::from_secs(20), async {
