@@ -469,6 +469,9 @@ async fn what_is_written_while_the_sync_is_down_has_the_list_asked_for_once() {
 async fn what_is_written_while_the_sync_starts_anew_waits_for_the_room_list() {
     let stage = Stage::new("anew", Tells::ByTheCountAlone).await;
     let (handle, events) = stage.with_the_room_open().await;
+    // Once one went out, the queues are on.
+    write(&handle);
+    assert_eq!(stage.lists_before_the_message(0).await, 1);
     handle.send(MatrixCmd::NetworkGone);
     stage.turns.slow.store(true, Ordering::SeqCst);
     let from = stage.server.requests().len();
