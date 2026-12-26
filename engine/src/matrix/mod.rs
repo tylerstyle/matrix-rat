@@ -3764,20 +3764,12 @@ impl Worker {
         // the loop is reached, and the next may take as long as a long poll.
         let mut beat = std::pin::pin!(client.wait_for_sync());
         let _ = crate::wakers::now(beat.as_mut()).await;
-        start_sync(&sync, &sync_started).await;
-        send_ops.enqueue(send_starter.clone().every_queue());
-        #[cfg(test)]
-        rt::sleep(self.options.start_takes).await;
-        let mut last_sync_response = crate::time::Instant::now();
-        let mut sync_paused = false;
 
         let room_list = match sync.room_list_service().all_rooms().await {
             Ok(list) => list,
             Err(err) => {
-                // Stop `SyncService` before returning `Err` so the retry loop never opens
-                // a second `Client` while this sync is still running.
+                // (The sync was not started yet: there is nothing to stop.)
                 unwedge.stop();
-                let _ = rt::timeout(SYNC_STOP_TIMEOUT, stop_sync(&sync, &sync_started)).await;
                 sync_guard.disarm();
                 token_saver.shutdown().await;
                 return Err(err).sdk_context("could not open the room list");
@@ -3789,15 +3781,36 @@ impl Worker {
         // succeeded so an early setup failure never falsely tells `App` it logged in
         // (`A4-4`).
         emit_session_started(&self.events, user_id.clone(), post_notice);
-        // What a logout would delete besides this session, for its confirmation.
-        let earlier = session::own_earlier_stores(&self.paths, &user_id).await;
-        self.emit(MatrixEvent::EarlierStores(earlier));
 
+        // Who announces what is in place before the start: the first answers can bring news,
+        // and what nobody hears of is not told again. After `LoggedIn`, though: the app shows
+        // no notice while it is logged out.
         let ignore_tracker =
             safety::IgnoreTracker::start(client.clone(), self.events.clone()).await;
         let mut ignored = ignore_tracker.subscribe();
-        let _notices =
+        let notices =
             notify::watch(client, self.events.clone(), ignored.clone(), left.clone()).await;
+        let read_here = notify::ReadHere::default();
+        // (On the heap: see `the_future_of_the_session_loop_stays_small`.)
+        let mut own_members = Box::new(notify::OwnMembers::new(
+            client.clone(),
+            self.events.clone(),
+            ignored.clone(),
+            left.clone(),
+            read_here.clone(),
+            notices.told(),
+        ));
+
+        start_sync(&sync, &sync_started).await;
+        send_ops.enqueue(send_starter.clone().every_queue());
+        #[cfg(test)]
+        rt::sleep(self.options.start_takes).await;
+        let mut last_sync_response = crate::time::Instant::now();
+        let mut sync_paused = false;
+
+        // What a logout would delete besides this session, for its confirmation.
+        let earlier = session::own_earlier_stores(&self.paths, &user_id).await;
+        self.emit(MatrixEvent::EarlierStores(earlier));
         let mut searcher = search::Searcher::new(
             client.clone(),
             self.events.clone(),
@@ -3869,18 +3882,13 @@ impl Worker {
         .with_write_fence(std::sync::Arc::clone(&self.fenced))
         .with_bridges(bridges.clone(), bridge_fetcher.clone())
         .with_late_members(late_members.clone())
+        .with_read_here(read_here)
         .with_queues(send_retries.asks());
         let mut people_mgr = people::People::start(
             client.clone(),
             self.events.clone(),
             own_refresh.clone(),
             own_room_names.clone(),
-            left.clone(),
-        );
-        let mut own_members = notify::OwnMembers::new(
-            client.clone(),
-            self.events.clone(),
-            ignored.clone(),
             left.clone(),
         );
         let mut previews = Previews::default();
@@ -4253,7 +4261,7 @@ impl Worker {
                         if more_own || more_previews {
                             rooms_due.soon(crate::time::Instant::now());
                         }
-                        _notices.arm();
+                        notices.arm();
                     }
                     // The timelines stay: the SDK clears every room's event cache in place
                     // when the list changes (each timeline, shown or kept, starts over from
