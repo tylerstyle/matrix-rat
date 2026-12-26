@@ -10,8 +10,6 @@
 //! time-out, the pieces are dropped with the future.
 
 use std::future::Future;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use matrix_sdk::SendOutsideWasm;
@@ -141,9 +139,7 @@ pub(super) async fn pass<I: Incoming, O: Outside>(
     idle: Duration,
     first: usize,
 ) -> Result<Checked, Refused> {
-    let mut source = InPlaceRead {
-        eof: Arc::new(AtomicBool::new(false)),
-    };
+    let mut source = InPlaceRead::default();
     let mut check = Check(match key {
         Some(key) => Some(InPlace::new(&mut source, key)?),
         None => None,

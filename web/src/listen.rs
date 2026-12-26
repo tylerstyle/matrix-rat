@@ -1453,10 +1453,7 @@ fn keydown(shell: &Rc<Shell>, event: &KeyboardEvent) {
             shell.run(Work::EmojiClose);
             return;
         }
-        // Always allow Tab to move focus back into `#emoji-overlay` if focus escaped.
-        if key == "Tab" {
-            return;
-        }
+        // Any other key is the browser's: Tab moves the focus back into `#emoji-overlay`.
         return;
     }
     // Step 15: keys in the native text field edit natively unless they mean more than

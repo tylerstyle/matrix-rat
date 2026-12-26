@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::io::Read;
-use std::sync::{Mutex, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
 use matrix_sdk::ruma::events::room::EncryptedFile;
 use matrix_sdk::ruma::mxc_uri;
