@@ -8709,7 +8709,7 @@ impl App {
     fn on_key_from(&mut self, key: KeyEvent, from: KeyFrom) {
         self.dirty = true;
         self.verify.last_key = Some(Instant::now());
-        if self.is_held_enter(key) {
+        if self.is_held(key) {
             return;
         }
         let window = self.window_open();

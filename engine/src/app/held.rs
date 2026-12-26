@@ -10,17 +10,21 @@
 //!
 //! A question that is asked in the window itself, by its own row or button, is answered by the
 //! next press at once: only where a key is said to be held does it wait to be let go of.
-//! (What a tap asks from outside of the window has [`InfoPopup::just_asked`].)
+//! (What a tap asks from outside of the window has [`InfoPopup::just_asked`].) So it is with
+//! the other keys that ask and answer: Del at a row, and the ones that ignore a member or take
+//! a saved message off the list.
 
 use std::mem::Discriminant;
 use std::time::Duration;
 
 use super::App;
+use crate::action::Action;
 use crate::input::{KeyCode, KeyEvent, KeyEventKind};
 #[cfg(doc)]
 use crate::manage::InfoPopup;
 use crate::manage::{RoleChooser, SettingSubview, Stage};
 use crate::modal::Modal;
+use crate::saved::Stage as SavedStage;
 use crate::time::Instant;
 use crate::verify::GUARD;
 
@@ -110,24 +114,62 @@ impl App {
         })
     }
 
-    /// Whether `key` is an Enter that goes nowhere: still the one that opened the window, or
-    /// one that is held and has just asked the question it would answer.
-    pub(super) fn is_held_enter(&mut self, key: KeyEvent) -> bool {
+    /// Whether `key` goes nowhere: an Enter that is still the one that opened the window, or a
+    /// key that is held and has just asked the question it would answer.
+    pub(super) fn is_held(&mut self, key: KeyEvent) -> bool {
+        let held = key.kind == KeyEventKind::Repeat;
         if key.code != KeyCode::Enter {
-            self.enter_opened = None;
-            return false;
+            self.enter_let_go();
+            return held && self.key_answers(key);
         }
         let now = Instant::now();
-        let held = key.kind == KeyEventKind::Repeat;
         // Another press, or nothing was opened by the one that is held.
         self.enter_opened = self.enter_opened.filter(|until| held || now < *until);
         if let Some(until) = &mut self.enter_opened {
             *until = (*until).max(now + APART);
         }
         let opened = self.enter_opened.is_some();
-        self.modal
-            .as_ref()
-            .is_some_and(|modal| (held && opened) || ((held || opened) && asks(modal)))
+        match &self.modal {
+            Some(modal) => (held && opened) || ((held || opened) && asks(modal)),
+            None => false,
+        }
+    }
+
+    /// Whether something is asked that `key`, which is not Enter, would answer: the key that
+    /// asked does. (One that is typed has taken the question away as it was pressed.)
+    fn key_answers(&self, key: KeyEvent) -> bool {
+        let delete = key.code == KeyCode::Delete;
+        if !delete && !matches!(key.code, KeyCode::Char(_)) {
+            return false;
+        }
+        match &self.modal {
+            Some(Modal::RoomInfo(info)) => {
+                info.confirm.is_some()
+                    || matches!(
+                        info.setting_view,
+                        Some(SettingSubview::Addresses {
+                            confirm_delete: Some(_),
+                            ..
+                        })
+                    )
+            }
+            Some(Modal::Keywords(popup)) => popup.confirm.is_some(),
+            Some(Modal::Saved(popup)) => {
+                delete
+                    && matches!(popup.stage, SavedStage::List)
+                    && self.bookmarks.confirm.is_some()
+            }
+            Some(_) => false,
+            None => {
+                self.bookmarks.confirm.is_some()
+                    && self.keymap.lookup(self.focus_context(), key) == Some(Action::SaveForLater)
+            }
+        }
+    }
+
+    /// Something else was done than pressing Enter: the next one is another press.
+    pub(super) fn enter_let_go(&mut self) {
+        self.enter_opened = None;
     }
 
     /// Enter was done with, `before` was the window until then: whether it opened another.

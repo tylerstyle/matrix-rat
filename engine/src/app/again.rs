@@ -17,9 +17,10 @@ use crate::input::{
 };
 use crate::manage::{Click, Confirm, InfoPopup, InfoRow, NewPopup, RoleChooser, Stage};
 use crate::matrix::{
-    BackupStatus, DevicesCmd, DevicesEvent, ManageCmd, ManageEvent, MatrixCmd, MatrixEvent,
-    MatrixHandle, PastMessages, PreviewJoinRule, PreviewMembership, RecoveryStatus, RoomMember,
-    RoomPreview, Security,
+    BackupStatus, DevicesCmd, DevicesEvent, ManageCmd, ManageEvent,
+    MatrixCmd, MatrixEvent, MatrixHandle, PastMessages, PreviewJoinRule, PreviewMembership,
+    RecoveryStatus, RoomDetails, RoomKnockRequest, RoomMember, RoomPreview, Security, SpaceChild,
+    SpaceDetails,
 };
 use crate::menu::Anchor;
 use crate::modal::{Modal, Setting, SettingsMenu};
@@ -920,19 +921,21 @@ fn a_question_stays_open_in_a_window_of_another_size() {
 /// others like the same key pressed again and again.
 const HELD: [KeyEventKind; 2] = [KeyEventKind::Repeat, KeyEventKind::Press];
 
-/// Enter comes once more, and stays down for some seconds: `kind` is what comes of it then,
+/// `key` stays down for some seconds after it was pressed: this is what comes of it then,
 /// first after a pause.
-fn hold_enter(screen: &mut Screen, clock: &GivenClock, kind: KeyEventKind) {
+fn hold(screen: &mut Screen, clock: &GivenClock, key: KeyEvent) {
     clock.pass(Duration::from_millis(500));
     for _ in 0..60 {
-        let enter = KeyEvent {
-            kind,
-            ..KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
-        };
-        screen.app.on_event(InputEvent::Key(enter));
+        screen.app.on_event(InputEvent::Key(key));
         screen.draw();
         clock.pass(Duration::from_millis(40));
     }
+}
+
+/// Enter does, and comes as `kind`.
+fn hold_enter(screen: &mut Screen, clock: &GivenClock, kind: KeyEventKind) {
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    hold(screen, clock, KeyEvent { kind, ..enter });
 }
 
 /// Whether what was sent does something that others see, or writes something.
@@ -1128,6 +1131,140 @@ fn enter_answers_at_once_after_another_key() {
         matches!(
             sent.as_slice(),
             [MatrixCmd::Manage(ManageCmd::Ban { reason: Some(reason), .. })] if reason == "x"
+        ),
+        "{sent:?}"
+    );
+}
+
+/// The windows where Del, or another key of a row, asks before it does something, and what
+/// it is asked with there.
+fn asking_rows() -> Vec<(&'static str, Screen, KeyEvent)> {
+    const SIZE: (u16, u16) = (80, 24);
+    let del = KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE);
+    let ignore = KeyEvent::new(KeyCode::Char('i'), KeyModifiers::ALT);
+    let row = |details: fn(&mut RoomDetails), row: InfoRow| {
+        Screen::open(SIZE, "extra: room info populated", |app| {
+            let Some(Modal::RoomInfo(info)) = &mut app.modal else {
+                panic!("room info");
+            };
+            let mut changed = info.details.clone().unwrap();
+            details(&mut changed);
+            info.set_details(changed);
+            info.select(row);
+            info.reveal = true;
+        })
+    };
+    let as_it_is: fn(&mut RoomDetails) = |_| {};
+    let asked: fn(&mut RoomDetails) = |details| {
+        details.knock_requests = vec![RoomKnockRequest {
+            user_id: "@dave:example.org".into(),
+            name: "Dave".into(),
+            reason: None,
+            acceptable: true,
+            declinable: true,
+            bannable: true,
+        }];
+    };
+    let space: fn(&mut RoomDetails) = |details| {
+        details.space = Some(SpaceDetails {
+            children: vec![SpaceChild {
+                room_id: "!inside:example.org".into(),
+                name: "inside".into(),
+                ..SpaceChild::default()
+            }],
+            more: false,
+            can_edit: true,
+        });
+    };
+    let mut addresses = Screen::open(SIZE, "extra: room info addresses populated", |_| {});
+    addresses.key(KeyCode::Tab);
+    for _ in 0..3 {
+        addresses.key(KeyCode::Down);
+    }
+    vec![
+        ("a member", row(as_it_is, InfoRow::Member(1)), del),
+        ("a banned one", row(as_it_is, InfoRow::Member(3)), del),
+        ("ignored", row(as_it_is, InfoRow::Member(1)), ignore),
+        ("a request", row(asked, InfoRow::KnockRequest(0)), del),
+        ("a room of a space", row(space, InfoRow::Child(0)), del),
+        ("an address", addresses, del),
+        ("a keyword", Screen::open(SIZE, "keywords", |_| {}), del),
+    ]
+}
+
+/// Del, and whatever else asks at a row, answers as another press, and never as a key that is
+/// said to be held.
+#[test]
+fn a_key_that_is_held_down_on_a_row_asks_and_does_not_answer() {
+    for (what, mut screen, key) in asking_rows() {
+        let clock = GivenClock::start();
+        screen.sent();
+        screen.app.on_event(InputEvent::Key(key));
+        screen.draw();
+        let kind = KeyEventKind::Repeat;
+        hold(&mut screen, &clock, KeyEvent { kind, ..key });
+        let sent = screen.sent();
+        assert!(sent.is_empty(), "{what}: {sent:?}");
+        screen.app.on_event(InputEvent::Key(key));
+        let sent = screen.sent();
+        assert_eq!(sent.len(), 1, "{what}: {sent:?}\n{}", screen.text());
+    }
+}
+
+/// A saved message with a reminder goes with a second press, from its list and from the room.
+#[test]
+fn a_key_that_is_held_down_takes_no_reminder_away() {
+    let saved = |screen: &Screen| screen.app.bookmarks.store.items().len();
+    for list in [true, false] {
+        let clock = GivenClock::start();
+        let mut screen = Screen::new((80, 24));
+        screen.app.focus = Pane::Timeline;
+        let room = screen.app.active;
+        screen.app.rooms[room].messages[0].item = Some(ItemRef::Event("$1:example.org".into()));
+        screen.app.timeline.selected = Some(0);
+        screen.key(KeyCode::Char('b'));
+        assert_eq!(saved(&screen), 1);
+        let item = screen.app.bookmarks.store.items()[0].clone();
+        let tomorrow = screen.app.bookmarks.clock.now_secs() + 86_400;
+        let store = &mut screen.app.bookmarks.store;
+        store.set_reminder(&item.room_id, &item.event_id, Some(tomorrow));
+        let code = if list {
+            screen.app.perform(Action::OpenSaved);
+            screen.draw();
+            clock.pass(GUARD);
+            KeyCode::Delete
+        } else {
+            KeyCode::Char('b')
+        };
+        screen.key(code);
+        let kind = KeyEventKind::Repeat;
+        let key = KeyEvent::new(code, KeyModifiers::NONE);
+        hold(&mut screen, &clock, KeyEvent { kind, ..key });
+        let kept = screen.app.bookmarks.store.items();
+        assert_eq!(kept.len(), 1, "list: {list}");
+        assert_eq!(kept[0].remind_at, Some(tomorrow), "list: {list}");
+        screen.key(code);
+        assert_eq!(saved(&screen), 0, "list: {list}\n{}", screen.text());
+    }
+}
+
+/// Text is still deleted by a key that is held.
+#[test]
+fn del_that_is_held_down_in_a_field_deletes_on() {
+    let clock = GivenClock::start();
+    let mut screen = moderated((80, 24));
+    screen.app.composer.set_text("/ban @bob:example.org spam");
+    screen.key(KeyCode::Enter);
+    screen.key(KeyCode::Home);
+    let del = KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE);
+    let kind = KeyEventKind::Repeat;
+    hold(&mut screen, &clock, KeyEvent { kind, ..del });
+    screen.key(KeyCode::Enter);
+    let sent = screen.sent();
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [MatrixCmd::Manage(ManageCmd::Ban { reason: None, .. })]
         ),
         "{sent:?}"
     );
