@@ -1077,10 +1077,15 @@ impl App {
         let total = interrupted.len().saturating_add(more);
         let Some(first) = interrupted.first() else {
             if total > 0 {
-                self.show_toast(format!(
-                    "{total} files were not sent (uploads cut off, or waiting their turn). \
-                     Attach them again"
-                ));
+                self.show_toast(match total {
+                    1 => "A file was not sent (an upload cut off, or waiting its turn). Attach \
+                          it again"
+                        .to_owned(),
+                    n => format!(
+                        "{n} files were not sent (uploads cut off, or waiting their turn). \
+                         Attach them again"
+                    ),
+                });
                 self.told_interrupted_uploads();
             }
             return;
@@ -3231,6 +3236,14 @@ mod tests {
         assert_eq!(
             toast(&app),
             "3 files were not sent (uploads cut off, or waiting their turn). Attach them again"
+        );
+        app.on_matrix(MatrixEvent::BigUploadsInterrupted {
+            uploads: Vec::new(),
+            more: 1,
+        });
+        assert_eq!(
+            toast(&app),
+            "A file was not sent (an upload cut off, or waiting its turn). Attach it again"
         );
     }
 
