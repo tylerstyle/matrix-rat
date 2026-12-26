@@ -793,13 +793,19 @@ parts.start = async () => {
     await quiet(tab, "second start");
 
     // Away and back with the browser's own buttons: the page comes back by itself (Firefox keeps pages for them).
+    // The emoji window is open as it goes.
+    const emojiOpen = () => tab.eval("document.getElementById('emoji-overlay')?.hidden === false");
+    await tab.press("Alt+E");
+    const opened = await until(emojiOpen, 5000);
     await tab.page.goto(`${origin}/beside`);
     await tab.page.goBack({ waitUntil: "commit" });
     ok(
-      "back from another page, the room is there again and synced",
-      (await tab.wait((t) => t.includes("the first line to read") && synced(t), 60000)) &&
-        !(await tab.overlay()).shown,
-      (await tab.overlay()).text.slice(0, 200),
+      "back from another page, the room is there again and synced, and the emoji window is closed",
+      opened &&
+        (await tab.wait((t) => t.includes("the first line to read") && synced(t), 60000)) &&
+        !(await tab.overlay()).shown &&
+        !(await emojiOpen()),
+      JSON.stringify({ opened: !!opened, overlay: (await tab.overlay()).text.slice(0, 200) }),
     );
     await quiet(tab, "back from another page");
   } finally {
@@ -1003,6 +1009,39 @@ parts.box = async () => {
     "Ctrl-W reaches the box from this driver (a real keyboard's closes the tab)",
     await ann.tab.wait((t) => !boxOf(t).includes("uppelower"), 3000),
   );
+  await ann.tab.press("Control+c");
+
+  // A narrow page has the phone's window, which covers the box and stays open.
+  await ann.tab.page.setViewportSize({ width: 500, height: 800 });
+  await ann.tab.press("Alt+e");
+  const tiles = `[...document.querySelectorAll("#emoji-overlay.mr-ep-sheet:not([hidden]) .mr-ep-cell")]`;
+  await until(() => ann.tab.eval(`${tiles}.length > 20`), 5000);
+  const third = await ann.tab.eval(`(() => { const r = ${tiles}[2]?.getBoundingClientRect();
+    return r ? { x: r.left + r.width / 2, y: r.top + r.height / 2 } : null; })()`);
+  if (third) await ann.tab.page.mouse.click(third.x, third.y);
+  ok(
+    "a click in the phone's emoji window has the outline and stands in its line of the message",
+    !!third &&
+      (await until(
+        () =>
+          ann.tab.eval(`${tiles}[2]?.classList.contains("selected") &&
+            document.getElementById("emoji-draft").getBoundingClientRect().height > 20 &&
+            document.getElementById("emoji-draft-before").textContent === ${tiles}[2].textContent`),
+        5000,
+      )),
+  );
+  await ann.tab.shot("emoji-phone");
+  await ann.tab.press("Escape");
+  ok(
+    "closed, it keeps nothing of the message",
+    await until(
+      () =>
+        ann.tab.eval(`document.getElementById("emoji-overlay").hidden &&
+          document.getElementById("emoji-draft").textContent === ""`),
+      5000,
+    ),
+  );
+  await ann.tab.page.setViewportSize({ width: 1280, height: 720 });
   await ann.tab.press("Control+c");
 
   await ann.tab.press("Alt+e");
@@ -2785,29 +2824,26 @@ parts.logout = async () => {
   ok("an encrypted message arrives", await tab.wait(inChat("written before the logout"), 20000));
   await sleep(4000); // Its key goes into the backup.
 
+  // The palette opens the settings at "Log out". There one Enter asks and the next one does
+  // it: no other key is pressed, since most of them move in that list.
   const logOut = async () => {
     await tab.press("Control+p");
+    if (!(await tab.wait("Command palette", 5000))) return null;
     await tab.type("log out");
     await sleep(400);
     await tab.press("Enter");
-    await sleep(1200);
+    if (!(await tab.wait("╭ Settings", 5000))) return null;
+    await tab.press("Enter");
+    const asks = await tab.wait("Enter again logs out", 5000);
     await tab.shot("logout-asks");
-    const asks = await tab.text();
-    if (/Log in to Matrix/.test(asks)) return "no question";
-    await tab.press("Control+p");
-    await tab.type("log out");
-    await sleep(400);
+    if (!asks) return null;
     await tab.press("Enter");
-    return (
-      flat(asks)
-        .match(/[^.]*[Ll]og out[^.]*\./)?.[0]
-        ?.slice(-140) ?? "?"
-    );
+    return asks.match(/Enter again logs out[^│]*/)[0].trim();
   };
   info(`before: ${short(await kept(tab))}`);
   const asked = await logOut();
-  info(`it asks: ${asked}`);
-  const out = await tab.wait("Log in to Matrix", 30000);
+  ok("Log out asks first", asked, asked ?? "");
+  const out = asked && (await tab.wait("Log in to Matrix", 30000));
   ok("Log out leads to the login window", out);
   if (!out) {
     await tab.dump("log out");

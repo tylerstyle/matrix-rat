@@ -1034,6 +1034,56 @@ pub fn save_key_changes(
     })
 }
 
+/// A file in which every setting has another value than its default.
+#[cfg(test)]
+pub(crate) const EVERY_SETTING_CHANGED: &str = r#"
+theme = "nord"
+theme_dark = "dracula"
+theme_light = "rat-light"
+sidebar_width = 32
+sidebar_hidden = true
+mouse = false
+esc_closes_chat = false
+rooms_bar = false
+typing_notices = false
+read_receipts = false
+do_not_disturb = true
+window_title = false
+read_markers = false
+remove_picture_metadata = true
+search_history = false
+notifications = "desktop"
+notification_icon = "outline"
+notification_preview = false
+notification_click_command = "raise-win"
+room_previews = false
+link_previews = "all"
+date_style = "iso"
+skin_tone = "medium-dark"
+big_emoji = false
+animated_images = "click"
+quick_reactions = ["👍", ":fire:"]
+phone_enter = "send"
+text_size = 18
+record_voice = true
+push_when_closed = true
+download_dir = "/tmp/dl"
+audio_player = "mpv"
+audio_speed = "1.25x"
+audio_recorder = "pw-record"
+transcribe_command = "whisper"
+transcribe_model = "base.bin"
+translate_command = "trans"
+translate_language = "de"
+keep_notes = true
+summary_command = "sum"
+images = "halfblocks"
+secret_store = "keyring"
+preset = "vim"
+[keys.global]
+help = "f8"
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1682,54 +1732,7 @@ mod tests {
         use crate::matrix::SecretStoreMode;
         use crate::notify::{AppIcon, NotifyMode};
 
-        let toml = r#"
-theme = "nord"
-theme_dark = "dracula"
-theme_light = "rat-light"
-sidebar_width = 32
-sidebar_hidden = true
-mouse = false
-esc_closes_chat = false
-rooms_bar = false
-typing_notices = false
-read_receipts = false
-do_not_disturb = true
-window_title = false
-read_markers = false
-remove_picture_metadata = true
-search_history = false
-notifications = "desktop"
-notification_icon = "outline"
-notification_preview = false
-notification_click_command = "raise-win"
-room_previews = false
-link_previews = "all"
-date_style = "iso"
-skin_tone = "medium-dark"
-big_emoji = false
-animated_images = "click"
-quick_reactions = ["👍", ":fire:"]
-phone_enter = "send"
-text_size = 18
-record_voice = true
-push_when_closed = true
-download_dir = "/tmp/dl"
-audio_player = "mpv"
-audio_speed = "1.25x"
-audio_recorder = "pw-record"
-transcribe_command = "whisper"
-transcribe_model = "base.bin"
-translate_command = "trans"
-translate_language = "de"
-keep_notes = true
-summary_command = "sum"
-images = "halfblocks"
-secret_store = "keyring"
-preset = "vim"
-[keys.global]
-help = "f8"
-"#;
-        let cfg = Config::parse(toml).unwrap();
+        let cfg = Config::parse(EVERY_SETTING_CHANGED).unwrap();
         let dbg = format!("{cfg:?}");
         assert!(
             dbg.contains("preset: true") && dbg.contains("keys: true"),

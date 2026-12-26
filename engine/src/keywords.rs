@@ -26,6 +26,21 @@ pub struct KeywordsState {
     pub demo: Vec<String>,
 }
 
+impl KeywordsState {
+    /// The session ended, and the worker's watch with it.
+    pub fn reset_session(&mut self) {
+        let Self {
+            watch,
+            // They count on: a late answer is not the next session's.
+            next_watch: _,
+            next_request: _,
+            // The demo has no session that ends.
+            demo: _,
+        } = self;
+        *watch = None;
+    }
+}
+
 impl Default for KeywordsState {
     fn default() -> Self {
         Self {

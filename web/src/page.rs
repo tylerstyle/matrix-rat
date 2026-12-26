@@ -439,8 +439,9 @@ pub fn is_session_ended(event: &MatrixEvent) -> bool {
 
 /// Whether `event` says that nobody is logged in here any more: a logout, and a start
 /// that finds no session (or one the server ended, which counts as none). What the login
-/// left outside the page goes then, its notifications. Not at the other ends of a session
-/// ([`is_session_ended`]): the same login goes on after them.
+/// left outside the page goes then: its notifications, and the room that a reload opens
+/// again. Not at the other ends of a session ([`is_session_ended`]): the same login goes on
+/// after them.
 pub fn nobody_logged_in(event: &MatrixEvent) -> bool {
     matches!(
         event,

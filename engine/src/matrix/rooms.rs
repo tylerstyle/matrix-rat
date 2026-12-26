@@ -5493,7 +5493,7 @@ async fn forward(
 pub(super) mod measure;
 
 #[cfg(test)]
-mod reuse;
+pub(super) mod reuse;
 
 #[cfg(test)]
 mod failed;
