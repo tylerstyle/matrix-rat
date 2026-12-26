@@ -3358,23 +3358,20 @@ mod tests {
         assert_eq!(buttons, 6);
     }
 
-    /// A password copied with an empty line before it: the button takes the line it is on,
-    /// as it always did, rather than nothing without a word.
+    /// A secret copied with an empty line before it: the line it is on is taken, rather than
+    /// nothing without a word.
     #[test]
-    fn an_empty_first_line_is_no_password_to_the_paste_button() {
-        let (mut app, _commands) = demo();
-        app.set_platform(crate::platform::Platform::Browser);
-        let mut form = login(2);
-        form.password = LineEdit::secret();
-        app.modal = Some(Modal::Login(form));
-        app.take_os_requests();
-        shell(&mut app, ShellCommand::Paste);
-        let asked = app.take_os_requests();
-        let [crate::app::OsRequest::ReadClipboard { id }] = asked.as_slice() else {
-            panic!("the clipboard was not asked for: {asked:?}");
-        };
-        app.on_clipboard_paste(*id, "\r\n\nhunter2 \n".to_owned());
-        assert_eq!(app.text_focus().unwrap().text(), "hunter2 ");
+    fn an_empty_first_line_is_no_secret_however_it_is_pasted() {
+        let mut wrong = Vec::new();
+        into_secrets(
+            |_| "\r\n\n hunter2 \n",
+            |what, _, there, _| {
+                if there.as_deref() != Some(" hunter2 ") {
+                    wrong.push((what.to_owned(), there));
+                }
+            },
+        );
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// A paste that puts nothing in says nothing new: the reason why the last try failed

@@ -2708,9 +2708,8 @@ impl App {
             self.dirty = true;
             return;
         }
-        // A secret is taken as it is, as from a paste of the terminal (`on_event`). One
-        // below an empty line is what was meant: not nothing, without a word.
-        if !self.paste_secret(text.trim_start_matches(['\n', '\r'])) {
+        // A secret is taken as it is, as from a paste of the terminal (`on_event`).
+        if !self.paste_secret(&text) {
             self.on_paste(&text);
         }
     }

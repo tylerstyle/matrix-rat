@@ -962,7 +962,7 @@ impl App {
 
     /// A paste into the secret field that has the focus, if one has: a password, a
     /// passphrase, the recovery key, in whichever popup. It goes in as it came (its
-    /// first line, with every space; of a recovery key all lines, see
+    /// first line that is not empty, with every space; of a recovery key all lines, see
     /// [`key_on_one_line`]), not by the way of other pastes, which trim and copy. True if
     /// it was taken; the caller then wipes its copy of the text.
     pub(super) fn paste_secret(&mut self, raw: &str) -> bool {
@@ -1019,7 +1019,8 @@ impl App {
         let outcome = if recovery_key {
             field.paste(&key_on_one_line(raw))
         } else {
-            field.paste(raw)
+            // One copied with an empty line before it is what was meant, not nothing.
+            field.paste(raw.trim_start_matches(['\n', '\r']))
         };
         // What was said of the last try goes, as with typing: not where nothing was put in.
         if outcome.changed() {
