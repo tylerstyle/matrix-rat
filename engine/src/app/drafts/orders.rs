@@ -625,6 +625,9 @@ impl World {
             if kept.was_stored_before(&scope, &draft.text) {
                 continue;
             }
+            if !draft.below_stored {
+                self.older_ones_go(&scope);
+            }
             let stored = self.store.get(&scope).cloned();
             if draft.below_stored && !self.app.drafts.told.contains(&scope) {
                 // (Nor does the app know then that the store has it already.)
@@ -656,6 +659,27 @@ impl World {
                 if *fate == Fate::Replaced && !draft.below_stored {
                     *fate = Fate::Open;
                 }
+            }
+        }
+    }
+
+    /// The file takes the place of the stored draft at the top of the composer. With that goes
+    /// what this run had written below it before the worker went: the user has it as they left
+    /// it since, or has taken that away, and this is the older one of the two.
+    fn older_ones_go(&mut self, scope: &Scope) {
+        let Some(unseen) = self.app.unseen_draft_in_composer() else {
+            return;
+        };
+        if self.app.attach_scope().as_ref() != Some(scope) {
+            return;
+        }
+        let stored = self.app.drafts.unseen.as_ref().map_or(0, |it| it.stored);
+        let left = &self.app.composer.text()[stored..];
+        let left: HashSet<&str> = words_of(left).collect();
+        for word in words_of(&unseen[..stored]) {
+            let fate = &mut self.words.get_mut(word).expect("a word").1;
+            if *fate == Fate::Written && self.may_double.contains(word) && !left.contains(word) {
+                *fate = Fate::Open;
             }
         }
     }
@@ -1031,6 +1055,8 @@ impl World {
     }
 
     /// The words in the composer, or waiting there for a command, that `what` takes away.
+    /// (None if it goes to another conversation, as Enter does in the list of rooms: what was
+    /// in this one waits there.)
     fn taken_by(&mut self, what: impl FnOnce(&mut Self)) -> Vec<String> {
         let there = |app: &App| {
             let waits = app.attach_scope().map_or_else(String::new, |scope| {
@@ -1040,8 +1066,12 @@ impl World {
             });
             super::above(&waits, app.composer.text())
         };
+        let place = self.app.attach_scope();
         let before = there(&self.app);
         what(self);
+        if self.app.attach_scope() != place {
+            return Vec::new();
+        }
         let after = there(&self.app);
         let after: HashSet<&str> = words_of(&after).collect();
         words_of(&before)
@@ -1690,88 +1720,14 @@ fn a_draft_survives_whatever_order_things_happen_in() {
 
 /// Orders that lost a word, doubled one or sent it unseen, at one time or another. (A change of
 /// what is done here makes other orders of the same numbers.)
-const FAILED_ONCE: [u64; 81] = [
-    77,
-    109,
-    200,
-    206,
-    346,
-    376,
-    406,
-    530,
-    649,
-    901,
-    1_060,
-    1_835,
-    2_559,
-    2_951,
-    3_226,
-    3_258,
-    3_391,
-    3_624,
-    4_007,
-    4_185,
-    4_925,
-    4_942,
-    5_095,
-    5_099,
-    5_140,
-    5_485,
-    5_584,
-    5_669,
-    6_360,
-    6_375,
-    8_735,
-    10_102,
-    10_385,
-    10_443,
-    10_462,
-    10_871,
-    11_899,
-    12_052,
-    12_412,
-    12_685,
-    14_391,
-    14_767,
-    17_060,
-    19_729,
-    20_379,
-    20_591,
-    22_214,
-    22_639,
-    23_095,
-    23_223,
-    25_488,
-    25_628,
-    25_960,
-    26_190,
-    27_062,
-    28_239,
-    28_825,
-    29_489,
-    33_566,
-    36_823,
-    38_925,
-    44_690,
-    55_594,
-    75_699,
-    76_388,
-    91_809,
-    97_162,
-    105_938,
-    107_921,
-    109_227,
-    118_362,
-    119_674,
-    129_812,
-    149_328,
-    154_876,
-    203_447,
-    232_329,
-    265_024,
-    271_673,
-    291_336,
-    700_050_601,
+const FAILED_ONCE: [u64; 83] = [
+    77, 109, 200, 206, 346, 376, 406, 530, 649, 901, 1_060, 1_835, 2_559, 2_951, 3_226, 3_258,
+    3_391, 3_624, 4_007, 4_185, 4_925, 4_942, 5_095, 5_099, 5_140, 5_485, 5_584, 5_669, 6_360,
+    6_375, 8_735, 10_102, 10_385, 10_443, 10_462, 10_871, 11_899, 12_052, 12_412, 12_685, 14_391,
+    14_767, 17_060, 19_729, 20_379, 20_591, 22_214, 22_639, 23_095, 23_223, 25_488, 25_628, 25_960,
+    26_190, 27_062, 28_239, 28_825, 29_489, 33_566, 36_823, 38_925, 44_690, 55_594, 75_699, 76_388,
+    91_809, 97_162, 105_938, 107_921, 109_227, 118_362, 119_674, 129_812, 149_328, 154_876,
+    203_447, 232_329, 265_024, 271_673, 291_336, 700050601, 1100061764, 1400009310,
 ];
 
 #[test]
