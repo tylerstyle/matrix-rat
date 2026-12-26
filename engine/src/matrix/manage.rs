@@ -1929,16 +1929,16 @@ impl Manager {
                     Change::EnableEncryption,
                     Limit::changes(STEPS, "encryption was enabled"),
                     move |_, room| async move {
-                        if room
-                            .latest_encryption_state()
-                            .await
-                            .is_ok_and(|s| s.is_encrypted())
-                        {
-                            return Err("Encryption is already enabled in this room.".into());
+                        match on_server::encrypted(&room).await {
+                            Some(true) => Err("Encryption is already enabled in this room.".into()),
+                            None => Err("Could not enable encryption: the server does not say \
+                                         whether it is on already"
+                                .into()),
+                            Some(false) => room
+                                .enable_encryption()
+                                .await
+                                .map_err(|err| failed("enable encryption", &err)),
                         }
-                        room.enable_encryption()
-                            .await
-                            .map_err(|err| failed("enable encryption", &err))
                     },
                 );
             }
@@ -4949,6 +4949,63 @@ pub(super) mod tests {
                 }
             };
             assert_eq!(told(event), says);
+        }
+    }
+
+    /// Whether a room is encrypted already is asked first, with a limit of its own. Nothing is
+    /// sent as long as nobody says so.
+    #[tokio::test]
+    async fn encryption_is_not_turned_on_while_nobody_says_whether_it_is_on_already() {
+        use crate::matrix::spaces::fake;
+
+        const ROOM: &str = "!room:localhost";
+        let asks = |request: &fake::Request| {
+            request.method == "GET" && request.path.contains("/state/m.room.encryption")
+        };
+        for silent in [true, false] {
+            let server = fake::Server::answering(
+                serde_json::json!({ "join": { ROOM: fake::joined(false, vec![]) } }),
+                Box::new(move |request| {
+                    let unknown = || {
+                        let no = r#"{"errcode":"M_NOT_FOUND","error":"No."}"#;
+                        fake::Reply::Status(404, no.to_owned())
+                    };
+                    asks(request).then(|| {
+                        if silent {
+                            fake::Reply::Never
+                        } else {
+                            unknown()
+                        }
+                    })
+                }),
+            )
+            .await;
+            let client = fake::waiting_client(&server).await;
+            let (mut manager, mut received) = commands(&client, &LeftRooms::default()).await;
+            let command = ManageCmd::EnableEncryption {
+                room_id: ROOM.into(),
+            };
+            if silent {
+                let (event, took) =
+                    unanswered(&server, &mut manager, &mut received, command, asks).await;
+                assert_eq!(
+                    told(event),
+                    "Could not enable encryption: the server does not say whether it is on already"
+                );
+                assert!(took < Duration::from_secs(6), "{took:?}");
+                assert!(server.sent_state(ROOM).is_empty());
+            } else {
+                manager.handle(command);
+                let sent = async {
+                    while server.sent_state(ROOM).is_empty() {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(20), sent)
+                    .await
+                    .expect("it was not turned on");
+                assert_eq!(server.sent_state(ROOM)[0].0, "m.room.encryption");
+            }
         }
     }
 
