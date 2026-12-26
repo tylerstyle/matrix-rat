@@ -3746,12 +3746,28 @@ if (part("emoji-tap")) {
         put.caret.right <= (put.line?.right ?? 0) - 20,
       JSON.stringify({ after: within.after.length, grew: put.before.length - within.before.length, caret: put.caret, line: put.line }));
 
-    // The page goes away with the window open: nothing of the message stays in it.
+    // The page goes away with the window open: nothing of the message stays in it, and a draw
+    // after that does not open it again.
     await phone.eval(`window.dispatchEvent(new PageTransitionEvent('pagehide'))`);
     const gone = await look(phone);
-    ok("emoji tap: when the page is left, the message leaves the window",
-      put.before.length > 0 && gone.before === "" && gone.after === "" && gone.said === "",
-      `left=${gone.before.length + gone.after.length + gone.said.length}`);
+    await phone.eval("window.dispatchEvent(new Event('resize')); true");
+    await sleep(300);
+    const drawn = await look(phone);
+    ok("emoji tap: when the page is left, the window closes with the message, and stays closed when the app draws again",
+      put.open && put.before.length > 0 && gone.before === "" && gone.after === "" && gone.said === "" &&
+        !gone.open && !drawn.open && drawn.before === "" && drawn.said === "" && drawn.flashes.length === put.flashes.length,
+      JSON.stringify({ left: gone.before.length + gone.after.length + gone.said.length, open: [put.open, gone.open, drawn.open],
+        said: drawn.said.length, flashes: [put.flashes.length, drawn.flashes.length] }));
+    // Left for another page with the window open, and back with the browser's own button.
+    await openWindow(phone);
+    await phone.navigate("about:blank");
+    await phone.eval("history.back(); true").catch(() => {});
+    const back = await phone.waitText("Rooms", 30000);
+    const shut = await look(phone);
+    const anew = await openWindow(phone);
+    ok("emoji tap: back from another page the app is there with the window closed, and it opens again",
+      back && !shut.open && shut.before === "" && anew.open && anew.marked.length === 1 && anew.said === "",
+      JSON.stringify({ back, open: [shut.open, anew.open], marked: anew.marked.length }));
   } finally {
     await phone.close();
   }

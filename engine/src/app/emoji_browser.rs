@@ -360,8 +360,12 @@ impl App {
         self.dirty = true;
     }
 
-    /// Closes the open emoji picker through the normal `close_modal()` path.
+    /// Closes the open emoji picker, or the quick reactions, through the normal `close_modal()`
+    /// path. Any other window stays: a page that is left says this without asking what is open.
     pub fn emoji_close(&mut self) {
+        if !matches!(self.modal, Some(Modal::Emoji(_) | Modal::QuickReact(_))) {
+            return;
+        }
         self.close_modal();
         self.keys_moved_by_user();
         self.dirty = true;
@@ -515,6 +519,30 @@ mod tests {
         assert!(app.composer_text().contains('🐀'));
         app.emoji_close();
         assert!(!app.browser_emoji_open());
+    }
+
+    #[test]
+    fn a_page_that_is_left_closes_the_emoji_window_and_the_quick_reactions_and_nothing_else() {
+        let mut app = in_the_browser();
+        app.perform(Action::OpenEmoji);
+        assert!(app.browser_emoji_open());
+        app.emoji_close();
+        assert!(app.modal.is_none());
+
+        app.perform(Action::Focus(Pane::Timeline));
+        app.timeline.selected = Some(0);
+        app.on_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Char('r'),
+            KeyModifiers::NONE,
+        )));
+        assert!(matches!(app.modal, Some(Modal::QuickReact(_))));
+        app.emoji_close();
+        assert!(app.modal.is_none());
+
+        // The page may come back: what else was open is still there then.
+        app.perform(Action::OpenSettings);
+        app.emoji_close();
+        assert!(matches!(app.modal, Some(Modal::Settings(_))));
     }
 
     fn in_the_browser() -> App {

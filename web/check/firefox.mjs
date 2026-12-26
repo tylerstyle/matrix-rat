@@ -793,13 +793,19 @@ parts.start = async () => {
     await quiet(tab, "second start");
 
     // Away and back with the browser's own buttons: the page comes back by itself (Firefox keeps pages for them).
+    // The emoji window is open as it goes.
+    const emojiOpen = () => tab.eval("document.getElementById('emoji-overlay')?.hidden === false");
+    await tab.press("Alt+E");
+    const opened = await until(emojiOpen, 5000);
     await tab.page.goto(`${origin}/beside`);
     await tab.page.goBack({ waitUntil: "commit" });
     ok(
-      "back from another page, the room is there again and synced",
-      (await tab.wait((t) => t.includes("the first line to read") && synced(t), 60000)) &&
-        !(await tab.overlay()).shown,
-      (await tab.overlay()).text.slice(0, 200),
+      "back from another page, the room is there again and synced, and the emoji window is closed",
+      opened &&
+        (await tab.wait((t) => t.includes("the first line to read") && synced(t), 60000)) &&
+        !(await tab.overlay()).shown &&
+        !(await emojiOpen()),
+      JSON.stringify({ opened: !!opened, overlay: (await tab.overlay()).text.slice(0, 200) }),
     );
     await quiet(tab, "back from another page");
   } finally {
