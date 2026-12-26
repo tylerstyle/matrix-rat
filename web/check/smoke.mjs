@@ -3560,6 +3560,8 @@ if (part("emoji-tap")) {
       sheet: el('emoji-overlay').classList.contains('mr-ep-sheet'),
       line: line && getComputedStyle(line).display !== 'none' ? box(line) : null,
       caret: box(line?.querySelector('.mr-ep-draft-caret')),
+      dir: line ? getComputedStyle(line).direction : '',
+      sides: [box(el('emoji-draft-before')), box(el('emoji-draft-after'))],
       before: el('emoji-draft-before')?.textContent ?? '',
       after: el('emoji-draft-after')?.textContent ?? '',
       hint: line ? getComputedStyle(line, '::after').content : '',
@@ -3611,6 +3613,16 @@ if (part("emoji-tap")) {
     const end = rows.findIndex((r, i) => i > start && r.includes('╰'));
     return start < 0 ? '' : rows.slice(start + 1, end > start ? end : rows.length).join('').replace(/[│\\s]/g, '');
   })()`);
+  // The fonts that drew the text of an element, each with its number of glyphs.
+  const fontsOf = async (page, selector) => {
+    await page.cmd("DOM.enable");
+    await page.cmd("CSS.enable");
+    const { root } = await page.cmd("DOM.getDocument", { depth: 0 });
+    const { nodeId } = await page.cmd("DOM.querySelector", { nodeId: root.nodeId, selector });
+    if (!nodeId) return [];
+    const { fonts } = await page.cmd("CSS.getPlatformFontsForNode", { nodeId });
+    return fonts.map((font) => [font.familyName, font.glyphCount]);
+  };
   const metrics = (page, width, height) => page.cmd("Emulation.setDeviceMetricsOverride", {
     width, height, deviceScaleFactor: 2, mobile: true,
   });
@@ -3735,6 +3747,69 @@ if (part("emoji-tap")) {
     await phone.close();
   }
 
+  // Digits, # and * stay the text's, and an emoji comes from the font of the tiles.
+  const fonts = await openPhone("emoji-tap-fonts", 390, 844);
+  try {
+    await fonts.key("3", "Digit3", 51, 1);
+    await fonts.type("a1234567890#*");
+    const typed = await openWindow(fonts);
+    const text = await fontsOf(fonts, "#emoji-draft-before");
+    const wanted = await fonts.eval(`getComputedStyle(document.getElementById('emoji-draft') ?? document.body).fontVariantEmoji`);
+    const at = await tile(fonts, "Smileys", 1);
+    const onTile = await fontsOf(fonts, `#emoji-scroll [data-emoji-idx="${at.index}"]`);
+    await fonts.tap(at.x, at.y);
+    const tapped = await lookUntil(fonts, (now) => now.before !== typed.before);
+    const both = await fontsOf(fonts, "#emoji-draft-before");
+    const coloured = onTile.length === 1 && /emoji/i.test(onTile[0][0]);
+    await fonts.screenshot("emoji-tap-fonts.png");
+    ok("emoji tap: in the line digits, # and * are drawn by the text's font, and a smiley by the tiles' where that has colour",
+      typed.before === "a1234567890#*" && wanted === "unicode" && text.length === 1 && text[0][1] === 13 && !/emoji/i.test(text[0][0]) &&
+        tapped.before === typed.before + at.glyph && both.some(([name, count]) => name === text[0][0] && count >= 13) &&
+        (!coloured || both.some(([name, count]) => name === onTile[0][0] && count === 1)),
+      JSON.stringify({ wanted, text, tile: onTile, both }));
+  } finally {
+    await fonts.close();
+  }
+
+  // Text that runs from right to left: the line does, too, and holds on to its end.
+  const hebrew = await openPhone("emoji-tap-rtl", 390, 844);
+  try {
+    await hebrew.key("3", "Digit3", 51, 1);
+    await hebrew.type("שלום");
+    const short = await openWindow(hebrew);
+    await closeWindow(hebrew);
+    await hebrew.type(" נביא את הגבינה ואת היין ואתם תביאו את הלחם אל האגם");
+    const long = await openWindow(hebrew);
+    const at = await tile(hebrew, "Smileys", 1);
+    await hebrew.tap(at.x, at.y);
+    const tapped = await lookUntil(hebrew, (now) => now.before !== long.before);
+    await hebrew.screenshot("emoji-tap-rtl.png");
+    await closeWindow(hebrew);
+    // (Which of the two keys goes back in such a text is the browser's business.)
+    for (let i = 0; i < 9; i++) await hebrew.key("ArrowLeft", "ArrowLeft", 37);
+    let within = await openWindow(hebrew);
+    if (within.after === "") {
+      await closeWindow(hebrew);
+      for (let i = 0; i < 9; i++) await hebrew.key("ArrowRight", "ArrowRight", 39);
+      within = await openWindow(hebrew);
+    }
+    await hebrew.screenshot("emoji-tap-rtl-within.png");
+    // The end of what stands before the mark is at its left side, right at the mark.
+    const ends = (now) => now.dir === "rtl" && now.caret.left >= now.line.left && now.caret.right <= now.line.right &&
+      Math.abs(now.sides[0].left - now.caret.right) <= 2;
+    ok("emoji tap: a message in Hebrew starts at the right, and a long one is cut there, with its end and the mark in sight",
+      !!short.line && ends(short) && short.line.right - short.sides[0].right <= 14 && short.sides[0].width > 0 &&
+        ends(long) && long.sides[0].right > long.line.right && ends(tapped) && tapped.before === long.before + at.glyph &&
+        tapped.caret.left < tapped.line.left + 20,
+      JSON.stringify({ dir: long.dir, short: short.sides[0], long: long.sides[0], caret: tapped.caret, line: tapped.line }));
+    ok("emoji tap: with the mark within it, the two sides of the text do not overlap",
+      !!within.line && ends(within) && within.after !== "" && within.before + within.after === tapped.before && within.sides[1].width >= 40 &&
+        within.sides[1].right <= within.caret.left + 2 && within.sides[1].left >= within.line.left - 0.5,
+      JSON.stringify({ after: within.after.length, sides: within.sides, caret: within.caret, line: within.line }));
+  } finally {
+    await hebrew.close();
+  }
+
   // Less movement asked for: the colour alone. And a reaction has no line.
   const calm = await openPhone("emoji-tap-calm", 390, 844);
   try {
@@ -3778,14 +3853,15 @@ if (part("emoji-tap")) {
       if (at) await page.tap(at.x, at.y);
       const tapped = await lookUntil(page, (now) => now.before !== "");
       await page.screenshot(`emoji-tap-${name}-dark-1.png`);
+      const cut = await page.eval(`getComputedStyle(document.getElementById('emoji-search')).textOverflow`);
       // The window for a reaction is the one without the line.
       const without = await page.eval(`(() => { const o = document.getElementById('emoji-overlay'); o.classList.add('mr-ep-react');
         const h = document.getElementById('emoji-scroll').clientHeight; o.classList.remove('mr-ep-react'); return h; })()`);
-      ok(`emoji tap: at ${what} the line costs the emoji no height`,
+      ok(`emoji tap: at ${what} the line costs the emoji no height, and a hint without room ends in dots`,
         !!opened.line && tapped.gridHeight >= without && tapped.gridHeight === opened.gridHeight && opened.panel.top >= 0 &&
-          opened.line.right <= width && opened.line.width >= 100 && opened.search.width >= 100 &&
+          opened.line.right <= width && opened.line.width >= 100 && opened.search.width >= 100 && cut === "ellipsis" &&
           tapped.before === at?.glyph && tapped.caret.right <= tapped.line.right,
-        JSON.stringify({ grid: tapped.gridHeight, without, panel: opened.panel.top, line: opened.line, search: opened.search.width }));
+        JSON.stringify({ cut, grid: tapped.gridHeight, without, panel: opened.panel.top, line: opened.line, search: opened.search.width }));
     } finally {
       await page.close();
     }
@@ -18934,6 +19010,37 @@ if (sessionUrl && part("emoji-web")) {
     const customInBox = !!customTile && await emotePage.waitText(`:${customTile.name}:`, 5000);
     ok("emoji-web: a tapped custom emoji has the outline and stands in the line and in the message box by its name",
       customShown && customInBox, JSON.stringify({ tile: !!customTile, customShown, customInBox }));
+    // The login ends elsewhere while the window is open on a written message (at the end, below).
+    const endWithWindow = async () => {
+      const ENDED = "emoji-web: a login that ends with the window open leaves nothing of the message in it";
+      const allowed = (path) => {
+        for (const after of ["emoji-web: equal-index search switch loads new custom emoji pictures without scrolling", ENDED]) expectedFailures.push({ ...path, after });
+      };
+      const line = () => emotePage.eval(`({ open: !document.getElementById('emoji-overlay').hidden,
+        text: ['emoji-draft', 'emoji-said', 'emoji-footer', 'emoji-scroll'].map((id) => document.getElementById(id).textContent.length),
+        draft: document.getElementById('emoji-draft-before').textContent.length })`);
+      await emotePage.key("e", "KeyE", 69, 1);
+      await pollEval(async () => (await line()).open, 5000);
+      const spot = await emotePage.eval(`(() => {
+        const r = document.querySelector('#emoji-scroll .mr-ep-cell').getBoundingClientRect();
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+      })()`);
+      await emotePage.tap(spot.x, spot.y);
+      await pollEval(() => emotePage.eval(`document.getElementById('emoji-said').textContent !== ''`), 5000);
+      const written = await line();
+      const kept = await emotePage.eval("JSON.parse(localStorage.getItem('mr.session'))?.tokens?.access ?? ''");
+      if (kept) secret(kept);
+      // (Whatever the app asks for just then is refused, with the sync.)
+      allowed({ under: "/_matrix/client/", status: 401 });
+      const out = kept ? await cs("POST", "/_matrix/client/v3/logout", kept, {}) : { ok: false };
+      const asked = await emotePage.waitFor((t) => t.includes("Log in to Matrix") || t.includes("Re-authenticate session"), "the login's end", 60000);
+      if ((await emotePage.text()).includes("Re-authenticate session")) {
+        allowed({ path: "/_matrix/client/v3/refresh", status: 403 });
+      }
+      const left = await line();
+      ok(ENDED, written.open && written.draft > 0 && out.ok && asked && !left.open && left.text.every((length) => length === 0),
+        JSON.stringify({ written, out: out.ok, asked, left }));
+    };
 
     ok("emoji-web: custom emoji renders as square blob: <img> in timeline and #emoji-overlay",
       !!timelineEmote && !!pickerEmote,
@@ -18947,6 +19054,7 @@ if (sessionUrl && part("emoji-web")) {
     ok("emoji-web: equal-index search switch loads new custom emoji pictures without scrolling",
       !!alphaLoaded && !!betaLoaded && distinctSrcs && betaScrollCount === 0,
       JSON.stringify({ alphaLoaded, betaLoaded, distinctSrcs, betaScrollCount, alphaLabels: alphaState.labels, betaLabels: betaState.labels }));
+    await endWithWindow();
   } finally {
     await emotePage.close().catch(() => {});
     if (bobToken) {
