@@ -1051,7 +1051,7 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
                 shell.stop_audio(true);
                 shell.close_video_and_notify(true);
                 crate::encode_dom::terminate();
-                shell.clear_emoji();
+                shell.close_emoji_and_notify();
                 shell.cancel_recording_and_notify();
                 shell.run(Work::FlushDraft);
                 shell.field().wipe_secret();

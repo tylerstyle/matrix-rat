@@ -80,7 +80,7 @@ pub use drafts::{
     load_pending_drafts_for_user, write_pending_drafts,
 };
 pub use emoji_browser::{
-    BrowserEmojiEntry, BrowserEmojiSection, BrowserEmojiState, BrowserQuickReact,
+    BrowserDraftLine, BrowserEmojiEntry, BrowserEmojiSection, BrowserEmojiState, BrowserQuickReact,
 };
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use fs_query::AVATAR_PREPARE_TIMEOUT;
@@ -7243,6 +7243,9 @@ impl App {
         let is_react = picker.react_to.is_some();
         let staying_open = !is_react && keep_open;
         let react_to = if staying_open {
+            if let Some(Modal::Emoji(picker)) = &mut self.modal {
+                picker.note_pick(at);
+            }
             None
         } else {
             let Some(Modal::Emoji(picker)) = self.modal.take() else {
@@ -12178,6 +12181,37 @@ mod tests {
         app.on_event(key(KeyCode::Esc));
         assert!(app.modal.is_none());
         assert_eq!(app.composer.text(), format!("a👍{expected}b"));
+    }
+
+    /// In the terminal Shift keeps the window open, which stands above the message box.
+    #[test]
+    fn with_shift_the_emoji_window_stays_and_marks_what_was_picked() {
+        let (mut app, mut terminal) = drawn();
+        app.on_event(alt('e'));
+        redraw(&mut app, &mut terminal);
+        let (col, row) = find(&terminal, "😃");
+        let InputEvent::Mouse(mut press) = click(col, row) else {
+            unreachable!()
+        };
+        press.modifiers = KeyModifiers::SHIFT;
+        app.on_event(InputEvent::Mouse(press));
+        redraw(&mut app, &mut terminal);
+        let Some(Modal::Emoji(picker)) = &app.modal else {
+            panic!("the window is closed");
+        };
+        assert!(matches!(
+            picker.selected(),
+            Some(crate::modal::Pick::Unicode(emoji)) if emoji.as_str() == "😃"
+        ));
+        assert_eq!(find(&terminal, "😃"), (col, row), "the grid stays");
+        assert_eq!(app.composer.text(), "😃");
+        // The box below shows it already.
+        let area = app.composer_view.area;
+        assert_eq!(terminal.backend().buffer()[(area.x, area.y)].symbol(), "😃");
+        // Enter goes on from there.
+        app.on_event(key_mod(KeyCode::Enter, KeyModifiers::SHIFT));
+        assert!(app.modal.is_some());
+        assert_eq!(app.composer.text(), "😃😃");
     }
 
     #[test]
@@ -17741,6 +17775,14 @@ mod tests {
         assert!(app.complete.active.is_some());
         shown.push(format!("{app:?} {:?}", app.text_focus()));
         app.on_event(key(KeyCode::Esc));
+        // The same draft as the browser's emoji window shows it.
+        app.set_platform(crate::platform::Platform::Browser);
+        app.perform(Action::OpenEmoji);
+        let line = app.browser_emoji_state().and_then(|state| state.draft());
+        assert!(line.as_ref().is_some_and(|line| !line.is_empty()));
+        shown.push(format!("{app:?} {line:?}"));
+        app.modal = None;
+        app.set_platform(crate::platform::Platform::Terminal);
         // A draft from the store above what was typed, not looked at yet.
         if let Some((room_id, thread)) = app.attach_scope() {
             app.on_stored_draft(room_id, thread, "my private draft of before".into());

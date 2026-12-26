@@ -1207,6 +1207,14 @@ impl Shell {
         }
     }
 
+    /// Takes the emoji window and the quick reactions off the page at once, and closes them in
+    /// the engine too (`pagehide`), so that a draw after it does not open them again, with the
+    /// message, and light up and announce the emoji that was tapped last.
+    pub(crate) fn close_emoji_and_notify(self: &Rc<Self>) {
+        self.clear_emoji();
+        self.run(Work::EmojiClose);
+    }
+
     pub(crate) fn video_active(&self) -> bool {
         self.video
             .as_ref()

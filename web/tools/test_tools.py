@@ -2033,22 +2033,21 @@ class PrecompressTests(unittest.TestCase):
                 post_build.run_post_build(stage, root, fake_build_env(root))
             self.assertNotIn(str(root), str(ctx.exception))
 
-    def test_the_app_and_the_loader_take_the_same_classes_off_the_field_when_they_stop(self) -> None:
-        """The loader stands in for the app's own teardown (web/src/dom.rs) once the module is gone."""
+    def test_the_app_and_the_loader_keep_the_same_parts_of_the_page_when_they_stop(self) -> None:
+        """The app empties the page itself (web/src/dom.rs) where it runs without the loader."""
         rust = (REPO_ROOT / "web" / "src" / "dom.rs").read_text(encoding="utf-8")
-        names = dict(re.findall(r'const ([A-Z_]+): &str = "([^"]+)";', rust))
-        teardown = rust[rust.index("fn js_crash_teardown()") :]
-        listed = re.search(r"classes\.remove_\d\(([^)]*)\)", teardown)
-        self.assertIsNotNone(listed)
-        assert listed is not None
-        app = [names.get(word, word.strip('"')) for word in re.split(r",\s*", listed[1].strip())]
-        script = post_build.load_crash_overlay(REPO_ROOT)
-        in_loader = re.search(r"field\.classList\.remove\(([^)]*)\)", script)
-        self.assertIsNotNone(in_loader)
-        assert in_loader is not None
-        loader = re.findall(r'"([^"]+)"', in_loader[1])
-        self.assertIn("mr-field-overlay", app)
-        self.assertEqual(sorted(app), sorted(loader))
+        script = (REPO_ROOT / "web" / "crash_overlay.js").read_text(encoding="utf-8")
+        kept = []
+        for text, listed in (
+            (rust, r"const KEPT_WHEN_STOPPED: \[&str; \d\] = \[([^\]]*)\];"),
+            (script, r"const KEPT_WHEN_STOPPED = \[([^\]]*)\];"),
+        ):
+            found = re.search(listed, text)
+            self.assertIsNotNone(found)
+            assert found is not None
+            kept.append(re.findall(r'"([^"]+)"', found[1]))
+        self.assertEqual(kept[0], kept[1])
+        self.assertIn("overlay", kept[0])
 
     def test_crash_overlay_scaffold_enforces_allowlist_first_wins_unsaved_hint_and_focus(self) -> None:
         """Findings #4, #18, #21, A7-8, A7-9, N3/N4: execute web/crash_overlay.js (with db_gate.js) in Node."""
@@ -2075,6 +2074,14 @@ function runScaffold({
   sessionKeeps = false,
 } = {}) {
   const attrsMap = new Map();
+  // What the body holds, and which of the elements below are within one of these.
+  let inBody = [];
+  const PARTS = {
+    "term": "term-wrap", "avatars": "term-wrap", "video-overlay": "term-wrap", "video-player": "term-wrap",
+    "field-text": "field", "field-line": "field", "field-secret": "field",
+    "new-search": "new-window", "new-sound": "new-window",
+  };
+  const partOf = (id) => PARTS[id] ?? /^(?:bar|overlay)(?=-)/.exec(id)?.[0] ?? id;
   let activeElement = null;
   let lastFocusOpts = null;
   let reloadCount = 0;
@@ -2122,9 +2129,11 @@ function runScaffold({
       },
       focus(opts) { activeElement = el; lastFocusOpts = opts ?? null; },
       blur() { el.blurred = true; if (activeElement === el) activeElement = null; },
-      contains(other) {
-        if (id !== "overlay" || !other) return false;
-        return other === el || String(other.id || "").startsWith("overlay-");
+      contains(other) { return !!other && (other === el || partOf(other.id) === id); },
+      remove() { inBody = inBody.filter((node) => node !== el); },
+      querySelectorAll() {
+        qsaCount += 1;
+        return Object.keys(PARTS).filter((part) => PARTS[part] === id).map((part) => attrsMap.get(part));
       },
       pause() { el.paused = true; },
       // Whether the browser goes on with the click (follows a link).
@@ -2159,8 +2168,14 @@ function runScaffold({
     "overlay-actions", "overlay-copy", "overlay-clear", "overlay-reset-cache",
     "overlay-link", "overlay-button", "overlay-secondary",
     "overlay-draft", "overlay-draft-status", "overlay-draft-text",
+    // The app's grid and windows, and one that the page's script has never heard of.
+    "term-wrap", "new-window", "new-search", "new-sound",
   ];
   for (const id of ids) makeEl(id);
+  inBody = ids.filter((id) => partOf(id) === id).map((id) => attrsMap.get(id));
+  // Text of the body's own.
+  const loose = { textContent: "what a room said", contains: () => false, remove() { inBody = inBody.filter((node) => node !== loose); } };
+  inBody.push(loose);
 
   const storage = new Map();
   if (hasSession) storage.set("mr.session", "{\"version\":1}");
@@ -2190,21 +2205,16 @@ function runScaffold({
     },
   };
   let clipboardText = null;
-  const domMedia = [attrsMap.get("video-player"), makeEl("extra-audio")];
   let refusedOnce = false;
   const document = {
     get activeElement() { return activeElement; },
-    getElementById(id) { return attrsMap.get(id) || null; },
+    body: { get childNodes() { return inBody; } },
+    getElementById(id) { return inBody.includes(attrsMap.get(partOf(id))) ? attrsMap.get(id) : null; },
     querySelector(sel) {
       if (sel === 'meta[name="build"]') {
         return { getAttribute: (k) => (k === "content" ? buildMeta : null) };
       }
       return null;
-    },
-    querySelectorAll(sel) {
-      qsaCount += 1;
-      if (sel === "audio, video") return domMedia;
-      return [];
     },
   };
   const winCapture = new Map();
@@ -2322,7 +2332,10 @@ function runScaffold({
     onOwnerRemoved: (fn) => { ownerRemoved = fn; },
     onReload: (fn) => { reloading = fn; },
     windowObj,
+    // Also what is no longer on the page.
     byId: (id) => attrsMap.get(id),
+    onPage: () => inBody.map((node) => node.id ?? "text"),
+    putOnPage: (node) => { inBody.push(node); },
     localStorage,
     sessionStorage,
     swMessageListeners,
@@ -2807,10 +2820,11 @@ async function checkRegisterStop() {
 }
 
 // 3. Teardown runs BEFORE first-note-wins early return (review-crash-note.md carry-over, A7-8, A7-9):
-//    even when Rust already set data-crash-recorded="1", JS trap still releases locks, wipes
-//    #field-secret, blurs activeElement, hides #field, pauses media, stops mic tracks, and blocks beforeunload.
+//    even when Rust already set data-crash-recorded="1", JS trap still releases locks, blurs
+//    activeElement, takes all but the bar and the crash window out of the page (with what was typed
+//    into it), pauses media, stops mic tracks, and blocks beforeunload.
 {
-  const { api, windowObj, byId, storage } = runScaffold();
+  const { api, windowObj, byId, storage, onPage, putOnPage, getActive } = runScaffold();
   storage.set("mr.crash_note", validNote);
   byId("overlay").setAttribute("data-crash-recorded", "1");
   byId("overlay-note").textContent = validNote;
@@ -2824,14 +2838,12 @@ async function checkRegisterStop() {
   api.registerMediaElement({ pause() { detachedPaused += 1; } });
 
   byId("field").hidden = false;
-  byId("field").classList.add("mr-field-overlay", "mr-field-focused", "mr-field-desktop");
-  byId("field-line").disabled = false;
-  byId("field-text").disabled = false;
-  byId("field-secret").disabled = false;
+  byId("field-text").value = "what was written";
+  byId("new-search").value = "what was searched for";
   byId("field-secret").value = "TOP_SECRET_RECOVERY_KEY";
   byId("field-secret").focus();
   byId("video-overlay").hidden = false;
-  byId("splash").hidden = false;
+  assert.ok(["term-wrap", "field", "splash", "new-window", "text"].every((id) => onPage().includes(id)));
 
   // Register a simulated dead-Wasm beforeunload handler that would prompt if invoked.
   let wasmBeforeUnloadCalled = false;
@@ -2852,19 +2864,17 @@ async function checkRegisterStop() {
   assert.strictEqual(detachedPaused, 1);
   assert.strictEqual(byId("field-secret").value, "");
   assert.strictEqual(byId("field-secret").blurred, true);
-  assert.strictEqual(byId("field-secret").disabled, true);
-  assert.strictEqual(byId("field-line").blurred, true);
-  assert.strictEqual(byId("field-line").disabled, true);
-  assert.strictEqual(byId("field-text").blurred, true);
-  assert.strictEqual(byId("field-text").disabled, true);
-  assert.strictEqual(byId("field").hidden, true);
-  for (const name of ["mr-field-overlay", "mr-field-focused", "mr-field-desktop"]) {
-    assert.strictEqual(byId("field").classList.contains(name), false, name);
-  }
+  assert.strictEqual(getActive(), null);
+  assert.strictEqual(byId("field-text").value, "");
+  assert.strictEqual(byId("new-search").value, "");
   assert.strictEqual(byId("video-player").paused, true);
-  assert.strictEqual(byId("video-overlay").hidden, true);
-  assert.strictEqual(byId("splash").hidden, true);
+  assert.strictEqual(byId("new-sound").paused, true);
+  assert.deepStrictEqual(onPage(), ["bar", "overlay"]);
   assert.strictEqual(windowObj.onbeforeunload, null);
+  // A module that still lives put something there after that: it goes with the next one.
+  putOnPage(byId("new-window"));
+  api.teardown();
+  assert.deepStrictEqual(onPage(), ["bar", "overlay"]);
 
   // Capture-phase beforeunload guard blocks the dead Wasm handler from prompting.
   const bu = windowObj.dispatchEvent("beforeunload", {});
@@ -3046,13 +3056,11 @@ async function checkBarReload() {
       const about = name + ", " + what;
       const run = start();
       run.api.noteOwnLogin(true);
-      run.byId("term").textContent = "what a room said";
-      run.byId("avatars").textContent = "its pictures";
+      assert.ok(run.onPage().includes("term-wrap"), about);
       run.sessionStore.set("mr.open_room", "a room's ID");
       run.sessionStore.set("mr.load_again", "1");
       stop(run);
-      assert.strictEqual(run.byId("term").textContent, "", about);
-      assert.strictEqual(run.byId("avatars").textContent, "", about);
+      assert.deepStrictEqual(run.onPage(), ["bar", "overlay"], about);
       for (const other of Object.values(goesOn)) run.touch(other);
       run.windowObj.dispatchEvent("storage", { storageArea: run.localStorage, key: "mr.passphrase", newValue: null });
       assert.strictEqual(run.getReloadCount(), 0, about + ": the login lives");
@@ -3071,10 +3079,9 @@ async function checkBarReload() {
       // The word of the record before the one to stop.
       const early = start();
       early.api.noteOwnLogin(true);
-      early.byId("term").textContent = "what a room said";
       early.touch(record);
       assert.strictEqual(early.getReloadCount(), 0, about + ": it still runs");
-      assert.strictEqual(early.byId("term").textContent, "what a room said", about);
+      assert.ok(early.onPage().includes("term-wrap"), about);
       stop(early);
       assert.strictEqual(early.getReloadCount(), 1, about);
     }
@@ -3141,7 +3148,7 @@ async function checkBarReload() {
   );
   assert.strictEqual(run.byId("overlay-link").hidden, false);
   assert.strictEqual(run.byId("overlay-link").textContent, "Reload");
-  assert.strictEqual(run.byId("splash").hidden, true);
+  assert.deepStrictEqual(run.onPage(), ["bar", "overlay"]);
   assert.strictEqual(run.storage.has("mr.crash_note"), false);
   // Stopped cleanly: a late error of the browser's changes nothing of it.
   assert.strictEqual(run.api.recordTrap("js-error"), false);
