@@ -12714,51 +12714,8 @@ mod tests {
     }
 
     /// What this crate logs on this thread while it lives.
-    struct ThreadLog {
-        written: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
-        _logging: tracing::subscriber::DefaultGuard,
-        _second: tracing::Dispatch,
-    }
-
-    impl ThreadLog {
-        fn start() -> Self {
-            #[derive(Clone, Default)]
-            struct Written(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-            impl std::io::Write for Written {
-                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                    self.0.lock().unwrap().extend_from_slice(buf);
-                    Ok(buf.len())
-                }
-                fn flush(&mut self) -> std::io::Result<()> {
-                    Ok(())
-                }
-            }
-            // As in the gateway's test of its log: with a second subscriber registered,
-            // tracing asks this one too at every call site, whatever another test's thread
-            // made of the call site before.
-            let second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
-            let written = Written::default();
-            let writer = written.clone();
-            let subscriber = tracing_subscriber::fmt()
-                .with_writer(move || writer.clone())
-                .with_ansi(false)
-                .without_time()
-                .with_env_filter(tracing_subscriber::EnvFilter::new(
-                    "off,matrix_rat_engine=info",
-                ))
-                .finish();
-            let logging = tracing::subscriber::set_default(subscriber);
-            tracing::callsite::rebuild_interest_cache();
-            Self {
-                written: written.0,
-                _logging: logging,
-                _second: second,
-            }
-        }
-
-        fn text(&self) -> String {
-            String::from_utf8(self.written.lock().unwrap().clone()).unwrap()
-        }
+    fn thread_log() -> crate::logging::ThreadLog {
+        crate::logging::ThreadLog::start("off,matrix_rat_engine=info")
     }
 
     /// The line `stop_sync` logs when it told the room list's loop again.
@@ -12841,7 +12798,7 @@ mod tests {
     /// once per stop. One thread runs the SDK's tasks in turn, so the stop is lost each time.
     #[tokio::test]
     async fn a_stop_lost_on_the_room_lists_loop_is_told_again() {
-        let log = ThreadLog::start();
+        let log = thread_log();
         let (server, sync) = held_sync_service().await;
         stop_right_after_start(&server, &sync, 3, true).await;
         assert_eq!(log.text().matches(TOLD_AGAIN).count(), 3, "{}", log.text());
@@ -12856,7 +12813,7 @@ mod tests {
     async fn the_watchdog_s_restart_stops_the_sync_as_every_stop_does_and_notes_its_start() {
         use std::sync::atomic::Ordering;
 
-        let log = ThreadLog::start();
+        let log = thread_log();
         let (server, sync) = held_sync_service().await;
         let sync = std::sync::Arc::new(sync);
         let started = SyncStarted::now();
@@ -12981,7 +12938,7 @@ mod tests {
     /// worker's, cut down to the two commands; on paused time, so the bound passes at once.
     #[tokio::test(start_paused = true)]
     async fn a_pause_whose_stop_never_ends_still_lets_the_worker_shut_down() {
-        let log = ThreadLog::start();
+        let log = thread_log();
         let (cmd_tx, mut cmd_rx) = unbounded_channel::<MatrixCmd>();
         let begun = tokio::time::Instant::now();
         let worker_loop = tokio::spawn(async move {
@@ -13216,7 +13173,7 @@ mod tests {
 
         let options = |source: &str| {
             let config = Config::parse(source).unwrap();
-            let log = ThreadLog::start();
+            let log = thread_log();
             (worker_options(&config), log.text())
         };
         let (wrong, log) = options("remove_picture_metadata = \"yes\"\nmouse = \"maybe\"");
