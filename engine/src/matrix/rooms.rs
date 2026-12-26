@@ -12620,6 +12620,258 @@ mod tests {
         );
     }
 
+    /// A send is stopped, as a crash stops it, just as the note of a file that had waited its
+    /// turn is being taken from the store. The app was not told of that file yet, so the
+    /// answer that is owed says how it went: one that went is not among those not sent, and
+    /// one that was refused still is. Its note is still there, for the app to know it by.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_send_stopped_as_the_note_of_a_file_goes_counts_that_file_once() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        use crate::matrix::big_upload::{WaitingFile, take_interrupted};
+        use crate::matrix::left::LeftRooms;
+        use crate::matrix::spaces::fake;
+        use crate::matrix::{MatrixCmd, MatrixEvent};
+
+        const ROOM: &str = "!noted:localhost";
+        let names = ["one.txt", "two.txt", "three.txt"];
+        let stopped = "The connection stopped before it was sent";
+        let partly = |from: usize| MatrixEvent::FilesPartlySent {
+            send: 7,
+            from,
+            reason: stopped.to_owned(),
+        };
+        let gone = MatrixEvent::FilesNotSent {
+            send: 7,
+            reason: "one.txt does not exist".to_owned(),
+        };
+        // The file whose note goes, whether it was refused, and the answer owed then.
+        for (at, refused, owed) in [
+            (1, false, partly(2)),
+            (2, false, MatrixEvent::FilesSent(7)),
+            (1, true, partly(1)),
+            (0, true, gone),
+        ] {
+            let server = fake::Server::start(
+                serde_json::json!({ "join": { ROOM: fake::joined(false, vec![]) } }),
+            )
+            .await;
+            let client = fake_client_with_cache(&server.url).await;
+            let (mut timelines, mut events, _watches) =
+                live_timelines_of(client.clone(), &LeftRooms::default());
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let held = Mutex::new(held);
+            let made = Arc::new(AtomicUsize::new(0));
+            timelines.uploads.prepare_with(Arc::new({
+                let made = Arc::clone(&made);
+                move |file, metadata, limit, progress| {
+                    if made.fetch_add(1, Ordering::SeqCst) == at {
+                        let _ = held.lock().unwrap().recv();
+                        if refused {
+                            let why = format!("{} does not exist", names[at]);
+                            return Err(crate::upload::NotReady::Reason(why));
+                        }
+                    }
+                    super::super::upload::prepare(file, metadata, limit, progress)
+                }
+            }));
+            let waiting = (101..).zip(names).map(|(upload, name)| WaitingFile {
+                upload,
+                name: name.to_owned(),
+                size: 3,
+            });
+            let waiting = waiting.collect();
+            timelines.big_uploads.note_waiting(ROOM, waiting).await;
+            timelines
+                .handle(MatrixCmd::SendFiles {
+                    metadata: crate::picture_metadata::Metadata::Keep,
+                    send: 7,
+                    room_id: ROOM.to_owned(),
+                    files: names.map(in_memory).into(),
+                    caption: None,
+                    reply_to: None,
+                    noted: vec![101, 102, 103],
+                })
+                .await;
+            let reaches = |count: Arc<AtomicUsize>, most: usize| async move {
+                let there = async {
+                    while count.load(Ordering::SeqCst) < most {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(10), there)
+                    .await
+                    .expect("the send goes on");
+            };
+            reaches(Arc::clone(&made), at + 1).await;
+            // Each file before it is told of, and its note gone: the next one begun says so.
+            let (notes, forgets) = timelines.big_uploads.hold_notes().await;
+            let so_far = forgets.load(Ordering::SeqCst);
+            release.send(()).unwrap();
+            reaches(forgets, so_far + 1).await;
+            // Nothing is told of it as long as the note is there.
+            let mut told = Vec::new();
+            while let Ok(event) = events.try_recv() {
+                match event {
+                    MatrixEvent::FileOfSend { at, .. } => told.push(at),
+                    MatrixEvent::FilesSent(_)
+                    | MatrixEvent::FilesNotSent { .. }
+                    | MatrixEvent::FilesPartlySent { .. } => panic!("answered before a stop"),
+                    _ => {}
+                }
+            }
+            drop(timelines);
+            let answer = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    match events.recv().await.expect("an answer") {
+                        MatrixEvent::FileOfSend { at, .. } => told.push(at),
+                        answer @ (MatrixEvent::FilesSent(_)
+                        | MatrixEvent::FilesNotSent { .. }
+                        | MatrixEvent::FilesPartlySent { .. }) => return answer,
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("a send that was stopped is answered");
+            assert_eq!(told, (0..at).collect::<Vec<_>>(), "refused: {refused}");
+            assert_eq!(saying(&answer), saying(&owed));
+            drop(notes);
+            let cut = take_interrupted(&client, &AtomicBool::default()).await.0;
+            let cut: Vec<&str> = cut.iter().map(|cut| cut.name.as_str()).collect();
+            assert_eq!(cut, names[at..]);
+        }
+    }
+
+    /// What an answer on a send says, reasons and all, which its `Debug` output leaves out.
+    fn saying(answer: &crate::matrix::MatrixEvent) -> (u64, Option<usize>, Option<&str>) {
+        use crate::matrix::MatrixEvent;
+
+        match answer {
+            MatrixEvent::FilesSent(send) => (*send, None, None),
+            MatrixEvent::FilesPartlySent { send, from, reason } => {
+                (*send, Some(*from), Some(reason))
+            }
+            MatrixEvent::FilesNotSent { send, reason } => (*send, None, Some(reason)),
+            _ => panic!("no answer on a send"),
+        }
+    }
+
+    /// An app, signed in as the client of [`fake_client_with_cache`], with `room` open, and
+    /// what it asks of its worker.
+    fn app_in(
+        room: &str,
+    ) -> (
+        crate::app::App,
+        tokio::sync::mpsc::UnboundedReceiver<crate::matrix::MatrixCmd>,
+    ) {
+        use crate::matrix::spaces::fake;
+        use crate::matrix::{MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
+
+        let (handle, asked) = MatrixHandle::for_test();
+        let mut app = crate::app::App::new_in_scheme(
+            &crate::config::Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(handle),
+            crate::theme::ColorScheme::Dark,
+        );
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: fake::ME.to_owned(),
+        });
+        app.on_matrix(MatrixEvent::Rooms(vec![RoomSummary {
+            id: room.to_owned(),
+            name: "Alpha".to_owned(),
+            category: RoomCategory::Room,
+            notifications: 0,
+            preview: None,
+            server_notifications: 0,
+            mention: false,
+            mentions: 0,
+            unread: false,
+            marked_unread: false,
+            avatar: None,
+            alias: None,
+            direct: false,
+            muted: false,
+            encrypted: false,
+            call_participants: 0,
+            lineage: crate::replaced::Lineage::default(),
+        }]));
+        (app, asked)
+    }
+
+    /// Of three files sent together the second is gone by the time its turn comes: the
+    /// others go, with the caption, and the user is told which one did not and why. It is
+    /// back in the composer, and what was begun there meanwhile is as it was.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_later_file_that_is_refused_is_named_and_back_in_the_composer() {
+        use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
+        use crate::matrix::left::LeftRooms;
+        use crate::matrix::spaces::fake;
+        use crate::matrix::{MatrixCmd, MatrixEvent};
+
+        const ROOM: &str = "!refused:localhost";
+        let server = fake::Server::start(
+            serde_json::json!({ "join": { ROOM: fake::joined(false, vec![]) } }),
+        )
+        .await;
+        let client = fake_client_with_cache(&server.url).await;
+        let (mut timelines, mut events, _watches) =
+            live_timelines_of(client.clone(), &LeftRooms::default());
+        let (mut app, mut asked) = app_in(ROOM);
+        let scratch = crate::upload::tests::Scratch::new("refused-later");
+        let paths = ["one.txt", "two.txt", "three.txt"].map(|name| scratch.file(name, b"notes"));
+        let pasted = paths.each_ref().map(|path| path.display().to_string());
+        let typed = |app: &mut crate::app::App, text: &str| {
+            for c in text.chars() {
+                app.on_event(InputEvent::Key(KeyEvent::new(
+                    KeyCode::Char(c),
+                    KeyModifiers::NONE,
+                )));
+            }
+        };
+        app.on_event(InputEvent::Paste(pasted.join("\n")));
+        assert_eq!(app.attachments().len(), 3);
+        typed(&mut app, "the caption");
+        app.on_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert!(app.attachments().is_empty());
+        std::fs::remove_file(&paths[1]).unwrap();
+        while let Ok(command) = asked.try_recv() {
+            if matches!(command, MatrixCmd::SendFiles { .. }) {
+                timelines.handle(command).await;
+            }
+        }
+        typed(&mut app, "something new");
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let event = events.recv().await.expect("an answer");
+                let done = matches!(event, MatrixEvent::FilesSent(_));
+                assert!(!matches!(event, MatrixEvent::FilesNotSent { .. }));
+                app.on_matrix(event);
+                if done {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("an answer in time");
+        timelines.stop().await;
+        let back: Vec<&str> = app
+            .attachments()
+            .iter()
+            .map(|file| file.name.as_str())
+            .collect();
+        assert_eq!(back, ["two.txt"]);
+        let told = app.toast.as_ref().map_or("", |(text, _)| text.as_str());
+        assert_eq!(told, "two.txt does not exist. It is back in the composer");
+        assert_eq!(app.composer.text(), "something new");
+    }
+
     /// With the setting on none of several files goes if one is a picture whose metadata
     /// cannot be removed, wherever it stands among them: all of them and the caption come
     /// back. Pictures that can be cleaned go clean, from the disk as from memory; with the
@@ -12709,7 +12961,7 @@ mod tests {
                     match events.recv().await.expect("an answer") {
                         MatrixEvent::FilesNotSent { send, reason } => return (send, reason),
                         MatrixEvent::FilesSent(_) => panic!("something was sent"),
-                        MatrixEvent::ActionFailed(why) => panic!("only a part was sent: {why}"),
+                        MatrixEvent::FileOfSend { .. } => panic!("only a part was sent"),
                         _ => {}
                     }
                 }
@@ -12746,7 +12998,10 @@ mod tests {
                     match events.recv().await.expect("an answer") {
                         MatrixEvent::FilesSent(send) => return assert_eq!(send, sends + n),
                         MatrixEvent::FilesNotSent { reason, .. }
-                        | MatrixEvent::ActionFailed(reason) => panic!("{reason}"),
+                        | MatrixEvent::FileOfSend {
+                            result: Err(reason),
+                            ..
+                        } => panic!("{reason}"),
                         _ => {}
                     }
                 }
