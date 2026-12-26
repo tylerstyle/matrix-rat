@@ -14,6 +14,7 @@ use crate::app::App;
 use crate::app::global_search::GlobalSearch;
 use crate::matrix::HistoryRun;
 use crate::matrix::search::first_term_match_span;
+use crate::scroll::keep_in_sight;
 use crate::text::{truncate, width};
 use crate::theme::Role;
 
@@ -135,23 +136,16 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, state: &mut GlobalSear
     let list_rows = avail_rows - usize::from(show_note);
     let card_rows: usize = if list_rows >= 2 { 2 } else { 1 };
     let cap = (list_rows / card_rows).max(1);
-    state.rows = cap;
-
-    if !state.hits.is_empty() {
-        state.selected = state.selected.min(state.hits.len() - 1);
-        if state.reveal {
-            state.reveal = false;
-            if state.selected < state.scroll {
-                state.scroll = state.selected;
-            } else if state.selected >= state.scroll + cap {
-                state.scroll = state.selected + 1 - cap;
-            }
-        }
-        state.scroll = state.scroll.min(state.hits.len().saturating_sub(cap));
-    } else {
-        state.selected = 0;
-        state.scroll = 0;
-    }
+    let total = state.hits.len();
+    state.selected = state.selected.min(total.saturating_sub(1));
+    keep_in_sight(
+        &mut state.scroll,
+        &mut state.rows,
+        &mut state.reveal,
+        state.selected,
+        cap,
+        total,
+    );
 
     if state.hits.is_empty() {
         let lines = if state.query.trim().is_empty() {

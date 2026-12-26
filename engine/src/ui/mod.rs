@@ -36,6 +36,8 @@ mod poll;
 mod qr_login;
 mod roominfo;
 mod rooms_bar;
+#[cfg(test)]
+mod rows_in_view;
 mod saved;
 mod search;
 mod sidebar;
@@ -8207,6 +8209,73 @@ mod tests {
             "│",
             "popup left border must remain intact"
         );
+    }
+
+    /// Help, the find bar and the completion list draw their own borders over the chat.
+    #[test]
+    fn help_find_and_completion_keep_their_left_border_beside_a_wide_glyph() {
+        use super::hit::HitId;
+        use crate::model::Message;
+
+        let (width, height) = (120, 30);
+        let drawn = |app: &mut App| {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal.draw(|frame| super::draw(frame, app)).unwrap();
+            terminal.backend().buffer().clone()
+        };
+        type Overlay = (&'static str, fn(&mut App));
+        let overlays: [Overlay; 3] = [
+            ("help", |app| app.perform(Action::ToggleHelp)),
+            ("the find bar", |app| app.perform(Action::Search)),
+            ("the completion list", |app| {
+                for letter in "some words and :smi".chars() {
+                    app.on_event(key(KeyCode::Char(letter)));
+                }
+            }),
+        ];
+        let mut wrong = Vec::new();
+        for (name, open) in overlays {
+            let mut beside = 0;
+            // The glyphs of the chat begin on every second column: these, or the others.
+            for before in ["", "x"] {
+                let mut app = App::demo();
+                app.sidebar.hidden = true;
+                let room = app.active;
+                app.rooms[room].messages = (0..40)
+                    .map(|index| Message {
+                        id: format!("m{index}"),
+                        sender: "bob".into(),
+                        time: "12:00".into(),
+                        day: "Today".into(),
+                        body: format!("{before}{}", "漢".repeat(50)),
+                        ..Message::default()
+                    })
+                    .collect();
+                let chat = drawn(&mut app);
+                open(&mut app);
+                let buffer = drawn(&mut app);
+                let rect = app
+                    .hits
+                    .last_rect_of(HitId::Overlay)
+                    .unwrap_or_else(|| panic!("{name} is not open"));
+                for y in rect.y..rect.bottom() {
+                    if crate::text::width(chat[(rect.x - 1, y)].symbol()) < 2 {
+                        continue;
+                    }
+                    beside += 1;
+                    let (left, border) = (&buffer[(rect.x - 1, y)], &buffer[(rect.x, y)]);
+                    if left.symbol() != " " || !["╭", "│", "╰"].contains(&border.symbol()) {
+                        wrong.push(format!(
+                            "{name}, row {y}: {:?}, then {:?}",
+                            left.symbol(),
+                            border.symbol()
+                        ));
+                    }
+                }
+            }
+            assert!(beside > 0, "no wide glyph stood beside {name}");
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     #[test]
