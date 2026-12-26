@@ -998,7 +998,7 @@ const crashOverlay = (() => {{
       if (field) {{
         field.hidden = true;
         if (field.classList && typeof field.classList.remove === "function") {{
-          field.classList.remove("mr-field-overlay", "mr-field-focused");
+          field.classList.remove("mr-field-overlay", "mr-field-focused", "mr-field-desktop");
         }}
       }}
     }} catch (_) {{}}
