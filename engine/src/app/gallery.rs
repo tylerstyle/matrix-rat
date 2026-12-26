@@ -1332,6 +1332,30 @@ mod tests {
         assert!(!app.video_open());
     }
 
+    /// A bridge's GIF plays from the gallery as it does from the chat, silent and over and
+    /// over: as the entry says that the walk put in the place of the held one.
+    #[test]
+    fn a_bridges_gif_found_by_the_walk_loops_in_the_player() {
+        for gif_loop in [true, false] {
+            let (mut app, _commands) = browser_with(held(), false);
+            app.perform(Action::OpenGallery);
+            let mut video = with_video("$v", NOON - 3 * HOUR, true);
+            video.file.as_mut().unwrap().gif_loop = gif_loop;
+            page(&mut app, 1, entries(&[video]), &[]);
+            for code in [KeyCode::Down, KeyCode::Down, KeyCode::Enter, KeyCode::Enter] {
+                app.on_event(key(code));
+            }
+            plays(&mut app, 1);
+            let looped = app.take_os_requests().into_iter().find_map(|request| {
+                let OsRequest::PlayVideo { gif_loop, .. } = request else {
+                    return None;
+                };
+                Some(gif_loop)
+            });
+            assert_eq!(looped, Some(gif_loop));
+        }
+    }
+
     /// The gallery's video has the player's caps (100 MB on a phone, 250 MB on a
     /// desktop) and checks: what is refused says why at once, with nothing fetched;
     /// what the browser cannot play offers Download original.

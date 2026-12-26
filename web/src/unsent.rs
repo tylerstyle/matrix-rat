@@ -5,7 +5,7 @@
 //! says "Copied"; only where the browser refuses the copy is it shown, selected, for the
 //! user to copy by hand. It is never stored and never logged.
 //!
-//! The button's click is the page's own script (`tools/post_build.py`), not this module's:
+//! The button's click is the page's own script (`web/crash_overlay.js`), not this module's:
 //! after a panic the module runs no more. The module leaves the text on the button as a
 //! property (`__mrDraft`), never as an attribute, where that script finds it.
 

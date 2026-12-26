@@ -516,7 +516,7 @@ impl Work {
 /// The open room's ID in `sessionStorage`: this tab's alone, gone with it.
 const OPEN_ROOM_KEY: &str = "mr.open_room";
 /// When this tab loaded itself again after a refused write, there too (`loadAgainWithin` in
-/// `tools/post_build.py`).
+/// `web/crash_overlay.js`).
 const LOAD_AGAIN_KEY: &str = "mr.load_again";
 
 /// What the app asked for during a piece of work, carried out once it is no longer
