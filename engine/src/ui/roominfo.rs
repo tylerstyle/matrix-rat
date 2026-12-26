@@ -4859,11 +4859,19 @@ fn draw_picture_subview(
             row(inner, hy),
         );
     }
-    let mut buttons = vec![(1, "[Set picture]")];
-    if has_avatar {
-        buttons.push((2, "[Remove picture]"));
+    // Tab goes to each of them: in shorter words where there is no room for all, as on a phone.
+    let mut buttons = Vec::new();
+    for (set, remove) in [
+        ("[Set picture]", "[Remove picture]"),
+        ("[Set picture]", "[Remove]"),
+        ("[Set]", "[Remove]"),
+    ] {
+        buttons = vec![(1, set), (2, remove), (3, "[Back]")];
+        buttons.retain(|(slot, _)| has_avatar || *slot != 2);
+        if buttons.iter().map(|(_, l)| width(l) + 1).sum::<usize>() <= room + 1 {
+            break;
+        }
     }
-    buttons.push((3, "[Back]"));
     draw_slot_buttons(
         frame,
         app,
@@ -6356,6 +6364,136 @@ mod tests {
             own_power_level: 100,
             ..RoomDetails::default()
         }
+    }
+
+    /// Tab went to `[Back]` of the room's picture on a phone, where there was no room for it.
+    #[test]
+    fn a_button_tab_reaches_in_a_room_setting_is_drawn_at_every_width_of_a_phone() {
+        use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
+        use crate::lineedit::LineEdit;
+        use crate::matrix::RoomPermissions;
+        use crate::platform::Platform;
+
+        let focused = |app: &App| -> Option<usize> {
+            let Some(Modal::RoomInfo(info)) = &app.modal else {
+                panic!("room info is not open");
+            };
+            match info.setting_view.as_ref().expect("a setting is open") {
+                SettingSubview::EncryptConfirm { focus, .. }
+                | SettingSubview::JoinSpaces { focus, .. }
+                | SettingSubview::ListConfirm { focus, .. }
+                | SettingSubview::UpgradeConfirm { focus, .. }
+                | SettingSubview::Picture { focus, .. }
+                | SettingSubview::Addresses { focus, .. } => (*focus > 0).then_some(*focus),
+                SettingSubview::Permissions { selected, .. } => {
+                    selected.checked_sub(PermAction::ALL.len())
+                }
+                SettingSubview::JoinRule { .. }
+                | SettingSubview::GuestAccess { .. }
+                | SettingSubview::History { .. } => None,
+            }
+        };
+        let settings = || {
+            let picture = || SettingSubview::Picture {
+                path: LineEdit::default(),
+                focus: 0,
+                error: None,
+                notice: None,
+                picked: None,
+            };
+            [
+                (
+                    "encryption",
+                    2,
+                    SettingSubview::EncryptConfirm {
+                        confirm: LineEdit::default(),
+                        focus: 0,
+                        error: None,
+                    },
+                ),
+                (
+                    "spaces",
+                    2,
+                    SettingSubview::JoinSpaces {
+                        rule: RoomJoinRule::Restricted,
+                        rows: Vec::new(),
+                        selected: 0,
+                        focus: 0,
+                        error: None,
+                    },
+                ),
+                (
+                    "listed",
+                    2,
+                    SettingSubview::ListConfirm {
+                        focus: 1,
+                        scroll: 0,
+                    },
+                ),
+                (
+                    "upgrade",
+                    2,
+                    SettingSubview::UpgradeConfirm {
+                        focus: 1,
+                        error: None,
+                        scroll: 0,
+                    },
+                ),
+                ("no picture", 2, picture()),
+                ("picture", 3, picture()),
+                (
+                    "addresses",
+                    3,
+                    SettingSubview::Addresses {
+                        input: LineEdit::default(),
+                        focus: 0,
+                        selected: 0,
+                        confirm_delete: None,
+                        error: None,
+                        notice: None,
+                    },
+                ),
+                (
+                    "permissions",
+                    2,
+                    SettingSubview::Permissions {
+                        draft: RoomPermissions::default(),
+                        selected: 0,
+                        error: None,
+                    },
+                ),
+            ]
+        };
+        let mut wrong = Vec::new();
+        for (width, height) in [(36, 7), (36, 23), (41, 7), (41, 23), (60, 20), (80, 24)] {
+            for (name, buttons, subview) in settings() {
+                let mut details = full_settings_details();
+                details.avatar_url =
+                    (name == "picture").then(|| "mxc://example.org/pic".to_owned());
+                let (mut app, ..) =
+                    render_setting_subview(details, subview, Platform::Terminal, width, height);
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                let mut reached = std::collections::BTreeSet::new();
+                for _ in 0..5 {
+                    app.on_event(InputEvent::Key(KeyEvent::new(
+                        KeyCode::Tab,
+                        KeyModifiers::NONE,
+                    )));
+                    terminal
+                        .draw(|frame| crate::ui::draw(frame, &mut app))
+                        .unwrap();
+                    let Some(slot) = focused(&app) else {
+                        continue;
+                    };
+                    reached.insert(slot);
+                    if app.hits.rect_of(hit(Click::SettingSlot(slot))).is_none() {
+                        wrong.push(format!("{name}, button {slot}, {width}x{height}"));
+                    }
+                }
+                assert_eq!(reached.len(), buttons, "{name}: {reached:?}");
+            }
+        }
+        assert!(wrong.is_empty(), "not drawn: {wrong:#?}");
     }
 
     #[test]
