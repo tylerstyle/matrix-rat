@@ -814,6 +814,8 @@ body.mr-kbd-open {
   font: inherit;
   font-size: 16px;
   outline: none;
+  /* The hint, where the field is narrow. */
+  text-overflow: ellipsis;
   -webkit-appearance: none;
   appearance: none;
   -webkit-user-select: text;
@@ -854,21 +856,31 @@ body.mr-kbd-open {
   border-radius: 8px;
   background: var(--mr-bg);
   color: var(--mr-fg);
+  /* The text's font comes first, so digits, # and * are its own; an emoji it has no drawing of
+     comes from the tiles' fonts. Some text fonts draw emoji too, in black and white: the
+     property asks for each character as Unicode presents it, smileys in colour. */
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, Ubuntu, "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", sans-serif;
+  font-variant-emoji: unicode;
   font-size: 16px;
   line-height: 32px;
   white-space: pre;
 }
 /* Holds on to its end: what does not fit goes out at the start, under the fade in the padding.
-   A short text leaves that empty. */
+   A short text leaves that empty. The line runs as its text does (dir="auto"): the start of
+   Hebrew or Arabic is at the right. */
 .mr-ep-draft-side {
   display: flex;
   flex: 0 1 auto;
   justify-content: flex-end;
   min-width: 0;
   overflow: hidden;
-  padding-left: 12px;
+  padding-inline-start: 12px;
   -webkit-mask-image: linear-gradient(to right, transparent, #000 12px);
   mask-image: linear-gradient(to right, transparent, #000 12px);
+}
+.mr-ep-draft-side:dir(rtl) {
+  -webkit-mask-image: linear-gradient(to left, transparent, #000 12px);
+  mask-image: linear-gradient(to left, transparent, #000 12px);
 }
 #emoji-draft-before {
   flex: none;
@@ -888,7 +900,7 @@ body.mr-kbd-open {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
-  padding-right: 10px;
+  padding-inline-end: 10px;
 }
 #emoji-draft-after:not(:empty) {
   min-width: 56px;
