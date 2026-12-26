@@ -6625,7 +6625,26 @@ fn recovery_status(state: RecoveryState) -> RecoveryStatus {
     }
 }
 
-type PreviewStamp = Option<matrix_sdk::ruma::MilliSecondsSinceUnixEpoch>;
+/// What the line of a room is made from: when this has changed, the line is worked out
+/// again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PreviewStamp {
+    /// The time of the room's latest message.
+    latest: Option<matrix_sdk::ruma::MilliSecondsSinceUnixEpoch>,
+    /// Whether the room is encrypted, `None` while that is not known: which edit of the
+    /// message counts can hang on it (see [`latest::message`]).
+    encrypted: Option<bool>,
+}
+
+impl PreviewStamp {
+    fn of(room: &matrix_sdk::Room) -> Self {
+        let state = room.encryption_state();
+        Self {
+            latest: room.latest_event_timestamp(),
+            encrypted: (!state.is_unknown()).then(|| state.is_encrypted()),
+        }
+    }
+}
 
 /// Outcome of one background preview hydration task.
 struct PreviewDone {
@@ -6639,17 +6658,17 @@ struct PreviewDone {
 /// and reading (maybe decrypting) an event, so [`Self::cached`] is a pure in-memory
 /// lookup (never blocking the initial room list), [`Self::hydrate`] fills uncached or
 /// updated lines in bounded background batches (top rooms first), and results whose
-/// timestamp or generation changed meanwhile are dropped. Nothing is done while disabled.
+/// stamp or generation changed meanwhile are dropped. Nothing is done while disabled.
 #[derive(Default)]
 struct Previews {
     enabled: bool,
     /// Bumped when [`Self::lines`] is invalidated (e.g. ignored-user list changed) or
     /// previews are turned off, so stale in-flight completions are dropped.
     generation: u64,
-    /// By room id: the time of the message the line was made from, and the line.
+    /// By room id: what the line was made from, and the line.
     lines: std::collections::HashMap<String, (PreviewStamp, Option<String>)>,
     /// Rooms currently hydrating in [`Self::hydrating`], keyed by room id to the
-    /// latest-event timestamp requested.
+    /// stamp requested.
     in_flight: std::collections::HashMap<String, PreviewStamp>,
     /// Rooms the SDK has been asked to keep a latest message for.
     listening: std::collections::HashSet<matrix_sdk::ruma::OwnedRoomId>,
@@ -6723,7 +6742,7 @@ impl Previews {
     }
 
     /// Returns the last cached preview line for `room` without doing any store I/O.
-    /// Keeps showing the previous line while a newer timestamp hydrates so busy rooms
+    /// Keeps showing the previous line while a newer stamp hydrates so busy rooms
     /// never blink blank on each arriving message; [`Self::invalidate`] clears `lines`
     /// so ignored senders disappear immediately.
     fn cached(&self, room: &RoomListItem) -> Option<String> {
@@ -6745,7 +6764,7 @@ impl Previews {
     }
 
     /// Applies one finished background hydration result against the current `rooms` list,
-    /// dropping results whose generation or latest-event timestamp no longer matches.
+    /// dropping results whose generation or stamp no longer matches.
     /// Returns `true` when the displayed preview line for that room changed.
     fn took(
         &mut self,
@@ -6759,7 +6778,7 @@ impl Previews {
         let current_stamp = rooms
             .iter()
             .find(|room| room.room_id().as_str() == done.room_id && !left.gone(room))
-            .map(|room| room.latest_event_timestamp());
+            .map(|room| PreviewStamp::of(room));
         self.apply_done(done, current_stamp)
     }
 
@@ -6850,7 +6869,7 @@ impl Previews {
             if self.hydrating.len() >= Self::HYDRATE_AT_ONCE {
                 break;
             }
-            let stamp = room.latest_event_timestamp();
+            let stamp = PreviewStamp::of(room);
             let id = room.room_id().as_str();
             if self.lines.get(id).is_some_and(|(seen, _)| *seen == stamp) {
                 continue;
@@ -7542,9 +7561,12 @@ mod tests {
             ..Previews::default()
         };
         // Seed an older stamp and line (as from the previous message before the new one).
-        let old_stamp = Some(MilliSecondsSinceUnixEpoch(1_000u32.into()));
+        let old_stamp = PreviewStamp {
+            latest: Some(MilliSecondsSinceUnixEpoch(1_000u32.into())),
+            ..PreviewStamp::of(&rooms[0])
+        };
         until_latest_message_known(&rooms[0]).await;
-        assert_ne!(rooms[0].latest_event_timestamp(), old_stamp);
+        assert_ne!(PreviewStamp::of(&rooms[0]), old_stamp);
         previews.lines.insert(
             "!chat:localhost".into(),
             (old_stamp, Some("alice: earlier".into())),
@@ -7674,6 +7696,50 @@ mod tests {
         assert_eq!(line_of(&open, &in_the_clear).await, is("in the clear"));
     }
 
+    /// While it is not known whether a room is encrypted, a line can hang on it: it is worked
+    /// out again once that is known, and not before.
+    #[tokio::test]
+    async fn a_line_is_worked_out_again_once_it_is_known_whether_the_room_is_encrypted() {
+        use super::search::testing::Came::InTheClear;
+        use super::search::testing::{edit, event, text};
+        use matrix_sdk::ruma::room_id;
+
+        let (_server, client) = sealed_and_open().await;
+        let open = client.get_room(room_id!("!open:localhost")).unwrap();
+        // (Its message is not to be found.)
+        let in_the_clear = event(&edit("$2", "$1", 2_000, text("in the clear")), InTheClear);
+        has_latest(&open, &in_the_clear).await;
+        let rooms: Vector<RoomListItem> = [RoomListItem::from(open.clone())].into_iter().collect();
+        let (_ignore, ignored) = tokio::sync::watch::channel(safety::IgnoredSet::default());
+        let left = left::LeftRooms::default();
+        let mut previews = Previews {
+            enabled: true,
+            ..Previews::default()
+        };
+
+        let _ = previews.hydrate(&rooms, &left, &ignored);
+        let done = previews.finished().await;
+        let _ = previews.took(done, &rooms, &left);
+        assert_eq!(previews.cached(&rooms[0]), None);
+        // The room list tells of the room for many reasons.
+        for _ in 0..3 {
+            let _ = previews.hydrate(&rooms, &left, &ignored);
+            assert!(previews.hydrating.is_empty(), "nothing has changed");
+        }
+
+        encryption_is_known(&open).await;
+        let _ = previews.hydrate(&rooms, &left, &ignored);
+        assert_eq!(previews.hydrating.len(), 1, "it is known now");
+        let done = previews.finished().await;
+        assert!(previews.took(done, &rooms, &left));
+        assert_eq!(
+            previews.cached(&rooms[0]).as_deref(),
+            Some("ann: in the clear")
+        );
+        let _ = previews.hydrate(&rooms, &left, &ignored);
+        assert!(previews.hydrating.is_empty(), "nothing has changed");
+    }
+
     /// A message that cannot be decrypted was encrypted, whatever is known of its room.
     #[tokio::test]
     async fn a_line_shows_no_edit_in_the_clear_of_a_message_that_cannot_be_decrypted() {
@@ -7730,46 +7796,59 @@ mod tests {
 
     /// Who wrote it and what it says are of one event, also when the next one comes while
     /// the line is worked out (that one gets a line of its own).
-    #[tokio::test]
-    async fn a_line_is_made_of_one_event_though_the_next_one_comes_meanwhile() {
+    #[test]
+    fn a_line_is_made_of_one_event_though_the_next_one_comes_meanwhile() {
         use super::search::testing::Came::{Encrypted, InTheClear};
         use super::search::testing::{edit, event, keep, message, text};
         use super::spaces::fake;
         use matrix_sdk::ruma::room_id;
 
         let folder = std::env::temp_dir().join(format!(
-            "matrix-rat-test-{}-line-of-one-event",
+            "matrix-rat-line-of-one-event-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
-        let server = fake::Server::start(sealed_and_open_rooms()).await;
-        let client = fake::client_with_databases(&server, &folder).await;
-        let sealed = client.get_room(room_id!("!sealed:localhost")).unwrap();
-        let sent = event(&message("$1", text("as sent")), Encrypted);
-        let in_the_clear = event(&edit("$2", "$1", 2_000, text("in the clear")), InTheClear);
-        let mut hello = message("$3", text("hello"));
-        hello["sender"] = "@bob:localhost".into();
-        let hello = event(&hello, Encrypted);
-        keep(&sealed, &[sent, in_the_clear.clone(), hello.clone()]).await;
+        // The databases are read in the runtime's blocking threads. There is one: while the
+        // test has it, whatever asks a database waits.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let lines = runtime.block_on(async {
+            let server = fake::Server::start(sealed_and_open_rooms()).await;
+            let client = fake::client_with_databases(&server, &folder).await;
+            let sealed = client.get_room(room_id!("!sealed:localhost")).unwrap();
+            let sent = event(&message("$1", text("as sent")), Encrypted);
+            let in_the_clear = event(&edit("$2", "$1", 2_000, text("in the clear")), InTheClear);
+            let mut hello = message("$3", text("hello"));
+            hello["sender"] = "@bob:localhost".into();
+            let hello = event(&hello, Encrypted);
+            keep(&sealed, &[sent, in_the_clear.clone(), hello.clone()]).await;
 
-        let (_ignore, ignored) = tokio::sync::watch::channel(safety::IgnoredSet::default());
-        let item = RoomListItem::from(sealed.clone());
-        let mut lines = Vec::new();
-        for (latest, next) in [(&in_the_clear, &hello), (&hello, &in_the_clear)] {
-            has_latest(&sealed, latest).await;
-            let mut line = Box::pin(latest_message(&item, false, &ignored));
-            // It waits for the database.
-            assert!(
-                futures::poll!(line.as_mut()).is_pending(),
-                "the line is there at once: this test shows nothing"
-            );
-            has_latest(&sealed, next).await;
-            lines.push(line.await.unwrap());
-        }
-        assert_eq!(lines, ["ann: as sent", "bob: hello"]);
-        drop((item, sealed, client));
+            let (_ignore, ignored) = tokio::sync::watch::channel(safety::IgnoredSet::default());
+            let item = RoomListItem::from(sealed.clone());
+            let mut lines = Vec::new();
+            for (latest, next) in [(&in_the_clear, &hello), (&hello, &in_the_clear)] {
+                has_latest(&sealed, latest).await;
+                let (go_on, wait) = std::sync::mpsc::channel::<()>();
+                let held = tokio::task::spawn_blocking(move || wait.recv());
+                let mut line = Box::pin(latest_message(&item, false, &ignored));
+                assert!(
+                    futures::poll!(line.as_mut()).is_pending(),
+                    "it asks no database: this test shows nothing"
+                );
+                has_latest(&sealed, next).await;
+                drop(go_on);
+                let _ = held.await;
+                lines.push(line.await.unwrap());
+            }
+            lines
+        });
+        drop(runtime);
         let _ = std::fs::remove_dir_all(&folder);
+        assert_eq!(lines, ["ann: as sent", "bob: hello"]);
     }
 
     /// The session loop hydrates a room's line as soon as the room list has the room,
@@ -7820,11 +7899,12 @@ mod tests {
 
         // No message yet: no line, kept for the room's stamp, and not asked for again
         // while the stamp stays.
-        assert_eq!(rooms[0].latest_event_timestamp(), None);
+        let stamp = PreviewStamp::of(&rooms[0]);
+        assert_eq!(stamp.latest, None);
         let _ = previews.hydrate(&rooms, &left, &ignored);
         let done = previews.finished().await;
         assert!(!previews.took(done, &rooms, &left));
-        assert_eq!(previews.lines.get("!chat:localhost"), Some(&(None, None)));
+        assert_eq!(previews.lines.get("!chat:localhost"), Some(&(stamp, None)));
         let _ = previews.hydrate(&rooms, &left, &ignored);
         assert!(previews.hydrating.is_empty());
 
@@ -7858,7 +7938,7 @@ mod tests {
         let rooms: Vector<RoomListItem> =
             client.rooms().into_iter().map(RoomListItem::from).collect();
         assert_eq!(rooms.len(), 1);
-        let stamp = rooms[0].latest_event_timestamp();
+        let stamp = PreviewStamp::of(&rooms[0]);
         let (_ignore, ignored) = tokio::sync::watch::channel(safety::IgnoredSet::default());
         let left = left::LeftRooms::default();
         let mut previews = Previews {
@@ -8248,8 +8328,12 @@ mod tests {
     fn stale_preview_stamp_and_invalidated_generation_are_dropped() {
         use matrix_sdk::ruma::MilliSecondsSinceUnixEpoch;
 
-        let t1 = Some(MilliSecondsSinceUnixEpoch(1_000u32.into()));
-        let t2 = Some(MilliSecondsSinceUnixEpoch(2_000u32.into()));
+        let none = PreviewStamp::default();
+        let at = |time: u32| PreviewStamp {
+            latest: Some(MilliSecondsSinceUnixEpoch(time.into())),
+            ..none
+        };
+        let (t1, t2) = (at(1_000), at(2_000));
         let mut previews = Previews {
             enabled: true,
             ..Previews::default()
@@ -8276,13 +8360,13 @@ mod tests {
         assert!(!previews.apply_done(
             PreviewDone {
                 room_id: "!empty:localhost".into(),
-                stamp: None,
+                stamp: none,
                 generation: previews.generation,
                 line: None,
             },
-            Some(None),
+            Some(none),
         ));
-        assert_eq!(previews.lines.get("!empty:localhost"), Some(&(None, None)));
+        assert_eq!(previews.lines.get("!empty:localhost"), Some(&(none, None)));
 
         // Stale stamp (`t1` finishing after room moved on to `t2`) is dropped and leaves
         // both the cached entry and the newer `in_flight` marker intact.
