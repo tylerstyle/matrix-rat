@@ -9968,32 +9968,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// Waits until the server has a vote in the poll and this machine's clock is past the
-    /// time it gave that vote. The SDK keeps the time of the end that it gave it when it was
-    /// sent, by the clock here, and leaves out the votes with a later one: with the vote on
-    /// its way, or this clock a little behind the server's, it could be left out.
-    async fn until_voted(client: &Client, room: &str, poll: &str) {
+    /// What the server has about the poll: the type and the time of each event, oldest first.
+    async fn about_the_poll(client: &Client, room: &str, poll: &str) -> Vec<(String, u64)> {
         use matrix_sdk::ruma::api::client::relations::get_relating_events::v1::Request;
-        use matrix_sdk::ruma::{EventId, MilliSecondsSinceUnixEpoch, RoomId};
+        use matrix_sdk::ruma::{EventId, RoomId};
 
         let (room, poll) = (RoomId::parse(room).unwrap(), EventId::parse(poll).unwrap());
-        loop {
-            let request = Request::new(room.clone(), poll.clone());
-            let votes = client.send(request).await.expect("the votes").chunk;
-            let last = votes
-                .iter()
-                .filter_map(|vote| vote.get_field::<u64>("origin_server_ts").ok().flatten())
-                .max();
-            let now = MilliSecondsSinceUnixEpoch::now();
-            if last.is_some_and(|at| at < u64::from(now.0)) {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        let answer = client.send(Request::new(room, poll)).await;
+        let events = answer.expect("what is about the poll").chunk;
+        let events = events.iter().rev().map(|event| {
+            let kind = event.get_field("type").unwrap().unwrap();
+            (kind, event.get_field("origin_server_ts").unwrap().unwrap())
+        });
+        events.collect()
     }
 
     /// A poll from start to end, and a sticker, against a real server: what the worker
-    /// sends must come back through the SDK's timeline as what the UI shows.
+    /// sends must come back through the SDK's timeline as what the UI shows. The poll is
+    /// ended right after the vote in it.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs a local homeserver"]
     async fn a_poll_is_started_voted_in_and_ended_and_a_sticker_arrives() {
@@ -10046,8 +10038,7 @@ mod tests {
         let sticker = format!("sticker test {}", std::process::id());
         let wait = async {
             let mut room_id: Option<String> = None;
-            // What was asked of the worker so far: voted, ended.
-            let (mut voted, mut ended) = (false, false);
+            let mut ending = false;
             loop {
                 match events.recv().await.expect("worker stopped") {
                     MatrixEvent::LoginFailed(err)
@@ -10118,28 +10109,32 @@ mod tests {
                             }
                         );
                         assert!(!debug.contains(&question));
-                        if !voted {
+                        if !ending {
                             assert!(message.editable(), "an unvoted own poll can be edited");
-                            voted = true;
+                            ending = true;
                             handle.send(MatrixCmd::VotePoll {
-                                room_id,
+                                room_id: room_id.clone(),
                                 poll_event_id: poll_event_id.clone(),
                                 answers: vec![poll.answers[1].id.clone()],
                             });
-                        } else if !ended {
-                            if poll.answers[1].own && poll.answers[1].votes == 1 {
-                                assert_eq!(poll.total_voters, 1);
-                                assert!(!poll.answers[0].own);
-                                until_voted(&uploader, &room_id, &poll_event_id).await;
-                                ended = true;
-                                handle.send(MatrixCmd::EndPoll {
-                                    room_id,
-                                    poll_event_id: poll_event_id.clone(),
-                                });
-                            }
+                            handle.send(MatrixCmd::EndPoll {
+                                room_id,
+                                poll_event_id,
+                            });
                         } else if poll.ended && sticker_seen {
                             assert_eq!(poll.winner_max(), 1);
+                            assert_eq!(poll.total_voters, 1);
+                            assert!(poll.answers[1].own && !poll.answers[0].own);
                             assert!(!message.editable());
+                            let about = about_the_poll(&uploader, &room_id, &poll_event_id).await;
+                            let kinds: Vec<_> = about.iter().map(|(kind, _)| &kind[..]).collect();
+                            let plain = ["response", "end"]
+                                .map(|what| format!("org.matrix.msc3381.poll.{what}"));
+                            assert!(
+                                kinds == plain || kinds == ["m.room.encrypted"; 2],
+                                "the vote, then the end: {kinds:?}"
+                            );
+                            assert!(about[0].1 <= about[1].1);
                             return;
                         }
                     }

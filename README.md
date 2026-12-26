@@ -1108,7 +1108,8 @@ There is no command that lists or removes profiles; a profile is its two folders
   while it runs or only at the end. In the timeline, click an answer to vote, or select
   the poll and press `o` (also "Vote in poll…" in the message menu); voting again changes
   your vote. Your own poll can be ended from the message menu, and edited (`e`) as long as
-  nobody voted. Votes of people you ignore are not counted.
+  nobody voted. It is shown as ended once your server has taken the end; without a
+  connection it stays open, and you are told. Votes of people you ignore are not counted.
 - **Archive a room**: "Archive this room as Markdown…" in the command palette,
   "Archive as Markdown…" in a room's menu, or `/archive` asks how far back (what is
   loaded now, the last 7 days, the last 30 days, or as far back as it goes) and writes
