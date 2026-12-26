@@ -35,6 +35,13 @@ matrix-rat compiles to WebAssembly and runs directly in desktop and mobile brows
 
 ---
 
+## Typing on a computer
+
+- **Accents and input methods:** Dead keys (`´`, then `e`), the Compose key, input methods such as those for Chinese, Japanese or Korean, and the system's emoji window work wherever you type. For passwords and the recovery key, dead keys and the Compose key work and input methods stay off.
+- **On a Mac:** Option with `E`, `U`, `I`, `N` or `` ` `` begins an accent while a text field has the focus. In the room list these stay shortcuts until you type into its filter, and a key you set yourself in `[keys]` always comes first. Everything they do is in the command palette, too.
+
+---
+
 ## On phones
 
 - **Native keyboard and selection:** Type with your phone's own keyboard (autocorrect, dictation, IME, tap-to-caret selection). The square `➤` Send button beside the message box sends without dismissing the keyboard.

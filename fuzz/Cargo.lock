@@ -2897,7 +2897,7 @@ dependencies = [
 
 [[package]]
 name = "matrix-rat-engine"
-version = "1.9.1"
+version = "1.9.2"
 dependencies = [
  "aes-gcm",
  "anyhow",
