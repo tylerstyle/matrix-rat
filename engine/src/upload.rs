@@ -72,7 +72,7 @@ use std::io::Cursor;
 use std::path::Path;
 use std::time::Duration;
 
-use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
+use image::{ImageDecoder, ImageReader, Limits};
 
 pub use crate::files::Source;
 use crate::files::{BrowserThumbnail, LARGE_FILE, VideoMeta};
@@ -1015,8 +1015,10 @@ fn picture(bytes: &[u8], format: image::ImageFormat, small: bool) -> Option<Pict
     if decoder.total_bytes().max(as_rgba) > MAX_DECODE_ALLOC {
         return Some(picture);
     }
-    let Ok(mut image) = DynamicImage::from_decoder(decoder) else {
-        // Damaged somewhere past its header: still the user's file to send.
+    let decoded = crate::images::decode_pixels(decoder, bytes, Some(format), MAX_DECODE_ALLOC);
+    let Ok(mut image) = decoded else {
+        // Damaged somewhere past its header, or too much to decode: still the user's file
+        // to send.
         return Some(picture);
     };
     image.apply_orientation(orientation);
@@ -2377,6 +2379,24 @@ pub(crate) mod tests {
         }
     }
 
+    /// A JPEG that would take more memory to decode than a picture may (768 MiB here, for a
+    /// file of 300 bytes) is sent as it is, without a small version.
+    #[test]
+    fn a_jpeg_that_takes_too_much_memory_is_sent_without_a_small_version() {
+        let jpeg = |side, data| {
+            let one_each: &[&[u8]] = &[&[1], &[2], &[3]];
+            let factors = &[0x11; 3];
+            crate::images::testing::made_up_jpeg(0xC0, (side, side), factors, one_each, data)
+        };
+        let format = image::ImageFormat::Jpeg;
+        let large = picture(&jpeg(8192, 8), format, true).unwrap();
+        assert_eq!((large.width, large.height), (8192, 8192));
+        assert!(large.thumbnail.is_none() && large.blurhash.is_none());
+        let usual = picture(&jpeg(1600, 200 * 200 / 4), format, true).unwrap();
+        assert_eq!((usual.width, usual.height), (1600, 1600));
+        assert!(usual.thumbnail.is_some() && usual.blurhash.is_some());
+    }
+
     /// The blurred preview is made of the pixels decoded for the small version, turned
     /// upright as they are, and whether or not that version is worth sending; a picture
     /// that is its own small version is not decoded for it.
@@ -2406,7 +2426,7 @@ pub(crate) mod tests {
         assert_eq!(made(png(1200, 700)).blurhash, wanted);
         // One colour compresses so well that a small version saves nothing.
         let mut flat = Vec::new();
-        DynamicImage::ImageLuma8(image::GrayImage::new(1200, 700))
+        image::DynamicImage::ImageLuma8(image::GrayImage::new(1200, 700))
             .write_to(&mut Cursor::new(&mut flat), image::ImageFormat::Png)
             .unwrap();
         let flat = made(flat);

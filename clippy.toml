@@ -30,6 +30,12 @@ disallowed-methods = [
     # Nor this: `Room::display_name` reads info, awaits the store, and writes back to
     # `cached_display_name`, racing sync's `update_for_rooms` and overwriting `Named` with `Empty`.
     { path = "matrix_sdk_base::Room::display_name", reason = "races sync display-name updates and can overwrite Named with Empty; use `matrix::room_display_name`" },
+    # Nor these: a JPEG's decoder is told no limit for what it keeps besides the pixels (over
+    # 1 GiB for a file of 50 KB); `images::decode_pixels` checks that before it decodes.
+    { path = "image::DynamicImage::from_decoder", reason = "decodes a JPEG without a limit for its memory; use `images::decode_pixels`" },
+    { path = "image::ImageReader::decode", reason = "decodes a JPEG without a limit for its memory; use `images::decode_pixels`" },
+    { path = "image::load_from_memory", reason = "decodes a JPEG without a limit for its memory; use `images::decode_pixels`" },
+    { path = "image::load_from_memory_with_format", reason = "decodes a JPEG without a limit for its memory; use `images::decode_pixels`" },
     # Nor these: they poll with a waker of no task's. The SDK's room list keeps each waker
     # it is polled with that does not wake the one it kept, chained to it: the session
     # loop's `now_or_never` added a link on every turn, and quitting woke the chain until
