@@ -14,7 +14,7 @@ use std::rc::Rc;
 
 use js_sys::{Object, Reflect};
 use matrix_rat_engine::engine::{
-    App, BrowserDraftLine, BrowserEmojiEntry, BrowserQuickReact, EmojiCategory,
+    App, BrowserDraftLine, BrowserEmojiEntry, BrowserQuickReact, EmojiCategory, KeyEventKind,
 };
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
@@ -523,6 +523,11 @@ impl EmojiOverlay {
                         sheet_mode: emoji.last_sheet_mode.get(),
                     },
                 );
+                let enter = Some(if ke.repeat() {
+                    KeyEventKind::Repeat
+                } else {
+                    KeyEventKind::Press
+                });
                 match action {
                     PickerKeyAction::Close => {
                         ke.prevent_default();
@@ -539,6 +544,7 @@ impl EmojiOverlay {
                                 index,
                                 rev,
                                 keep_open,
+                                enter,
                             });
                         }
                     }
@@ -550,6 +556,7 @@ impl EmojiOverlay {
                                 index,
                                 rev,
                                 keep_open,
+                                enter,
                             });
                         }
                     }
@@ -688,6 +695,7 @@ impl EmojiOverlay {
                             index: idx,
                             rev,
                             keep_open,
+                            enter: None,
                         });
                     }
                 }

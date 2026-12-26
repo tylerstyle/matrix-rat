@@ -9,6 +9,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use super::App;
 use crate::composer::Composer;
 use crate::emoji::{EmojiCategory, SkinTone};
+use crate::input::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crate::menu::Target;
 use crate::modal::{EmojiPicker, Modal, Pick};
 
@@ -288,6 +289,7 @@ impl App {
     pub fn emoji_set_query(&mut self, query: String) {
         if let Some(Modal::Emoji(picker)) = &mut self.modal {
             picker.set_query_text(query);
+            self.enter_let_go();
             self.dirty = true;
         }
     }
@@ -296,6 +298,7 @@ impl App {
     pub fn emoji_set_category(&mut self, category: EmojiCategory) {
         if let Some(Modal::Emoji(picker)) = &mut self.modal {
             picker.set_category(category);
+            self.enter_let_go();
             self.dirty = true;
         }
     }
@@ -314,6 +317,7 @@ impl App {
     pub fn emoji_select(&mut self, index: usize) {
         if let Some(Modal::Emoji(picker)) = &mut self.modal {
             picker.set_selected_index(index);
+            self.enter_let_go();
             self.dirty = true;
         }
     }
@@ -352,6 +356,19 @@ impl App {
         }
         self.emoji_pick(index, keep_open);
         self.keys_moved_by_user();
+    }
+
+    /// [`Self::emoji_pick_at`] for an Enter in the page's own window, which counts as one in a
+    /// window of the app does (`held`): the one that opened it picks nothing while it is down,
+    /// and as a reaction, which others see, a second one right after it does not either.
+    pub fn emoji_enter_at(&mut self, index: usize, rev: u64, keep_open: bool, kind: KeyEventKind) {
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        if self.is_held(KeyEvent { kind, ..enter }) {
+            return;
+        }
+        let window = self.window_open();
+        self.emoji_pick_at(index, rev, keep_open);
+        self.note_enter(window);
     }
 
     /// Toggles the global `[● all rooms]` flag for pack section `section_idx`.
@@ -438,10 +455,52 @@ impl App {
 mod tests {
     use super::*;
     use crate::action::{Action, Pane};
-    use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
+    use crate::input::InputEvent;
     use crate::platform::Platform;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+
+    /// The page's emoji window takes Enter itself: it counts there as it does in the windows
+    /// of the app. One that types a name first is another press.
+    #[test]
+    fn an_enter_in_the_pages_emoji_window_counts_as_one_in_the_app_does() {
+        use crate::time::given::GivenClock;
+        use crate::verify::GUARD;
+
+        const SOON: std::time::Duration = std::time::Duration::from_millis(150);
+        /// Whether what was picked first came of an Enter of this kind, that long after the
+        /// one that opened the window.
+        fn picks(reacts: bool, typed: bool, wait: std::time::Duration, kind: KeyEventKind) -> bool {
+            let clock = GivenClock::start();
+            let mut app = App::demo();
+            app.set_platform(Platform::Browser);
+            app.timeline.selected = Some(0);
+            if reacts {
+                app.open_emoji_picker_for_message(0, None);
+            } else {
+                app.perform(Action::OpenEmoji);
+            }
+            app.note_enter(None);
+            clock.pass(wait);
+            if typed {
+                app.emoji_set_query("rat".to_owned());
+            }
+            let rev = app.browser_emoji_state().expect("emoji state").rev;
+            app.emoji_enter_at(0, rev, false, kind);
+            !app.browser_emoji_open()
+        }
+        for reacts in [true, false] {
+            for wait in [SOON, GUARD * 3] {
+                assert!(
+                    !picks(reacts, false, wait, KeyEventKind::Repeat),
+                    "{wait:?}"
+                );
+            }
+            assert!(picks(reacts, false, GUARD, KeyEventKind::Press));
+            assert!(picks(reacts, true, SOON, KeyEventKind::Press));
+            assert_eq!(picks(reacts, false, SOON, KeyEventKind::Press), !reacts);
+        }
+    }
 
     #[test]
     fn browser_emoji_and_quick_react_hooks_drive_engine_without_field_focus() {
