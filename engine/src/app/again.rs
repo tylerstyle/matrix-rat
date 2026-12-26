@@ -1916,3 +1916,74 @@ pub(super) fn ctrl_q_that_is_held_down_does_not_quit(lost: impl Fn() -> App) {
         assert!(app.should_quit(), "{kind:?}: pressed again");
     }
 }
+
+/// What takes a saved message off the list may be any key.
+#[test]
+fn any_key_that_is_held_down_takes_no_reminder_away() {
+    for code in [KeyCode::F(5), KeyCode::Backspace, KeyCode::Enter] {
+        let clock = GivenClock::start();
+        let mut screen = Screen::on(Platform::Terminal, (80, 24));
+        screen.app.focus = Pane::Timeline;
+        let timeline = crate::keymap::Context::Timeline;
+        let keys = &mut screen.app.keymap;
+        keys.apply_rebind(timeline, Action::SaveForLater, code, KeyModifiers::NONE);
+        let room = screen.app.active;
+        screen.app.rooms[room].messages[0].item = Some(ItemRef::Event("$1:example.org".into()));
+        screen.app.timeline.selected = Some(0);
+        screen.key(code);
+        let item = screen.app.bookmarks.store.items()[0].clone();
+        let tomorrow = screen.app.bookmarks.clock.now_secs() + 86_400;
+        let store = &mut screen.app.bookmarks.store;
+        store.set_reminder(&item.room_id, &item.event_id, Some(tomorrow));
+        screen.key(code);
+        let kind = KeyEventKind::Repeat;
+        let key = KeyEvent::new(code, KeyModifiers::NONE);
+        hold(&mut screen, &clock, KeyEvent { kind, ..key });
+        // (Taken off and saved again, it would be there without the reminder.)
+        let kept = screen.app.bookmarks.store.items();
+        assert_eq!(kept.len(), 1, "{code:?}");
+        assert_eq!(kept[0].remind_at, Some(tomorrow), "{code:?}");
+        screen.key(code);
+        assert_eq!(screen.app.bookmarks.store.items().len(), 0, "{code:?}");
+    }
+}
+
+/// The field for a new address stands above the list, and Del there is for its text, whatever
+/// the list asks.
+#[test]
+fn del_that_is_held_down_in_the_address_field_deletes_on() {
+    use crate::manage::SettingSubview;
+
+    let mut screen = Screen::open((80, 24), "extra: room info addresses populated", |app| {
+        let Some(Modal::RoomInfo(info)) = &mut app.modal else {
+            panic!("room info");
+        };
+        let Some(SettingSubview::Addresses {
+            input,
+            focus,
+            confirm_delete,
+            ..
+        }) = &mut info.setting_view
+        else {
+            panic!("addresses");
+        };
+        input.set("cats");
+        *focus = 0;
+        *confirm_delete = Some("#cats:example.org".into());
+    });
+    screen.key(KeyCode::Home);
+    let del = KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE);
+    let kind = KeyEventKind::Repeat;
+    for _ in 0..2 {
+        screen
+            .app
+            .on_event(InputEvent::Key(KeyEvent { kind, ..del }));
+    }
+    let Some(Modal::RoomInfo(info)) = &screen.app.modal else {
+        panic!("room info");
+    };
+    let Some(SettingSubview::Addresses { input, .. }) = &info.setting_view else {
+        panic!("addresses");
+    };
+    assert_eq!(input.as_str(), "ts");
+}

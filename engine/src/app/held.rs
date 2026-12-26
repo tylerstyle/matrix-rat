@@ -216,7 +216,7 @@ impl App {
             Some(modal) => enter_in(modal),
             // It closes either, or plays the video that the viewer shows.
             None if self.help_open || self.images.viewer_open() => Enter::Acts,
-            None => return false,
+            None => return held && self.key_answers(key),
         };
         match enter {
             Enter::Shows => held && opened,
@@ -252,29 +252,27 @@ impl App {
         self.asked.is_some()
     }
 
-    /// Whether something is asked that `key`, which is not Enter, would answer: the key that
-    /// asked does. (One that is typed has taken the question away as it was pressed.)
+    /// Whether something is asked that `key` would answer: the key that asked does. (In a
+    /// window it is no Enter. One that is typed has taken the question away as it was pressed.)
     fn key_answers(&self, key: KeyEvent) -> bool {
         let delete = key.code == KeyCode::Delete;
-        if !delete && !matches!(key.code, KeyCode::Char(_)) {
-            return false;
-        }
+        let typed = matches!(key.code, KeyCode::Char(_));
         match &self.modal {
-            Some(Modal::RoomInfo(info)) => {
+            Some(Modal::RoomInfo(info)) if delete || typed => {
                 info.confirm.is_some()
                     || matches!(
                         info.setting_view,
+                        // (0 is the field, where Del deletes on.)
                         Some(SettingSubview::Addresses {
                             confirm_delete: Some(_),
+                            focus: 1..,
                             ..
                         })
                     )
             }
-            Some(Modal::Keywords(popup)) => popup.confirm.is_some(),
-            Some(Modal::Saved(popup)) => {
-                delete
-                    && matches!(popup.stage, SavedStage::List)
-                    && self.bookmarks.confirm.is_some()
+            Some(Modal::Keywords(popup)) if delete || typed => popup.confirm.is_some(),
+            Some(Modal::Saved(popup)) if delete => {
+                matches!(popup.stage, SavedStage::List) && self.bookmarks.confirm.is_some()
             }
             Some(_) => false,
             None => {
