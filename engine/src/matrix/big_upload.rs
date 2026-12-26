@@ -362,6 +362,16 @@ impl BigUploads {
         }
     }
 
+    /// For the tests: no note changes while what this gives is held. With it, how often notes
+    /// were asked to be forgotten so far.
+    #[cfg(test)]
+    pub(super) async fn hold_notes(
+        &self,
+    ) -> (impl Sized + use<>, Arc<std::sync::atomic::AtomicUsize>) {
+        let held = Arc::clone(&self.under_way.noted).lock_owned().await;
+        (held, Arc::clone(&self.under_way.forgets))
+    }
+
     /// After a pause, only `uploads` and those running here stay noted (see
     /// [`BigUploadCmd::Keep`]).
     pub async fn keep(&self, uploads: &[u64]) {
@@ -597,6 +607,9 @@ struct UnderWay {
     noted: Arc<tokio::sync::Mutex<Notes>>,
     /// The worker's write fence ([`BigUploads::set_write_fence`]).
     fence: Arc<AtomicBool>,
+    /// How often notes were asked to be forgotten, also while [`Self::noted`] is held.
+    #[cfg(test)]
+    forgets: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// The uploads under way: those noted, and those past [`MAX_NOTED`], only counted.
@@ -630,6 +643,8 @@ impl UnderWay {
             client,
             noted: Arc::default(),
             fence: Arc::default(),
+            #[cfg(test)]
+            forgets: Arc::default(),
         }
     }
 
@@ -681,6 +696,8 @@ impl UnderWay {
 
     /// The uploads numbered `uploads` are no longer under way, in one write.
     async fn forget_all(&self, uploads: &[u64]) {
+        #[cfg(test)]
+        self.forgets.fetch_add(1, Ordering::SeqCst);
         let mut notes = self.noted.lock().await;
         let before = (notes.all.len(), notes.unnoted.len());
         notes.all.retain(|other| !uploads.contains(&other.upload));

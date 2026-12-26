@@ -3833,7 +3833,8 @@ impl Worker {
             bridge_updates,
         );
         // Big uploads a closed or killed page cut off: told once, before an upload of
-        // this session's own begins.
+        // this session's own begins, and before the first rooms (from the loop below): with
+        // them the app takes it that all of it was told (`App::tell_interrupted_uploads`).
         let (uploads, more) = big_upload::take_interrupted(client, &self.fenced).await;
         if !uploads.is_empty() || more > 0 {
             self.emit(MatrixEvent::BigUploadsInterrupted { uploads, more });

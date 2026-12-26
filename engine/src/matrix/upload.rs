@@ -369,11 +369,7 @@ impl Uploads {
                     && let Some(reason) = refused_for_metadata(&files, limit).await
                 {
                     tracing::warn!("a picture's metadata could not be removed; nothing was sent");
-                    answer.give(MatrixEvent::FilesNotSent { send, reason });
-                    if let Some(noted) = &noted {
-                        noted.forget_all().await;
-                    }
-                    return;
+                    return none_sent(answer, send, reason, noted.as_ref()).await;
                 }
                 let (mut caption, mut caption_mentions) =
                     caption.map(caption_content).unwrap_or((None, None));
@@ -437,31 +433,37 @@ impl Uploads {
                     };
                     let result = match outcome {
                         Err(reason) if n == 0 => {
-                            answer.give(MatrixEvent::FilesNotSent { send, reason });
-                            if let Some(noted) = &noted {
-                                noted.forget_all().await;
-                            }
-                            return;
+                            return none_sent(answer, send, reason, noted.as_ref()).await;
                         }
                         result => result,
                     };
-                    let _ = events.send(MatrixEvent::FileOfSend { send, at: n, result });
-                    // The first is in the send queue, with the caption: stopped from here
-                    // on, the files after this one were not sent.
-                    answer.owe(if n + 1 < count {
-                        MatrixEvent::FilesPartlySent {
-                            send,
-                            from: n + 1,
-                            reason: super::STOPPED.to_owned(),
+                    // The first is in the send queue, with the caption: stopped once this file
+                    // is dealt with, those after it were not sent.
+                    let after_it = || {
+                        if n + 1 < count {
+                            MatrixEvent::FilesPartlySent {
+                                send,
+                                from: n + 1,
+                                reason: super::STOPPED.to_owned(),
+                            }
+                        } else {
+                            MatrixEvent::FilesSent(send)
                         }
-                    } else {
-                        MatrixEvent::FilesSent(send)
-                    });
-                    // In the send queue, or told of as not sent: no longer waiting. After the
-                    // answer owed is right, as a stop may come while the note is written.
+                    };
+                    // It no longer waits, so its note goes, and a stop may come meanwhile. A
+                    // file in the send queue is dealt with by then. A refused one is not: the
+                    // app has not been told of it, and gets it back with those after it.
+                    if result.is_ok() {
+                        answer.owe(after_it());
+                    }
                     if let Some(noted) = &noted {
                         noted.forget(n).await;
                     }
+                    // Told only now, and with no wait before the next is owed: of a file that
+                    // the app was told of it does not expect a note at the next start, which
+                    // would tell of it as lost.
+                    let _ = events.send(MatrixEvent::FileOfSend { send, at: n, result });
+                    answer.owe(after_it());
                     // What belonged to the first file goes with no other.
                     caption = None;
                     caption_mentions = None;
@@ -470,6 +472,16 @@ impl Uploads {
                 answer.give(MatrixEvent::FilesSent(send));
             },
         ));
+    }
+}
+
+/// None of the files of `send` goes, for `reason`. The app is told once their notes are gone,
+/// or by a stop meanwhile: of files that it was told of it does not expect a note at the next
+/// start, which would tell of them as lost.
+async fn none_sent(mut answer: super::Owed, send: u64, reason: String, noted: Option<&SentNotes>) {
+    answer.owe(MatrixEvent::FilesNotSent { send, reason });
+    if let Some(noted) = noted {
+        noted.forget_all().await;
     }
 }
 

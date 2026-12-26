@@ -169,9 +169,9 @@ struct ReadNow {
     files: Vec<(usize, u64, Message)>,
 }
 
-/// A file that waited and is back in the composer after a restart: as the worker has it
-/// noted ([`WaitingFile`]).
-struct GivenBack {
+/// A file that waited, and that the worker may still have noted ([`WaitingFile`]) though it is
+/// not lost: as it is noted.
+struct NotLost {
     room_id: String,
     name: String,
     size: u64,
@@ -183,7 +183,9 @@ pub(crate) struct BigUploads {
     list: Vec<BigUpload>,
     deferred: Vec<DeferredSend>,
     read_now: Vec<ReadNow>,
-    given_back: Vec<GivenBack>,
+    /// Known from a restart of the connection until the rooms of the next session come: what
+    /// that found noted is told of before them ([`App::on_big_uploads_interrupted`]).
+    not_lost: Vec<NotLost>,
     /// Uploads numbered so far; kept by `clear`, so an answer from before a logout is
     /// never taken for one of the next session.
     next: u64,
@@ -213,7 +215,7 @@ impl std::fmt::Debug for BigUploads {
             .field("list", &self.list)
             .field("deferred", &self.deferred)
             .field("read_now", &self.read_now.len())
-            .field("given_back", &self.given_back.len())
+            .field("not_lost", &self.not_lost.len())
             .field("next", &self.next)
             .field(
                 "interrupted",
@@ -229,7 +231,7 @@ impl BigUploads {
         self.list.clear();
         self.deferred.clear();
         self.read_now.clear();
-        self.given_back.clear();
+        self.not_lost.clear();
         // Those of the session that ended, not told yet, are not the next one's.
         self.interrupted.clear();
         self.interrupted_more = 0;
@@ -336,12 +338,12 @@ impl BigUploads {
         read.files.len() < before
     }
 
-    /// `file` of `send`, which was handed to `scope`, is back in the composer after a restart.
-    /// If it had waited the worker has it noted, and the next session would tell of it as not
-    /// sent (`App::on_big_uploads_interrupted`).
-    pub(super) fn gave_back(&mut self, send: u64, scope: &Scope, file: &Chosen) {
+    /// `file` of `send`, which was handed to `scope`, is back in the composer after a restart,
+    /// or went just before it. If it had waited the worker has it noted, and the next session
+    /// would tell of it as not sent (`App::on_big_uploads_interrupted`).
+    pub(super) fn not_lost(&mut self, send: u64, scope: &Scope, file: &Chosen) {
         if self.dispatched.contains_key(&send) {
-            self.given_back.push(GivenBack {
+            self.not_lost.push(NotLost {
                 room_id: scope.0.clone(),
                 name: crate::matrix::noted_name(&file.name),
                 size: file.size,
@@ -355,13 +357,15 @@ impl BigUploads {
     }
 
     /// Of the files found cut off, and of those only counted (`more`), what is left without
-    /// those that are back in the composer.
-    fn without_given_back(
+    /// those known not to be lost. One of these that is not among the files found counts as one
+    /// of the others: which ones they are the store does not say. (Its note may also have been
+    /// gone already, if the worker crashed just as it was taken from the store.)
+    fn only_lost(
         &mut self,
         mut cut_off: Vec<Interrupted>,
         mut more: usize,
     ) -> (Vec<Interrupted>, usize) {
-        for file in std::mem::take(&mut self.given_back) {
+        for file in std::mem::take(&mut self.not_lost) {
             let noted = cut_off.iter().position(|cut| {
                 cut.waiting
                     && cut.size == file.size
@@ -1200,16 +1204,16 @@ impl App {
     }
 
     /// At the start of a session: files that a closed or killed page, or the end of the
-    /// terminal app, cut off, never sent, and how many more there were. Those that a restart
-    /// of the connection put back into the composer are none of them. Told once the rooms are
-    /// listed, so that the room has its name.
+    /// terminal app, cut off, never sent, and how many more there were. Those that are back in
+    /// the composer after a restart of the connection, or went just before it, are none of
+    /// them. Told once the rooms are listed, so that the room has its name.
     pub(super) fn on_big_uploads_interrupted(
         &mut self,
         interrupted: Vec<Interrupted>,
         more: usize,
     ) {
         let any = !interrupted.is_empty() || more > 0;
-        let (interrupted, more) = self.big_uploads.without_given_back(interrupted, more);
+        let (interrupted, more) = self.big_uploads.only_lost(interrupted, more);
         self.big_uploads.interrupted = interrupted;
         self.big_uploads.interrupted_more = more;
         if any && self.big_uploads.interrupted.is_empty() && more == 0 {
@@ -1227,6 +1231,9 @@ impl App {
         if self.rooms.is_empty() {
             return;
         }
+        // What this session found noted has come by now, if it found anything: what is found
+        // later is lost, though it may look the same.
+        self.big_uploads.not_lost.clear();
         let interrupted = std::mem::take(&mut self.big_uploads.interrupted);
         let more = std::mem::take(&mut self.big_uploads.interrupted_more);
         // Those past what the worker noted count too, though they are not named.
@@ -2266,7 +2273,7 @@ mod tests {
         assert_eq!(toast(&app), "film.mp4: upload cancelled, nothing was sent");
         assert_eq!(
             format!("{:?}", app.big_uploads),
-            "BigUploads { list: [], deferred: [], read_now: 0, given_back: 0, next: 1, \
+            "BigUploads { list: [], deferred: [], read_now: 0, not_lost: 0, next: 1, \
              interrupted: 0 }"
         );
     }

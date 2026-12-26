@@ -776,18 +776,19 @@ impl App {
         };
         let had_draft = self.attach.stash.remove(&scope).is_some();
         let mut waiting = self.attach.pending.remove(&scope).unwrap_or_default();
-        let had_files = !waiting.is_empty();
+        let had = waiting.len();
         let back = self.files_back_unseen().unwrap_or_default();
         waiting.retain(|file| back.contains(&file.source));
+        let removed = waiting.len() < had;
         if !waiting.is_empty() {
             self.attach.pending.insert(scope, waiting);
         }
-        if had_files {
+        if removed {
             self.fs_queries.pending_send = None;
             self.stop_draft_audio();
         }
         self.sweep_attachments();
-        had_draft || had_files
+        had_draft || had > 0
     }
 
     /// Alt-A and the paperclip: starts an `/upload` command. A draft that is being
@@ -1533,21 +1534,25 @@ impl App {
         let Some(handed) = self.attach.handed.get_mut(&send) else {
             return;
         };
+        let Some(file) = handed.files.get(at).cloned() else {
+            return;
+        };
         handed.from = handed.from.max(at.saturating_add(1));
+        let scope = handed.scope.clone();
+        let refused = result.err().map(|reason| {
+            let (count, first) = handed.refused.get_or_insert((0, reason));
+            *count += 1;
+            (*count, first.clone())
+        });
         if self.big_uploads.read_file_of(send, at) {
             self.show_big_uploads();
         }
-        let Err(reason) = result else {
-            return;
-        };
-        let Some(handed) = self.attach.handed.get_mut(&send) else {
-            return;
-        };
-        let (count, first) = handed.refused.get_or_insert((0, reason));
-        *count += 1;
-        let (count, first) = (*count, first.clone());
-        let scope = handed.scope.clone();
-        let Some(file) = handed.files.get(at).cloned() else {
+        let Some((count, first)) = refused else {
+            // The caption is in the send queue with the first file: no draft any more, though
+            // the others may take a while.
+            if at == 0 {
+                self.draft_queued(super::drafts::Hand::Files(send));
+            }
             return;
         };
         if self.logged_out {
@@ -1581,7 +1586,7 @@ impl App {
     }
 
     /// `file` has just come back into the composer of `scope`, the open conversation.
-    fn note_file_back(&mut self, scope: Scope, file: Source) {
+    pub(super) fn note_file_back(&mut self, scope: Scope, file: Source) {
         let since = crate::time::Instant::now();
         match &mut self.attach.back {
             Some(back) if back.scope == scope => {
@@ -1684,7 +1689,7 @@ impl App {
                 self.attach.leaving_anyway = false;
                 let waiting = self.attach.pending.entry(handed.scope.clone()).or_default();
                 for file in handed.files.into_iter().skip(handed.from) {
-                    self.big_uploads.gave_back(send, &handed.scope, &file);
+                    self.big_uploads.not_lost(send, &handed.scope, &file);
                     if !waiting.iter().any(|other| other.source == file.source) {
                         waiting.push(file);
                         returned = true;
@@ -1704,10 +1709,24 @@ impl App {
     /// that no chip shows go, once no other send is out. Their caption is in the send
     /// queue with the first of them: no draft any more.
     pub(super) fn on_files_sent(&mut self, send: u64) {
-        self.attach.handed.remove(&send);
+        if let Some(handed) = self.attach.handed.remove(&send) {
+            self.went_as_it_crashed(send, &handed, handed.files.len());
+        }
         self.sweep_attachments();
         self.draft_queued(super::drafts::Hand::Files(send));
         self.on_big_upload_send_finished(send);
+    }
+
+    /// The files of `send` before `to` went, says the answer on it. One of them that the app
+    /// was not told of went just as the worker crashed: its note may still be in the store,
+    /// and the next session is not to tell of it as lost.
+    fn went_as_it_crashed(&mut self, send: u64, handed: &Handed, to: usize) {
+        if !self.worker_crashing {
+            return;
+        }
+        for file in handed.files.iter().take(to).skip(handed.from) {
+            self.big_uploads.not_lost(send, &handed.scope, file);
+        }
     }
 
     /// A send stopped (the session ended) after its first files were in the send queue:
@@ -1719,9 +1738,11 @@ impl App {
         // The worker crashes: the crash's rescue gives back the files that were not
         // sent, and keeps them on disk. The caption went with the first file.
         if self.worker_crashing
-            && let Some(handed) = self.attach.handed.get_mut(&send)
+            && let Some(mut handed) = self.attach.handed.remove(&send)
         {
+            self.went_as_it_crashed(send, &handed, from);
             handed.from = from;
+            self.attach.handed.insert(send, handed);
             self.draft_queued(super::drafts::Hand::Files(send));
             return;
         }
@@ -3042,6 +3063,201 @@ mod tests {
         assert_eq!(names(&app), ["3.txt"]);
     }
 
+    /// An app that a worker's crash is a crash for, as [`connected`] otherwise.
+    fn signed_in() -> (App, UnboundedReceiver<MatrixCmd>) {
+        let (mut app, commands) = connected();
+        app.is_demo = false;
+        app.user_id = Some("@me:example.org".into());
+        (app, commands)
+    }
+
+    /// The next worker, after a crash: it is logged in. What the app asks of it.
+    fn next_worker(app: &mut App) -> UnboundedReceiver<MatrixCmd> {
+        let (handle, commands) = MatrixHandle::for_test();
+        app.attach_worker(handle);
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@me:example.org".into(),
+        });
+        commands
+    }
+
+    /// The rooms of [`connected`], as a worker lists them.
+    fn listed() -> MatrixEvent {
+        let room = |id: &str, name: &str| crate::matrix::RoomSummary {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            category: crate::matrix::RoomCategory::Room,
+            notifications: 0,
+            preview: None,
+            server_notifications: 0,
+            mention: false,
+            mentions: 0,
+            unread: false,
+            marked_unread: false,
+            avatar: None,
+            alias: None,
+            direct: false,
+            muted: false,
+            encrypted: false,
+            call_participants: 0,
+            lineage: crate::replaced::Lineage::default(),
+        };
+        MatrixEvent::Rooms(vec![room("!a", "Alpha"), room("!b", "Beta")])
+    }
+
+    /// A file in Alpha that was noted as waiting, as the next start finds it.
+    fn cut(name: &str) -> crate::matrix::Interrupted {
+        crate::matrix::Interrupted {
+            room_id: "!a".into(),
+            name: name.into(),
+            size: 5,
+            waiting: true,
+        }
+    }
+
+    /// The caption is in the send queue with the first file: no draft any more, while the
+    /// others are being read. The store does not keep it, and a crash does not bring it back.
+    #[test]
+    fn a_caption_that_went_with_the_first_file_does_not_come_back() {
+        let scratch = Scratch::new("app-caption-went");
+        let (mut app, mut commands) = signed_in();
+        let send = send_files(&mut app, &scratch, &["1.txt", "2.txt"], "the caption");
+        let stored = |commands: &mut UnboundedReceiver<MatrixCmd>| -> Vec<String> {
+            std::iter::from_fn(|| commands.try_recv().ok())
+                .filter_map(|command| match command {
+                    MatrixCmd::SaveDraft { text, .. } => Some(text),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(stored(&mut commands), ["the caption"]);
+        type_text(&mut app, "something new");
+        let _ = stored(&mut commands);
+        told_of(&mut app, send, 0, None);
+        assert_eq!(stored(&mut commands), ["something new"]);
+        app.on_worker_crashed(true);
+        assert_eq!(names(&app), ["2.txt"]);
+        assert_eq!(app.composer.text(), "something new");
+        let mut commands = next_worker(&mut app);
+        app.on_matrix(listed());
+        let kept = stored(&mut commands);
+        assert!(
+            !kept.iter().any(|text| text.contains("the caption")),
+            "{kept:?}"
+        );
+    }
+
+    /// What a restart gave back is known until the start after it, which had nothing to tell.
+    /// A file that is lost later is told of, though it is the same one by its room, name and
+    /// size.
+    #[test]
+    fn what_a_restart_gave_back_hides_no_later_loss() {
+        let scratch = Scratch::new("app-given-back-once");
+        let (mut app, _commands) = signed_in();
+        for n in 1..=5 {
+            send_files(&mut app, &scratch, &[&format!("{n}.txt")], "");
+        }
+        app.on_worker_crashed(true);
+        assert_eq!(names(&app).len(), 5);
+        // Its notes had not reached the store: there is nothing to tell of.
+        let _commands = next_worker(&mut app);
+        app.on_matrix(listed());
+        app.on_matrix(MatrixEvent::SessionRestarting);
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@me:example.org".into(),
+        });
+        app.on_matrix(MatrixEvent::BigUploadsInterrupted {
+            uploads: vec![cut("5.txt")],
+            more: 1,
+        });
+        let told = toast(&app);
+        assert!(told.starts_with("2 files were not sent"), "{told}");
+        assert!(told.contains("5.txt (5 B)"), "{told}");
+    }
+
+    /// The worker keeps the notes of so many files, and counts the others: one that is back in
+    /// the composer and is not among those noted is one of the others.
+    #[test]
+    fn a_file_that_is_back_and_was_only_counted_is_counted_no_more() {
+        let scratch = Scratch::new("app-given-back-counted");
+        let (mut app, _commands) = signed_in();
+        for n in 1..=5 {
+            send_files(&mut app, &scratch, &[&format!("{n}.txt")], "");
+        }
+        app.on_worker_crashed(true);
+        let _commands = next_worker(&mut app);
+        app.on_matrix(MatrixEvent::BigUploadsInterrupted {
+            uploads: vec![cut("other.txt")],
+            more: 3,
+        });
+        let told = toast(&app);
+        assert!(told.starts_with("3 files were not sent"), "{told}");
+    }
+
+    /// The worker crashes in the moment in which a file that had waited went, and its note is
+    /// being taken from the store. The file went: it is not back, and the next start, which
+    /// may find the note, does not tell of it as lost.
+    #[test]
+    fn a_file_that_went_as_the_worker_crashed_is_not_told_as_lost() {
+        let scratch = Scratch::new("app-went-in-crash");
+        for last in [false, true] {
+            let (mut app, _commands) = signed_in();
+            let first = send_files(&mut app, &scratch, &["1.txt"], "");
+            for n in 2..=4 {
+                send_files(&mut app, &scratch, &[&format!("{n}.txt")], "");
+            }
+            let files = ["5a.txt", "5b.txt", "5c.txt"];
+            let fifth = send_files(&mut app, &scratch, &files, "the fifth");
+            app.on_matrix(MatrixEvent::FilesSent(first));
+            told_of(&mut app, fifth, 0, None);
+            // What the send owed as it was stopped.
+            app.on_matrix(MatrixEvent::WorkerCrashing);
+            if last {
+                told_of(&mut app, fifth, 1, None);
+                app.on_matrix(MatrixEvent::FilesSent(fifth));
+            } else {
+                app.on_matrix(MatrixEvent::FilesPartlySent {
+                    send: fifth,
+                    from: 2,
+                    reason: "stopped".to_owned(),
+                });
+            }
+            app.on_worker_crashed(true);
+            let (back, found) = if last {
+                (vec!["2.txt", "3.txt", "4.txt"], vec![cut("5c.txt")])
+            } else {
+                let back = vec!["2.txt", "3.txt", "4.txt", "5c.txt"];
+                (back, vec![cut("5b.txt"), cut("5c.txt")])
+            };
+            assert_eq!(names(&app), back);
+            assert_eq!(app.composer.text(), "");
+            let _commands = next_worker(&mut app);
+            app.toast = None;
+            app.on_matrix(MatrixEvent::BigUploadsInterrupted {
+                uploads: found,
+                more: 0,
+            });
+            assert_eq!(toast(&app), "");
+        }
+    }
+
+    /// A word on a file that the send does not have changes nothing: it is not counted among
+    /// those refused.
+    #[test]
+    fn a_word_on_a_file_that_a_send_does_not_have_is_not_counted() {
+        let scratch = Scratch::new("app-refused-no-file");
+        let (mut app, _commands) = connected();
+        let send = send_files(&mut app, &scratch, &["1.txt", "2.txt"], "");
+        told_of(&mut app, send, 7, Some("7.txt does not exist"));
+        assert!(names(&app).is_empty());
+        told_of(&mut app, send, 1, Some("2.txt does not exist"));
+        assert_eq!(names(&app), ["2.txt"]);
+        assert_eq!(
+            toast(&app),
+            "2.txt does not exist. It is back in the composer"
+        );
+    }
+
     /// Four sends are being read from the disk: the fifth waits for its turn, and is not
     /// handed to the worker, which would refuse it. Those that wait go in the order they were
     /// sent, whatever room they are from, each as soon as one before it is through.
@@ -3161,9 +3377,7 @@ mod tests {
     #[test]
     fn a_waiting_send_is_back_after_a_restart_and_not_told_as_lost() {
         let scratch = Scratch::new("app-turn-restart");
-        let (mut app, mut commands) = connected();
-        app.is_demo = false;
-        app.user_id = Some("@me:example.org".into());
+        let (mut app, mut commands) = signed_in();
         for n in 1..=4 {
             send_files(&mut app, &scratch, &[&format!("{n}.txt")], "");
         }
@@ -3174,12 +3388,6 @@ mod tests {
         assert!(stand_ins(&app).is_empty());
         let (handle, mut next) = MatrixHandle::for_test();
         app.matrix = Some(handle);
-        let cut = |name: &str| crate::matrix::Interrupted {
-            room_id: "!a".into(),
-            name: name.into(),
-            size: 5,
-            waiting: true,
-        };
         while commands.try_recv().is_ok() {}
         app.toast = None;
         app.on_big_uploads_interrupted(vec![cut("5.txt")], 0);
@@ -3212,8 +3420,26 @@ mod tests {
         send_files(&mut app, &scratch, &["alpha.txt"], "");
         app.open_room(1);
         send_files(&mut app, &scratch, &["beta.txt"], "");
-        assert_eq!(sent(&mut commands).len(), 4);
+        let mut noted = Vec::new();
+        while let Ok(command) = commands.try_recv() {
+            if let MatrixCmd::BigUpload(crate::matrix::BigUploadCmd::Waiting { room_id, files }) =
+                command
+                && room_id == "!a"
+            {
+                noted.extend(files.into_iter().map(|file| file.upload));
+            }
+        }
+        assert_eq!(noted.len(), 1);
         app.forget_big_uploads("!a");
+        // Its note goes as well: the next start does not tell of it.
+        let forgotten =
+            std::iter::from_fn(|| commands.try_recv().ok()).find_map(|command| match command {
+                MatrixCmd::BigUpload(crate::matrix::BigUploadCmd::Forget { uploads }) => {
+                    Some(uploads)
+                }
+                _ => None,
+            });
+        assert_eq!(forgotten, Some(noted));
         app.on_matrix(MatrixEvent::FilesSent(first));
         let gone = sent(&mut commands);
         assert_eq!(gone.len(), 1);
@@ -3247,7 +3473,7 @@ mod tests {
         assert!(format!("{:?}", app.big_uploads).contains("read_now: 1"));
         check(&app);
         app.return_handed_files_on_restart();
-        assert!(format!("{:?}", app.big_uploads).contains("given_back: 2"));
+        assert!(format!("{:?}", app.big_uploads).contains("not_lost: 2"));
         check(&app);
     }
 

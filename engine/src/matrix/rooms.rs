@@ -12611,6 +12611,134 @@ mod tests {
         );
     }
 
+    /// A send is stopped, as a crash stops it, just as the note of a file that had waited its
+    /// turn is being taken from the store. The app was not told of that file yet, so the
+    /// answer that is owed says how it went: one that went is not among those not sent, and
+    /// one that was refused still is. Its note is still there, for the app to know it by.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_send_stopped_as_the_note_of_a_file_goes_counts_that_file_once() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        use crate::matrix::big_upload::{WaitingFile, take_interrupted};
+        use crate::matrix::left::LeftRooms;
+        use crate::matrix::spaces::fake;
+        use crate::matrix::{MatrixCmd, MatrixEvent};
+
+        const ROOM: &str = "!noted:localhost";
+        let names = ["one.txt", "two.txt", "three.txt"];
+        let stopped = "The connection stopped before it was sent";
+        let partly = |from: usize| MatrixEvent::FilesPartlySent {
+            send: 7,
+            from,
+            reason: stopped.to_owned(),
+        };
+        let gone = MatrixEvent::FilesNotSent {
+            send: 7,
+            reason: "one.txt does not exist".to_owned(),
+        };
+        // The file whose note goes, whether it was refused, and the answer owed then.
+        for (at, refused, owed) in [
+            (1, false, partly(2)),
+            (2, false, MatrixEvent::FilesSent(7)),
+            (1, true, partly(1)),
+            (0, true, gone),
+        ] {
+            let server = fake::Server::start(
+                serde_json::json!({ "join": { ROOM: fake::joined(false, vec![]) } }),
+            )
+            .await;
+            let client = fake_client_with_cache(&server.url).await;
+            let (mut timelines, mut events, _watches) =
+                live_timelines_of(client.clone(), &LeftRooms::default());
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let held = Mutex::new(held);
+            let made = Arc::new(AtomicUsize::new(0));
+            timelines.uploads.prepare_with(Arc::new({
+                let made = Arc::clone(&made);
+                move |file, metadata, limit, progress| {
+                    if made.fetch_add(1, Ordering::SeqCst) == at {
+                        let _ = held.lock().unwrap().recv();
+                        if refused {
+                            let why = format!("{} does not exist", names[at]);
+                            return Err(crate::upload::NotReady::Reason(why));
+                        }
+                    }
+                    super::super::upload::prepare(file, metadata, limit, progress)
+                }
+            }));
+            let waiting = (101..).zip(names).map(|(upload, name)| WaitingFile {
+                upload,
+                name: name.to_owned(),
+                size: 3,
+            });
+            let waiting = waiting.collect();
+            timelines.big_uploads.note_waiting(ROOM, waiting).await;
+            timelines
+                .handle(MatrixCmd::SendFiles {
+                    metadata: crate::picture_metadata::Metadata::Keep,
+                    send: 7,
+                    room_id: ROOM.to_owned(),
+                    files: names.map(in_memory).into(),
+                    caption: None,
+                    reply_to: None,
+                    noted: vec![101, 102, 103],
+                })
+                .await;
+            let reaches = |count: Arc<AtomicUsize>, most: usize| async move {
+                let there = async {
+                    while count.load(Ordering::SeqCst) < most {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(10), there)
+                    .await
+                    .expect("the send goes on");
+            };
+            reaches(Arc::clone(&made), at + 1).await;
+            // Each file before it is told of, and its note gone: the next one begun says so.
+            let (notes, forgets) = timelines.big_uploads.hold_notes().await;
+            let so_far = forgets.load(Ordering::SeqCst);
+            release.send(()).unwrap();
+            reaches(forgets, so_far + 1).await;
+            drop(timelines);
+            let mut told = Vec::new();
+            let answer = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    match events.recv().await.expect("an answer") {
+                        MatrixEvent::FileOfSend { at, .. } => told.push(at),
+                        answer @ (MatrixEvent::FilesSent(_)
+                        | MatrixEvent::FilesNotSent { .. }
+                        | MatrixEvent::FilesPartlySent { .. }) => return answer,
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("a send that was stopped is answered");
+            assert_eq!(told, (0..at).collect::<Vec<_>>(), "refused: {refused}");
+            assert_eq!(saying(&answer), saying(&owed));
+            drop(notes);
+            let cut = take_interrupted(&client, &AtomicBool::default()).await.0;
+            let cut: Vec<&str> = cut.iter().map(|cut| cut.name.as_str()).collect();
+            assert_eq!(cut, names[at..]);
+        }
+    }
+
+    /// What an answer on a send says, reasons and all, which its `Debug` output leaves out.
+    fn saying(answer: &crate::matrix::MatrixEvent) -> (u64, Option<usize>, Option<&str>) {
+        use crate::matrix::MatrixEvent;
+
+        match answer {
+            MatrixEvent::FilesSent(send) => (*send, None, None),
+            MatrixEvent::FilesPartlySent { send, from, reason } => {
+                (*send, Some(*from), Some(reason))
+            }
+            MatrixEvent::FilesNotSent { send, reason } => (*send, None, Some(reason)),
+            _ => panic!("no answer on a send"),
+        }
+    }
+
     /// An app, signed in as the client of [`fake_client_with_cache`], with `room` open, and
     /// what it asks of its worker.
     fn app_in(
