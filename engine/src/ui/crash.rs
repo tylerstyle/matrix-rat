@@ -40,24 +40,18 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, modal: &mut CrashNoteP
         return;
     };
     let page = (rect.height.saturating_sub(4) as usize).max(1);
-    modal.page = page;
-    modal.scroll = modal.scroll.min(lines.len().saturating_sub(page));
-    let title = if lines.len() > page {
-        format!(
-            "{TITLE} · {}–{} of {}",
-            modal.scroll + 1,
-            (modal.scroll + page).min(lines.len()),
-            lines.len()
-        )
-    } else {
-        TITLE.to_owned()
-    };
+    let title = modal.lines.drawn(page, lines.len(), TITLE);
     let inner = popup(frame, app, area, rect, &title, FOOTER);
     if inner.width < 10 || inner.height == 0 {
         return;
     }
     let rows = inner.height.saturating_sub(2) as usize;
-    for (n, line) in lines.into_iter().skip(modal.scroll).take(rows).enumerate() {
+    for (n, line) in lines
+        .into_iter()
+        .skip(modal.lines.scroll)
+        .take(rows)
+        .enumerate()
+    {
         crate::ui::draw_line(
             frame.buffer_mut(),
             Rect::new(inner.x, inner.y + n as u16, inner.width, 1),

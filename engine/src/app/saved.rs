@@ -16,7 +16,6 @@ use crate::lineedit::EditKeys;
 use crate::matrix::{MatrixCmd, Notice, SAVED_MAX_FETCH, SavedCmd, SavedEvent};
 use crate::modal::Modal;
 use crate::model::{Message, MsgKind, SendState};
-use crate::rowguard::ALL_THE_WAY;
 use crate::saved::{
     Preset, RemindForm, Reminder, RoomLabel, SavedDetails, SavedItem, SavedPopup, SavedStore,
     SavedText, Stage, WhenError, parse_when, when_label,
@@ -256,7 +255,7 @@ impl App {
     pub(super) fn open_saved_list(&mut self) {
         let now = self.bookmarks.clock.now_secs();
         let mut popup = SavedPopup::list();
-        popup.selected = self
+        popup.place.selected = self
             .bookmarks
             .store
             .items()
@@ -295,14 +294,14 @@ impl App {
             return;
         }
         let items = self.bookmarks.store.items();
-        let shown = if popup.page == 0 {
+        let shown = if popup.place.page == 0 {
             FETCH_FIRST
         } else {
-            popup.page + FETCH_AHEAD
+            popup.place.page + FETCH_AHEAD
         };
-        let rows = popup.scroll..popup.scroll + shown;
+        let rows = popup.place.scroll..popup.place.scroll + shown;
         // The selected row may not be in view yet: the next draw brings it there.
-        let selected = Some(popup.selected).filter(|index| !rows.contains(index));
+        let selected = Some(popup.place.selected).filter(|index| !rows.contains(index));
         let wanted: Vec<SavedItem> = rows
             .chain(selected)
             .filter_map(|index| items.get(index))
@@ -455,7 +454,6 @@ impl App {
     }
 
     pub(super) fn on_saved_key(&mut self, code: KeyCode, mods: KeyModifiers) {
-        let len = self.bookmarks.store.len();
         let Some(Modal::Saved(popup)) = &mut self.modal else {
             return;
         };
@@ -467,8 +465,6 @@ impl App {
             )]
             match code {
                 KeyCode::Enter => self.accept_reminder(),
-                KeyCode::Up | KeyCode::BackTab => form.step(-1),
-                KeyCode::Down | KeyCode::Tab => form.step(1),
                 // Typing anywhere in the form types a time.
                 KeyCode::Char(_) if plain && form.selected != RemindForm::TYPED => {
                     form.select(RemindForm::TYPED);
@@ -483,14 +479,7 @@ impl App {
             }
             return;
         }
-        let page = popup.page.max(1) as isize;
         match (code, mods) {
-            (KeyCode::Up, _) | (KeyCode::Char('k'), KeyModifiers::NONE) => popup.step(-1, len),
-            (KeyCode::Down, _) | (KeyCode::Char('j'), KeyModifiers::NONE) => popup.step(1, len),
-            (KeyCode::PageUp, _) => popup.step_page(-page, len),
-            (KeyCode::PageDown, _) => popup.step_page(page, len),
-            (KeyCode::Home, _) => popup.step(-ALL_THE_WAY, len),
-            (KeyCode::End, _) => popup.step(ALL_THE_WAY, len),
             (KeyCode::Enter, _) => {
                 if self.row_key_counts() {
                     self.activate_saved(None);
@@ -527,16 +516,6 @@ impl App {
         }
     }
 
-    pub(super) fn scroll_saved(&mut self, delta: isize) {
-        if let Some(Modal::Saved(popup)) = &mut self.modal {
-            match &mut popup.stage {
-                Stage::List => popup.scroll_by(delta.signum()),
-                Stage::Remind(form) => form.step(delta.signum()),
-            }
-        }
-        self.saved_fetch_visible();
-    }
-
     /// Esc, or a click beside the popup: from the form back to the list it came from,
     /// else closed.
     pub(super) fn saved_escape(&mut self) {
@@ -559,7 +538,7 @@ impl App {
         if let Some(index) = index {
             popup.select(index, len);
         }
-        let at = popup.guard.highlighted(popup.selected)?;
+        let at = popup.guard.highlighted(popup.place.selected)?;
         self.bookmarks.store.items().get(at).cloned()
     }
 
@@ -1669,7 +1648,7 @@ mod tests {
         let text = screen(&mut app, &mut terminal);
         let (col, row) = find(&text, "2 reminders due");
         app.on_event(click(col + 2, row));
-        assert_eq!(popup(&app).selected, 1);
+        assert_eq!(popup(&app).place.selected, 1);
     }
 
     fn clicked(app: &mut App, room_id: &str, event: Option<&str>) {
@@ -2241,8 +2220,8 @@ mod tests {
         assert_eq!(first[0].1.len(), FETCH_FIRST);
         app.on_event(key(KeyCode::End));
         screen(&mut app, &mut terminal);
-        assert_eq!(popup(&app).selected, 29);
-        assert!(popup(&app).scroll > 0);
+        assert_eq!(popup(&app).place.selected, 29);
+        assert!(popup(&app).place.scroll > 0);
         // The rows that came into view are asked about, and only those.
         app.saved_tick(TEXT_WAIT);
         let more: Vec<(String, String)> = fetches(&mut commands)

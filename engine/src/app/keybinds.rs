@@ -74,20 +74,6 @@ impl App {
         match (code, plain) {
             // Keep App::binds in step with any Ctrl/Alt/F-key chord handled here.
             (KeyCode::F(2), _) => return false,
-            (KeyCode::Up | KeyCode::BackTab, _) => editor.step(-1),
-            (KeyCode::Down | KeyCode::Tab, _) => editor.step(1),
-            (KeyCode::PageUp, _) => editor.step(-10),
-            (KeyCode::PageDown, _) => editor.step(10),
-            (KeyCode::Home, _) => {
-                editor.selected = 0;
-                editor.follow_selection = true;
-                editor.feedback = None;
-            }
-            (KeyCode::End, _) => {
-                editor.selected = editor.rows().len().saturating_sub(1);
-                editor.follow_selection = true;
-                editor.feedback = None;
-            }
             (KeyCode::Left, true) => {
                 let next = self.keymap.preset().step(-1);
                 self.editor_switch_preset(editor, next);

@@ -329,24 +329,13 @@ fn draw_catch_up(frame: &mut Frame, app: &mut App, area: Rect, catch_up: &mut Ca
     let page = (rect.height.saturating_sub(4) as usize)
         .saturating_sub(head.len())
         .max(1);
-    catch_up.page = page;
-    catch_up.scroll = catch_up.scroll.min(body.len().saturating_sub(page));
-    let title = if body.len() > page {
-        format!(
-            "{title} · {}–{} of {}",
-            catch_up.scroll + 1,
-            (catch_up.scroll + page).min(body.len()),
-            body.len()
-        )
-    } else {
-        title
-    };
+    let title = catch_up.lines.drawn(page, body.len(), &title);
     let inner = popup(frame, app, area, rect, &title, footer);
     if inner.width < 10 || inner.height == 0 {
         return;
     }
     let shown = inner.height.saturating_sub(2) as usize;
-    let body = body.into_iter().skip(catch_up.scroll).take(page);
+    let body = body.into_iter().skip(catch_up.lines.scroll).take(page);
     for (n, (line, _)) in head.into_iter().chain(body).take(shown).enumerate() {
         crate::ui::draw_line(
             frame.buffer_mut(),
