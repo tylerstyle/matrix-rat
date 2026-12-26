@@ -1056,12 +1056,11 @@ impl App {
                         .unwrap_or_else(|| popup.preview_target.clone()),
                     _ => return,
                 };
-                if let Some(room_id) = self
+                let knocked = self
                     .rooms
                     .iter()
-                    .find(|r| r.id == room_id && r.kind == RoomKind::Knock)
-                    .map(|r| r.id.clone())
-                {
+                    .position(|r| r.id == room_id && r.kind == RoomKind::Knock);
+                if knocked.is_some() {
                     if !self.worker_live() {
                         let reason = self.offline_or_demo_reason();
                         if let Some(Modal::New(popup)) = &mut self.modal {
@@ -1070,7 +1069,7 @@ impl App {
                         return;
                     }
                     self.close_manage();
-                    self.send_matrix(MatrixCmd::Leave { room_id });
+                    self.ask_to_leave(knocked);
                     return;
                 }
             }
@@ -1163,20 +1162,24 @@ impl App {
         self.manage(ManageCmd::Info { room_id });
     }
 
-    /// "Decline" at the invitation that is open: asks as "Decline invitation" in its Room
-    /// info does, and there.
-    pub(super) fn ask_to_decline(&mut self) {
-        let invited = self
-            .room()
-            .is_some_and(|room| room.kind == RoomKind::Invite);
-        if !invited || self.modal.is_some() {
+    /// "Decline" at the invitation that is open, "Withdraw" at the request to join: asks as
+    /// the row for it in the room's Room info does, and there.
+    pub(super) fn ask_to_give_up(&mut self, kind: RoomKind) {
+        let there = self.room().is_some_and(|room| room.kind == kind);
+        if !there || self.modal.is_some() {
             return;
         }
         if !self.is_demo() && !self.worker_live() {
             self.show_toast("Not connected; try again once reconnected");
             return;
         }
-        self.open_info(self.open_index(), Some(InfoRow::Leave));
+        self.ask_to_leave(self.open_index());
+    }
+
+    /// Room info of the room at `index` with the question whether to leave it, for a button
+    /// or a command outside of that window.
+    pub(super) fn ask_to_leave(&mut self, index: Option<usize>) {
+        self.open_info(index, Some(InfoRow::Leave));
         if let Some(Modal::RoomInfo(info)) = &mut self.modal {
             info.ask_from_outside(Confirm::Leave);
         }
@@ -8937,13 +8940,17 @@ mod tests {
         app.on_event(key(KeyCode::Esc));
         sent(&mut commands);
 
-        // Clicking timeline Withdraw pill sends MatrixCmd::Leave.
+        // The timeline's Withdraw pill asks there too (`super::again` has what answers it).
         all_commands(&mut commands);
         app.perform(Action::WithdrawKnock);
+        assert!(screen(&mut app, &mut terminal).contains("Enter again to withdraw"));
         assert!(matches!(
             all_commands(&mut commands).as_slice(),
-            [MatrixCmd::Leave { room_id }] if room_id == "!club:other.org"
+            [MatrixCmd::Manage(ManageCmd::Info { room_id })] if room_id == "!club:other.org"
         ));
+        app.on_event(key(KeyCode::Esc));
+        app.on_event(key(KeyCode::Esc));
+        assert!(app.modal.is_none());
 
         // Accepting our knock server-side promotes the room and triggers timeline load.
         app.on_matrix(MatrixEvent::Rooms(vec![

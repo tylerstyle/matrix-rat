@@ -986,7 +986,7 @@ fn collect_actions(ctx: &PaletteContext, out: &mut Vec<Entry>) {
             out,
             Target::Action(Action::WithdrawKnock),
             Category::Action,
-            "Withdraw join request",
+            "Withdraw join request…",
             None,
             "Withdraw join request",
             &["cancel knock", "withdraw request", "leave room"],
@@ -2067,7 +2067,7 @@ fn action_meta<'a>(
             ],
         ),
         Action::WithdrawKnock => (
-            Cow::Borrowed(description),
+            Cow::Borrowed("Withdraw join request…"),
             &["cancel knock", "withdraw request", "leave room"],
         ),
         Action::Delete => (

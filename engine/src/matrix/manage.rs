@@ -2700,7 +2700,7 @@ async fn leave(client: &Client, room_id: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) async fn cleanup_left_room(client: &Client, room: &Room) {
+async fn cleanup_left_room(client: &Client, room: &Room) {
     // Forgetting does not remove the room's unsent text from the store. The UI asks
     // for that (with the threads it knows) when the room leaves its list; the room's
     // own draft goes here already, while there still is a room to ask.
@@ -4623,12 +4623,13 @@ pub(super) mod tests {
         use crate::matrix::spaces::fake;
 
         let forgets = |request: &fake::Request| request.path.ends_with("/forget");
-        for invited in [false, true] {
-            let rooms = if invited {
-                serde_json::json!({ "invite": { "!room:localhost": fake::invited(false) } })
-            } else {
-                serde_json::json!({ "join": { "!room:localhost": fake::joined(false, vec![]) } })
-            };
+        for (was, room, most) in [
+            ("join", fake::joined(false, vec![]), 31),
+            // An invitation is forgotten by the SDK as well.
+            ("invite", fake::invited(false), 91),
+            ("knock", fake::knocked(false), 31),
+        ] {
+            let rooms = serde_json::json!({ was: { "!room:localhost": room } });
             let server = fake::Server::answering(
                 rooms,
                 Box::new(move |request| forgets(request).then_some(fake::Reply::Never)),
@@ -4645,11 +4646,9 @@ pub(super) mod tests {
                 unanswered(&server, &mut manager, &mut received, command, forgets).await;
             assert!(
                 matches!(&event, ManageEvent::Left { result: Ok(()), .. }),
-                "invited: {invited}, {event:?}"
+                "{was}: {event:?}"
             );
-            // An invitation is forgotten by the SDK as well.
-            let most = if invited { 91 } else { 31 };
-            assert!(took < Duration::from_secs(most), "{took:?}");
+            assert!(took < Duration::from_secs(most), "{was}: {took:?}");
             assert!(left.gone(&room));
         }
     }

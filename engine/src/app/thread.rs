@@ -632,7 +632,6 @@ impl App {
                 | MatrixCmd::SetUnread { .. }
                 | MatrixCmd::MarkRoomsRead { .. }
                 | MatrixCmd::Join { .. }
-                | MatrixCmd::Leave { .. }
                 | MatrixCmd::Logout
                 | MatrixCmd::Previews(_)
                 | MatrixCmd::NudgeSync

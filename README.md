@@ -529,7 +529,8 @@ one where the same steps would have led to another entry in the list you saw. Th
 says that the list just changed.
 
 **An invitation to you** has **Accept** and **Decline**. Decline asks first, in the invitation's Room
-info: `Enter` or a tap there declines it, `Esc` keeps it.
+info: `Enter` or a tap there declines it, `Esc` keeps it. **A room you asked to join** has **Withdraw**,
+which asks the same way before it takes your request back.
 
 **Inviting someone** (`/invite`, "Invite someone…" in Room info, or the command palette) says
 what they will be able to read of the past. In an encrypted room whose history is open to new

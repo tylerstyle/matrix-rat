@@ -2503,26 +2503,6 @@ impl Timelines {
                 }
                 Err(err) => self.fail("Could not join", err),
             },
-            // Declining an invitation, or taking a knock back.
-            MatrixCmd::Leave { room_id } => match self.room(&room_id) {
-                Ok(room) => {
-                    let client = self.client.clone();
-                    let left = self.left.clone();
-                    self.spawn("Could not leave", async move {
-                        let was_knocked = room.state() == matrix_sdk::RoomState::Knocked;
-                        room.leave().await.sdk()?;
-                        // Remembered like any room left, so that a sync answer that was on
-                        // its way cannot bring it back as one the user is in. (A new
-                        // invitation still shows: that is news.)
-                        left.mark(room.room_id());
-                        if was_knocked {
-                            super::manage::cleanup_left_room(&client, &room).await;
-                        }
-                        Ok(())
-                    });
-                }
-                Err(err) => self.fail("Could not leave", err),
-            },
             MatrixCmd::FetchAvatar { url } => self.media.fetch_avatar(url),
             MatrixCmd::FetchEmotePicture { url } => self.media.fetch_emote(url),
             MatrixCmd::FetchAnimation {
@@ -8085,37 +8065,6 @@ pub(super) mod tests {
         // Nothing to hide, nothing shown: the command names no room.
         assert_eq!(format!("{:?}", MatrixCmd::CloseRoom), "CloseRoom");
         assert_eq!(MatrixCmd::CloseRoom.describe(), "CloseRoom");
-    }
-
-    #[tokio::test]
-    async fn a_declined_invitation_is_remembered_as_left() {
-        use crate::matrix::MatrixCmd;
-        use crate::matrix::left::{LeftRooms, testing::Server};
-        use matrix_sdk::ruma::room_id;
-
-        let room = room_id!("!declined:localhost");
-        let client = Server {
-            invited: vec![room.as_str()],
-            ..Server::default()
-        }
-        .client()
-        .await;
-        let left = LeftRooms::default();
-        let (mut timelines, _events) = timelines_of(client, &left);
-        timelines
-            .handle(MatrixCmd::Leave {
-                room_id: room.to_string(),
-            })
-            .await;
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while !left.is_left(room) {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("the declined invitation is remembered");
-        // (The SDK forgets it. Brought back looking joined by a late answer, it now stays
-        // hidden, while a new invitation shows: see the tests of `left`.)
     }
 
     #[tokio::test(flavor = "multi_thread")]

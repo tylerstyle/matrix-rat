@@ -447,9 +447,6 @@ pub enum MatrixCmd {
     Join {
         room_id: String,
     },
-    Leave {
-        room_id: String,
-    },
     /// End the session on the server and go back to the login form.
     Logout,
     /// Whether the room list shows latest messages; without, they are not worked out.
@@ -890,7 +887,6 @@ impl MatrixCmd {
                 vec![Some(format!("{} rooms", room_ids.len()))],
             ),
             Self::Join { room_id } => ("Join", vec![id(room_id)]),
-            Self::Leave { room_id } => ("Leave", vec![id(room_id)]),
             Self::Logout => ("Logout", vec![]),
             Self::Previews(wanted) => ("Previews", vec![Some(wanted.to_string())]),
             Self::NudgeSync => ("NudgeSync", vec![]),
@@ -5384,7 +5380,6 @@ fn refuse_command_during_restart(command: MatrixCmd, events: &crate::matrix::Mat
         | MatrixCmd::VotePoll { .. }
         | MatrixCmd::EndPoll { .. }
         | MatrixCmd::Join { .. }
-        | MatrixCmd::Leave { .. }
         | MatrixCmd::MarkRead { .. }
         | MatrixCmd::SetUnread { .. }
         | MatrixCmd::MarkRoomsRead { .. }

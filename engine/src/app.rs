@@ -6501,17 +6501,8 @@ impl App {
                     self.send_matrix(MatrixCmd::Join { room_id });
                 }
             }
-            Action::DeclineInvite => self.ask_to_decline(),
-            Action::WithdrawKnock => {
-                let knocked = self.room().filter(|room| room.kind == RoomKind::Knock);
-                if let Some(room_id) = knocked.map(|room| room.id.clone()) {
-                    if !self.is_demo() && !self.worker_live() {
-                        self.show_toast("Not connected; try again once reconnected");
-                        return;
-                    }
-                    self.send_matrix(MatrixCmd::Leave { room_id });
-                }
-            }
+            Action::DeclineInvite => self.ask_to_give_up(RoomKind::Invite),
+            Action::WithdrawKnock => self.ask_to_give_up(RoomKind::Knock),
             Action::OpenEmoji => {
                 if self.modal.is_none() {
                     self.set_focus(Pane::Composer);
