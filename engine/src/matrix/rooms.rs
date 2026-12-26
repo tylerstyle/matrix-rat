@@ -3505,6 +3505,7 @@ async fn mark_room_read(
                 if !is_joined(room, left) {
                     return Ok(());
                 }
+                read_here.read(room.room_id(), None, event_id.clone());
                 let r = room
                     .send_single_receipt(receipt, ReceiptThread::Unthreaded, event_id.clone())
                     .await;
@@ -10766,6 +10767,68 @@ pub(super) mod tests {
         });
         assert!(answered, "answered at once, with nothing loaded");
         drop(server);
+    }
+
+    /// The server leaves out what is hidden where a timeline pages back, so that has nothing.
+    /// Marked as read with others, the room is remembered as read up to there all the same.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_room_without_a_visible_message_is_remembered_as_read_here() {
+        use crate::matrix::spaces::fake;
+        use crate::matrix::{MatrixCmd, left::LeftRooms};
+
+        let room = "!quiet:localhost";
+        let hidden = serde_json::json!({
+            "type": "x.hidden",
+            "event_id": "$hidden",
+            "room_id": room,
+            "sender": "@bob:localhost",
+            "origin_server_ts": 1_000,
+            "content": {},
+        });
+        let page = |chunk| serde_json::json!({ "start": "s", "chunk": chunk }).to_string();
+        let pages = [
+            page(serde_json::json!([])),
+            page(serde_json::json!([hidden])),
+        ];
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let server = fake::Server::answering(
+            serde_json::json!({ "join": { room: fake::joined(false, vec![]) } }),
+            Box::new(move |request| {
+                request.path.ends_with("/messages").then(|| {
+                    let n = asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    fake::Reply::Json(pages[n.min(1)].clone())
+                })
+            }),
+        )
+        .await;
+        let client = fake_client_with_cache(&server.url).await;
+        let (mut timelines, _events, _watches) =
+            live_timelines_of(client.clone(), &LeftRooms::default());
+        timelines
+            .handle(MatrixCmd::MarkRoomsRead {
+                room_ids: vec![room.to_owned()],
+                public: false,
+            })
+            .await;
+        let sent = async {
+            while !server
+                .requests()
+                .iter()
+                .any(|r| r.path.contains("/receipt/"))
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), sent)
+            .await
+            .expect("no receipt");
+        let raw = matrix_sdk::ruma::serde::Raw::new(&hidden).unwrap();
+        let events = [
+            matrix_sdk::deserialized_responses::TimelineEvent::from_plaintext(raw.cast_unchecked()),
+        ];
+        let hidden = matrix_sdk::ruma::event_id!("$hidden");
+        let room = matrix_sdk::ruma::room_id!("!quiet:localhost");
+        assert!(timelines.read_here.covers(&events, room, None, hidden));
     }
 
     /// The newest reply of a thread that an ignored user wrote is not previewed under

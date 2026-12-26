@@ -9,14 +9,18 @@ use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
 use crate::matrix::left::testing::BOB;
+use crate::matrix::manage::{ManageCmd, ManageEvent};
 use crate::matrix::spaces::fake;
 use crate::matrix::verify::tests::{another_login, homeserver, new_account, worker_paths};
 use crate::matrix::{
-    MatrixCmd, MatrixEvent, MatrixEventRx, MatrixHandle, SecretStoreMode, WorkerOptions, spawn_with,
+    MatrixCmd, MatrixEvent, MatrixEventRx, MatrixHandle, RoomCategory, SecretStoreMode,
+    WorkerOptions, spawn_with,
 };
 
 const ROOM: &str = "!late:localhost";
 const EVE: &str = "@eve:localhost";
+/// What bob wrote long ago, as the server gives it when asked.
+const ROOT: &str = "$root";
 
 fn now_ms() -> u64 {
     let now = std::time::SystemTime::now()
@@ -25,9 +29,9 @@ fn now_ms() -> u64 {
     u64::try_from(now.as_millis()).unwrap()
 }
 
-/// Bob writes `hello` and mentions us.
-fn hello() -> Value {
-    json!({
+/// Bob writes `hello` and mentions us, in the thread at [`ROOT`] if `in_a_thread`.
+fn hello(in_a_thread: bool) -> Value {
+    let mut hello = json!({
         "type": "m.room.message",
         "event_id": "$hello",
         "sender": BOB,
@@ -37,7 +41,11 @@ fn hello() -> Value {
             "body": "hello",
             "m.mentions": { "user_ids": [fake::ME] },
         },
-    })
+    });
+    if in_a_thread {
+        hello["content"]["m.relates_to"] = json!({ "rel_type": "m.thread", "event_id": ROOT });
+    }
+    hello
 }
 
 fn is_in(who: &str) -> Value {
@@ -52,6 +60,13 @@ fn create() -> Value {
         "",
         json!({ "creator": BOB, "room_version": "10" }),
     )
+}
+
+/// Bob invites us.
+fn invitation() -> Value {
+    let mut us = fake::state("m.room.member", fake::ME, json!({ "membership": "invite" }));
+    us["sender"] = json!(BOB);
+    json!({ "initial": true, "bump_stamp": 1001, "invite_state": [create(), us] })
 }
 
 /// The members of `room`, as the server lists them.
@@ -80,6 +95,12 @@ struct Does {
     refuses_once: bool,
     /// The room's member list takes until the test lets go, too.
     holds_the_list: bool,
+    /// The room is in the first answer, without a message. Bob invites us to it anew when the
+    /// test says so ([`Stage::come`]), and it comes with his message, without a word of us, the
+    /// next time ([`Stage::again`]).
+    invites_again: bool,
+    /// Bob's message is in a thread.
+    in_a_thread: bool,
 }
 
 /// The worker at that server, and what it told of the room.
@@ -100,6 +121,11 @@ struct Stage {
     caught_up: bool,
     shown: bool,
     looked_up: bool,
+    invited: bool,
+    left: bool,
+    /// Who is ignored, and how often that kept something quiet.
+    ignored: Vec<String>,
+    suppressed: usize,
 }
 
 impl Stage {
@@ -119,7 +145,7 @@ impl Stage {
                         "joined_count": 3,
                         "invited_count": 0,
                         "required_state": state,
-                        "timeline": [hello()],
+                        "timeline": [hello(does.in_a_thread)],
                     })
                 };
                 let others = (0..does.others).map(|n| {
@@ -136,11 +162,23 @@ impl Stage {
                 match answer {
                     0 => {
                         let mut rooms: serde_json::Map<_, _> = others.collect();
-                        if does.at_the_start {
-                            rooms.insert(ROOM.to_owned(), late(1000));
+                        if does.at_the_start || does.invites_again {
+                            let mut room = late(1000);
+                            if does.invites_again {
+                                room["timeline"] = json!([]);
+                            }
+                            rooms.insert(ROOM.to_owned(), room);
                         }
                         Some(Value::Object(rooms))
                     }
+                    1 if does.invites_again => come
+                        .load(Ordering::SeqCst)
+                        .then(|| json!({ ROOM: invitation() })),
+                    2 if does.invites_again => again.load(Ordering::SeqCst).then(|| {
+                        let mut room = late(1002);
+                        room["required_state"] = json!([create(), is_in(BOB)]);
+                        json!({ ROOM: room })
+                    }),
                     1 if !does.at_the_start && come.load(Ordering::SeqCst) => {
                         Some(json!({ ROOM: late(1000) }))
                     }
@@ -149,7 +187,7 @@ impl Stage {
                         // (By bob: with something of our own, all before it would be read.)
                         let mut topic = fake::state("m.room.topic", "", json!({ "topic": "News" }));
                         topic["sender"] = json!(BOB);
-                        room["timeline"] = json!([hello(), topic]);
+                        room["timeline"] = json!([hello(does.in_a_thread), topic]);
                         Some(json!({ ROOM: room }))
                     }
                     _ => None,
@@ -162,6 +200,20 @@ impl Stage {
             move |request: &fake::Request| {
                 if request.path.contains("/receipt/") || request.path.ends_with("/read_markers") {
                     return Some(fake::Reply::Json("{}".to_owned()));
+                }
+                if request.path.contains("/relations/") {
+                    return Some(fake::Reply::Json(json!({ "chunk": [] }).to_string()));
+                }
+                if request.path.contains("/event/") {
+                    let mut root = hello(false);
+                    root["event_id"] = json!(ROOT);
+                    root["room_id"] = json!(ROOM);
+                    root["origin_server_ts"] = json!(1_000);
+                    root["content"]["body"] = json!("long ago");
+                    return Some(fake::Reply::Json(root.to_string()));
+                }
+                if request.method == "POST" && request.path.contains("/join") {
+                    return Some(fake::Reply::Json(json!({ "room_id": ROOM }).to_string()));
                 }
                 if !request.path.ends_with("/members") {
                     let mut reply = sync(request);
@@ -219,6 +271,10 @@ impl Stage {
             caught_up: false,
             shown: false,
             looked_up: false,
+            invited: false,
+            left: false,
+            ignored: Vec::new(),
+            suppressed: 0,
         };
         stage
             .until("the first answer", |stage| stage.caught_up)
@@ -239,10 +295,16 @@ impl Stage {
             MatrixEvent::CaughtUp => self.caught_up = true,
             MatrixEvent::Notice(notice) => self.told.push(notice.body),
             MatrixEvent::LateNotice(notice) => self.told.push(format!("{}, late", notice.body)),
-            MatrixEvent::Timeline { .. } => self.shown = true,
+            MatrixEvent::Timeline { messages, .. } => {
+                self.shown |= messages.iter().any(|message| message.body == "hello");
+            }
+            MatrixEvent::IgnoredUsers(ignored) => self.ignored = ignored,
+            MatrixEvent::SuppressedNotice { .. } => self.suppressed += 1,
             MatrixEvent::UserProfile { .. } => self.looked_up = true,
+            MatrixEvent::Manage(ManageEvent::Left { result, .. }) => self.left = result.is_ok(),
             MatrixEvent::Rooms(rooms) => {
                 if let Some(room) = rooms.into_iter().find(|room| room.id == ROOM) {
+                    self.invited = room.category == RoomCategory::Invite;
                     let now = (room.notifications, room.mentions);
                     if self.counts.last() != Some(&now) {
                         self.counts.push(now);
@@ -383,37 +445,75 @@ async fn a_message_is_told_and_counted_when_only_a_later_fetch_has_the_members()
     stage.end().await;
 }
 
-/// The user opens the room and reads it before its members are there. The server has the
-/// receipt, but its next answer is still to come.
+/// The user reads the message before the room's members are there. The server has the receipt,
+/// but its next answer is still to come.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_message_read_here_meanwhile_is_not_told_late() {
-    let does = Does {
-        holds_the_list: true,
-        ..Does::default()
-    };
-    let mut stage = Stage::new("read", does, Duration::ZERO).await;
-    stage.room_comes(0).await;
-    stage.open();
-    stage.until("the messages", |stage| stage.shown).await;
-    stage.worker.send(MatrixCmd::MarkRead {
-        room_id: ROOM.to_owned(),
-        public: false,
-    });
-    stage
-        .until("the receipt", |stage| {
-            let requests = stage.server.requests();
-            requests.iter().any(|r| r.path.contains("/receipt/"))
-        })
-        .await;
-    assert_eq!(stage.told, [""; 0]);
-    stage.lists.add_permits(1000);
-    // (It is counted until the receipt is back, as in every room.)
-    stage
-        .until("the count", |stage| stage.counts.last() == Some(&(1, 1)))
-        .await;
-    stage.a_while(700).await;
-    assert_eq!(stage.told, [""; 0]);
-    stage.end().await;
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Read {
+        InTheRoom,
+        InItsThread,
+        /// With all rooms at once, unseen.
+        WithTheOthers,
+    }
+    for read in [Read::InTheRoom, Read::InItsThread, Read::WithTheOthers] {
+        read_meanwhile(read).await;
+    }
+
+    async fn read_meanwhile(read: Read) {
+        let does = Does {
+            holds_the_list: true,
+            in_a_thread: read == Read::InItsThread,
+            ..Does::default()
+        };
+        let mut stage = Stage::new(&format!("{read:?}"), does, Duration::ZERO).await;
+        stage.room_comes(0).await;
+        let mark = MatrixCmd::MarkRead {
+            room_id: ROOM.to_owned(),
+            public: false,
+        };
+        match read {
+            Read::InTheRoom => {
+                stage.open();
+                stage.until("the message", |stage| stage.shown).await;
+                stage.worker.send(mark);
+            }
+            Read::InItsThread => {
+                stage.worker.send(MatrixCmd::OpenThread {
+                    room_id: ROOM.to_owned(),
+                    root: ROOT.to_owned(),
+                    generation: 1,
+                });
+                stage.until("the message", |stage| stage.shown).await;
+                stage.worker.send(MatrixCmd::InThread {
+                    root: ROOT.to_owned(),
+                    command: Box::new(mark),
+                });
+            }
+            Read::WithTheOthers => stage.worker.send(MatrixCmd::MarkRoomsRead {
+                room_ids: vec![ROOM.to_owned()],
+                public: false,
+            }),
+        }
+        stage
+            .until("the receipt", |stage| {
+                let requests = stage.server.requests();
+                requests.iter().any(|r| r.path.contains("/receipt/"))
+            })
+            .await;
+        assert_eq!(stage.told, [""; 0]);
+        stage.lists.add_permits(1000);
+        if read != Read::InItsThread {
+            // (It is counted until the receipt is back, as in every room. A thread is counted by
+            // itself.)
+            stage
+                .until("the count", |stage| stage.counts.last() == Some(&(1, 1)))
+                .await;
+        }
+        stage.a_while(1000).await;
+        assert_eq!(stage.told, [""; 0], "{read:?}");
+        stage.end().await;
+    }
 }
 
 /// The server sends the message once more, with something newer, now that the SDK knows we are
@@ -438,6 +538,50 @@ async fn a_message_the_sdk_counts_after_all_is_counted_and_told_once() {
     assert_eq!(counted.last(), Some(&1));
     assert_eq!(stage.told, ["hello, late"]);
     stage.end().await;
+}
+
+/// The worker had seen to the room. Then we were out of it, by our own doing or not, and join it
+/// again on bob's invitation. With that the SDK has forgotten who is in the room.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_is_told_and_counted_in_a_room_we_left_and_joined_again() {
+    for (at_the_start, leaves) in [(true, false), (false, false), (true, true), (false, true)] {
+        let name = format!("back-{at_the_start}-{leaves}");
+        let does = Does {
+            at_the_start,
+            invites_again: true,
+            ..Does::default()
+        };
+        let mut stage = Stage::new(&name, does, Duration::ZERO).await;
+        // Who is in the room is asked for if the server did not say that we are. (And if the
+        // worker looks before the SDK has stored that.)
+        stage.a_while(700).await;
+        let before = stage.asked_for(ROOM);
+        assert!(at_the_start || before == 1, "{name}: {before}");
+        if leaves {
+            stage.worker.send(MatrixCmd::Manage(ManageCmd::Leave {
+                room_id: ROOM.to_owned(),
+            }));
+            stage.until("us to leave", |stage| stage.left).await;
+        }
+        stage.come.store(true, Ordering::SeqCst);
+        stage.until("the invitation", |stage| stage.invited).await;
+        stage.worker.send(MatrixCmd::Join {
+            room_id: ROOM.to_owned(),
+        });
+        stage.until("us to join", |stage| !stage.invited).await;
+        stage.a_while(300).await;
+        stage.told.clear();
+        stage.again.store(true, Ordering::SeqCst);
+        stage.told_once().await;
+        // (At once, if the members were there before it.)
+        assert!(
+            stage.told[0].starts_with("hello"),
+            "{name}: {:?}",
+            stage.told
+        );
+        assert_eq!(stage.asked_for(ROOM), before + 1, "{name}");
+        stage.end().await;
+    }
 }
 
 /// The worker takes a while from the start of the sync until it listens, and the first answer
@@ -467,8 +611,13 @@ async fn who_is_ignored_is_not_told_of_when_the_first_answer_says_so() {
     for round in 0..10 {
         let name = format!("ignored-{round}");
         let mut stage = Stage::new(&name, does, Duration::ZERO).await;
-        stage.a_while(700).await;
+        stage
+            .until("the notice kept quiet", |stage| stage.suppressed > 0)
+            .await;
+        assert_eq!(stage.ignored, [BOB], "round {round}");
+        stage.a_while(500).await;
         assert_eq!(stage.told, [""; 0], "round {round}");
+        assert_eq!(stage.suppressed, 1, "round {round}");
         stage.end().await;
     }
 }
@@ -551,4 +700,107 @@ async fn what_is_written_right_after_we_joined_is_told_and_counted_once_on_a_ser
         while events.recv().await.is_some() {}
         let _ = std::fs::remove_dir_all(&root);
     }
+}
+
+/// At a real server: ann is out of a room, by her own doing or by bob's, and he invites her
+/// again. She joins it in the same session, and he writes at once.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a local homeserver"]
+async fn what_is_written_after_we_joined_again_is_told_and_counted_once_on_a_server() {
+    use matrix_sdk::ruma::api::client::room::create_room::v3::Request as CreateRoom;
+    use matrix_sdk::ruma::events::Mentions;
+    use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
+
+    let (ann, password) = new_account("backann").await;
+    let (bob, bobs) = new_account("backbob").await;
+    let elsewhere = another_login(&ann, &password).await;
+    let bob = another_login(&bob, &bobs).await;
+    let me = elsewhere.user_id().unwrap().to_owned();
+    let root = std::env::temp_dir().join(format!("mr-late-back-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (worker, mut events) = spawn_with(
+        worker_paths(&root, "late"),
+        WorkerOptions::app(SecretStoreMode::File, false),
+    );
+    worker.send(MatrixCmd::LoginPassword {
+        homeserver: homeserver(),
+        username: ann.clone(),
+        password: password.clone().into(),
+    });
+    for leaves in [true, false] {
+        let mut create = CreateRoom::new();
+        create.name = Some(format!("Back {leaves}"));
+        create.invite = vec![me.clone()];
+        let room = bob.create_room(create).await.expect("a room");
+        let id = room.room_id().to_string();
+        // How the room list has the room: not at all, as an invitation, or as joined.
+        let listed = async |events: &mut MatrixEventRx, wanted: Option<bool>| {
+            let look = async {
+                loop {
+                    let event = events.recv().await.expect("the worker stopped");
+                    let MatrixEvent::Rooms(rooms) = event else {
+                        continue;
+                    };
+                    let room = rooms.iter().find(|room| room.id == id);
+                    if room.map(|room| room.category == RoomCategory::Invite) == wanted {
+                        break;
+                    }
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(40), look)
+                .await
+                .unwrap_or_else(|_| panic!("never listed so: {wanted:?}, leaves: {leaves}"));
+        };
+        let join = || {
+            worker.send(MatrixCmd::Join {
+                room_id: room.room_id().to_string(),
+            });
+        };
+        listed(&mut events, Some(true)).await;
+        join();
+        listed(&mut events, Some(false)).await;
+        // The worker sees to who is in the room.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        if leaves {
+            worker.send(MatrixCmd::Manage(ManageCmd::Leave {
+                room_id: room.room_id().to_string(),
+            }));
+        } else {
+            room.kick_user(&me, None).await.expect("ann is out");
+        }
+        listed(&mut events, None).await;
+        room.invite_user_by_id(&me).await.expect("ann is invited");
+        listed(&mut events, Some(true)).await;
+        join();
+        listed(&mut events, Some(false)).await;
+        let mut content = RoomMessageEventContent::text_plain("hello");
+        content.mentions = Some(Mentions::with_user_ids([me.clone()]));
+        room.send(content).await.expect("bob writes");
+        let (mut told, mut counts) = (Vec::new(), vec![(0, 0)]);
+        let mut end = tokio::time::Instant::now() + Duration::from_secs(20);
+        let mut done = false;
+        while let Ok(event) = tokio::time::timeout_at(end, events.recv()).await {
+            match event.expect("the worker stopped") {
+                MatrixEvent::Notice(notice) if notice.body == "hello" => told.push("at once"),
+                MatrixEvent::LateNotice(notice) if notice.body == "hello" => told.push("late"),
+                MatrixEvent::Rooms(rooms) => {
+                    let room = rooms.iter().find(|summary| summary.id == *room.room_id());
+                    counts.extend(room.map(|room| (room.notifications, room.mentions)));
+                    counts.dedup();
+                }
+                _ => {}
+            }
+            // Then a moment longer: that was all.
+            if !done && !told.is_empty() && counts.last() == Some(&(1, 1)) {
+                done = true;
+                end = tokio::time::Instant::now() + Duration::from_secs(2);
+            }
+        }
+        println!("leaves {leaves}: told {told:?}, counted {counts:?}");
+        assert_eq!(told.len(), 1, "leaves {leaves}: {counts:?}");
+        assert_eq!(counts, [(0, 0), (1, 1)], "leaves {leaves}");
+    }
+    worker.send(MatrixCmd::Shutdown);
+    while events.recv().await.is_some() {}
+    let _ = std::fs::remove_dir_all(&root);
 }
