@@ -20,9 +20,7 @@ use matrix_sdk::encryption::verification::{
     SasState, SasVerification, Verification, VerificationRequest, VerificationRequestState,
 };
 use matrix_sdk::event_handler::{EventHandlerHandle, RawEvent};
-use matrix_sdk::ruma::api::client::state::get_state_event_for_key;
 use matrix_sdk::ruma::api::client::to_device::send_event_to_device::v3::Request as SendToDevice;
-use matrix_sdk::ruma::api::error::ErrorKind;
 use matrix_sdk::ruma::encryption::CrossSigningKey;
 use matrix_sdk::ruma::events::key::verification::VerificationMethod;
 use matrix_sdk::ruma::events::key::verification::cancel::CancelCode;
@@ -30,12 +28,12 @@ use matrix_sdk::ruma::events::key::verification::request::ToDeviceKeyVerificatio
 use matrix_sdk::ruma::events::room::encrypted::{
     EncryptedEventScheme, OriginalSyncRoomEncryptedEvent, RoomEncryptedEventContent,
 };
-use matrix_sdk::ruma::events::room::member::{MembershipState, RoomMemberEventContent};
+use matrix_sdk::ruma::events::room::member::MembershipState;
 use matrix_sdk::ruma::events::room::message::{MessageType, OriginalSyncRoomMessageEvent};
 use matrix_sdk::ruma::events::secret::send::ToDeviceSecretSendEvent;
 use matrix_sdk::ruma::events::{
     AnyMessageLikeEvent, AnySyncMessageLikeEvent, AnyToDeviceEventContent, MessageLikeEvent,
-    MessageLikeEventType, StateEventType, ToDeviceEventType,
+    MessageLikeEventType, ToDeviceEventType,
 };
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::to_device::DeviceIdOrAllDevices;
@@ -49,8 +47,10 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use super::crypto_handle::CryptoHandle;
+use super::on_server::{self, NoState};
 use super::recovery::{NotPublished, publish};
 use super::{MatrixEvent, RecoveryStatus, Secret, recovery_status};
+use crate::logsafe::Why;
 use crate::rt::{self, JoinHandle, JoinSet};
 use crate::text::sanitize_line;
 use crate::time::Instant;
@@ -1928,38 +1928,33 @@ impl Flow {
         while began.elapsed() < JOIN_WITHIN {
             // What is known of up to here is not news after the question.
             while news.try_recv().is_ok() {}
-            let asked = rt::timeout(super::requests::STEP, membership(chat, user_id));
-            match unless_cancelled(answers, asked).await? {
+            match unless_cancelled(answers, membership(chat, user_id)).await? {
                 // (The SDK has to know the chat as the one with them, which the sync tells
                 // it: it would make a second one.)
-                Ok(Ok(Some(MembershipState::Join))) => {
+                Ok(Some(MembershipState::Join)) => {
                     if client.get_dm_room(user_id).is_some() {
                         return Ok(waited);
                     }
                 }
-                Ok(Ok(Some(MembershipState::Invite))) => invited = true,
-                Ok(Ok(Some(_))) if invited => {
+                Ok(Some(MembershipState::Invite)) => invited = true,
+                Ok(Some(_)) if invited => {
                     return Err(format!(
                         "{} did not accept the invitation to your chat",
                         self.peer
                     ));
                 }
                 // The server does not show the invitation yet: a second one would be refused.
-                Ok(Ok(None)) if invited => {}
+                Ok(None) if invited => {}
                 // They left the chat, or it is an old one they never were in.
-                Ok(Ok(_)) => {
+                Ok(_) => {
                     unless_cancelled(answers, super::invite::invite_alone(chat, user_id))
                         .await?
                         .map_err(|err| could_not("invite them to your chat", &err))?;
                     invited = true;
                 }
                 // It may answer the next time.
-                Ok(Err(err)) => tracing::debug!(
-                    why = %crate::logsafe::kind(&err),
-                    "could not tell whether someone to verify is in the chat"
-                ),
-                Err(_) => tracing::debug!(
-                    why = %crate::logsafe::TIMED_OUT,
+                Err(why) => tracing::debug!(
+                    %why,
                     "could not tell whether someone to verify is in the chat"
                 ),
             }
@@ -2774,24 +2769,15 @@ async fn identity_of(client: &Client, user_id: &UserId) -> Result<UserIdentity, 
 
 /// How `user_id` stands to `room`, as the server has it now; `None` if they never had to do
 /// with it.
-async fn membership(
-    room: &Room,
-    user_id: &UserId,
-) -> Result<Option<MembershipState>, matrix_sdk::Error> {
-    let request = get_state_event_for_key::v3::Request::new(
-        room.room_id().to_owned(),
-        StateEventType::RoomMember,
-        user_id.to_string(),
-    );
-    let response = match room.client().send(request).await {
-        Ok(response) => response,
-        Err(err) if err.client_api_error_kind() == Some(&ErrorKind::NotFound) => return Ok(None),
-        Err(err) => return Err(err.into()),
-    };
-    let content = response
-        .into_content()
-        .deserialize_as_unchecked::<RoomMemberEventContent>()?;
-    Ok(Some(content.membership))
+async fn membership(room: &Room, user_id: &UserId) -> Result<Option<MembershipState>, Why> {
+    match on_server::member(room, user_id, super::requests::STEP).await {
+        Ok(content) => match content.deserialize() {
+            Ok(content) => Ok(Some(content.membership)),
+            Err(err) => Err(crate::logsafe::kind(&err)),
+        },
+        Err(NoState::NotThere(_)) => Ok(None),
+        Err(no) => Err(no.why()),
+    }
 }
 
 /// Has the SDK fetch who is in `room` until it knows `user_id` to be.
@@ -5784,6 +5770,41 @@ pub(super) mod tests {
                 .sync_once(matrix_sdk::config::SyncSettings::default())
                 .await
                 .unwrap();
+        }
+    }
+
+    /// Where the server's answer tells nothing, they are asked for again, and not invited.
+    #[tokio::test]
+    async fn someone_who_never_was_in_the_chat_is_told_from_one_the_server_says_nothing_of() {
+        use crate::matrix::invite::tests as inviting;
+        use crate::matrix::spaces::fake::Reply;
+        use serde_json::{Value, json};
+
+        let refused = |status: u16, code: &str| {
+            Reply::Status(status, json!({ "errcode": code, "error": "" }).to_string())
+        };
+        let says = |content: Value| Reply::Json(content.to_string());
+        for (answer, expected) in [
+            (says(json!({ "membership": "join" })), Ok(Some("join"))),
+            (says(json!({ "membership": "leave" })), Ok(Some("leave"))),
+            (refused(404, "M_NOT_FOUND"), Ok(None)),
+            (refused(404, "M_UNRECOGNIZED"), Err(())),
+            (refused(403, "M_FORBIDDEN"), Err(())),
+            (
+                says(json!({ "membership": "join", "displayname": 7 })),
+                Err(()),
+            ),
+            (says(json!({})), Err(())),
+        ] {
+            let (_server, _client, room) = inviting::alice_in(Vec::new(), None, move |request| {
+                let path = format!("/state/m.room.member/{}", inviting::BOB);
+                request.path.ends_with(&path).then(|| answer.clone())
+            })
+            .await;
+            let bob = <&UserId>::try_from(inviting::BOB).unwrap();
+            let said = membership(&room, bob).await.map_err(|_| ());
+            let expected = expected.map(|known| known.map(MembershipState::from));
+            assert_eq!(said, expected);
         }
     }
 

@@ -1777,8 +1777,8 @@ impl Manager {
                 add,
                 remove,
             } => {
-                self.spawn_setting(room_id, Change::JoinRule, move |client, room| async move {
-                    super::access::set_join_rule(&client, &room, rule, &add, &remove).await
+                self.spawn_setting(room_id, Change::JoinRule, move |_, room| async move {
+                    super::access::set_join_rule(&room, rule, &add, &remove).await
                 });
             }
             ManageCmd::SetGuestAccess { room_id, access } => {

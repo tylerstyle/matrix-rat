@@ -447,6 +447,24 @@ fn the_question_whether_to_decline_goes_with_esc_and_with_another_room() {
     }
 }
 
+/// The first moment is that of the button's question alone: one asked after it in the window
+/// itself is answered at once.
+#[test]
+fn a_question_asked_in_the_window_after_esc_is_answered_at_once() {
+    let _clock = GivenClock::start();
+    let (mut screen, at) = invited((80, 24));
+    screen.tap(at.unwrap());
+    screen.key(KeyCode::Esc);
+    assert_eq!(ui::question_words(&screen.app), None);
+    screen.key(KeyCode::Enter);
+    assert!(ui::question_words(&screen.app).is_some());
+    let sent = screen.sent();
+    assert!(!answers(&sent), "{sent:?}");
+    screen.key(KeyCode::Enter);
+    let sent = screen.sent();
+    assert!(answers(&sent), "{sent:?}\n{}", screen.text());
+}
+
 /// From the palette, with the Enter that chose it held a moment too long, and by a key of the
 /// user's own. Without a connection there is nothing to ask.
 #[test]

@@ -8,12 +8,7 @@ use std::time::Duration;
 use futures::StreamExt;
 use matrix_sdk::deserialized_responses::TimelineEvent;
 use matrix_sdk::ruma::api::client::profile::{AvatarUrl, DisplayName, get_profile};
-use matrix_sdk::ruma::api::client::state::get_state_event_for_key;
-use matrix_sdk::ruma::api::error::ErrorKind;
-use matrix_sdk::ruma::events::StateEventType;
-use matrix_sdk::ruma::events::room::member::{
-    MembershipState, RoomMemberEventContent, SyncRoomMemberEvent,
-};
+use matrix_sdk::ruma::events::room::member::{MembershipState, SyncRoomMemberEvent};
 use matrix_sdk::ruma::events::room::power_levels::UserPowerLevel;
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{OwnedMxcUri, OwnedUserId, UserId};
@@ -28,7 +23,8 @@ use super::manage::{
     MemberRole, MemberStatus, RoomMember, build_member, failed, numeric_level, role as member_role,
     room as resolve_room,
 };
-use super::safety;
+use super::on_server::{self, NoState};
+use super::{requests, safety};
 use crate::files::Source;
 use crate::identity::IdentityKey;
 use crate::picture_metadata::{self, Metadata};
@@ -1266,27 +1262,13 @@ fn member_from_local(member: &matrix_sdk::room::RoomMember, from_fallback: bool)
     }
 }
 
-async fn fetch_single_member_state(
-    client: &Client,
-    room: &Room,
-    target: &UserId,
-) -> SingleMemberFetch {
-    let req = get_state_event_for_key::v3::Request::new(
-        room.room_id().to_owned(),
-        StateEventType::RoomMember,
-        target.to_string(),
-    );
-    let resp = match rt::timeout(KEYS_TIMEOUT, client.send(req)).await {
-        Ok(Ok(resp)) => resp,
-        Ok(Err(err)) if matches!(err.client_api_error_kind(), Some(ErrorKind::NotFound)) => {
-            return SingleMemberFetch::NotFound;
-        }
-        Ok(Err(_)) | Err(_) => return SingleMemberFetch::Failed,
+async fn fetch_single_member_state(room: &Room, target: &UserId) -> SingleMemberFetch {
+    let content = match on_server::member(room, target, KEYS_TIMEOUT).await {
+        Ok(content) => content.deserialize(),
+        Err(NoState::NotThere(_)) => return SingleMemberFetch::NotFound,
+        Err(NoState::Failed(_) | NoState::Late) => return SingleMemberFetch::Failed,
     };
-    let Ok(content) = resp
-        .into_content()
-        .deserialize_as_unchecked::<RoomMemberEventContent>()
-    else {
+    let Ok(content) = content else {
         return SingleMemberFetch::Failed;
     };
     let raw_display_name = clean_name(content.displayname.as_deref());
@@ -1303,11 +1285,7 @@ async fn fetch_single_member_state(
     })
 }
 
-async fn resolve_context_member(
-    client: &Client,
-    room: &Room,
-    target: &UserId,
-) -> (Option<ResolvedMember>, bool) {
+async fn resolve_context_member(room: &Room, target: &UserId) -> (Option<ResolvedMember>, bool) {
     if let Ok(Some(member)) = room.get_member_no_sync(target).await {
         return (Some(member_from_local(&member, false)), false);
     }
@@ -1329,7 +1307,7 @@ async fn resolve_context_member(
     // early `OwnMembers::ensure` sync), the room has an unknown member count (`0` joined), or
     // the room exceeds `SHARED_ROOM_MAX_MEMBERS`: fetch only `m.room.member/{target}` rather than
     // trusting stale cache state or downloading all members.
-    match fetch_single_member_state(client, room, target).await {
+    match fetch_single_member_state(room, target).await {
         SingleMemberFetch::Found(member) => (Some(member), false),
         SingleMemberFetch::NotFound => (None, false),
         SingleMemberFetch::Failed => (None, true),
@@ -1421,7 +1399,7 @@ async fn context_room_info(
         };
     }
     let can_remember = state == RoomState::Joined && !room.is_space();
-    let (resolved, failed) = resolve_context_member(client, &room, target).await;
+    let (resolved, failed) = resolve_context_member(&room, target).await;
     let Some(resolved) = resolved else {
         return ContextRoomInfo {
             room_name: Some(rname),
@@ -1505,12 +1483,7 @@ async fn context_room_info(
     }
 }
 
-async fn fallback_check_room(
-    client: &Client,
-    room: &Room,
-    target: &UserId,
-    mode: FallbackMode,
-) -> FallbackCheck {
+async fn fallback_check_room(room: &Room, target: &UserId, mode: FallbackMode) -> FallbackCheck {
     let matched = match mode {
         FallbackMode::SyncMembers => {
             match rt::timeout(KEYS_TIMEOUT, room.get_member(target)).await {
@@ -1529,20 +1502,18 @@ async fn fallback_check_room(
                 Ok(Err(_)) | Err(_) => return FallbackCheck::Failed,
             }
         }
-        FallbackMode::SingleStateEvent => {
-            match fetch_single_member_state(client, room, target).await {
-                SingleMemberFetch::Found(m)
-                    if matches!(
-                        m.membership,
-                        MembershipState::Join | MembershipState::Invite
-                    ) =>
-                {
-                    Some((m.raw_display_name, m.avatar_url))
-                }
-                SingleMemberFetch::Found(_) | SingleMemberFetch::NotFound => None,
-                SingleMemberFetch::Failed => return FallbackCheck::Failed,
+        FallbackMode::SingleStateEvent => match fetch_single_member_state(room, target).await {
+            SingleMemberFetch::Found(m)
+                if matches!(
+                    m.membership,
+                    MembershipState::Join | MembershipState::Invite
+                ) =>
+            {
+                Some((m.raw_display_name, m.avatar_url))
             }
-        }
+            SingleMemberFetch::Found(_) | SingleMemberFetch::NotFound => None,
+            SingleMemberFetch::Failed => return FallbackCheck::Failed,
+        },
     };
     match matched {
         Some((display_name, avatar)) => FallbackCheck::Matched {
@@ -1684,9 +1655,8 @@ async fn collect_shared_rooms(
         let mut outcomes: HashMap<String, MembershipCheck> = HashMap::new();
         let mut stream = futures::stream::iter(chosen.into_iter().filter_map(|cand| {
             let room = candidate_rooms.get(&cand.room_id)?.clone();
-            let client = client.clone();
             Some(async move {
-                let outcome = fallback_check_room(&client, &room, target, cand.mode).await;
+                let outcome = fallback_check_room(&room, target, cand.mode).await;
                 (cand.room_id, outcome)
             })
         }))
@@ -1964,6 +1934,7 @@ pub(super) async fn set_room_display_name(
     room_id: &str,
     name: Option<String>,
 ) -> Result<Option<String>, String> {
+    const WHAT: &str = "update your name in this room";
     let room = resolve_room(client, room_id)?;
     let target_name = match clean_name(name.as_deref()) {
         Some(custom) => Some(custom),
@@ -1981,19 +1952,12 @@ pub(super) async fn set_room_display_name(
     // `set_own_member_display_name` then fails with "Local cache doesn't contain all necessary
     // data"), or may be behind (an avatar changed on another device would be put back).
     let own = room.own_user_id().to_owned();
-    let request = get_state_event_for_key::v3::Request::new(
-        room.room_id().to_owned(),
-        StateEventType::RoomMember,
-        own.to_string(),
-    );
-    let response = client
-        .send(request)
+    let content = on_server::member(&room, &own, requests::STEP)
         .await
-        .map_err(|err| failed("update your name in this room", &err.into()))?;
-    let mut content = response
-        .into_content()
-        .deserialize_as_unchecked::<RoomMemberEventContent>()
-        .map_err(|err| failed("update your name in this room", &err.into()))?;
+        .map_err(|no| no.told(WHAT))?;
+    let mut content = content
+        .deserialize()
+        .map_err(|err| failed(WHAT, &err.into()))?;
     // Sent back, it would also change our membership: only while we are in the room.
     if content.membership != MembershipState::Join {
         return Err("Could not update your name in this room: you are not in it.".to_owned());
@@ -2007,7 +1971,7 @@ pub(super) async fn set_room_display_name(
     room.send_state_event_for_key(&own, content)
         .await
         .map(|_| target_name)
-        .map_err(|err| failed("update your name in this room", &err))
+        .map_err(|err| failed(WHAT, &err))
 }
 
 /// Reads the room's current synced own display name so timeline items never stay stale.
@@ -2073,7 +2037,10 @@ fn profile_error(err: &matrix_sdk::Error) -> String {
 mod tests {
     use super::*;
     use crate::matrix::left::testing::{BOB, BOB_PICTURE, ME, Server};
+    use crate::matrix::spaces::fake::{self, Reply};
+    use matrix_sdk::ruma::events::room::member::RoomMemberEventContent;
     use matrix_sdk::ruma::room_id;
+    use serde_json::json;
 
     #[tokio::test]
     async fn a_room_left_here_is_not_a_room_shared_with_anyone() {
@@ -2123,6 +2090,149 @@ mod tests {
         assert!(own.room_names.is_empty());
         let context = context_room_info(&client, &left, room.as_str(), bob, me, &names).await;
         assert!(context.shared_room.is_none() && context.member.is_none());
+    }
+
+    const ROOM: &str = "!room:localhost";
+
+    fn error(status: u16, code: &str, text: &str) -> Reply {
+        let body = json!({ "errcode": code, "error": text });
+        Reply::Status(status, body.to_string())
+    }
+
+    /// Whether `request` asks for somebody's membership in [`ROOM`].
+    fn asks_for_a_member(request: &fake::Request) -> bool {
+        request.method == "GET"
+            && request
+                .path
+                .contains(&format!("/rooms/{ROOM}/state/m.room.member/"))
+    }
+
+    /// A server with [`ROOM`], which says `answer` to every question for a member of it.
+    async fn saying_of_members(answer: Reply) -> fake::Server {
+        fake::Server::answering(
+            json!({ "join": { ROOM: fake::joined(false, Vec::new()) } }),
+            Box::new(move |request| asks_for_a_member(request).then(|| answer.clone())),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_person_who_never_was_in_a_room_is_told_from_one_the_server_says_nothing_of() {
+        let bob = <&UserId>::try_from(BOB).unwrap();
+        for (answer, expected) in [
+            (
+                Reply::Json(r#"{"membership":"join","displayname":"Bobby"}"#.into()),
+                "Bobby",
+            ),
+            (Reply::Json(r#"{"membership":"leave"}"#.into()), "bob"),
+            (error(404, "M_NOT_FOUND", "Event not found."), "not there"),
+            (error(404, "M_UNRECOGNIZED", "What?"), "not known"),
+            (error(403, "M_FORBIDDEN", "Not yours."), "not known"),
+            (Reply::Status(404, "gone fishing".into()), "not known"),
+            (Reply::Json("{}".into()), "not known"),
+            (
+                Reply::Json(r#"{"membership":"join","displayname":7}"#.into()),
+                "not known",
+            ),
+        ] {
+            let server = saying_of_members(answer).await;
+            let client = fake::client(&server).await;
+            let room = resolve_room(&client, ROOM).unwrap();
+            let said = match fetch_single_member_state(&room, bob).await {
+                SingleMemberFetch::Found(member) => member.display_name,
+                SingleMemberFetch::NotFound => "not there".to_owned(),
+                SingleMemberFetch::Failed => "not known".to_owned(),
+            };
+            assert_eq!(said, expected);
+            let asked = server.requests();
+            let asked = asked.iter().filter(|r| asks_for_a_member(r)).count();
+            assert_eq!(asked, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_name_in_a_room_changes_nothing_else_of_our_membership() {
+        let server = saying_of_members(Reply::Json(
+            json!({
+                "membership": "join",
+                "displayname": "Alice",
+                "avatar_url": "mxc://localhost/picture",
+                "reason": "for the cheese",
+                "join_authorised_via_users_server": BOB,
+            })
+            .to_string(),
+        ))
+        .await;
+        let client = fake::client(&server).await;
+        let applied = set_room_display_name(&client, ROOM, Some("Al".into())).await;
+        assert_eq!(applied, Ok(Some("Al".to_owned())));
+        assert_eq!(
+            server.sent_state(ROOM),
+            [(
+                "m.room.member".to_owned(),
+                fake::ME.to_owned(),
+                json!({
+                    "membership": "join",
+                    "displayname": "Al",
+                    "avatar_url": "mxc://localhost/picture",
+                })
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_name_in_a_room_is_not_sent_without_our_membership_from_the_server() {
+        const COULD_NOT: &str = "Could not update your name in this room: ";
+        for (answer, why) in [
+            (
+                error(404, "M_NOT_FOUND", "Event not found."),
+                "not found (Event not found.)",
+            ),
+            (
+                error(403, "M_FORBIDDEN", "Not yours."),
+                "not allowed (Not yours.)",
+            ),
+            (
+                Reply::Json(r#"{"membership":"leave"}"#.into()),
+                "you are not in it.",
+            ),
+            // The parser's own words follow.
+            (Reply::Json(r#"{"membership":7}"#.into()), "invalid type"),
+        ] {
+            let server = saying_of_members(answer).await;
+            let client = fake::client(&server).await;
+            let said = set_room_display_name(&client, ROOM, Some("Al".into()))
+                .await
+                .unwrap_err();
+            let said = said.strip_prefix(COULD_NOT).unwrap();
+            assert!(said.starts_with(why), "{said}");
+            assert!(server.sent_state(ROOM).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_name_in_a_room_is_given_up_when_the_server_does_not_answer() {
+        use crate::matrix::requests::{STEP, TOO_SLOW};
+
+        let server = saying_of_members(Reply::Never).await;
+        let client = fake::waiting_client(&server).await;
+        // Nothing answers from here on: the clock goes straight to the next limit.
+        tokio::time::pause();
+        let began = tokio::time::Instant::now();
+        let result = tokio::time::timeout(
+            STEP * 10,
+            set_room_display_name(&client, ROOM, Some("Al".into())),
+        )
+        .await
+        .expect("waited for ever");
+        assert_eq!(
+            result,
+            Err(format!(
+                "Could not update your name in this room: {TOO_SLOW}"
+            ))
+        );
+        assert!(began.elapsed() < STEP + Duration::from_secs(1));
+        assert!(server.sent_state(ROOM).is_empty());
     }
 
     #[test]

@@ -3,22 +3,27 @@
 Vendored from `https://github.com/ratatui/ratzilla` at commit `2f6f7eff05d966b9e9efcbacbca0027991123b5a` (`0.3.1` + `#189`, `#191`, `#192`).
 When updating `ratzilla`, walk every entry below, drop any whose upstream condition is met (strike it out or remove it), and re-apply the rest.
 
-## 1. Feature-gate `webgl2` (`beamterm-renderer`) and `canvas` off by default
-- **Files:** `Cargo.toml` (lines 15–62), `src/lib.rs` (lines 28–37), `src/error.rs` (lines 39–69), `src/backend/mod.rs` (lines 64–73), `src/backend/color.rs` (lines 1–60), `src/backend/event_callback.rs` (lines 106–119), `src/backend/utils.rs` (lines 1–20, 354–469), `src/render.rs` (lines 112–117)
-- **What:** Added `[features] default = []`, `webgl2 = [...]`, and `canvas = [...]`; made `beamterm-renderer`, `bitvec`, and `compact_str` optional; moved WebGL2/Canvas `web-sys` features under those features; added `web-sys/CssStyleDeclaration`; gated `CanvasBackend`, `WebGl2Backend`, `Error::WebGl2Error`, `MouseConfig::with_offset` / `with_cell_dimensions`, and canvas/webgl2 helpers under `#[cfg(feature = "...")]`; changed `WebEventHandler` doc example in `src/render.rs` from `CanvasBackend` to `DomBackend` so doctests compile with default features.
-- **Why:** `matrix-rat-web` uses only `DomBackend`. Pulling `beamterm-renderer`, `glow`, `slotmap`, and a second `hashbrown` into the build graph added unnecessary dependencies and wasm size.
+## 1. Less in the package: the `DomBackend` is the only backend
+- **Files:** `src/backend/webgl2.rs` and `src/backend/canvas.rs` (gone), `Cargo.toml` (dependencies), `src/lib.rs`, `src/error.rs`, `src/backend/mod.rs`, `src/backend/color.rs`, `src/backend/event_callback.rs`, `src/backend/utils.rs`, `src/render.rs`
+- **What:**
+  - Left out `WebGl2Backend` and `CanvasBackend` with what only they use: the dependencies `beamterm-renderer`, `bitvec` and `compact_str`; the `web-sys` features for WebGL2, the canvas and `Performance`; `Error::WebGl2Error`; `actual_fg_color` / `actual_bg_color`; `MouseConfig::with_offset` / `with_cell_dimensions` and their test; `get_canvas_color`, `get_sized_buffer`, `get_size`, `get_sized_buffer_from_canvas`, `performance` and `create_canvas_in_element`.
+  - Added `web-sys/CssStyleDeclaration` (for patch 3).
+  - The `WebEventHandler` doc example in `src/render.rs` uses `DomBackend`; the docs of `src/backend/mod.rs` describe the one backend.
+  - Kept as upstream has them, though nothing sets or returns them now: `MouseConfig::offset` / `cell_dimensions` (read where `DomBackend` turns a mouse position into a cell) and `Error::UnableToRetrieveCanvasContext` / `UnableToRetrieveComponent`.
+- **Why:** `matrix-rat-web` uses only `DomBackend`, and cargo writes even the optional dependencies of a copy into `Cargo.lock`: nine packages (four `beamterm-*`, `glow`, `slotmap`, a second `hashbrown` and `lru`, and `rustc-std-workspace-core`, which only beamterm asks of `unicode-width`) that nothing was built from.
+- **To get one back:** both files were unchanged from upstream; take them, and the items above, from the commit named at the top (`src/backend/webgl2.rs`, `src/backend/canvas.rs`, `Cargo.toml`).
 - **Upstream issue:** None tracked.
-- **Drop when:** Upstream makes `webgl2` and `canvas` optional Cargo features disabled by default (or `DomBackend` is available without `beamterm-renderer`) and adds `CssStyleDeclaration` to `web-sys`.
+- **Drop when:** Upstream moves the two backends into crates of their own (as optional features they would still be in `Cargo.lock`).
 
 ## 2. Replace `set_inner_html` with `set_text_content`
-- **Files:** `src/backend/dom.rs` (lines 186, 231, 392, 404), `src/backend/utils.rs` (line 321)
+- **Files:** `src/backend/dom.rs` (lines 186, 231, 392, 404), `src/backend/utils.rs` (line 316)
 - **What:** Replaced all `set_inner_html(...)` calls in `DomBackend::new_with_options` (resize clear), `DomBackend::measure_cell_size`, `DomBackend::draw`, and `create_span` with `set_text_content(Some(...))`.
 - **Why:** Terminal cells contain plain text, never HTML; `set_text_content` avoids invoking the HTML parser on every cell and prevents accidental HTML interpretation of cell text.
 - **Upstream issue:** None tracked.
 - **Drop when:** Upstream replaces `set_inner_html` with `set_text_content` throughout `src/backend/dom.rs` and `src/backend/utils.rs`.
 
 ## 3. Replace `set_attribute("style", ...)` / `remove_attribute("style")` with CSSOM `style()` calls and style diffing
-- **Files:** `src/backend/dom.rs` (lines 81–90, 221–240, 287–311, 344–413, 591–676), `src/backend/utils.rs` (lines 22–352, 479–545), `src/lib.rs` (line 36)
+- **Files:** `src/backend/dom.rs` (lines 81–90, 221–240, 287–311, 344–413, 591–676), `src/backend/utils.rs` (lines 16–348, 418–489), `src/lib.rs` (line 32)
 - **What:**
   - Stored `cells: Vec<HtmlElement>` and `last_styles: Vec<DomCellStyle>` on `DomBackend` (cleared in `reset_grid` / `populate`).
   - Added pure, native-testable `DomCellStyle`, `TextDecoration`, `CssValue`, and `CssPropertyDiff` with `DomCellStyle::from_cell` and `DomCellStyle::diff` / `for_each_diff`, plus zero-allocation `apply_cell_style_diff`.
@@ -31,7 +36,7 @@ When updating `ratzilla`, walk every entry below, drop any whose upstream condit
 - **Drop when:** Upstream uses CSSOM `HtmlElement::style().set_property` / `remove_property` (with zero `set_attribute("style", ...)` / `remove_attribute("style")` calls) and diffs cell styles without emitting inline `style` attributes.
 
 ## 4. `Modifier::DIM` via color mixing and theme-aware `default_fg` / `default_bg`
-- **Files:** `src/backend/dom.rs` (lines 85–90, 161–166, 386–410), `src/backend/utils.rs` (lines 100–126)
+- **Files:** `src/backend/dom.rs` (lines 85–90, 161–166, 386–410), `src/backend/utils.rs` (lines 94–115)
 - **What:**
   - Added `default_fg: (u8, u8, u8)` (default `(255, 255, 255)`) and `default_bg: (u8, u8, u8)` (default `(0, 0, 0)`) on `DomBackend` with `DomBackend::set_default_colors(fg, bg)`.
   - Resolved `Modifier::REVERSED` against `default_fg` / `default_bg` before swapping `(fg, bg)`.
@@ -41,14 +46,14 @@ When updating `ratzilla`, walk every entry below, drop any whose upstream condit
 - **Drop when:** Upstream renders `Modifier::DIM` by color mixing against the cell/default background instead of `opacity: 0.5` and allows configuring default `fg`/`bg` colors for `REVERSED`/`DIM`.
 
 ## 5. Clippy & doc lint cleanups for workspace `-D warnings`
-- **Files:** `src/backend/dom.rs` (line 56), `src/backend/utils.rs` (line 378), `src/error.rs` (line 59), `src/render.rs` (lines 51, 66)
+- **Files:** `src/backend/dom.rs` (line 56), `src/backend/utils.rs` (line 367), `src/error.rs` (line 54), `src/render.rs` (lines 51, 64)
 - **What:** Fixed over-indented doc list item in `DomBackendOptions::grid_id`, replaced `io::Error::new(ErrorKind::Other, ...)` with `io::Error::other(...)`, and added `#[allow(clippy::unwrap_used)]` on upstream `get_raw_screen_size` and `WebRenderer::request_animation_frame` / `draw_web`.
 - **Why:** Path dependencies inside the repository are linted with `-D warnings` by `cargo clippy --workspace --all-targets -- -D warnings`.
 - **Upstream issue:** None tracked.
 - **Drop when:** Upstream passes `cargo clippy --all-targets -- -D warnings` with no `unwrap_used` or doc/style warnings.
 
 ## 6. Detached `populate()`, symbol/style FFI skip, and O(1) `cell_element()`
-- **Files:** `src/backend/dom.rs` (lines 85–87, 170–178, 212, 290, 298–322, 398–450, 742–875), `src/backend/utils.rs` (lines 323–326)
+- **Files:** `src/backend/dom.rs` (lines 85–87, 170–178, 212, 290, 298–322, 398–450, 742–875), `src/backend/utils.rs` (lines 318–321)
 - **What:**
   - Built all `<pre>` rows and `<span>` cells via `populate()` before calling `grid_parent.append_child(&self.grid)` so initial mount and grid resizes trigger one DOM insertion instead of `W × H` live-DOM mutations.
   - Guarded `apply_cell_style_diff(&elem.style(), ...)` in `create_span` and `DomBackend::draw` on `*prev_style != next_style` so `elem.style()` (`CssStyleDeclaration` wrapper) is never allocated when a cell's style did not change.
@@ -69,7 +74,7 @@ When updating `ratzilla`, walk every entry below, drop any whose upstream condit
 - **Drop when:** Upstream updates existing child `Text` nodes via `nodeValue` / `CharacterData::set_data` and marks the grid `translate="no"`.
 
 ## 8. Blank every cell a glyph covers, as ratatui's `CellWidth` counts them
-- **Files:** `src/backend/dom.rs` (lines 13–14, 443–469, 898–908), `src/backend/utils.rs` (lines 6–9, 475–480), `src/lib.rs` (line 36)
+- **Files:** `src/backend/dom.rs` (lines 13–14, 443–469, 898–908), `src/backend/utils.rs` (lines 2–5, 403–408), `src/lib.rs` (line 32)
 - **What:** Replaced the follower check `symbol.len() > 1 && symbol.width() == 2` (unicode-width, one follower) in `DomBackend::draw` with a loop over `1..=covered_followers(cell)`, where the new `covered_followers` is `cell.cell_width() - 1` (ratatui's `CellWidth`: halfwidth katakana sound marks count one more column each, a `ForcedWidth` counts as given). Dropped the then unused `UnicodeWidthStr` import; exported `covered_followers` for native tests.
 - **Why:** Ratatui's `Buffer::diff` skips `cell_width() - 1` cells after a glyph, so a follower the grid did not blank kept its old text, while the terminal showed it empty (e.g. `ｶﾞ`: unicode-width 0.2.3 gives the sound mark a column, and `CellWidth` adds one more for it, so ratatui leaves two followers out where the grid blanked one).
 - **Upstream issue:** None tracked.

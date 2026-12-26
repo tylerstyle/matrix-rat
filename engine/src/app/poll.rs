@@ -152,14 +152,19 @@ impl App {
             self.show_toast("Not connected; cannot end poll right now");
             return;
         }
-        if let Some(messages) = self.messages_mut()
-            && let Some(msg) = messages.get_mut(index)
-            && let Some(p) = &mut msg.poll
-        {
-            p.ended = true;
-            p.editable = false;
-            self.timeline_rev = self.timeline_rev.wrapping_add(1);
+        if self.is_demo() {
+            if let Some(messages) = self.messages_mut()
+                && let Some(msg) = messages.get_mut(index)
+                && let Some(p) = &mut msg.poll
+            {
+                p.ended = true;
+                p.editable = false;
+                self.timeline_rev = self.timeline_rev.wrapping_add(1);
+            }
+            return;
         }
+        // It is shown as ended once the server says so.
+        self.show_toast("Ending the poll…");
         self.send_matrix(MatrixCmd::EndPoll {
             room_id,
             poll_event_id,
@@ -709,9 +714,12 @@ mod tests {
             other => panic!("unexpected command: {other:?}"),
         }
 
-        // Ending our own poll sends EndPoll and marks the poll ended locally.
+        // Ending our own poll sends EndPoll; the poll is shown as ended once the worker says
+        // that it is.
         app.end_poll(0);
-        assert!(app.rooms[0].messages[0].poll.as_ref().unwrap().ended);
+        assert!(!app.rooms[0].messages[0].poll.as_ref().unwrap().ended);
+        let toast = app.toast.as_ref().map(|(text, _)| text.as_str());
+        assert_eq!(toast, Some("Ending the poll…"));
         match rx.try_recv().expect("EndPoll command") {
             MatrixCmd::EndPoll { poll_event_id, .. } => {
                 assert_eq!(poll_event_id, "$poll1");

@@ -574,6 +574,25 @@ mod tests {
         assert!(!marks.covers("room\n$other", "$two"));
     }
 
+    /// The list has a thread's first message from the server, with its newest edit along: it
+    /// says what the timeline shows.
+    #[test]
+    fn the_thread_list_shows_an_edit_of_a_first_message_only_if_it_counts() {
+        use super::search::testing::Came::{Encrypted, InTheClear};
+        use super::search::testing::{edit, encryption, message, text, with_edit_along};
+        use matrix_sdk::deserialized_responses::UnsignedDecryptionResult;
+
+        let sent = message("$1", text("as sent"));
+        let edited = edit("$2", "$1", 2_000, text("as edited"));
+        let shown = |came, edit_came| {
+            first_message(&with_edit_along(sent.clone(), came, &edited, edit_came))
+        };
+        assert_eq!(shown(Encrypted, None), "as sent");
+        let decrypted = UnsignedDecryptionResult::Decrypted(encryption().into());
+        assert_eq!(shown(Encrypted, Some(decrypted)), "as edited");
+        assert_eq!(shown(InTheClear, None), "as edited");
+    }
+
     /// Since matrix-sdk-ui 0.20 a root whose replies were all deleted keeps a summary,
     /// with no replies and no newest one: it shows no thread line. One whose newest
     /// reply is not known (yet) shows its count alone.
