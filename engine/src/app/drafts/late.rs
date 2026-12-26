@@ -241,6 +241,14 @@ impl Run {
         }
     }
 
+    /// The browser's text field has `text` now, with the caret at its end.
+    fn field(&mut self, text: &str) {
+        self.app.on_event(InputEvent::Edit {
+            text: text.to_owned(),
+            cursor: text.len(),
+        });
+    }
+
     /// Takes the last `n` characters away.
     fn take_back(&mut self, n: usize) {
         for _ in 0..n {
@@ -457,6 +465,102 @@ fn it_stays(way: &Way) {
             "{thread}: quit after that"
         );
     }
+}
+
+/// A phone's keyboard corrects a word by its place in the text field: nothing is put above
+/// what is written there before the typing pauses.
+#[test]
+fn a_stored_draft_waits_for_a_pause_in_the_browsers_field() {
+    for thread in [false, true] {
+        let mut run = Run::new(thread);
+        run.field("quick");
+        run.answer();
+        run.app.on_tick();
+        assert_eq!(run.composer(), "quick");
+        run.field("Quick ");
+        run.field("Quick send");
+        run.app.on_tick();
+        assert_eq!(run.composer(), "Quick send");
+        run.app.after_a_pause();
+        run.app.on_tick();
+        run.work();
+        let both = format!("{OLD}\n\nQuick send");
+        assert_eq!(run.composer(), both);
+        assert_eq!(run.toast(), Some("Restored saved draft above your text"));
+        // As one that came at once: Enter sends what the user wrote.
+        run.key(KeyCode::Enter);
+        run.work();
+        assert_eq!(run.sent, ["Quick send"]);
+        assert_eq!(run.composer(), OLD);
+        assert_eq!(run.after_a_restart(), OLD);
+    }
+}
+
+/// It waits only where the user types, and as long as something is written there.
+#[test]
+fn a_stored_draft_waits_for_nothing_else() {
+    // Sent before the pause: it comes into the empty composer.
+    let mut run = Run::new(false);
+    run.field("quick");
+    run.answer();
+    run.key(KeyCode::Enter);
+    run.work();
+    assert_eq!(
+        (run.sent.as_slice(), run.composer()),
+        (&["quick".to_owned()][..], "")
+    );
+    run.app.take_dirty();
+    run.app.on_tick();
+    assert_eq!(run.composer(), OLD);
+    assert!(run.app.take_dirty(), "it is drawn");
+    // Another conversation was opened: it is there when the user comes back.
+    let mut run = Run::new(false);
+    run.field("quick");
+    run.answer();
+    run.app.open_room(1);
+    run.app.take_dirty();
+    run.app.on_tick();
+    assert_eq!(run.composer(), "");
+    assert!(run.app.take_dirty(), "the room list marks it");
+    run.app.open_room(0);
+    run.work();
+    assert_eq!(run.composer(), format!("{OLD}\n\nquick"));
+    // Typed on a keyboard with keys, as in the terminal.
+    let mut run = Run::new(false);
+    run.type_text("quick");
+    run.answer();
+    assert_eq!(run.composer(), format!("{OLD}\n\nquick"));
+}
+
+/// The end of the session or of its worker does not lose it.
+#[test]
+fn a_stored_draft_that_waits_is_there_when_the_session_ends() {
+    type End = fn(&mut App);
+    let ends: [End; 3] = [
+        |app| app.on_worker_crashed(false),
+        |app| app.on_matrix(MatrixEvent::WorkerCrashed),
+        |app| app.on_matrix(MatrixEvent::SessionRestarting),
+    ];
+    for end in ends {
+        let mut run = Run::new(false);
+        run.field("quick");
+        run.answer();
+        assert_eq!(run.composer(), "quick");
+        end(&mut run.app);
+        assert_eq!(run.composer(), format!("{OLD}\n\nquick"));
+    }
+    // Logged in again, as a new device: nothing but the app has it.
+    let mut run = Run::new(false);
+    run.field("quick");
+    run.answer();
+    run.new_device();
+    assert_eq!(run.composer(), format!("{OLD}\n\nquick"));
+    // The room is gone, and comes back: it is told anew.
+    let mut run = Run::new(false);
+    run.field("quick");
+    run.answer();
+    run.app.on_matrix(MatrixEvent::Rooms(vec![listed("!b:x")]));
+    assert!(run.app.drafts.late.is_empty());
 }
 
 #[test]
@@ -852,15 +956,16 @@ fn emptying_the_composer_as_the_stored_draft_comes_leaves_that() {
 #[test]
 fn a_field_of_the_shells_own_is_written_anew_when_a_stored_draft_comes() {
     let mut run = Run::new(false);
-    run.app.on_event(InputEvent::Edit {
-        text: "hel".to_owned(),
-        cursor: 3,
-    });
+    run.field("hel");
     let _ = run.app.take_field_stale();
     run.app
         .on_matrix(MatrixEvent::Sync(crate::matrix::SyncStatus::Synced));
     assert!(!run.app.take_field_stale(), "nothing changed there");
     run.answer();
+    run.app.on_tick();
+    assert!(!run.app.take_field_stale(), "not while the user types");
+    run.app.after_a_pause();
+    run.app.on_tick();
     assert!(run.app.take_field_stale());
     assert!(!run.app.take_field_stale(), "once");
 }

@@ -4018,6 +4018,7 @@ impl App {
     /// handle, clears every in-flight guard/spinner, preserves drafts/composer/rooms/active
     /// room, and surfaces either restarting or persistent fail-visible stopped state.
     pub fn on_worker_crashed(&mut self, auto_restarting: bool) {
+        self.by_itself(Self::hear_all_late_drafts);
         self.matrix = None;
         self.session_restarting = false;
         if !auto_restarting {
@@ -7318,6 +7319,9 @@ impl App {
 
     fn on_matrix_event(&mut self, event: MatrixEvent) {
         self.dirty = true;
+        if crate::shell::held_events::HeldEvents::is_session_boundary(&event) {
+            self.hear_all_late_drafts();
+        }
         match event {
             MatrixEvent::NeedLogin { reason } => {
                 self.composer.set_selection(None);
@@ -7872,7 +7876,7 @@ impl App {
             } => {
                 // Not one of a session that has ended.
                 if !self.logged_out {
-                    self.on_stored_draft(room_id, thread, text);
+                    self.draft_told((room_id, thread), text);
                 }
             }
             MatrixEvent::DraftSaved { room_id, thread } => self.on_draft_saved(room_id, thread),
@@ -8406,6 +8410,7 @@ impl App {
                 // Typed into the shell's own field: what typing runs after runs only
                 // if the draft changed (no typing notice for a moved caret).
                 if self.on_edit(&text, cursor) {
+                    self.drafts.edited_now();
                     self.update_typing();
                     self.note_draft();
                 }
@@ -9888,6 +9893,7 @@ impl App {
         self.saved_tick(saved::TEXT_WAIT);
         self.tick_global_search();
         self.release_count_notices(COUNT_NOTICE_WAIT);
+        self.hear_late_drafts();
         self.save_idle_draft(drafts::IDLE);
         self.first_room_tick();
         self.settle_unread_line();
