@@ -694,11 +694,24 @@ mod tests {
     /// others are named here, with the reason.
     #[test]
     fn every_setting_is_in_the_palette_with_the_words_of_its_row() {
-        for platform in [Platform::Terminal, Platform::Browser] {
+        for (platform, ignored, in_row, in_entry) in [
+            (Platform::Terminal, None, "None", "none"),
+            (
+                Platform::Browser,
+                Some("@bob:example.org"),
+                "1 user",
+                "1 user",
+            ),
+        ] {
             let mut app = App::demo();
             app.set_platform(platform);
             app.user_id = Some("@alice:example.org".into());
-            app.ignored_users = ["@bob:example.org".into()].into();
+            app.own_profile = Some(crate::matrix::OwnProfile {
+                display_name: Some("Alice M".into()),
+                avatar: Some("mxc://example.org/av1".into()),
+                ..Default::default()
+            });
+            app.ignored_users = ignored.into_iter().map(str::to_owned).collect();
             let palette = Palette::open(app.palette_context());
             let entry = |action: Action| {
                 palette
@@ -720,7 +733,7 @@ mod tests {
                     | Setting::ThemeLight
                     // Only its arrows change it.
                     | Setting::SidebarWidth
-                    // Changed in the settings alone, as the README says.
+                    // The README names only the settings for it.
                     | Setting::SearchHistory => {
                         assert!(found.is_none(), "{setting:?} on {platform:?}");
                         continue;
@@ -743,7 +756,15 @@ mod tests {
                         Some(app.push_shown().short.to_owned()),
                     ),
                     Setting::Connection => (Action::Setting(setting), Some("demo data".to_owned())),
-                    Setting::Profile => (Action::Setting(setting), app.own_profile_hint()),
+                    // The name alone.
+                    Setting::Profile => {
+                        assert_eq!(app.setting_value(setting), "Alice M · photo");
+                        (Action::Setting(setting), Some("Alice M".to_owned()))
+                    }
+                    Setting::IgnoredUsers => {
+                        assert_eq!(app.setting_value(setting), in_row);
+                        (Action::Setting(setting), Some(in_entry.to_owned()))
+                    }
                     _ => (Action::Setting(setting), Some(app.setting_value(setting))),
                 };
                 let entry = entry(action)
