@@ -170,9 +170,26 @@ fn display_name(path: &Path) -> String {
     }
 }
 
+/// A file's name where the user is told why it was refused: a long one is cut, so that on a
+/// phone the reason after it is seen as well (two lines of 41 columns).
+pub(crate) fn told_name(name: &str) -> String {
+    truncate(name, 30)
+}
+
+/// [`told_name`] of `source`.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn told_name_of(source: &Source) -> String {
+    told_name(&match source {
+        Source::Path(path) => display_name(path),
+        Source::Bytes { name, .. } => bytes_name(name),
+        Source::Picked(file) => bytes_name(file.name()),
+    })
+}
+
 #[cfg(any(not(target_family = "wasm"), test))]
 fn unreadable(name: &str, err: &std::io::Error) -> String {
     use std::io::ErrorKind::{NotFound, PermissionDenied};
+    let name = told_name(name);
     #[expect(clippy::wildcard_enum_match_arm, reason = "foreign std::io::ErrorKind")]
     match err.kind() {
         NotFound => format!("{name} does not exist"),
@@ -212,6 +229,7 @@ pub fn too_large_to_send(name: &str, size: u64) -> Option<String> {
 
 /// Why a file of `size` bytes is refused, if it is. `limit` is the server's, if known.
 pub fn too_large(name: &str, size: u64, limit: Option<u64>) -> Option<String> {
+    let name = told_name(name);
     match limit {
         Some(limit) if size > limit => Some(format!(
             "{name} is too large: {}, the server takes up to {}",
@@ -287,8 +305,25 @@ fn shell_words(text: &str) -> Option<Vec<String>> {
 
 // ----- the /upload command -----------------------------------------------------------
 
-/// The argument of `/upload` (or `/file`) if `input` is that command.
+/// Whether something is written below `text`'s first paragraph. A command with a text below
+/// it is more than a command: what waits in a conversation when a message for it comes along
+/// from elsewhere is above that. The text is a draft like any other, to be kept and stored.
+pub fn has_text_below(text: &str) -> bool {
+    text.trim().contains("\n\n")
+}
+
+/// Whether `text` is an `/upload` command with a text below it: that is not run, as it cannot
+/// be told whether the text is the file's caption.
+pub fn is_command_with_text_below(text: &str) -> bool {
+    let first = text.trim().split("\n\n").next();
+    has_text_below(text) && first.and_then(command_argument).is_some()
+}
+
+/// The argument of `/upload` (or `/file`) if `input` is that command, and nothing else.
 pub fn command_argument(input: &str) -> Option<&str> {
+    if has_text_below(input) {
+        return None;
+    }
     let rest = input.trim_start().strip_prefix('/')?;
     let rest = ["upload", "file"]
         .iter()
@@ -1442,6 +1477,9 @@ pub(crate) mod tests {
         assert_eq!(command_argument("/files"), None);
         assert_eq!(command_argument("//upload x"), None);
         assert_eq!(command_argument("upload x"), None);
+        // With a message below it, it is a text to be kept.
+        assert_eq!(command_argument("/upload x\n\nhello"), None);
+        assert_eq!(command_argument("/upload x\n\n"), Some("x\n\n"));
         assert_eq!(command_argument("/me uploads"), None);
     }
 

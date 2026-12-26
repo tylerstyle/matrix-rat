@@ -273,10 +273,8 @@ impl App {
         self.fs_queries.pending_send = None;
         self.stop_recording();
         self.stop_draft_audio();
-        // The room's unsent text goes to the store while it still is the open draft.
-        self.save_draft();
-        // An edit belongs to the room's messages; the room's draft waits for the return.
-        self.cancel_compose();
+        // (An edit belongs to the room's messages; the room's draft waits for the return.)
+        self.settle_draft();
         let room_draft = self.composer.take();
         self.save_room_marks(&room_id);
         let key = root.clone().unwrap_or_else(|| format!("demo:{index}"));
@@ -340,8 +338,7 @@ impl App {
         self.fs_queries.pending_send = None;
         self.stop_recording();
         self.stop_draft_audio();
-        self.save_draft();
-        self.cancel_compose();
+        self.settle_draft();
         let room_draft = self.composer.take();
         self.save_room_marks(&room_id);
         let draft = self
@@ -404,8 +401,7 @@ impl App {
             self.close_timeline_viewer();
             self.stop_recording();
             self.stop_draft_audio();
-            // The thread's unsent text goes to the store while it still is the open draft.
-            self.save_draft();
+            self.settle_draft();
         }
         let Some(view) = self.threads.open.take() else {
             return false;
@@ -514,12 +510,27 @@ impl App {
                 _ => self.rooms[index].draft.as_str(),
             },
         };
-        let text = match crate::upload::command_argument(text) {
-            Some(_) => self.attach.stashed(scope),
-            None => text,
-        };
-        // With what is kept aside there for a slash command being written.
-        Some(self.with_aside(scope, text))
+        // With what waits there for a command being written.
+        Some(self.with_waiting(scope, text))
+    }
+
+    /// What waits to be written on in a conversation that is not the one being written in: a
+    /// text, or a command. `None` where its room is not listed.
+    pub(super) fn waiting_text(&mut self, scope: &super::attach::Scope) -> Option<&mut String> {
+        let index = self.rooms.iter().position(|room| room.id == scope.0)?;
+        match &scope.1 {
+            Some(root) => Some(
+                self.threads
+                    .drafts
+                    .entry((scope.0.clone(), root.clone()))
+                    .or_default(),
+            ),
+            None => {
+                // The open room's draft is put aside while one of its threads is shown.
+                let open = self.open_index();
+                Some(self.room_draft_mut(index, open))
+            }
+        }
     }
 
     /// The text of a message that was never sent, or a stored draft, goes back to a
@@ -532,42 +543,30 @@ impl App {
         thread: Option<String>,
         text: &str,
     ) -> String {
-        let waiting = match &thread {
-            Some(root) => self
-                .threads
-                .drafts
-                .entry((room_id.clone(), root.clone()))
-                .or_default(),
-            None => {
-                let Some(index) = self.rooms.iter().position(|room| room.id == room_id) else {
-                    return text.to_owned();
-                };
-                // The open room's draft is put aside while one of its threads is shown.
-                let open = self.open_index();
-                self.room_draft_mut(index, open)
-            }
+        let scope = (room_id, thread);
+        let Some(waiting) = self.waiting_text(&scope) else {
+            return text.to_owned();
         };
-        if crate::upload::command_argument(waiting).is_some() {
-            let scope = (room_id, thread);
-            self.attach
-                .merge_stashed_draft(scope.clone(), text.to_owned());
-            return self.attach.stashed(&scope).to_owned();
+        // A command is being written there: the text waits for it, as in the open one.
+        let below = waiting.clone();
+        if self.waits_for(&scope, &below) || self.has_aside(&scope) {
+            if self.takes_caption(&scope, &below) {
+                self.attach
+                    .merge_stashed_draft(scope.clone(), text.to_owned());
+            } else {
+                self.put_aside_above(&scope, text, Vec::new());
+            }
+            return self.with_waiting(&scope, &below);
         }
-        // A command is being written there: the text waits aside, as in the open one.
-        if super::drafts::starts_with_slash(waiting) {
-            let command = waiting.clone();
-            let scope = (room_id, thread);
-            self.put_aside_above(&scope, text, Vec::new());
-            return self.with_aside(&scope, &command);
-        }
-        let below = std::mem::take(waiting);
         let merged = if below.trim().is_empty() {
             text.to_owned()
         } else {
             format!("{text}\n\n{below}")
         };
-        waiting.clone_from(&merged);
-        self.anchor_waiting_marks(&(room_id, thread), &below, text.len() + 2);
+        if let Some(waiting) = self.waiting_text(&scope) {
+            waiting.clone_from(&merged);
+        }
+        self.anchor_waiting_marks(&scope, &below, text.len() + 2);
         merged
     }
 

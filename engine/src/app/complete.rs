@@ -302,6 +302,12 @@ impl App {
         }
     }
 
+    /// More marks for the draft that is put aside for an edit, already anchored in it.
+    pub(super) fn add_edit_stash_marks(&mut self, marks: Vec<MentionMark>) {
+        let stash = self.complete.edit_stash_marks.get_or_insert_default();
+        stash.extend(marks);
+    }
+
     /// Parses composer text together with accepted mention/room links and edit state.
     pub(super) fn format_outgoing(&self, text: &str) -> Outgoing {
         format::parse_with_mentions(text, &self.complete.marks, self.complete.edit_had_mentions)
@@ -857,6 +863,23 @@ mod tests {
         app.on_event(key(KeyCode::Tab));
         assert_eq!(app.composer.text(), "/upload ");
         assert!(app.complete.active.is_none());
+    }
+
+    /// The suggestions were for what was in the composer before: a file is to be attached now,
+    /// and Enter must not write one of them into that command.
+    #[test]
+    fn suggestions_go_with_the_text_that_was_put_aside_for_a_file() {
+        let (mut app, _terminal, _commands) = connected();
+        type_text(&mut app, "/me");
+        assert!(app.complete.active.is_some());
+        app.on_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Char('a'),
+            KeyModifiers::ALT,
+        )));
+        assert_eq!(app.composer.text(), "/upload ");
+        assert!(app.complete.active.is_none());
+        app.on_event(key(KeyCode::Enter));
+        assert!(!app.composer.text().contains("/me "));
     }
 
     /// Someone a line is about who wrote nothing loaded (banned, say) is named with

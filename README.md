@@ -401,7 +401,21 @@ part-way (the session ended: you were signed out, or it expired) go as far as th
 you are told how many were not sent, to attach them again. If the connection itself stops
 unexpectedly (and restarts), the messages and files on their way come back at once, the
 oldest message on top: of files sent together, those that did not go are attached again
-(their caption went with the first). Messages still waiting in the
+(their caption went with the first).
+Of files sent together one may turn out not to be sendable when its turn comes: gone, not
+readable, too large. If it is the first, none is sent, and all of them come back with their
+caption. Any other goes back into the composer by itself, with a word on which one and why,
+and the rest is sent (of several, one line counts them and names the first). What you have
+begun there meanwhile stays as it is: new files stay in front, with their caption. Until you
+could see that the file is back, Enter sends what you wrote without it, and clearing the
+draft or `Backspace` leaves it there.
+The terminal app reads files from the disk for four sends at a time. What you send beyond
+that (large videos from a slow network share, say) says `◌ waiting` until one of them is
+through, and then goes in the order you sent it, `◌ sending` while it is read. `Del` takes a
+waiting file off, and with the last one its caption comes back. Sixteen sends can wait; one
+more stays in the composer. If the app ends before their turn came, the next start tells you
+of them.
+Messages still waiting in the
 send queue from an earlier run go out once the app has caught up, without opening their
 room. Others see that you are typing only while you type: not for text that comes back
 into the composer (a discarded message, the editor's, a draft), nor while you scroll or
@@ -1035,13 +1049,17 @@ There is no command that lists or removes profiles; a profile is its two folders
   in the profile's data folder, readable by you only (mode 0600), **as plain text outside
   the encrypted store**, until that account reconnects and hands them back to the
   encrypted store. So are drafts saved in the last 10 seconds before the connection
-  stopped (they may not have reached the store), and drafts kept when the session ends
-  without a logout (it expired, or another login is asked for). A file left by an earlier
-  run is read before a quit replaces it, and what it holds is kept below this run's
-  edits; one that cannot be read within 2 seconds is left as it is, and this run's drafts
-  are then not written. Once its drafts are back in the store the file is removed; if it
-  cannot be, it is renamed `pending-drafts.json.flushed`, or else emptied where it is, so
-  it is never applied twice. A damaged file is put aside next to it
+  stopped (they may not have reached the store), drafts the store could not take until
+  you quit (the disk is full), and drafts kept when the session ends without a logout (it
+  expired, or another login is asked for). If it ended for good, the next login begins with
+  an empty store, so the drafts of all conversations you had open in that session are kept.
+  At the next start they go where the drafts are; if you have begun to write there
+  meanwhile, above that, with an empty line between. Each stays in the file until the store has it, and then the file is
+  removed; if it cannot be, it is renamed `pending-drafts.json.flushed`, or else emptied
+  where it is, so it is never applied twice. A file left by an earlier run is read before a
+  quit replaces it, and what it holds is kept above this run's edits; one that cannot be
+  read within 2 seconds is left as it is, and this run's drafts are then not written. A
+  damaged file is put aside next to it
   (`pending-drafts.json.damaged`); a file written by a newer matrix-rat is left
   untouched. A file of another account is kept while you are logged in as a different
   one, but a quit while disconnected that has drafts of its own to write replaces it (the
@@ -1494,12 +1512,12 @@ There is no command that lists or removes profiles; a profile is its two folders
   with `↑`/`↓`, `PgUp`/`PgDn` or the wheel.
 - **"⚠ keys missing — fix"** in the status line: this device is verified, but it did not
   get your signing keys, so it cannot verify your other devices or other people, and
-  older encrypted messages may stay locked. That can happen, rarely, when the new device
-  said "They match" before the old one (a race in the Matrix library matrix-rat builds
-  on), or when the other device never sent the keys. Click it: verify this device again
-  with another one (this time the keys come along), or enter your recovery key. Starting
-  a verification of this session from the other device works too. matrix-rat waits 30
-  seconds after a verification before it says so: the keys normally come within seconds.
+  older encrypted messages may stay locked. That happens when the other device went
+  offline before sending the keys or never sends them; matrix-rat asks again
+  automatically if they do not arrive right after verification. Click it: verify this
+  device again with another one, or enter your recovery key. Starting a verification of
+  this session from the other device works too. matrix-rat waits 30 seconds after a
+  verification before it says so: the keys normally come within seconds.
 - **Passwords, passphrases and the recovery key** are wiped from matrix-rat's own
   memory when they have been sent or their field is closed. A paste goes in as it is,
   spaces included; only its first line is taken, and control characters are dropped.
