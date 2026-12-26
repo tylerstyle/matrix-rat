@@ -901,8 +901,15 @@ parts.chat = async () => {
 // 3. The message box, as somebody uses it who writes fast.
 parts.box = async () => {
   const { ann, bob } = await talk();
-  const arrives = (text) =>
-    bob.tab.wait((t) => squeeze(chatOf(t)).includes(squeeze(text)), 15000, "the text at the other side");
+  const arrives = async (text) => {
+    const came = await bob.tab.wait(
+      (t) => squeeze(chatOf(t)).includes(squeeze(text)),
+      15000,
+      "the text at the other side",
+    );
+    if (!came) for (const { tab } of [ann, bob]) await tab.dump("it did not arrive");
+    return came;
+  };
   const fast = Array.from({ length: 60 }, (_, n) => `word${n}`).join(" ");
   await ann.tab.type(fast);
   ok(
