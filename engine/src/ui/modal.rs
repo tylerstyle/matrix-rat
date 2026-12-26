@@ -293,7 +293,13 @@ pub(super) fn draw_paste_text(frame: &mut Frame, app: &mut App, row_rect: Rect) 
 }
 
 /// The question before a logout, for its row.
-pub(super) const LOGOUT_AGAIN: &str = "Enter again logs out · Esc stays";
+pub(super) fn logout_again(touch: bool) -> &'static str {
+    if touch {
+        "Tap again logs out · Esc stays"
+    } else {
+        "Enter again logs out · Esc stays"
+    }
+}
 
 /// What a logout to confirm says below the settings, `width` columns wide: the question
 /// itself where its row has no room for it, what is lost ([`App::logout_losses`]) where
@@ -301,7 +307,7 @@ pub(super) const LOGOUT_AGAIN: &str = "Enter again logs out · Esc stays";
 fn logout_words(app: &App, in_row: bool, caught: bool, width: usize) -> Vec<(String, Role)> {
     let hint = Setting::Logout.hint_for(app.platform).to_owned();
     let losses = app.logout_losses().unwrap_or(hint);
-    let question = (!in_row).then(|| (LOGOUT_AGAIN.to_owned(), Role::Error));
+    let question = (!in_row).then(|| (logout_again(app.key_bar).to_owned(), Role::Error));
     let caught = caught.then(|| (crate::app::LOGOUT_CAUGHT.to_owned(), Role::Muted));
     question
         .into_iter()
@@ -891,12 +897,12 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
     // A logout to confirm asks on its row, where it was pressed: beside the label, or on the
     // lines below it that show the account otherwise. Else the question stands with the words.
     let asking = menu.current() == Setting::Logout && menu.confirm_logout;
-    let question = crate::text::wrap_at_spaces(LOGOUT_AGAIN, widths.wrap_w);
+    let question = crate::text::wrap_at_spaces(logout_again(app.key_bar), widths.wrap_w);
     // The lines of the list that it takes there, if they have room for it.
     let question_lines = match lines.get(selected_first) {
-        Some(SettingVisual::Inline { .. }) => {
-            (width(LOGOUT_AGAIN) <= widths.inline_room).then(|| selected_first..selected_first + 1)
-        }
+        Some(SettingVisual::Inline { .. }) => (width(logout_again(app.key_bar))
+            <= widths.inline_room)
+            .then(|| selected_first..selected_first + 1),
         _ => (question.len() <= selected_last - selected_first)
             .then(|| selected_first + 1..selected_first + 1 + question.len()),
     };
@@ -1006,7 +1012,7 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
         (words, at)
     });
     // Where the question cannot be read, the second press must not count.
-    let question_rows = crate::text::wrap_at_spaces(LOGOUT_AGAIN, hint_width).len();
+    let question_rows = crate::text::wrap_at_spaces(logout_again(app.key_bar), hint_width).len();
     let asked = asked.filter(|(_, at)| in_row || at.len() >= question_rows);
     if asking && asked.is_none() {
         menu.stay_logged_in();
@@ -1266,7 +1272,7 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
                     | Setting::IgnoredUsers
                     | Setting::Logout => {
                         let (text, role) = if asking && in_row && setting == Setting::Logout {
-                            (LOGOUT_AGAIN.to_owned(), Role::Error)
+                            (logout_again(app.key_bar).to_owned(), Role::Error)
                         } else {
                             setting_status_text_role(app, setting, value)
                         };

@@ -6,7 +6,7 @@ pub(crate) mod attach;
 mod audio;
 mod collect;
 mod complete;
-mod composer;
+pub(crate) mod composer;
 mod crash;
 mod details;
 mod devices;

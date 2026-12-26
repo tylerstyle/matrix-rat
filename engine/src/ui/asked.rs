@@ -16,17 +16,19 @@ pub(crate) fn question_words(app: &App) -> Option<String> {
     let keys = |prompt: String| confirm_keys(&sanitize_line(&prompt)).to_owned();
     let last_admin = |chooser: &Option<RoleChooser>| {
         let asks = chooser.as_ref()?.confirm_last_admin;
-        asks.then(|| roominfo::LAST_ADMIN.to_owned())
+        asks.then(|| roominfo::last_admin(app.key_bar).to_owned())
     };
     match app.modal.as_ref()? {
         Modal::Menu(menu) => menu.armed.map(|entry| menu.label(entry).to_owned()),
-        Modal::Settings(menu) => menu.confirm_logout.then(|| modal::LOGOUT_AGAIN.to_owned()),
+        Modal::Settings(menu) => menu
+            .confirm_logout
+            .then(|| modal::logout_again(app.key_bar).to_owned()),
         Modal::Keywords(popup) => {
             let keyword = popup.confirm.as_ref()?;
             Some(keys(keywords::confirm_prompt(keyword, app.key_bar)))
         }
         Modal::UserInfo(popup) => {
-            let question = popup.confirm_prompt().map(keys);
+            let question = popup.confirm_prompt(app.key_bar).map(keys);
             question.or_else(|| last_admin(&popup.role_chooser))
         }
         Modal::RoomInfo(popup) => {

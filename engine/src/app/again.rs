@@ -95,6 +95,15 @@ impl Screen {
         self.terminal.backend().to_string()
     }
 
+    /// The words of a question that begins so: on a phone it asks for a tap.
+    fn asks(&self, after: &str) -> String {
+        let key = match self.app.key_bar {
+            true => "Tap",
+            false => "Enter",
+        };
+        format!("{key} again {after}")
+    }
+
     /// The cell in the middle of `words`, if they are on the screen.
     fn find(&self, words: &str) -> Option<(u16, u16)> {
         let buffer = self.terminal.backend().buffer();
@@ -181,7 +190,8 @@ fn a_second_tap_on_leave_room_leaves_it() {
                 info.select(selected);
                 info.reveal = true;
             });
-            let sent = screen.tap_twice("Leave room", "Enter again to leave", |_| ());
+            let question = screen.asks("to leave");
+            let sent = screen.tap_twice("Leave room", &question, |_| ());
             let Some(sent) = sent else { continue };
             seen += 1;
             assert!(
@@ -272,7 +282,8 @@ fn a_second_tap_on_ignore_user_ignores_them_also_with_a_ban_begun() {
 fn a_second_tap_starts_a_chat_and_declines_an_invitation_also_on_a_phone() {
     for size in SIZES {
         let mut screen = Screen::open(size, "user info idle", |_| ());
-        let sent = screen.tap_twice("Direct chat", "Enter again to start", |screen| {
+        let question = screen.asks("to start");
+        let sent = screen.tap_twice("Direct chat", &question, |screen| {
             let sent = screen.sent();
             let [
                 MatrixCmd::Manage(ManageCmd::DirectChat {
@@ -308,7 +319,8 @@ fn a_second_tap_starts_a_chat_and_declines_an_invitation_also_on_a_phone() {
             info.select(InfoRow::Leave);
             app.modal = Some(Modal::RoomInfo(Box::new(info)));
         });
-        let sent = screen.tap_twice("Decline", "Enter again to decline", |_| ());
+        let question = screen.asks("to decline");
+        let sent = screen.tap_twice("Decline", &question, |_| ());
         let sent = sent.unwrap_or_else(|| panic!("{size:?}\n{}", screen.text()));
         assert!(
             matches!(
@@ -354,7 +366,8 @@ fn log_out(size: (u16, u16), unsent: bool, backup: BackupStatus, selected: Setti
     app.modal = Some(Modal::Settings(menu));
     screen.draw();
     let what = format!("{size:?}, unsent: {unsent}, {backup:?}, from {selected:?}");
-    let sent = screen.tap_twice("Log out", "Enter again logs out", |screen| {
+    let question = screen.asks("logs out");
+    let sent = screen.tap_twice("Log out", &question, |screen| {
         let sent = screen.sent();
         let [MatrixCmd::Devices(DevicesCmd::CatchesAfterLogout { request })] = sent.as_slice()
         else {
@@ -396,7 +409,7 @@ fn log_out_asks_where_it_can_be_read_at_every_height() {
             screen.tap((column, row));
             assert_eq!(
                 ui::question_words(&screen.app).as_deref(),
-                Some("Enter again logs out · Esc stays")
+                Some(screen.asks("logs out · Esc stays").as_str())
             );
             let text = screen.text();
             let words: Vec<&str> = text
@@ -404,7 +417,9 @@ fn log_out_asks_where_it_can_be_read_at_every_height() {
                 .filter(|word| !word.is_empty())
                 .collect();
             assert!(
-                words.join(" ").contains("Enter again logs out · Esc stays"),
+                words
+                    .join(" ")
+                    .contains(&screen.asks("logs out · Esc stays")),
                 "{width}x{height}\n{text}"
             );
         }
@@ -578,7 +593,11 @@ fn a_second_tap_on_the_same_role_gives_up_the_last_admins() {
         for _ in 0..2 {
             screen.key(KeyCode::Down);
         }
-        let sent = screen.tap_twice("Default (0)", "Last admin!", |_| ());
+        let last_admin = match screen.app.key_bar {
+            true => "Last admin! Tap again",
+            false => "Last admin! Press Enter again",
+        };
+        let sent = screen.tap_twice("Default (0)", last_admin, |_| ());
         let sent = sent.unwrap_or_else(|| panic!("{size:?}\n{}", screen.text()));
         assert!(
             matches!(
@@ -611,7 +630,7 @@ fn a_question_stays_open_in_a_window_of_another_size() {
         };
         assert_eq!(info.confirm, Some(Confirm::Leave), "{size:?}");
         assert!(screen.find("Leave room").is_some(), "{}", screen.text());
-        assert!(screen.find("Enter again to leave").is_some());
+        assert!(screen.find(&screen.asks("to leave")).is_some());
     }
     let at = screen.find("Leave room").unwrap();
     screen.sent();
