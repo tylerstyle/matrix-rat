@@ -1,6 +1,7 @@
 //! Room management: joining, creating, leaving, inviting, and the details of a room
 //! (members, roles, what we may do there).
 
+use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -67,13 +68,13 @@ const UPGRADE_TIMEOUT: Duration = Duration::from_secs(120);
 /// room, a picture to upload, an upgrade (the suggested version, then [`UPGRADE_TIMEOUT`]).
 /// No other one gets more. The browser's SDK bounds no request at all, and natively a 429
 /// may ask for minutes.
-const TASK_BUDGET: Duration = Duration::from_secs(180);
+pub(super) const TASK_BUDGET: Duration = Duration::from_secs(180);
 /// How long a change gets that is several requests in a row.
-const STEPS: Duration = STEP.saturating_mul(2);
+pub(super) const STEPS: Duration = STEP.saturating_mul(2);
 
 /// How long a command may take in all, and what the user is told after that.
 #[derive(Clone, Copy)]
-struct Limit {
+pub(super) struct Limit {
     time: Duration,
     /// Of a change, what the server may have done all the same, as in "It is not known
     /// whether the room was renamed".
@@ -87,10 +88,20 @@ impl Limit {
     }
 
     /// For one that changes something on the server.
-    const fn changes(time: Duration, done: &'static str) -> Self {
+    pub(super) const fn changes(time: Duration, done: &'static str) -> Self {
         Self {
             time,
             done: Some(done),
+        }
+    }
+
+    /// Why the command `failed`, for the user. The SDK gives one request less time than
+    /// some commands get: after a change that ran out of that, too, nobody knows whether it
+    /// was made.
+    pub(super) fn told(self, failed: Failed) -> String {
+        match self.done {
+            Some(done) => failed.or_done(done),
+            None => failed.could_not(),
         }
     }
 }
@@ -1288,9 +1299,10 @@ impl Manager {
                 via,
             } => {
                 let left = self.left.clone();
+                let limit = Limit::changes(TASK_BUDGET, "you joined the room");
                 self.spawn_guarded_task(
                     "manage::join",
-                    Limit::changes(TASK_BUDGET, "you joined the room"),
+                    limit,
                     async move {
                         let result = join(&client, &left, &target, &via).await;
                         // Joined (again): no longer a room that was left.
@@ -1299,6 +1311,7 @@ impl Manager {
                         {
                             left.clear(room_id);
                         }
+                        let result = result.map_err(|err| limit.told(err));
                         emit(ManageEvent::Opened { request, result });
                     },
                     ManageEvent::Opened {
@@ -1309,9 +1322,10 @@ impl Manager {
             }
             ManageCmd::FollowTombstone { request, room_id } => {
                 let left = self.left.clone();
+                let limit = Limit::changes(TASK_BUDGET, "you joined the replacement room");
                 self.spawn_guarded_task(
                     "manage::follow_tombstone",
-                    Limit::changes(TASK_BUDGET, "you joined the replacement room"),
+                    limit,
                     async move {
                         let result = follow_tombstone(&client, &left, &room_id).await;
                         if let Ok(room_id) = &result
@@ -1319,6 +1333,7 @@ impl Manager {
                         {
                             left.clear(room_id);
                         }
+                        let result = result.map_err(|err| limit.told(err));
                         emit(ManageEvent::Opened { request, result });
                     },
                     ManageEvent::Opened {
@@ -1329,11 +1344,13 @@ impl Manager {
             }
             ManageCmd::Upgrade { request, room_id } => {
                 let bridges = self.bridges.clone();
+                let limit = Limit::changes(TASK_BUDGET, "the room was upgraded");
                 self.spawn_guarded_task(
                     "manage::upgrade",
-                    Limit::changes(TASK_BUDGET, "the room was upgraded"),
+                    limit,
                     async move {
                         let result = upgrade(&client, &bridges, &room_id).await;
+                        let result = result.map_err(|err| limit.told(err));
                         emit(ManageEvent::Opened { request, result });
                     },
                     ManageEvent::Opened {
@@ -1363,9 +1380,9 @@ impl Manager {
                                 result: Ok(room_id),
                             },
                             Ok(None) => ManageEvent::NoDirectChat { request, user_id },
-                            Err(error) => ManageEvent::Opened {
+                            Err(err) => ManageEvent::Opened {
                                 request,
-                                result: Err(error),
+                                result: Err(limit.told(err)),
                             },
                         });
                     },
@@ -1382,11 +1399,13 @@ impl Manager {
                 alias,
                 encrypted,
             } => {
+                let limit = Limit::changes(TASK_BUDGET, "the room was created");
                 self.spawn_guarded_task(
                     "manage::create",
-                    Limit::changes(TASK_BUDGET, "the room was created"),
+                    limit,
                     async move {
                         let result = create(&client, name, topic, alias, encrypted).await;
+                        let result = result.map_err(|err| limit.told(err));
                         emit(ManageEvent::Opened { request, result });
                     },
                     ManageEvent::Opened {
@@ -1398,9 +1417,10 @@ impl Manager {
             ManageCmd::Leave { room_id } => {
                 let left = self.left.clone();
                 let room_fail = room_id.clone();
+                let limit = Limit::changes(TASK_BUDGET, "you left the room");
                 self.spawn_guarded_task(
                     "manage::leave",
-                    Limit::changes(TASK_BUDGET, "you left the room"),
+                    limit,
                     async move {
                         let result = leave(&client, &room_id).await;
                         // Remembered, so that a sync answer that was on its way cannot
@@ -1410,6 +1430,7 @@ impl Manager {
                         {
                             left.mark(room_id);
                         }
+                        let result = result.map_err(|err| limit.told(err));
                         emit(ManageEvent::Left { room_id, result });
                     },
                     ManageEvent::Left {
@@ -1445,11 +1466,13 @@ impl Manager {
                 via,
                 reason,
             } => {
+                let limit = Limit::changes(TASK_BUDGET, "the request to join went out");
                 self.spawn_guarded_task(
                     "manage::knock",
-                    Limit::changes(TASK_BUDGET, "the request to join went out"),
+                    limit,
                     async move {
                         let result = super::directory::knock(&client, &target, via, reason).await;
+                        let result = result.map_err(|err| limit.told(err));
                         emit(ManageEvent::Knocked { request, result });
                     },
                     ManageEvent::Knocked {
@@ -1649,9 +1672,10 @@ impl Manager {
                 let refresh = self.refresh.clone();
                 let events_tx = self.events.clone();
                 let room_fail = room_id.clone();
+                let limit = Limit::changes(STEP, "the role was changed");
                 self.spawn_guarded_task(
                     "manage::set_role",
-                    Limit::changes(STEP, "the role was changed"),
+                    limit,
                     async move {
                         let result = match Int::new(level) {
                             None => {
@@ -1677,7 +1701,7 @@ impl Manager {
                                     emit_room_power(&events_tx, &r).await;
                                     bump_refresh(&refresh, &room_id);
                                 }
-                                res
+                                res.map_err(|err| limit.told(err))
                             }
                         };
                         emit(ManageEvent::Done {
@@ -1695,16 +1719,17 @@ impl Manager {
             }
             ManageCmd::SetName { room_id, name } => {
                 let room_fail = room_id.clone();
+                let limit = Limit::changes(STEP, "the room was renamed");
                 self.spawn_guarded_task(
                     "manage::set_name",
-                    Limit::changes(STEP, "the room was renamed"),
+                    limit,
                     async move {
                         let result = match room(&client, &room_id) {
                             Ok(room) => room
                                 .set_name(sanitize_line(&name))
                                 .await
                                 .map(|_| ())
-                                .map_err(|err| failed("rename the room", &err)),
+                                .map_err(|err| limit.told(failed("rename the room", &err))),
                             Err(err) => Err(err),
                         };
                         emit(ManageEvent::Done {
@@ -1726,9 +1751,10 @@ impl Manager {
                 let people_poke = self.people_poke.clone();
                 let own_refresh = self.own_refresh.clone();
                 let room_fail = room_id.clone();
+                let limit = Limit::changes(STEPS, "your name in this room was changed");
                 self.spawn_guarded_task(
                     "manage::set_own_name",
-                    Limit::changes(STEPS, "your name in this room was changed"),
+                    limit,
                     async move {
                         let result =
                             match super::people::set_room_display_name(&client, &room_id, name)
@@ -1741,7 +1767,7 @@ impl Manager {
                                     people_poke.notify_one();
                                     Ok(())
                                 }
-                                Err(err) => Err(err),
+                                Err(err) => Err(limit.told(err)),
                             };
                         emit(ManageEvent::Done {
                             room_id,
@@ -1758,16 +1784,17 @@ impl Manager {
             }
             ManageCmd::SetTopic { room_id, topic } => {
                 let room_fail = room_id.clone();
+                let limit = Limit::changes(STEP, "the topic was changed");
                 self.spawn_guarded_task(
                     "manage::set_topic",
-                    Limit::changes(STEP, "the topic was changed"),
+                    limit,
                     async move {
                         let result = match room(&client, &room_id) {
                             Ok(room) => room
                                 .set_room_topic(&sanitize(&topic))
                                 .await
                                 .map(|_| ())
-                                .map_err(|err| failed("change the topic", &err)),
+                                .map_err(|err| limit.told(failed("change the topic", &err))),
                             Err(err) => Err(err),
                         };
                         emit(ManageEvent::Done {
@@ -1805,9 +1832,10 @@ impl Manager {
                 let settings = self.notify.clone();
                 let relist = self.relist.clone();
                 let room_fail = room_id.clone();
+                let limit = Limit::changes(STEPS, "the notifications of this room were changed");
                 self.spawn_guarded_task(
                     "manage::set_notify",
-                    Limit::changes(STEPS, "the notifications of this room were changed"),
+                    limit,
                     async move {
                         let result = set_notify(&settings, &client, &room_id, level).await;
                         // The room list shows whether a room is muted. `settings` knows the
@@ -1819,7 +1847,7 @@ impl Manager {
                         emit(ManageEvent::Done {
                             room_id,
                             change: Change::Notify,
-                            result,
+                            result: result.map_err(|err| limit.told(err)),
                         });
                     },
                     ManageEvent::Done {
@@ -1906,7 +1934,7 @@ impl Manager {
                             .await
                             .is_ok_and(|s| s.is_encrypted())
                         {
-                            return Err("Encryption is already enabled in this room.".to_owned());
+                            return Err("Encryption is already enabled in this room.".into());
                         }
                         room.enable_encryption()
                             .await
@@ -1927,7 +1955,7 @@ impl Manager {
                         let (mime, bytes) =
                             super::people::prepare_avatar_upload(&client, source, metadata).await?;
                         rt::timeout(
-                            Duration::from_secs(60),
+                            super::people::UPLOAD_TIMEOUT,
                             room.upload_avatar(&mime, bytes, None),
                         )
                         .await
@@ -2025,9 +2053,10 @@ impl Manager {
                 let refresh = self.refresh.clone();
                 let client = self.client.clone();
                 let room_fail = room_id.clone();
+                let limit = Limit::changes(STEP, "the permissions were changed");
                 self.spawn_guarded_task(
                     "manage::set_permissions",
-                    Limit::changes(STEP, "the permissions were changed"),
+                    limit,
                     async move {
                         let result = match room(&client, &room_id) {
                             Ok(room) => {
@@ -2036,7 +2065,7 @@ impl Manager {
                                     emit_room_power(&events, &room).await;
                                     bump_refresh(&refresh, &room_id);
                                 }
-                                res
+                                res.map_err(|err| limit.told(err))
                             }
                             Err(err) => Err(err),
                         };
@@ -2061,7 +2090,7 @@ impl Manager {
             } => {
                 self.spawn_guarded_task(
                     "manage::create_space",
-                    Limit::changes(TASK_BUDGET, "the space was created"),
+                    super::spaces::CREATING,
                     super::spaces::answer_create(
                         self.client.clone(),
                         self.events.clone(),
@@ -2086,7 +2115,7 @@ impl Manager {
                 let child_fail = child_id.clone();
                 self.spawn_guarded_task(
                     "manage::edit_space",
-                    Limit::changes(STEPS, "the space was changed"),
+                    super::spaces::EDITING,
                     super::spaces::answer_edit(
                         self.client.clone(),
                         self.left.clone(),
@@ -2111,7 +2140,7 @@ impl Manager {
     fn spawn_setting<F, Fut>(&mut self, room_id: String, change: Change, limit: Limit, work: F)
     where
         F: FnOnce(Client, Room) -> Fut + SendOutsideWasm + 'static,
-        Fut: std::future::Future<Output = Result<(), String>> + SendOutsideWasm,
+        Fut: std::future::Future<Output = Result<(), Failed>> + SendOutsideWasm,
     {
         let client = self.client.clone();
         let events = self.events.clone();
@@ -2122,7 +2151,7 @@ impl Manager {
             limit,
             async move {
                 let result = match room(&client, &room_id) {
-                    Ok(room) => work(client, room).await,
+                    Ok(room) => work(client, room).await.map_err(|err| limit.told(err)),
                     Err(err) => Err(err),
                 };
                 if result.is_ok() {
@@ -2161,7 +2190,9 @@ impl Manager {
             limit,
             async move {
                 let result = match room(&client, &room_id) {
-                    Ok(room) => work(room).await.map_err(|err| failed(what, &err)),
+                    Ok(room) => work(room)
+                        .await
+                        .map_err(|err| limit.told(failed(what, &err))),
                     Err(err) => Err(err),
                 };
                 let _ = events.send(MatrixEvent::Manage(ManageEvent::Done {
@@ -2265,7 +2296,7 @@ impl Manager {
                 let _ = events.send(MatrixEvent::Manage(ManageEvent::Done {
                     room_id,
                     change,
-                    result,
+                    result: result.map_err(|err| limit.told(err)),
                 }));
             },
             ManageEvent::Done {
@@ -2294,31 +2325,79 @@ pub(super) fn room(client: &Client, room_id: &str) -> Result<Room, String> {
         .ok_or_else(|| "This room is not known yet.".to_owned())
 }
 
-/// "Could not join: …", with the reason in words a person can act on.
-pub(super) fn failed(what: &'static str, err: &matrix_sdk::Error) -> String {
-    failed_saying(what, what, err)
+/// Why something did not work, on its way to the user. Not words yet: where no answer came in
+/// time, a change may have been made all the same, and whoever tells the user has to say which
+/// of the two it was, a question or a change. (In a command of the [`Manager`]'s,
+/// [`Limit::told`] does.)
+#[must_use]
+#[derive(PartialEq, Eq)]
+pub(super) struct Failed {
+    text: String,
+    timed_out: bool,
 }
 
-/// [`failed`], for a change that may take longer than the SDK gives one request: after that,
-/// the server may have `done` it.
-pub(super) fn change_failed(
-    what: &'static str,
-    done: &'static str,
-    err: &matrix_sdk::Error,
-) -> String {
-    if crate::logsafe::kind(err).timed_out() {
-        requests::unsure(done)
-    } else {
-        failed(what, err)
+impl Failed {
+    /// "Could not …": nothing was changed, as with every question, or that is told with it.
+    pub(super) fn could_not(self) -> String {
+        self.text
     }
+
+    /// Of a change: the server may have `done` it if it did not answer in time.
+    pub(super) fn or_done(self, done: &'static str) -> String {
+        if self.timed_out {
+            requests::unsure(done)
+        } else {
+            self.text
+        }
+    }
+}
+
+/// Words that say all there is to say.
+impl From<String> for Failed {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            timed_out: false,
+        }
+    }
+}
+
+impl From<&str> for Failed {
+    fn from(text: &str) -> Self {
+        text.to_owned().into()
+    }
+}
+
+/// Hand-written: the text may hold the server's words.
+impl fmt::Debug for Failed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Failed")
+            .field("timed_out", &self.timed_out)
+            .finish_non_exhaustive()
+    }
+}
+
+/// "Could not join: …", with the reason in words a person can act on.
+pub(super) fn failed(what: &'static str, err: &matrix_sdk::Error) -> Failed {
+    failed_saying(what, what, err)
 }
 
 /// [`failed`] for a `shown` text that names a server or a person: the log gets `what`
 /// instead. The error's own text can name people, rooms and servers; its kind says
 /// enough there.
-pub(super) fn failed_saying(what: &'static str, shown: &str, err: &matrix_sdk::Error) -> String {
-    tracing::warn!(why = %crate::logsafe::kind(err), "could not {what}");
-    format!("Could not {shown}: {}", explain(err))
+pub(super) fn failed_saying(what: &'static str, shown: &str, err: &matrix_sdk::Error) -> Failed {
+    let why = crate::logsafe::kind(err);
+    tracing::warn!(%why, "could not {what}");
+    let timed_out = why.timed_out();
+    let why = if timed_out {
+        requests::TOO_SLOW.to_owned()
+    } else {
+        explain(err)
+    };
+    Failed {
+        text: format!("Could not {shown}: {why}"),
+        timed_out,
+    }
 }
 
 /// The server's own words, made safe and short.
@@ -2390,12 +2469,24 @@ fn explain_notify(err: &NotificationSettingsError) -> &'static str {
     }
 }
 
+/// Which step of a change of the notifications failed, for the log.
+fn notify_step(err: &NotificationSettingsError) -> &'static str {
+    match err {
+        NotificationSettingsError::UnableToAddPushRule => "a rule was not added",
+        NotificationSettingsError::UnableToRemovePushRule => "a rule was not removed",
+        NotificationSettingsError::UnableToUpdatePushRule => "a rule was not changed",
+        NotificationSettingsError::UnableToSavePushRules => "the rules were not saved",
+        NotificationSettingsError::RuleNotFound(_) => "a rule was not found",
+        NotificationSettingsError::InvalidParameter(_) => "a rule was not valid",
+    }
+}
+
 pub(super) async fn join(
     client: &Client,
     left: &super::left::LeftRooms,
     target: &str,
     via: &[String],
-) -> Result<String, String> {
+) -> Result<String, Failed> {
     let not_an_address = || "Could not join: that is not a room address.".to_owned();
     let target = RoomOrAliasId::parse(target).map_err(|_| not_an_address())?;
     let names = via_names(via);
@@ -2413,7 +2504,7 @@ pub(super) async fn join(
             let found = client
                 .resolve_room_alias(alias)
                 .await
-                .map_err(|err| failed("join", &err.into()))?;
+                .map_err(|err| failed("join", &err.into()).could_not())?;
             for server in found.servers {
                 if via.len() < VIA_MAX && !via.contains(&server) {
                     via.push(server);
@@ -2441,7 +2532,7 @@ pub(super) async fn join(
             if went_in {
                 Ok(room_id.to_string())
             } else {
-                Err(change_failed("join", "you joined the room", &err))
+                Err(failed("join", &err))
             }
         }
     }
@@ -2454,7 +2545,7 @@ async fn follow_tombstone(
     client: &Client,
     left: &super::left::LeftRooms,
     room_id: &str,
-) -> Result<String, String> {
+) -> Result<String, Failed> {
     let room = room(client, room_id)?;
     let target = room
         .successor_room()
@@ -2495,24 +2586,24 @@ async fn upgrade(
     client: &Client,
     bridges: &super::bridge::BridgeStates,
     room_id: &str,
-) -> Result<String, String> {
+) -> Result<String, Failed> {
     let room = room(client, room_id)?;
     if room.state() != RoomState::Joined {
-        return Err("Could not upgrade: you are not in this room.".to_owned());
+        return Err("Could not upgrade: you are not in this room.".into());
     }
     if room.is_tombstoned() {
-        return Err(crate::manage::UPGRADED_ALREADY.to_owned());
+        return Err(crate::manage::UPGRADED_ALREADY.into());
     }
     let levels = levels_or_why(room.power_levels().await)?;
     if !levels.user_can_send_state(room.own_user_id(), StateEventType::RoomTombstone) {
-        return Err(crate::manage::NO_UPGRADE_RIGHTS.to_owned());
+        return Err(crate::manage::NO_UPGRADE_RIGHTS.into());
     }
     let bridge = bridges.for_room(&room).await;
     if bridge.pending {
-        return Err("Could not upgrade yet: still looking whether the room is bridged.".to_owned());
+        return Err("Could not upgrade yet: still looking whether the room is bridged.".into());
     }
     if !bridge.bots.is_empty() || !bridge.networks.is_empty() {
-        return Err(crate::manage::BRIDGED_NO_UPGRADE.to_owned());
+        return Err(crate::manage::BRIDGED_NO_UPGRADE.into());
     }
     let version = suggested_version(client, STEP).await?;
     let request = UpgradeRequest::new(room.room_id().to_owned(), version);
@@ -2526,7 +2617,7 @@ async fn upgrade(
     )
     .await
     .map_err(|_| requests::unsure("the room was upgraded"))?
-    .map_err(|err| change_failed("upgrade the room", "the room was upgraded", &err.into()))?;
+    .map_err(|err| failed("upgrade the room", &err.into()))?;
     Ok(response.replacement_room.to_string())
 }
 
@@ -2536,7 +2627,7 @@ async fn suggested_version(client: &Client, budget: Duration) -> Result<RoomVers
     let versions = rt::timeout(budget, client.homeserver_capabilities().room_versions())
         .await
         .map_err(|_| requests::late("upgrade the room"))?
-        .map_err(|err| failed("upgrade the room", &err))?;
+        .map_err(|err| failed("upgrade the room", &err).could_not())?;
     Ok(versions.default)
 }
 
@@ -2584,7 +2675,7 @@ fn levels_or_why(
         Err(matrix_sdk_base::Error::InsufficientData) => {
             Err(crate::manage::PERMISSIONS_NOT_YET.to_owned())
         }
-        Err(err) => Err(failed("read the room's permissions", &err.into())),
+        Err(err) => Err(failed("read the room's permissions", &err.into()).could_not()),
     }
 }
 
@@ -2606,11 +2697,11 @@ async fn direct_chat(
     left: &super::left::LeftRooms,
     user_id: &str,
     create: bool,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, Failed> {
     let user = UserId::parse(user_id)
         .map_err(|_| "Could not start the chat: that is not a user ID.".to_owned())?;
     if client.user_id() == Some(&*user) {
-        return Err("That is your own user ID.".to_owned());
+        return Err("That is your own user ID.".into());
     }
     // Not a chat left here: it can look joined while it is not (see `super::left`), and
     // is kept out of the list, so opening it would wait for nothing. A new one is made.
@@ -2640,7 +2731,7 @@ async fn direct_chat(
     let created = client
         .create_dm(&user)
         .await
-        .map_err(|err| change_failed("start the chat", "the chat was started", &err))?;
+        .map_err(|err| failed("start the chat", &err))?;
     // Or the first messages could go out without a key for them.
     super::verify::know_member(&created, &user).await;
     Ok(Some(created.room_id().to_string()))
@@ -2652,7 +2743,7 @@ async fn create(
     topic: Option<String>,
     alias: Option<String>,
     encrypted: bool,
-) -> Result<String, String> {
+) -> Result<String, Failed> {
     let mut request = CreateRequest::new();
     request.name = Some(sanitize_line(&name));
     request.topic = topic.map(|topic| sanitize(&topic));
@@ -2678,11 +2769,11 @@ async fn create(
     let created = client
         .create_room(request)
         .await
-        .map_err(|err| change_failed("create the room", "the room was created", &err))?;
+        .map_err(|err| failed("create the room", &err))?;
     Ok(created.room_id().to_string())
 }
 
-async fn leave(client: &Client, room_id: &str) -> Result<(), String> {
+async fn leave(client: &Client, room_id: &str) -> Result<(), Failed> {
     let room = room(client, room_id)?;
     if matches!(
         room.state(),
@@ -2693,7 +2784,7 @@ async fn leave(client: &Client, room_id: &str) -> Result<(), String> {
             // What takes long may be what comes after leaving: forgetting an invitation, or
             // leaving the rooms before this one.
             Err(_) if matches!(room.state(), RoomState::Left | RoomState::Banned) => {}
-            Err(_) => return Err(requests::unsure("you left the room")),
+            Err(_) => return Err(requests::unsure("you left the room").into()),
         }
     }
     cleanup_left_room(client, &room).await;
@@ -2735,7 +2826,7 @@ async fn with_member<F>(
     user_id: &str,
     what: &'static str,
     work: F,
-) -> Result<(), String>
+) -> Result<(), Failed>
 where
     F: AsyncFnOnce(&Room, &UserId) -> matrix_sdk::Result<()>,
 {
@@ -2800,23 +2891,36 @@ async fn set_notify(
     client: &Client,
     room_id: &str,
     level: NotifyLevel,
-) -> Result<(), String> {
+) -> Result<(), Failed> {
     let room = room(client, room_id)?;
     let mode = match level {
         NotifyLevel::All => RoomNotificationMode::AllMessages,
         NotifyLevel::Mentions => RoomNotificationMode::MentionsAndKeywordsOnly,
         NotifyLevel::Mute => RoomNotificationMode::Mute,
     };
-    settings
-        .set_room_notification_mode(room.room_id(), mode)
-        .await
-        .map_err(|err| {
-            tracing::warn!("could not change the room's notifications");
-            format!(
+    // The SDK does not keep why a request failed. One that nobody answered takes all the time
+    // that one gets, though, and a refusal is there long before.
+    let mut change = std::pin::pin!(settings.set_room_notification_mode(room.room_id(), mode));
+    let soon = STEP.saturating_sub(Duration::from_secs(1));
+    let (changed, timed_out) = match rt::timeout(soon, &mut change).await {
+        Ok(changed) => (changed, false),
+        Err(_) => (change.await, true),
+    };
+    changed.map_err(|err| {
+        let why = if timed_out {
+            crate::logsafe::TIMED_OUT
+        } else {
+            crate::logsafe::Why::Word(notify_step(&err))
+        };
+        tracing::warn!(%why, "could not change the room's notifications");
+        Failed {
+            text: format!(
                 "Could not change the notifications: {}",
                 explain_notify(&err)
-            )
-        })
+            ),
+            timed_out,
+        }
+    })
 }
 
 // ----- the details of a room ---------------------------------------------------------
@@ -3221,7 +3325,7 @@ async fn fetch_member_events(
     let response = rt::timeout(MEMBERS_TIMEOUT, client.send(request))
         .await
         .map_err(|_| "The member list took too long to arrive.".to_owned())?
-        .map_err(|err| failed("load the member list", &err.into()))?;
+        .map_err(|err| failed("load the member list", &err.into()).could_not())?;
     Ok(parse_member_events(&response.chunk))
 }
 
@@ -3454,7 +3558,7 @@ async fn fetch_local_aliases(client: &Client, room: &Room) -> Result<Vec<String>
     let resp = rt::timeout(Duration::from_secs(5), client.send(req))
         .await
         .map_err(|_| "Asking for local room addresses took too long.".to_owned())?
-        .map_err(|err| failed("list local addresses", &err.into()))?;
+        .map_err(|err| failed("list local addresses", &err.into()).could_not())?;
     let mut aliases: Vec<String> = resp
         .aliases
         .into_iter()
@@ -3518,11 +3622,11 @@ pub(super) fn prepare_permissions_update(
         .map_err(|err| format!("Could not build room permissions: {err}"))
 }
 
-async fn set_room_permissions(room: &Room, next: &RoomPermissions) -> Result<(), String> {
+async fn set_room_permissions(room: &Room, next: &RoomPermissions) -> Result<(), Failed> {
     let pl = room
         .power_levels()
         .await
-        .map_err(|err| failed("read room permissions", &err.into()))?;
+        .map_err(|err| failed("read room permissions", &err.into()).could_not())?;
     let content = prepare_permissions_update(&pl, room.own_user_id(), next)?;
     room.send_state_event(content)
         .await
@@ -4232,6 +4336,18 @@ pub(super) mod tests {
     /// nothing says that it could not be done.
     #[tokio::test]
     async fn a_change_without_an_answer_is_told_as_not_known_and_a_small_one_soon() {
+        changes_without_an_answer(None).await;
+    }
+
+    /// Natively the SDK gives a request up after thirty seconds itself, before some commands
+    /// have used up their time, and at the same moment as others.
+    #[tokio::test]
+    async fn a_change_whose_request_the_sdk_gave_up_is_told_as_not_known() {
+        changes_without_an_answer(Some(Duration::from_millis(29_500))).await;
+    }
+
+    /// `patience`: how long the SDK waits for an answer, if not for ever.
+    async fn changes_without_an_answer(patience: Option<Duration>) {
         use crate::matrix::spaces::fake;
 
         const ROOM: &str = "!room:localhost";
@@ -4269,6 +4385,9 @@ pub(super) mod tests {
                 if changes(request) {
                     return Some(fake::Reply::Never);
                 }
+                if fake::asks_for_the_limit(request) {
+                    return Some(fake::Reply::Json(fake::UPLOADS.into()));
+                }
                 let path = request.path.as_str();
                 if path.contains("/state/m.room.encryption/") {
                     let none = serde_json::json!({ "errcode": "M_NOT_FOUND", "error": "" });
@@ -4287,10 +4406,24 @@ pub(super) mod tests {
             }),
         )
         .await;
-        let client = fake::waiting_client(&server).await;
+        let client = match patience {
+            Some(patience) => fake::impatient_client(&server, patience).await,
+            None => fake::waiting_client(&server).await,
+        };
         let left = LeftRooms::default();
         let (mut manager, mut received) = commands(&client, &left).await;
 
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::new(2, 2)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let picture = crate::upload::Source::Bytes {
+            name: "rats.png".to_owned(),
+            mime: "image/png".to_owned(),
+            data: png.into_inner().into(),
+            video: None,
+            small: None,
+        };
         let (room_id, user_id) = (|| ROOM.to_owned(), || BOB.to_owned());
         let some = |text: &str| Some(text.to_owned());
         let commands: Vec<(ManageCmd, u64, &str)> = vec![
@@ -4402,6 +4535,15 @@ pub(super) mod tests {
                 ManageCmd::RemoveRoomAvatar { room_id: room_id() },
                 30,
                 "the room picture was removed",
+            ),
+            (
+                ManageCmd::SetRoomAvatar {
+                    room_id: room_id(),
+                    source: picture,
+                    metadata: crate::picture_metadata::Metadata::Keep,
+                },
+                60,
+                "the room picture was changed",
             ),
             (
                 ManageCmd::SetAddresses {
@@ -4574,9 +4716,12 @@ pub(super) mod tests {
                 "{name}"
             );
             let limit = Duration::from_secs(seconds);
-            // It ends with its own limit, some of which went by before the request.
+            // It ends with its own limit, some of which went by before the request; or with the
+            // SDK's, where that comes first. (Pictures, upgrades and notifications have one of
+            // their own there.)
             assert!(
-                took <= limit + Duration::from_secs(2) && took + Duration::from_secs(5) > limit,
+                took <= limit + Duration::from_secs(2)
+                    && took + Duration::from_secs(5) > patience.unwrap_or(limit).min(limit),
                 "{name} took {took:?}"
             );
         }
@@ -4650,6 +4795,67 @@ pub(super) mod tests {
             );
             assert!(took < Duration::from_secs(most), "{was}: {took:?}");
             assert!(left.gone(&room));
+        }
+    }
+
+    /// The SDK tries three times to change the notifications, and says no more in the end than
+    /// that it did not work.
+    #[tokio::test]
+    async fn notifications_that_were_refused_only_after_a_try_without_an_answer_are_not_known() {
+        use crate::matrix::spaces::fake;
+
+        let changes = |request: &fake::Request| {
+            request.method == "PUT" && request.path.contains("/pushrules/")
+        };
+        for (silent_at_first, says) in [
+            (
+                true,
+                "It is not known whether the notifications of this room were changed: the server \
+                 did not answer in time",
+            ),
+            (
+                false,
+                "Could not change the notifications: the server did not take the change; try \
+                 again in a moment",
+            ),
+        ] {
+            let tries = std::sync::atomic::AtomicUsize::new(0);
+            let server = fake::Server::answering(
+                serde_json::json!({ "join": { "!room:localhost": fake::joined(false, vec![]) } }),
+                Box::new(move |request| {
+                    changes(request).then(|| {
+                        let nth = tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if nth == 0 && silent_at_first {
+                            fake::Reply::Never
+                        } else {
+                            fake::Reply::Status(403, r#"{"errcode":"M_FORBIDDEN"}"#.into())
+                        }
+                    })
+                }),
+            )
+            .await;
+            let patience = Duration::from_millis(29_500);
+            let client = fake::impatient_client(&server, patience).await;
+            let (mut manager, mut received) = commands(&client, &LeftRooms::default()).await;
+            let command = ManageCmd::SetNotify {
+                room_id: "!room:localhost".into(),
+                level: NotifyLevel::Mute,
+            };
+            let event = if silent_at_first {
+                unanswered(&server, &mut manager, &mut received, command, changes)
+                    .await
+                    .0
+            } else {
+                manager.handle(command);
+                loop {
+                    if let MatrixEvent::Manage(event) = received.recv().await.unwrap()
+                        && is_answer(&event)
+                    {
+                        break event;
+                    }
+                }
+            };
+            assert_eq!(told(event), says);
         }
     }
 

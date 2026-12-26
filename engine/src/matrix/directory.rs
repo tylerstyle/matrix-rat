@@ -14,7 +14,7 @@ use tokio::sync::Mutex;
 
 use super::MatrixEvent;
 use super::left::LeftRooms;
-use super::manage::{failed, failed_saying};
+use super::manage::{Failed, failed, failed_saying};
 use super::paging::Paging;
 use super::safety::safe_mxc;
 use crate::rt;
@@ -503,7 +503,7 @@ pub(super) async fn knock(
     target: &str,
     via: Vec<String>,
     reason: Option<String>,
-) -> Result<String, String> {
+) -> Result<String, Failed> {
     let target_id: OwnedRoomOrAliasId = <&RoomOrAliasId>::try_from(target.trim())
         .map(ToOwned::to_owned)
         .map_err(|_| "Enter a valid room address (#room:server or !id:server).".to_owned())?;
@@ -534,8 +534,9 @@ fn friendly_directory_error(err: &matrix_sdk::Error, server: Option<&str>) -> St
                 "search another server's room directory",
                 &format!("search {s}'s room directory"),
                 err,
-            ),
-            None => failed("search public rooms", err),
+            )
+            .could_not(),
+            None => failed("search public rooms", err).could_not(),
         },
     }
 }
@@ -545,16 +546,16 @@ fn friendly_preview_error(err: &matrix_sdk::Error) -> String {
         Some(ErrorKind::NotFound) => "Room not found.".to_owned(),
         Some(ErrorKind::Forbidden) => "You cannot preview this private room.".to_owned(),
         Some(ErrorKind::Unrecognized) => "That server does not support room previews.".to_owned(),
-        _ => failed("load room preview", err),
+        _ => failed("load room preview", err).could_not(),
     }
 }
 
-fn friendly_knock_error(err: &matrix_sdk::Error) -> String {
+fn friendly_knock_error(err: &matrix_sdk::Error) -> Failed {
     match err.client_api_error_kind() {
-        Some(ErrorKind::Forbidden) => "You cannot ask to join this room.".to_owned(),
-        Some(ErrorKind::NotFound) => "Room not found.".to_owned(),
+        Some(ErrorKind::Forbidden) => "You cannot ask to join this room.".into(),
+        Some(ErrorKind::NotFound) => "Room not found.".into(),
         Some(ErrorKind::UnsupportedRoomVersion) => {
-            "This room uses a version your server does not support.".to_owned()
+            "This room uses a version your server does not support.".into()
         }
         _ => failed("ask to join", err),
     }

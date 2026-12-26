@@ -25,7 +25,7 @@ use matrix_sdk_ui::spaces::SpaceFilter;
 
 use super::MatrixEvent;
 use super::left::LeftRooms;
-use super::manage::{ManageEvent, change_failed, failed};
+use super::manage::{Failed, Limit, ManageEvent, STEPS, TASK_BUDGET, failed};
 use crate::rt;
 use crate::text::{sanitize, sanitize_line, truncate};
 use crate::time::Instant;
@@ -406,6 +406,10 @@ impl SpaceEdit {
     }
 }
 
+/// How long making a space, and changing what is in one, may take.
+pub(super) const CREATING: Limit = Limit::changes(TASK_BUDGET, "the space was created");
+pub(super) const EDITING: Limit = Limit::changes(STEPS, "the space was changed");
+
 /// Creates the space and tells who asked which it is, or why there is none.
 pub(super) async fn answer_create(
     client: Client,
@@ -418,7 +422,7 @@ pub(super) async fn answer_create(
     let result = create_space(&client, name, topic, alias).await;
     let _ = events.send(MatrixEvent::Manage(ManageEvent::SpaceCreated {
         request,
-        result,
+        result: result.map_err(|err| CREATING.told(err)),
     }));
 }
 
@@ -440,7 +444,7 @@ pub(super) async fn answer_edit(
         space_id,
         child_id,
         edit,
-        result,
+        result: result.map_err(|err| EDITING.told(err)),
     }));
 }
 
@@ -450,7 +454,7 @@ async fn create_space(
     name: String,
     topic: Option<String>,
     alias: Option<String>,
-) -> Result<String, String> {
+) -> Result<String, Failed> {
     let mut request = CreateRequest::new();
     request.name = Some(sanitize_line(&name));
     request.topic = topic.map(|topic| sanitize(&topic));
@@ -471,7 +475,7 @@ async fn create_space(
     let created = client
         .create_room(request)
         .await
-        .map_err(|err| change_failed("create the space", "the space was created", &err))?;
+        .map_err(|err| failed("create the space", &err))?;
     Ok(created.room_id().to_string())
 }
 
@@ -483,24 +487,25 @@ async fn edit_space(
     space_id: &str,
     child_id: &str,
     edit: SpaceEdit,
-) -> Result<(), String> {
+) -> Result<(), Failed> {
     let what = edit.what();
     let space = super::manage::room(client, space_id)?;
     let child =
         RoomId::parse(child_id).map_err(|_| format!("Could not {what}: that is not a room id."))?;
     if space.state() != RoomState::Joined || left.gone(&space) || !space.is_space() {
-        return Err(format!("Could not {what}: you are not in that space."));
+        return Err(format!("Could not {what}: you are not in that space.").into());
     }
     if !may_edit(&space, left).await {
         return Err(format!(
             "Could not {what}: you are not allowed to change the rooms of this space."
-        ));
+        )
+        .into());
     }
     let own = space.own_user_id().to_owned();
     match edit {
         SpaceEdit::Add => {
             if child == space.room_id() {
-                return Err("A space cannot be put into itself.".to_owned());
+                return Err("A space cannot be put into itself.".into());
             }
             let room = client
                 .get_room(&child)
@@ -508,7 +513,7 @@ async fn edit_space(
                 .ok_or_else(|| format!("Could not {what}: you are not in that room."))?;
             // Sent again, its order and suggestion would be lost.
             if child_content(&space, &child).await.is_some() {
-                return Err(format!("Could not {what}: it is in this space already."));
+                return Err(format!("Could not {what}: it is in this space already.").into());
             }
             let content = SpaceChildEventContent::new(route(&room, &own).await);
             space
@@ -531,7 +536,7 @@ async fn edit_space(
         }
         SpaceEdit::Suggest(on) => {
             let Some(mut content) = child_content(&space, &child).await else {
-                return Err(format!("Could not {what}: it is no longer in this space."));
+                return Err(format!("Could not {what}: it is no longer in this space.").into());
             };
             // Servers and order stay as they are.
             content.suggested = on;
@@ -1008,26 +1013,27 @@ mod tests {
         for id in ["!gone:localhost", "!held:localhost"] {
             left.mark(&RoomId::parse(id).unwrap());
         }
+        let edited = async |child: &str, edit| {
+            let done = edit_space(&client, &left, SPACE, child, edit).await;
+            done.map_err(Failed::could_not)
+        };
         // A room left here, though it looks joined, is not put into the space.
         assert_eq!(
-            edit_space(&client, &left, SPACE, "!gone:localhost", SpaceEdit::Add).await,
+            edited("!gone:localhost", SpaceEdit::Add).await,
             Err("Could not add the room to the space: you are not in that room.".to_owned())
         );
         assert!(server.sent_state(SPACE).is_empty());
         assert!(server.sent_state("!gone:localhost").is_empty());
         // One that is taken out keeps its own link to the space: it is not ours to
         // change any more.
-        assert_eq!(
-            edit_space(&client, &left, SPACE, "!held:localhost", SpaceEdit::Remove).await,
-            Ok(())
-        );
+        assert_eq!(edited("!held:localhost", SpaceEdit::Remove).await, Ok(()));
         assert_eq!(server.sent_state(SPACE).len(), 1);
         assert!(server.sent_state("!held:localhost").is_empty());
         // Nothing at all is changed in a space left here.
         left.mark(&RoomId::parse(SPACE).unwrap());
         for edit in [SpaceEdit::Add, SpaceEdit::Remove, SpaceEdit::Suggest(true)] {
             assert_eq!(
-                edit_space(&client, &left, SPACE, "!held:localhost", edit).await,
+                edited("!held:localhost", edit).await,
                 Err(format!(
                     "Could not {}: you are not in that space.",
                     edit.what()
@@ -1601,6 +1607,14 @@ pub(super) mod fake {
         String::from_utf8_lossy(&out).into_owned()
     }
 
+    /// Whether it is asked how much may be uploaded, and [`UPLOADS`] then. (Usually the server
+    /// does not say: the worker tells the interface of a limit it hears of.)
+    pub fn asks_for_the_limit(request: &Request) -> bool {
+        request.path.ends_with("/config")
+    }
+
+    pub const UPLOADS: &str = r#"{"m.upload.size":50000000}"#;
+
     /// What a homeserver says that has nothing to tell.
     fn usual(request: &Request, sync: &str) -> String {
         let path = request.path.as_str();
@@ -1627,6 +1641,13 @@ pub(super) mod fake {
     /// [`client`], whose requests end only with an answer, as the browser's do.
     pub async fn waiting_client(server: &Server) -> Client {
         let requests = RequestConfig::new().timeout(None::<Duration>);
+        signed_in(server, Client::builder().request_config(requests)).await
+    }
+
+    /// [`client`], whose requests are given up after `patience`, as the terminal's are, and
+    /// not tried again.
+    pub async fn impatient_client(server: &Server, patience: Duration) -> Client {
+        let requests = RequestConfig::new().timeout(patience).disable_retry();
         signed_in(server, Client::builder().request_config(requests)).await
     }
 

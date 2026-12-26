@@ -20,8 +20,8 @@ use tokio::sync::{Notify, watch};
 use super::MatrixEvent;
 use super::left::LeftRooms;
 use super::manage::{
-    MemberRole, MemberStatus, RoomMember, build_member, failed, numeric_level, role as member_role,
-    room as resolve_room,
+    Failed, MemberRole, MemberStatus, RoomMember, build_member, failed, numeric_level,
+    role as member_role, room as resolve_room,
 };
 use super::on_server::{self, NoState};
 use super::{requests, safety};
@@ -36,7 +36,7 @@ use crate::upload;
 /// Bound profile and cross-signing queries so an unreachable peer homeserver cannot stall the UI.
 const PROFILE_TIMEOUT: Duration = Duration::from_secs(15);
 const KEYS_TIMEOUT: Duration = Duration::from_secs(5);
-const UPLOAD_TIMEOUT: Duration = Duration::from_secs(60);
+pub(super) const UPLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Policy bounds for falling back to server queries in [`collect_shared_rooms`] when a room's
 /// local member store is unsynced or stale:
@@ -1815,7 +1815,7 @@ pub(super) async fn set_display_name(client: &Client, name: Option<String>) -> R
         .account()
         .set_display_name(cleaned.as_deref())
         .await
-        .map_err(|err| failed("update your display name", &err))
+        .map_err(|err| failed("update your display name", &err).or_done("your display name was changed"))
 }
 
 /// Reads and validates an image, a local file or bytes in memory, for either an account
@@ -1913,12 +1913,12 @@ pub(super) async fn set_avatar(
     let mxc = rt::timeout(UPLOAD_TIMEOUT, client.account().upload_avatar(&mime, bytes))
         .await
         .map_err(|_| "Uploading the avatar took too long.".to_owned())?
-        .map_err(|err| failed("upload your avatar", &err))?;
+        .map_err(|err| failed("upload your avatar", &err).could_not())?;
     client
         .account()
         .set_avatar_url(Some(&mxc))
         .await
-        .map_err(|err| failed("update your avatar", &err))
+        .map_err(|err| failed("update your avatar", &err).or_done("your avatar was changed"))
 }
 
 pub(super) async fn remove_avatar(client: &Client) -> Result<(), String> {
@@ -1926,14 +1926,14 @@ pub(super) async fn remove_avatar(client: &Client) -> Result<(), String> {
         .account()
         .set_avatar_url(None)
         .await
-        .map_err(|err| failed("remove your avatar", &err))
+        .map_err(|err| failed("remove your avatar", &err).or_done("your avatar was removed"))
 }
 
 pub(super) async fn set_room_display_name(
     client: &Client,
     room_id: &str,
     name: Option<String>,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, Failed> {
     const WHAT: &str = "update your name in this room";
     let room = resolve_room(client, room_id)?;
     let target_name = match clean_name(name.as_deref()) {
@@ -1959,7 +1959,7 @@ pub(super) async fn set_room_display_name(
         .map_err(|err| failed(WHAT, &err.into()))?;
     // Sent back, it would also change our membership: only while we are in the room.
     if content.membership != MembershipState::Join {
-        return Err("Could not update your name in this room: you are not in it.".to_owned());
+        return Err("Could not update your name in this room: you are not in it.".into());
     }
     // The profile stays (avatar and the like); what belongs to the join itself does not: who
     // authorised it (a restricted room), a third-party invite, the join's reason.
@@ -2028,7 +2028,7 @@ fn profile_error(err: &matrix_sdk::Error) -> String {
     match err.client_api_error_kind() {
         Some(ErrorKind::NotFound) => "User not found.".to_owned(),
         Some(ErrorKind::Forbidden) => "This server does not share that profile.".to_owned(),
-        _ => failed("look up that user", err),
+        _ => failed("look up that user", err).could_not(),
     }
 }
 
@@ -2149,6 +2149,12 @@ mod tests {
         }
     }
 
+    /// Our name in the room, changed; or what a user is told whose change this was.
+    async fn named(client: &Client, name: Option<&str>) -> Result<Option<String>, String> {
+        let changed = set_room_display_name(client, ROOM, name.map(str::to_owned)).await;
+        changed.map_err(|err| err.or_done("your name was changed"))
+    }
+
     #[tokio::test]
     async fn a_name_in_a_room_changes_nothing_else_of_our_membership() {
         let server = saying_of_members(Reply::Json(
@@ -2163,7 +2169,7 @@ mod tests {
         ))
         .await;
         let client = fake::client(&server).await;
-        let applied = set_room_display_name(&client, ROOM, Some("Al".into())).await;
+        let applied = named(&client, Some("Al")).await;
         assert_eq!(applied, Ok(Some("Al".to_owned())));
         assert_eq!(
             server.sent_state(ROOM),
@@ -2200,9 +2206,7 @@ mod tests {
         ] {
             let server = saying_of_members(answer).await;
             let client = fake::client(&server).await;
-            let said = set_room_display_name(&client, ROOM, Some("Al".into()))
-                .await
-                .unwrap_err();
+            let said = named(&client, Some("Al")).await.unwrap_err();
             let said = said.strip_prefix(COULD_NOT).unwrap();
             assert!(said.starts_with(why), "{said}");
             assert!(server.sent_state(ROOM).is_empty());
@@ -2218,12 +2222,9 @@ mod tests {
         // Nothing answers from here on: the clock goes straight to the next limit.
         tokio::time::pause();
         let began = tokio::time::Instant::now();
-        let result = tokio::time::timeout(
-            STEP * 10,
-            set_room_display_name(&client, ROOM, Some("Al".into())),
-        )
-        .await
-        .expect("waited for ever");
+        let result = tokio::time::timeout(STEP * 10, named(&client, Some("Al")))
+            .await
+            .expect("waited for ever");
         assert_eq!(
             result,
             Err(format!(
@@ -2247,7 +2248,7 @@ mod tests {
         let client = fake::waiting_client(&server).await;
         tokio::time::pause();
         let began = tokio::time::Instant::now();
-        let clearing = set_room_display_name(&client, ROOM, None);
+        let clearing = named(&client, None);
         let result = tokio::time::timeout(STEP * 10, clearing)
             .await
             .expect("waited for ever");

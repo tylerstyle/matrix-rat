@@ -131,13 +131,13 @@ pub(super) async fn pin(
 ) -> Result<Vec<String>, String> {
     let eid = EventId::parse(event_id).map_err(|_| "That is not a valid message ID.".to_owned())?;
     if pinned {
-        room.pin_event(&eid)
-            .await
-            .map_err(|err| manage::failed("pin that message", &err))?;
+        room.pin_event(&eid).await.map_err(|err| {
+            manage::failed("pin that message", &err).or_done("the message was pinned")
+        })?;
     } else {
-        room.unpin_event(&eid)
-            .await
-            .map_err(|err| manage::failed("unpin that message", &err))?;
+        room.unpin_event(&eid).await.map_err(|err| {
+            manage::failed("unpin that message", &err).or_done("the message was unpinned")
+        })?;
     }
     lock_or_recover(cache).invalidate_room_event(room.room_id().as_str(), event_id);
     let existing = match room.pinned_event_ids() {
@@ -173,7 +173,7 @@ pub(super) async fn fetch_pinned(
             Err(err) => {
                 return (
                     Vec::new(),
-                    Some(manage::failed("load pinned messages", &err)),
+                    Some(manage::failed("load pinned messages", &err).could_not()),
                 );
             }
         },
@@ -623,7 +623,10 @@ pub(super) async fn forward_message(
                     to_room
                         .send(RoomMessageEventContent::new(msgtype))
                         .await
-                        .map_err(|err| manage::failed("forward that message", &err))?;
+                        .map_err(|err| {
+                            manage::failed("forward that message", &err)
+                                .or_done("the message was forwarded")
+                        })?;
                     return Ok(());
                 }
                 // Cross-boundary forwarding: download decrypted bytes and re-upload appropriately.
@@ -633,7 +636,10 @@ pub(super) async fn forward_message(
                 to_room
                     .send(RoomMessageEventContent::new(msgtype))
                     .await
-                    .map_err(|err| manage::failed("forward that message", &err))?;
+                    .map_err(|err| {
+                        manage::failed("forward that message", &err)
+                            .or_done("the message was forwarded")
+                    })?;
                 Ok(())
             }
         }
@@ -649,10 +655,10 @@ pub(super) async fn forward_message(
                         orig.content.info.clone(),
                         url,
                     );
-                    to_room
-                        .send(content)
-                        .await
-                        .map_err(|err| manage::failed("forward that sticker", &err))?;
+                    to_room.send(content).await.map_err(|err| {
+                        manage::failed("forward that sticker", &err)
+                            .or_done("the sticker was forwarded")
+                    })?;
                     Ok(())
                 }
                 source => {
@@ -817,7 +823,7 @@ async fn forward_media_reupload_within(
     )
     .await
     .map_err(|_| "Could not forward media: uploading took too long.".to_owned())?
-    .map_err(|err| manage::failed("forward that media", &err))?;
+    .map_err(|err| manage::failed("forward that media", &err).or_done("it was forwarded"))?;
     Ok(())
 }
 

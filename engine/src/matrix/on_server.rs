@@ -43,7 +43,7 @@ impl NoState {
     /// For the user: could not `what`, and why. The log gets a line too.
     pub fn told(self, what: &'static str) -> String {
         match self {
-            Self::NotThere(err) | Self::Failed(err) => failed(what, &err.into()),
+            Self::NotThere(err) | Self::Failed(err) => failed(what, &err.into()).could_not(),
             Self::Late => requests::late(what),
         }
     }
