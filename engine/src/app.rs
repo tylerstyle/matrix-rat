@@ -2244,6 +2244,8 @@ impl App {
             && !self.message_holds_leaving(crate::recovery::Leave::Quit)
         {
             self.should_quit = true;
+        } else {
+            self.asks_for_it_again();
         }
     }
 

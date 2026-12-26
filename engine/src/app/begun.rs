@@ -727,6 +727,11 @@ mod tests {
         assert_eq!(app.take_os_requests(), [OsRequest::ApplyUpdate]);
     }
 
+    #[test]
+    fn ctrl_q_that_is_held_down_does_not_throw_a_message_begun_away() {
+        crate::app::again::ctrl_q_that_is_held_down_does_not_quit(|| begun("see you").0);
+    }
+
     /// Quit and Reload say what would be lost and wait; asked a second time, they go.
     #[test]
     fn quitting_with_a_message_begun_asks_first() {

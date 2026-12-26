@@ -1883,3 +1883,36 @@ fn a_key_that_is_held_down_asks_about_a_large_file_and_saves_none() {
         }
     }
 }
+
+/// Presses Ctrl-Q and holds it down for `long`, as `kind` says it.
+fn hold_ctrl_q(app: &mut App, clock: &GivenClock, kind: KeyEventKind, long: Duration) {
+    const REPEATS: Duration = Duration::from_millis(40);
+    let quit = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL);
+    app.on_event(InputEvent::Key(quit));
+    clock.pass(Duration::from_millis(500));
+    for _ in 0..long.as_millis() / REPEATS.as_millis() {
+        app.on_event(InputEvent::Key(KeyEvent { kind, ..quit }));
+        clock.pass(REPEATS);
+    }
+}
+
+/// While something would be lost Ctrl-Q asks for another one, and holding it down is none:
+/// neither right after it asked, nor once that is too long ago to be an answer. So it is in a
+/// window, with `lost` there, and in the chat.
+pub(super) fn ctrl_q_that_is_held_down_does_not_quit(lost: impl Fn() -> App) {
+    let quit = InputEvent::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL));
+    for kind in [KeyEventKind::Repeat, KeyEventKind::Press] {
+        for seconds in [2, 12] {
+            let clock = GivenClock::start();
+            let mut app = lost();
+            hold_ctrl_q(&mut app, &clock, kind, Duration::from_secs(seconds));
+            assert!(!app.should_quit(), "{kind:?}, {seconds} s");
+        }
+        let clock = GivenClock::start();
+        let mut app = lost();
+        hold_ctrl_q(&mut app, &clock, kind, Duration::from_secs(2));
+        clock.pass(GUARD);
+        app.on_event(quit.clone());
+        assert!(app.should_quit(), "{kind:?}: pressed again");
+    }
+}

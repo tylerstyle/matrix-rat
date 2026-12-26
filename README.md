@@ -1294,7 +1294,8 @@ There is no command that lists or removes profiles; a profile is its two folders
   thread, open `$EDITOR`, close the chat, switch to another window or press `Ctrl-Z`; the
   recording then waits in the chat it was begun in. `Esc` (with no popup open, while
   still recording) and logging out throw it away. Quitting would too, so the first Quit
-  (`Ctrl-Q`) only says so, and a second one within a few seconds leaves anyway. In the browser the update's **Reload** asks the same way, an update
+  (`Ctrl-Q`) only says so, and a second one within a few seconds leaves anyway (holding the
+  key down does not). In the browser the update's **Reload** asks the same way, an update
   started in another tab waits until the voice message is sent or taken off, and closing
   the tab asks first. At 5 minutes it stops by
   itself and is kept. One plays nothing while recording: a sound that plays (including a

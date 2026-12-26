@@ -1476,6 +1476,17 @@ mod tests {
         assert!(app.should_quit(), "asked twice: it goes");
     }
 
+    #[test]
+    fn ctrl_q_that_is_held_down_does_not_throw_a_voice_message_away() {
+        crate::app::again::ctrl_q_that_is_held_down_does_not_quit(|| {
+            let mut app = offered();
+            app.set_focus(Pane::Composer);
+            app.perform(Action::RecordVoice);
+            let _request = recording(&mut app);
+            app
+        });
+    }
+
     /// "Quit again" was asked about the recording of the session that ended: for the next
     /// one's the first Quit asks anew, however soon it comes.
     #[test]
