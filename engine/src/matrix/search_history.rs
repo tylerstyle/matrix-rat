@@ -277,6 +277,8 @@ pub(super) struct SearchHistory {
     start_delay: Duration,
     /// See [`SETTLE`].
     settle: Duration,
+    /// See [`ROOM_PACING`].
+    room_pacing: Duration,
     /// The run going is at its work: past its delay, not yet through.
     going: Arc<AtomicBool>,
     /// In-flight background `INDEXING` mark write from [`Self::stop_in_background`],
@@ -316,6 +318,7 @@ impl SearchHistory {
             looked_for_leftovers: false,
             start_delay: START_DELAY,
             settle: SETTLE,
+            room_pacing: ROOM_PACING,
             going: Arc::new(AtomicBool::new(false)),
             #[cfg(not(target_family = "wasm"))]
             pending_indexing: None,
@@ -466,6 +469,7 @@ impl SearchHistory {
                     },
                     leftovers: !self.looked_for_leftovers,
                     settle: self.settle,
+                    room_pacing: self.room_pacing,
                     going: self.going.clone(),
                     #[cfg(not(target_family = "wasm"))]
                     prev_indexing: self.pending_indexing.take(),
@@ -523,6 +527,7 @@ struct How {
     delay: Duration,
     leftovers: bool,
     settle: Duration,
+    room_pacing: Duration,
     going: Arc<AtomicBool>,
     #[cfg(not(target_family = "wasm"))]
     prev_indexing: Option<tokio::task::JoinHandle<()>>,
@@ -777,7 +782,7 @@ async fn run(client: Client, how: How, mut marks: Marks, mut ended: EndReport) {
             Some(Sweep::Index) => index_stored(cache, &marks).await,
             None => {}
         }
-        deepen(&client, cache, &mut marks).await
+        deepen(&client, cache, &mut marks, how.room_pacing).await
     };
     match rt::timeout(TIME_LIMIT, work).await {
         // Stopped, as at the time limit: the setting may try again.
@@ -811,7 +816,12 @@ async fn run(client: Client, how: How, mut marks: Marks, mut ended: EndReport) {
 /// Here each room is held while it is walked, so every batch goes on from the last: back
 /// to 13 weeks, the room's start, or [`MAX_BATCHES`]. One room at a time, so at most one
 /// room's older events are in memory; the room shrinks back when it is let go.
-async fn deepen(client: &Client, cache: &EventCache, marks: &mut Marks) -> Deepened {
+async fn deepen(
+    client: &Client,
+    cache: &EventCache,
+    marks: &mut Marks,
+    room_pacing: Duration,
+) -> Deepened {
     let back_ms = u64::from(BACK_DAYS) * 24 * 60 * 60 * 1000;
     let oldest = u64::from(MilliSecondsSinceUnixEpoch::now().get()).saturating_sub(back_ms);
     let mut rooms = client.joined_rooms();
@@ -826,7 +836,7 @@ async fn deepen(client: &Client, cache: &EventCache, marks: &mut Marks) -> Deepe
             continue;
         }
         if asked {
-            rt::sleep(ROOM_PACING).await;
+            rt::sleep(room_pacing).await;
         } else if walked {
             rt::sleep(STORED_PACING).await;
         }
@@ -1369,8 +1379,8 @@ mod tests {
         }
 
         /// The setting off (or the session's end) stops the run at once: nothing more is
-        /// asked of the server. (Unstopped, the run would ask for the next room a second
-        /// later.)
+        /// asked of the server. (Unstopped, the run would ask for the next room after
+        /// `room_pacing`.)
         #[tokio::test(flavor = "multi_thread")]
         async fn stopped_it_asks_nothing_more() {
             let server = fake::Server::answering(
@@ -1381,6 +1391,7 @@ mod tests {
             let client = signed_in(&server, app_options(true)).await;
             let (events, mut shown) = crate::matrix::matrix_event_channel();
             let mut history = SearchHistory::new(client.clone(), events, true, None);
+            history.room_pacing = Duration::from_millis(100);
             history.caught_up();
             tokio::time::timeout(Duration::from_secs(10), async {
                 while asked_for_messages(&server) == 0 {
@@ -1401,7 +1412,7 @@ mod tests {
             })
             .await
             .expect("the run ended");
-            tokio::time::sleep(Duration::from_millis(1500)).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
             assert_eq!(asked_for_messages(&server), 1);
             let last = std::iter::from_fn(|| shown.try_recv().ok()).last();
             assert_eq!(
@@ -1661,7 +1672,7 @@ mod tests {
             let (mut history, mut shown) = session(&client, Duration::ZERO);
             until(&mut history, &mut shown, done).await;
             until_gone(&dir, INDEXING).await;
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
             assert_eq!(found(&client, WORD).await, 0, "indexed again with no mark");
             end(history, client).await;
             let _ = std::fs::remove_dir_all(root);

@@ -42,7 +42,10 @@ impl App {
 
     fn starts(&self) -> (MatrixHandle, MatrixEventRx) {
         // As `serve` has it: without anything that is only the app's.
-        let options = WorkerOptions::agent(SecretStoreMode::File);
+        self.starts_with(WorkerOptions::agent(SecretStoreMode::File))
+    }
+
+    fn starts_with(&self, options: WorkerOptions) -> (MatrixHandle, MatrixEventRx) {
         spawn_with(worker_paths(&self.root, "app"), options)
     }
 
@@ -198,6 +201,13 @@ async fn whose_identity_it_is_now_is_asked_before_this_device_is_signed() {
 /// The tries are over with the session, however it ends.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_tries_to_sign_this_device_end_with_the_session() {
+    // 20 tries at 150 ms cadence (~3 s window), so retries keep coming well past session
+    // teardown unless the task was aborted with the session.
+    static PAUSES: [Duration; 20] = {
+        let mut p = [Duration::from_millis(150); 20];
+        p[0] = Duration::ZERO;
+        p
+    };
     for (name, end) in [
         ("shutdown", Some(MatrixCmd::Shutdown)),
         ("logout", Some(MatrixCmd::Logout)),
@@ -207,7 +217,11 @@ async fn the_tries_to_sign_this_device_end_with_the_session() {
         let app = App::new(name);
         app.is_not_signed(&house).await;
         let (signatures, _) = house.asked_about_keys();
-        let (handle, mut events) = app.starts();
+        let options = WorkerOptions {
+            sign_after_start_pauses: Some(&PAUSES),
+            ..WorkerOptions::agent(SecretStoreMode::File)
+        };
+        let (handle, mut events) = app.starts_with(options);
         let first = async {
             while house.asked_about_keys().0 == signatures {
                 rt::sleep(Duration::from_millis(10)).await;
@@ -233,8 +247,8 @@ async fn the_tries_to_sign_this_device_end_with_the_session() {
             }
         };
         let (tried, _) = house.asked_about_keys();
-        // Longer than the pauses before the second and the third try.
-        rt::sleep(Duration::from_secs(4)).await;
+        // Longer than several retry pauses (150 ms each).
+        rt::sleep(Duration::from_millis(500)).await;
         assert_eq!(house.asked_about_keys().0, tried, "{name}");
         if let Some((handle, events)) = left {
             ends(handle, events).await;

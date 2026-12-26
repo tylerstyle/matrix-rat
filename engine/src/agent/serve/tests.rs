@@ -1244,7 +1244,7 @@ async fn listen_tells_what_is_new_or_changed_and_nothing_that_was_there_before()
 
     // When the last listener has gone, the room is no longer watched.
     drop(listener);
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
     assert!(fake.asked_nothing(), "one listener is still there");
     drop(second);
     match fake.asked().await {
@@ -1549,8 +1549,8 @@ async fn a_line_that_is_too_long_is_refused_and_the_connection_closed() {
 #[tokio::test]
 async fn a_line_that_is_not_finished_and_a_silent_connection_are_closed() {
     let limits = Limits {
-        line: Duration::from_millis(150),
-        idle: Duration::from_millis(600),
+        line: Duration::from_millis(80),
+        idle: Duration::from_millis(250),
         ..quick()
     };
     let mut fake = Fake::ready("half", limits).await;
@@ -1565,7 +1565,7 @@ async fn a_line_that_is_not_finished_and_a_silent_connection_are_closed() {
     let mut raw = Raw::open(&fake.socket).await;
     let began = std::time::Instant::now();
     assert_eq!(raw.hear().await, Read::Eof);
-    assert!(began.elapsed() >= Duration::from_millis(500));
+    assert!(began.elapsed() >= Duration::from_millis(200));
     // A stream is not closed for being silent, but ends when the listener speaks.
     let mut raw = Raw::open(&fake.socket).await;
     raw.say(&Request::Listen { room: ROOM.into() }.line()).await;
@@ -1575,7 +1575,7 @@ async fn a_line_that_is_not_finished_and_a_silent_connection_are_closed() {
         proto::parse_header(&raw.line().await),
         Some(Ok(_))
     ));
-    tokio::time::sleep(Duration::from_millis(900)).await;
+    tokio::time::sleep(Duration::from_millis(380)).await;
     fake.watched(vec![message("$1", ANN, "still listening")]);
     assert!(matches!(
         proto::parse_item(&raw.line().await),

@@ -367,7 +367,7 @@ async fn the_first_message_after_a_start_goes_to_who_came_before_it() {
             First::Written => write(&handle),
         }
         if at_once {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
             // Nor is the list asked for: it may well be whole.
             let asked = stage.server.requests();
             let early = |request| is_message(request) || is_for_the_list(request);
@@ -415,7 +415,7 @@ async fn a_message_tried_again_right_after_a_start_goes_to_who_came_before_it() 
         messages.iter().any(|m| m.state == SendState::Sending)
     })
     .await;
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
     let asked = stage.server.requests();
     let early = |request| is_message(request) || is_for_the_list(request);
     assert!(!asked[from..].iter().any(early));
@@ -434,7 +434,7 @@ async fn a_message_goes_out_without_the_room_list_after_a_while() {
     stop(handle, events).await;
     stage.turns.slow.store(true, Ordering::SeqCst);
     let from = stage.server.requests().len();
-    let (handle, events) = app_with(&stage.root, Duration::from_secs(1));
+    let (handle, events) = app_with(&stage.root, Duration::from_millis(300));
     write(&handle);
     assert_eq!(stage.lists_before_the_message(from).await, 1);
     stop(handle, events).await;
@@ -463,7 +463,7 @@ async fn what_is_written_while_the_sync_is_down_has_the_list_asked_for_once() {
             matches!(e, MatrixEvent::Sync(SyncStatus::Synced))
         })
         .await;
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
     }
     stop(handle, events).await;
 }
@@ -482,7 +482,7 @@ async fn what_is_written_while_the_sync_starts_anew_waits_for_the_room_list() {
     let from = stage.server.requests().len();
     handle.send(MatrixCmd::NudgeSync);
     write(&handle);
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!stage.server.requests()[from..].iter().any(is_message));
     stage.turns.slow.store(false, Ordering::SeqCst);
     stage.turns.way.add_permits(100);
@@ -494,7 +494,7 @@ async fn what_is_written_while_the_sync_starts_anew_waits_for_the_room_list() {
 /// be sent gives the new one its time.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_start_that_waits_is_over_when_the_sync_is_started_anew() {
-    const PATIENCE: Duration = Duration::from_secs(4);
+    const PATIENCE: Duration = Duration::from_secs(1);
     let stage = Stage::new("over", Tells::ByTheCountAlone).await;
     let (handle, events) = stage.with_the_room_open().await;
     stop(handle, events).await;
@@ -541,7 +541,7 @@ async fn what_waited_for_the_connection_goes_to_who_came_meanwhile() {
             })
             .await;
         }
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
         stage.turns.came.store(true, Ordering::SeqCst);
         stage.turns.refuses.store(false, Ordering::SeqCst);
         stage.turns.down.store(false, Ordering::SeqCst);

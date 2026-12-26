@@ -247,8 +247,18 @@ pub(super) async fn signed_here(client: &Client, pauses: &[Duration], limit: Dur
 /// the server dropped the one that was made with the recovery key, or while encryption was
 /// set up. Nothing is asked of the server on a device that is signed, or lacks the key.
 pub(super) async fn sign_after_start(client: Client) {
+    sign_after_start_pauses(client, &SIGN_PAUSES).await;
+}
+
+/// [`sign_after_start`] with shorter pauses for tests.
+#[cfg(test)]
+pub(super) async fn sign_after_start_with_pauses(client: Client, pauses: &[Duration]) {
+    sign_after_start_pauses(client, pauses).await;
+}
+
+async fn sign_after_start_pauses(client: Client, pauses: &[Duration]) {
     let work = async move {
-        if !signed_here(&client, &SIGN_PAUSES, SIGN_TIME).await {
+        if !signed_here(&client, pauses, SIGN_TIME).await {
             tracing::info!("the account's identity has not signed this device");
         }
     };

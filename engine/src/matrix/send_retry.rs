@@ -71,6 +71,12 @@ impl SendRetry {
         Self::start_with(client, &PAUSES, Arc::default())
     }
 
+    /// [`Self::start`] with shorter pauses for worker tests.
+    #[cfg(test)]
+    pub(super) fn start_with_pauses(client: Client, pauses: &'static [Duration]) -> (Self, Due) {
+        Self::start_with(client, pauses, Arc::default())
+    }
+
     /// [`Self::start`] with other pauses (the tests' are short), counting the turns of
     /// its loop in `turns` (a test sees that it waits without waking).
     fn start_with(
@@ -442,7 +448,7 @@ mod tests {
     /// it itself, in a frozen tab too).
     #[tokio::test(flavor = "multi_thread")]
     async fn a_message_that_failed_on_a_passing_error_is_sent_again_once_the_sync_answers() {
-        static PAUSES: [Duration; 1] = [Duration::from_millis(300)];
+        static PAUSES: [Duration; 1] = [Duration::from_millis(100)];
         let sends = Arc::new(AtomicUsize::new(0));
         // The send queue tries three times (`RequestConfig::short_retry`): all three fail.
         let server = sending(502, 3, sends.clone()).await;
@@ -463,7 +469,7 @@ mod tests {
         .await;
         // The pause is over, but no sync answered since: it waits, asleep.
         let before = turns.load(Ordering::SeqCst);
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::time::sleep(Duration::from_millis(350)).await;
         assert!(!room.send_queue().is_enabled());
         assert_eq!(sends.load(Ordering::SeqCst), 3);
         let woke = turns.load(Ordering::SeqCst) - before;
@@ -481,7 +487,7 @@ mod tests {
             .expect("the retry runs");
         let stopped = OwnedRoomId::try_from("!r:localhost").unwrap();
         assert_eq!(rooms, vec![stopped]);
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
         assert!(
             !room.send_queue().is_enabled(),
             "the session loop starts it, not the retry"
