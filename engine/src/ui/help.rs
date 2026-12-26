@@ -16,43 +16,55 @@ const KEYBAR_HINT: &str = "Ctrl/Alt: tap = next key, hold = lock, tap = release"
 const MISMATCH_LEGEND: &str =
     "by a sender's name: sent on their behalf (not this room's bridge); press i for details";
 
-/// Appends the picture-viewer keys (`← → / h l`, browser `1×` swipe, and `Esc`) so
-/// stepping controls are discoverable in Help (`F1`) on both desktop and phones.
-fn append_viewer_help(
+/// The keys of every list, whatever window it is in. The arrows, a page up and down go without
+/// saying.
+const LIST_KEYS: [(&str, &str); 4] = [
+    ("Ctrl-N", "Down"),
+    ("Ctrl-P", "Up (in the command palette: Alt-P)"),
+    ("j / k", "Down / up, where nothing is typed"),
+    ("Home / End", "First / last, where nothing is typed"),
+];
+
+/// Appends the keys that nobody can bind to something else: those of the lists, and those of
+/// the picture viewer (`← → / h l`, browser `1×` swipe, and `Esc`).
+fn append_fixed_keys(
     columns: &mut [Vec<Line<'static>>],
     theme: &Theme,
     platform: Platform,
     col_w: usize,
     spaced: bool,
 ) {
+    let mut viewer = vec![("← → / h l", "Older / newer (gallery: + videos)")];
+    if platform.is_browser() {
+        viewer.push(("Swipe (1×)", "Older (right) / newer (left)"));
+    }
+    viewer.push(("Esc", "Back to chat (gallery: back to list)"));
     let Some(target) = columns.last_mut() else {
         return;
     };
-    if spaced && !target.is_empty() {
-        target.push(Line::default());
-    }
-    target.push(Line::from(Span::styled(
-        "Picture viewer",
-        theme.style(Role::SidebarSection),
-    )));
-    let mut rows: Vec<(&str, &str)> = vec![("← → / h l", "Older / newer (gallery: + videos)")];
-    if platform.is_browser() {
-        rows.push(("Swipe (1×)", "Older (right) / newer (left)"));
-    }
-    rows.push(("Esc", "Back to chat (gallery: back to list)"));
-    for (key, description) in rows {
-        let label = format!(" {key:<11} ");
-        for (idx, (prefix, part)) in super::wrap_choice(&label, description, col_w)
-            .into_iter()
-            .enumerate()
-        {
-            if idx == 0 {
+    for (title, rows) in [("Lists", &LIST_KEYS[..]), ("Picture viewer", &viewer)] {
+        if spaced && !target.is_empty() {
+            target.push(Line::default());
+        }
+        target.push(Line::from(Span::styled(
+            title,
+            theme.style(Role::SidebarSection),
+        )));
+        for (key, description) in rows {
+            let label = format!(" {key:<11} ");
+            for (idx, (prefix, part)) in super::wrap_choice(&label, description, col_w)
+                .into_iter()
+                .enumerate()
+            {
+                let role = if idx == 0 {
+                    Role::StatusKey
+                } else {
+                    Role::Text
+                };
                 target.push(Line::from(vec![
-                    Span::styled(prefix, theme.style(Role::StatusKey)),
+                    Span::styled(prefix, theme.style(role)),
                     Span::raw(part),
                 ]));
-            } else {
-                target.push(Line::from(vec![Span::raw(prefix), Span::raw(part)]));
             }
         }
     }
@@ -297,11 +309,11 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     let room = area.height.saturating_sub(3) as usize;
     let rows_of = |columns: &[Vec<Line>]| columns.iter().map(Vec::len).max().unwrap_or(0);
     let mut columns = flow(&theme, &sections, columns_wanted, true);
-    append_viewer_help(&mut columns, &theme, app.platform, col_w, true);
+    append_fixed_keys(&mut columns, &theme, app.platform, col_w, true);
     append_signs_legend(&mut columns, &theme, col_w, true);
     if rows_of(&columns) > room {
         columns = flow(&theme, &sections, columns_wanted, false);
-        append_viewer_help(&mut columns, &theme, app.platform, col_w, false);
+        append_fixed_keys(&mut columns, &theme, app.platform, col_w, false);
         append_signs_legend(&mut columns, &theme, col_w, false);
     }
     let rows = rows_of(&columns);
@@ -528,16 +540,16 @@ mod tests {
     }
 
     #[test]
-    fn viewer_help_documents_keys_and_fits_column_width() {
+    fn the_keys_of_lists_and_of_the_picture_viewer_are_in_the_help_and_fit_its_columns() {
         let theme = Theme::builtin(crate::theme::DEFAULT_THEME).unwrap();
         for platform in [Platform::Terminal, Platform::Browser] {
             for col_w in [20, 32, 46] {
                 let mut cols = vec![vec![Line::from("existing")]];
-                append_viewer_help(&mut cols, &theme, platform, col_w, true);
+                append_fixed_keys(&mut cols, &theme, platform, col_w, true);
                 for line in &cols[0] {
                     assert!(
                         crate::text::width(&line.to_string()) <= col_w,
-                        "viewer help line wider than {col_w} on {platform:?}: {:?}",
+                        "help line wider than {col_w} on {platform:?}: {:?}",
                         line.to_string()
                     );
                 }
@@ -546,6 +558,9 @@ mod tests {
                     .map(|l| l.to_string().trim().to_owned())
                     .collect::<Vec<_>>()
                     .join(" ");
+                for (key, _) in LIST_KEYS {
+                    assert!(joined.contains(key), "{key} in {joined}");
+                }
                 assert!(joined.contains("Picture viewer"), "{joined}");
                 assert!(joined.contains("← → / h l"), "{joined}");
                 assert!(joined.contains("Older / newer"), "{joined}");
