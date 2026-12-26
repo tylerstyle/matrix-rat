@@ -113,7 +113,7 @@ const pageUrl = origin + base;
 const site = { server: "well", all: "well", asked: [], open: new Set() };
 const web = http.createServer(async (ask, answer) => {
   const path = ask.url.split("?")[0];
-  site.asked.push({ at: Date.now(), method: ask.method, path });
+  site.asked.push({ at: Date.now(), method: ask.method, path, by: ask.headers.authorization });
   if (site.all === "gone") {
     answer.socket.destroy();
     return;
@@ -129,7 +129,7 @@ const web = http.createServer(async (ask, answer) => {
       answer.end();
       return;
     }
-    if (site.slow && site.slow.path.test(path) && !ask.waited) {
+    if (site.slow && site.slow.path.test(path) && (site.slow.who?.(ask) ?? true) && !ask.waited) {
       ask.waited = true;
       ask.pause();
       site.slow.seen++;
@@ -2793,16 +2793,21 @@ parts.logout = async () => {
 };
 
 // 15. Two browsers of one account check each other with emoji.
-parts.verify = async () => {
-  const one = await account("verify");
-  const first = await openTab(await newContext(), "browser 1");
+// Two browsers of one new account, the second not verified yet, brought to where both show the emoji.
+// `check` is `ok`, or for a part that needs this only as its beginning, something that throws.
+async function comparing(name, check = ok) {
+  const one = await account(name);
+  const first = await openTab(await newContext(), `${name}, browser 1`);
   if (!(await logIn(first, one, { offers: 0 })) || !(await newRecoveryKey(first, one)))
     throw new Error("the first login does not stand");
   await putAwayOffers(first, 2000);
-  const second = await openTab(await newContext(), "browser 2");
+  const second = await openTab(await newContext(), `${name}, browser 2`);
   if (!(await logIn(second, one, { offers: 0 }))) throw new Error("the second login does not stand");
-  ok("a second browser is asked for the recovery key", await second.wait("Unlock encrypted history", 30000));
-  ok(
+  check(
+    "a second browser is asked for the recovery key",
+    await second.wait("Unlock encrypted history", 30000),
+  );
+  check(
     "and stands as not verified",
     /unverified device/.test(bottom(await second.text())),
     word(await second.text()),
@@ -2814,7 +2819,7 @@ parts.verify = async () => {
   await second.type("verify device");
   await sleep(400);
   await second.press("Enter");
-  ok("it asks the others", await second.wait("Waiting for one of your other devices", 15000));
+  check("it asks the others", await second.wait("Waiting for one of your other devices", 15000));
   // "A device that has just logged in can take a minute to become known to the others: if nothing shows up there, ask again."
   const from = Date.now();
   let asks = 1;
@@ -2825,11 +2830,11 @@ parts.verify = async () => {
     await second.click("Ask again");
     shows = await until(async () => (await first.text()).includes("asks this one to"), 25000);
   }
-  ok("the first browser is asked", shows, `${asks} times asked, after ${Date.now() - from} ms`);
+  check("the first browser is asked", shows, `${asks} times asked, after ${Date.now() - from} ms`);
   await sleep(1500);
   if (!shows) {
     await first.dump("not asked");
-    return;
+    return null;
   }
   await first.click("Accept");
   // Either side may have to begin the comparison.
@@ -2848,11 +2853,17 @@ parts.verify = async () => {
       300,
     );
   const both = await Promise.all([compare(first), compare(second)]);
-  if (!ok("both sides show emoji to compare", both[0] && both[1], JSON.stringify(both))) {
+  if (!check("both sides show emoji to compare", both[0] && both[1], JSON.stringify(both))) {
     await first.dump("compare");
     await second.dump("compare");
-    return;
+    return null;
   }
+  return { first, second };
+}
+parts.verify = async () => {
+  const pair = await comparing("verify");
+  if (!pair) return;
+  const { first, second } = pair;
   const names = async (tab) =>
     (
       flat(await tab.text())
@@ -2867,9 +2878,8 @@ parts.verify = async () => {
   );
   await first.shot("emoji");
   await sleep(1300);
-  // The one that is verified already says it first, as somebody does who begins there. (Said on both
-  // at once, the new one often gets no signing keys: a race in the Matrix library, see README,
-  // "keys missing".)
+  // The one that is verified already says it first, as somebody does who begins there. Both at once is
+  // the part `together`.
   await first.click("They match", { last: true });
   await first.gone("They match", 5000);
   await sleep(1500);
@@ -2907,7 +2917,8 @@ parts.verify = async () => {
     await tab.press("Escape");
     await sleep(400);
   }
-  const verified = (t) => !/unverified|not set up/.test(bottom(t)) && !t.includes("Unlock encrypted history");
+  const verified = (t) =>
+    !/unverified|not set up|keys missing/.test(bottom(t)) && !t.includes("Unlock encrypted history");
   ok(
     "the new browser stands as verified",
     await second.wait(verified, 10000, "no word about an unverified device"),
@@ -2923,6 +2934,81 @@ parts.verify = async () => {
     if (!verified(t)) after = t;
   }
   if (!ok("and after a reload", !after, after && word(after))) await second.dump("after the reload");
+};
+
+// "They match" is said in both browsers at the same moment. The new one then sends its `done` while its
+// own `mac` is still on the way, and the old one can get them the wrong way round: it has to take the
+// `done` once more, sign the new one at once, and the new one has to ask again for keys that it asked for
+// too early. Here the `mac` is held back for a moment, so that the order is always the wrong one. Three
+// pairs: in Firefox a single one can get its keys by luck, even if the app does none of this.
+parts.together = async () => {
+  const must = (what, pass) => {
+    if (!pass) throw new Error(`not reached: ${what}`);
+    return pass;
+  };
+  const pairs = await Promise.all(
+    ["together1", "together2", "together3"].map((name) => comparing(name, must)),
+  );
+  await sleep(1500);
+  for (const pair of pairs) {
+    pair.by = `Bearer ${(await kept(pair.second)).token}`;
+    pair.press = [];
+    for (const tab of [pair.first, pair.second]) {
+      const at = await tab.find("They match", { last: true });
+      pair.press.push(() => tab.page.mouse.click(at.x, at.y));
+    }
+  }
+  const step = (name) => new RegExp(`/sendToDevice/m\\.key\\.verification\\.${name}/`);
+  const held = 400;
+  site.asked.length = 0;
+  site.slow = {
+    path: step("mac"),
+    ms: held,
+    seen: 0,
+    who: (ask) => pairs.some((p) => p.by === ask.headers.authorization),
+  };
+  const from = Date.now();
+  try {
+    await Promise.all(pairs.flatMap((pair) => pair.press.map((press) => press())));
+    // Until the keys were asked for a second time, should the first time have been too early.
+    const stands = (t) =>
+      /verified/i.test(t) && !/unverified/.test(bottom(t)) && !/Not verified yet|Waiting for/.test(t);
+    const ends = await Promise.all(
+      pairs.map(async ({ second }) =>
+        (await second.wait(stands, 15000, "a good end")) ? Date.now() - from : null,
+      ),
+    );
+    const sent = (by, name) => site.asked.find((ask) => ask.by === by && step(name).test(ask.path))?.at;
+    const early = pairs.filter(({ by }) => sent(by, "done") < sent(by, "mac") + held).length;
+    ok(
+      "the new ones' `done` goes ahead of their `mac`",
+      early === pairs.length,
+      `${early} of ${pairs.length}`,
+    );
+    ok("each new browser is verified soon", ends.every(Boolean), `after ${ends.join(", ")} ms`);
+  } finally {
+    site.slow = null;
+  }
+  await sleep(Math.max(0, 25000 - (Date.now() - from)));
+  const left = await Promise.all(
+    pairs.map(async ({ second }) => {
+      await second.page.reload({ waitUntil: "commit" });
+      await second.wait(synced, 60000);
+      for (let i = 0; i < 20; i++) {
+        await sleep(500);
+        const t = await second.text();
+        if (/unverified|not set up|keys missing/.test(bottom(t))) return word(t);
+        if (t.includes("Unlock encrypted history")) return "asks for the recovery key";
+      }
+      return "";
+    }),
+  );
+  if (!ok("and has its keys, also after a reload", !left.some(Boolean), left.filter(Boolean).join(" | ")))
+    for (const [i, { first, second }] of pairs.entries())
+      if (left[i]) {
+        await first.dump("the old one of a pair without keys");
+        await second.dump("the new one of a pair without keys");
+      }
 };
 
 // --- The run ---

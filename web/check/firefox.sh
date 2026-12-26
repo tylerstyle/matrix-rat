@@ -15,8 +15,8 @@
 # screen that nobody sees, its keyboard layouts and a silent sound server by itself.
 #
 # The parts, in this order: start chat box keys accents mouse paste pictures media record tabs
-# offline away drafts logout verify. `keys`, `accents` and `paste` press real keys, through the
-# window system and the browser's own input method.
+# offline away drafts logout verify together. `keys`, `accents` and `paste` press real keys, through
+# the window system and the browser's own input method.
 #
 # One line per check ("ok <part>: …", "FAILED <part>: …", "not run <part>: …"), the number of
 # each at the end, exit code 1 if one failed. A check that fails here is run once more with
