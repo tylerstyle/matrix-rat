@@ -31,10 +31,11 @@ use crate::verify::GUARD;
 /// A key that is held down comes again within this, once it has begun to repeat itself.
 const APART: Duration = Duration::from_millis(250);
 
-/// The window that is open: which kind, which of those opened so far, and which page of it.
+/// The window that is open: which kind (`None` for the help), which of those opened so far, and
+/// which page of it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Window {
-    kind: Discriminant<Modal>,
+    kind: Option<Discriminant<Modal>>,
     opened: u64,
     stage: Option<Stage>,
     ban: bool,
@@ -101,9 +102,18 @@ fn asks(modal: &Modal) -> bool {
 
 impl App {
     pub(super) fn window_open(&self) -> Option<Window> {
-        self.modal.as_ref().map(|modal| Window {
-            kind: std::mem::discriminant(modal),
-            opened: self.modal_gen,
+        let opened = self.modal_gen;
+        let Some(modal) = &self.modal else {
+            return self.help_open.then_some(Window {
+                kind: None,
+                opened,
+                stage: None,
+                ban: false,
+            });
+        };
+        Some(Window {
+            kind: Some(std::mem::discriminant(modal)),
+            opened,
             stage: if let Modal::New(form) = modal {
                 Some(form.stage)
             } else {
@@ -131,7 +141,8 @@ impl App {
         let opened = self.enter_opened.is_some();
         match &self.modal {
             Some(modal) => (held && opened) || ((held || opened) && asks(modal)),
-            None => false,
+            // Enter closes the help.
+            None => self.help_open && (held || opened),
         }
     }
 

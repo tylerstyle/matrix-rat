@@ -1269,3 +1269,30 @@ fn del_that_is_held_down_in_a_field_deletes_on() {
         "{sent:?}"
     );
 }
+
+/// The Enter of `/help`, or of its row in the palette, closes the help only when it comes
+/// again.
+#[test]
+fn an_enter_that_is_held_down_leaves_the_help_open() {
+    for palette in [false, true] {
+        for kind in HELD {
+            let clock = GivenClock::start();
+            let mut screen = moderated((80, 24));
+            if palette {
+                screen.app.perform(Action::OpenPalette);
+                for c in "This help".chars() {
+                    screen.key(KeyCode::Char(c));
+                }
+            } else {
+                screen.app.composer.set_text("/help");
+            }
+            screen.key(KeyCode::Enter);
+            assert!(screen.app.help_open, "{}", screen.text());
+            hold_enter(&mut screen, &clock, kind);
+            assert!(screen.app.help_open, "palette: {palette}, {kind:?}");
+            clock.pass(GUARD);
+            screen.key(KeyCode::Enter);
+            assert!(!screen.app.help_open, "palette: {palette}, {kind:?}");
+        }
+    }
+}
