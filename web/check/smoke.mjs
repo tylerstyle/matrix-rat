@@ -5350,7 +5350,7 @@ if (part("field")) {
 
   // Task 183 Part 2: non-collapsed selection in focused overlay #field-text paints the
   // selected range in the grid with --mr-primary (Role::Pill non-bold), hides mr-cursor,
-  // leaves composer.cursor intact (O4), and clears highlight + restores mr-cursor when collapsed.
+  // and clears highlight + restores mr-cursor when collapsed.
   await phone.pressSendBlock(279);
   await sleep(100);
   if (compBorder) {
@@ -5392,12 +5392,12 @@ if (part("field")) {
     selPainted.worldBgs.every((bg) => bg === primaryBg) &&
     selPainted.helloBgs.every((bg) => bg !== primaryBg) &&
     selPainted.hereBgs.every((bg) => bg !== primaryBg);
-  // O4 check: composer.cursor remained at 16 (not 6), so pressing keybar Left moves to 15.
+  // The key bar's Left goes to the start of the selected text (6), whatever the app's caret was (16).
   await phone.pressBar("left", 281);
   await sleep(80);
   const selCurAfterLeft = await phone.gridCursor();
-  const o4Intact = selCurBefore?.count === 1 && selCurAfterLeft?.count === 1 &&
-    selCurAfterLeft.y === selCurBefore.y && selCurAfterLeft.x === selCurBefore.x - 1;
+  const leftToStart = selCurBefore?.count === 1 && selCurAfterLeft?.count === 1 &&
+    selCurAfterLeft.y === selCurBefore.y && selCurAfterLeft.x === selCurBefore.x - 10;
   // Re-select range, then collapse to (11, 11) + selectionchange -> clears highlight and restores cursor.
   await phone.eval(`(() => {
     const ta = document.getElementById('field-text');
@@ -5420,12 +5420,12 @@ if (part("field")) {
   const selCurRestored = await phone.gridCursor();
   const highlightCleared = !!selCleared && !!primaryBg &&
     selCleared.worldBgs.every((bg) => bg !== primaryBg);
-  ok("phone composer selection (Task 183 Part 2): opacity=1, range paints --mr-primary, hides mr-cursor, keeps O4 caret, collapse clears highlight & restores cursor",
-    selField.opacity === "1" && worldHighlighted && selCurHidden?.count === 0 && o4Intact &&
+  ok("phone composer selection (Task 183 Part 2): opacity=1, range paints --mr-primary, hides mr-cursor, Left goes to its start, collapse clears highlight & restores cursor",
+    selField.opacity === "1" && worldHighlighted && selCurHidden?.count === 0 && leftToStart &&
     reCurHidden?.count === 0 && rePainted?.worldBgs.every((bg) => bg === primaryBg) &&
     highlightCleared && selCurRestored?.count === 1 &&
     selCurRestored.x === selCleared.idx + 11,
-    `opacity=${selField.opacity}, worldBg=${selPainted?.worldBgs?.[0]}/${primaryBg}, curHidden=${selCurHidden?.count}, o4=${selCurBefore?.x}->${selCurAfterLeft?.x}, restored=${selCurRestored?.count}@${selCurRestored?.x}`);
+    `opacity=${selField.opacity}, worldBg=${selPainted?.worldBgs?.[0]}/${primaryBg}, curHidden=${selCurHidden?.count}, left=${selCurBefore?.x}->${selCurAfterLeft?.x}, restored=${selCurRestored?.count}@${selCurRestored?.x}`);
 
   // Login screen on phone: key bar sits directly above status line with "Next"; overlay rect
   // matches Homeserver, Username, and Password cells (M3/S3); tapping Username focuses overlay;
@@ -6153,6 +6153,163 @@ if (part("kb")) {
     `range=${o4Range.start}-${o4Range.end}, end=${JSON.stringify(o4End.value)}, middle=${JSON.stringify(o4Middle.value)}/${o4Middle.active}, ` +
       `again=${JSON.stringify(o4Again.value)}/${o4Again.active}`);
   await tapComposer(183);
+  await clearField();
+
+  // Selected text and the key bar: the app's own caret stands elsewhere all the while. What a
+  // key does goes for the selected text, in the message box and in a one-line field, and an
+  // arrow gives the range up in the field too: the next letter must not replace it all.
+  const select = async (from, to) => {
+    await kb.eval(`(() => { const t = document.activeElement; t.setSelectionRange(${from}, ${to});
+      document.dispatchEvent(new Event('selectionchange')); t.dispatchEvent(new Event('select')); return true; })()`);
+    await sleep(150);
+  };
+  const boxText = async (text, from, to) => {
+    await clearField();
+    await kb.cmd("Input.insertText", { text });
+    await kb.waitText(text, 5000);
+    await select(from, to);
+  };
+  const said = (f) => `${JSON.stringify(f.value)}@${f.start}-${f.end}`;
+  await boxText("old draft kept here", 4, 9);
+  await kb.pressBar("ctrl", 1901);
+  await sleep(100);
+  await kb.key("Backspace", "Backspace", 8);
+  await sleep(200);
+  const selPart = await fieldNow();
+  const selPartDrawn = await kb.waitText("old  kept here", 3000);
+  // The Ctrl is used up: a letter is a letter.
+  await kb.cmd("Input.insertText", { text: "p" });
+  await sleep(150);
+  const selUsedUp = await fieldNow();
+  await boxText("old draft kept here", 0, 19);
+  await kb.pressBar("ctrl", 1902);
+  await sleep(100);
+  await kb.key("Backspace", "Backspace", 8);
+  await sleep(200);
+  const selAll = await fieldNow();
+  ok("phone, text selected, Ctl lit, backspace: the selected text goes, not a word at the old caret",
+    selPart.value === "old  kept here" && selPart.start === 4 && selPart.end === 4 && selPartDrawn &&
+    selUsedUp.value === "old p kept here" && selAll.value === "",
+    `part=${said(selPart)}, then ${said(selUsedUp)}, all=${said(selAll)}`);
+
+  await boxText("one two three", 0, 13);
+  await kb.pressBar("left", 1903);
+  await sleep(200);
+  const selLeft = await fieldNow();
+  await kb.cmd("Input.insertText", { text: "X" });
+  await sleep(200);
+  const selLeftTyped = await fieldNow();
+  await boxText("one two three", 4, 7);
+  await kb.pressBar("right", 1904);
+  await sleep(200);
+  const selRight = await fieldNow();
+  await kb.cmd("Input.insertText", { text: "Y" });
+  await sleep(200);
+  const selRightTyped = await fieldNow();
+  const selRightDrawn = await kb.waitText("one twoY three", 3000);
+  ok("phone, text selected, an arrow of the key bar: the caret goes to that end, and the next letter replaces nothing",
+    selLeft.start === 0 && selLeft.end === 0 && selLeftTyped.value === "Xone two three" &&
+    selRight.start === 7 && selRight.end === 7 && selRightTyped.value === "one twoY three" && selRightDrawn,
+    `left=${said(selLeft)} ${said(selLeftTyped)}, right=${said(selRight)} ${said(selRightTyped)}`);
+
+  await boxText("old draft kept here", 4, 9);
+  await kb.pressBar("alt", 1905);
+  await sleep(100);
+  await lineBreak();
+  await sleep(200);
+  const selBreak = await fieldNow();
+  await kb.eval(`(() => {
+    window.__clipBefore = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, get: () => ({
+      readText: () => Promise.resolve(window.__clipText), writeText: () => Promise.resolve() }) });
+    window.__clipText = 'new words'; return true; })()`);
+  await boxText("old draft kept here", 4, 9);
+  await kb.pressBar("paste", 1906);
+  const selPasteDrawn = await kb.waitText("old new words kept here", 5000);
+  const selPaste = await fieldNow();
+  // An empty clipboard: nothing is pasted, so nothing goes.
+  await kb.eval("window.__clipText = ''; true");
+  await boxText("old draft kept here", 4, 9);
+  await kb.pressBar("paste", 1907);
+  await kb.waitText("The clipboard is empty", 5000);
+  const selNoPaste = await fieldNow();
+  ok("phone, text selected: a line break (Alt and Return) and Pst take its place, an empty clipboard leaves it",
+    selBreak.value === "old \n kept here" && selBreak.start === 5 &&
+    selPasteDrawn && selPaste.value === "old new words kept here" && selPaste.start === 13 && selPaste.end === 13 &&
+    selNoPaste.value === "old draft kept here",
+    `break=${said(selBreak)}, paste=${said(selPaste)}, empty=${said(selNoPaste)}`);
+
+  // What takes its place is the same text: the field's own range goes all the same, or the next
+  // letter would replace it.
+  await kb.eval("window.__clipText = 'one two'; true");
+  await boxText("one two", 0, 7);
+  await kb.pressBar("paste", 1914);
+  await sleep(400);
+  const selSame = await fieldNow();
+  await kb.cmd("Input.insertText", { text: "X" });
+  await sleep(200);
+  const selSameTyped = await fieldNow();
+  await clearField();
+  await kb.cmd("Input.insertText", { text: "a" });
+  await kb.pressBar("alt", 1915);
+  await sleep(100);
+  await lineBreak();
+  await sleep(150);
+  await kb.cmd("Input.insertText", { text: "b" });
+  await sleep(150);
+  await select(1, 2);
+  await kb.pressBar("alt", 1916);
+  await sleep(100);
+  await lineBreak();
+  await sleep(200);
+  const selSameBreak = await fieldNow();
+  await kb.cmd("Input.insertText", { text: "X" });
+  await sleep(200);
+  const selSameBreakTyped = await fieldNow();
+  ok("phone, text selected: the same text pasted, or a line break for a line break, leaves nothing selected",
+    selSame.value === "one two" && selSame.start === 7 && selSame.end === 7 && selSameTyped.value === "one twoX" &&
+    selSameBreak.value === "a\nb" && selSameBreak.start === 2 && selSameBreak.end === 2 && selSameBreakTyped.value === "a\nXb",
+    `paste=${said(selSame)} ${said(selSameTyped)}, break=${said(selSameBreak)} ${said(selSameBreakTyped)}`);
+  await clearField();
+
+  // The same in a one-line field, of whose range the app knows nothing.
+  await kb.pressBar("palette", 1908);
+  await kb.waitText("Command palette", 5000);
+  const lineText = async (text, from, to) => {
+    await kb.eval("document.getElementById('field-line').select(); true");
+    await kb.key("Backspace", "Backspace", 8);
+    await kb.cmd("Input.insertText", { text });
+    await kb.waitText(text, 5000);
+    await select(from, to);
+  };
+  await lineText("room info here", 5, 9);
+  await kb.pressBar("ctrl", 1909);
+  await sleep(100);
+  await kb.key("Backspace", "Backspace", 8);
+  await sleep(200);
+  const selLine = await fieldNow();
+  const selLineDrawn = await kb.waitText("room  here", 3000);
+  await lineText("room info here", 0, 14);
+  await kb.pressBar("left", 1910);
+  await sleep(200);
+  await kb.cmd("Input.insertText", { text: "X" });
+  await sleep(200);
+  const selLineLeft = await fieldNow();
+  await kb.eval("window.__clipText = 'new'; true");
+  await lineText("room info here", 5, 9);
+  await kb.pressBar("paste", 1911);
+  const selLineDrawnPaste = await kb.waitText("room new here", 5000);
+  const selLinePaste = await fieldNow();
+  await kb.eval(`(() => { delete navigator.clipboard;
+    if (window.__clipBefore) Object.defineProperty(navigator, 'clipboard', window.__clipBefore); return true; })()`);
+  ok("phone, text selected in a one-line field: Ctl and backspace, an arrow and Pst do the same",
+    selLine.id === "field-line" && selLine.value === "room  here" && selLine.start === 5 && selLineDrawn &&
+    selLineLeft.value === "Xroom info here" &&
+    selLineDrawnPaste && selLinePaste.value === "room new here" && selLinePaste.start === 8,
+    `delete=${said(selLine)}, left=${said(selLineLeft)}, paste=${said(selLinePaste)}`);
+  await kb.pressBar("esc", 1912);
+  await sleep(200);
+  await tapComposer(1913);
   await clearField();
 
   // O5: a tap on a field's label focuses the field (and so opens a phone's keyboard).
@@ -26783,12 +26940,36 @@ if (sessionUrl && part("new-chat")) {
       await page.key("Enter", "Enter", 13, 0, "\r");
       await insert("are you ");
       seen.written = await until(async () => (await page.text()).includes("Hello Bob↵are you"));
-      const WAITS = "new-chat: the window takes the message while the server makes the chat";
-      ok(WAITS, all(seen), JSON.stringify(seen));
+      ok("new-chat: the window takes the message while the server makes the chat", all(seen), JSON.stringify(seen));
+
+      // Text selected in it: a key goes for that, as in the message box.
+      seen = {};
+      const select = async (from, to) => {
+        await page.eval(`(() => { const t = document.getElementById("field-text"); t.setSelectionRange(${from}, ${to});
+          document.dispatchEvent(new Event("selectionchange")); t.dispatchEvent(new Event("select")); return true; })()`);
+        await sleep(150);
+      };
+      const range = () => page.eval(`(() => { const t = document.getElementById("field-text");
+        return [t.value, t.selectionStart, t.selectionEnd].join("|"); })()`);
+      await select(6, 9);
+      await page.pressBar("ctrl", touchId++);
+      await sleep(100);
+      await page.key("Backspace", "Backspace", 8);
+      seen.deleted = await until(async () => (await range()) === "Hello \nare you |6|6");
+      await insert("Bob");
+      seen.typed = await until(async () => (await range()) === "Hello Bob\nare you |9|9");
+      // A line break for the line break: the same text, and nothing selected any more.
+      await select(9, 10);
+      await page.key("Enter", "Enter", 13, 0, "\r");
+      seen.broken = await until(async () => (await range()) === "Hello Bob\nare you |10|10");
+      await select(18, 18);
+      const SELECTED = "new-chat: a key goes for the text selected in that message";
+      ok(SELECTED, all(seen),
+        JSON.stringify({ ...seen, now: await range() }));
 
       // The server says no: the address and the error are back, and the text waits.
       seen = {};
-      expectedFailures.push({ path: "/_matrix/client/v3/createRoom", status: 500, after: WAITS });
+      expectedFailures.push({ path: "/_matrix/client/v3/createRoom", status: 500, after: SELECTED });
       await answer("Fetch.fulfillRequest", {
         responseCode: 500,
         responseHeaders: [{ name: "Content-Type", value: "application/json" }],

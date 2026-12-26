@@ -274,6 +274,16 @@ impl PasteTarget {
         matches!(self.target, Target::Composer { .. })
     }
 
+    /// Whether a paste of `text` puts nothing there: blank text only means something in a
+    /// message.
+    pub(super) fn pastes_nothing(&self, text: &str) -> bool {
+        if self.is_composer() {
+            text.is_empty()
+        } else {
+            text.trim().is_empty()
+        }
+    }
+
     pub(super) fn modal(&self) -> Option<std::mem::Discriminant<Modal>> {
         self.modal
     }
@@ -1381,6 +1391,16 @@ impl App {
         Some(match self.focused_text()? {
             Focused::Composer { focused, .. } => Target::Composer { focused },
             Focused::Line { target, .. } => Target::Line(target),
+        })
+    }
+
+    /// The text target in focus, and what it holds.
+    pub(super) fn target_text(&self) -> Option<(Target, &str)> {
+        Some(match self.focused_text()? {
+            Focused::Composer { focused, .. } => {
+                (Target::Composer { focused }, self.composer.text())
+            }
+            Focused::Line { target, field, .. } => (Target::Line(target), field.as_str()),
         })
     }
 

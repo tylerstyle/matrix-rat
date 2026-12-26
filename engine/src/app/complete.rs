@@ -468,7 +468,9 @@ impl App {
         }
     }
 
+    /// Puts `text` in at the cursor, or in the place of what is selected.
     pub(super) fn insert_composer_text(&mut self, text: &str) {
+        self.delete_selected();
         let before_len = self.composer.text().len();
         let before_cursor = self.composer.cursor();
         self.composer.insert(text);
