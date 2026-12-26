@@ -6478,20 +6478,17 @@ impl App {
             Action::Newline => self.insert_composer_text("\n"),
             Action::CancelCompose => self.cancel_compose(),
 
-            Action::AcceptInvite | Action::DeclineInvite => {
+            Action::AcceptInvite => {
                 let invited = self.room().filter(|room| room.kind == RoomKind::Invite);
                 if let Some(room_id) = invited.map(|room| room.id.clone()) {
                     if !self.is_demo() && !self.worker_live() {
                         self.show_toast("Not connected; try again once reconnected");
                         return;
                     }
-                    self.send_matrix(if action == Action::AcceptInvite {
-                        MatrixCmd::Join { room_id }
-                    } else {
-                        MatrixCmd::Leave { room_id }
-                    });
+                    self.send_matrix(MatrixCmd::Join { room_id });
                 }
             }
+            Action::DeclineInvite => self.ask_to_decline(),
             Action::WithdrawKnock => {
                 let knocked = self.room().filter(|room| room.kind == RoomKind::Knock);
                 if let Some(room_id) = knocked.map(|room| room.id.clone()) {
@@ -9190,7 +9187,8 @@ impl App {
                             // A stray tap beside Login, Recovery or Verify must not cancel
                             // a login, dismiss the recovery key, decline a running
                             // verification or stop a device that is being added; UserInfo and
-                            // OwnProfile ignore a stray tap while waiting for the server.
+                            // OwnProfile ignore a stray tap while waiting for the server,
+                            // and RoomInfo right after a button beside it opened it.
                             // Every other popup steps back or closes through the same
                             // `close_modal()` path as Esc.
                             let stray_ignored = matches!(
@@ -9202,6 +9200,9 @@ impl App {
                             ) || matches!(
                                 &self.modal,
                                 Some(Modal::OwnProfile(p)) if p.busy.is_some()
+                            ) || matches!(
+                                &self.modal,
+                                Some(Modal::RoomInfo(p)) if p.just_asked()
                             ) || self.grant_running();
                             if !stray_ignored {
                                 self.close_modal();

@@ -2304,6 +2304,9 @@ pub struct InfoPopup {
     /// Inline role chooser on a member row.
     pub role_chooser: Option<RoleChooser>,
     pub confirm: Option<Confirm>,
+    /// Since when it asks, where a button outside of the window asked (see
+    /// [`Self::just_asked`]).
+    asked_at: Option<Instant>,
     /// A change is on its way to the server.
     pub busy: Option<&'static str>,
     /// Which answer ends `busy`.
@@ -2355,6 +2358,7 @@ impl InfoPopup {
             ban_prompt: None,
             role_chooser: None,
             confirm: None,
+            asked_at: None,
             busy: None,
             pending: None,
             wanted: None,
@@ -2416,6 +2420,19 @@ impl InfoPopup {
         if let Some(drawn) = &mut self.drawn {
             drawn.asked = None;
         }
+    }
+
+    /// The same for a button outside of the window, which opens with its question.
+    pub fn ask_from_outside(&mut self, question: Confirm) {
+        self.ask(question);
+        self.asked_at = Some(Instant::now());
+    }
+
+    /// Such a question has not been on the screen for a moment yet ([`GUARD`]): the second
+    /// press of a double click, or a key held down, was meant for the button that asked. It
+    /// neither answers nor closes the window.
+    pub fn just_asked(&self) -> bool {
+        self.confirm.is_some() && self.asked_at.is_some_and(|at| at.elapsed() < GUARD)
     }
 
     /// Ends the wait if `answer` is the one waited for.

@@ -524,6 +524,9 @@ click is not taken where something else stood just before, nor a key right after
 one where the same steps would have led to another entry in the list you saw. The status line then
 says that the list just changed.
 
+**An invitation to you** has **Accept** and **Decline**. Decline asks first, in the invitation's Room
+info: `Enter` or a tap there declines it, `Esc` keeps it.
+
 **Inviting someone** (`/invite`, "Invite someone…" in Room info, or the command palette) says
 what they will be able to read of the past. In an encrypted room whose history is open to new
 members there is a switch, **Share past messages**, on by default: with it on, the keys to what
