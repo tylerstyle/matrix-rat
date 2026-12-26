@@ -105,14 +105,14 @@ impl Keys {
             reason = "input events stand in for the terminal's (crate::input)"
         )]
         let to = match code {
-            KeyCode::Up => Move::Up,
-            KeyCode::Down => Move::Down,
-            KeyCode::PageUp => Move::PageUp,
-            KeyCode::PageDown => Move::PageDown,
-            KeyCode::Home if ends => Move::First,
-            KeyCode::End if ends => Move::Last,
-            KeyCode::BackTab if self.tab => Move::Up,
-            KeyCode::Tab if self.tab => Move::Down,
+            KeyCode::Up if plain => Move::Up,
+            KeyCode::Down if plain => Move::Down,
+            KeyCode::PageUp if plain => Move::PageUp,
+            KeyCode::PageDown if plain => Move::PageDown,
+            KeyCode::Home if plain && ends => Move::First,
+            KeyCode::End if plain && ends => Move::Last,
+            KeyCode::BackTab if plain && self.tab => Move::Up,
+            KeyCode::Tab if plain && self.tab => Move::Down,
             KeyCode::Char('k') if letters => Move::Up,
             KeyCode::Char('j') if letters => Move::Down,
             KeyCode::Char('p') if self.ctrl_p && mods == KeyModifiers::CONTROL => Move::Up,

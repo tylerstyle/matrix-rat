@@ -417,3 +417,28 @@ fn a_session_that_moved_out_of_sight_since_the_draw_is_shown_before_a_key_acts_o
         );
     }
 }
+
+/// With Ctrl or Alt these keys are no keys of a list.
+#[test]
+fn an_arrow_a_page_key_or_tab_with_ctrl_or_alt_moves_no_list() {
+    let mut wrong = Vec::new();
+    for table in &TABLE {
+        for code in [
+            KeyCode::Up,
+            KeyCode::Down,
+            KeyCode::PageUp,
+            KeyCode::PageDown,
+            KeyCode::Home,
+            KeyCode::End,
+            KeyCode::Tab,
+            KeyCode::BackTab,
+        ] {
+            for mods in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+                if after(table.list, &[(code, mods)]) != after(table.list, &[]) {
+                    wrong.push(format!("{}: {code:?} {mods:?}", table.list));
+                }
+            }
+        }
+    }
+    none(&wrong);
+}
