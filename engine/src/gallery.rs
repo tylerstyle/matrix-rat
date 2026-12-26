@@ -21,6 +21,7 @@ use jiff::civil;
 
 use crate::collect::Cut;
 use crate::dates::{DateStyle, Dates};
+use crate::lists::Place;
 use crate::model::{
     Attachment, ImageInfo, ImageSource, ItemRef, MediaKind, MediaRef, Message, MsgKind, SendState,
 };
@@ -418,13 +419,8 @@ pub struct GalleryPopup {
     pub room_name: String,
     pub found: Found,
     pub walk: Walk,
-    /// The selected row: an entry, or the last row (how far the walk is).
-    pub selected: usize,
-    /// First row on screen.
-    pub scroll: usize,
-    /// Rows that fit on screen as of the last draw; PageUp/PageDown move by it.
-    pub page: usize,
-    pub reveal: bool,
+    /// The last row says how far the walk is.
+    pub place: Place,
     /// The entry the viewer shows, while the list waits behind it.
     pub viewing: Option<String>,
     /// What the walks so far learned, up to where the walk is (`from` of
@@ -439,7 +435,7 @@ impl fmt::Debug for GalleryPopup {
         f.debug_struct("GalleryPopup")
             .field("found", &self.found)
             .field("walk", &self.walk)
-            .field("selected", &self.selected)
+            .field("selected", &self.place.selected)
             .field("viewing", &self.viewing.is_some())
             .finish_non_exhaustive()
     }
@@ -457,10 +453,7 @@ impl GalleryPopup {
             room_name,
             found,
             walk,
-            selected: 0,
-            scroll: 0,
-            page: 1,
-            reveal: true,
+            place: Place::default(),
             viewing: None,
             memory: None,
         }
@@ -472,7 +465,7 @@ impl GalleryPopup {
     }
 
     pub fn selected_item(&self) -> Option<&Item> {
-        self.found.get(self.selected)
+        self.found.get(self.place.selected)
     }
 
     /// The entry the viewer shows.
@@ -504,11 +497,11 @@ impl GalleryPopup {
         let keep = self.selected_item().map(|item| item.id.clone());
         let viewed = self.viewed().map(|item| (item.viewer_key(), item.sent_at));
         self.found.merge(found, gone);
-        self.selected = match keep {
+        self.place.selected = match keep {
             Some(id) => self
                 .found
                 .position(&id)
-                .unwrap_or(self.selected.min(self.found.len())),
+                .unwrap_or(self.place.selected.min(self.found.len())),
             None if was_empty => 0,
             None => self.found.len(),
         };
@@ -540,17 +533,6 @@ impl GalleryPopup {
         Some(ViewerChange::Lost {
             deleted: at.is_none(),
         })
-    }
-
-    pub fn step(&mut self, delta: isize) {
-        let last = self.rows() as isize - 1;
-        self.selected = (self.selected as isize + delta).clamp(0, last) as usize;
-        self.reveal = true;
-    }
-
-    pub fn scroll_by(&mut self, rows: isize) {
-        self.scroll = self.scroll.saturating_add_signed(rows);
-        self.reveal = false;
     }
 
     /// Whether Enter or a click on the last row goes on with the walk.
@@ -989,13 +971,12 @@ mod tests {
         );
         assert_eq!(popup.rows(), 1, "only the row of the walk");
         popup.take(vec![item("$b", Some(2), Kind::Picture)], &[]);
-        assert_eq!(popup.selected, 0, "the first entry found is selected");
+        assert_eq!(popup.place.selected, 0, "the first entry found is selected");
         popup.take(vec![item("$c", Some(3), Kind::Picture)], &[]);
         assert_eq!(popup.selected_item().unwrap().id, "$b");
-        popup.step(5);
-        assert_eq!(popup.selected, popup.rows() - 1, "on the row of the walk");
+        popup.place.select(popup.rows() - 1);
         popup.take(vec![item("$a", Some(1), Kind::Picture)], &[]);
-        assert_eq!(popup.selected, popup.rows() - 1, "still on it");
+        assert_eq!(popup.place.selected, popup.rows() - 1, "still on it");
     }
 
     #[test]

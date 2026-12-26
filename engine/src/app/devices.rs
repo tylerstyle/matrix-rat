@@ -136,12 +136,20 @@ impl App {
         };
         let sessions = self.devices.sessions();
         let selected = popup.selected_session(sessions).cloned();
+        // The list may have changed since the last draw: the place follows its session.
+        popup.place.selected = popup.selected_index(sessions);
+        let for_selected = matches!(click, Click::Rename | Click::SignOut | Click::Verify);
+        if for_selected && matches!(popup.stage, SessionStage::List) && !popup.place.in_sight() {
+            // Scrolled away from: which one it is for is shown first.
+            popup.place.reveal = true;
+            return;
+        }
         match (&mut popup.stage, click) {
             (SessionStage::List, Click::Row(index)) => popup.select(sessions, index),
             (SessionStage::List, Click::Addresses) => {
                 popup.show_addresses = !popup.show_addresses;
                 // Fewer sessions fit then: the selected one stays in sight.
-                popup.reveal = true;
+                popup.place.reveal = true;
             }
             (SessionStage::List, Click::Cancel) => self.modal = None,
             (SessionStage::List, Click::Rename) => {
@@ -322,40 +330,15 @@ impl App {
         let Some(Modal::Sessions(popup)) = &mut self.modal else {
             return;
         };
-        let sessions = self.devices.sessions();
         let plain = !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         let click = match &mut popup.stage {
-            SessionStage::List => {
-                let page = popup.page.max(1) as isize;
+            SessionStage::List =>
+            {
                 #[expect(
                     clippy::wildcard_enum_match_arm,
                     reason = "input events stand in for the terminal's (crate::input)"
                 )]
                 match code {
-                    KeyCode::Up => {
-                        popup.step(sessions, -1);
-                        None
-                    }
-                    KeyCode::Down => {
-                        popup.step(sessions, 1);
-                        None
-                    }
-                    KeyCode::PageUp => {
-                        popup.step(sessions, -page);
-                        None
-                    }
-                    KeyCode::PageDown => {
-                        popup.step(sessions, page);
-                        None
-                    }
-                    KeyCode::Home => {
-                        popup.select(sessions, 0);
-                        None
-                    }
-                    KeyCode::End => {
-                        popup.select(sessions, sessions.len().saturating_sub(1));
-                        None
-                    }
                     KeyCode::Char('r') if plain => Some(Click::Rename),
                     KeyCode::Char('v') if plain => Some(Click::Verify),
                     KeyCode::Char('a') if plain => Some(Click::Addresses),

@@ -399,7 +399,7 @@ fn search_in_the_room_and_everywhere() {
             snippet: (*snippet).into(),
         })
         .collect();
-    search.selected = 0;
+    search.place.selected = 0;
     draw_and_check(&mut app, "search everywhere");
 }
 

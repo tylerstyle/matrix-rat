@@ -5,6 +5,7 @@
 
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use ratatui::buffer::Buffer;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::action::Action;
@@ -39,7 +40,7 @@ const LOW: u16 = 9;
 const LOWEST: u16 = 5;
 
 /// What the entry `n` of a list is called on the screen, and nothing else is.
-fn rat(n: usize) -> String {
+pub(crate) fn rat(n: usize) -> String {
     format!("rat{n:02}")
 }
 
@@ -47,19 +48,16 @@ fn rats<T>(entry: impl Fn(usize, String) -> T) -> Vec<T> {
     (0..ENTRIES).map(|n| entry(n, rat(n))).collect()
 }
 
-struct List {
-    name: &'static str,
+pub(crate) struct List {
+    pub(crate) name: &'static str,
     /// Opens it, filled with [`rats`].
     open: fn(&mut Seat),
     /// How often to go down from where it opens, to a row that a high window shows without
     /// scrolling and a low one does not (or, where other rows come first, to one of the rats).
     down: usize,
-    /// The wheel leaves the highlight behind, and so it stays. In the others the wheel moves it
-    /// along, or a list of another height goes back to it.
-    leaves: bool,
 }
 
-const LISTS: [List; 15] = [
+pub(crate) const LISTS: [List; 15] = [
     List {
         name: "gallery",
         open: |seat| {
@@ -80,7 +78,6 @@ const LISTS: [List; 15] = [
             seat.app.modal = Some(Modal::Gallery(Box::new(popup)));
         },
         down: 7,
-        leaves: true,
     },
     List {
         name: "threads",
@@ -99,7 +96,6 @@ const LISTS: [List; 15] = [
             seat.app.modal = Some(Modal::Threads(popup));
         },
         down: 7,
-        leaves: true,
     },
     List {
         name: "stickers",
@@ -126,7 +122,6 @@ const LISTS: [List; 15] = [
             seat.app.modal = Some(Modal::Stickers(picker));
         },
         down: 7,
-        leaves: true,
     },
     List {
         name: "keywords",
@@ -135,7 +130,6 @@ const LISTS: [List; 15] = [
             seat.app.modal = Some(Modal::Keywords(popup));
         },
         down: 7,
-        leaves: true,
     },
     List {
         name: "identity changes",
@@ -149,7 +143,6 @@ const LISTS: [List; 15] = [
             seat.app.perform(Action::IdentityChanges);
         },
         down: 7,
-        leaves: true,
     },
     List {
         name: "palette",
@@ -169,7 +162,6 @@ const LISTS: [List; 15] = [
             seat.app.modal = Some(Modal::Palette(palette));
         },
         down: 7,
-        leaves: true,
     },
     List {
         name: "search everywhere",
@@ -189,7 +181,6 @@ const LISTS: [List; 15] = [
             seat.app.modal = Some(Modal::GlobalSearch(search));
         },
         down: 5,
-        leaves: true,
     },
     List {
         name: "ignored users",
@@ -199,7 +190,6 @@ const LISTS: [List; 15] = [
             seat.app.modal = Some(Modal::IgnoredUsers(popup));
         },
         down: 7,
-        leaves: true,
     },
     List {
         name: "pinned messages",
@@ -224,7 +214,6 @@ const LISTS: [List; 15] = [
             });
         },
         down: 7,
-        leaves: true,
     },
     List {
         name: "saved messages",
@@ -257,7 +246,6 @@ const LISTS: [List; 15] = [
             }
         },
         down: 7,
-        leaves: true,
     },
     List {
         name: "room directory",
@@ -289,7 +277,6 @@ const LISTS: [List; 15] = [
                 }));
         },
         down: 5,
-        leaves: true,
     },
     List {
         name: "sessions",
@@ -309,7 +296,6 @@ const LISTS: [List; 15] = [
             seat.app.modal = Some(Modal::Sessions(Box::default()));
         },
         down: 3,
-        leaves: false,
     },
     List {
         name: "people found",
@@ -334,8 +320,8 @@ const LISTS: [List; 15] = [
                 more: true,
             });
         },
-        down: 6,
-        leaves: false,
+        // The last of the first five, who are all that is shown.
+        down: 5,
     },
     List {
         name: "user info",
@@ -354,8 +340,7 @@ const LISTS: [List; 15] = [
             });
             seat.app.modal = Some(Modal::UserInfo(Box::new(popup)));
         },
-        down: 15,
-        leaves: false,
+        down: 8,
     },
     List {
         name: "room info",
@@ -375,13 +360,12 @@ const LISTS: [List; 15] = [
                 result: Ok(Box::new(details)),
             }));
         },
-        down: 40,
-        leaves: false,
+        down: 10,
     },
 ];
 
-struct Seat {
-    app: App,
+pub(crate) struct Seat {
+    pub(crate) app: App,
     terminal: Terminal<TestBackend>,
     _commands: UnboundedReceiver<MatrixCmd>,
 }
@@ -389,7 +373,7 @@ struct Seat {
 impl Seat {
     /// An app with an account and a room, and `list` open in a high window of this width, with
     /// a row highlighted that is not the first one.
-    fn take(list: &List, width: u16) -> Self {
+    pub(crate) fn take(list: &List, width: u16) -> Self {
         let (handle, commands) = MatrixHandle::for_test();
         let config = crate::config::Config::default();
         let mut app = App::new(&config, std::path::PathBuf::new(), Some(handle));
@@ -415,13 +399,7 @@ impl Seat {
             call_participants: 0,
             lineage: Default::default(),
         }]));
-        let terminal = Terminal::new(TestBackend::new(width, HIGH)).unwrap();
-        let mut seat = Self {
-            app,
-            terminal,
-            _commands: commands,
-        };
-        seat.look();
+        let mut seat = Self::before(app, commands, width);
         (list.open)(&mut seat);
         seat.look();
         for _ in 0..list.down {
@@ -431,7 +409,24 @@ impl Seat {
         seat
     }
 
-    fn look(&mut self) {
+    /// This app in a high window of this width.
+    pub(crate) fn before(app: App, commands: UnboundedReceiver<MatrixCmd>, width: u16) -> Self {
+        let mut seat = Self {
+            app,
+            terminal: Terminal::new(TestBackend::new(width, HIGH)).unwrap(),
+            _commands: commands,
+        };
+        seat.look();
+        seat
+    }
+
+    /// All that is on the screen, with its colours.
+    pub(crate) fn screen(&mut self) -> Buffer {
+        self.look();
+        self.terminal.backend().buffer().clone()
+    }
+
+    pub(crate) fn look(&mut self) {
         let app = &mut self.app;
         self.terminal.draw(|frame| super::draw(frame, app)).unwrap();
     }
@@ -442,7 +437,7 @@ impl Seat {
     }
 
     /// The window has this height now.
-    fn resize(&mut self, height: u16) {
+    pub(crate) fn resize(&mut self, height: u16) {
         let width = self.terminal.backend().buffer().area.width;
         self.terminal.backend_mut().resize(width, height);
         self.app.on_event(InputEvent::Resize(width, height));
@@ -452,19 +447,28 @@ impl Seat {
     /// Turns the wheel down over the list, a notch at a time.
     fn wheel(&mut self, notches: usize) {
         for _ in 0..notches {
-            let area = self.terminal.backend().buffer().area;
-            self.app.on_event(InputEvent::Mouse(MouseEvent {
-                kind: MouseEventKind::ScrollDown,
-                column: area.width / 2,
-                row: area.height / 2,
-                modifiers: KeyModifiers::NONE,
-            }));
-            self.look();
+            self.turn(MouseEventKind::ScrollDown);
         }
     }
 
+    /// Turns the wheel up by a notch.
+    pub(crate) fn wheel_up(&mut self) {
+        self.turn(MouseEventKind::ScrollUp);
+    }
+
+    fn turn(&mut self, kind: MouseEventKind) {
+        let area = self.terminal.backend().buffer().area;
+        self.app.on_event(InputEvent::Mouse(MouseEvent {
+            kind,
+            column: area.width / 2,
+            row: area.height / 2,
+            modifiers: KeyModifiers::NONE,
+        }));
+        self.look();
+    }
+
     /// Which of the entries is seen highlighted, by its mark or its colour.
-    fn highlighted(&self) -> Option<usize> {
+    pub(crate) fn highlighted(&self) -> Option<usize> {
         let popup = self.app.hits.last_rect_of(HitId::Overlay)?;
         let buffer = self.terminal.backend().buffer();
         let pill = self.app.theme.style(Role::Pill).bg;
@@ -482,7 +486,7 @@ impl Seat {
 }
 
 /// What went wrong, for all lists at once.
-fn none(wrong: &[String]) {
+pub(crate) fn none(wrong: &[String]) {
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
@@ -517,11 +521,14 @@ fn the_highlighted_row_stays_in_sight_in_a_window_of_another_height() {
 fn a_highlighted_row_the_user_has_scrolled_away_from_stays_away() {
     let mut wrong = Vec::new();
     for width in WIDTHS {
-        for list in LISTS.iter().filter(|list| list.leaves) {
+        for list in &LISTS {
             let mut seat = Seat::take(list, width);
             seat.wheel(ENTRIES);
             let case = format!("{}, {width} columns", list.name);
-            assert_eq!(seat.highlighted(), None, "{case}");
+            if let Some(on) = seat.highlighted() {
+                wrong.push(format!("{case}: {on} is still in sight"));
+                continue;
+            }
             for height in [LOW, HIGH, LOWEST, HIGH] {
                 seat.resize(height);
                 if let Some(now) = seat.highlighted() {

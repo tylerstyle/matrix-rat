@@ -10,7 +10,6 @@ use super::modal::{centered, popup};
 use crate::app::App;
 use crate::dates::Dates;
 use crate::gallery::{GalleryPopup, Item, Pause, Walk, fit_row};
-use crate::scroll::keep_in_sight;
 use crate::text::{sanitize_line, truncate, width};
 use crate::theme::{Role, Theme};
 
@@ -41,19 +40,12 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, list: &mut Gall
     }
     let fit = inner.height as usize;
     let rows = list.rows();
-    keep_in_sight(
-        &mut list.scroll,
-        &mut list.page,
-        &mut list.reveal,
-        list.selected,
-        fit,
-        rows,
-    );
+    list.place.show(fit, 1, rows);
     let dates = app.dates();
-    for offset in 0..fit.min(rows - list.scroll) {
-        let index = list.scroll + offset;
+    for offset in 0..fit.min(rows - list.place.scroll) {
+        let index = list.place.scroll + offset;
         let rect = Rect::new(inner.x, inner.y + offset as u16, inner.width, 1);
-        let selected = index == list.selected;
+        let selected = index == list.place.selected;
         let hit = match list.found.get(index) {
             Some(item) => {
                 entry(frame, &theme, rect, item, selected, dates);
