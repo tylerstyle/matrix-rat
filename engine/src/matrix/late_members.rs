@@ -510,10 +510,15 @@ impl LateMembers {
     /// room list is up to date again: each fetch has the SDK start a new room key, for everybody
     /// in the room.
     async fn ask_without_the_room_list(&self, room: &Room) {
-        if !may_be_encrypted(room) || self.has_list() {
+        if !may_be_encrypted(room) {
             return;
         }
-        let first = self.known().in_the_dark.insert(room.room_id().to_owned());
+        let first = {
+            let mut known = self.known();
+            // (Asked while the rooms are held: they are cleared once the list is up to date, and
+            // one noted after that would be passed over the next time it is not.)
+            !self.has_list() && known.in_the_dark.insert(room.room_id().to_owned())
+        };
         if first {
             self.give_up_list(room).await;
         }
