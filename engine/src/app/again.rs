@@ -18,10 +18,12 @@ use crate::matrix::{
     MatrixHandle, RecoveryStatus, RoomMember, Security,
 };
 use crate::modal::{Modal, Setting, SettingsMenu};
-use crate::model::{ItemRef, RoomKind, SendState};
+use crate::model::{ItemRef, Room, RoomKind, SendState};
 use crate::platform::Platform;
+use crate::time::given::GivenClock;
 use crate::ui;
 use crate::ui::hit::HitId;
+use crate::verify::GUARD;
 
 /// Terminals and phones, upright, sideways and with the keyboard up.
 const SIZES: [(u16, u16); 12] = [
@@ -331,6 +333,150 @@ fn a_second_tap_starts_a_chat_and_declines_an_invitation_also_on_a_phone() {
             screen.text()
         );
     }
+}
+
+const PARTY: &str = "!party:example.org";
+
+/// An invitation is open: what the screen is then, and where it has "Decline".
+fn invited(size: (u16, u16)) -> (Screen, Option<(u16, u16)>) {
+    let mut screen = Screen::new(size);
+    let party = Room::new(PARTY, "Party", RoomKind::Invite);
+    screen.app.rooms.push(party);
+    screen.app.open_room(screen.app.rooms.len() - 1);
+    screen.draw();
+    screen.sent();
+    let button = HitId::Do(Action::DeclineInvite);
+    let at = screen.app.hits.rect_of(button).map(|at| (at.x + 1, at.y));
+    (screen, at)
+}
+
+/// Whether what was sent answers the invitation, one way or another.
+fn answers(sent: &[MatrixCmd]) -> bool {
+    sent.iter().any(|command| {
+        matches!(
+            command,
+            MatrixCmd::Join { .. }
+                | MatrixCmd::Leave { .. }
+                | MatrixCmd::Manage(ManageCmd::Leave { .. })
+        )
+    })
+}
+
+/// "Decline" beside "Accept" asks as "Decline invitation" in Room info does, and there. The
+/// second tap of a double tap, wherever it lands, and an Enter held down are no answer, nor do
+/// they take the question away: in a large terminal the button stands beside the window.
+#[test]
+fn decline_at_an_open_invitation_asks_and_a_double_tap_is_no_answer() {
+    const LARGE: (u16, u16) = (200, 60);
+    let mut seen = 0;
+    for size in SIZES.into_iter().chain([LARGE]) {
+        let clock = GivenClock::start();
+        let (mut screen, at) = invited(size);
+        let Some(at) = at else { continue };
+        seen += 1;
+        let question = screen.asks("to decline, Esc to keep it");
+        screen.tap(at);
+        let beside = screen.app.hits.at(at.0, at.1) == Some(HitId::Backdrop);
+        assert_eq!(beside, size == LARGE, "{size:?}\n{}", screen.text());
+        let row = screen.find("Decline invitation").unwrap();
+        for wait in [GUARD / 2, GUARD / 4, GUARD / 8] {
+            // Looked at after each: a question that went would be asked again by the next.
+            for what in ["the same cell", "the row", "Enter"] {
+                match what {
+                    "the same cell" => screen.tap(at),
+                    "the row" => screen.tap(row),
+                    _ => screen.key(KeyCode::Enter),
+                }
+                let sent = screen.sent();
+                assert!(!answers(&sent), "{size:?}, {what}: {sent:?}");
+                assert_eq!(
+                    ui::question_words(&screen.app).as_deref(),
+                    Some(question.as_str()),
+                    "{size:?}, {what}\n{}",
+                    screen.text()
+                );
+                assert!(screen.find(&screen.asks("to decline")).is_some());
+            }
+            clock.pass(wait);
+        }
+        clock.pass(GUARD);
+        screen.tap(row);
+        let sent = screen.sent();
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [MatrixCmd::Manage(ManageCmd::Leave { room_id })] if room_id == PARTY
+            ),
+            "{size:?}: {sent:?}\n{}",
+            screen.text()
+        );
+    }
+    assert!(seen > SIZES.len() / 2, "{seen}");
+}
+
+#[test]
+fn the_question_whether_to_decline_goes_with_esc_and_with_another_room() {
+    let clock = GivenClock::start();
+    for size in [(80, 24), (41, 31)] {
+        let (mut screen, at) = invited(size);
+        let at = at.unwrap();
+        let party = screen.app.active;
+        screen.tap(at);
+        assert!(ui::question_words(&screen.app).is_some());
+        // Esc keeps the invitation, and leads back to it.
+        screen.key(KeyCode::Esc);
+        assert_eq!(ui::question_words(&screen.app), None);
+        screen.key(KeyCode::Esc);
+        assert!(screen.app.modal.is_none(), "{}", screen.text());
+        let button = HitId::Do(Action::DeclineInvite);
+        assert_eq!(screen.app.hits.at(at.0, at.1), Some(button));
+        // A tap on another room's notification opens that room, and the question is gone.
+        screen.tap(at);
+        assert!(ui::question_words(&screen.app).is_some());
+        let other = screen.app.rooms[0].id.clone();
+        screen.app.on_notice_click(&other, None);
+        assert_eq!(screen.app.active, 0);
+        assert!(screen.app.modal.is_none(), "{}", screen.text());
+        screen.app.open_room(party);
+        screen.draw();
+        clock.pass(GUARD);
+        screen.key(KeyCode::Enter);
+        assert_eq!(ui::question_words(&screen.app), None);
+        let sent = screen.sent();
+        assert!(!answers(&sent), "{size:?}: {sent:?}");
+    }
+}
+
+/// From the palette, with the Enter that chose it held a moment too long, and by a key of the
+/// user's own. Without a connection there is nothing to ask.
+#[test]
+fn decline_asks_wherever_it_is_chosen() {
+    let _clock = GivenClock::start();
+    let (mut screen, _) = invited((80, 24));
+    screen.app.perform(Action::OpenPalette);
+    for c in "Decline invite".chars() {
+        screen.key(KeyCode::Char(c));
+    }
+    screen.key(KeyCode::Enter);
+    screen.key(KeyCode::Enter);
+    let question = screen.asks("to decline, Esc to keep it");
+    let asked = |screen: &Screen| ui::question_words(&screen.app);
+    assert_eq!(asked(&screen).as_deref(), Some(question.as_str()));
+    let sent = screen.sent();
+    assert!(!answers(&sent), "{sent:?}");
+
+    let (mut screen, _) = invited((80, 24));
+    screen.app.perform(Action::DeclineInvite);
+    assert_eq!(asked(&screen).as_deref(), Some(question.as_str()));
+    let sent = screen.sent();
+    assert!(!answers(&sent), "{sent:?}");
+
+    let (mut screen, _) = invited((80, 24));
+    screen.app.on_matrix(MatrixEvent::SessionRestarting);
+    screen.app.perform(Action::DeclineInvite);
+    assert!(screen.app.modal.is_none());
+    let sent = screen.sent();
+    assert!(!answers(&sent), "{sent:?}");
 }
 
 /// Whatever the question says is lost, with messages that are caught or not.

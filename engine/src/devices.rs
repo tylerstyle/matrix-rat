@@ -74,6 +74,9 @@ pub struct DevicesState {
     /// Messages "try again" was asked for and has not been answered: by event id,
     /// why each could not be decrypted.
     pub retried: std::collections::HashMap<String, UtdWhy>,
+    /// The recovery key was entered, and the worker has not said yet how it went: also while
+    /// its window is closed.
+    pub key_at_work: bool,
     /// Setting up recovery, or making a new key, is under way: its request.
     pub recovery_request: Option<u64>,
     /// Whether that is a new key.
@@ -132,6 +135,7 @@ impl std::fmt::Debug for DevicesState {
             .field("upload", &self.upload)
             .field("watch", &self.watch)
             .field("retried", &self.retried.len())
+            .field("key_at_work", &self.key_at_work)
             .field("recovery_request", &self.recovery_request)
             .field("recovery_hint", &self.recovery_hint)
             .field("key_unconfirmed", &self.key_unconfirmed)
