@@ -5704,7 +5704,6 @@ mod tests {
         assert_eq!(wrap_words("\t\n ", 9), [""]);
     }
 
-    /// Two names at most, and every other condition counted.
     #[test]
     fn a_join_request_still_partly_in_sight_is_brought_back_by_a_resize() {
         let mut app = App::demo();
@@ -5749,6 +5748,7 @@ mod tests {
         assert!(popup(&mut app).1 <= first);
     }
 
+    /// Two names at most, and every other condition counted.
     #[test]
     fn the_spaces_of_a_join_rule_fit_one_line_and_none_is_left_out_unsaid() {
         let line = |names: &[Option<&str>], others| {
