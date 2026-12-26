@@ -171,11 +171,17 @@ if [ "${SMOKE_PARALLEL:-0}" = 1 ] && [ -z "${SMOKE_ONLY:-}" ] && [ -z "$custom_d
     bg_pids+=("$bpid")
     shard_browsers+=("$bpid")
     (
+      began=$SECONDS
       wait_ready "$sport" "$shttp" "$sother"
+      rc=0
       SMOKE_ONLY="$sparts" SMOKE_DIST="$dist_dir" SMOKE_NEXT="$next" \
         SMOKE_OTHER="http://127.0.0.1:$sother/" \
         SMOKE_FIXTURES="$fixtures" SMOKE_DOWNLOADS="$sdown" \
-        node check/smoke.mjs "http://127.0.0.1:$shttp/" "$sport" "$shots" "${SMOKE_SESSION_URL:-}"
+        node check/smoke.mjs "http://127.0.0.1:$shttp/" "$sport" "$shots" "${SMOKE_SESSION_URL:-}" ||
+        rc=$?
+      # The run takes as long as its slowest shard: what a new split has to be judged by.
+      echo "shard $sname took $((SECONDS - began)) s"
+      exit "$rc"
     ) >"$slog" 2>&1 &
     spid=$!
     bg_pids+=("$spid")
