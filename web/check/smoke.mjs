@@ -6680,6 +6680,13 @@ if (part("desktop-typing")) {
   };
   const frames = (page) =>
     page.eval("new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(done, 20))))");
+  // The app draws a moment after a key, and later on a busy machine: waits for the screen that
+  // is meant to come, so that what is read then is not the one before.
+  const drawn = async (page, right, what) => {
+    await page.waitFor(right, what, 5000);
+    await frames(page);
+  };
+  const inBox = (right) => (text) => right.test(text.split("3 Message").at(-1) ?? "");
   // A dead key as Chromium sends it, and what the system's input method makes of it.
   const deadKey = (page, code = "Equal", modifiers = 0) => page.key("Dead", code, 229, modifiers);
   const shown = (page, text) =>
@@ -6740,6 +6747,7 @@ if (part("desktop-typing")) {
   await desk.type("!");
   await frames(desk);
   const exclaimed = await held(desk);
+  await drawn(desk, inBox(/a 日\s*本\s*!/), "the composed word in the box");
   const composedBox = await boxText(desk);
   ok("typing on a computer: an input method composes in the message box, and its Enter sends nothing",
     candidate.value === "a 日本" && exclaimed.value === "a 日本!" && /a 日\s*本\s*!/.test(composedBox),
@@ -6766,6 +6774,7 @@ if (part("desktop-typing")) {
   await accent(desk, "´", "é");
   await frames(desk);
   const kept = await held(desk);
+  await drawn(desk, inBox(/drafté/), "the accent after the draft");
   ok("typing on a computer: the browser's own select all, cut, undo and delete do nothing in the field, and an accent after them goes to the caret",
     cleared.value === "" && chords.every((c) => c.value === "draft" && c.at === 5 && c.to === 5) &&
     kept.value === "drafté" && (await boxText(desk)).includes("drafté"),
@@ -6826,6 +6835,7 @@ if (part("desktop-typing")) {
   await accent(desk, "`", "à");
   await frames(desk);
   const partly = await held(desk);
+  await drawn(desk, inBox(/àZeile \d+: Grüße/), "the accent in the long draft");
   const longScreen = await boxText(desk);
   await desk.key("Enter", "Enter", 13);
   const longSent = await desk.waitFor((t) => t.split("3 Message")[0].includes("Zeile 399"), "the long draft sent", 8000);
@@ -6846,16 +6856,21 @@ if (part("desktop-typing")) {
     await frames(login);
     // How many characters the app shows as dots.
     const dots = async () => ((await login.text()).split("\n").find((row) => row.includes("Password")) ?? "").split("•").length - 1;
+    const dotsOnce = async (count) => {
+      for (let i = 0; i < 100 && (await dots()) !== count; i++) await sleep(50);
+      await frames(login);
+      return dots();
+    };
     const empty = [await held(login)];
     await login.type("se");
     await deadKey(login);
     await shown(login, "´");
-    const accentWaits = await dots();
+    const accentWaits = await dotsOnce(2);
     await composed(login, "é");
     await login.type("2");
     await frames(login);
     empty.push(await held(login));
-    const typed = await dots();
+    const typed = await dotsOnce(4);
     // What a password manager does: the browser fills the field, and says so.
     await login.eval(`(() => {
       const field = document.activeElement;
@@ -6866,13 +6881,13 @@ if (part("desktop-typing")) {
       return true; })()`);
     await frames(login);
     empty.push(await held(login));
-    const filled = await dots();
+    const filled = await dotsOnce(4);
     await shown(login, "に");
     await composed(login, "日本");
     await login.key("Backspace", "Backspace", 8);
     await frames(login);
     empty.push(await held(login));
-    const composedDots = await dots();
+    const composedDots = await dotsOnce(5);
     const kind = await login.eval(`(() => { const e = document.activeElement;
       return [e.type, e.getAttribute("autocomplete"), document.getElementById("field").children.length].join(); })()`);
     ok("typing on a computer: a password takes accents, the field for it is always empty, and what the browser fills in is dropped",
@@ -7000,7 +7015,7 @@ if (part("desktop-typing")) {
     await mac.key("Enter", "Enter", 13);
     const asksKey = await mac.waitText("Press new key", 5000);
     await option("KeyE");
-    await frames(mac);
+    await drawn(mac, (t) => t.includes("Enter replace") || t.includes("Bound Alt-E"), "the answer to the new key");
     if ((await mac.text()).includes("Enter replace")) await mac.key("Enter", "Enter", 13);
     const boundIt = await mac.waitText("Bound Alt-E to Next pane", 3000);
     await mac.key("Escape", "Escape", 27);
@@ -7012,6 +7027,7 @@ if (part("desktop-typing")) {
     await composed(mac, "é").catch(() => {});
     await frames(mac);
     const nextPane = await held(mac);
+    await drawn(mac, inBox(/caf/), "the letters before the bound key");
     const boundScreen = await boxText(mac);
     await mac.click(box[0], box[1]);
     await frames(mac);
