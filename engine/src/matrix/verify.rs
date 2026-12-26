@@ -5111,7 +5111,7 @@ pub(super) mod tests {
     }
 
     /// A plain SDK client logged in to the account, and no more than that: it has synced once.
-    async fn another_login(name: &str, password: &str) -> Client {
+    pub(in crate::matrix) async fn another_login(name: &str, password: &str) -> Client {
         let client = Client::builder()
             .homeserver_url(homeserver())
             .build()

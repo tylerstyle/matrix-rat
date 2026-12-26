@@ -148,6 +148,8 @@ pub(super) struct Calls {
     events: crate::matrix::MatrixEventTx,
     ignored: watch::Receiver<IgnoredSet>,
     left: LeftRooms,
+    /// Looks at a room's list of members before something is sent there.
+    late_members: super::late_members::LateMembers,
     caught_up: Arc<AtomicBool>,
     notification_settings: NotificationSettings,
     active_decline: Arc<Mutex<Option<ActiveDeclineWatch>>>,
@@ -168,6 +170,7 @@ impl Calls {
             events,
             ignored,
             left,
+            late_members: Default::default(),
             caught_up: Arc::new(AtomicBool::new(caught_up_at_start)),
             notification_settings,
             #[cfg_attr(
@@ -180,6 +183,14 @@ impl Calls {
             active_decline: Arc::new(Mutex::new(None)),
             tasks: rt::JoinSet::new(),
         }
+    }
+
+    pub(super) fn with_late_members(
+        mut self,
+        late_members: super::late_members::LateMembers,
+    ) -> Self {
+        self.late_members = late_members;
+        self
     }
 
     pub(super) fn set_caught_up(&self) {
@@ -405,12 +416,14 @@ impl Calls {
             return;
         };
         let events = self.events.clone();
+        let late_members = self.late_members.clone();
         self.tasks.spawn(run_guarded_decline_call(
             room_id,
             event_id,
             events,
             async move {
                 match rt::timeout(CALL_CMD_TIMEOUT, async {
+                    late_members.compare(&room).await;
                     let content = room.make_decline_call_event(&eid).await.map_err(|_| ())?;
                     room.send(content).await.map_err(|_| ())?;
                     Ok::<(), ()>(())

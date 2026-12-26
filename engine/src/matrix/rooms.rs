@@ -274,6 +274,8 @@ pub struct Timelines {
     lookups: rt::JoinSet<()>,
     /// Rooms left in this session (see [`super::left`]).
     left: super::left::LeftRooms,
+    /// Looks at a room's list of members before something is sent there.
+    late_members: super::late_members::LateMembers,
 }
 
 impl Timelines {
@@ -326,6 +328,7 @@ impl Timelines {
             actions: rt::JoinSet::new(),
             lookups: rt::JoinSet::new(),
             left,
+            late_members: Default::default(),
             events,
         }
     }
@@ -334,6 +337,14 @@ impl Timelines {
     /// is up.
     pub(super) fn with_write_fence(mut self, fence: Arc<AtomicBool>) -> Self {
         self.big_uploads.set_write_fence(fence);
+        self
+    }
+
+    pub(super) fn with_late_members(
+        mut self,
+        late_members: super::late_members::LateMembers,
+    ) -> Self {
+        self.late_members = late_members;
         self
     }
 
@@ -496,11 +507,12 @@ impl Timelines {
         key: String,
     ) -> JoinHandle<()> {
         let open_tx = self.open_tx.clone();
+        let late_members = self.late_members.clone();
         rt::spawn(run_guarded_standalone_build(
             open_tx,
             key,
             move |open_tx, key| async move {
-                match build_timeline(&room, thread.as_deref()).await {
+                match build_timeline(&room, thread.as_deref(), &late_members).await {
                     Ok(timeline) => {
                         let _ = open_tx.send(OpenedTimeline::Cached {
                             room_id,
@@ -720,7 +732,7 @@ impl Timelines {
         }
         let room = self.room(room_id)?;
         let thread = self.thread.clone();
-        let timeline = build_timeline(&room, thread.as_deref()).await?;
+        let timeline = build_timeline(&room, thread.as_deref(), &self.late_members).await?;
         self.cache_timeline(&room, room_id, thread.as_deref(), timeline.clone());
         Ok(timeline)
     }
@@ -1701,13 +1713,14 @@ impl Timelines {
                     paginate: false,
                 });
                 let open_tx = self.open_tx.clone();
+                let late_members = self.late_members.clone();
                 let fail_key = key.clone();
                 self.room_opener = Some(rt::spawn(run_guarded_open_room(
                     open_tx,
                     generation,
                     fail_key,
                     move |open_tx, fail_key| async move {
-                        match build_timeline(&room, thread.as_deref()).await {
+                        match build_timeline(&room, thread.as_deref(), &late_members).await {
                             Ok(timeline) => {
                                 let need_page = match &thread {
                                     Some(root) => thread_needs_page(&timeline.items().await, root),
@@ -2106,6 +2119,7 @@ impl Timelines {
                 let client = self.client.clone();
                 let events = self.events.clone();
                 let budget = self.media.budget_handle();
+                let late_members = self.late_members.clone();
                 let events_fail = events.clone();
                 let to_room_id_fail = to_room_id.clone();
                 self.spawn_action(async move {
@@ -2114,6 +2128,7 @@ impl Timelines {
                         async move {
                             let raw_name = super::room_display_name(&to_room);
                             let to_room_name = crate::text::sanitize_line(&raw_name);
+                            late_members.before_sending(&to_room).await;
                             let result = super::moderation::forward_message(
                                 &client,
                                 &from_room,
@@ -3345,11 +3360,24 @@ fn content_without_relation(message: &Outgoing) -> Result<RoomMessageEventConten
 }
 
 /// Builds either a room's live timeline or a thread's timeline off the worker loop.
-async fn build_timeline(room: &Room, thread: Option<&str>) -> Result<Arc<Timeline>> {
-    let timeline = match thread {
-        Some(root) => threads::open(room, root).await?,
-        None => room_timeline(room).await?,
+///
+/// Whatever the app sends goes through one of these, so the room's list of members is looked
+/// at here, and what is asked for it later knows whether that is whole.
+async fn build_timeline(
+    room: &Room,
+    thread: Option<&str>,
+    late_members: &super::late_members::LateMembers,
+) -> Result<Arc<Timeline>> {
+    // (On the heap, as the build itself is: see `room_timeline`.)
+    let compared = Box::pin(late_members.compare(room));
+    let build = async {
+        match thread {
+            Some(root) => threads::open(room, root).await,
+            None => room_timeline(room).await,
+        }
     };
+    let ((), timeline) = tokio::join!(compared, build);
+    let timeline = timeline?;
     #[cfg_attr(
         target_family = "wasm",
         expect(

@@ -8,10 +8,12 @@
 //! a sync has answered since the failure: a server that answers no sync takes no message
 //! either, and when its sync is back the session loop starts every queue again anyway.
 //!
-//! The task only says which rooms are due ([`Due`]): the session loop starts their queues,
-//! on its queue of sync operations, and not while it is paused or fenced (a frozen tab's
-//! worker must write nothing). A pause cancels what waits there, and a resume starts
-//! every queue again.
+//! The task only says which rooms are due ([`Due`]): the session loop has their queues
+//! started, and not while it is paused or fenced (a frozen tab's worker must write
+//! nothing). A pause cancels what waits there, and a resume starts every queue again.
+//!
+//! Whatever starts queues is the [`Starter`]'s: at the start of a session, when the sync is
+//! back, after a nudge or a resume, and here.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -20,9 +22,12 @@ use std::time::Duration;
 
 use matrix_sdk::Client;
 use matrix_sdk::ruma::OwnedRoomId;
+use matrix_sdk_ui::RoomListService;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::oneshot;
 
+use super::late_members::{self, LateMembers};
 use crate::rt;
 use crate::time::Instant;
 
@@ -247,10 +252,70 @@ fn hand_over(due: &UnboundedSender<Vec<OwnedRoomId>>, rooms: Vec<OwnedRoomId>) -
     rooms.is_empty() || due.send(rooms).is_ok()
 }
 
+/// Starts send queues, once the room list is up to date and the members of the rooms are
+/// looked at: who came while there was no connection is told in the list's answers, and is to
+/// read what waited for it too.
+///
+/// Its work runs beside the session loop, which ends it at a pause or a fence.
+#[derive(Clone)]
+pub(super) struct Starter {
+    client: Client,
+    list: Arc<RoomListService>,
+    late_members: LateMembers,
+    /// How long the list is waited for.
+    patience: Duration,
+}
+
+impl Starter {
+    pub(super) fn new(
+        client: Client,
+        list: Arc<RoomListService>,
+        late_members: LateMembers,
+        patience: Duration,
+    ) -> Self {
+        Self {
+            client,
+            list,
+            late_members,
+            patience,
+        }
+    }
+
+    /// Starts every queue. What waited since the last session goes out too: the SDK starts a
+    /// room's queue only when it is first asked for. A failure the SDK takes as passing (a
+    /// network error) stopped a queue, and what waits in it goes out now; what the server
+    /// refused waits for the user.
+    pub(super) async fn every_queue(self) {
+        late_members::list_is_up_to_date(&self.list, self.patience).await;
+        self.late_members
+            .compare_where_something_waits(&self.client)
+            .await;
+        let queues = self.client.send_queue();
+        let _ = rt::timeout(super::SYNC_START_TIMEOUT, queues.set_enabled(true)).await;
+    }
+
+    /// [`Self::every_queue`], when the start of the sync that is to bring the list up to date
+    /// `has_begun` (or never does): what the list says before is of an earlier one.
+    pub(super) async fn every_queue_after(self, has_begun: oneshot::Receiver<()>) {
+        let _ = has_begun.await;
+        self.every_queue().await;
+    }
+
+    /// Starts the queues of `rooms`.
+    pub(super) async fn queues_of(self, rooms: Vec<OwnedRoomId>) {
+        late_members::list_is_up_to_date(&self.list, self.patience).await;
+        for room_id in &rooms {
+            if let Some(room) = self.client.get_room(room_id) {
+                self.late_members.compare(&room).await;
+            }
+        }
+        restart(&self.client, rooms);
+    }
+}
+
 /// Starts the queues of `rooms` again, of those the user is still in (a room left
-/// meanwhile keeps what did not go out, as the SDK left it). The session loop's, on its
-/// queue of sync operations.
-pub(super) fn restart(client: &Client, rooms: Vec<OwnedRoomId>) {
+/// meanwhile keeps what did not go out, as the SDK left it).
+fn restart(client: &Client, rooms: Vec<OwnedRoomId>) {
     for room_id in rooms {
         if let Some(room) = client.get_room(&room_id)
             && room.state() == matrix_sdk::RoomState::Joined

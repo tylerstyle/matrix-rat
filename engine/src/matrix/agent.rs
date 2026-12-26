@@ -385,6 +385,8 @@ pub struct Agent {
     events: crate::matrix::MatrixEventTx,
     ignored: watch::Receiver<IgnoredSet>,
     left: super::left::LeftRooms,
+    /// Looks at a room's list of members before something is sent there.
+    late_members: super::late_members::LateMembers,
     /// What becomes of the metadata of pictures ([`super::WorkerOptions::metadata`]).
     metadata: Metadata,
     /// By room id: the task that tells a watched room's news.
@@ -408,11 +410,20 @@ impl Agent {
             events,
             ignored,
             left,
+            late_members: Default::default(),
             metadata,
             watchers: HashMap::new(),
             tasks: JoinSet::new(),
             files: HashMap::new(),
         }
+    }
+
+    pub(super) fn with_late_members(
+        mut self,
+        late_members: super::late_members::LateMembers,
+    ) -> Self {
+        self.late_members = late_members;
+        self
     }
 
     /// Starts what `command` asks for and returns at once.
@@ -443,7 +454,11 @@ impl Agent {
                 event_id,
                 text,
             } => {
-                let work = async move |room: Room, _| single::reply(&room, &event_id, &text).await;
+                let late_members = self.late_members.clone();
+                let work = async move |room: Room, _| {
+                    late_members.before_sending(&room).await;
+                    single::reply(&room, &event_id, &text).await
+                };
                 self.run(request, &room_id, "answer", work, |request, result| {
                     AgentEvent::Sent { request, result }
                 });
@@ -469,7 +484,9 @@ impl Agent {
                 signature,
                 text,
             } => {
+                let late_members = self.late_members.clone();
                 let work = async move |room: Room, ignored: IgnoredSet| {
+                    late_members.before_sending(&room).await;
                     single::edit(&room, &event_id, &signature, &text, &ignored).await
                 };
                 self.run(request, &room_id, "edit", work, |request, result| {
@@ -512,7 +529,11 @@ impl Agent {
                 file,
             } => {
                 let metadata = self.metadata;
-                let work = async move |room: Room, _| upload::send(&room, *file, metadata).await;
+                let late_members = self.late_members.clone();
+                let work = async move |room: Room, _| {
+                    late_members.before_sending(&room).await;
+                    upload::send(&room, *file, metadata).await
+                };
                 let task = self.run(request, &room_id, "upload", work, |request, result| {
                     AgentEvent::Sent { request, result }
                 });
@@ -569,7 +590,9 @@ impl Agent {
             }
         };
         let events = self.events.clone();
+        let late_members = self.late_members.clone();
         self.tasks.spawn(async move {
+            late_members.before_sending(&room).await;
             let result = send_text(&room, &text).await;
             if let Err(err) = &result {
                 tracing::warn!(why = %logsafe::kind_any(err), "agent: could not send");
