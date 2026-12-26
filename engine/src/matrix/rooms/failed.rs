@@ -1101,6 +1101,9 @@ impl Stage {
     /// The store holds the draft "old" for the room, which was opened already: as if it had
     /// just come (back), and nobody been told.
     async fn holds_an_old_draft(&mut self) -> matrix_sdk::Room {
+        // The first opening looks its draft up beside everything else. A late one would read
+        // "old" too, or take a failure that is meant for a later opening.
+        while self.timelines.lookups.join_next().await.is_some() {}
         let id = matrix_sdk::ruma::RoomId::parse(ROOM).expect("a room id");
         let room = self.client.get_room(&id).expect("the room is known");
         crate::matrix::drafts::save(&room, None, "old".to_owned())
