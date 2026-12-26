@@ -1137,6 +1137,30 @@ async function serverHasCatchPlace(server) {
   }
   return catchPlace;
 }
+
+// The Enter that opened a window counts for a moment longer (`GUARD` in `engine/src/verify.rs`,
+// 700 ms): a press in it waits this long, as somebody does who reads the window first.
+const WINDOW_READ = 800;
+
+// "Log out" in the palette opens the settings at that row, and Enter there asks. `open` opens
+// the palette. Whether it asked.
+async function askLogOut(page, open = () => page.key("p", "KeyP", 80, 2)) {
+  await open();
+  await page.waitText("Command palette", 10000);
+  await page.type("log out");
+  await sleep(300);
+  await page.key("Enter", "Enter", 13);
+  if (!(await page.waitText("╭ Settings", 10000))) return false;
+  await sleep(WINDOW_READ);
+  await page.key("Enter", "Enter", 13);
+  return page.waitFor((t) => /(Enter|Tap) again logs out/.test(t.replace(/[│\s]+/g, " ")), "the logout's question", 10000);
+}
+
+// The same, and the next Enter logs out.
+async function logOut(page, open) {
+  if (await askLogOut(page, open)) await page.key("Enter", "Enter", 13);
+}
+
 // Puts away what follows a saved recovery key. "ok" when the offer came where the server
 // has the place, and only there, also when it came late, and none of the pages is open.
 async function putAwayKeyPages(page, server) {
@@ -7672,6 +7696,7 @@ if (part("desktop-typing")) {
       await frames(mac);
       await mac.key("Enter", "Enter", 13);
       const editorOpen = await mac.waitText("Enter rebind", 5000);
+      await sleep(WINDOW_READ);
       // The first row, which is chosen when the editor opens, is "Next pane".
       await mac.key("Enter", "Enter", 13);
       const asksKey = await mac.waitText("Press new key", 5000);
@@ -10553,15 +10578,7 @@ if (sessionUrl && part("session")) {
   // Logout: the palette's Log out, confirmed. The page reloads itself, and its start
   // deletes the stores.
   await page.eval("window.__beforeLogout = 1");
-  await page.key("p", "KeyP", 80, 2);
-  await page.waitText("Command palette");
-  await page.type("log out");
-  await sleep(300);
-  await page.key("Enter", "Enter", 13);
-  await sleep(300);
-  await page.key("Enter", "Enter", 13);
-  await sleep(300);
-  await page.key("Enter", "Enter", 13);
+  await logOut(page);
   let reloaded = false;
   for (let i = 0; i < 300 && !reloaded; i++) {
     await sleep(100);
@@ -11420,15 +11437,7 @@ if (sessionUrl && part("session")) {
       await cs("POST", `/_matrix/client/v3/rooms/${encRoom}/forget`, step12AliceToken, {}).catch(() => {});
       step12AliceToken = "";
     }
-    await page.key("p", "KeyP", 80, 2);
-    await page.waitText("Command palette");
-    await page.type("log out");
-    await sleep(300);
-    await page.key("Enter", "Enter", 13);
-    await sleep(300);
-    await page.key("Enter", "Enter", 13);
-    await sleep(300);
-    await page.key("Enter", "Enter", 13);
+    await logOut(page);
     for (let i = 0; i < 300; i++) {
       await sleep(100);
       if ((await page.eval("document.readyState === 'complete' && window.__s12Logout === undefined").catch(() => false)) === true) {
@@ -11608,15 +11617,7 @@ if (sessionUrl && part("session")) {
         await recPhone.pressBar("esc", 43);
         await sleep(150);
         await recPhone.eval("window.__recLogout = 1");
-        await recPhone.pressBar("palette", 44);
-        await recPhone.waitText("Command palette", 10000);
-        await recPhone.type("log out");
-        await sleep(250);
-        await recPhone.key("Enter", "Enter", 13);
-        await sleep(250);
-        await recPhone.key("Enter", "Enter", 13);
-        await sleep(250);
-        await recPhone.key("Enter", "Enter", 13);
+        await logOut(recPhone, () => recPhone.pressBar("palette", 44));
         for (let i = 0; i < 150; i++) {
           await sleep(100);
           if ((await recPhone.eval("document.readyState === 'complete' && window.__recLogout === undefined").catch(() => false)) === true) {
@@ -11763,13 +11764,7 @@ if (oauthHomeserver && part("oauth")) {
   const tokens = (await page.eval(read))?.tokens ?? record?.tokens ?? {};
   secret(tokens.access, tokens.refresh);
   await page.eval("window.__beforeLogout = 1");
-  await page.key("p", "KeyP", 80, 2);
-  await page.waitText("Command palette");
-  await page.type("log out");
-  for (const _ of [1, 2, 3]) {
-    await sleep(300);
-    await page.key("Enter", "Enter", 13);
-  }
+  await logOut(page);
   let reloaded = false;
   for (let i = 0; i < 300 && !reloaded; i++) {
     await sleep(100);
@@ -12198,14 +12193,7 @@ if (sessionUrl && part("old-logins")) {
     await page.screenshot("old-logins.png");
 
     // The logout still takes the newest one with it, and says so.
-    await page.key("p", "KeyP", 80, 2);
-    await page.waitText("Command palette");
-    await page.type("log out");
-    await sleep(300);
-    // The first Enter opens the settings there, the second asks.
-    await page.key("Enter", "Enter", 13);
-    await page.waitText("╭ Settings", 10000);
-    await page.key("Enter", "Enter", 13);
+    const asks = await askLogOut(page);
     // The settings' own words, without what is beside them, on one line.
     const words = (text) => {
       const lines = text.split("\n");
@@ -12213,7 +12201,6 @@ if (sessionUrl && part("old-logins")) {
       const right = lines.find((line) => line.includes("╭ Settings"))?.indexOf("╮", left) ?? 0;
       return lines.map((line) => line.slice(left + 1, right)).join(" ").replace(/\s+/g, " ");
     };
-    const asks = await page.waitFor((t) => words(t).includes("Enter again logs out"), "the logout's question", 10000);
     const counts = words(await page.text()).match(/Logging out also deletes the .*? login/)?.[0] ?? "";
     await page.key("Enter", "Enter", 13);
     const out = await page.waitText("Log in to Matrix", 60000);
@@ -13691,15 +13678,7 @@ if (sessionUrl && part("avatars")) {
     // Logout: reload returns to the login screen with ZERO avatar elements left AND every
     // created avatar blob: URL explicitly revoked before reload.
     await avPage.eval("window.__beforeAvLogout = 1");
-    await avPage.key("p", "KeyP", 80, 2);
-    await avPage.waitText("Command palette");
-    await avPage.type("log out");
-    await sleep(250);
-    await avPage.key("Enter", "Enter", 13);
-    await sleep(250);
-    await avPage.key("Enter", "Enter", 13);
-    await sleep(250);
-    await avPage.key("Enter", "Enter", 13);
+    await logOut(avPage);
     let avLoggedOut = false;
     for (let i = 0; i < 300 && !avLoggedOut; i++) {
       await sleep(100);
@@ -19951,15 +19930,7 @@ if (sessionUrl && part("voice")) {
       window.__mrVoice.markStopKey = "__mrVoiceLogoutStop";
       window.__beforeVoiceLogout = 1;
     })()`);
-    await deskPage.key("p", "KeyP", 80, 2);
-    await deskPage.waitText("Command palette", 5000);
-    await deskPage.type("log out");
-    await sleep(200);
-    await deskPage.key("Enter", "Enter", 13);
-    await sleep(250);
-    await deskPage.key("Enter", "Enter", 13);
-    await sleep(250);
-    await deskPage.key("Enter", "Enter", 13);
+    await logOut(deskPage);
     let loggedOut = false;
     for (let i = 0; i < 200 && !loggedOut; i++) {
       await sleep(100);
@@ -24429,13 +24400,7 @@ if (sessionUrl && part("session-end")) {
       };
     })()`);
     await tabB.cmd("Page.bringToFront");
-    await tabB.key("p", "KeyP", 80, 2);
-    await tabB.waitText("Command palette");
-    await tabB.type("log out");
-    for (let i = 0; i < 3; i++) {
-      await sleep(300);
-      await tabB.key("Enter", "Enter", 13);
-    }
+    await logOut(tabB);
     const reloaded = async (page, timeout) => {
       const end = Date.now() + timeout;
       while (Date.now() < end) {

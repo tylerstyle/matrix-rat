@@ -2833,6 +2833,7 @@ parts.logout = async () => {
     await sleep(400);
     await tab.press("Enter");
     if (!(await tab.wait("╭ Settings", 5000))) return null;
+    await sleep(800); // For a moment an Enter still belongs to the palette that was there before.
     await tab.press("Enter");
     const asks = await tab.wait("Enter again logs out", 5000);
     await tab.shot("logout-asks");
