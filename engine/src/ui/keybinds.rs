@@ -130,6 +130,14 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, editor: &mut Editor) {
             }
         }
 
+        // A page is in rows that can be chosen: the headings among them are none.
+        editor.page = items
+            .iter()
+            .skip(editor.scroll)
+            .take(list_height)
+            .filter(|item| matches!(item, DisplayItem::Row(_)))
+            .count();
+
         let key_col_w = 20usize.min((inner.width as usize) / 2);
         let desc_room = (inner.width as usize).saturating_sub(key_col_w + 4);
 

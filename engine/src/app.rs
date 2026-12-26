@@ -31,6 +31,7 @@ mod keybinds;
 mod keywords;
 #[cfg(test)]
 mod late_news;
+mod lists;
 #[cfg(test)]
 mod measure;
 mod media;
@@ -7076,6 +7077,16 @@ impl App {
             }
             return;
         }
+        if self.closes_again(key) {
+            // A search still on its way ends with its window.
+            self.close_global_search();
+            self.modal = None;
+            return;
+        }
+        if let Some(to) = self.list_move(key) {
+            self.move_in_list(to);
+            return;
+        }
         let plain = !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         match self.modal.as_mut() {
             Some(Modal::Login(form)) if form.code.is_some() => self.on_qr_login_key(code, mods),
@@ -7126,7 +7137,6 @@ impl App {
                 }
             }
             Some(Modal::Emoji(picker)) => {
-                let page = picker.rows.max(1) as isize;
                 #[expect(
                     clippy::wildcard_enum_match_arm,
                     reason = "input events stand in for the terminal's (crate::input)"
@@ -7146,10 +7156,6 @@ impl App {
                     }
                     KeyCode::Left if plain => picker.step(-1),
                     KeyCode::Right if plain => picker.step(1),
-                    KeyCode::Up => picker.step_rows(-1),
-                    KeyCode::Down => picker.step_rows(1),
-                    KeyCode::PageUp => picker.step_rows(-page),
-                    KeyCode::PageDown => picker.step_rows(page),
                     _ => {
                         // Plain Left/Right step the emoji grid; word motion and
                         // line-edit shortcuts still edit the search query.
@@ -7239,8 +7245,6 @@ impl App {
                 match code {
                     // Keep App::binds in step with any Ctrl/Alt/F-key chord handled here.
                     KeyCode::F(2) => self.close_modal(),
-                    KeyCode::Up | KeyCode::BackTab => menu.step(-1),
-                    KeyCode::Down | KeyCode::Tab => menu.step(1),
                     KeyCode::Left | KeyCode::Right | KeyCode::Enter | KeyCode::Char(' ')
                         if !menu.selected_visible =>
                     {
@@ -7266,7 +7270,7 @@ impl App {
             Some(Modal::Search(_)) => self.on_search_key(code, mods),
             Some(Modal::GlobalSearch(_)) => self.on_global_search_key(code, mods),
             Some(Modal::New(_) | Modal::RoomInfo(_)) => self.on_manage_key(code, mods),
-            Some(Modal::Menu(_)) => self.on_menu_key(key, code, mods),
+            Some(Modal::Menu(_)) => self.on_menu_key(code, mods),
             Some(Modal::Keybinds(_)) => self.on_keybinds_key(key, code, mods),
             Some(Modal::IgnoredUsers(_)) => self.on_ignored_users_key(code, mods),
             Some(Modal::Report(_)) => self.on_report_key(code, mods),
@@ -7288,23 +7292,16 @@ impl App {
             Some(Modal::CrashNote(_)) => self.on_crash_note_key(code, mods),
             Some(Modal::Collect(_)) => self.on_collect_key(code, mods),
             Some(Modal::Gallery(_)) => self.on_gallery_key(code, mods),
-            Some(Modal::Toast(popup)) => {
-                let page = popup.page.saturating_sub(1).max(1) as isize;
-                match (code, mods) {
-                    (KeyCode::Enter, KeyModifiers::NONE) => self.close_modal(),
-                    // One that opened by itself can come between two words.
-                    (KeyCode::Char(' ' | 'q'), KeyModifiers::NONE) if !popup.is_unasked() => {
-                        self.close_modal();
-                    }
-                    (KeyCode::Up, _) => popup.scroll_by(-1),
-                    (KeyCode::Down, _) => popup.scroll_by(1),
-                    (KeyCode::PageUp, _) => popup.scroll_by(-page),
-                    (KeyCode::PageDown, _) => popup.scroll_by(page),
-                    (KeyCode::Home, _) => popup.scroll = 0,
-                    (KeyCode::End, _) => popup.scroll = usize::MAX,
-                    _ => {}
+            Some(Modal::Toast(popup)) => match (code, mods) {
+                (KeyCode::Enter, KeyModifiers::NONE) => self.close_modal(),
+                // One that opened by itself can come between two words: what is typed
+                // neither closes nor scrolls it.
+                (KeyCode::Char(_), _) if popup.is_unasked() => {}
+                (KeyCode::Char(' ' | 'q'), KeyModifiers::NONE) => self.close_modal(),
+                _ => {
+                    popup.lines.key(code, mods);
                 }
-            }
+            },
             None => {}
         }
     }
@@ -8533,6 +8530,15 @@ impl App {
         }
     }
 
+    /// Whose keys count where the focus is.
+    fn focus_context(&self) -> Context {
+        match self.focus {
+            Pane::Sidebar => Context::Sidebar,
+            Pane::Timeline => Context::Timeline,
+            Pane::Composer => Context::Composer,
+        }
+    }
+
     /// Whether this key has a meaning in the current screen on [`self.platform`], so the
     /// browser shell should call `preventDefault` and hand it to [`Self::on_event`]
     /// instead of leaving it to the browser (docs/WEB-PHASE-2.md §2, "Keys and mouse").
@@ -8555,12 +8561,13 @@ impl App {
         {
             return true;
         }
-        let context = match self.focus {
-            Pane::Sidebar => Context::Sidebar,
-            Pane::Timeline => Context::Timeline,
-            Pane::Composer => Context::Composer,
-        };
+        let context = self.focus_context();
         if let Some(modal) = &self.modal {
+            // The other chords with an arrow or the like are the browser's.
+            let moves = matches!(code, KeyCode::Char(_)) && self.list_move(key).is_some();
+            if moves || self.closes_again(key) {
+                return true;
+            }
             let modal_chord = match modal {
                 Modal::Settings(menu) => menu.editing.is_none() && code == KeyCode::F(2),
                 Modal::Keybinds(editor) => {
@@ -8580,41 +8587,20 @@ impl App {
                     (code, mods) == (KeyCode::Char('f'), KeyModifiers::CONTROL)
                         || self.find_bar_way_out(code, mods).is_some()
                 }
-                Modal::Palette(_) => matches!(
-                    (code, mods),
-                    (KeyCode::Char('p' | 'n'), KeyModifiers::CONTROL)
-                        | (KeyCode::Char('p'), KeyModifiers::ALT)
-                ),
-                Modal::GlobalSearch(_) => {
-                    matches!(
-                        (code, mods),
-                        (KeyCode::Char('n'), KeyModifiers::CONTROL)
-                            | (KeyCode::Char('p'), KeyModifiers::ALT)
-                    ) || (self.keymap.lookup(Context::Global, key)
-                        == Some(Action::SearchEverywhere)
-                        && Action::SearchEverywhere.available_on(self.platform))
-                }
-                Modal::Threads(_) | Modal::Keywords(_) | Modal::Stickers(_) | Modal::Gallery(_) => {
-                    matches!(
-                        (code, mods),
-                        (KeyCode::Char('p' | 'n'), KeyModifiers::CONTROL)
-                    )
-                }
-                Modal::IgnoredUsers(_) => matches!(
-                    (code, mods),
-                    (KeyCode::Char('p'), KeyModifiers::ALT)
-                        | (KeyCode::Char('n'), KeyModifiers::CONTROL)
-                ),
+                Modal::Palette(_) => (code, mods) == (KeyCode::Char('p'), KeyModifiers::CONTROL),
                 Modal::PollForm(_) => (code, mods) == (KeyCode::Delete, KeyModifiers::CONTROL),
-                Modal::Menu(_) => {
-                    self.keymap.lookup(context, key) == Some(Action::ContextMenu)
-                        && Action::ContextMenu.available_on(self.platform)
-                }
                 Modal::Emoji(_) => {
                     mods == KeyModifiers::ALT && matches!(code, KeyCode::Left | KeyCode::Right)
                 }
-                Modal::QuickReact(_) => false,
-                Modal::Login(_)
+                Modal::QuickReact(_)
+                | Modal::GlobalSearch(_)
+                | Modal::Threads(_)
+                | Modal::Keywords(_)
+                | Modal::Stickers(_)
+                | Modal::Gallery(_)
+                | Modal::IgnoredUsers(_)
+                | Modal::Menu(_)
+                | Modal::Login(_)
                 | Modal::Recovery(_)
                 | Modal::Verify(_)
                 | Modal::New(_)
@@ -8709,11 +8695,7 @@ impl App {
             || self.help_open
             || self.images.viewer_open()
             || self.video_open();
-        let context = match self.focus {
-            Pane::Sidebar => Context::Sidebar,
-            Pane::Timeline => Context::Timeline,
-            Pane::Composer => Context::Composer,
-        };
+        let context = self.focus_context();
         !covered && self.keymap.is_own(context, key) && self.binds(key)
     }
 
@@ -8749,11 +8731,7 @@ impl App {
             return;
         }
 
-        let context = match self.focus {
-            Pane::Sidebar => Context::Sidebar,
-            Pane::Timeline => Context::Timeline,
-            Pane::Composer => Context::Composer,
-        };
+        let context = self.focus_context();
         if self.help_open {
             if self.keymap.lookup(context, key) == Some(Action::ToggleHelp) {
                 self.help_open = false;
@@ -9525,6 +9503,18 @@ impl App {
         }
     }
 
+    /// The text of the open window, where that is all it scrolls.
+    fn modal_text(&mut self) -> Option<&mut crate::scroll::Text> {
+        match &mut self.modal {
+            Some(Modal::Details(popup)) => Some(&mut popup.lines),
+            Some(Modal::Doctor(popup)) => Some(&mut popup.lines),
+            Some(Modal::CrashNote(popup)) => Some(&mut popup.lines),
+            Some(Modal::Collect(collect::Popup::CatchUp(popup))) => Some(&mut popup.lines),
+            Some(Modal::Toast(popup)) => Some(&mut popup.lines),
+            _ => None,
+        }
+    }
+
     /// Unified vertical scroll dispatch shared by terminal wheel notches
     /// ([`MouseEventKind::ScrollUp`] / [`MouseEventKind::ScrollDown`]) and exact browser
     /// line-counted scrolls ([`InputEvent::Scroll`]).
@@ -9533,100 +9523,7 @@ impl App {
             return;
         }
         let up = amount.is_up();
-        if let Some(Modal::Menu(menu)) = &mut self.modal {
-            // A menu taller than the window scrolls with its selection.
-            if let Some(last) = menu.items.len().checked_sub(1) {
-                let step = amount.abs_lines(1);
-                let to = if up {
-                    menu.selected.saturating_sub(step)
-                } else {
-                    menu.selected.saturating_add(step).min(last)
-                };
-                menu.select(to);
-                self.dirty = true;
-            }
-            return;
-        }
-        if matches!(
-            self.modal,
-            Some(
-                Modal::Emoji(_)
-                    | Modal::Palette(_)
-                    | Modal::GlobalSearch(_)
-                    | Modal::RoomInfo(_)
-                    | Modal::Keybinds(_)
-                    | Modal::IgnoredUsers(_)
-                    | Modal::Pinned(_)
-                    | Modal::Sessions(_)
-                    | Modal::UserInfo(_)
-                    | Modal::Settings(_)
-                    | Modal::PollForm(_)
-                    | Modal::PollVote(_)
-                    | Modal::Stickers(_)
-                    | Modal::Details(_)
-                    | Modal::Threads(_)
-                    | Modal::Keywords(_)
-                    | Modal::Identities(_)
-                    | Modal::Saved(_)
-                    | Modal::Doctor(_)
-                    | Modal::CrashNote(_)
-                    | Modal::Collect(_)
-                    | Modal::Gallery(_)
-                    | Modal::Verify(_)
-                    | Modal::Toast(_)
-            )
-        ) {
-            let delta = amount.delta(2);
-            match &mut self.modal {
-                Some(Modal::Emoji(picker)) => picker.scroll_by(delta),
-                Some(Modal::Palette(palette)) => palette.scroll_by(delta),
-                Some(Modal::GlobalSearch(search)) => search.scroll_by(delta),
-                Some(Modal::RoomInfo(_)) => self.manage_scroll(delta),
-                Some(Modal::Keybinds(editor)) => editor.scroll_by(delta),
-                Some(Modal::IgnoredUsers(_)) => self.scroll_ignored_users(delta),
-                Some(Modal::Pinned(_)) => self.scroll_pinned(delta),
-                Some(Modal::Sessions(popup)) => {
-                    if matches!(popup.stage, crate::devices::SessionStage::List) {
-                        popup.step(self.devices.sessions(), delta.signum());
-                    }
-                }
-                Some(Modal::UserInfo(_)) => self.scroll_user_info(delta),
-                Some(Modal::PollForm(_) | Modal::PollVote(_)) => {
-                    self.scroll_poll_modal(delta);
-                }
-                Some(Modal::Stickers(_)) => self.scroll_stickers(delta),
-                Some(Modal::Details(_)) => self.scroll_details(delta),
-                Some(Modal::Threads(_)) => self.scroll_threads(delta),
-                Some(Modal::Keywords(_)) => self.scroll_keywords(delta),
-                Some(Modal::Identities(popup)) => popup.scroll_by(delta),
-                Some(Modal::Verify(popup)) => popup.scroll_by(delta),
-                Some(Modal::Saved(_)) => self.scroll_saved(delta),
-                Some(Modal::Doctor(_)) => self.scroll_doctor(delta),
-                Some(Modal::CrashNote(_)) => self.scroll_crash_note(delta),
-                Some(Modal::Collect(_)) => self.scroll_collect(delta),
-                Some(Modal::Gallery(_)) => self.scroll_gallery(delta),
-                Some(Modal::Toast(popup)) => popup.scroll_by(delta),
-                // Visual lines, clamped at top and bottom without wrapping around.
-                // Not while a value is being typed.
-                Some(Modal::Settings(menu)) if menu.editing.is_none() => {
-                    menu.scroll_by(delta);
-                }
-                _ => {}
-            }
-            self.dirty = true;
-            return;
-        }
-        if matches!(
-            self.modal,
-            Some(Modal::New(ref popup)) if popup.stage == crate::manage::Stage::Browse
-        ) {
-            self.scroll_dir_browse(amount.delta(1).signum());
-            self.dirty = true;
-            return;
-        }
-        if let Some(Modal::New(popup)) = &mut self.modal {
-            // The other windows of this kind list nothing but the people found.
-            popup.scroll_user_search(amount.delta(1));
+        if self.wheel_in_window(amount) {
             self.dirty = true;
             return;
         }
@@ -19306,7 +19203,7 @@ mod tests {
         app.open_palette();
         let palette_scroll = |app: &App| -> usize {
             match &app.modal {
-                Some(Modal::Palette(p)) => p.scroll,
+                Some(Modal::Palette(p)) => p.place.scroll,
                 _ => panic!("expected Palette modal"),
             }
         };
