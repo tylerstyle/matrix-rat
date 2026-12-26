@@ -3043,13 +3043,14 @@ impl Timelines {
             } => {
                 let before = self.poll_changes.of(&poll_event_id);
                 let ended = self.ended_polls.clone();
+                let late_members = self.late_members.clone();
                 self.with_active_timeline(
                     &room_id,
                     "Could not end poll",
                     move |timeline| async move {
                         let poll_id = EventId::parse(&poll_event_id)
                             .map_err(|_| anyhow!("invalid poll event id"))?;
-                        polls::end(&timeline, &poll_id, before).await?;
+                        polls::end(&timeline, &poll_id, before, &late_members).await?;
                         ended.add(poll_event_id);
                         Ok(())
                     },

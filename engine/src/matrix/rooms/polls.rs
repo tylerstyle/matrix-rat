@@ -23,6 +23,7 @@ use matrix_sdk_ui::Timeline;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::watch;
 
+use super::super::late_members::LateMembers;
 use super::super::requests::{STEP, TOO_SLOW};
 use crate::logsafe;
 use crate::matrix::sdk_error::SdkResult;
@@ -100,6 +101,7 @@ pub(super) async fn end(
     timeline: &Timeline,
     poll: &EventId,
     before: Vec<watch::Receiver<()>>,
+    late_members: &LateMembers,
 ) -> anyhow::Result<()> {
     let room = timeline.room();
     rt::timeout(STEP, until_sent(room, poll, before))
@@ -107,6 +109,9 @@ pub(super) async fn end(
         .map_err(|_| anyhow::anyhow!(STILL_WAITING))??;
     let fallback = super::end_poll_fallback(timeline, poll).await;
     let content = UnstablePollEndEventContent::new(fallback, poll.to_owned());
+    // The look at the members before this command was one for the send queue, which may be held.
+    // This goes out now, and the wait may have been long.
+    late_members.before_sending(room).await;
     let sent = rt::timeout(STEP, room.send(content))
         .await
         .map_err(|_| anyhow::anyhow!(TOO_SLOW))?;
