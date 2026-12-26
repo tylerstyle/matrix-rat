@@ -11,7 +11,6 @@ use super::modal::{centered, field, popup, row};
 use crate::app::App;
 use crate::modal::{ThreadsLoad, ThreadsPopup};
 use crate::model::{ThreadInfo, fit_name};
-use crate::scroll::keep_in_sight;
 use crate::text::{sanitize_line, truncate, width};
 use crate::theme::{Role, Theme};
 
@@ -61,14 +60,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, list: &mut Thre
     let card = if space >= 2 { 2 } else { 1 };
     let fit = space / card;
     let rows = list.rows();
-    keep_in_sight(
-        &mut list.scroll,
-        &mut list.page,
-        &mut list.reveal,
-        list.selected,
-        fit,
-        rows,
-    );
+    list.place.show(fit, card, rows);
     if fit > 0 {
         if rows == 0 {
             frame.render_widget(
@@ -79,11 +71,11 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, list: &mut Thre
                 row(inner, LIST_Y),
             );
         }
-        for offset in 0..fit.min(rows.saturating_sub(list.scroll)) {
-            let index = list.scroll + offset;
+        for offset in 0..fit.min(rows.saturating_sub(list.place.scroll)) {
+            let index = list.place.scroll + offset;
             let y = inner.y + LIST_Y + (offset * card) as u16;
             let rect = Rect::new(inner.x, y, inner.width, card as u16);
-            let selected = index == list.selected;
+            let selected = index == list.place.selected;
             let hit = match list.thread_at(index) {
                 Some(thread) => {
                     thread_card(frame, &theme, rect, thread, selected);

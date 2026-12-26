@@ -40,25 +40,18 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, details: &mut DetailsP
         return;
     };
     let page = (rect.height.saturating_sub(2) as usize).max(1);
-    details.page = page;
-    details.scroll = details.scroll.min(entries.len().saturating_sub(page));
+    let source = details.lines.drawn(page, entries.len(), "Message source");
     let title = match details.view {
-        DetailsView::Facts => "Message details".to_owned(),
-        DetailsView::Source if entries.len() > page => format!(
-            "Message source · {}–{} of {}",
-            details.scroll + 1,
-            (details.scroll + page).min(entries.len()),
-            entries.len()
-        ),
-        DetailsView::Source => "Message source".to_owned(),
+        DetailsView::Facts => "Message details",
+        DetailsView::Source => &source,
     };
-    let inner = popup(frame, app, area, rect, &title, footer);
+    let inner = popup(frame, app, area, rect, title, footer);
     if inner.width < 10 || inner.height == 0 {
         return;
     }
     for (n, entry) in entries
         .into_iter()
-        .skip(details.scroll)
+        .skip(details.lines.scroll)
         .take(inner.height as usize)
         .enumerate()
     {

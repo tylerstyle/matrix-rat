@@ -56,16 +56,10 @@ impl App {
         let Some(Modal::Keywords(popup)) = &mut self.modal else {
             return;
         };
-        let page = popup.page.max(1) as isize;
         let plain = !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         match (code, mods) {
             (KeyCode::Enter, _) => self.add_keyword(),
             (KeyCode::Delete, _) if plain => self.remove_keyword(None),
-            // Keep App::binds in step with any Ctrl/Alt/F-key chord handled here.
-            (KeyCode::Up, _) | (KeyCode::Char('p'), KeyModifiers::CONTROL) => popup.step(-1),
-            (KeyCode::Down, _) | (KeyCode::Char('n'), KeyModifiers::CONTROL) => popup.step(1),
-            (KeyCode::PageUp, _) => popup.step(-page),
-            (KeyCode::PageDown, _) => popup.step(page),
             // Everything else types; Del belongs to the list.
             _ => {
                 let keys = EditKeys {
@@ -100,12 +94,6 @@ impl App {
     pub(super) fn click_keyword_row(&mut self, index: usize) {
         if let Some(Modal::Keywords(popup)) = &mut self.modal {
             popup.select(index);
-        }
-    }
-
-    pub(super) fn scroll_keywords(&mut self, delta: isize) {
-        if let Some(Modal::Keywords(popup)) = &mut self.modal {
-            popup.scroll_by(delta.signum());
         }
     }
 

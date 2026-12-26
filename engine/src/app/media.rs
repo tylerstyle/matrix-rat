@@ -1298,7 +1298,7 @@ impl App {
         self.images.close_viewer();
         if let Some(list) = &mut self.gallery_behind {
             list.viewing = None;
-            list.reveal = true;
+            list.place.reveal = true;
         }
         self.gallery_back();
     }
@@ -4176,7 +4176,7 @@ mod tests {
             _ => panic!("palette not open"),
         };
         if let Some(crate::modal::Modal::Palette(palette)) = &mut app.modal {
-            palette.selected = idx;
+            palette.place.selected = idx;
         }
         app.on_event(key(KeyCode::Enter));
     }
