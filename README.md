@@ -999,10 +999,10 @@ There is no command that lists or removes profiles; a profile is its two folders
   again when you scroll up or the connection is back, never shown as the start of the
   room; so are newer ones after a jump, when you scroll down or the connection is back.
   A popup that waits on the server (sessions, keywords, ignoring, reporting, room and
-  space settings) says when the server did not answer in time. For a change in a room that
-  is after half a minute to a minute and a half; joining, making or upgrading a room and a
-  new room picture may take longer. The server may have made the change all the same, so
-  the popup says then that this is not known. The search for people in the new chat and
+  space settings) says when the server did not answer in time. For a change in a room or
+  of your own profile that is after half a minute to a minute and a half; joining, making or
+  upgrading a room and a new picture may take longer. The server may have made the change all
+  the same, so the popup says then that this is not known. The search for people in the new chat and
   invite popups stops after 30 seconds. A download that brings less
   than 4 KiB in 30 seconds is given up; a slow one goes on, within its own time (a picture
   gets a minute, a sound ten minutes, a video in the browser fifteen, a file forwarded

@@ -1810,13 +1810,30 @@ pub(super) async fn lookup_verify_status(
     (status, super::identity::key_of(identity.master_key()))
 }
 
+/// A `change` of the account's own profile, which gets `limit`. After that nobody knows
+/// whether it is `done`.
+async fn changed<T>(
+    limit: Duration,
+    what: &'static str,
+    done: &'static str,
+    change: impl Future<Output = matrix_sdk::Result<T>>,
+) -> Result<(), String> {
+    match rt::timeout(limit, change).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(err)) => Err(failed(what, &err).or_done(done)),
+        Err(_) => Err(requests::unsure(done)),
+    }
+}
+
 pub(super) async fn set_display_name(client: &Client, name: Option<String>) -> Result<(), String> {
     let cleaned = clean_name(name.as_deref());
-    client
-        .account()
-        .set_display_name(cleaned.as_deref())
-        .await
-        .map_err(|err| failed("update your display name", &err).or_done("your display name was changed"))
+    changed(
+        requests::STEP,
+        "update your display name",
+        "your display name was changed",
+        client.account().set_display_name(cleaned.as_deref()),
+    )
+    .await
 }
 
 /// Reads and validates an image, a local file or bytes in memory, for either an account
@@ -1911,23 +1928,24 @@ pub(super) async fn set_avatar(
     metadata: Metadata,
 ) -> Result<(), String> {
     let (mime, bytes) = prepare_avatar_upload(client, source, metadata).await?;
-    let mxc = rt::timeout(UPLOAD_TIMEOUT, client.account().upload_avatar(&mime, bytes))
-        .await
-        .map_err(|_| "Uploading the avatar took too long.".to_owned())?
-        .map_err(|err| failed("upload your avatar", &err).could_not())?;
-    client
-        .account()
-        .set_avatar_url(Some(&mxc))
-        .await
-        .map_err(|err| failed("update your avatar", &err).or_done("your avatar was changed"))
+    // (The SDK makes it the account's picture, too.)
+    changed(
+        UPLOAD_TIMEOUT,
+        "upload your avatar",
+        "your avatar was changed",
+        client.account().upload_avatar(&mime, bytes),
+    )
+    .await
 }
 
 pub(super) async fn remove_avatar(client: &Client) -> Result<(), String> {
-    client
-        .account()
-        .set_avatar_url(None)
-        .await
-        .map_err(|err| failed("remove your avatar", &err).or_done("your avatar was removed"))
+    changed(
+        requests::STEP,
+        "remove your avatar",
+        "your avatar was removed",
+        client.account().set_avatar_url(None),
+    )
+    .await
 }
 
 pub(super) async fn set_room_display_name(
@@ -2319,6 +2337,98 @@ mod tests {
             let went: Vec<_> = server.sent_state(ROOM);
             let went: Vec<_> = went.into_iter().map(|(_, _, content)| content).collect();
             assert_eq!(went, Vec::from_iter(sent), "{result:?}");
+        }
+    }
+
+    /// The own profile's name and picture are changed by requests that nothing else bounds in
+    /// the browser.
+    #[tokio::test]
+    async fn a_change_of_the_own_profile_without_an_answer_is_told_as_not_known() {
+        use std::pin::Pin;
+
+        use crate::matrix::requests::{STEP, TOO_SLOW};
+
+        type Changing<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + 'a>>;
+
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::new(2, 2)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let png = png.into_inner();
+        let picture = || Source::Bytes {
+            name: "me.png".to_owned(),
+            mime: "image/png".to_owned(),
+            data: png.as_slice().into(),
+            video: None,
+            small: None,
+        };
+        // Which request gets no answer, how long it may take, and what is told then.
+        for (command, silent, most, done) in [
+            ("name", "/profile/", STEP, "your display name was changed"),
+            (
+                "no name",
+                "/profile/",
+                STEP,
+                "your display name was changed",
+            ),
+            (
+                "picture",
+                "/media/v3/upload",
+                UPLOAD_TIMEOUT,
+                "your avatar was changed",
+            ),
+            (
+                "picture",
+                "/profile/",
+                UPLOAD_TIMEOUT,
+                "your avatar was changed",
+            ),
+            ("no picture", "/profile/", STEP, "your avatar was removed"),
+        ] {
+            let server = fake::Server::answering(
+                json!({}),
+                Box::new(move |request| {
+                    if request.path.contains(silent) {
+                        Some(Reply::Never)
+                    } else if fake::asks_for_the_limit(request) {
+                        Some(Reply::Json(fake::UPLOADS.into()))
+                    } else {
+                        let uri = r#"{"content_uri":"mxc://localhost/me"}"#;
+                        let uploads = request.path.contains("/media/v3/upload");
+                        uploads.then(|| Reply::Json(uri.into()))
+                    }
+                }),
+            )
+            .await;
+            let client = fake::waiting_client(&server).await;
+            let mut changing: Changing = match command {
+                "name" => Box::pin(set_display_name(&client, Some("Al".into()))),
+                "no name" => Box::pin(set_display_name(&client, None)),
+                "picture" => Box::pin(set_avatar(&client, picture(), Metadata::Keep)),
+                _ => Box::pin(remove_avatar(&client)),
+            };
+            let began = tokio::time::Instant::now();
+            let asked = async {
+                while !server.requests().iter().any(|r| r.path.contains(silent)) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::select! {
+                said = &mut changing => panic!("{command}: {said:?} before it asked"),
+                asked = tokio::time::timeout(Duration::from_secs(20), asked) => {
+                    asked.expect("it asks");
+                }
+            }
+            // Nothing answers from here on: the clock goes straight to the next limit.
+            tokio::time::pause();
+            let said = tokio::time::timeout(most * 10, changing)
+                .await
+                .unwrap_or_else(|_| panic!("{command}: waited for ever"));
+            let told = format!("It is not known whether {done}: {TOO_SLOW}");
+            assert_eq!(said, Err(told), "{command}, {silent}");
+            let took = began.elapsed();
+            assert!(took < most + Duration::from_secs(21), "{command}: {took:?}");
+            tokio::time::resume();
         }
     }
 
