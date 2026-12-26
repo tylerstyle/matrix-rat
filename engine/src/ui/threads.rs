@@ -11,6 +11,7 @@ use super::modal::{centered, field, popup, row};
 use crate::app::App;
 use crate::modal::{ThreadsLoad, ThreadsPopup};
 use crate::model::{ThreadInfo, fit_name};
+use crate::scroll::keep_in_sight;
 use crate::text::{sanitize_line, truncate, width};
 use crate::theme::{Role, Theme};
 
@@ -59,18 +60,16 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, list: &mut Thre
     let space = inner.height.saturating_sub(LIST_Y) as usize;
     let card = if space >= 2 { 2 } else { 1 };
     let fit = space / card;
-    list.page = fit;
     let rows = list.rows();
+    keep_in_sight(
+        &mut list.scroll,
+        &mut list.page,
+        &mut list.reveal,
+        list.selected,
+        fit,
+        rows,
+    );
     if fit > 0 {
-        if list.reveal {
-            list.reveal = false;
-            if list.selected < list.scroll {
-                list.scroll = list.selected;
-            } else if list.selected >= list.scroll + fit {
-                list.scroll = list.selected + 1 - fit;
-            }
-        }
-        list.scroll = list.scroll.min(rows.saturating_sub(fit));
         if rows == 0 {
             frame.render_widget(
                 Line::from(Span::styled(

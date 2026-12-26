@@ -358,6 +358,10 @@ a short feature list. From the test build, with what the review added:
   http, not a secure context) the page runs as before and the bar asks for one tab only;
   a lock request that fails stops the page. A start that fails lets go of the locks once
   its worker has ended, and so does a panic.
+  Reload on the page it was taken from takes the session back without the question: the
+  loader's script leaves the time of the tap in `sessionStorage` (`mr.take_back`), and the
+  start it leads to takes that out and steals `mr.page` as "Use here" does. It counts once,
+  for 10 seconds, and only for a plain tap of the user's on such a page.
   Also: a start never opens stores that are gone (`{prefix}::matrix-sdk-crypto` missing
   from `indexedDB.databases()`): an empty crypto store would give an old device new keys.
 - Password login: the login form, as in the terminal.

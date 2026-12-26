@@ -507,6 +507,109 @@ mod tests {
         assert!(app.is_left_out(OLD));
     }
 
+    /// The session ends while a replaced room is open, by the server or by "Log out": the
+    /// list it was kept in belongs to the account that left. (The login form comes with
+    /// the server's word; after "Log out" there is a while without one.)
+    #[test]
+    fn a_kept_old_room_does_not_bring_the_rooms_back_once_the_session_has_ended() {
+        fn need_login(app: &mut App) {
+            app.on_matrix(MatrixEvent::NeedLogin {
+                reason: Some("the session has ended".into()),
+            });
+        }
+        fn need_reauth(app: &mut App) {
+            app.on_matrix(MatrixEvent::NeedReauth {
+                target: crate::matrix::ReauthTarget {
+                    homeserver: "https://example.org".into(),
+                    user_id: "@me:example.org".into(),
+                    device_id: "DEV1".into(),
+                    kind: crate::matrix::ReauthKind::Password,
+                    client_id: None,
+                },
+                reason: "the session has expired".into(),
+            });
+        }
+        fn log_out(app: &mut App) {
+            app.perform(Action::OpenSettings);
+            if let Some(Modal::Settings(menu)) = &mut app.modal {
+                menu.confirm_logout = true;
+            }
+            app.change_setting(crate::modal::Setting::Logout, 0);
+        }
+        type Step = (&'static str, fn(&mut App));
+        let ends: [Step; 3] = [
+            ("the server ends it", need_login),
+            ("it has to be logged in to again", need_reauth),
+            ("log out", log_out),
+        ];
+        let whats_next: [Step; 3] = [
+            ("an event", |app| {
+                app.on_matrix(MatrixEvent::EarlierStores(0));
+            }),
+            ("a key", |app| {
+                app.on_event(InputEvent::Key(crate::input::KeyEvent::new(
+                    crate::input::KeyCode::Down,
+                    KeyModifiers::NONE,
+                )));
+            }),
+            ("a tick", |app| {
+                app.on_tick();
+            }),
+        ];
+        let rooms = || {
+            vec![
+                old_room(),
+                summary(OTHER, "Pond", RoomCategory::Room),
+                new_room(RoomCategory::Room),
+            ]
+        };
+        let mut came_back = Vec::new();
+        for (end, session_ends) in ends {
+            for (next, comes) in whats_next {
+                let what = format!("{end}, then {next}");
+                let (mut app, mut commands) = connected();
+                app.on_matrix(MatrixEvent::LoggedIn {
+                    user_id: "@me:example.org".into(),
+                });
+                app.on_matrix(MatrixEvent::Rooms(vec![
+                    old_room(),
+                    summary(OTHER, "Pond", RoomCategory::Room),
+                ]));
+                open(&mut app, OLD);
+                app.on_matrix(MatrixEvent::Rooms(rooms()));
+                assert_eq!(listed(&app), [OLD, OTHER, NEW], "{what}");
+                assert!(screen(&mut app, 100, 24).contains("Garden"), "{what}");
+
+                session_ends(&mut app);
+                // What the end itself sends (the logout) is none of it.
+                while commands.try_recv().is_ok() {}
+                comes(&mut app);
+                let drawn = screen(&mut app, 100, 24);
+                let seen = (
+                    listed(&app).len(),
+                    commands.try_recv().is_ok(),
+                    drawn.contains("Garden") || drawn.contains("Pond"),
+                );
+                if seen != (0, false, false) {
+                    came_back.push((what, seen));
+                    continue;
+                }
+
+                // The next session lists its rooms as any does.
+                app.on_matrix(MatrixEvent::LoggedIn {
+                    user_id: "@me:example.org".into(),
+                });
+                assert!(listed(&app).is_empty(), "{what}: {:?}", listed(&app));
+                app.on_matrix(MatrixEvent::Rooms(rooms()));
+                assert_eq!(listed(&app), [OTHER, NEW], "{what}");
+            }
+        }
+        assert!(
+            came_back.is_empty(),
+            "(rooms listed, a command sent, a room on the screen): {came_back:#?}"
+        );
+    }
+
     /// Closing the chat leaves the kept old room too: no room is open to keep it.
     #[test]
     fn a_kept_old_room_leaves_the_list_when_the_chat_is_closed() {

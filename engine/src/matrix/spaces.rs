@@ -1340,9 +1340,10 @@ mod tests {
 pub(super) mod fake {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     use matrix_sdk::Client;
-    use matrix_sdk::config::SyncSettings;
+    use matrix_sdk::config::{RequestConfig, SyncSettings};
     use serde_json::{Value, json};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -1614,6 +1615,12 @@ pub(super) mod fake {
     /// A client signed in as `ME`, synced once.
     pub async fn client(server: &Server) -> Client {
         signed_in(server, Client::builder()).await
+    }
+
+    /// [`client`], whose requests end only with an answer, as the browser's do.
+    pub async fn waiting_client(server: &Server) -> Client {
+        let requests = RequestConfig::new().timeout(None::<Duration>);
+        signed_in(server, Client::builder().request_config(requests)).await
     }
 
     /// [`client`] with what it keeps in databases in the folder `stores`, which it has to

@@ -28,6 +28,7 @@ mod emotes;
 #[cfg(any(test, feature = "fuzzing"))]
 pub(crate) mod fuzzing;
 mod grant;
+mod home;
 mod identity;
 mod invite;
 #[cfg(not(target_family = "wasm"))]
@@ -45,6 +46,7 @@ pub(crate) use media::Checked;
 mod media_store;
 mod moderation;
 mod notify;
+mod on_server;
 mod paging;
 mod people;
 mod previews;
@@ -190,6 +192,7 @@ use matrix_sdk_ui::room_list_service::filters::new_filter_non_left;
 use matrix_sdk_ui::sync_service::{State, SyncService};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
+use self::home::Home;
 use crate::format::Outgoing;
 use crate::model::{ItemRef, Message, PinnedMessage, RoomPower};
 use crate::paths::Paths;
@@ -796,8 +799,13 @@ impl MatrixCmd {
 
     /// `ids`: with ids, which only tests may ask for.
     fn shown(&self, ids: bool) -> String {
+        let (name, parts) = self.name_and_parts(ids);
+        crate::logsafe::shape(name, parts)
+    }
+
+    fn name_and_parts(&self, ids: bool) -> (&'static str, Vec<Option<String>>) {
         let id = |id: &str| ids.then(|| id.to_owned());
-        let (name, parts): (&str, Vec<Option<String>>) = match self {
+        match self {
             Self::LoginPassword {
                 homeserver,
                 username,
@@ -1066,8 +1074,7 @@ impl MatrixCmd {
                 "EventByTimestamp",
                 vec![Some(format!("request {request}")), id(room_id)],
             ),
-        };
-        crate::logsafe::shape(name, parts)
+        }
     }
 }
 
@@ -3116,32 +3123,7 @@ impl Worker {
                     reason: Some("Your session has expired. Please log in again.".to_owned()),
                 });
             }
-            Ok(SessionEnd::LoggedOut) => {
-                let target = active.target.clone();
-                let mut reason = None;
-                before_logout(&self.paths, &target).await;
-                // Tell the server, but log out here even if it cannot be reached.
-                match rt::timeout(Duration::from_secs(10), active.client.logout()).await {
-                    Ok(Ok(())) => {}
-                    outcome => {
-                        let why = match &outcome {
-                            Ok(Err(err)) => crate::logsafe::kind(err),
-                            _ => crate::logsafe::TIMED_OUT,
-                        };
-                        tracing::warn!(%why, "could not log out on the server");
-                        reason = Some(auth::LOGGED_OUT_UNTOLD.to_owned());
-                    }
-                }
-                // Closed before they are deleted: what still used them would make a
-                // database again in the folder being deleted, or a room's index.
-                end_session_for_good(&self.paths, active).await;
-                session::clear(&self.paths, Some(&target)).await;
-                if let Some(note) = &reason {
-                    keep_note_over_reload(note);
-                }
-                self.emit(MatrixEvent::LoggedOut);
-                *pending = Some(PendingAuth::Fresh { reason });
-            }
+            Ok(SessionEnd::LoggedOut) => return self.log_out(active, pending).await,
             Err(err) => {
                 let target = active.target.clone();
                 // Track a weak handle to the outgoing `Client` on BOTH native and wasm32
@@ -3229,6 +3211,62 @@ impl Worker {
                 }
             }
         }
+        true
+    }
+
+    /// Whether the session is this page's, asked right before what cannot be taken back. While
+    /// the write fence is up (the page is frozen) nobody knows, and this waits for what the
+    /// page says once it runs again: that the fence is down, or that another tab has the
+    /// session. A page that ends before that leaves the session alone.
+    async fn session_is_ours(&mut self) -> bool {
+        while self.is_fenced() {
+            let next = tokio::select! {
+                () = wait_panic_abandon() => return false,
+                next = self.commands.recv() => next,
+            };
+            if matches!(next, Some(MatrixCmd::Abandon | MatrixCmd::Shutdown) | None) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The user's logout, once the session's work has stopped: at the server, then here, and
+    /// neither for a session that another tab has taken over. Returns `false` if the worker
+    /// should stop, as [`Self::run_active_session`].
+    async fn log_out(
+        &mut self,
+        active: session::ActiveSession,
+        pending: &mut Option<PendingAuth>,
+    ) -> bool {
+        if !self.session_is_ours().await {
+            drop(active);
+            return false;
+        }
+        let target = active.target.clone();
+        let mut reason = None;
+        before_logout(&self.paths, &target).await;
+        // Tell the server, but log out here even if it cannot be reached.
+        match rt::timeout(Duration::from_secs(10), active.client.logout()).await {
+            Ok(Ok(())) => {}
+            outcome => {
+                let why = match &outcome {
+                    Ok(Err(err)) => crate::logsafe::kind(err),
+                    _ => crate::logsafe::TIMED_OUT,
+                };
+                tracing::warn!(%why, "could not log out on the server");
+                reason = Some(auth::LOGGED_OUT_UNTOLD.to_owned());
+            }
+        }
+        // Closed before they are deleted: what still used them would make a
+        // database again in the folder being deleted, or a room's index.
+        end_session_for_good(&self.paths, active).await;
+        session::clear(&self.paths, Some(&target)).await;
+        if let Some(note) = &reason {
+            keep_note_over_reload(note);
+        }
+        self.emit(MatrixEvent::LoggedOut);
+        *pending = Some(PendingAuth::Fresh { reason });
         true
     }
 
@@ -3384,100 +3422,17 @@ impl Worker {
                     refuse_send(events, &command, NOT_CONNECTED);
                     continue;
                 }
-                // Anything else was meant for a session (or a login) that has ended.
+                // No login is under way that they could be for, and nothing to try again.
                 MatrixCmd::CancelLogin
                 | MatrixCmd::LoginQrDigits { .. }
-                | MatrixCmd::RetryRestore
-                | MatrixCmd::Recover { .. }
-                | MatrixCmd::OpenRoom { .. }
-                | MatrixCmd::CloseRoom
-                | MatrixCmd::OpenEvent { .. }
-                | MatrixCmd::CancelOpenEvent { .. }
-                | MatrixCmd::Paginate { .. }
-                | MatrixCmd::PaginateForwards { .. }
-                | MatrixCmd::Edit { .. }
-                | MatrixCmd::SendPoll { .. }
-                | MatrixCmd::EditPoll { .. }
-                | MatrixCmd::VotePoll { .. }
-                | MatrixCmd::EndPoll { .. }
-                | MatrixCmd::EnsureEmotePacks { .. }
-                | MatrixCmd::SetImagePackEnabledGlobally { .. }
-                | MatrixCmd::SendSticker { .. }
-                | MatrixCmd::ToggleReaction { .. }
-                | MatrixCmd::Redact { .. }
-                | MatrixCmd::Pin { .. }
-                | MatrixCmd::FetchPinned { .. }
-                | MatrixCmd::Forward { .. }
-                | MatrixCmd::Retry { .. }
-                | MatrixCmd::Discard { .. }
-                | MatrixCmd::Typing { .. }
-                | MatrixCmd::MarkRead { .. }
-                | MatrixCmd::SetUnread { .. }
-                | MatrixCmd::MarkRoomsRead { .. }
-                | MatrixCmd::Join { .. }
-                | MatrixCmd::Leave { .. }
-                | MatrixCmd::Previews(_)
-                | MatrixCmd::NudgeSync
-                | MatrixCmd::NudgeSyncAfterFocus
-                | MatrixCmd::NetworkGone
-                | MatrixCmd::PauseSync
-                | MatrixCmd::ResumeSync
-                | MatrixCmd::FetchImage { .. }
-                | MatrixCmd::Verification(_)
-                | MatrixCmd::SaveFile { .. }
-                | MatrixCmd::FetchAudio { .. }
-                | MatrixCmd::CancelAudio
-                | MatrixCmd::FetchVideo { .. }
-                | MatrixCmd::CancelVideo
-                | MatrixCmd::FetchSpeech { .. }
-                | MatrixCmd::CancelSpeech { .. }
-                | MatrixCmd::LinkPreview { .. }
-                | MatrixCmd::FetchAvatar { .. }
-                | MatrixCmd::FetchEmotePicture { .. }
-                | MatrixCmd::FetchAnimation { .. }
-                | MatrixCmd::FetchBrowserAnim { .. }
-                | MatrixCmd::OpenThread { .. }
-                | MatrixCmd::BigUpload(
-                    BigUploadCmd::Cancel { .. }
-                    | BigUploadCmd::Waiting { .. }
-                    | BigUploadCmd::Forget { .. }
-                    | BigUploadCmd::Told
-                    | BigUploadCmd::Keep { .. },
-                )
-                | MatrixCmd::FetchMembers { .. }
-                | MatrixCmd::Manage(_)
-                | MatrixCmd::SearchMessages { .. }
-                | MatrixCmd::CancelSearch
-                | MatrixCmd::SaveDraft { .. }
-                | MatrixCmd::ForgetDrafts { .. }
-                | MatrixCmd::IgnoreUser { .. }
-                | MatrixCmd::UnignoreUser { .. }
-                | MatrixCmd::ReportContent { .. }
-                | MatrixCmd::SearchUsers { .. }
-                | MatrixCmd::CancelUserSearch
-                | MatrixCmd::Devices(_)
-                | MatrixCmd::Keywords(_)
-                | MatrixCmd::Push(_)
-                | MatrixCmd::Identity(_)
-                | MatrixCmd::Saved(_)
-                | MatrixCmd::RetryDecryption { .. }
-                | MatrixCmd::FetchSource { .. }
-                | MatrixCmd::FetchEditHistory { .. }
-                | MatrixCmd::FetchUserProfile { .. }
-                | MatrixCmd::SetOwnDisplayName { .. }
-                | MatrixCmd::SetOwnAvatar { .. }
-                | MatrixCmd::RemoveOwnAvatar
-                | MatrixCmd::SearchDirectory { .. }
-                | MatrixCmd::DirectoryNextPage { .. }
-                | MatrixCmd::CancelDirectorySearch
-                | MatrixCmd::ListThreads { .. }
-                | MatrixCmd::MeasureStores { .. }
-                | MatrixCmd::DeclineCall { .. }
-                | MatrixCmd::OpenCallLink { .. }
-                | MatrixCmd::EventByTimestamp { .. }
-                | MatrixCmd::Collect(_) => continue,
-                #[cfg(not(target_family = "wasm"))]
-                MatrixCmd::Agent(_) => continue,
+                | MatrixCmd::RetryRestore => continue,
+                // Anything else was meant for a session that has ended.
+                command => {
+                    if command.home() == Home::Login {
+                        command.has_no_arm();
+                    }
+                    continue;
+                }
             };
             // A copy: the setting may change while the login goes on.
             let login_options = *options;
@@ -4724,25 +4679,54 @@ impl Worker {
                     }
                     Some(MatrixCmd::Logout) => {
                         // While the session can still say so: this device's pusher goes
-                        // (bounded to `LOGOUT_TIME` and still preempted by `Shutdown`).
+                        // (bounded to `LOGOUT_TIME`). What ends or freezes the session is
+                        // heard meanwhile, as in the loop around this; every other command
+                        // goes with the session. On the heap: this loop's future is large.
                         sync_ops.cancel();
                         send_ops.cancel();
-                        let logout_push = pusher.before_logout();
-                        tokio::pin!(logout_push);
-                        let shutting_down = loop {
-                            tokio::select! {
-                                () = &mut logout_push => break false,
-                                next = self.commands.recv() => {
-                                    if matches!(next, Some(MatrixCmd::Shutdown) | None) {
-                                        break true;
-                                    }
+                        let logging_out = Box::pin(async {
+                            let logout_push = pusher.before_logout();
+                            tokio::pin!(logout_push);
+                            let mut pusher_gone = false;
+                            loop {
+                                if is_browser_panic_abandoned_any() {
+                                    self.fenced.store(true, std::sync::atomic::Ordering::SeqCst);
+                                    break SessionEnd::Abandoned;
+                                }
+                                if self.is_fenced() && !sync_paused {
+                                    sync_paused = true;
+                                    invitations.pause();
+                                    sync_ops.end().await;
+                                    hold_queues(client, &mut send_ops).await;
+                                    stop_for_pause(stop_sync(&sync, &sync_started), "fence").await;
+                                }
+                                // While the page is frozen nobody knows whose session it is.
+                                if pusher_gone && !self.is_fenced() {
+                                    break SessionEnd::LoggedOut;
+                                }
+                                tokio::select! {
+                                    () = &mut logout_push, if !pusher_gone => pusher_gone = true,
+                                    () = wait_panic_abandon() => {}
+                                    () = self.fence_notify.notified(), if !sync_paused => {}
+                                    next = self.commands.recv() => match next {
+                                        Some(MatrixCmd::Abandon) => {
+                                            self.fenced
+                                                .store(true, std::sync::atomic::Ordering::SeqCst);
+                                            break SessionEnd::Abandoned;
+                                        }
+                                        Some(MatrixCmd::Shutdown) | None => {
+                                            break if self.is_fenced() {
+                                                SessionEnd::Abandoned
+                                            } else {
+                                                SessionEnd::Shutdown
+                                            };
+                                        }
+                                        Some(_) => {}
+                                    },
                                 }
                             }
-                        };
-                        if shutting_down {
-                            break SessionEnd::Shutdown;
-                        }
-                        break SessionEnd::LoggedOut;
+                        });
+                        break logging_out.await;
                     }
                     Some(command @ (MatrixCmd::NudgeSync | MatrixCmd::NudgeSyncAfterFocus)) => {
                         let stale = if matches!(command, MatrixCmd::NudgeSync) {
@@ -4921,7 +4905,12 @@ impl Worker {
                     Some(MatrixCmd::OpenCallLink { room_id }) => {
                         calls.open_call_link(room_id);
                     }
-                    Some(command) => timelines.handle_in_session(command).await,
+                    Some(command) => match command.home() {
+                        Home::Timelines => timelines.handle_in_session(command).await,
+                        // For a login that has ended.
+                        Home::Login => drop(command),
+                        Home::Session => command.has_no_arm(),
+                    },
                 }
             }
         };
@@ -10190,32 +10179,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// Waits until the server has a vote in the poll and this machine's clock is past the
-    /// time it gave that vote. The SDK keeps the time of the end that it gave it when it was
-    /// sent, by the clock here, and leaves out the votes with a later one: with the vote on
-    /// its way, or this clock a little behind the server's, it could be left out.
-    async fn until_voted(client: &Client, room: &str, poll: &str) {
+    /// What the server has about the poll: the type and the time of each event, oldest first.
+    async fn about_the_poll(client: &Client, room: &str, poll: &str) -> Vec<(String, u64)> {
         use matrix_sdk::ruma::api::client::relations::get_relating_events::v1::Request;
-        use matrix_sdk::ruma::{EventId, MilliSecondsSinceUnixEpoch, RoomId};
+        use matrix_sdk::ruma::{EventId, RoomId};
 
         let (room, poll) = (RoomId::parse(room).unwrap(), EventId::parse(poll).unwrap());
-        loop {
-            let request = Request::new(room.clone(), poll.clone());
-            let votes = client.send(request).await.expect("the votes").chunk;
-            let last = votes
-                .iter()
-                .filter_map(|vote| vote.get_field::<u64>("origin_server_ts").ok().flatten())
-                .max();
-            let now = MilliSecondsSinceUnixEpoch::now();
-            if last.is_some_and(|at| at < u64::from(now.0)) {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        let answer = client.send(Request::new(room, poll)).await;
+        let events = answer.expect("what is about the poll").chunk;
+        let events = events.iter().rev().map(|event| {
+            let kind = event.get_field("type").unwrap().unwrap();
+            (kind, event.get_field("origin_server_ts").unwrap().unwrap())
+        });
+        events.collect()
     }
 
     /// A poll from start to end, and a sticker, against a real server: what the worker
-    /// sends must come back through the SDK's timeline as what the UI shows.
+    /// sends must come back through the SDK's timeline as what the UI shows. The poll is
+    /// ended right after the vote in it.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs a local homeserver"]
     async fn a_poll_is_started_voted_in_and_ended_and_a_sticker_arrives() {
@@ -10268,8 +10249,7 @@ mod tests {
         let sticker = format!("sticker test {}", std::process::id());
         let wait = async {
             let mut room_id: Option<String> = None;
-            // What was asked of the worker so far: voted, ended.
-            let (mut voted, mut ended) = (false, false);
+            let mut ending = false;
             loop {
                 match events.recv().await.expect("worker stopped") {
                     MatrixEvent::LoginFailed(err)
@@ -10340,28 +10320,32 @@ mod tests {
                             }
                         );
                         assert!(!debug.contains(&question));
-                        if !voted {
+                        if !ending {
                             assert!(message.editable(), "an unvoted own poll can be edited");
-                            voted = true;
+                            ending = true;
                             handle.send(MatrixCmd::VotePoll {
-                                room_id,
+                                room_id: room_id.clone(),
                                 poll_event_id: poll_event_id.clone(),
                                 answers: vec![poll.answers[1].id.clone()],
                             });
-                        } else if !ended {
-                            if poll.answers[1].own && poll.answers[1].votes == 1 {
-                                assert_eq!(poll.total_voters, 1);
-                                assert!(!poll.answers[0].own);
-                                until_voted(&uploader, &room_id, &poll_event_id).await;
-                                ended = true;
-                                handle.send(MatrixCmd::EndPoll {
-                                    room_id,
-                                    poll_event_id: poll_event_id.clone(),
-                                });
-                            }
+                            handle.send(MatrixCmd::EndPoll {
+                                room_id,
+                                poll_event_id,
+                            });
                         } else if poll.ended && sticker_seen {
                             assert_eq!(poll.winner_max(), 1);
+                            assert_eq!(poll.total_voters, 1);
+                            assert!(poll.answers[1].own && !poll.answers[0].own);
                             assert!(!message.editable());
+                            let about = about_the_poll(&uploader, &room_id, &poll_event_id).await;
+                            let kinds: Vec<_> = about.iter().map(|(kind, _)| &kind[..]).collect();
+                            let plain = ["response", "end"]
+                                .map(|what| format!("org.matrix.msc3381.poll.{what}"));
+                            assert!(
+                                kinds == plain || kinds == ["m.room.encrypted"; 2],
+                                "the vote, then the end: {kinds:?}"
+                            );
+                            assert!(about[0].1 <= about[1].1);
                             return;
                         }
                     }
@@ -13437,6 +13421,276 @@ mod tests {
         );
         drop(client);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A session of the real worker with a pusher on its server, which a logout has removed
+    /// first. The server keeps back its answer to that until [`Self::answer_the_removal`].
+    struct WithPusher {
+        server: super::spaces::fake::Server,
+        removal: std::sync::Arc<tokio::sync::Semaphore>,
+        root: std::path::PathBuf,
+        paths: Paths,
+        /// The session file as the login left it.
+        saved: Vec<u8>,
+        handle: MatrixHandle,
+        events: MatrixEventRx,
+    }
+
+    impl WithPusher {
+        async fn start(name: &str) -> Self {
+            use super::spaces::fake;
+            use crate::push::{Gateway, Subscription};
+            use base64::Engine as _;
+            use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+            use serde_json::json;
+
+            let removal = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+            let sync = fake::syncing(|answer| (answer == 0).then(|| json!({})));
+            let server = fake::Server::answering(
+                json!({}),
+                Box::new({
+                    let removal = removal.clone();
+                    move |request| {
+                        if removes_a_pusher(request) {
+                            return Some(fake::Reply::Held(removal.clone(), "{}".to_owned()));
+                        }
+                        sync(request)
+                    }
+                }),
+            )
+            .await;
+            let root = std::env::temp_dir()
+                .join(format!("matrix-rat-logout-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let paths = Paths {
+                config_dir: root.join("config"),
+                data_dir: root.join("data"),
+                log_dir: root.join("log"),
+                runtime_dir: root.join("run"),
+                profile: "logoutpusher".into(),
+            };
+            paths.create_dirs().unwrap();
+            let (handle, events) =
+                spawn_with(paths.clone(), WorkerOptions::agent(SecretStoreMode::File));
+            handle.send(MatrixCmd::LoginPassword {
+                homeserver: server.url.clone(),
+                username: "alice".into(),
+                password: String::from("pw").into(),
+            });
+            let mut session = Self {
+                server,
+                removal,
+                root,
+                paths,
+                saved: Vec::new(),
+                handle,
+                events,
+            };
+            session
+                .until("the first sync", |event| {
+                    matches!(event, MatrixEvent::Sync(SyncStatus::Synced))
+                })
+                .await;
+            let mut key = [5u8; crate::push::KEY_LEN];
+            key[0] = 4;
+            let key = URL_SAFE_NO_PAD.encode(key);
+            let gateway = "https://gateway.example.org/_matrix/push/v1/notify";
+            let endpoint = "https://push.example.org/send/1";
+            session.handle.send(MatrixCmd::Push(PushCmd::Register {
+                request: 1,
+                gateway: Gateway::for_test(gateway, &key),
+                subscription: Subscription::for_test(
+                    endpoint,
+                    &key,
+                    &URL_SAFE_NO_PAD.encode([6u8; 16]),
+                ),
+                lang: "en".into(),
+            }));
+            session
+                .until("the pusher", |event| {
+                    matches!(
+                        event,
+                        MatrixEvent::Push(PushEvent::Registered { result: Ok(()), .. })
+                    )
+                })
+                .await;
+            session.saved = std::fs::read(session.paths.session_file()).unwrap();
+            session
+        }
+
+        async fn until(&mut self, what: &str, wanted: impl Fn(&MatrixEvent) -> bool) {
+            let seen = async {
+                loop {
+                    let event = self.events.recv().await.expect("worker stopped");
+                    if let MatrixEvent::LoginFailed(e) | MatrixEvent::Error(e) = &event {
+                        panic!("{e}");
+                    }
+                    if wanted(&event) {
+                        return;
+                    }
+                }
+            };
+            let seen = tokio::time::timeout(Duration::from_secs(15), seen).await;
+            seen.unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+        }
+
+        /// The user logs out: until the server is asked to remove the pusher.
+        async fn log_out(&self) {
+            self.handle.send(MatrixCmd::Logout);
+            let asked = async {
+                while !self.server.requests().iter().any(removes_a_pusher) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            let asked = tokio::time::timeout(Duration::from_secs(5), asked).await;
+            asked.expect("the pusher is removed first");
+        }
+
+        fn answer_the_removal(&self) {
+            self.removal.add_permits(1);
+        }
+
+        /// How often the server was asked for something at an address that ends with `end`.
+        fn asked(&self, end: &str) -> usize {
+            let requests = self.server.requests();
+            requests.iter().filter(|r| r.path.ends_with(end)).count()
+        }
+
+        /// Another tab has the session: this one's worker ends, and has neither logged the
+        /// device out nor touched what is saved.
+        async fn assert_left_alone(mut self) {
+            let stopped =
+                tokio::time::timeout(Duration::from_secs(10), self.handle.stopped()).await;
+            assert_eq!(self.asked("/logout"), 0, "the device of the other tab");
+            stopped.expect("the worker ends");
+            let mut told = Vec::new();
+            while let Some(event) = self.events.recv().await {
+                told.push(event);
+            }
+            let logged_out = |event: &MatrixEvent| matches!(event, MatrixEvent::LoggedOut);
+            assert!(!told.iter().any(logged_out), "{told:?}");
+            let saved = std::fs::read(self.paths.session_file()).expect("the session file");
+            assert!(saved == self.saved, "the session file is as it was");
+            assert!(self.paths.store_dir().exists());
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+
+        /// The logout goes through: at the server, and then here.
+        async fn assert_logged_out(mut self) {
+            self.until("the logout", |event| {
+                matches!(event, MatrixEvent::LoggedOut)
+            })
+            .await;
+            assert_eq!(self.asked("/logout"), 1);
+            assert!(!self.paths.session_file().exists());
+            assert!(!self.paths.store_dir().exists());
+            self.handle.send(MatrixCmd::Shutdown);
+            while self.events.recv().await.is_some() {}
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn removes_a_pusher(request: &super::spaces::fake::Request) -> bool {
+        let body: serde_json::Value = serde_json::from_str(&request.body).unwrap_or_default();
+        request.path.ends_with("/pushers/set") && body["kind"].is_null()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_logout_removes_the_pusher_and_then_the_device() {
+        let session = WithPusher::start("plain").await;
+        session.log_out().await;
+        assert_eq!(session.asked("/logout"), 0, "the pusher first");
+        session.answer_the_removal();
+        session.assert_logged_out().await;
+    }
+
+    /// Another tab took the session over while the logout waited for the pusher to go.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_logout_ends_when_another_tab_takes_the_session_over() {
+        let session = WithPusher::start("abandoned").await;
+        session.log_out().await;
+        session.handle.abandon();
+        session.answer_the_removal();
+        session.assert_left_alone().await;
+    }
+
+    /// The page is frozen while the logout waits for the pusher to go. Only when it runs again
+    /// is it known whether another tab took the session over meanwhile.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_logout_of_a_frozen_page_waits_until_the_session_is_known_to_be_its_own() {
+        for taken in [true, false] {
+            let session = WithPusher::start(if taken { "taken" } else { "kept" }).await;
+            session.log_out().await;
+            session.handle.arm_write_fence();
+            session.handle.send(MatrixCmd::PauseSync);
+            session.answer_the_removal();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let syncs = session.asked("/sync");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(session.asked("/logout"), 0, "nobody knows yet");
+            assert_eq!(session.asked("/sync"), syncs, "a frozen page does not sync");
+            if taken {
+                session.handle.abandon();
+                session.assert_left_alone().await;
+            } else {
+                session.handle.disarm_write_fence();
+                session.handle.send(MatrixCmd::ResumeSync);
+                session.assert_logged_out().await;
+            }
+        }
+    }
+
+    /// The page is frozen while the session's work ends, after the wait for the pusher: the
+    /// server is asked for the logout only once the session is known to be this page's.
+    #[tokio::test]
+    async fn the_server_is_asked_for_a_logout_only_while_the_session_is_this_pages() {
+        for taken in [true, false] {
+            let root = std::env::temp_dir().join(format!(
+                "matrix-rat-logout-fenced-{taken}-{}",
+                std::process::id()
+            ));
+            let (server, paths, active) = an_indexed_session(&root).await;
+            let (commands, received) = unbounded_channel();
+            let (events, _heard) = crate::matrix::matrix_event_channel();
+            let fenced = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let mut worker = Worker {
+                paths: paths.clone(),
+                options: WorkerOptions::app(SecretStoreMode::File, false),
+                commands: received,
+                events,
+                fenced: fenced.clone(),
+                fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+                unfenced: std::sync::Arc::new(tokio::sync::Notify::new()),
+                client_slot: ActiveClientSlot::default(),
+            };
+            let asked = || {
+                let requests = server.requests();
+                requests.iter().any(|r| r.path.ends_with("/logout"))
+            };
+            let mut pending = None;
+            let on = {
+                let logout = worker.log_out(active, &mut pending);
+                tokio::pin!(logout);
+                let early = tokio::time::timeout(Duration::from_millis(500), &mut logout).await;
+                assert!(!asked(), "nobody knows yet");
+                assert!(early.is_err(), "it waits");
+                if taken {
+                    commands.send(MatrixCmd::Abandon).unwrap();
+                } else {
+                    fenced.store(false, std::sync::atomic::Ordering::SeqCst);
+                    commands.send(MatrixCmd::ResumeSync).unwrap();
+                }
+                logout.await
+            };
+            assert_eq!(
+                on, !taken,
+                "the worker goes on to the login screen, or ends"
+            );
+            assert_eq!(asked(), !taken);
+            assert_eq!(pending.is_some(), !taken);
+            assert_eq!(paths.store_dir().exists(), taken);
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 
     /// Commands arriving while fenced/paused for a plain freeze without takeover are

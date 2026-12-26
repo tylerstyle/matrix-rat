@@ -10,6 +10,7 @@ use super::modal::{centered, popup, row};
 use crate::action::Action;
 use crate::app::App;
 use crate::identity::{Banner, ChangedPerson, Click, Identities, IdentitiesPopup, Warning};
+use crate::scroll::keep_in_sight;
 use crate::text::{sanitize_line, truncate, width, wrap};
 use crate::theme::{Role, Theme};
 
@@ -354,7 +355,15 @@ fn draw_list(
     people: &[ChangedPerson],
 ) {
     let rows = area.height as usize;
-    state.page = rows;
+    state.selected = state.selected.min(people.len().saturating_sub(1));
+    keep_in_sight(
+        &mut state.scroll,
+        &mut state.page,
+        &mut state.reveal,
+        state.selected,
+        rows,
+        people.len(),
+    );
     if rows == 0 {
         return;
     }
@@ -368,16 +377,6 @@ fn draw_list(
         );
         return;
     }
-    state.selected = state.selected.min(people.len() - 1);
-    if state.reveal {
-        state.reveal = false;
-        if state.selected < state.scroll {
-            state.scroll = state.selected;
-        } else if state.selected >= state.scroll + rows {
-            state.scroll = state.selected + 1 - rows;
-        }
-    }
-    state.scroll = state.scroll.min(people.len().saturating_sub(rows));
     for (offset, person) in people.iter().skip(state.scroll).take(rows).enumerate() {
         let index = state.scroll + offset;
         let at = Rect::new(area.x, area.y + offset as u16, area.width, 1);
