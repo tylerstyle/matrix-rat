@@ -13,7 +13,7 @@
 
 use std::cell::Cell;
 
-use matrix_rat_engine::engine::{TextFocus, TextKind, Zeroizing};
+use matrix_rat_engine::engine::{SelectedText, TextFocus, TextKind, Zeroizing};
 use wasm_bindgen::JsCast;
 use web_sys::{
     Element, Event, EventTarget, HtmlButtonElement, HtmlElement, HtmlInputElement,
@@ -66,10 +66,19 @@ pub(crate) struct TextField {
 /// Text selected in the field ([`TextField::selected`]): the bytes `start..end`, never none,
 /// of all its `text`, which may be a password.
 pub(crate) struct Selected {
-    pub(crate) kind: TextKind,
-    pub(crate) text: Zeroizing<String>,
-    pub(crate) start: usize,
-    pub(crate) end: usize,
+    text: Zeroizing<String>,
+    start: usize,
+    end: usize,
+}
+
+impl Selected {
+    pub(crate) fn as_text(&self) -> SelectedText<'_> {
+        SelectedText {
+            text: &self.text,
+            start: self.start,
+            end: self.end,
+        }
+    }
 }
 
 /// A control of the field on a computer, whichever it is. That for a secret is written, but
@@ -514,21 +523,17 @@ impl TextField {
         if self.is_desktop() || self.is_composing() || !self.is_dom_focused() {
             return None;
         }
-        let (kind, text, selection) = self.read_selection()?;
+        let (_, text, selection) = self.read_selection()?;
         let text = Zeroizing::new(text);
         match selection {
-            FieldSelection::Range(start, end) => Some(Selected {
-                kind,
-                text,
-                start,
-                end,
-            }),
+            FieldSelection::Range(start, end) => Some(Selected { text, start, end }),
             FieldSelection::Caret(_) => None,
         }
     }
 
-    /// Puts the caret at byte `at` of `text`, the value of the control that has the focus,
-    /// also over a selected range.
+    /// Puts the caret of the control that has the focus where byte `at` of the app's `text` is,
+    /// also over a selected range. (Another text there is for the next sync to write, with its
+    /// caret.)
     pub(crate) fn put_caret(&self, text: &str, at: usize) {
         let at = field::byte_to_utf16(text, at);
         match self.focused_control() {

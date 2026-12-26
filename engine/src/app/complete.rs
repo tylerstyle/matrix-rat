@@ -468,18 +468,6 @@ impl App {
         }
     }
 
-    /// Takes the text selected in the message box out of it
-    /// ([`Self::set_composer_selection`]), as typing or deleting does in any text field.
-    /// Whether any was selected.
-    pub(super) fn delete_selected(&mut self) -> bool {
-        let Some((start, end)) = self.composer.selection() else {
-            return false;
-        };
-        self.composer.replace_range(start..end, "");
-        self.adjust_marks_for_splice(start, end, start);
-        true
-    }
-
     /// Puts `text` in at the cursor, or in the place of what is selected.
     pub(super) fn insert_composer_text(&mut self, text: &str) {
         self.delete_selected();

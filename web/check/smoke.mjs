@@ -6238,6 +6238,38 @@ if (part("kb")) {
     selPasteDrawn && selPaste.value === "old new words kept here" && selPaste.start === 13 && selPaste.end === 13 &&
     selNoPaste.value === "old draft kept here",
     `break=${said(selBreak)}, paste=${said(selPaste)}, empty=${said(selNoPaste)}`);
+
+  // What takes its place is the same text: the field's own range goes all the same, or the next
+  // letter would replace it.
+  await kb.eval("window.__clipText = 'one two'; true");
+  await boxText("one two", 0, 7);
+  await kb.pressBar("paste", 1914);
+  await sleep(400);
+  const selSame = await fieldNow();
+  await kb.cmd("Input.insertText", { text: "X" });
+  await sleep(200);
+  const selSameTyped = await fieldNow();
+  await clearField();
+  await kb.cmd("Input.insertText", { text: "a" });
+  await kb.pressBar("alt", 1915);
+  await sleep(100);
+  await lineBreak();
+  await sleep(150);
+  await kb.cmd("Input.insertText", { text: "b" });
+  await sleep(150);
+  await select(1, 2);
+  await kb.pressBar("alt", 1916);
+  await sleep(100);
+  await lineBreak();
+  await sleep(200);
+  const selSameBreak = await fieldNow();
+  await kb.cmd("Input.insertText", { text: "X" });
+  await sleep(200);
+  const selSameBreakTyped = await fieldNow();
+  ok("phone, text selected: the same text pasted, or a line break for a line break, leaves nothing selected",
+    selSame.value === "one two" && selSame.start === 7 && selSame.end === 7 && selSameTyped.value === "one twoX" &&
+    selSameBreak.value === "a\nb" && selSameBreak.start === 2 && selSameBreak.end === 2 && selSameBreakTyped.value === "a\nXb",
+    `paste=${said(selSame)} ${said(selSameTyped)}, break=${said(selSameBreak)} ${said(selSameBreakTyped)}`);
   await clearField();
 
   // The same in a one-line field, of whose range the app knows nothing.
@@ -26908,12 +26940,36 @@ if (sessionUrl && part("new-chat")) {
       await page.key("Enter", "Enter", 13, 0, "\r");
       await insert("are you ");
       seen.written = await until(async () => (await page.text()).includes("Hello Bob↵are you"));
-      const WAITS = "new-chat: the window takes the message while the server makes the chat";
-      ok(WAITS, all(seen), JSON.stringify(seen));
+      ok("new-chat: the window takes the message while the server makes the chat", all(seen), JSON.stringify(seen));
+
+      // Text selected in it: a key goes for that, as in the message box.
+      seen = {};
+      const select = async (from, to) => {
+        await page.eval(`(() => { const t = document.getElementById("field-text"); t.setSelectionRange(${from}, ${to});
+          document.dispatchEvent(new Event("selectionchange")); t.dispatchEvent(new Event("select")); return true; })()`);
+        await sleep(150);
+      };
+      const range = () => page.eval(`(() => { const t = document.getElementById("field-text");
+        return [t.value, t.selectionStart, t.selectionEnd].join("|"); })()`);
+      await select(6, 9);
+      await page.pressBar("ctrl", touchId++);
+      await sleep(100);
+      await page.key("Backspace", "Backspace", 8);
+      seen.deleted = await until(async () => (await range()) === "Hello \nare you |6|6");
+      await insert("Bob");
+      seen.typed = await until(async () => (await range()) === "Hello Bob\nare you |9|9");
+      // A line break for the line break: the same text, and nothing selected any more.
+      await select(9, 10);
+      await page.key("Enter", "Enter", 13, 0, "\r");
+      seen.broken = await until(async () => (await range()) === "Hello Bob\nare you |10|10");
+      await select(18, 18);
+      const SELECTED = "new-chat: a key goes for the text selected in that message";
+      ok(SELECTED, all(seen),
+        JSON.stringify({ ...seen, now: await range() }));
 
       // The server says no: the address and the error are back, and the text waits.
       seen = {};
-      expectedFailures.push({ path: "/_matrix/client/v3/createRoom", status: 500, after: WAITS });
+      expectedFailures.push({ path: "/_matrix/client/v3/createRoom", status: 500, after: SELECTED });
       await answer("Fetch.fulfillRequest", {
         responseCode: 500,
         responseHeaders: [{ name: "Content-Type", value: "application/json" }],

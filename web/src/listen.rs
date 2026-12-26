@@ -1226,7 +1226,7 @@ fn field_beforeinput(shell: &Rc<Shell>, event: &DomInputEvent) {
         BeforeInputAction::Key(key) => {
             event.prevent_default();
             if keys::accepts(key, shell.binds(key)) {
-                shell.run_in_field(InputEvent::Key(key), GestureFocus::KeyOrBar);
+                shell.run_gesture(Work::Input(InputEvent::Key(key)), GestureFocus::KeyOrBar);
             }
         }
         BeforeInputAction::Submit => {
@@ -1493,7 +1493,7 @@ fn keydown(shell: &Rc<Shell>, event: &KeyboardEvent) {
             return;
         }
         event.prevent_default();
-        shell.run_in_field(InputEvent::Key(key), GestureFocus::KeyOrBar);
+        shell.run_gesture(Work::Input(InputEvent::Key(key)), GestureFocus::KeyOrBar);
         return;
     }
     if shell.field().is_desktop() {

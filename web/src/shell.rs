@@ -28,9 +28,10 @@ use matrix_rat_engine::engine::{
     MAX_SYNTAX_PACK_BYTES, MatrixEvent, MatrixHandle, MissedTickBehavior, NothingHere,
     NotificationFailure, NotificationPermission, OsRequest, PageColors, Paths, Picked, PictureKind,
     Platform, PlayerEvent, PlayerUpdate, PushSubscribeFailure, PushSubscription, ReadyNotices,
-    RecordUpdate, ReloadLoses, SecretStoreMode, Storage, StorageEstimate, SyncStatus, TextKind,
-    UpdateBanner, VideoEvent, VideoUpdate, WorkerOptions, Zeroizing, browser_login_offered, draw,
-    install_syntaxes, interval, set_browser_write_fenced, sleep_until, spawn_with, yield_turn,
+    RecordUpdate, ReloadLoses, SecretStoreMode, ShellCommand, Storage, StorageEstimate, SyncStatus,
+    TextKind, UpdateBanner, VideoEvent, VideoUpdate, WorkerOptions, Zeroizing,
+    browser_login_offered, draw, install_syntaxes, interval, set_browser_write_fenced, sleep_until,
+    spawn_with, yield_turn,
 };
 use ratzilla::CellSized;
 use ratzilla::DomBackend;
@@ -285,7 +286,7 @@ impl Backend for GridBackend {
     }
 }
 
-use crate::field::{self, BeforeInputAction, FieldKeyAction, GestureFocus, SelectedStep};
+use crate::field::{self, BeforeInputAction, FieldKeyAction, GestureFocus};
 use crate::keybar::{self, BarKey, KeyBarMode, ModifierLatch};
 use crate::keys::KeyDown;
 use crate::notify::{DeliveryState, FallbackNote, NoticeClick};
@@ -2076,40 +2077,8 @@ impl Shell {
             } else {
                 GestureFocus::KeyOrBar
             };
-            self.run_in_field(event, gesture);
+            self.run_gesture(Work::Input(event), gesture);
         }
-    }
-
-    /// Hands the app an event of the key bar or a key pressed in the text field, after what it
-    /// does first with the text selected there. A range given up is so in the field too: its
-    /// sync never writes over one, and the next letter typed would replace it all.
-    pub(crate) fn run_in_field(self: &Rc<Self>, event: InputEvent, gesture: GestureFocus) {
-        if let Some(mut selected) = self.field.selected() {
-            let (start, end) = (selected.start, selected.end);
-            if selected.kind == TextKind::Composer {
-                self.set_composer_selection(Some((start, end)));
-            }
-            let completion_open = self.app.try_borrow().is_ok_and(|app| app.completion_open());
-            match field::selected_step(&event, selected.kind, completion_open) {
-                SelectedStep::Keep => {}
-                SelectedStep::Caret { to_end, done } => {
-                    let cursor = if to_end { end } else { start };
-                    self.field.put_caret(&selected.text, cursor);
-                    self.set_composer_selection(None);
-                    let text = std::mem::take(&mut *selected.text);
-                    self.run_gesture(Work::Input(InputEvent::Edit { text, cursor }), gesture);
-                    if done {
-                        return;
-                    }
-                }
-                SelectedStep::Delete => {
-                    let edit = field::without_selected(&selected.text, start, end);
-                    self.run_gesture(Work::Input(edit), gesture);
-                    return;
-                }
-            }
-        }
-        self.run_gesture(Work::Input(event), gesture);
     }
 
     /// Handles a long-press (>= 450 ms) on `Ctrl` or `Alt` on the key bar: locks the
@@ -2464,10 +2433,16 @@ impl Shell {
                 pictures.release_anim_ids(&[anim_id], &mut store);
             }
         }
-        // A paste takes the place of what is selected. Read before the app is borrowed.
-        let selected = matches!(work, Work::ClipboardPaste { .. })
-            .then(|| self.field.selected())
-            .flatten();
+        // A key or a paste that the app gets goes for what is selected in the field. Read
+        // before the app is borrowed.
+        let selected = matches!(
+            work,
+            Work::ClipboardPaste { .. }
+                | Work::Input(InputEvent::Key(_) | InputEvent::Shell(ShellCommand::Enter))
+        )
+        .then(|| self.field.selected())
+        .flatten();
+        let mut given_up = false;
         let (effects, room_changed) = {
             let mut app = self.app.borrow_mut();
             match work {
@@ -2475,7 +2450,11 @@ impl Shell {
                     // The permission may have been changed in the browser's own
                     // settings while another window had the focus.
                     let gained = matches!(event, InputEvent::FocusGained);
-                    app.on_event(event);
+                    if let Some(selected) = &selected {
+                        given_up = app.on_event_selected(event, selected.as_text());
+                    } else {
+                        app.on_event(event);
+                    }
                     if gained {
                         app.on_notification_permission(dom::notification_permission());
                     }
@@ -2506,12 +2485,11 @@ impl Shell {
                 Work::CrashNoteCleared(cleared) => app.finish_clear_crash_note(cleared),
                 Work::CopyFailed => app.on_copy_failed(),
                 Work::ClipboardPaste { id, text } => {
-                    if let Some(old) = selected
-                        && app.takes_clipboard_paste(id, &text)
-                    {
-                        app.on_event(field::without_selected(&old.text, old.start, old.end));
+                    if let Some(selected) = &selected {
+                        given_up = app.on_clipboard_paste_selected(id, text, selected.as_text());
+                    } else {
+                        app.on_clipboard_paste(id, text);
                     }
-                    app.on_clipboard_paste(id, text);
                 }
                 Work::PasteFailed { id } => app.on_paste_failed(id),
                 Work::StorageEstimate {
@@ -2596,6 +2574,11 @@ impl Shell {
                 Work::CancelRecording => app.cancel_browser_recording(),
             }
             let room_changed = self.note_room_changed(&app);
+            // The sync below never writes over a range, which the user may have selected just now:
+            // one that is given up goes here.
+            if given_up && let Some(now) = app.text_focus() {
+                self.field.put_caret(now.text(), now.cursor());
+            }
             (self.take_effects(&mut app), room_changed)
         };
         if room_changed {

@@ -4,14 +4,14 @@
 use std::time::Duration;
 
 use super::begun::CHAT_BEGUN;
+use super::selected::breaks_line_of_begun;
 use super::{
     App, bump_search_gen, search_debounce_deadline, take_due_search_debounce,
     validate_avatar_source,
 };
 use crate::action::{Action, Pane};
 use crate::files::Source;
-use crate::input::{InputEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
-use crate::keymap::Context;
+use crate::input::{InputEvent, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
 use crate::lineedit::{EditKeys, LineEdit};
 use crate::manage::{
     BanPrompt, BrowseTarget, Click, Confirm, DIR_FALLBACK, FIELD_MAX, InfoPopup, InfoRow, NAME_MAX,
@@ -490,14 +490,7 @@ impl App {
             return;
         };
         if popup.takes_message() {
-            // As in the message box, but that Enter breaks the line too: there is no chat yet
-            // to send the message to, and none that the user could see it go to.
-            let newline = code == KeyCode::Enter
-                || self
-                    .keymap
-                    .lookup(Context::Composer, KeyEvent::new(code, mods))
-                    == Some(Action::Newline);
-            if newline {
+            if breaks_line_of_begun(&self.keymap, code, mods) {
                 popup.message.insert("\n");
             } else {
                 popup.message.handle_key(code, mods, EditKeys::FULL);
