@@ -27,7 +27,7 @@ use crate::matrix::{
 };
 use crate::modal::{Modal, ToastPopup};
 use crate::model::{MsgKind, RoomKind};
-use crate::rowguard::{ALL_THE_WAY, RowGuard};
+use crate::rowguard::RowGuard;
 use crate::text::sanitize_line;
 use crate::time::Instant;
 
@@ -43,8 +43,7 @@ pub(super) const NO_ACCOUNT: &str = "The demo has no account to do this with.";
 /// How many windows wait at most to tell what became of an invitation: more than anybody
 /// has on its way at once.
 const TELL_LATER_MAX: usize = 16;
-/// How far Page Up and Page Down go in the text of a confirmation and in the spaces to
-/// tick.
+/// How far Page Up and Page Down go in the text of a confirmation.
 const UPGRADE_PAGE: usize = 5;
 
 #[derive(Default)]
@@ -507,8 +506,6 @@ impl App {
                 reason = "input events stand in for the terminal's (crate::input)"
             )]
             match code {
-                KeyCode::Up | KeyCode::BackTab => popup.step(-1),
-                KeyCode::Down | KeyCode::Tab => popup.step(1),
                 KeyCode::Enter | KeyCode::Right => {
                     popup.go(Stage::CHOICES[popup.choice]);
                     entered = true;
@@ -534,28 +531,6 @@ impl App {
                 reason = "input events stand in for the terminal's (crate::input)"
             )]
             match code {
-                KeyCode::Up => {
-                    popup.step_dir(-1);
-                    self.maybe_load_more_dir();
-                    return;
-                }
-                KeyCode::Down => {
-                    popup.step_dir(1);
-                    self.maybe_load_more_dir();
-                    return;
-                }
-                KeyCode::PageUp => {
-                    let page = popup.dir_page.max(1) as isize;
-                    popup.step_dir(-page);
-                    self.maybe_load_more_dir();
-                    return;
-                }
-                KeyCode::PageDown => {
-                    let page = popup.dir_page.max(1) as isize;
-                    popup.step_dir(page);
-                    self.maybe_load_more_dir();
-                    return;
-                }
                 KeyCode::Tab => {
                     popup.step(1);
                     return;
@@ -620,28 +595,13 @@ impl App {
             }
         }
         let search_stage = matches!(popup.stage, Stage::Direct | Stage::Invite);
-        if search_stage && !popup.user_results.is_empty() && popup.field_mut().is_some() {
-            #[expect(
-                clippy::wildcard_enum_match_arm,
-                reason = "input events stand in for the terminal's (crate::input)"
-            )]
-            match code {
-                KeyCode::Down => {
-                    popup.step_user_search(1);
-                    return;
-                }
-                KeyCode::Up => {
-                    popup.step_user_search(-1);
-                    return;
-                }
-                KeyCode::Enter if popup.user_selected.is_some() => {
-                    if let Some(selected) = popup.user_selected {
-                        self.pick_user_search(selected);
-                    }
-                    return;
-                }
-                _ => {}
-            }
+        if search_stage
+            && code == KeyCode::Enter
+            && popup.field_mut().is_some()
+            && let Some(selected) = popup.user_selected
+        {
+            self.pick_user_search(selected);
+            return;
         }
         #[expect(
             clippy::wildcard_enum_match_arm,
@@ -802,13 +762,17 @@ impl App {
         }
     }
 
-    fn maybe_load_more_dir(&mut self) {
+    /// Asks for the next page of the directory once the end of what is there comes near: by the
+    /// highlighted room, or with `by_view` by what is on the screen.
+    pub(super) fn maybe_load_more_dir(&mut self, by_view: bool) {
         if !self.worker_live() {
             return;
         }
         let generation = match &mut self.modal {
             Some(Modal::New(popup))
-                if popup.stage == Stage::Browse && popup.busy.is_none() && popup.near_dir_end() =>
+                if popup.stage == Stage::Browse
+                    && popup.busy.is_none()
+                    && popup.near_dir_end(by_view) =>
             {
                 let Some(generation) = popup.dir_search_gen else {
                     return;
@@ -819,27 +783,6 @@ impl App {
             _ => return,
         };
         self.send_matrix(MatrixCmd::DirectoryNextPage { generation });
-    }
-
-    pub(super) fn scroll_dir_browse(&mut self, lines: isize) {
-        let worker_live = self.worker_live();
-        if let Some(Modal::New(popup)) = &mut self.modal
-            && popup.stage == Stage::Browse
-            && popup.busy.is_none()
-        {
-            popup.scroll_dir(lines);
-            if lines > 0
-                && popup.dir_has_more
-                && !popup.dir_searching
-                && !popup.dir_loading_more
-                && popup.dir_scroll + popup.dir_page.max(1) + 3 >= popup.dir_results.len()
-                && let Some(generation) = popup.dir_search_gen
-                && worker_live
-            {
-                popup.dir_loading_more = true;
-                self.send_matrix(MatrixCmd::DirectoryNextPage { generation });
-            }
-        }
     }
 
     pub(super) fn on_directory_results(&mut self, page: DirectoryPage) {
@@ -883,9 +826,7 @@ impl App {
             }
         } else {
             popup.dir_results = page.rooms;
-            popup.dir_selected = 0;
-            popup.dir_scroll = 0;
-            popup.dir_reveal = true;
+            popup.dir_place.restart();
         }
     }
 
@@ -927,7 +868,7 @@ impl App {
     fn preview_dir_entry(&mut self) {
         let entry = match &self.modal {
             Some(Modal::New(popup)) if popup.stage == Stage::Browse => {
-                popup.dir_results.get(popup.dir_selected).cloned()
+                popup.dir_results.get(popup.dir_place.selected).cloned()
             }
             _ => None,
         };
@@ -1222,6 +1163,25 @@ impl App {
         self.manage(ManageCmd::Info { room_id });
     }
 
+    /// "Decline" at the invitation that is open: asks as "Decline invitation" in its Room
+    /// info does, and there.
+    pub(super) fn ask_to_decline(&mut self) {
+        let invited = self
+            .room()
+            .is_some_and(|room| room.kind == RoomKind::Invite);
+        if !invited || self.modal.is_some() {
+            return;
+        }
+        if !self.is_demo() && !self.worker_live() {
+            self.show_toast("Not connected; try again once reconnected");
+            return;
+        }
+        self.open_info(self.open_index(), Some(InfoRow::Leave));
+        if let Some(Modal::RoomInfo(info)) = &mut self.modal {
+            info.ask_from_outside(Confirm::Leave);
+        }
+    }
+
     /// Closes either room popup. What is under way on the server carries on.
     pub(super) fn close_manage(&mut self) {
         if matches!(self.modal, Some(Modal::New(_))) {
@@ -1425,13 +1385,6 @@ impl App {
         }
     }
 
-    /// The mouse wheel over the room info view.
-    pub(super) fn manage_scroll(&mut self, lines: isize) {
-        if let Some(Modal::RoomInfo(info)) = &mut self.modal {
-            info.scroll_by(lines);
-        }
-    }
-
     /// After a look around with the wheel, or in a window of a new size, the field that is
     /// open in the room info may be out of sight, and still has the keys. What is done next
     /// brings it back.
@@ -1472,18 +1425,9 @@ impl App {
             }
             return;
         }
-        if let Some(chooser) = &mut info.role_chooser {
-            #[expect(
-                clippy::wildcard_enum_match_arm,
-                reason = "input events stand in for the terminal's (crate::input)"
-            )]
-            match code {
-                KeyCode::Up => chooser.step(-1),
-                KeyCode::Char('k') if plain => chooser.step(-1),
-                KeyCode::Down => chooser.step(1),
-                KeyCode::Char('j') if plain => chooser.step(1),
-                KeyCode::Enter if plain => self.submit_role_chooser(),
-                _ => {}
+        if info.role_chooser.is_some() {
+            if code == KeyCode::Enter && plain {
+                self.submit_role_chooser();
             }
             return;
         }
@@ -1495,7 +1439,6 @@ impl App {
             }
             return;
         }
-        let page = info.page.saturating_sub(1).max(1) as isize;
         let row = info.current();
         // While the selected row is out of view for a filter that nobody matches,
         // the keys that would act on it edit the filter.
@@ -1508,17 +1451,6 @@ impl App {
         match code {
             // Keep App::binds in step with any Ctrl/Alt/F-key chord handled here.
             KeyCode::F(4) if mods.is_empty() => self.close_manage(),
-            KeyCode::Up | KeyCode::BackTab => info.step(-1),
-            KeyCode::Down | KeyCode::Tab => info.step(1),
-            KeyCode::PageUp => info.step_page(-page),
-            KeyCode::PageDown => info.step_page(page),
-            KeyCode::Home => {
-                // All the way: the first row, and what stands above it.
-                info.step(-ALL_THE_WAY);
-                info.scroll = 0;
-                info.reveal = false;
-            }
-            KeyCode::End => info.step(ALL_THE_WAY),
             KeyCode::Left | KeyCode::Right
                 if matches!(row, Some(InfoRow::Notify | InfoRow::ImagePack(_)))
                     && plain
@@ -1671,7 +1603,7 @@ impl App {
                     && popup.busy.is_none()
                     && index < popup.dir_results.len()
                 {
-                    popup.dir_selected = index;
+                    popup.dir_place.selected = index;
                     self.preview_dir_entry();
                 }
             }
@@ -1876,7 +1808,7 @@ impl App {
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
             return;
         };
-        if info.busy.is_some() {
+        if info.busy.is_some() || info.just_asked() {
             return;
         }
         info.error = None;
@@ -3568,25 +3500,13 @@ impl App {
             .details
             .as_ref()
             .is_some_and(|d| d.canonical_alias.is_some());
-        let entry_count = info
-            .details
-            .as_ref()
-            .map_or(0, |d| address_entries(d).len());
         match &mut info.setting_view {
-            Some(SettingSubview::JoinRule { selected }) => {
-                if pick_key(code, plain, selected, RoomJoinRule::EDITABLE.len()) {
-                    let choice = *selected;
-                    self.on_setting_choice(choice);
-                }
-            }
-            Some(SettingSubview::GuestAccess { selected }) => {
-                if pick_key(code, plain, selected, RoomGuestAccess::ALL.len()) {
-                    let choice = *selected;
-                    self.on_setting_choice(choice);
-                }
-            }
-            Some(SettingSubview::History { selected }) => {
-                if pick_key(code, plain, selected, RoomHistory::ALL.len()) {
+            Some(
+                SettingSubview::JoinRule { selected }
+                | SettingSubview::GuestAccess { selected }
+                | SettingSubview::History { selected },
+            ) => {
+                if code == KeyCode::Enter && plain {
                     let choice = *selected;
                     self.on_setting_choice(choice);
                 }
@@ -3628,12 +3548,9 @@ impl App {
                 }
             }
             Some(SettingSubview::JoinSpaces {
-                rows,
-                selected,
-                focus,
-                ..
-            }) => {
-                let last = rows.len().saturating_sub(1);
+                selected, focus, ..
+            }) =>
+            {
                 #[expect(
                     clippy::wildcard_enum_match_arm,
                     reason = "input events stand in for the terminal's (crate::input)"
@@ -3648,30 +3565,6 @@ impl App {
                     KeyCode::Left | KeyCode::Right if *focus >= 1 && plain => {
                         let step = if code == KeyCode::Left { -1 } else { 1 };
                         *focus = step_focus(*focus, &[1, 2], step);
-                    }
-                    KeyCode::Up | KeyCode::Char('k') if code == KeyCode::Up || plain => {
-                        *selected = selected.saturating_sub(1);
-                        *focus = 0;
-                    }
-                    KeyCode::Down | KeyCode::Char('j') if code == KeyCode::Down || plain => {
-                        *selected = (*selected + 1).min(last);
-                        *focus = 0;
-                    }
-                    KeyCode::PageUp => {
-                        *selected = selected.saturating_sub(UPGRADE_PAGE);
-                        *focus = 0;
-                    }
-                    KeyCode::PageDown => {
-                        *selected = selected.saturating_add(UPGRADE_PAGE).min(last);
-                        *focus = 0;
-                    }
-                    KeyCode::Home => {
-                        *selected = 0;
-                        *focus = 0;
-                    }
-                    KeyCode::End => {
-                        *selected = last;
-                        *focus = 0;
                     }
                     KeyCode::Char(' ') if *focus == 0 && plain => {
                         let choice = *selected;
@@ -3780,19 +3673,6 @@ impl App {
                 notice,
             }) => {
                 if !can_edit_addresses {
-                    #[expect(
-                        clippy::wildcard_enum_match_arm,
-                        reason = "input events stand in for the terminal's (crate::input)"
-                    )]
-                    match code {
-                        KeyCode::Up | KeyCode::Char('k') if code == KeyCode::Up || plain => {
-                            *selected = info.address_guard.step(*selected, -1, entry_count);
-                        }
-                        KeyCode::Down | KeyCode::Char('j') if code == KeyCode::Down || plain => {
-                            *selected = info.address_guard.step(*selected, 1, entry_count);
-                        }
-                        _ => {}
-                    }
                     return;
                 }
                 let stops: &[usize] = if has_canonical {
@@ -3812,14 +3692,6 @@ impl App {
                     KeyCode::BackTab => {
                         *focus = step_focus(*focus, stops, -1);
                     }
-                    KeyCode::Up => {
-                        *selected = info.address_guard.step(*selected, -1, entry_count);
-                        *confirm_delete = None;
-                    }
-                    KeyCode::Down => {
-                        *selected = info.address_guard.step(*selected, 1, entry_count);
-                        *confirm_delete = None;
-                    }
                     KeyCode::Left | KeyCode::Right if *focus >= 1 && plain => {
                         let step = if code == KeyCode::Left { -1 } else { 1 };
                         *focus = step_focus(*focus, btn_stops, step);
@@ -3827,14 +3699,6 @@ impl App {
                     KeyCode::Enter if plain => {
                         let slot = if *focus == 0 { 1 } else { *focus };
                         self.on_setting_slot(slot);
-                    }
-                    KeyCode::Char('k') if *focus != 0 && plain => {
-                        *selected = info.address_guard.step(*selected, -1, entry_count);
-                        *confirm_delete = None;
-                    }
-                    KeyCode::Char('j') if *focus != 0 && plain => {
-                        *selected = info.address_guard.step(*selected, 1, entry_count);
-                        *confirm_delete = None;
                     }
                     KeyCode::Char('m') if *focus != 0 && plain => {
                         let idx = *selected;
@@ -3881,14 +3745,6 @@ impl App {
                     reason = "input events stand in for the terminal's (crate::input)"
                 )]
                 match code {
-                    KeyCode::Up | KeyCode::Char('k') if code == KeyCode::Up || plain => {
-                        *selected = selected.saturating_sub(1);
-                    }
-                    KeyCode::Down | KeyCode::Char('j') if code == KeyCode::Down || plain => {
-                        if *selected < max_sel {
-                            *selected += 1;
-                        }
-                    }
                     KeyCode::Tab if mods.is_empty() => {
                         *selected = if *selected < rows {
                             rows
@@ -4761,24 +4617,6 @@ fn step_perm_level(current: i64, step: isize) -> i64 {
         .unwrap_or(levels.len() - 1) as isize;
     let next_idx = (idx + step).clamp(0, levels.len() as isize - 1) as usize;
     levels[next_idx].0
-}
-
-/// The keys of a choice of one out of `len`; whether it is made.
-fn pick_key(code: KeyCode, plain: bool, selected: &mut usize, len: usize) -> bool {
-    let step = |by: isize| (*selected as isize + by).rem_euclid(len as isize) as usize;
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "input events stand in for the terminal's (crate::input)"
-    )]
-    match code {
-        KeyCode::Up => *selected = step(-1),
-        KeyCode::Char('k') if plain => *selected = step(-1),
-        KeyCode::Down => *selected = step(1),
-        KeyCode::Char('j') if plain => *selected = step(1),
-        KeyCode::Enter => return plain,
-        _ => {}
-    }
-    false
 }
 
 /// The choice of who can join, on `rule` if it is one of them.
@@ -11013,12 +10851,19 @@ mod tests {
             has_more: true,
         }));
         if let Some(Modal::New(popup)) = &mut app.modal {
-            popup.dir_page = 3;
+            popup.dir_place.page = 3;
             popup.busy = Some("Joining…");
         }
-        app.scroll_dir_browse(3);
+        app.on_event(InputEvent::Scroll {
+            column: 40,
+            row: 12,
+            lines: 6,
+        });
         if let Some(Modal::New(popup)) = &app.modal {
-            assert_eq!(popup.dir_scroll, 0, "busy browse popup must not scroll");
+            assert_eq!(
+                popup.dir_place.scroll, 0,
+                "busy browse popup must not scroll"
+            );
             assert!(!popup.dir_loading_more);
         }
         assert!(
@@ -11030,7 +10875,11 @@ mod tests {
         if let Some(Modal::New(popup)) = &mut app.modal {
             popup.busy = None;
         }
-        app.scroll_dir_browse(3);
+        app.on_event(InputEvent::Scroll {
+            column: 40,
+            row: 12,
+            lines: 6,
+        });
         assert!(matches!(
             all_commands(&mut commands).as_slice(),
             [MatrixCmd::DirectoryNextPage { generation }] if *generation == g

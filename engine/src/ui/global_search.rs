@@ -14,7 +14,6 @@ use crate::app::App;
 use crate::app::global_search::GlobalSearch;
 use crate::matrix::HistoryRun;
 use crate::matrix::search::first_term_match_span;
-use crate::scroll::keep_in_sight;
 use crate::text::{truncate, width};
 use crate::theme::Role;
 
@@ -137,15 +136,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, state: &mut GlobalSear
     let card_rows: usize = if list_rows >= 2 { 2 } else { 1 };
     let cap = (list_rows / card_rows).max(1);
     let total = state.hits.len();
-    state.selected = state.selected.min(total.saturating_sub(1));
-    keep_in_sight(
-        &mut state.scroll,
-        &mut state.rows,
-        &mut state.reveal,
-        state.selected,
-        cap,
-        total,
-    );
+    state.place.show(cap, card_rows, total);
 
     if state.hits.is_empty() {
         let lines = if state.query.trim().is_empty() {
@@ -177,12 +168,12 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, state: &mut GlobalSear
         .hits
         .iter()
         .enumerate()
-        .skip(state.scroll)
+        .skip(state.place.scroll)
         .take(cap)
         .enumerate()
     {
         let top_y = list_y + (offset * card_rows) as u16;
-        let selected = vis == state.selected;
+        let selected = vis == state.place.selected;
         // `top_y` counts from the top of `inner`, as for `row`.
         let card_rect =
             Rect::new(inner.x, inner.y + top_y, inner.width, card_rows as u16).intersection(inner);

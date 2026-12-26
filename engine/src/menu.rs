@@ -10,6 +10,7 @@ use ratatui::layout::Rect;
 
 use crate::action::Action;
 use crate::keymap::{Context, Keymap};
+use crate::lists::Move;
 use crate::manage::Click;
 use crate::model::{FailedChange, ItemRef, Message, MsgKind, ReadBy, Room, RoomKind, SendState};
 use crate::platform::Platform;
@@ -345,6 +346,12 @@ impl Menu {
         Some(Rect::new(x, y, pill_w, PILL_H))
     }
 
+    /// A key moves through the entries, round at the ends.
+    pub fn go(&mut self, to: Move) {
+        let len = self.items.len();
+        self.select(to.round_from(self.selected, len, len));
+    }
+
     /// Selects an entry. Moving away from an armed one takes its question back.
     pub fn select(&mut self, index: usize) {
         if index < self.items.len() && index != self.selected {
@@ -375,14 +382,6 @@ impl Menu {
             return false;
         }
         true
-    }
-
-    /// Moves the selection, going round at the ends.
-    pub fn step(&mut self, delta: isize) {
-        let count = self.items.len() as isize;
-        if count > 0 {
-            self.select((self.selected as isize + delta).rem_euclid(count) as usize);
-        }
     }
 
     /// Selects the next entry that starts with `letter`. Nothing is run by a letter:
@@ -1945,9 +1944,9 @@ mod tests {
         ];
         let target = room_target();
         let mut menu = Menu::new(target, "", items, Anchor::at(0, 0)).unwrap();
-        menu.step(-1);
+        menu.go(Move::Up);
         assert_eq!(menu.selected, 2);
-        menu.step(1);
+        menu.go(Move::Down);
         assert_eq!(menu.selected, 0);
         menu.jump('r');
         assert_eq!(menu.selected, 1);
@@ -2036,10 +2035,10 @@ mod tests {
         // Moving away takes the question back.
         menu.armed = None;
         assert!(!menu.confirmed(delete));
-        menu.step(-1);
+        menu.go(Move::Up);
         assert_eq!(menu.armed, None);
         assert_eq!(menu.label(delete), "Delete");
-        menu.step(1);
+        menu.go(Move::Down);
         assert!(!menu.confirmed(delete));
         menu.jump('r');
         assert_eq!(menu.armed, None);

@@ -2311,7 +2311,9 @@ parts.tabs = async () => {
   const took = [];
   const go = async (n, { reload = false } = {}) => {
     const from = Date.now();
-    await waits.pressOverlay("Use here");
+    // The new tab is asked; the tab that was left goes on with the one tap on its Reload.
+    const { buttons } = await waits.overlay();
+    await waits.pressOverlay(buttons.includes("Use here") ? "Use here" : "Reload");
     if (reload) {
       await sleep(150);
       await waits.page.reload({ waitUntil: "commit" });
@@ -2355,8 +2357,6 @@ parts.tabs = async () => {
       await bob.tab.dump(`time ${n}`);
       return false;
     }
-    // The one that stopped is loaded again, as its button does, and waits its turn.
-    const label = stopped.buttons.find((b) => /Reload|Use here/.test(b));
     if (n === 1) {
       ok(
         "the tab that was left says so and shows nothing of the chats",
@@ -2364,13 +2364,8 @@ parts.tabs = async () => {
         JSON.stringify([stopped.text.slice(0, 120), stopped.buttons]),
       );
     }
-    await runs.pressOverlay(label);
-    const again = await until(async () => {
-      const o = await runs.overlay();
-      return o.buttons.includes("Use here");
-    }, 30000);
-    if (!again) {
-      ok(`time ${n}: the left tab offers itself again`, false, JSON.stringify(await runs.overlay()));
+    if (!stopped.buttons.includes("Reload")) {
+      ok(`time ${n}: the left tab offers to go on in it`, false, JSON.stringify(stopped.buttons));
       return false;
     }
     [runs, waits] = [waits, runs];
@@ -2382,7 +2377,7 @@ parts.tabs = async () => {
     done++;
   }
   ok(
-    "ten times over and back, each time with a message that is read on the other side",
+    "ten times over and back, with one tap each, and each time a message that is read on the other side",
     done === 10,
     `${done} times; ms until the room was there: ${took.join(", ")}`,
   );
@@ -2412,7 +2407,7 @@ parts.tabs = async () => {
     );
   else {
     const from = Date.now();
-    await waits.pressOverlay("Use here");
+    await waits.pressOverlay("Reload");
     await sleep(2000);
     info(`after 2 s: ${JSON.stringify(await waits.overlay())}`);
     const offer = await until(async () => {

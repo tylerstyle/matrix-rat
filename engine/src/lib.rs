@@ -61,6 +61,7 @@ mod keybar;
 mod keymap;
 mod keywords;
 mod lineedit;
+mod lists;
 mod locks;
 mod logsafe;
 mod manage;

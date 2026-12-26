@@ -30,6 +30,9 @@ mod inventory;
 mod keybinds;
 mod keywords;
 #[cfg(test)]
+mod late_news;
+mod lists;
+#[cfg(test)]
 mod measure;
 mod media;
 mod menu;
@@ -2706,7 +2709,10 @@ impl App {
             self.dirty = true;
             return;
         }
-        self.on_paste(&text);
+        // A secret is taken as it is, as from a paste of the terminal (`on_event`).
+        if !self.paste_secret(&text) {
+            self.on_paste(&text);
+        }
     }
 
     /// The shell could not read text from the clipboard (`OsRequest::ReadClipboard { id }`
@@ -4171,6 +4177,7 @@ impl App {
             self.timeline_rev += 1;
         }
         self.forget_collections();
+        self.devices.key_at_work = false;
         self.devices.recovery_request = None;
         self.devices.catch_request = None;
         self.devices.catch_again = false;
@@ -4410,6 +4417,8 @@ impl App {
         self.forget_collections();
         self.cancel_recording();
         self.rooms.clear();
+        // The whole list kept for a replaced room that was open would list them again.
+        self.replaced = Default::default();
         self.active = 0;
         // The next session starts as every one does: its first room opens by itself.
         self.chat_closed = false;
@@ -4443,6 +4452,10 @@ impl App {
         self.sidebar.filter_opened = false;
         self.sidebar.unread_only = false;
         self.sidebar.people_only = false;
+        // What was looked for in the list, and the place in it, are not the next one's.
+        self.sidebar.filter.clear();
+        self.sidebar.cursor = 0;
+        self.sidebar.scroll = 0;
         self.session_started = None;
         self.pending_notices.clear();
         // So do the icon files of its desktop notifications, the shell's.
@@ -6478,20 +6491,17 @@ impl App {
             Action::Newline => self.insert_composer_text("\n"),
             Action::CancelCompose => self.cancel_compose(),
 
-            Action::AcceptInvite | Action::DeclineInvite => {
+            Action::AcceptInvite => {
                 let invited = self.room().filter(|room| room.kind == RoomKind::Invite);
                 if let Some(room_id) = invited.map(|room| room.id.clone()) {
                     if !self.is_demo() && !self.worker_live() {
                         self.show_toast("Not connected; try again once reconnected");
                         return;
                     }
-                    self.send_matrix(if action == Action::AcceptInvite {
-                        MatrixCmd::Join { room_id }
-                    } else {
-                        MatrixCmd::Leave { room_id }
-                    });
+                    self.send_matrix(MatrixCmd::Join { room_id });
                 }
             }
+            Action::DeclineInvite => self.ask_to_decline(),
             Action::WithdrawKnock => {
                 let knocked = self.room().filter(|room| room.kind == RoomKind::Knock);
                 if let Some(room_id) = knocked.map(|room| room.id.clone()) {
@@ -6833,6 +6843,7 @@ impl App {
         form.error = None;
         // Not kept in the form once it is on its way.
         let key = form.key.take_secret();
+        self.devices.key_at_work = true;
         self.send_matrix(MatrixCmd::Recover { key });
     }
 
@@ -7069,6 +7080,16 @@ impl App {
             }
             return;
         }
+        if self.closes_again(key) {
+            // A search still on its way ends with its window.
+            self.close_global_search();
+            self.modal = None;
+            return;
+        }
+        if let Some(to) = self.list_move(key) {
+            self.move_in_list(to);
+            return;
+        }
         let plain = !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         match self.modal.as_mut() {
             Some(Modal::Login(form)) if form.code.is_some() => self.on_qr_login_key(code, mods),
@@ -7119,7 +7140,6 @@ impl App {
                 }
             }
             Some(Modal::Emoji(picker)) => {
-                let page = picker.rows.max(1) as isize;
                 #[expect(
                     clippy::wildcard_enum_match_arm,
                     reason = "input events stand in for the terminal's (crate::input)"
@@ -7139,10 +7159,6 @@ impl App {
                     }
                     KeyCode::Left if plain => picker.step(-1),
                     KeyCode::Right if plain => picker.step(1),
-                    KeyCode::Up => picker.step_rows(-1),
-                    KeyCode::Down => picker.step_rows(1),
-                    KeyCode::PageUp => picker.step_rows(-page),
-                    KeyCode::PageDown => picker.step_rows(page),
                     _ => {
                         // Plain Left/Right step the emoji grid; word motion and
                         // line-edit shortcuts still edit the search query.
@@ -7232,8 +7248,6 @@ impl App {
                 match code {
                     // Keep App::binds in step with any Ctrl/Alt/F-key chord handled here.
                     KeyCode::F(2) => self.close_modal(),
-                    KeyCode::Up | KeyCode::BackTab => menu.step(-1),
-                    KeyCode::Down | KeyCode::Tab => menu.step(1),
                     KeyCode::Left | KeyCode::Right | KeyCode::Enter | KeyCode::Char(' ')
                         if !menu.selected_visible =>
                     {
@@ -7259,7 +7273,7 @@ impl App {
             Some(Modal::Search(_)) => self.on_search_key(code, mods),
             Some(Modal::GlobalSearch(_)) => self.on_global_search_key(code, mods),
             Some(Modal::New(_) | Modal::RoomInfo(_)) => self.on_manage_key(code, mods),
-            Some(Modal::Menu(_)) => self.on_menu_key(key, code, mods),
+            Some(Modal::Menu(_)) => self.on_menu_key(code, mods),
             Some(Modal::Keybinds(_)) => self.on_keybinds_key(key, code, mods),
             Some(Modal::IgnoredUsers(_)) => self.on_ignored_users_key(code, mods),
             Some(Modal::Report(_)) => self.on_report_key(code, mods),
@@ -7281,23 +7295,16 @@ impl App {
             Some(Modal::CrashNote(_)) => self.on_crash_note_key(code, mods),
             Some(Modal::Collect(_)) => self.on_collect_key(code, mods),
             Some(Modal::Gallery(_)) => self.on_gallery_key(code, mods),
-            Some(Modal::Toast(popup)) => {
-                let page = popup.page.saturating_sub(1).max(1) as isize;
-                match (code, mods) {
-                    (KeyCode::Enter, KeyModifiers::NONE) => self.close_modal(),
-                    // One that opened by itself can come between two words.
-                    (KeyCode::Char(' ' | 'q'), KeyModifiers::NONE) if !popup.is_unasked() => {
-                        self.close_modal();
-                    }
-                    (KeyCode::Up, _) => popup.scroll_by(-1),
-                    (KeyCode::Down, _) => popup.scroll_by(1),
-                    (KeyCode::PageUp, _) => popup.scroll_by(-page),
-                    (KeyCode::PageDown, _) => popup.scroll_by(page),
-                    (KeyCode::Home, _) => popup.scroll = 0,
-                    (KeyCode::End, _) => popup.scroll = usize::MAX,
-                    _ => {}
+            Some(Modal::Toast(popup)) => match (code, mods) {
+                (KeyCode::Enter, KeyModifiers::NONE) => self.close_modal(),
+                // One that opened by itself can come between two words: what is typed
+                // neither closes nor scrolls it.
+                (KeyCode::Char(_), _) if popup.is_unasked() => {}
+                (KeyCode::Char(' ' | 'q'), KeyModifiers::NONE) => self.close_modal(),
+                _ => {
+                    popup.lines.key(code, mods);
                 }
-            }
+            },
             None => {}
         }
     }
@@ -7317,7 +7324,47 @@ impl App {
         }
     }
 
+    /// What is heard between the end of a session and the next [`MatrixEvent::LoggedIn`].
+    /// The rest is of the session that has ended, whose last words come late: none of it is
+    /// kept for the next account or shown over the login form.
+    fn heard_while_logged_out(event: &MatrixEvent) -> bool {
+        matches!(
+            event,
+            // The login screen, and the login that comes.
+            MatrixEvent::NeedLogin { .. }
+                | MatrixEvent::NeedReauth { .. }
+                | MatrixEvent::Blocked { .. }
+                | MatrixEvent::BrowserLoginUrl(_)
+                | MatrixEvent::BrowserLoginBack { .. }
+                | MatrixEvent::LoginQr { .. }
+                | MatrixEvent::LoginFailed(_)
+                | MatrixEvent::LoginTooLateToStop
+                | MatrixEvent::NewLogin
+                | MatrixEvent::LoggedIn { .. }
+                // The new session's tokens can be refreshed before it says `LoggedIn`.
+                | MatrixEvent::SessionSaved(_)
+                // The logout is done; what one from the form for a login again deletes.
+                | MatrixEvent::LoggedOut
+                | MatrixEvent::EarlierStores(_)
+                // The worker's own state. (`Error`: a login went well, and its session does
+                // not start.)
+                | MatrixEvent::SessionRestarting
+                | MatrixEvent::Error(_)
+                | MatrixEvent::WorkerCrashing
+                | MatrixEvent::WorkerCrashed
+                | MatrixEvent::WorkerNeedsRestart
+                // The file of drafts need not hold this one any more.
+                | MatrixEvent::DraftSaved { .. }
+                // An archive that was written is a room in plain text: the user is told
+                // where it is, whatever became of the session (`on_archived`).
+                | MatrixEvent::Collect(crate::matrix::CollectEvent::Archived { .. })
+        )
+    }
+
     fn on_matrix_event(&mut self, event: MatrixEvent) {
+        if self.logged_out && !Self::heard_while_logged_out(&event) {
+            return;
+        }
         self.dirty = true;
         if crate::shell::held_events::HeldEvents::is_session_boundary(&event) {
             self.hear_all_late_drafts();
@@ -7554,8 +7601,6 @@ impl App {
                     self.maybe_open_startup_target();
                 }
             }
-            // News of a session that has ended must not bring its rooms back.
-            MatrixEvent::Rooms(_) if self.logged_out => {}
             MatrixEvent::Rooms(rooms) => {
                 self.rooms_received = true;
                 self.apply_rooms(rooms);
@@ -7568,8 +7613,6 @@ impl App {
                 self.follow_first_room();
                 self.tell_interrupted_uploads();
             }
-            // News of a session that has ended must not ask the next one for its key.
-            MatrixEvent::Recovery(_) if self.logged_out => {}
             MatrixEvent::Recovery(status) => {
                 // The latest word counts: a device that got its keys meanwhile (by a
                 // verification) is not asked for the key any more. Asked once a session.
@@ -7580,6 +7623,7 @@ impl App {
                 self.recovery_prompt_tick();
             }
             MatrixEvent::RecoverResult(Ok(recovered)) => {
+                self.devices.key_at_work = false;
                 if matches!(self.modal, Some(Modal::Recovery(_))) {
                     self.modal = None;
                 }
@@ -7596,13 +7640,16 @@ impl App {
                 });
                 self.maybe_open_startup_target();
             }
-            MatrixEvent::RecoverResult(Err(error)) => match &mut self.modal {
-                Some(Modal::Recovery(form)) => {
-                    form.busy = false;
-                    form.error = Some(error);
+            MatrixEvent::RecoverResult(Err(error)) => {
+                self.devices.key_at_work = false;
+                match &mut self.modal {
+                    Some(Modal::Recovery(form)) => {
+                        form.busy = false;
+                        form.error = Some(error);
+                    }
+                    _ => self.show_toast(format!("Recovery failed: {error}")),
                 }
-                _ => self.show_toast(format!("Recovery failed: {error}")),
-            },
+            }
             MatrixEvent::Timeline {
                 room_id,
                 generation,
@@ -7820,7 +7867,6 @@ impl App {
                 self.images.on_emote_bytes(&url, bytes, mime, original);
             }
             MatrixEvent::LinkPreview { url, result } => self.on_link_preview(&url, result),
-            MatrixEvent::Spaces(_) if self.logged_out => {}
             MatrixEvent::Spaces(spaces) => self.apply_spaces(spaces),
             MatrixEvent::Notice(notice) => self.on_detailed_notice(notice),
             MatrixEvent::LateNotice(notice) => self.on_late_notice(notice),
@@ -7863,28 +7909,16 @@ impl App {
                 room_id,
                 members,
                 can_mention_room,
-            } => {
-                // Not one of a session that has ended.
-                if !self.logged_out {
-                    self.on_room_members(room_id, members, can_mention_room);
-                }
-            }
+            } => self.on_room_members(room_id, members, can_mention_room),
             MatrixEvent::Draft {
                 room_id,
                 thread,
                 text,
-            } => {
-                // Not one of a session that has ended.
-                if !self.logged_out {
-                    self.draft_told((room_id, thread), text);
-                }
-            }
+            } => self.draft_told((room_id, thread), text),
             MatrixEvent::DraftSaved { room_id, thread } => self.on_draft_saved(room_id, thread),
             MatrixEvent::DraftNotSaved { room_id, thread } => {
                 self.on_draft_not_saved(room_id, thread);
             }
-            // Answers to requests of a session that has ended.
-            MatrixEvent::Manage(_) if self.logged_out => {}
             MatrixEvent::Manage(event) => self.on_manage(event),
             MatrixEvent::SearchResults {
                 generation,
@@ -7892,13 +7926,9 @@ impl App {
                 done,
                 note,
             } => self.on_search_results(generation, hits, done, note),
-            // Of a session that has ended.
-            MatrixEvent::SearchHistory(_) if self.logged_out => {}
             MatrixEvent::SearchHistory(run) => self.history_run = run,
             MatrixEvent::IgnoredUsers(users) => self.on_ignored_users_list(users),
-            MatrixEvent::EmotePacks { .. } if self.logged_out => {}
             MatrixEvent::EmotePacks { room_id, catalog } => self.on_emote_packs(room_id, catalog),
-            MatrixEvent::ImagePackGlobalResult { .. } if self.logged_out => {}
             MatrixEvent::ImagePackGlobalResult {
                 room_id,
                 state_key,
@@ -7986,12 +8016,6 @@ impl App {
             MatrixEvent::UserProfile { request, result } => {
                 self.on_user_profile(request, result.map(|p| *p));
             }
-            MatrixEvent::CallRinging(_)
-            | MatrixEvent::CallStoppedRinging { .. }
-            | MatrixEvent::CallDeclineResult { .. }
-            | MatrixEvent::CallLink { .. }
-            | MatrixEvent::DateEvent { .. }
-                if self.logged_out => {}
             MatrixEvent::CallRinging(ring) => {
                 self.ringing_call = Some(ring.clone());
                 if !self.window_focused {
@@ -8509,6 +8533,15 @@ impl App {
         }
     }
 
+    /// Whose keys count where the focus is.
+    fn focus_context(&self) -> Context {
+        match self.focus {
+            Pane::Sidebar => Context::Sidebar,
+            Pane::Timeline => Context::Timeline,
+            Pane::Composer => Context::Composer,
+        }
+    }
+
     /// Whether this key has a meaning in the current screen on [`self.platform`], so the
     /// browser shell should call `preventDefault` and hand it to [`Self::on_event`]
     /// instead of leaving it to the browser (docs/WEB-PHASE-2.md §2, "Keys and mouse").
@@ -8531,12 +8564,13 @@ impl App {
         {
             return true;
         }
-        let context = match self.focus {
-            Pane::Sidebar => Context::Sidebar,
-            Pane::Timeline => Context::Timeline,
-            Pane::Composer => Context::Composer,
-        };
+        let context = self.focus_context();
         if let Some(modal) = &self.modal {
+            // The other chords with an arrow or the like are the browser's.
+            let moves = matches!(code, KeyCode::Char(_)) && self.list_move(key).is_some();
+            if moves || self.closes_again(key) {
+                return true;
+            }
             let modal_chord = match modal {
                 Modal::Settings(menu) => menu.editing.is_none() && code == KeyCode::F(2),
                 Modal::Keybinds(editor) => {
@@ -8556,41 +8590,20 @@ impl App {
                     (code, mods) == (KeyCode::Char('f'), KeyModifiers::CONTROL)
                         || self.find_bar_way_out(code, mods).is_some()
                 }
-                Modal::Palette(_) => matches!(
-                    (code, mods),
-                    (KeyCode::Char('p' | 'n'), KeyModifiers::CONTROL)
-                        | (KeyCode::Char('p'), KeyModifiers::ALT)
-                ),
-                Modal::GlobalSearch(_) => {
-                    matches!(
-                        (code, mods),
-                        (KeyCode::Char('n'), KeyModifiers::CONTROL)
-                            | (KeyCode::Char('p'), KeyModifiers::ALT)
-                    ) || (self.keymap.lookup(Context::Global, key)
-                        == Some(Action::SearchEverywhere)
-                        && Action::SearchEverywhere.available_on(self.platform))
-                }
-                Modal::Threads(_) | Modal::Keywords(_) | Modal::Stickers(_) | Modal::Gallery(_) => {
-                    matches!(
-                        (code, mods),
-                        (KeyCode::Char('p' | 'n'), KeyModifiers::CONTROL)
-                    )
-                }
-                Modal::IgnoredUsers(_) => matches!(
-                    (code, mods),
-                    (KeyCode::Char('p'), KeyModifiers::ALT)
-                        | (KeyCode::Char('n'), KeyModifiers::CONTROL)
-                ),
+                Modal::Palette(_) => (code, mods) == (KeyCode::Char('p'), KeyModifiers::CONTROL),
                 Modal::PollForm(_) => (code, mods) == (KeyCode::Delete, KeyModifiers::CONTROL),
-                Modal::Menu(_) => {
-                    self.keymap.lookup(context, key) == Some(Action::ContextMenu)
-                        && Action::ContextMenu.available_on(self.platform)
-                }
                 Modal::Emoji(_) => {
                     mods == KeyModifiers::ALT && matches!(code, KeyCode::Left | KeyCode::Right)
                 }
-                Modal::QuickReact(_) => false,
-                Modal::Login(_)
+                Modal::QuickReact(_)
+                | Modal::GlobalSearch(_)
+                | Modal::Threads(_)
+                | Modal::Keywords(_)
+                | Modal::Stickers(_)
+                | Modal::Gallery(_)
+                | Modal::IgnoredUsers(_)
+                | Modal::Menu(_)
+                | Modal::Login(_)
                 | Modal::Recovery(_)
                 | Modal::Verify(_)
                 | Modal::New(_)
@@ -8685,11 +8698,7 @@ impl App {
             || self.help_open
             || self.images.viewer_open()
             || self.video_open();
-        let context = match self.focus {
-            Pane::Sidebar => Context::Sidebar,
-            Pane::Timeline => Context::Timeline,
-            Pane::Composer => Context::Composer,
-        };
+        let context = self.focus_context();
         !covered && self.keymap.is_own(context, key) && self.binds(key)
     }
 
@@ -8725,11 +8734,7 @@ impl App {
             return;
         }
 
-        let context = match self.focus {
-            Pane::Sidebar => Context::Sidebar,
-            Pane::Timeline => Context::Timeline,
-            Pane::Composer => Context::Composer,
-        };
+        let context = self.focus_context();
         if self.help_open {
             if self.keymap.lookup(context, key) == Some(Action::ToggleHelp) {
                 self.help_open = false;
@@ -9047,22 +9052,8 @@ impl App {
                 }
                 return;
             }
-            Some(Modal::Recovery(form)) => {
-                if !form.busy {
-                    // Whitespace is insignificant in recovery keys: join wrapped lines into
-                    // a zeroized buffer so multi-line copied keys are never cut off at the
-                    // first newline and leave no unzeroized copy on the heap.
-                    let mut joined = zeroize::Zeroizing::new(String::with_capacity(text.len()));
-                    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
-                        if !joined.is_empty() {
-                            joined.push(' ');
-                        }
-                        joined.push_str(line);
-                    }
-                    form.key.paste(&joined);
-                }
-                return;
-            }
+            // Its key went to its field before this (`paste_secret`), or is at work.
+            Some(Modal::Recovery(_)) => return,
             Some(Modal::Emoji(picker)) => {
                 if picker.query.paste(first_line).changed() {
                     picker.refilter();
@@ -9075,7 +9066,7 @@ impl App {
                 }
                 return;
             }
-            Some(Modal::Verify(_)) => return self.on_verify_paste(first_line),
+            Some(Modal::Verify(popup)) => return popup.still_typed(),
             Some(Modal::Palette(palette)) => {
                 if palette.query.paste(first_line).changed() {
                     palette.on_query_changed();
@@ -9193,7 +9184,8 @@ impl App {
                             // A stray tap beside Login, Recovery or Verify must not cancel
                             // a login, dismiss the recovery key, decline a running
                             // verification or stop a device that is being added; UserInfo and
-                            // OwnProfile ignore a stray tap while waiting for the server.
+                            // OwnProfile ignore a stray tap while waiting for the server,
+                            // and RoomInfo right after a button beside it opened it.
                             // Every other popup steps back or closes through the same
                             // `close_modal()` path as Esc.
                             let stray_ignored = matches!(
@@ -9205,6 +9197,9 @@ impl App {
                             ) || matches!(
                                 &self.modal,
                                 Some(Modal::OwnProfile(p)) if p.busy.is_some()
+                            ) || matches!(
+                                &self.modal,
+                                Some(Modal::RoomInfo(p)) if p.just_asked()
                             ) || self.grant_running();
                             if !stray_ignored {
                                 self.close_modal();
@@ -9511,6 +9506,18 @@ impl App {
         }
     }
 
+    /// The text of the open window, where that is all it scrolls.
+    fn modal_text(&mut self) -> Option<&mut crate::scroll::Text> {
+        match &mut self.modal {
+            Some(Modal::Details(popup)) => Some(&mut popup.lines),
+            Some(Modal::Doctor(popup)) => Some(&mut popup.lines),
+            Some(Modal::CrashNote(popup)) => Some(&mut popup.lines),
+            Some(Modal::Collect(collect::Popup::CatchUp(popup))) => Some(&mut popup.lines),
+            Some(Modal::Toast(popup)) => Some(&mut popup.lines),
+            _ => None,
+        }
+    }
+
     /// Unified vertical scroll dispatch shared by terminal wheel notches
     /// ([`MouseEventKind::ScrollUp`] / [`MouseEventKind::ScrollDown`]) and exact browser
     /// line-counted scrolls ([`InputEvent::Scroll`]).
@@ -9519,100 +9526,7 @@ impl App {
             return;
         }
         let up = amount.is_up();
-        if let Some(Modal::Menu(menu)) = &mut self.modal {
-            // A menu taller than the window scrolls with its selection.
-            if let Some(last) = menu.items.len().checked_sub(1) {
-                let step = amount.abs_lines(1);
-                let to = if up {
-                    menu.selected.saturating_sub(step)
-                } else {
-                    menu.selected.saturating_add(step).min(last)
-                };
-                menu.select(to);
-                self.dirty = true;
-            }
-            return;
-        }
-        if matches!(
-            self.modal,
-            Some(
-                Modal::Emoji(_)
-                    | Modal::Palette(_)
-                    | Modal::GlobalSearch(_)
-                    | Modal::RoomInfo(_)
-                    | Modal::Keybinds(_)
-                    | Modal::IgnoredUsers(_)
-                    | Modal::Pinned(_)
-                    | Modal::Sessions(_)
-                    | Modal::UserInfo(_)
-                    | Modal::Settings(_)
-                    | Modal::PollForm(_)
-                    | Modal::PollVote(_)
-                    | Modal::Stickers(_)
-                    | Modal::Details(_)
-                    | Modal::Threads(_)
-                    | Modal::Keywords(_)
-                    | Modal::Identities(_)
-                    | Modal::Saved(_)
-                    | Modal::Doctor(_)
-                    | Modal::CrashNote(_)
-                    | Modal::Collect(_)
-                    | Modal::Gallery(_)
-                    | Modal::Verify(_)
-                    | Modal::Toast(_)
-            )
-        ) {
-            let delta = amount.delta(2);
-            match &mut self.modal {
-                Some(Modal::Emoji(picker)) => picker.scroll_by(delta),
-                Some(Modal::Palette(palette)) => palette.scroll_by(delta),
-                Some(Modal::GlobalSearch(search)) => search.scroll_by(delta),
-                Some(Modal::RoomInfo(_)) => self.manage_scroll(delta),
-                Some(Modal::Keybinds(editor)) => editor.scroll_by(delta),
-                Some(Modal::IgnoredUsers(_)) => self.scroll_ignored_users(delta),
-                Some(Modal::Pinned(_)) => self.scroll_pinned(delta),
-                Some(Modal::Sessions(popup)) => {
-                    if matches!(popup.stage, crate::devices::SessionStage::List) {
-                        popup.step(self.devices.sessions(), delta.signum());
-                    }
-                }
-                Some(Modal::UserInfo(_)) => self.scroll_user_info(delta),
-                Some(Modal::PollForm(_) | Modal::PollVote(_)) => {
-                    self.scroll_poll_modal(delta);
-                }
-                Some(Modal::Stickers(_)) => self.scroll_stickers(delta),
-                Some(Modal::Details(_)) => self.scroll_details(delta),
-                Some(Modal::Threads(_)) => self.scroll_threads(delta),
-                Some(Modal::Keywords(_)) => self.scroll_keywords(delta),
-                Some(Modal::Identities(popup)) => popup.scroll_by(delta),
-                Some(Modal::Verify(popup)) => popup.scroll_by(delta),
-                Some(Modal::Saved(_)) => self.scroll_saved(delta),
-                Some(Modal::Doctor(_)) => self.scroll_doctor(delta),
-                Some(Modal::CrashNote(_)) => self.scroll_crash_note(delta),
-                Some(Modal::Collect(_)) => self.scroll_collect(delta),
-                Some(Modal::Gallery(_)) => self.scroll_gallery(delta),
-                Some(Modal::Toast(popup)) => popup.scroll_by(delta),
-                // Visual lines, clamped at top and bottom without wrapping around.
-                // Not while a value is being typed.
-                Some(Modal::Settings(menu)) if menu.editing.is_none() => {
-                    menu.scroll_by(delta);
-                }
-                _ => {}
-            }
-            self.dirty = true;
-            return;
-        }
-        if matches!(
-            self.modal,
-            Some(Modal::New(ref popup)) if popup.stage == crate::manage::Stage::Browse
-        ) {
-            self.scroll_dir_browse(amount.delta(1).signum());
-            self.dirty = true;
-            return;
-        }
-        if let Some(Modal::New(popup)) = &mut self.modal {
-            // The other windows of this kind list nothing but the people found.
-            popup.scroll_user_search(amount.delta(1));
+        if self.wheel_in_window(amount) {
             self.dirty = true;
             return;
         }
@@ -17195,6 +17109,55 @@ mod tests {
         assert!(!fresh.sidebar.people_only);
     }
 
+    /// Forty rooms, for what depends on the place in a long list.
+    fn many_rooms(name: &str) -> MatrixEvent {
+        let rooms = (0..40).map(|n| {
+            let id = format!("!{name}{n}");
+            summary(&id, &format!("{name} {n:02}"), RoomCategory::Room, 0)
+        });
+        MatrixEvent::Rooms(rooms.collect())
+    }
+
+    /// What was looked for among the rooms of a session is nothing to the next one, which
+    /// would list only what it matches.
+    #[test]
+    fn the_filter_of_the_room_list_goes_with_its_session() {
+        let (mut app, mut terminal, _commands) = connected();
+        app.on_event(key_mod(KeyCode::Char('r'), KeyModifiers::ALT));
+        type_text(&mut app, "alpha");
+        assert_eq!(app.visible_rooms().len(), 1);
+        app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+        redraw(&mut app, &mut terminal);
+        let screen = screen_text(&terminal);
+        assert!(!screen.contains("alpha"), "{screen}");
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@other:example.org".into(),
+        });
+        app.on_matrix(many_rooms("Harbour"));
+        assert_eq!(app.visible_rooms().len(), 40);
+    }
+
+    /// Nor is the place in its list, far down as it may have been.
+    #[test]
+    fn the_next_session_begins_at_the_top_of_its_room_list() {
+        let (mut app, mut terminal, _commands) = connected();
+        app.on_matrix(many_rooms("Garden"));
+        app.set_focus(Pane::Sidebar);
+        for _ in 0..35 {
+            app.on_event(key(KeyCode::Down));
+        }
+        redraw(&mut app, &mut terminal);
+        assert!(app.sidebar.cursor > 0 && app.sidebar.scroll > 0);
+        app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@other:example.org".into(),
+        });
+        app.on_matrix(many_rooms("Harbour"));
+        assert_eq!(app.cursor_room(), app.open_index());
+        redraw(&mut app, &mut terminal);
+        find(&terminal, "Harbour 00");
+    }
+
     #[test]
     fn space_unread_counts_subspaces_muted_shared_other_indicator_and_palette() {
         use crate::matrix::SpaceSummary;
@@ -19282,7 +19245,7 @@ mod tests {
         app.open_palette();
         let palette_scroll = |app: &App| -> usize {
             match &app.modal {
-                Some(Modal::Palette(p)) => p.scroll,
+                Some(Modal::Palette(p)) => p.place.scroll,
                 _ => panic!("expected Palette modal"),
             }
         };

@@ -152,14 +152,19 @@ impl App {
             self.show_toast("Not connected; cannot end poll right now");
             return;
         }
-        if let Some(messages) = self.messages_mut()
-            && let Some(msg) = messages.get_mut(index)
-            && let Some(p) = &mut msg.poll
-        {
-            p.ended = true;
-            p.editable = false;
-            self.timeline_rev = self.timeline_rev.wrapping_add(1);
+        if self.is_demo() {
+            if let Some(messages) = self.messages_mut()
+                && let Some(msg) = messages.get_mut(index)
+                && let Some(p) = &mut msg.poll
+            {
+                p.ended = true;
+                p.editable = false;
+                self.timeline_rev = self.timeline_rev.wrapping_add(1);
+            }
+            return;
         }
+        // It is shown as ended once the server says so.
+        self.show_toast("Ending the poll…");
         self.send_matrix(MatrixCmd::EndPoll {
             room_id,
             poll_event_id,
@@ -502,12 +507,6 @@ impl App {
         };
         match (code, mods) {
             (KeyCode::Char('q'), KeyModifiers::NONE) => self.modal = None,
-            (KeyCode::Up | KeyCode::Char('k'), KeyModifiers::NONE) | (KeyCode::BackTab, _) => {
-                popup.step(-1);
-            }
-            (KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab, KeyModifiers::NONE) => {
-                popup.step(1);
-            }
             (KeyCode::Char(' '), KeyModifiers::NONE) => {
                 let cursor = popup.cursor;
                 popup.toggle_at(cursor);
@@ -546,19 +545,6 @@ impl App {
         }
         let next = popup.ordered_selection();
         self.apply_poll_vote_by_event(&popup.poll_event_id, next);
-    }
-
-    pub(super) fn scroll_poll_modal(&mut self, delta: isize) {
-        match &mut self.modal {
-            Some(Modal::PollForm(form)) => {
-                let max = form.slots().len().saturating_sub(3);
-                form.scroll = (form.scroll as isize + delta).clamp(0, max as isize) as usize;
-            }
-            Some(Modal::PollVote(popup)) => {
-                popup.step(delta.signum());
-            }
-            _ => {}
-        }
     }
 }
 
@@ -699,7 +685,7 @@ mod tests {
         } else {
             panic!("expected PollVotePopup");
         }
-        app.on_poll_vote_key(KeyCode::Down, KeyModifiers::NONE);
+        app.move_in_list(crate::lists::Move::Down);
         app.on_poll_vote_key(KeyCode::Char(' '), KeyModifiers::NONE);
         app.on_poll_vote_key(KeyCode::Enter, KeyModifiers::NONE);
         match rx.try_recv().expect("VotePoll multi command") {
@@ -709,9 +695,12 @@ mod tests {
             other => panic!("unexpected command: {other:?}"),
         }
 
-        // Ending our own poll sends EndPoll and marks the poll ended locally.
+        // Ending our own poll sends EndPoll; the poll is shown as ended once the worker says
+        // that it is.
         app.end_poll(0);
-        assert!(app.rooms[0].messages[0].poll.as_ref().unwrap().ended);
+        assert!(!app.rooms[0].messages[0].poll.as_ref().unwrap().ended);
+        let toast = app.toast.as_ref().map(|(text, _)| text.as_str());
+        assert_eq!(toast, Some("Ending the poll…"));
         match rx.try_recv().expect("EndPoll command") {
             MatrixCmd::EndPoll { poll_event_id, .. } => {
                 assert_eq!(poll_event_id, "$poll1");

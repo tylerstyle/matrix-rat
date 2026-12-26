@@ -160,6 +160,12 @@ pub(crate) fn show_overlay(text: &str, link: Option<(&str, &str)>) {
             Some((label, href)) => {
                 anchor.set_text_content(Some(label));
                 let _ = anchor.set_attribute("href", href);
+                // Read by the loader's listener, which leaves the mark (`takeBackAsked`).
+                let _ = if page::reload_takes_back(text) {
+                    anchor.set_attribute("data-take-back", "")
+                } else {
+                    anchor.remove_attribute("data-take-back")
+                };
                 let _ = anchor.remove_attribute("hidden");
             }
             None => {
@@ -206,6 +212,12 @@ pub(crate) fn note_by_itself(may: bool) {
 /// Loads the page again now, after [`load_again_within`].
 pub(crate) fn load_again_now() {
     let _ = call_crash_overlay("loadAgainNow", None);
+}
+
+/// Whether the user tapped Reload on the page before this one, in this tab, after another tab
+/// had taken the session from it: the answer "Use here", given a few seconds ago. `true` once.
+pub(crate) fn take_back_asked() -> bool {
+    call_crash_overlay("takeBackAsked", None).is_some_and(|asked| asked.as_bool() == Some(true))
 }
 
 /// The page does not load again by itself after all.

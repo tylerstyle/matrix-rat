@@ -3,6 +3,7 @@
 use std::fmt;
 
 use crate::lineedit::LineEdit;
+use crate::lists::Move;
 use crate::manage::{BanPrompt, Confirm, RoleChooser, enter_or_tap};
 use crate::matrix::{
     Change, OwnProfile, OwnProfileAction, RoomMember, UserProfile, UserSharedRoom,
@@ -17,6 +18,8 @@ pub const PROFILE_NAME_MAX: usize = 255;
 /// Context about the app session that controls which User Info rows are shown and enabled.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct UserInfoCtx {
+    /// There is an account to act with: not the demo. (Whether its connection is up just now
+    /// is looked at when something is sent.)
     pub connected: bool,
     pub can_mention: bool,
     pub is_self: bool,
@@ -110,6 +113,8 @@ pub struct UserInfoPopup {
     pub scroll: usize,
     pub page: usize,
     pub reveal: bool,
+    /// The line the highlighted row was on then. `None` before the first draw.
+    pub line: Option<usize>,
     /// How it was drawn last: a row that asks stays where it was.
     pub drawn: Option<Drawn>,
     pub confirm: Option<Confirm>,
@@ -161,6 +166,7 @@ impl UserInfoPopup {
             scroll: 0,
             page: 10,
             reveal: true,
+            line: None,
             drawn: None,
             confirm: None,
             ban_prompt: None,
@@ -355,14 +361,8 @@ impl UserInfoPopup {
             return;
         }
         self.clear_subprompts();
-        let next = self
-            .selected
-            .saturating_add_signed(delta)
-            .min(count.saturating_sub(1));
-        if next != self.selected {
-            self.selected = next;
-            self.reveal = true;
-        }
+        self.selected = self.selected.saturating_add_signed(delta).min(count - 1);
+        self.reveal = true;
     }
 
     pub fn select(&mut self, index: usize, ctx: &UserInfoCtx) {
@@ -379,9 +379,15 @@ impl UserInfoPopup {
         self.reveal = true;
     }
 
-    pub fn step_page(&mut self, delta: isize, ctx: &UserInfoCtx) {
-        let by = (self.page.max(1) as isize - 1).max(1) * delta.signum();
-        self.step(by, ctx);
+    /// A key moves through the rows.
+    pub fn go(&mut self, to: Move, ctx: &UserInfoCtx) {
+        // The row at the edge of one page is on the next one, too.
+        self.step(to.rows(self.page.saturating_sub(1)), ctx);
+        if to == Move::First {
+            // All the way: what stands above the first row, too.
+            self.scroll = 0;
+            self.reveal = false;
+        }
     }
 
     pub fn open_ban_prompt(&mut self) {

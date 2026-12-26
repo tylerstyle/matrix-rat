@@ -13,8 +13,8 @@ use jiff::{SignedDuration, Timestamp, ZonedDateTime, civil};
 use serde::{Deserialize, Serialize};
 
 use crate::lineedit::LineEdit;
+use crate::lists::Place;
 use crate::rowguard::RowGuard;
-use crate::scroll::keep_in_sight;
 use crate::storage::{Aside, Key, Storage};
 use crate::time::Zone;
 
@@ -918,13 +918,9 @@ pub enum Stage {
 /// found about them is kept here while the popup is open, and goes with it.
 #[derive(Clone)]
 pub struct SavedPopup {
-    /// The highlighted message, unless none is: `guard` knows.
-    pub selected: usize,
+    /// Whether its highlighted row counts, `guard` says.
+    pub place: Place,
     pub guard: RowGuard,
-    pub scroll: usize,
-    /// Entries shown as of the last draw; PageUp/PageDown move by it.
-    pub page: usize,
-    pub reveal: bool,
     pub stage: Stage,
     /// Opened for the reminder form alone (from a message): closing the form closes
     /// the popup instead of showing the list.
@@ -941,7 +937,7 @@ pub struct SavedPopup {
 impl std::fmt::Debug for SavedPopup {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SavedPopup")
-            .field("selected", &self.selected)
+            .field("selected", &self.place.selected)
             .field("form", &matches!(self.stage, Stage::Remind(_)))
             .field("details", &self.details.len())
             .field("asked", &self.asked.len())
@@ -952,11 +948,8 @@ impl std::fmt::Debug for SavedPopup {
 impl SavedPopup {
     pub fn list() -> Self {
         Self {
-            selected: 0,
+            place: Place::default(),
             guard: RowGuard::default(),
-            scroll: 0,
-            page: 0,
-            reveal: true,
             stage: Stage::List,
             form_only: false,
             details: Vec::new(),
@@ -992,49 +985,18 @@ impl SavedPopup {
         }
     }
 
-    pub fn step(&mut self, delta: isize, len: usize) {
-        self.selected = self.guard.step(self.selected, delta, len);
-        self.reveal = true;
-    }
-
-    /// A page of `delta` messages up or down.
-    pub fn step_page(&mut self, delta: isize, len: usize) {
-        self.guard.paging();
-        self.step(delta, len);
-    }
-
     pub fn select(&mut self, index: usize, len: usize) {
         if index < len {
-            self.selected = index;
+            self.place.select(index);
             self.guard.chosen(index);
-            self.reveal = true;
         }
     }
 
     /// The list was `before` and is `now`, by room and message: the highlight stays with its
     /// message, or goes with it.
     pub fn follow(&mut self, before: &[(String, String)], now: &[(String, String)]) {
-        self.selected = self.guard.changed(before, now, self.selected);
-        self.reveal = true;
-    }
-
-    pub fn scroll_by(&mut self, entries: isize) {
-        self.scroll = (self.scroll as isize + entries).max(0) as usize;
-        self.reveal = false;
-    }
-
-    /// Keeps the selection and the scroll position inside a list of `len` entries, of
-    /// which `visible` fit.
-    pub fn clamp(&mut self, len: usize, visible: usize) {
-        self.selected = self.selected.min(len.saturating_sub(1));
-        keep_in_sight(
-            &mut self.scroll,
-            &mut self.page,
-            &mut self.reveal,
-            self.selected,
-            visible,
-            len,
-        );
+        let selected = self.guard.changed(before, now, self.place.selected);
+        self.place.select(selected);
     }
 }
 
@@ -2002,26 +1964,6 @@ pub mod tests {
         let shown = format!("{saved:?} {popup:?} {details:?} {state:?}");
         assert!(!shown.to_lowercase().contains("secret"), "{shown}");
         assert!(!shown.contains("example.org"), "{shown}");
-    }
-
-    #[test]
-    fn the_popup_keeps_its_selection_in_the_list_and_in_view() {
-        let mut popup = SavedPopup::list();
-        popup.step(1, 0);
-        assert_eq!(popup.selected, 0);
-        popup.step(7, 10);
-        popup.clamp(10, 3);
-        assert_eq!((popup.selected, popup.scroll), (7, 5));
-        popup.step(99, 10);
-        popup.clamp(10, 3);
-        assert_eq!((popup.selected, popup.scroll), (9, 7));
-        popup.scroll_by(-99);
-        popup.clamp(10, 3);
-        // Scrolled by hand: the selection is not followed.
-        assert_eq!((popup.selected, popup.scroll), (9, 0));
-        // The list got shorter.
-        popup.clamp(2, 3);
-        assert_eq!((popup.selected, popup.scroll), (1, 0));
     }
 
     #[test]

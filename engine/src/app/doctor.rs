@@ -177,29 +177,8 @@ impl App {
         let Some(Modal::Doctor(popup)) = &mut self.modal else {
             return;
         };
-        let page = popup.page.saturating_sub(1).max(1) as isize;
-        #[expect(
-            clippy::wildcard_enum_match_arm,
-            reason = "input events stand in for the terminal's (crate::input)"
-        )]
-        match code {
-            KeyCode::Up => popup.scroll_by(-1),
-            KeyCode::Char('k') if plain => popup.scroll_by(-1),
-            KeyCode::Down => popup.scroll_by(1),
-            KeyCode::Char('j') if plain => popup.scroll_by(1),
-            KeyCode::PageUp => popup.scroll_by(-page),
-            KeyCode::PageDown | KeyCode::Char(' ') => popup.scroll_by(page),
-            KeyCode::Home => popup.scroll = 0,
-            // Brought back to the last page when drawn.
-            KeyCode::End => popup.scroll = usize::MAX,
-            KeyCode::Char('c') if plain => self.copy_doctor(),
-            _ => {}
-        }
-    }
-
-    pub(super) fn scroll_doctor(&mut self, lines: isize) {
-        if let Some(Modal::Doctor(popup)) = &mut self.modal {
-            popup.scroll_by(lines);
+        if !popup.lines.key(code, mods) && plain && code == KeyCode::Char('c') {
+            self.copy_doctor();
         }
     }
 
@@ -305,22 +284,22 @@ mod tests {
         assert!(!text.contains("TERM_PROGRAM"), "{text}");
         assert!(text.contains("Esc close"), "{text}");
         assert!(text.contains("Copy as text"), "{text}");
-        let last = popup(&app).scroll;
+        let last = popup(&app).lines.scroll;
         assert!(last > 0);
         // Not past the end; a page up, a line up, the wheel to the top.
         app.on_event(key(KeyCode::Down));
         screen(&mut app, &mut terminal);
-        assert_eq!(popup(&app).scroll, last);
+        assert_eq!(popup(&app).lines.scroll, last);
         app.on_event(key(KeyCode::PageUp));
-        assert!(popup(&app).scroll < last);
+        assert!(popup(&app).lines.scroll < last);
         app.on_event(key(KeyCode::Up));
         let (column, row) = find(&terminal, "Copy as text");
         for _ in 0..20 {
             app.on_event(mouse(MouseEventKind::ScrollUp, column, row));
         }
-        assert_eq!(popup(&app).scroll, 0);
+        assert_eq!(popup(&app).lines.scroll, 0);
         app.on_event(mouse(MouseEventKind::ScrollDown, column, row));
-        assert_eq!(popup(&app).scroll, 2);
+        assert_eq!(popup(&app).lines.scroll, 2);
         // Esc closes it.
         app.on_event(key(KeyCode::Esc));
         assert!(app.modal.is_none());
@@ -737,7 +716,7 @@ mod tests {
         let mut out = Vec::new();
         for scroll in 0..80 {
             if let Some(Modal::Doctor(popup)) = &mut app.modal {
-                popup.scroll = scroll;
+                popup.lines.scroll = scroll;
             }
             out.push(screen(app, terminal));
         }

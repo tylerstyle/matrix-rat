@@ -1321,10 +1321,7 @@ pub struct Popup {
     /// is dropped.
     pub generation: u64,
     pub report: Report,
-    /// Rows scrolled down; the drawing keeps it within what there is.
-    pub scroll: usize,
-    /// Rows shown, as of the last draw (for PgUp and PgDn).
-    pub page: usize,
+    pub lines: crate::scroll::Text,
 }
 
 /// Hand-written, like every popup's: the report quotes the environment's `TERM`.
@@ -1334,7 +1331,7 @@ impl std::fmt::Debug for Popup {
             .field("sections", &self.report.sections.len())
             .field("missing", &self.report.missing())
             .field("generation", &self.generation)
-            .field("scroll", &self.scroll)
+            .field("scroll", &self.lines.scroll)
             .finish()
     }
 }
@@ -1349,8 +1346,7 @@ impl Popup {
             report: Report::new(&facts),
             facts,
             generation,
-            scroll: 0,
-            page: 0,
+            lines: crate::scroll::Text::default(),
         }
     }
 
@@ -1360,10 +1356,6 @@ impl Popup {
             change(caches);
             self.report = Report::new(&self.facts);
         }
-    }
-
-    pub fn scroll_by(&mut self, lines: isize) {
-        self.scroll = self.scroll.saturating_add_signed(lines);
     }
 }
 
@@ -1976,10 +1968,10 @@ mod tests {
         let mut facts = kitty_desktop();
         facts.term = "private-terminal-name".to_owned();
         let mut popup = Popup::new(&facts);
-        popup.scroll_by(-3);
-        assert_eq!(popup.scroll, 0);
-        popup.scroll_by(5);
-        assert_eq!(popup.scroll, 5);
+        popup.lines.wheel(-3);
+        assert_eq!(popup.lines.scroll, 0);
+        popup.lines.wheel(5);
+        assert_eq!(popup.lines.scroll, 5);
         let debug = format!("{popup:?}");
         assert!(!debug.contains("private"), "{debug}");
     }

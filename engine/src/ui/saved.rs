@@ -52,7 +52,7 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect, state: &mut SavedPopu
         return;
     }
     if len == 0 {
-        state.page = 0;
+        state.place.page = 0;
         let key = app
             .keymap
             .label_for(crate::action::Action::SaveForLater)
@@ -70,12 +70,12 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect, state: &mut SavedPopu
         return;
     }
     let visible = (inner.height as usize / ENTRY_ROWS).max(1);
-    state.clamp(len, visible);
-    let end = (state.scroll + visible).min(len);
+    state.place.show(visible, ENTRY_ROWS, len);
+    let end = (state.place.scroll + visible).min(len);
     // Only what is on screen is copied out of the app.
-    let shown: Vec<SavedItem> = app.bookmarks.store.items()[state.scroll..end].to_vec();
+    let shown: Vec<SavedItem> = app.bookmarks.store.items()[state.place.scroll..end].to_vec();
     for (offset, item) in shown.iter().enumerate() {
-        let index = state.scroll + offset;
+        let index = state.place.scroll + offset;
         let y = inner.y + (offset * ENTRY_ROWS) as u16;
         let at = Rect::new(
             inner.x,
@@ -98,7 +98,7 @@ fn draw_entry(
 ) {
     let clock = app.bookmarks.clock.clone();
     let (now, now_local) = (clock.now_secs(), clock.now_local());
-    let selected = state.guard.highlighted(state.selected) == Some(index);
+    let selected = state.guard.highlighted(state.place.selected) == Some(index);
     let base = if selected {
         theme.style(Role::Pill)
     } else {

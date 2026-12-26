@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::lineedit::LineEdit;
+use crate::lists::Place;
 use crate::matrix::{
     BackupStatus, BackupUpload, DeviceTrust, GrantSupport, RecoveryStatus, Security, ServerBackup,
     Session, SessionList, SessionTrust,
@@ -74,6 +75,9 @@ pub struct DevicesState {
     /// Messages "try again" was asked for and has not been answered: by event id,
     /// why each could not be decrypted.
     pub retried: std::collections::HashMap<String, UtdWhy>,
+    /// The recovery key was entered, and the worker has not said yet how it went: also while
+    /// its window is closed.
+    pub key_at_work: bool,
     /// Setting up recovery, or making a new key, is under way: its request.
     pub recovery_request: Option<u64>,
     /// Whether that is a new key.
@@ -132,6 +136,7 @@ impl std::fmt::Debug for DevicesState {
             .field("upload", &self.upload)
             .field("watch", &self.watch)
             .field("retried", &self.retried.len())
+            .field("key_at_work", &self.key_at_work)
             .field("recovery_request", &self.recovery_request)
             .field("recovery_hint", &self.recovery_hint)
             .field("key_unconfirmed", &self.key_unconfirmed)
@@ -341,10 +346,8 @@ pub struct SessionsPopup {
     pub stage: SessionStage,
     /// The device id of the selected session; kept across updates of the list.
     pub selected: Option<String>,
-    pub scroll: usize,
-    /// Rows of the list as of the last draw.
-    pub page: usize,
-    pub reveal: bool,
+    /// Its row is the one highlighted, wherever that is by now: see [`Self::selected_index`].
+    pub place: Place,
     pub show_addresses: bool,
 }
 
@@ -375,20 +378,16 @@ impl SessionsPopup {
         sessions.get(self.selected_index(sessions))
     }
 
+    /// The highlight has moved, to where [`Self::place`] says.
+    pub fn moved(&mut self, sessions: &[Session]) {
+        self.select(sessions, self.place.selected);
+    }
+
     pub fn select(&mut self, sessions: &[Session], index: usize) {
         if let Some(session) = sessions.get(index) {
             self.selected = Some(session.device_id.clone());
-            self.reveal = true;
+            self.place.select(index);
         }
-    }
-
-    pub fn step(&mut self, sessions: &[Session], delta: isize) {
-        if sessions.is_empty() {
-            return;
-        }
-        let at = self.selected_index(sessions) as isize;
-        let to = (at + delta).clamp(0, sessions.len() as isize - 1);
-        self.select(sessions, to as usize);
     }
 }
 
@@ -1198,9 +1197,7 @@ mod tests {
         ];
         let mut popup = SessionsPopup::default();
         assert_eq!(popup.selected_index(&sessions), 0);
-        popup.step(&sessions, 5);
-        assert_eq!(popup.selected.as_deref(), Some("C"));
-        popup.step(&sessions, -1);
+        popup.select(&sessions, 1);
         assert_eq!(popup.selected.as_deref(), Some("B"));
         // The list changes under it: still B.
         sessions.remove(0);
@@ -1209,7 +1206,8 @@ mod tests {
         // B is gone: the first one.
         sessions.remove(0);
         assert_eq!(popup.selected_session(&sessions).unwrap().device_id, "C");
-        popup.step(&[], 1);
+        popup.select(&[], 1);
+        assert!(popup.selected_session(&[]).is_none());
     }
 
     #[test]

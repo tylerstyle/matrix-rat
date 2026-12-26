@@ -401,9 +401,12 @@ class Page {
     return r.result.value;
   }
   // Goes to an address and waits until the new document is there.
-  async navigate(url) {
+  navigate(url) {
+    return this.newDocument(() => this.cmd("Page.navigate", { url }));
+  }
+  async newDocument(go) {
     await this.eval("window.__old = 1").catch(() => {});
-    await this.cmd("Page.navigate", { url });
+    await go();
     for (let i = 0; i < 200; i++) {
       await sleep(100);
       const old = await this.eval("document.readyState === 'complete' ? window.__old : 1").catch(() => 1);
@@ -1012,6 +1015,12 @@ class Page {
     const at = await this.eval(`(() => { const r = document.getElementById('overlay-button').getBoundingClientRect();
       return [r.left + r.width / 2, r.top + r.height / 2]; })()`);
     await this.click(at[0], at[1]);
+  }
+  // The user's tap on the stopped page's Reload, and the start it leads to.
+  async tapReload() {
+    const at = await this.eval(`(() => { const r = document.getElementById('overlay-link').getBoundingClientRect();
+      return [r.left + r.width / 2, r.top + r.height / 2]; })()`);
+    await this.newDocument(() => this.click(at[0], at[1]));
   }
   async clickOverlaySecondary() {
     const at = await this.eval(`(() => { const r = document.getElementById('overlay-secondary').getBoundingClientRect();
@@ -10359,9 +10368,47 @@ if (sessionUrl && part("session")) {
   await sleep(2000);
   await page.screenshot("10-stopped.png");
   await second.screenshot("10-taken-over.png");
+  // Reload on the stopped page is the answer "Use here" already: one tap, and the session runs
+  // there. The page it was taken from stops and stays so.
+  await page.tapReload();
+  const backWithOneTap = (await page.waitFor(synced, "the session back with one tap", 60000)) && (await afterStart(page, "alice"));
+  const secondStopped = await second.waitOverlay((o) => o.shown && o.text.includes("this page stopped"), "the second page's stop");
+  await sleep(3000);
+  const markLeft = await page.eval("sessionStorage.getItem('mr.take_back')");
+  ok("one tap on the stopped page's Reload takes the session back; the other page stops, and neither takes it again by itself",
+    backWithOneTap && !!secondStopped?.shown && secondStopped.linkText === "Reload" && markLeft === null &&
+      !(await page.overlay()).shown && (await second.overlay()).text === secondStopped.text,
+    `back=${backWithOneTap}, second=${secondStopped?.text ?? "no overlay"}, mark=${markLeft === null ? "used up" : "left"}`);
+  // A copy of the tab has a copy of its storage, and asks: the tap was for that one start.
+  await page.eval("sessionStorage.setItem('smoke.copied', '1'); true");
+  const copyThere = waitEvent("Target.targetCreated", (e) => e.params?.targetInfo?.openerId === page.targetId, 10000).catch(() => null);
+  await page.cmd("Runtime.evaluate", { expression: "window.open(location.href); true", userGesture: true });
+  const copyTarget = (await copyThere)?.targetInfo.targetId;
+  let copyAsks = null;
+  let copyHas = null;
+  if (copyTarget) {
+    const { sessionId } = await send("Target.attachToTarget", { targetId: copyTarget, flatten: true });
+    const copy = new Page("copy", sessionId, page.browserContextId);
+    copy.targetId = copyTarget;
+    copyAsks = await copy.waitOverlay((o) => o.shown && o.button !== null, "Use here in the copy of the tab");
+    copyHas = await copy.eval("sessionStorage.getItem('smoke.copied')");
+    await copy.close();
+  }
+  await page.eval("sessionStorage.removeItem('smoke.copied'); true");
+  ok("a copy of the tab that took the session back asks, as any other tab",
+    copyHas === "1" && copyAsks?.button === "Use here" && !(await page.overlay()).shown,
+    `copied=${copyHas === "1"}, says=${copyAsks?.text ?? "no overlay"}`);
+  // Loaded again by the browser or by its own key, the stopped page asks, too.
+  await second.newDocument(() => second.cmd("Page.reload"));
+  const reloadAsks = await second.waitOverlay((o) => o.shown && o.button !== null, "Use here after a reload by hand");
+  ok("a stopped page that is loaded again without the tap on its Reload asks",
+    reloadAsks?.button === "Use here" && !(await page.overlay()).shown, reloadAsks?.text ?? "no overlay");
+  await second.clickOverlayButton();
+  await second.waitFor(synced, "the session in the second page again", 60000);
+  await page.waitOverlay((o) => o.shown && o.linkText === "Reload", "the first page's second stop");
   // The second page goes; Reload on the first: the session is its own again.
   await second.close();
-  await page.navigate(sessionUrl);
+  await page.tapReload();
   ok("Reload on the first page, the second gone: the session runs there again",
     (await page.waitFor(synced, "the session back in the first page", 60000)) && (await afterStart(page, "alice")));
   // The draft written before the stop was stored and came back: it goes, so that what
@@ -21862,6 +21909,16 @@ if (part("crash-note")) {
         wasmBlocked.length > 0 && overlayShown && noWasmState.splashHidden &&
         !noWasmState.barHidden && noWasmState.barUnobstructed,
         JSON.stringify({ wasmBlocked: wasmBlocked.length, overlayShown, ...noWasmState }));
+      // Its Reload is a plain link that needs no module, and leaves no mark: nobody took a
+      // session from this page.
+      await noWasmPage.eval(`window.addEventListener('pagehide', () => {
+        localStorage.setItem('smoke.mark', sessionStorage.getItem('mr.take_back') ?? 'none'); }); true`);
+      await noWasmPage.cmd("Fetch.disable");
+      if (overlayShown) await noWasmPage.tapReload();
+      const startsAgain = await noWasmPage.waitText("Log in to Matrix", 30000);
+      const crashMark = await noWasmPage.eval("localStorage.getItem('smoke.mark')");
+      ok("crash-note: Reload on a page whose module did not load starts the app again, as a start like any other",
+        startsAgain && crashMark === "none", `starts=${startsAgain}, mark=${crashMark}`);
     } finally {
       const idx = eventListeners.indexOf(fetchEntry);
       if (idx >= 0) eventListeners.splice(idx, 1);
@@ -23748,6 +23805,22 @@ if (part("browser-crash-safety")) {
         !!tabAStopped?.shown && tabBReady &&
         keysAfterExit.owner === null && keysAfterExit.bus === null && keysAfterExit.gate === "shut",
         `fallbackLogs=${fallbackLogsAfter - fallbackLogsBefore}, barNote=${tabAState.barNote}, owner=${tabAState.owner}, keysAfterExit=${JSON.stringify(keysAfterExit)}`);
+
+      // Tab A stopped as Tab B took over. One tap on its Reload takes the session back here,
+      // too; loaded again without that tap, a tab asks.
+      await noLockB.navigate(sessionUrl);
+      const tabBRunsAgain = await noLockB.waitText("Log in to Matrix", 30000);
+      await noLockA.tapReload();
+      const tabABack = await noLockA.waitText("Log in to Matrix", 30000);
+      const tabBStopped = await noLockB.waitOverlay((o) => o.shown && o.text.includes("this page stopped"),
+        "Tab B stopped by the tap on Tab A's Reload", 15000);
+      await noLockB.newDocument(() => noLockB.cmd("Page.reload"));
+      const tabBAsks = await noLockB.waitOverlay((o) => o.shown && o.button !== null, "Use here after a reload by hand", 15000);
+      const tabAStays = !(await noLockA.overlay()).shown;
+      await noLockA.navigate("about:blank");
+      ok("browser-crash-safety: without Web Locks, one tap on the stopped tab's Reload takes the session back, and a reload by hand asks",
+        tabBRunsAgain && tabABack && !!tabBStopped?.shown && tabBAsks?.button === "Use here" && tabAStays,
+        `B ran=${tabBRunsAgain}, A back=${tabABack}, B stopped=${!!tabBStopped?.shown}, B asks=${tabBAsks?.button ?? "nothing"}, A stays=${tabAStays}`);
 
       // Fallback heartbeat ownership check: if another tab's entry appears in mr.tab_owner
       // (even a STALE one from a successor tab that was itself suspended), the next heartbeat

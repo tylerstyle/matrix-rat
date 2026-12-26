@@ -4,10 +4,10 @@ use std::fmt;
 use std::time::Duration;
 
 use super::{App, TimelineState};
-use crate::action::{Action, Pane};
-use crate::input::{KeyCode, KeyEvent, KeyModifiers};
-use crate::keymap::Context;
+use crate::action::Pane;
+use crate::input::{KeyCode, KeyModifiers};
 use crate::lineedit::{EditKeys, LineEdit};
+use crate::lists::Place;
 use crate::matrix::search::{query_terms, window_snippet};
 use crate::matrix::{DetachedTimeline, MatrixCmd, SearchHit};
 use crate::modal::Modal;
@@ -27,12 +27,8 @@ pub struct GlobalSearch {
     pub pending_at: Option<Instant>,
     pub searching: bool,
     pub hits: Vec<SearchHit>,
-    pub selected: usize,
-    pub scroll: usize,
-    /// Hit rows that fit cleanly on the last draw, used for PgUp/PgDn and wheel clamping.
-    pub rows: usize,
-    /// Keeps keyboard selection in view on the next draw.
-    pub reveal: bool,
+    /// In `hits`.
+    pub place: Place,
     /// Query corresponding to `hits` / `searching`, kept for snippet alignment and empty states.
     pub active_query: String,
     pub note: Option<String>,
@@ -46,7 +42,7 @@ impl fmt::Debug for GlobalSearch {
             .field("pending", &self.pending_at.is_some())
             .field("searching", &self.searching)
             .field("hits", &self.hits.len())
-            .field("selected", &self.selected)
+            .field("selected", &self.place.selected)
             .finish()
     }
 }
@@ -59,33 +55,10 @@ impl GlobalSearch {
             pending_at: None,
             searching: false,
             hits: Vec::new(),
-            selected: 0,
-            scroll: 0,
-            rows: 8,
-            reveal: false,
+            place: Place::default(),
             active_query: String::new(),
             note: None,
         }
-    }
-
-    /// Moves the selection by `delta`, clamping to `hits`.
-    pub fn step(&mut self, delta: isize) {
-        if self.hits.is_empty() {
-            return;
-        }
-        let max = self.hits.len() - 1;
-        let next = (self.selected as isize + delta).clamp(0, max as isize) as usize;
-        if next != self.selected {
-            self.selected = next;
-            self.reveal = true;
-        }
-    }
-
-    /// Scrolls the hit list without moving the selection (mouse wheel).
-    pub fn scroll_by(&mut self, delta: isize) {
-        let max = self.hits.len().saturating_sub(self.rows.max(1));
-        self.scroll = (self.scroll as isize + delta).clamp(0, max as isize) as usize;
-        self.reveal = false;
     }
 
     pub fn hit_at(&self, index: usize) -> Option<&SearchHit> {
@@ -152,33 +125,16 @@ impl App {
     }
 
     pub(super) fn on_global_search_key(&mut self, code: KeyCode, mods: KeyModifiers) {
-        let key = KeyEvent::new(code, mods);
-        // Keep App::binds in step with any Ctrl/Alt/F-key chord handled here.
-        let toggle_key = (mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-            || matches!(code, KeyCode::F(_)))
-            && self.keymap.lookup(Context::Global, key) == Some(Action::SearchEverywhere);
-        if toggle_key {
-            self.close_global_search();
-            return;
-        }
-
         let Some(Modal::GlobalSearch(state)) = &mut self.modal else {
             return;
         };
-        let page = state.rows.max(1) as isize;
         match (code, mods) {
-            (KeyCode::Up, _) => state.step(-1),
-            (KeyCode::Down, _) => state.step(1),
-            (KeyCode::Char('p'), m) if m == KeyModifiers::ALT => state.step(-1),
-            (KeyCode::Char('n'), m) if m == KeyModifiers::CONTROL => state.step(1),
-            (KeyCode::PageUp, _) => state.step(-page),
-            (KeyCode::PageDown, _) => state.step(page),
             (KeyCode::Enter, _) => {
                 if state.pending_at.is_some() && state.hits.is_empty() {
                     self.dispatch_global_search();
                     return;
                 }
-                let selected = state.selected;
+                let selected = state.place.selected;
                 self.activate_global_search(selected);
             }
             _ => {
@@ -209,9 +165,7 @@ impl App {
             let trimmed_empty = state.query.trim().is_empty();
             state.generation = next_gen;
             state.hits.clear();
-            state.selected = 0;
-            state.scroll = 0;
-            state.reveal = false;
+            state.place.restart();
             state.note = None;
             state.searching = false;
             if trimmed_empty {
@@ -236,9 +190,7 @@ impl App {
             };
             state.pending_at = None;
             state.hits.clear();
-            state.selected = 0;
-            state.scroll = 0;
-            state.reveal = false;
+            state.place.restart();
             state.note = None;
             state.generation = generation;
             let trimmed = state.query.trim().to_owned();
@@ -351,8 +303,7 @@ impl App {
         let was_empty = state.hits.is_empty();
         state.hits.extend(hits);
         if was_empty && !state.hits.is_empty() {
-            state.selected = 0;
-            state.reveal = true;
+            state.place.select(0);
         }
         if done {
             state.searching = false;
@@ -642,6 +593,7 @@ pub(super) fn find_target_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::action::Action;
     use crate::config::Config;
     use crate::input::{InputEvent, KeyEvent};
     use crate::matrix::MatrixHandle;
@@ -1016,7 +968,7 @@ mod tests {
         }
         demo.on_search_results(gen_id, lots, true, None);
         if let Some(Modal::GlobalSearch(s)) = &mut demo.modal {
-            s.rows = 5;
+            s.place.page = 5;
         }
         demo.on_event(InputEvent::Mouse(MouseEvent {
             kind: MouseEventKind::ScrollDown,
@@ -1025,7 +977,7 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         }));
         let scrolled = match &demo.modal {
-            Some(Modal::GlobalSearch(s)) => s.scroll,
+            Some(Modal::GlobalSearch(s)) => s.place.scroll,
             _ => 0,
         };
         assert_eq!(scrolled, 2);
@@ -1519,7 +1471,7 @@ mod tests {
                     && h.thread_root.as_deref() == Some(&format!("demo:{thread_idx}"))
             })
             .expect("demo global search should find the thread reply");
-        s.selected = target_hit_idx;
+        s.place.selected = target_hit_idx;
         demo.on_event(key_event(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(demo.active, thread_room);
         assert!(demo.thread_open());

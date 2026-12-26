@@ -6,8 +6,7 @@
 
 use super::App;
 use crate::action::{Action, Pane};
-use crate::input::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use crate::keymap::Context;
+use crate::input::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use crate::manage::{Click, InfoRow};
 use crate::matrix::MatrixCmd;
 use crate::menu::{self, Anchor, Menu, MessageFacts, MessageRef, Run, Target};
@@ -189,10 +188,12 @@ impl App {
                 .image
                 .as_ref()
                 .is_some_and(|image| self.images.plays_on_click(image)),
-            wants_recovery_key: message
-                .utd
-                .zip(self.verify.security.as_ref())
-                .is_some_and(|(why, security)| why.here(security).wants_recovery_key()),
+            // (Not a second one while a key is at work.)
+            wants_recovery_key: !self.devices.key_at_work
+                && message
+                    .utd
+                    .zip(self.verify.security.as_ref())
+                    .is_some_and(|(why, security)| why.recovery_key_helps(security)),
             browser: self.platform.is_browser(),
         };
         let items = menu::message_items(message, facts, &self.keymap);
@@ -581,19 +582,8 @@ impl App {
         }
     }
 
-    pub(super) fn on_menu_key(&mut self, key: KeyEvent, code: KeyCode, mods: KeyModifiers) {
+    pub(super) fn on_menu_key(&mut self, code: KeyCode, mods: KeyModifiers) {
         let plain = !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-        // The key that opened it (whatever it is bound to) closes it again.
-        let context = match self.focus {
-            Pane::Sidebar => Context::Sidebar,
-            Pane::Timeline => Context::Timeline,
-            Pane::Composer => Context::Composer,
-        };
-        // Keep App::binds in step with any Ctrl/Alt/F-key chord handled here.
-        if self.keymap.lookup(context, key) == Some(Action::ContextMenu) {
-            self.modal = None;
-            return;
-        }
         let quick_slot = if let KeyCode::Char(d @ '1'..='7') = code
             && plain
         {
@@ -639,10 +629,6 @@ impl App {
         )]
         match code {
             KeyCode::Left => self.modal = None,
-            KeyCode::Up | KeyCode::BackTab => menu.step(-1),
-            KeyCode::Down | KeyCode::Tab => menu.step(1),
-            KeyCode::Home | KeyCode::PageUp => menu.select(0),
-            KeyCode::End | KeyCode::PageDown => menu.select(menu.items.len() - 1),
             KeyCode::Enter | KeyCode::Char(' ') => {
                 let selected = menu.selected;
                 self.run_menu_at(selected);
@@ -912,7 +898,8 @@ mod tests {
     use tokio::sync::mpsc::UnboundedReceiver;
 
     use super::*;
-    use crate::input::InputEvent;
+    use crate::input::{InputEvent, KeyEvent};
+    use crate::keymap::Context;
     use crate::matrix::{MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
     use crate::model::{Message, ReadBy, Reader, SendState};
 
