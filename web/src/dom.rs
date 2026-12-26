@@ -283,8 +283,8 @@ fn call_crash_overlay(method: &str, arg: Option<&JsValue>) -> Option<JsValue> {
     }
 }
 
-/// Calls the gate before this page's writes to its databases (`DB_GATE_JS` in
-/// `tools/post_build.py`, where its rules are).
+/// Calls the gate before this page's writes to its databases (`web/db_gate.js`, where its
+/// rules are).
 fn call_db_gate(method: &str) -> Option<JsValue> {
     let window = window()?;
     let gate = Reflect::get(&window, &JsValue::from_str("__mrDbGate")).ok()?;

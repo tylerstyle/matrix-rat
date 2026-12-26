@@ -146,6 +146,8 @@ def make_fake_repo(
     (root / "web" / "sw.js").write_text(SW_TEMPLATE, encoding="utf-8")
     shutil.copy2(REPO_ROOT / "web" / "early.js", root / "web" / "early.js")
     shutil.copy2(REPO_ROOT / "web" / "encode_worker.js", root / "web" / "encode_worker.js")
+    shutil.copy2(REPO_ROOT / "web" / "db_gate.js", root / "web" / "db_gate.js")
+    shutil.copy2(REPO_ROOT / "web" / "crash_overlay.js", root / "web" / "crash_overlay.js")
     (root / "fake-syntaxes.packdump").write_bytes(FAKE_SYNTAXES)
 
 
@@ -1957,6 +1959,71 @@ class PrecompressTests(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, msg=res.stderr)
 
+    def test_db_gate_and_crash_overlay_templates_are_valid_js_and_fail_closed(self) -> None:
+        """web/db_gate.js and web/crash_overlay.js parse cleanly before substitution, and
+        missing/empty files or missing/duplicated placeholders fail closed without host paths."""
+        node = shutil.which("node")
+        self.assertIsNotNone(node, "node must be on PATH to syntax-check web/*.js")
+        for name in (post_build.DB_GATE, post_build.CRASH_OVERLAY):
+            path = REPO_ROOT / "web" / name
+            res = subprocess.run(
+                [node, "--check", str(path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, msg=f"{name}: {res.stderr}")
+
+        template = (REPO_ROOT / "web" / post_build.CRASH_OVERLAY).read_text(encoding="utf-8")
+        filled = post_build.fill_crash_overlay(template)
+        for marker, _ in post_build.CRASH_OVERLAY_PLACEHOLDERS:
+            self.assertIn(marker, template)
+            self.assertNotIn(marker, filled)
+
+        first_marker = post_build.CRASH_OVERLAY_PLACEHOLDERS[0][0]
+        with self.assertRaises(post_build.PostBuildError):
+            post_build.fill_crash_overlay(template.replace(first_marker, '""'))
+        with self.assertRaises(post_build.PostBuildError):
+            post_build.fill_crash_overlay(template + f"\nconst dup = {first_marker};\n")
+
+        for name in (post_build.DB_GATE, post_build.CRASH_OVERLAY):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                make_fake_repo(root)
+                (root / "web" / name).unlink()
+                stage = root / "stage"
+                stage.mkdir()
+                make_staged_site(stage)
+                with self.assertRaises(post_build.PostBuildError) as ctx:
+                    post_build.run_post_build(stage, root, fake_build_env(root))
+                self.assertNotIn(str(root), str(ctx.exception))
+
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                make_fake_repo(root)
+                (root / "web" / name).write_text("   \n", encoding="utf-8")
+                stage = root / "stage"
+                stage.mkdir()
+                make_staged_site(stage)
+                with self.assertRaises(post_build.PostBuildError) as ctx:
+                    post_build.run_post_build(stage, root, fake_build_env(root))
+                self.assertNotIn(str(root), str(ctx.exception))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            make_fake_repo(root)
+            ov = root / "web" / post_build.CRASH_OVERLAY
+            ov.write_text(
+                ov.read_text(encoding="utf-8").replace(first_marker, '""'),
+                encoding="utf-8",
+            )
+            stage = root / "stage"
+            stage.mkdir()
+            make_staged_site(stage)
+            with self.assertRaises(post_build.PostBuildError) as ctx:
+                post_build.run_post_build(stage, root, fake_build_env(root))
+            self.assertNotIn(str(root), str(ctx.exception))
+
     def test_the_app_and_the_loader_take_the_same_classes_off_the_field_when_they_stop(self) -> None:
         """The loader stands in for the app's own teardown (web/src/dom.rs) once the module is gone."""
         rust = (REPO_ROOT / "web" / "src" / "dom.rs").read_text(encoding="utf-8")
@@ -1966,7 +2033,7 @@ class PrecompressTests(unittest.TestCase):
         self.assertIsNotNone(listed)
         assert listed is not None
         app = [names.get(word, word.strip('"')) for word in re.split(r",\s*", listed[1].strip())]
-        script = post_build.CRASH_OVERLAY_SCAFFOLD_JS
+        script = post_build.load_crash_overlay(REPO_ROOT)
         in_loader = re.search(r"field\.classList\.remove\(([^)]*)\)", script)
         self.assertIsNotNone(in_loader)
         assert in_loader is not None
@@ -1975,7 +2042,7 @@ class PrecompressTests(unittest.TestCase):
         self.assertEqual(sorted(app), sorted(loader))
 
     def test_crash_overlay_scaffold_enforces_allowlist_first_wins_unsaved_hint_and_focus(self) -> None:
-        """Findings #4, #18, #21, A7-8, A7-9, N3/N4: execute CRASH_OVERLAY_SCAFFOLD_JS in Node."""
+        """Findings #4, #18, #21, A7-8, A7-9, N3/N4: execute web/crash_overlay.js (with db_gate.js) in Node."""
         node = shutil.which("node")
         self.assertIsNotNone(node, "node must be on PATH")
 
@@ -3201,7 +3268,7 @@ Promise.all([checkBarReload(), checkRegisterStop(), checkOrder()]).catch((err) =
   process.exit(1);
 });
 """
-        env = dict(os.environ, SCAFFOLD_JS=post_build.CRASH_OVERLAY_SCAFFOLD_JS)
+        env = dict(os.environ, SCAFFOLD_JS=post_build.load_crash_overlay(REPO_ROOT))
         res = subprocess.run(
             [node, "-e", harness],
             capture_output=True,
@@ -3219,7 +3286,7 @@ Promise.all([checkBarReload(), checkRegisterStop(), checkOrder()]).catch((err) =
         self.assertIn(post_build.RELOAD_TO_CONTINUE_MSG, post_build.CRASH_STOPPED_MESSAGES)
 
     def test_the_gate_before_the_stores_refuses_writes_only_while_it_is_shut(self) -> None:
-        """DB_GATE_JS in Node, on stand-ins for the browser's databases: nothing is wrapped
+        """web/db_gate.js in Node, on stand-ins for the browser's databases: nothing is wrapped
         before `arm`, a shut gate refuses at once and lets reading through, writes under way
         are undone, and after a refusal it does not open again."""
         node = shutil.which("node")
@@ -3457,7 +3524,7 @@ for (const [shutBefore, runs] of [[false, 1], [true, 0]]) {
   assert.strictEqual(gate.reopen(), false);
 }
 """
-        env = dict(os.environ, GATE_JS=post_build.DB_GATE_JS)
+        env = dict(os.environ, GATE_JS=post_build.load_db_gate(REPO_ROOT))
         res = subprocess.run([node, "-e", harness], capture_output=True, text=True, env=env, check=False)
         self.assertEqual(res.returncode, 0, msg=f"stdout={res.stdout}\nstderr={res.stderr}")
 
