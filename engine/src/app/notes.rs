@@ -678,8 +678,28 @@ impl App {
     /// on `NeedLogin` ([`Self::remove_notes_file`]) or a logout ([`Self::remove_all_notes`]).
     pub(super) fn forget_notes(&mut self) {
         self.stop_notes();
-        self.notes.notes.clear();
-        self.notes.owner = None;
+        let NotesState {
+            notes,
+            owner,
+            // Ended with what ran, just now.
+            runs: _,
+            starts: _,
+            wavs: _,
+            // The settings, and what they come to on this system.
+            transcribe_command: _,
+            transcribe_model: _,
+            transcriber: _,
+            translate_command: _,
+            translator: _,
+            translate_language: _,
+            keep: _,
+            stored: _,
+            dir: _,
+            // Counts on.
+            next_id: _,
+        } = &mut self.notes;
+        notes.clear();
+        *owner = None;
     }
 
     /// Deletes the kept-notes file on disk (when the profile has no session: a login is
