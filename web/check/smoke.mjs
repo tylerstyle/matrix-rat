@@ -3891,6 +3891,8 @@ if (part("emoji-tap")) {
     try {
       const opened = await openWindow(page);
       await page.screenshot(`emoji-tap-${name}-dark-0.png`);
+      // On the lowest screen the first row may show its upper half only, by the height of the fonts.
+      await page.eval(`document.querySelector('#emoji-scroll .mr-ep-cell')?.scrollIntoView({ block: 'end' })`);
       const at = await tile(page, "Smileys", 2);
       if (at) await page.tap(at.x, at.y);
       const tapped = await lookUntil(page, (now) => now.before !== "");
@@ -3903,7 +3905,8 @@ if (part("emoji-tap")) {
         !!opened.line && tapped.gridHeight >= without && tapped.gridHeight === opened.gridHeight && opened.panel.top >= 0 &&
           opened.line.right <= width && opened.line.width >= 100 && opened.search.width >= 100 && cut === "ellipsis" &&
           tapped.before === at?.glyph && tapped.caret.right <= tapped.line.right,
-        JSON.stringify({ cut, grid: tapped.gridHeight, without, panel: opened.panel.top, line: opened.line, search: opened.search.width }));
+        JSON.stringify({ cut, tapped: at?.index ?? null, grid: [opened.gridHeight, tapped.gridHeight], without, panel: opened.panel.top,
+          line: opened.line, search: opened.search.width }));
     } finally {
       await page.close();
     }
