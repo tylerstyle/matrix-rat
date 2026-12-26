@@ -38,6 +38,13 @@ type. No new features.
   lose it.
 - **`/upload` with a text below it** says what to do instead of taking the text for a file's name.
 
+### Notifications and the room list
+
+- **A message that comes just before matrix-rat knows that you are in its room** gets its notification a
+  moment later, once, by the same rules as any other.
+- **A room that shows no latest message after a login** gets it, and its place in the list, about three
+  seconds later.
+
 ### Sending files and pictures
 
 - **One file of several that cannot be sent** is named, with the reason, and is back in the message box of
