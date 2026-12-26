@@ -5,15 +5,15 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use super::App;
+use super::{App, ComposeMode};
 use crate::matrix::{
     Archived, BigUploadState, BigUploadUpdate, CollectEvent, DateJumpError, DetachedTimeline,
-    DevicesEvent, DirectoryPage, EditHistory, EmoteCatalog, EventSource, HistoryRun, Hold,
-    IdentityEvent, Interrupted, KeywordsEvent, ManageEvent, MatrixCmd, MatrixEvent, MatrixHandle,
-    Notice, OwnProfile, OwnProfileAction, PushEvent, QrLoginStep, ReauthKind, ReauthTarget,
-    Recovered, RecoveryStatus, Retried, RingingCall, RoomCategory, RoomSummary, SavedEvent,
-    Security, SetUpOutcome, SourceKind, SpaceSummary, SyncStatus, SyncTrouble, ThreadPage,
-    UserProfile, VerifyStage, VerifyUpdate,
+    DevicesEvent, DirectoryPage, EditHistory, EmoteCatalog, EmotePack, EventSource, HistoryRun,
+    Hold, IdentityEvent, Interrupted, KeywordsEvent, ManageEvent, MatrixCmd, MatrixEvent,
+    MatrixHandle, Notice, OwnProfile, OwnProfileAction, PushEvent, QrLoginStep, ReauthKind,
+    ReauthTarget, Recovered, RecoveryStatus, Retried, RingingCall, RoomCategory, RoomSummary,
+    SavedEvent, Security, SetUpOutcome, SourceKind, SpaceSummary, SyncStatus, SyncTrouble,
+    ThreadPage, UserProfile, VerifyStage, VerifyUpdate,
 };
 use crate::modal::{Modal, Setting};
 use crate::model::Message;
@@ -572,6 +572,176 @@ fn what_comes_late_from_an_ended_session_is_neither_kept_nor_shown() {
         }
     }
     assert!(left.is_empty(), "something is left of: {left:#?}");
+}
+
+/// What a session was told goes with it: once it has ended, the app is as if it had never
+/// heard any of it.
+#[test]
+fn nothing_a_session_was_told_is_left_when_it_has_ended() {
+    type End = (&'static str, fn(&mut App));
+    // What was written and not sent is kept for its account, until the user logs out.
+    let ends: [End; 3] = [
+        ("a login is needed", |app| {
+            need_login(app);
+            app.offline_drafts = Default::default();
+        }),
+        ("a login again is needed", |app| {
+            need_reauth(app);
+            app.offline_drafts = Default::default();
+        }),
+        ("the user logs out", |app| {
+            app.modal = None;
+            log_out(app);
+        }),
+    ];
+    let mut left = Vec::new();
+    for (end, end_it) in ends {
+        let after = |told: Option<MatrixEvent>| {
+            let (mut app, mut terminal, _commands) = session();
+            if let Some(event) = told {
+                app.on_matrix(event);
+            }
+            state(&mut app, &mut terminal);
+            end_it(&mut app);
+            app.take_os_requests();
+            // It counts on.
+            app.timeline_rev = 0;
+            state(&mut app, &mut terminal)
+        };
+        let generation = session().0.generation;
+        let told_nothing = after(None);
+        let events = || late(generation).into_iter();
+        for (event, again) in events().zip(events()) {
+            let told = after(Some(event));
+            if told != told_nothing {
+                left.push(format!(
+                    "{end}: {again:?}\n{}",
+                    differs(&told, &told_nothing)
+                ));
+            }
+        }
+    }
+    assert!(left.is_empty(), "something is left of {}", left.join("\n"));
+}
+
+/// The words in which `told` is not as `told_nothing`.
+fn differs(told: &str, told_nothing: &str) -> String {
+    let words = told.split_whitespace().zip(told_nothing.split_whitespace());
+    let differ = words.filter(|(told, nothing)| told != nothing);
+    let some: Vec<String> = differ
+        .take(5)
+        .map(|(told, nothing)| format!("  {told} for {nothing}"))
+        .collect();
+    some.join("\n")
+}
+
+/// What the user had begun or opened goes, too: a question to the disk, the list that a
+/// popup watches, the custom emoji of the room.
+#[test]
+fn nothing_the_user_had_begun_is_left_when_the_session_has_ended() {
+    let (mut app, _terminal, _commands) = session();
+    app.set_async_fs_queries(true);
+    app.composer.set_text("/upload /mnt/nas/plans.txt");
+    assert!(app.upload_command());
+    assert!(app.fs_queries.upload_command.is_some());
+    app.want_emotes();
+    app.on_matrix(MatrixEvent::EmotePacks {
+        room_id: Some("!a".into()),
+        catalog: EmoteCatalog {
+            packs: vec![EmotePack::default()],
+        },
+    });
+    assert_eq!(app.emotes.catalog.packs.len(), 1);
+    app.open_keywords();
+    assert!(app.keywords.watch.is_some());
+
+    need_login(&mut app);
+    let left = [
+        ("the upload", app.fs_queries.upload_command.is_some()),
+        ("its question", !app.take_fs_queries().is_empty()),
+        ("the custom emoji", !app.emotes.catalog.packs.is_empty()),
+        ("the watched list", app.keywords.watch.is_some()),
+    ];
+    let left: Vec<&str> = left.iter().filter(|it| it.1).map(|it| it.0).collect();
+    assert!(left.is_empty(), "left: {left:?}");
+}
+
+/// What the app itself keeps of a chat goes, too. Set by hand here, as nothing in [`late`]
+/// leaves it.
+#[test]
+fn nothing_the_app_kept_of_a_chat_is_left_when_the_session_has_ended() {
+    fn kept(app: &App) -> Vec<(&'static str, bool)> {
+        vec![
+            ("the open room", app.active != 0),
+            ("where that was opened from", app.active_from.is_some()),
+            (
+                "where a mention was opened from",
+                app.mention_from.is_some(),
+            ),
+            ("the reply", app.compose_mode != ComposeMode::Normal),
+            ("what an edit put aside", app.edit_stash.is_some()),
+            ("that we type", app.typing_sent.is_some()),
+            ("a thread's draft", !app.threads.drafts.is_empty()),
+            ("the space", app.space.is_some()),
+            ("its place", app.space_at.is_some()),
+            ("its rooms", !app.space_rooms.is_empty()),
+            ("what is told later", !app.tell_later.is_empty()),
+            ("a counted notice", !app.counted_notices.is_empty()),
+            ("a shown notice", !app.shown_notices.is_empty()),
+            ("a file on its way", !app.saving.is_empty()),
+            ("a saved file", !app.saved.is_empty()),
+            (
+                "the question before a large file",
+                app.confirm_large.is_some(),
+            ),
+            (
+                "a link's preview",
+                format!("{:?}", app.previews).contains("loading: 1"),
+            ),
+            ("a paste", !app.pending_pastes.is_empty()),
+            ("a jump to a date", app.pending_date_jump.is_some()),
+            ("the room a toast is of", app.toast_room.is_some()),
+            ("the space to open", app.manage.pending_space.is_some()),
+            ("that the rooms came", app.rooms_received),
+            ("since when it runs", app.session_started.is_some()),
+            ("that it could not be stored", app.session_unsaved),
+        ]
+    }
+    let now = crate::time::Instant::now();
+    let a = || "!a".to_owned();
+    let (mut app, _terminal, _commands) = session();
+    app.active = 1;
+    app.active_from = Some(a());
+    app.mention_from = Some(a());
+    app.compose_mode = ComposeMode::Reply(0);
+    app.edit_stash = Some("half written".into());
+    app.typing_sent = Some(now);
+    let thread = (a(), "$event".to_owned());
+    app.threads.drafts.insert(thread, "half written".into());
+    app.space = Some("!space".into());
+    app.space_at = Some(0);
+    app.space_rooms.insert(a());
+    app.tell_later.push_back("Could not leave Alpha".into());
+    app.counted_notices.insert(a(), now);
+    app.shown_notices.push((now, Some(a())));
+    app.saving.insert("file".into());
+    app.saved.insert("file".into(), "/tmp/plans.txt".into());
+    app.confirm_large = Some("file".into());
+    app.previews.request("https://example.org/plans");
+    let target = app.current_paste_target().unwrap();
+    app.pending_pastes.push_back((1, target));
+    app.pending_date_jump = Some((1, a()));
+    app.toast_room = Some((a(), now));
+    app.manage.pending_space = Some(("!space".into(), now));
+    app.session_unsaved = true;
+    let names = |app: &App, is: bool| -> Vec<&'static str> {
+        let some = kept(app).into_iter().filter(|(_, left)| *left == is);
+        some.map(|(name, _)| name).collect()
+    };
+    assert_eq!(names(&app, false), [""; 0], "not set");
+
+    need_login(&mut app);
+    assert_eq!(names(&app, true), [""; 0], "left");
 }
 
 /// What the login screen, the login that comes and the worker's own state are told by is
