@@ -392,3 +392,28 @@ fn a_session_scrolled_away_from_is_shown_before_a_key_acts_on_it() {
         assert!(!in_the_list(&seat), "{code:?}");
     }
 }
+
+/// The list of sessions can change between a draw and a key: what counts is where the chosen
+/// session is now.
+#[test]
+fn a_session_that_moved_out_of_sight_since_the_draw_is_shown_before_a_key_acts_on_it() {
+    for code in [KeyCode::Char('r'), KeyCode::Delete] {
+        let mut seat = open("sessions");
+        let Some(Ok(list)) = &mut seat.app.devices.list else {
+            panic!("no sessions");
+        };
+        let other = list.sessions[0].clone();
+        let new = (0..200).map(|i| {
+            let mut session = other.clone();
+            session.device_id = format!("NEW{i}");
+            session
+        });
+        list.sessions.splice(0..0, new);
+        press(&mut seat, &[key(code)]);
+        assert!(
+            matches!(&seat.app.modal, Some(Modal::Sessions(popup))
+                if matches!(popup.stage, SessionStage::List)),
+            "{code:?}"
+        );
+    }
+}

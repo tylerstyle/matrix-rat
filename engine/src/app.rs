@@ -29,9 +29,9 @@ mod identity;
 mod inventory;
 mod keybinds;
 mod keywords;
-mod lists;
 #[cfg(test)]
 mod late_news;
+mod lists;
 #[cfg(test)]
 mod measure;
 mod media;

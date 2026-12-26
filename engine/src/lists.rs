@@ -166,7 +166,7 @@ impl Place {
     /// Whether the highlighted entry is on the screen, or will be with the next draw.
     pub fn in_sight(&self) -> bool {
         let shown = self.scroll..self.scroll + self.page;
-        self.reveal || self.page == 0 || shown.contains(&self.selected)
+        self.reveal || self.lines == 0 || shown.contains(&self.selected)
     }
 
     /// Another list, or the same one searched for something else: from the top.
@@ -218,6 +218,14 @@ impl Place {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_list_drawn_on_no_rows_has_nothing_in_sight() {
+        let mut place = Place::default();
+        assert!(place.in_sight(), "before the first draw");
+        place.show(0, 1, 5);
+        assert!(!place.in_sight());
+    }
 
     #[test]
     fn a_move_ends_at_the_ends_and_a_step_may_go_round() {

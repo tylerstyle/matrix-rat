@@ -136,6 +136,8 @@ impl App {
         };
         let sessions = self.devices.sessions();
         let selected = popup.selected_session(sessions).cloned();
+        // The list may have changed since the last draw: the place follows its session.
+        popup.place.selected = popup.selected_index(sessions);
         let for_selected = matches!(click, Click::Rename | Click::SignOut | Click::Verify);
         if for_selected && matches!(popup.stage, SessionStage::List) && !popup.place.in_sight() {
             // Scrolled away from: which one it is for is shown first.
