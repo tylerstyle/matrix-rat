@@ -1,0 +1,85 @@
+# Vendored and locally patched, see PATCHES.md.
+[package]
+edition = "2021"
+rust-version = "1.65.0"
+name = "eyeball-im-util"
+version = "0.11.0"
+publish = false
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "Helpful utilities for `eyeball-im`."
+readme = false
+keywords = [
+    "async",
+    "observable",
+    "reactive",
+]
+categories = [
+    "asynchronous",
+    "gui",
+]
+license = "MPL-2.0"
+repository = "https://codeberg.org/jplatte/eyeball"
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lib]
+name = "eyeball_im_util"
+path = "src/lib.rs"
+
+[dependencies.arrayvec]
+version = "0.7.4"
+
+[dependencies.eyeball-im]
+version = "0.9.0"
+
+[dependencies.futures-core]
+version = "0.3.26"
+
+[dependencies.imbl]
+version = "7.0.1"
+
+[dependencies.pin-project-lite]
+version = "0.2.9"
+
+[dependencies.smallvec]
+version = "1.11.2"
+features = [
+    "const_generics",
+    "const_new",
+]
+
+[lints.clippy]
+branches_sharing_code = "warn"
+cloned_instead_of_copied = "warn"
+dbg_macro = "warn"
+empty_line_after_outer_attr = "warn"
+inefficient_to_string = "warn"
+macro_use_imports = "warn"
+map_flatten = "warn"
+mod_module_files = "warn"
+mut_mut = "warn"
+nonstandard_macro_braces = "warn"
+semicolon_if_nothing_returned = "warn"
+str_to_string = "warn"
+todo = "warn"
+unreadable_literal = "warn"
+unseparated_literal_suffix = "warn"
+wildcard_imports = "warn"
+
+[lints.rust]
+missing_debug_implementations = "warn"
+missing_docs = "warn"
+semicolon_in_expressions_from_macros = "warn"
+unreachable_pub = "warn"
+unused_import_braces = "warn"
+unused_qualifications = "warn"
+
+[lints.rust.rust_2018_idioms]
+level = "warn"
+priority = -1

@@ -1534,8 +1534,6 @@ dependencies = [
 [[package]]
 name = "eyeball-im-util"
 version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bdcd038306bd720751aaf9881dfe952379413f463535ff6ee7c6e7e96067169d"
 dependencies = [
  "arrayvec",
  "eyeball-im",
@@ -3049,6 +3047,7 @@ dependencies = [
  "crossterm",
  "emojis",
  "etcetera",
+ "eyeball-im-util",
  "flate2",
  "futures",
  "getrandom 0.4.4",
