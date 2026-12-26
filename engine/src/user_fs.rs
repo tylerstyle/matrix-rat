@@ -25,6 +25,8 @@
 //!    large files on healthy network mounts succeed. A read the waiter gave up on is
 //!    told to stop ([`ReadProgress`] returns `false`), so it frees its slot at its next
 //!    chunk instead of reading on to the end of the file.
+//! 4. [`run_user_path_read_in_turn`]: the same for the files of a message, where a read that
+//!    finds every slot taken waits for one instead of being refused.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
@@ -37,12 +39,22 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::sync::watch;
 
 use crate::locks::lock_or_recover;
 use crate::time::Instant;
 
 /// Maximum concurrent detached OS threads reserved for worker user-path reads.
 pub(crate) const MAX_WORKER_USER_FS: usize = 4;
+
+/// The most reads that wait for a slot ([`run_user_path_read_in_turn`]). The app hands the
+/// worker no more sends at a time than there are slots, and each reads one file at a time.
+const MAX_IN_LINE: usize = 4 * MAX_WORKER_USER_FS;
+
+/// How long a read waits for a slot while all of them are held by reads given up on. Such a
+/// read ends at its next chunk, if its disk still answers; else it holds its slot until the
+/// app ends.
+const GIVEN_UP_WAIT: Duration = Duration::from_secs(5);
 
 /// Maximum symlink hops followed by [`resolve_symlinks_bounded`].
 const MAX_SYMLINK_HOPS: usize = 16;
@@ -180,37 +192,44 @@ pub(crate) enum UserPathError {
     /// long, or a restart dropped its waiter): a second one is not started beside it.
     StillReading,
     /// All detached worker user-path slots are busy with other slow reads; one parked on
-    /// a mount that never answers holds its slot until the app ends.
+    /// a mount that never answers holds its slot until the app ends. Of the reads that wait
+    /// for one ([`run_user_path_read_in_turn`]) only those hear this that would wait for
+    /// nothing, or that are too many.
     Busy,
     /// The detached thread panicked or could not be spawned.
     Failed,
 }
 
 impl UserPathError {
-    /// What to tell the user of a file of any kind (an upload's).
-    pub(crate) const fn user_message(self) -> &'static str {
+    /// Why the file `name` of a message was not sent, as a sentence without its full stop
+    /// (as all of [`crate::upload::NotReady`]).
+    pub(crate) fn of_file(self, name: &str) -> String {
+        match self {
+            Self::Hung | Self::TimedOut => {
+                format!("{name}: its disk did not answer (a network mount?)")
+            }
+            Self::SlowRead => format!("{name}: reading it is too slow"),
+            Self::SlowDecode => format!("{name} took too long to process"),
+            Self::StillReading => {
+                format!("{name} is still being read; try again later or restart")
+            }
+            Self::Busy => format!("{name}: too many slow file reads are waiting"),
+            Self::Failed => format!("{name} could not be read"),
+        }
+    }
+
+    /// What to tell the user of a file read as a picture (an avatar's), where it is seen
+    /// which one is meant.
+    pub(crate) const fn picture_message(self) -> &'static str {
         match self {
             Self::Hung | Self::TimedOut => {
                 "The disk with that file did not answer (a network mount?)."
             }
             Self::SlowRead => "Reading that file is too slow.",
-            Self::SlowDecode => "That file took too long to process.",
+            Self::SlowDecode => "That picture took too long to decode.",
             Self::StillReading => "That file is still being read; try again later or restart.",
             Self::Busy => "Too many slow file reads are waiting; try again or restart.",
             Self::Failed => "Could not read that file.",
-        }
-    }
-
-    /// What to tell the user of a file read as a picture (an avatar's).
-    pub(crate) const fn picture_message(self) -> &'static str {
-        match self {
-            Self::SlowDecode => "That picture took too long to decode.",
-            Self::Hung
-            | Self::TimedOut
-            | Self::SlowRead
-            | Self::StillReading
-            | Self::Busy
-            | Self::Failed => self.user_message(),
         }
     }
 }
@@ -576,10 +595,24 @@ impl WorkerActiveEntry {
     }
 }
 
+/// What a read does that finds every slot taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WhenFull {
+    /// It is refused ([`UserPathError::Busy`]).
+    Refuse,
+    /// It waits for its turn.
+    Wait,
+}
+
 #[derive(Default)]
 struct WorkerFsState {
     in_flight: usize,
     next_token: u64,
+    /// The reads waiting for a slot, by their numbers, the first in front.
+    line: VecDeque<u64>,
+    next_in_line: u64,
+    /// Told at every change of the slots and of the line, under the lock.
+    changes: watch::Sender<()>,
     mounts: Vec<MountEntry>,
     aliases: LinkAliases,
     active: HashMap<u64, WorkerActiveEntry>,
@@ -592,6 +625,88 @@ struct WorkerFsState {
     /// dead target would), until the test lets it go.
     #[cfg(test)]
     pause_after_hop: Option<(Arc<std::sync::Barrier>, Arc<std::sync::Barrier>)>,
+}
+
+impl WorkerFsState {
+    /// The reads that wait look again whether it is their turn.
+    fn wake_line(&self) {
+        self.changes.send_replace(());
+    }
+
+    /// A slot for a read of `path`, to be open by `open_deadline`, if one is `free` for it;
+    /// `None` if not. An error where the read would be of no use, whether or not one is
+    /// free: its mount hangs, or the same file is still being read.
+    fn try_take(
+        &mut self,
+        path: &Path,
+        open_deadline: Instant,
+        free: bool,
+    ) -> Result<Option<(u64, Instant, Arc<AtomicBool>)>, UserPathError> {
+        let now = Instant::now();
+        let key = resolve_mount_key(path, &self.mounts);
+        // A path under a link the runner walked before is also checked against where the
+        // link leads.
+        let link_key = self.aliases.target_key(path, &self.mounts);
+        if self.active.values().any(|entry| {
+            entry.is_hung(now) && (entry.key == key || link_key.as_ref() == Some(&entry.key))
+        }) {
+            return Err(UserPathError::Hung);
+        }
+        let lexical = normalize_lexical(path);
+        if self
+            .active
+            .values()
+            .any(|entry| entry.path == lexical && entry.cancel.load(Ordering::Acquire))
+        {
+            return Err(UserPathError::StillReading);
+        }
+        if !free {
+            return Ok(None);
+        }
+        self.next_token += 1;
+        let token = self.next_token;
+        self.in_flight += 1;
+        #[cfg(test)]
+        {
+            self.spawned_threads += 1;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.active.insert(
+            token,
+            WorkerActiveEntry {
+                key,
+                path: lexical,
+                open_deadline,
+                opened: false,
+                hung: false,
+                cancel: Arc::clone(&cancel),
+            },
+        );
+        self.wake_line();
+        Ok(Some((token, open_deadline, cancel)))
+    }
+
+    /// The slot of the read `token` is free.
+    fn free_slot(&mut self, token: u64) {
+        self.in_flight = self.in_flight.saturating_sub(1);
+        self.active.remove(&token);
+        self.wake_line();
+    }
+}
+
+/// A place in the line for a slot, left when this goes: the read got one, or is not waited
+/// for any more.
+struct InLine {
+    state: Arc<Mutex<WorkerFsState>>,
+    number: u64,
+}
+
+impl Drop for InLine {
+    fn drop(&mut self) {
+        let mut guard = lock_or_recover(&self.state);
+        guard.line.retain(|number| *number != self.number);
+        guard.wake_line();
+    }
 }
 
 /// The mount table a worker thread keys paths with.
@@ -608,6 +723,8 @@ fn worker_mounts(state: &Mutex<WorkerFsState>) -> Vec<MountEntry> {
 struct WorkerFsRunner {
     state: Arc<Mutex<WorkerFsState>>,
     max_in_flight: usize,
+    /// [`GIVEN_UP_WAIT`].
+    given_up_wait: Duration,
 }
 
 impl WorkerFsRunner {
@@ -615,6 +732,73 @@ impl WorkerFsRunner {
         Self {
             state: Arc::new(Mutex::new(WorkerFsState::default())),
             max_in_flight: max_in_flight.max(1),
+            given_up_wait: GIVEN_UP_WAIT,
+        }
+    }
+
+    /// A slot for a read of `path`, which is to be open by the time given with it. With
+    /// [`WhenFull::Wait`] it comes in turn, the first in the line first: a read waits as long
+    /// as one that goes on holds a slot (each is bounded by its own [`ReadBounds`]), and
+    /// [`GIVEN_UP_WAIT`] longer where all are held by reads given up on.
+    async fn take_slot(
+        &self,
+        path: &Path,
+        open_timeout: Duration,
+        when_full: WhenFull,
+    ) -> Result<(u64, Instant, Arc<AtomicBool>), UserPathError> {
+        let mut changes = lock_or_recover(&self.state).changes.subscribe();
+        let mut in_line: Option<InLine> = None;
+        let mut give_up_at: Option<Instant> = None;
+        loop {
+            // What changes from here on wakes this up again.
+            changes.borrow_and_update();
+            {
+                let now = Instant::now();
+                let mut guard = lock_or_recover(&self.state);
+                let its_turn = match &in_line {
+                    Some(place) => guard.line.front() == Some(&place.number),
+                    None => guard.line.is_empty(),
+                };
+                let free = its_turn && guard.in_flight < self.max_in_flight;
+                if let Some(slot) = guard.try_take(path, now + open_timeout, free)? {
+                    return Ok(slot);
+                }
+                let goes_on = guard
+                    .active
+                    .values()
+                    .any(|entry| !entry.cancel.load(Ordering::Acquire));
+                give_up_at = if goes_on || guard.in_flight < self.max_in_flight {
+                    None
+                } else {
+                    Some(give_up_at.unwrap_or(now + self.given_up_wait))
+                };
+                if when_full == WhenFull::Refuse || give_up_at.is_some_and(|at| now >= at) {
+                    return Err(UserPathError::Busy);
+                }
+                if in_line.is_none() {
+                    if guard.line.len() >= MAX_IN_LINE {
+                        return Err(UserPathError::Busy);
+                    }
+                    guard.next_in_line += 1;
+                    let number = guard.next_in_line;
+                    guard.line.push_back(number);
+                    in_line = Some(InLine {
+                        state: Arc::clone(&self.state),
+                        number,
+                    });
+                }
+            }
+            let changed = changes.changed();
+            match give_up_at {
+                Some(at) => {
+                    let wait = at.saturating_duration_since(Instant::now());
+                    let _ = crate::rt::timeout(wait, changed).await;
+                }
+                // (The sender lives in the state, which this runner holds.)
+                None => {
+                    let _ = changed.await;
+                }
+            }
         }
     }
 
@@ -624,52 +808,20 @@ impl WorkerFsRunner {
         bounds: ReadBounds,
         work: impl FnOnce(ReadProgress) -> T + Send + 'static,
     ) -> Result<T, UserPathError> {
-        let now = Instant::now();
-        let open_deadline = now + bounds.open_timeout;
-        let total_deadline = now + bounds.max_total;
-        let cancel = Arc::new(AtomicBool::new(false));
-        let token = {
-            let mut guard = lock_or_recover(&self.state);
-            let key = resolve_mount_key(&path, &guard.mounts);
-            // A path under a link the runner walked before is also checked against where
-            // the link leads.
-            let link_key = guard.aliases.target_key(&path, &guard.mounts);
-            if guard.active.values().any(|entry| {
-                entry.is_hung(now) && (entry.key == key || link_key.as_ref() == Some(&entry.key))
-            }) {
-                return Err(UserPathError::Hung);
-            }
-            let lexical = normalize_lexical(&path);
-            if guard
-                .active
-                .values()
-                .any(|entry| entry.path == lexical && entry.cancel.load(Ordering::Acquire))
-            {
-                return Err(UserPathError::StillReading);
-            }
-            if guard.in_flight >= self.max_in_flight {
-                return Err(UserPathError::Busy);
-            }
-            guard.next_token += 1;
-            let token = guard.next_token;
-            guard.in_flight += 1;
-            #[cfg(test)]
-            {
-                guard.spawned_threads += 1;
-            }
-            guard.active.insert(
-                token,
-                WorkerActiveEntry {
-                    key,
-                    path: lexical,
-                    open_deadline,
-                    opened: false,
-                    hung: false,
-                    cancel: Arc::clone(&cancel),
-                },
-            );
-            token
-        };
+        self.run(path, bounds, WhenFull::Refuse, work).await
+    }
+
+    async fn run<T: Send + 'static>(
+        &self,
+        path: PathBuf,
+        bounds: ReadBounds,
+        when_full: WhenFull,
+        work: impl FnOnce(ReadProgress) -> T + Send + 'static,
+    ) -> Result<T, UserPathError> {
+        let (token, open_deadline, cancel) = self
+            .take_slot(&path, bounds.open_timeout, when_full)
+            .await?;
+        let total_deadline = Instant::now() + bounds.max_total;
 
         struct WorkerSlot {
             state: Arc<Mutex<WorkerFsState>>,
@@ -677,9 +829,7 @@ impl WorkerFsRunner {
         }
         impl Drop for WorkerSlot {
             fn drop(&mut self) {
-                let mut guard = lock_or_recover(&self.state);
-                guard.in_flight = guard.in_flight.saturating_sub(1);
-                guard.active.remove(&self.token);
+                lock_or_recover(&self.state).free_slot(self.token);
             }
         }
 
@@ -705,6 +855,7 @@ impl WorkerFsRunner {
                 {
                     entry.hung = true;
                 }
+                guard.wake_line();
             }
         }
 
@@ -767,9 +918,7 @@ impl WorkerFsRunner {
             });
 
         if spawn.is_err() {
-            let mut guard = lock_or_recover(&self.state);
-            guard.in_flight = guard.in_flight.saturating_sub(1);
-            guard.active.remove(&token);
+            lock_or_recover(&self.state).free_slot(token);
             return Err(UserPathError::Failed);
         }
 
@@ -874,6 +1023,7 @@ impl WorkerFsRunner {
                     waiter.done = true;
                     // Given up on: the reader stops at its next step and frees its slot.
                     cancel.store(true, Ordering::Release);
+                    lock_or_recover(&self.state).wake_line();
                     return Err(match phase {
                         Phase::Opening { .. } => UserPathError::TimedOut,
                         // The mount answered open+metadata; it is not marked hung.
@@ -901,6 +1051,20 @@ pub(crate) async fn run_user_path_read_progress<T: Send + 'static>(
 ) -> Result<T, UserPathError> {
     shared_worker_runner()
         .run_with_progress(path, bounds, work)
+        .await
+}
+
+/// [`run_user_path_read_progress`] for a file of a message: where every slot is taken it waits
+/// for its turn, the first in the line first. The app shows such a send as waiting, and hands
+/// the worker no more of them than there are slots (`app::attach::SENDS_READ`): this is for a
+/// slot that something else holds, a picture for a profile or a read given up on.
+pub(crate) async fn run_user_path_read_in_turn<T: Send + 'static>(
+    path: PathBuf,
+    bounds: ReadBounds,
+    work: impl FnOnce(ReadProgress) -> T + Send + 'static,
+) -> Result<T, UserPathError> {
+    shared_worker_runner()
+        .run(path, bounds, WhenFull::Wait, work)
         .await
 }
 
@@ -1134,7 +1298,10 @@ pub(crate) mod tests {
             .await
             .unwrap_err();
         assert_eq!(stall_err, UserPathError::SlowRead);
-        assert_eq!(stall_err.user_message(), "Reading that file is too slow.");
+        assert_eq!(
+            stall_err.picture_message(),
+            "Reading that file is too slow."
+        );
 
         // Another file on `/mnt/slow-share` STILL runs because SlowRead did NOT poison it!
         let sibling_ok = runner
@@ -1229,7 +1396,7 @@ pub(crate) mod tests {
             .unwrap_err();
         assert_eq!(again, UserPathError::StillReading);
         assert_eq!(
-            again.user_message(),
+            again.picture_message(),
             "That file is still being read; try again later or restart."
         );
         assert_eq!(lock_or_recover(&runner.state).spawned_threads, 1);
@@ -1370,7 +1537,7 @@ pub(crate) mod tests {
             err.picture_message(),
             "That picture took too long to decode."
         );
-        assert_eq!(err.user_message(), "That file took too long to process.");
+        assert_eq!(err.of_file("huge.png"), "huge.png took too long to process");
         let r_wait = Arc::clone(&release);
         tokio::task::spawn_blocking(move || r_wait.wait())
             .await
@@ -1421,7 +1588,7 @@ pub(crate) mod tests {
             .unwrap_err();
         assert_eq!(err, UserPathError::Busy);
         assert_eq!(
-            err.user_message(),
+            err.picture_message(),
             "Too many slow file reads are waiting; try again or restart."
         );
         let r_wait = Arc::clone(&release);
@@ -1429,6 +1596,171 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let _ = holder.await;
+        wait_until_idle(&runner).await;
+    }
+
+    /// Waits until `waiting` reads are in the line for a slot.
+    async fn wait_for_line(runner: &WorkerFsRunner, waiting: usize) {
+        for _ in 0..500 {
+            if lock_or_recover(&runner.state).line.len() == waiting {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("{waiting} reads are to wait for a slot");
+    }
+
+    /// Holds a slot of `runner` until the sender given back is dropped.
+    async fn hold_a_slot(
+        runner: &Arc<WorkerFsRunner>,
+        path: &str,
+    ) -> (
+        std::sync::mpsc::Sender<()>,
+        tokio::task::JoinHandle<Result<(), UserPathError>>,
+    ) {
+        let (let_go, held) = std::sync::mpsc::channel::<()>();
+        let (for_task, path) = (Arc::clone(runner), PathBuf::from(path));
+        let bounds = ReadBounds {
+            idle_timeout: Duration::from_secs(20),
+            max_total: Duration::from_secs(20),
+            ..quick_bounds()
+        };
+        let reading = tokio::spawn(async move {
+            let work = move |progress: ReadProgress| {
+                progress.opened();
+                let _ = held.recv_timeout(Duration::from_secs(20));
+            };
+            for_task.run_with_progress(path, bounds, work).await
+        });
+        for _ in 0..500 {
+            if lock_or_recover(&runner.state).in_flight > 0 {
+                return (let_go, reading);
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the read is to take a slot");
+    }
+
+    /// The files of a message wait for a slot where all are taken, and get one in the order
+    /// they came. One that is not waited for any more is out of the line, and a picture for a
+    /// profile, which does not wait, never goes before them.
+    #[tokio::test]
+    async fn reads_that_wait_get_a_slot_in_the_order_they_came() {
+        let runner = Arc::new(WorkerFsRunner::new(1));
+        let (let_go, holder) = hold_a_slot(&runner, "/mnt/one/a.bin").await;
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let mut waiting = Vec::new();
+        for n in 1..=3usize {
+            let (for_task, order) = (Arc::clone(&runner), Arc::clone(&order));
+            waiting.push(tokio::spawn(async move {
+                let path = PathBuf::from(format!("/mnt/turns/{n}.bin"));
+                let work = move |progress: ReadProgress| {
+                    progress.opened();
+                    order.lock().unwrap().push(n);
+                };
+                for_task
+                    .run(path, quick_bounds(), WhenFull::Wait, work)
+                    .await
+            }));
+            wait_for_line(&runner, n).await;
+        }
+        let picture = runner
+            .run_with_progress(PathBuf::from("/mnt/two/me.png"), quick_bounds(), |_| ())
+            .await;
+        assert_eq!(picture, Err(UserPathError::Busy));
+        waiting[1].abort();
+        wait_for_line(&runner, 2).await;
+        // Longer than a file may take to open: that time counts from its turn on.
+        tokio::time::sleep(quick_bounds().open_timeout * 3).await;
+        drop(let_go);
+        assert_eq!(holder.await.unwrap(), Ok(()));
+        let mut ended = Vec::new();
+        for read in waiting {
+            ended.push(read.await.ok());
+        }
+        assert_eq!(ended, [Some(Ok(())), None, Some(Ok(()))]);
+        assert_eq!(*order.lock().unwrap(), [1, 3]);
+        wait_until_idle(&runner).await;
+        assert!(lock_or_recover(&runner.state).line.is_empty());
+    }
+
+    /// A slot is free, and the one that waits for it has not been woken up yet: a picture for
+    /// a profile is refused all the same, and does not take the slot before it.
+    #[tokio::test]
+    async fn a_read_that_does_not_wait_takes_no_slot_from_the_line() {
+        let runner = WorkerFsRunner::new(1);
+        let picture = || {
+            let path = PathBuf::from("/mnt/two/me.png");
+            runner.run_with_progress(path, quick_bounds(), |_| ())
+        };
+        lock_or_recover(&runner.state).line.push_back(0);
+        assert_eq!(picture().await, Err(UserPathError::Busy));
+        lock_or_recover(&runner.state).line.clear();
+        assert_eq!(picture().await, Ok(()));
+        wait_until_idle(&runner).await;
+    }
+
+    /// All slots are held by reads given up on: one that waits gets the first that ends. If
+    /// none does it hears so before long, as they may hang until the app ends.
+    #[tokio::test]
+    async fn a_read_does_not_wait_for_good_for_reads_given_up_on() {
+        let mut runner = WorkerFsRunner::new(1);
+        runner.given_up_wait = Duration::from_millis(500);
+        let runner = Arc::new(runner);
+        for ends in [false, true] {
+            let (let_go, held) = std::sync::mpsc::channel::<()>();
+            let stuck = PathBuf::from(format!("/mnt/stuck-{ends}/a.bin"));
+            let given_up = runner
+                .run_with_progress(stuck, quick_bounds(), move |progress| {
+                    progress.opened();
+                    let _ = held.recv_timeout(Duration::from_secs(20));
+                })
+                .await;
+            assert_eq!(given_up, Err(UserPathError::SlowRead));
+            let for_task = Arc::clone(&runner);
+            let waiting = tokio::spawn(async move {
+                let path = PathBuf::from("/mnt/fine/b.bin");
+                let work = |progress: ReadProgress| progress.opened();
+                for_task
+                    .run(path, quick_bounds(), WhenFull::Wait, work)
+                    .await
+            });
+            wait_for_line(&runner, 1).await;
+            if ends {
+                drop(let_go);
+                assert_eq!(waiting.await.unwrap(), Ok(true));
+            } else {
+                assert_eq!(waiting.await.unwrap(), Err(UserPathError::Busy));
+                drop(let_go);
+            }
+            wait_until_idle(&runner).await;
+        }
+    }
+
+    /// Only so many reads wait at a time: one more is refused.
+    #[tokio::test]
+    async fn the_line_for_a_slot_is_bounded() {
+        let runner = Arc::new(WorkerFsRunner::new(1));
+        let (let_go, holder) = hold_a_slot(&runner, "/mnt/one/a.bin").await;
+        let mut waiting = tokio::task::JoinSet::new();
+        for n in 1..=MAX_IN_LINE {
+            let for_task = Arc::clone(&runner);
+            waiting.spawn(async move {
+                let path = PathBuf::from(format!("/mnt/line/{n}.bin"));
+                for_task
+                    .run(path, quick_bounds(), WhenFull::Wait, |_| ())
+                    .await
+            });
+            wait_for_line(&runner, n).await;
+        }
+        let path = PathBuf::from("/mnt/line/more.bin");
+        let more = runner.run(path, quick_bounds(), WhenFull::Wait, |_| ());
+        assert_eq!(more.await, Err(UserPathError::Busy));
+        drop(let_go);
+        assert_eq!(holder.await.unwrap(), Ok(()));
+        while let Some(read) = waiting.join_next().await {
+            assert_eq!(read.unwrap(), Ok(()));
+        }
         wait_until_idle(&runner).await;
     }
 

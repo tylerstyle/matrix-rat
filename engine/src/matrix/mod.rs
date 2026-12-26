@@ -143,6 +143,7 @@ pub use notify::Notice;
 pub use push::{PushCmd, PushEvent};
 pub use qr_login::{Left, QrLoginEnd, QrLoginStep};
 // For `crate::logsafe` too.
+pub(crate) use big_upload::noted_name;
 pub use big_upload::{BigUploadCmd, BigUploadState, BigUploadUpdate, Interrupted, WaitingFile};
 pub(crate) use paging::PageError;
 pub use people::{
@@ -589,11 +590,11 @@ pub enum MatrixCmd {
         /// Whether pictures among them go without their metadata, as the setting is when
         /// they are handed over.
         metadata: Metadata,
-        /// The numbers the files are noted under as waiting their turn behind a big
-        /// upload ([`BigUploadCmd::Waiting`]), in the order of `files`; empty for files
-        /// that did not wait. The worker forgets each note as its file reaches the send
-        /// queue or is refused, and those left once it answers, also where the session
-        /// ends first: what the app said back then would come too late.
+        /// The numbers the files are noted under as waiting their turn, behind a big
+        /// upload or to be read from the disk ([`BigUploadCmd::Waiting`]), in the order of
+        /// `files`; empty for files that did not wait. The worker forgets each note as its
+        /// file reaches the send queue or is refused, and those left once it answers, also
+        /// where the session ends first: what the app said back then would come too late.
         noted: Vec<u64>,
     },
     /// A file larger than `files::BIG_FILE` that the browser holds: sent in slices,
@@ -633,6 +634,9 @@ pub enum MatrixCmd {
         /// The UI has not been told yet what is stored there, so the user has not seen
         /// it: it stays, and `text` goes below it.
         below_stored: bool,
+        /// Say [`MatrixEvent::DraftSaved`] once it is stored: until then `text` is kept
+        /// elsewhere too.
+        tell: bool,
     },
     /// The room is gone from the room list: remove its stored draft and those of
     /// these threads (by the event they start at), unless the account is still in
@@ -1498,9 +1502,19 @@ pub enum MatrixEvent {
         send: u64,
         reason: String,
     },
+    /// How it went with one file of a [`MatrixCmd::SendFiles`], the one at `at` in the order
+    /// they were given: it is in the send queue, or it cannot be sent, and the reason names
+    /// it. The others go on, and the answer to the whole comes after this. The first that
+    /// cannot be sent is told by [`MatrixEvent::FilesNotSent`] instead.
+    FileOfSend {
+        send: u64,
+        at: usize,
+        result: Result<(), String>,
+    },
     /// The files of a [`MatrixCmd::SendFiles`] were read and handed to the send queue,
-    /// which keeps its own copy (a later file that could not be was reported on its
-    /// own): none of them is needed on disk any more. Every `SendFiles` is answered by
+    /// which keeps its own copy (a later file that could not be was told of by
+    /// [`MatrixEvent::FileOfSend`]): none of them is needed on disk any more. Every
+    /// `SendFiles` is answered by
     /// this, by [`MatrixEvent::FilesNotSent`] or by [`MatrixEvent::FilesPartlySent`].
     FilesSent(u64),
     /// A [`MatrixCmd::SendFiles`] stopped part-way (the session ended) after its first
@@ -1567,6 +1581,11 @@ pub enum MatrixEvent {
     /// A [`MatrixCmd::SaveDraft`] for the room, or for the thread starting at `thread`,
     /// could not be stored: the UI keeps the text and tries again.
     DraftNotSaved {
+        room_id: String,
+        thread: Option<String>,
+    },
+    /// A [`MatrixCmd::SaveDraft`] that asked for it (`tell`) is stored, on the disk.
+    DraftSaved {
         room_id: String,
         thread: Option<String>,
     },
@@ -1959,6 +1978,11 @@ impl MatrixEvent {
             Self::UploadLimit(bytes) => ("UploadLimit", vec![Some(bytes.to_string())]),
             // The reason names a file.
             Self::FilesNotSent { .. } => ("FilesNotSent", vec![]),
+            // So does this one: only whether it goes.
+            Self::FileOfSend { at, result, .. } => (
+                "FileOfSend",
+                vec![Some(format!("file {at}")), ok(result.is_ok())],
+            ),
             Self::FilesSent(_) => ("FilesSent", vec![]),
             Self::FilesPartlySent { from, .. } => {
                 ("FilesPartlySent", vec![Some(format!("from {from}"))])
@@ -2031,6 +2055,16 @@ impl MatrixEvent {
             ),
             Self::DraftNotSaved { room_id, thread } => (
                 "DraftNotSaved",
+                vec![
+                    id(room_id),
+                    match thread {
+                        Some(root) => id(root).or_else(|| Some("in a thread".to_owned())),
+                        None => None,
+                    },
+                ],
+            ),
+            Self::DraftSaved { room_id, thread } => (
+                "DraftSaved",
                 vec![
                     id(room_id),
                     match thread {
@@ -3817,7 +3851,8 @@ impl Worker {
             bridge_updates,
         );
         // Big uploads a closed or killed page cut off: told once, before an upload of
-        // this session's own begins.
+        // this session's own begins, and before the first rooms (from the loop below): with
+        // them the app takes it that all of it was told (`App::tell_interrupted_uploads`).
         let (uploads, more) = big_upload::take_interrupted(client, &self.fenced).await;
         if !uploads.is_empty() || more > 0 {
             self.emit(MatrixEvent::BigUploadsInterrupted { uploads, more });
@@ -8214,9 +8249,23 @@ mod tests {
             thread: Some("$root:example.org".into()),
         };
         assert_eq!(format!("{event:?}"), "DraftNotSaved(in a thread)");
+        let saved = MatrixEvent::DraftSaved {
+            room_id: "!room:example.org".into(),
+            thread: None,
+        };
+        assert_eq!(format!("{saved:?}"), "DraftSaved");
         assert_eq!(
             event.describe(),
             "DraftNotSaved(!room:example.org, $root:example.org)"
+        );
+        let saved = MatrixEvent::DraftSaved {
+            room_id: "!room:example.org".into(),
+            thread: Some("$root:example.org".into()),
+        };
+        assert_eq!(format!("{saved:?}"), "DraftSaved(in a thread)");
+        assert_eq!(
+            saved.describe(),
+            "DraftSaved(!room:example.org, $root:example.org)"
         );
         // A timeline's messages: how many. A picture: nothing of what it is of, nor its
         // blurred preview.
@@ -8275,6 +8324,20 @@ mod tests {
             reason: "notes.txt: stopped".into(),
         };
         assert_eq!(format!("{event:?}"), "FilesPartlySent(from 1)");
+        // One file of a send: which place, and whether it goes, never its name.
+        for (result, told) in [
+            (Ok(()), "ok: true"),
+            (Err("notes.txt is gone".to_owned()), "ok: false"),
+        ] {
+            let event = MatrixEvent::FileOfSend {
+                send: 3,
+                at: 1,
+                result,
+            };
+            for said in [format!("{event:?}"), event.describe()] {
+                assert_eq!(said, format!("FileOfSend(file 1, {told})"));
+            }
+        }
         // Big uploads cut off: how many, never the room or the name.
         let event = MatrixEvent::BigUploadsInterrupted {
             uploads: vec![Interrupted {
@@ -12945,6 +13008,7 @@ mod tests {
             room_id: "!room:localhost".to_owned(),
             text: "kept before freeze".to_owned(),
             below_stored: false,
+            tell: false,
         });
         handle.send(MatrixCmd::Paginate {
             room_id: "!none:localhost".to_owned(),
@@ -12983,6 +13047,7 @@ mod tests {
             room_id: "!room:localhost".to_owned(),
             text: "late fenced draft".to_owned(),
             below_stored: false,
+            tell: false,
         });
         handle.send(MatrixCmd::ResumeSync);
         tokio::time::sleep(Duration::from_millis(200)).await;

@@ -72,8 +72,8 @@ pub(crate) use attach::Scope;
 pub use attach::{AttachState, ReloadLoses};
 #[cfg(not(target_family = "wasm"))]
 pub use drafts::{
-    PendingDraftsLoad, empty_pending_drafts_in_place, load_pending_drafts_for_user,
-    write_pending_drafts,
+    PendingDraftsFile, PendingDraftsLoad, empty_pending_drafts_in_place,
+    load_pending_drafts_for_user, write_pending_drafts,
 };
 pub use emoji_browser::{
     BrowserEmojiEntry, BrowserEmojiSection, BrowserEmojiState, BrowserQuickReact,
@@ -4625,17 +4625,7 @@ impl App {
                 typing: false,
             });
         }
-        // An edit belongs to its room; any aside draft whose command became plain text
-        // returns to the composer before the draft is saved to the store.
-        self.cancel_compose();
-        self.reclaim_aside_if_plain();
-        self.save_draft();
-        // If the carried command was cleared to empty, put its aside draft (and marks)
-        // back onto the room; if a command is still typed, its own marks stay with it
-        // while the aside draft and its marks stay together in `drafts.aside`.
-        if self.composer.text().trim().is_empty() {
-            self.restore_aside_draft();
-        }
+        self.settle_draft();
         let draft = self.composer.take();
         if let Some(room) = self.open_index().and_then(|open| self.rooms.get_mut(open)) {
             let old_id = room.id.clone();
@@ -6037,6 +6027,20 @@ impl App {
             if self.timeline.selected.is_none() {
                 self.set_focus(Pane::Composer);
             }
+        }
+    }
+
+    /// Before the open conversation is left, for another one or for none: an edit is given up,
+    /// as it belongs to the messages there, and the unsent text goes to the store while it
+    /// still is the open draft. A draft kept aside for a command that has become plain text, or
+    /// was deleted, is in the composer again after that, with its marks: else it would be
+    /// hidden there at the return. One whose command is still typed stays aside.
+    fn settle_draft(&mut self) {
+        self.cancel_compose();
+        self.reclaim_aside_if_plain();
+        self.save_draft();
+        if self.composer.text().trim().is_empty() {
+            self.restore_aside_draft();
         }
     }
 
@@ -7461,6 +7465,7 @@ impl App {
                 #[cfg(not(target_family = "wasm"))]
                 if !self.is_demo() && !self.offline_drafts.is_file_applied_for(&user_id) {
                     self.pending_drafts_load_user = Some(user_id.clone());
+                    self.offline_drafts.file_due_for(&user_id);
                 }
                 self.user_id = Some(user_id);
                 self.send_matrix(MatrixCmd::Previews(self.room_previews));
@@ -7793,6 +7798,9 @@ impl App {
             MatrixEvent::CrossSigningSetUp(result) => self.on_cross_signing_set_up(result),
             MatrixEvent::UploadLimit(bytes) => self.attach.limit = Some(bytes),
             MatrixEvent::FilesNotSent { send, reason } => self.on_files_not_sent(send, reason),
+            MatrixEvent::FileOfSend { send, at, result } => {
+                self.on_file_of_send(send, at, result);
+            }
             MatrixEvent::FilesSent(send) => self.on_files_sent(send),
             MatrixEvent::FilesPartlySent { send, from, reason } => {
                 self.on_files_partly_sent(send, from, &reason);
@@ -7827,6 +7835,7 @@ impl App {
                     self.on_stored_draft(room_id, thread, text);
                 }
             }
+            MatrixEvent::DraftSaved { room_id, thread } => self.on_draft_saved(room_id, thread),
             MatrixEvent::DraftNotSaved { room_id, thread } => {
                 self.on_draft_not_saved(room_id, thread);
             }
@@ -8309,6 +8318,7 @@ impl App {
         }
         let before = self.keys_place();
         self.look_at_unseen_draft(input);
+        self.look_at_files_back(input);
         // (Esc held down asks nothing and answers nothing: `on_modal_key`.)
         let esc_held = matches!(
             &event,
@@ -8780,6 +8790,7 @@ impl App {
             self.cancel_compose();
             return true;
         }
+        let waits = self.unseen_draft_in_caption().map(str::to_owned);
         // What is attached goes with the draft.
         let had_files = self.clear_attachments();
         // Also with nothing typed: a reply or an edit that was begun is given up (an
@@ -8788,6 +8799,7 @@ impl App {
         if !self.composer.is_empty() || composing {
             // A stored draft that came above it in this very moment was not meant.
             let unseen = self.unseen_draft_in_composer().map(str::to_owned);
+            let unseen = unseen.or(waits);
             let marks = self.take_marks_of_unseen(unseen.as_ref().map_or(0, String::len));
             self.composer.take();
             self.clear_completion_marks();

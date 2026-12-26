@@ -775,6 +775,7 @@ impl Hub {
             | MatrixEvent::EmoteBytes { .. }
             | MatrixEvent::UploadLimit(_)
             | MatrixEvent::FilesNotSent { .. }
+            | MatrixEvent::FileOfSend { .. }
             | MatrixEvent::FilesSent(_)
             | MatrixEvent::FilesPartlySent { .. }
             | MatrixEvent::TextQueued(_)
@@ -787,6 +788,7 @@ impl Hub {
             | MatrixEvent::SearchResults { .. }
             | MatrixEvent::Draft { .. }
             | MatrixEvent::DraftNotSaved { .. }
+            | MatrixEvent::DraftSaved { .. }
             | MatrixEvent::IgnoredUsers(_)
             | MatrixEvent::IgnoreResult { .. }
             | MatrixEvent::ReportResult(_)

@@ -3,7 +3,7 @@
 //! [`Verifier`]; the other device is moved by hand. And what becomes of the people the
 //! account had verified when its identity is replaced.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -11,6 +11,7 @@ use matrix_sdk::authentication::matrix::MatrixSession;
 use matrix_sdk::authentication::oauth::{ClientId, OAuthSession, UserSession};
 use matrix_sdk::config::{StoreConfig, SyncSettings};
 use matrix_sdk::encryption::identities::UserIdentity;
+use matrix_sdk::ruma::api::client::keys::claim_keys::v3::Response as KeysClaimResponse;
 use matrix_sdk::ruma::api::client::keys::get_keys::v3::Response as KeysQueryResponse;
 use matrix_sdk::ruma::api::client::keys::upload_keys::v3::Response as KeysUploadResponse;
 use matrix_sdk::ruma::api::client::keys::upload_signatures::v3::Response as SignaturesResponse;
@@ -33,10 +34,10 @@ use matrix_sdk_base::crypto::{
 use serde_json::{Value, json};
 
 use super::{
-    Answer, DeviceTrust, Identity, IdentityChecks, NoSignature, SET_UP_ELSEWHERE, Security,
-    SetUpOutcome, THIS_DEVICE_FIRST, TWO_AT_ONCE, Target, UNPUBLISHED, Verifier, VerifyCmd,
-    VerifyStage, VerifyUpdate, no_signature, own_identity_verified, recovery_to_ask, security,
-    set_up_cross_signing, watch_security,
+    Answer, DeviceTrust, Identity, IdentityChecks, KEY_WAIT, MAX_SECRET_RETRIES, NoSignature,
+    SET_UP_ELSEWHERE, Security, SetUpOutcome, THIS_DEVICE_FIRST, TWO_AT_ONCE, Target, UNPUBLISHED,
+    Verifier, VerifyCmd, VerifyStage, VerifyUpdate, has_signing_keys, no_signature,
+    own_identity_verified, recovery_to_ask, security, set_up_cross_signing, watch_security,
 };
 use crate::identity::{IdentityKey, Warning};
 use crate::matrix::crypto_handle::CryptoHandle;
@@ -89,6 +90,10 @@ struct Home {
     down: bool,
     /// It passes messages between devices on, and its answers are lost on the way.
     loses_answers: bool,
+    /// Answers `m.key.verification.cancel` slowly (`Reply::Late`), delivering it to `from_us`
+    /// only after a short delay (modeling a slow network where a new request could overtake
+    /// the withdrawal of a failed one).
+    cancel_late: bool,
     /// What it answers to the next messages between devices, which get no further.
     refuses: VecDeque<Reply>,
     /// It takes keys, and does not say which ones there are.
@@ -101,6 +106,21 @@ struct Home {
     chat: Option<Value>,
     for_us: Vec<Value>,
     from_us: VecDeque<Value>,
+    /// Uploaded one-time keys per device, for `KeysClaim` in secret-sharing tests.
+    one_time_keys: BTreeMap<String, VecDeque<(String, Value)>>,
+    /// Hold `m.key.verification.done` from our device until released, so outgoing
+    /// `m.secret.request`s overtake it on the way to the other device.
+    hold_ours_done: bool,
+    held_ours_done: Vec<Value>,
+    /// Hold initial `m.secret.request` events for these secret names until released, so
+    /// only the remaining secret requests overtake `done` (partial loss).
+    hold_secret_names: Vec<String>,
+    held_secret_requests: Vec<Value>,
+    /// Hold encrypted to-device events (`m.secret.send`) from the other device instead of
+    /// delivering them immediately.
+    hold_other_encrypted: Option<Vec<Value>>,
+    /// Drop encrypted to-device events from the other device permanently.
+    drop_other_encrypted: bool,
     /// The other device cannot send its signatures now: they wait here.
     held: Option<Vec<Value>>,
 }
@@ -187,6 +207,19 @@ impl Home {
         }
     }
 
+    /// Releases any held `m.key.verification.done` from our device, followed by any held
+    /// `m.secret.request`s (modeling partial loss where those arrived after `done`).
+    fn release_ours_done(&mut self) {
+        self.hold_ours_done = false;
+        self.hold_secret_names.clear();
+        for ev in self.held_ours_done.drain(..) {
+            self.from_us.push_back(ev);
+        }
+        for ev in self.held_secret_requests.drain(..) {
+            self.from_us.push_back(ev);
+        }
+    }
+
     fn answer(&mut self, request: &fake::Request) -> Option<Value> {
         let body = || serde_json::from_str::<Value>(&request.body).unwrap();
         let path = request.path.as_str();
@@ -206,9 +239,16 @@ impl Home {
         } else if path.ends_with("/keys/query") {
             self.keys()
         } else if path.ends_with("/keys/upload") {
-            let keys = &body()["device_keys"];
+            let uploaded = body();
+            let keys = &uploaded["device_keys"];
             if keys.is_object() {
                 self.devices.insert(OURS.to_owned(), keys.clone());
+            }
+            if let Some(otks) = uploaded["one_time_keys"].as_object() {
+                let queue = self.one_time_keys.entry(OURS.to_owned()).or_default();
+                for (id, key) in otks {
+                    queue.push_back((id.clone(), key.clone()));
+                }
             }
             json!({ "one_time_key_counts": { "signed_curve25519": 50 } })
         } else if path.ends_with("/keys/device_signing/upload") {
@@ -230,8 +270,19 @@ impl Home {
             let to = &body()["messages"][me().as_str()];
             let to = to.as_object().into_iter().flatten();
             for (_, content) in to.filter(|(device, _)| *device != OURS && *device != THIRD) {
-                self.from_us
-                    .push_back(json!({ "type": kind, "sender": me(), "content": content }));
+                let ev = json!({ "type": kind, "sender": me(), "content": content });
+                if kind == "m.key.verification.done" && self.hold_ours_done {
+                    self.held_ours_done.push(ev);
+                } else if kind == "m.secret.request"
+                    && content["action"] == "request"
+                    && content["name"]
+                        .as_str()
+                        .is_some_and(|name| self.hold_secret_names.iter().any(|h| h == name))
+                {
+                    self.held_secret_requests.push(ev);
+                } else {
+                    self.from_us.push_back(ev);
+                }
             }
             json!({})
         } else {
@@ -246,6 +297,7 @@ async fn serving(home: &Arc<Mutex<Home>>) -> fake::Server {
     fake::Server::answering(
         json!({}),
         Box::new(move |request| {
+            let delayed_home = home.clone();
             let mut home = home.lock().unwrap();
             let path = request.path.as_str();
             if home.down || (home.keeps_quiet && path.ends_with("/keys/query")) {
@@ -258,6 +310,27 @@ async fn serving(home: &Arc<Mutex<Home>>) -> fake::Server {
             }
             if home.members_late && path.ends_with("/members") {
                 return Some(Reply::Late(home.answer(request)?.to_string()));
+            }
+            if home.cancel_late && path.contains("/sendToDevice/m.key.verification.cancel/") {
+                let body: Value = serde_json::from_str(&request.body).unwrap();
+                let mut events = Vec::new();
+                if let Some(to) = body["messages"][me().as_str()].as_object() {
+                    for (device, content) in to {
+                        if device != OURS && device != THIRD {
+                            events.push(json!({
+                                "type": "m.key.verification.cancel",
+                                "sender": me(),
+                                "content": content,
+                            }));
+                        }
+                    }
+                }
+                drop(home);
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    delayed_home.lock().unwrap().from_us.extend(events);
+                });
+                return Some(Reply::Late("{}".to_owned()));
             }
             if home.loses_answers && path.contains("/sendToDevice/") {
                 home.answer(request);
@@ -366,6 +439,9 @@ struct Pair {
     third: OlmMachine,
     /// The other one does not ask the server for keys.
     behind: bool,
+    /// Answer `KeysClaim` for the other device so it can establish an Olm session and
+    /// encrypt `m.secret.send` replies to ours.
+    share_secrets: bool,
     verifier: Verifier,
     events: MatrixEventRx,
     /// Everything the app was told, in order.
@@ -431,6 +507,7 @@ impl Pair {
             other,
             third,
             behind: false,
+            share_secrets: false,
             verifier,
             events,
             stages: Vec::new(),
@@ -496,9 +573,20 @@ impl Pair {
         for devices in request.messages.values() {
             for (device, content) in devices {
                 if [OURS, "*"].contains(&device.to_string().as_str()) {
-                    self.home.lock().unwrap().for_us.push(json!({
+                    let ev = json!({
                         "type": request.event_type, "sender": me(), "content": content,
-                    }));
+                    });
+                    let mut home = self.home.lock().unwrap();
+                    if request.event_type.to_string() == "m.room.encrypted" {
+                        if home.drop_other_encrypted {
+                            continue;
+                        }
+                        if let Some(held) = &mut home.hold_other_encrypted {
+                            held.push(ev);
+                            continue;
+                        }
+                    }
+                    home.for_us.push(ev);
                 }
             }
         }
@@ -542,6 +630,34 @@ impl Pair {
                     let answer = KeysUploadResponse::new(serde_json::from_value(counts).unwrap());
                     self.other
                         .mark_request_as_sent(id, AnyIncomingResponse::KeysUpload(&answer))
+                        .await
+                        .unwrap();
+                }
+                AnyOutgoingRequest::KeysClaim(claim) if self.share_secrets => {
+                    let mut claimed = serde_json::Map::new();
+                    {
+                        let mut home = self.home.lock().unwrap();
+                        for (user, devices) in &claim.one_time_keys {
+                            let mut user_map = serde_json::Map::new();
+                            for device in devices.keys() {
+                                if let Some((key_id, key)) = home
+                                    .one_time_keys
+                                    .get_mut(device.as_str())
+                                    .and_then(VecDeque::pop_front)
+                                {
+                                    user_map.insert(device.to_string(), json!({ key_id: key }));
+                                }
+                            }
+                            if !user_map.is_empty() {
+                                claimed.insert(user.to_string(), Value::Object(user_map));
+                            }
+                        }
+                    }
+                    let answer = KeysClaimResponse::new(
+                        serde_json::from_value(Value::Object(claimed)).unwrap(),
+                    );
+                    self.other
+                        .mark_request_as_sent(id, AnyIncomingResponse::KeysClaim(&answer))
                         .await
                         .unwrap();
                 }
@@ -870,6 +986,26 @@ impl Pair {
     /// Both say that they match, and it goes on until the end.
     async fn both_confirm(&mut self, sas: &Sas) {
         self.answers(Answer::Match).await;
+        // Wait for our `mac` to reach the server before the other device sends its `mac`:
+        // `self.other` is a bare `OlmMachine` without `Flow::catch_up`, so if our `done`
+        // (sent on sync) overtook our `mac` (from `sas.confirm()`) into `from_us`, `other`
+        // would drop `done` and never sign.
+        let began = std::time::Instant::now();
+        while !self
+            .home
+            .lock()
+            .unwrap()
+            .from_us
+            .iter()
+            .any(|ev| ev["type"] == "m.key.verification.mac")
+        {
+            assert!(
+                began.elapsed() < Duration::from_secs(20),
+                "our mac never reached the server: {:?}",
+                self.stages
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         self.they_confirm(sas).await;
         self.until("the end", |pair| {
             pair.stage().is_some_and(VerifyStage::is_final)
@@ -905,6 +1041,30 @@ impl Pair {
             .iter()
             .any(|status| status.device == DeviceTrust::Verified)
     }
+
+    /// `request_id`s of every `m.secret.request` (action `"request"`) sent by our device
+    /// for `secret_name`.
+    fn secret_requests(&self, secret_name: &str) -> Vec<String> {
+        secret_requests_on(&self.server, secret_name)
+    }
+
+    /// How many `m.dummy` nudges our device sent to itself (`send_queued`).
+    fn dummy_nudges(&self) -> usize {
+        self.server
+            .requests()
+            .into_iter()
+            .filter(|request| request.path.contains("/sendToDevice/m.dummy/"))
+            .count()
+    }
+
+    /// Whether our device holds all three private cross-signing keys.
+    async fn has_all_cross_signing(&self) -> bool {
+        self.client
+            .encryption()
+            .cross_signing_status()
+            .await
+            .is_some_and(|status| status.is_complete())
+    }
 }
 
 const THIS: bool = true;
@@ -928,6 +1088,738 @@ async fn a_verified_device_verifies_this_one() {
     pair.verifier.abandon().await;
 }
 
+/// `request_id`s of every `m.secret.request` (action `"request"`) recorded by `server`
+/// for `secret_name`.
+fn secret_requests_on(server: &fake::Server, secret_name: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    for request in server.requests() {
+        if !request.path.contains("/sendToDevice/m.secret.request/") {
+            continue;
+        }
+        let Ok(body) = serde_json::from_str::<Value>(&request.body) else {
+            continue;
+        };
+        let to = body["messages"][me().as_str()].as_object();
+        for (_, content) in to.into_iter().flatten() {
+            if content["action"] == "request"
+                && content["name"] == secret_name
+                && let Some(id) = content["request_id"].as_str()
+            {
+                ids.push(id.to_owned());
+            }
+        }
+    }
+    ids
+}
+
+/// Retry schedule for tests that expect secret recovery after dropped initial requests,
+/// spaced far enough apart that each retry is flushed to the wire before the next slot
+/// even under heavy CPU load.
+const RETRY_KEY_WAIT: [(Duration, bool); 6] = [
+    (Duration::ZERO, false),
+    (Duration::from_millis(200), false),
+    (Duration::from_millis(200), true),
+    (Duration::from_millis(400), false),
+    (Duration::from_millis(1000), true),
+    (Duration::from_millis(600), false),
+];
+
+/// Schedule with three `ask` slots spaced cleanly apart to confirm `MAX_SECRET_RETRIES`
+/// hard-caps at two distinct retries on the wire even under heavy load.
+const THREE_ASK_WAIT: [(Duration, bool); 6] = [
+    (Duration::ZERO, false),
+    (Duration::from_millis(300), true),
+    (Duration::from_millis(1200), true),
+    (Duration::from_millis(1200), true),
+    (Duration::from_millis(600), false),
+    (Duration::from_millis(300), false),
+];
+
+/// Schedule whose first ask slot sits seconds after `Done`, so tests asserting that timely
+/// keys or cancellation prevent a retry never race the retry clock under heavy load.
+const DELAYED_KEY_WAIT: [(Duration, bool); 6] = [
+    (Duration::ZERO, false),
+    (Duration::from_millis(100), false),
+    (Duration::from_millis(200), false),
+    (Duration::from_millis(500), false),
+    (Duration::from_millis(2200), true),
+    (Duration::from_millis(600), false),
+];
+
+/// All three cross-signing secret names.
+const CROSS_SIGNING_SECRETS: [&str; 3] = [
+    "m.cross_signing.master",
+    "m.cross_signing.self_signing",
+    "m.cross_signing.user_signing",
+];
+
+/// When the old device has not yet marked this device trusted when the initial
+/// `m.secret.request`s arrive (in real sessions typically because this device's `done`
+/// overtook its `mac`, or if secret requests arrive before `done`), the old device drops
+/// them all as untrusted. Once the old device signs this one, asking again recovers all
+/// three cross-signing keys.
+#[tokio::test(flavor = "multi_thread")]
+async fn secret_requests_that_overtake_done_are_asked_again() {
+    let mut pair = Pair::new(OTHER).await;
+    pair.share_secrets = true;
+    pair.verifier.key_wait = &RETRY_KEY_WAIT;
+    pair.home.lock().unwrap().hold_ours_done = true;
+
+    let sas = pair.we_ask(VerifyCmd::Request).await;
+    // New device confirms first; old device confirms into WaitingForDone and sends mac + done.
+    pair.answers(Answer::Match).await;
+    pair.they_confirm(&sas).await;
+
+    // Wait until our initial secret requests have been sent AND delivered to `other` while
+    // our `done` is still held, so `other` drops them as untrusted.
+    pair.until(
+        "initial secret requests dropped by untrusted peer",
+        |pair| {
+            !pair.home.lock().unwrap().held_ours_done.is_empty()
+                && CROSS_SIGNING_SECRETS
+                    .iter()
+                    .all(|name| pair.secret_requests(name).len() == 1)
+        },
+    )
+    .await;
+    for _ in 0..3 {
+        pair.round().await;
+    }
+    assert!(!pair.has_all_cross_signing().await);
+
+    // Now `done` reaches `other`, which marks ours verified and uploads its signature.
+    pair.home.lock().unwrap().release_ours_done();
+    pair.until("verified with all signing keys after retry", |pair| {
+        pair.stage() == Some(&VerifyStage::Done)
+            && pair.status.last().is_some_and(|s| {
+                s.device == DeviceTrust::Verified && s.signing_keys && s.master_key
+            })
+    })
+    .await;
+    assert!(pair.has_all_cross_signing().await);
+    assert!(pair.dummy_nudges() >= 1);
+    for name in CROSS_SIGNING_SECRETS {
+        assert!(
+            pair.secret_requests(name).len() >= 2,
+            "{name} should have been re-requested"
+        );
+    }
+    pair.verifier.abandon().await;
+}
+
+/// Partial race loss: only one secret request overtakes `done` and is dropped by the old
+/// device, while the other two arrive after `done` and succeed immediately (tested both
+/// when the dropped key is `master` — where `has_signing_keys` is already true — and when
+/// it is `user_signing`). Only the missing secret is asked for again.
+#[tokio::test(flavor = "multi_thread")]
+async fn partial_secret_loss_when_some_requests_overtake_done_recovers_missing_keys() {
+    for (dropped, kept) in [
+        (
+            "m.cross_signing.master",
+            [
+                "m.cross_signing.self_signing",
+                "m.cross_signing.user_signing",
+            ],
+        ),
+        (
+            "m.cross_signing.user_signing",
+            ["m.cross_signing.master", "m.cross_signing.self_signing"],
+        ),
+    ] {
+        const PARTIAL_KEY_WAIT: [(Duration, bool); 6] = [
+            (Duration::ZERO, false),
+            (Duration::from_millis(500), false),
+            (Duration::from_millis(2000), true),
+            (Duration::from_millis(500), false),
+            (Duration::from_millis(2000), true),
+            (Duration::from_millis(1000), false),
+        ];
+        let mut pair = Pair::new(OTHER).await;
+        pair.share_secrets = true;
+        pair.verifier.key_wait = &PARTIAL_KEY_WAIT;
+        {
+            let mut home = pair.home.lock().unwrap();
+            home.hold_ours_done = true;
+            home.hold_secret_names = kept.iter().map(|s| (*s).to_owned()).collect();
+        }
+
+        let sas = pair.we_ask(VerifyCmd::Request).await;
+        pair.answers(Answer::Match).await;
+        pair.they_confirm(&sas).await;
+
+        pair.until(
+            "the overtaking secret request reaches peer before done",
+            |pair| {
+                let home = pair.home.lock().unwrap();
+                !home.held_ours_done.is_empty()
+                    && home.held_secret_requests.len() == kept.len()
+                    && pair.secret_requests(dropped).len() == 1
+            },
+        )
+        .await;
+        // Let `other` process and drop the overtaking request while `done` is still held.
+        for _ in 0..3 {
+            pair.round().await;
+        }
+        // Release `done` followed by the two kept requests: `other` serves those two, but
+        // the dropped one is still missing until our retry asks for it.
+        pair.home.lock().unwrap().release_ours_done();
+        pair.until("all cross-signing keys recovered", |pair| {
+            pair.stage() == Some(&VerifyStage::Done)
+                && pair
+                    .status
+                    .last()
+                    .is_some_and(|s| s.signing_keys && s.master_key)
+        })
+        .await;
+        assert!(pair.has_all_cross_signing().await, "dropped={dropped}");
+        assert!(
+            pair.secret_requests(dropped).len() >= 2,
+            "dropped={dropped} should be requested again"
+        );
+        for name in kept {
+            assert_eq!(
+                pair.secret_requests(name).len(),
+                1,
+                "already-received {name} should not be requested again (dropped={dropped})"
+            );
+        }
+        pair.verifier.abandon().await;
+    }
+}
+
+/// A slow first answer (3 to 9 s) whose reply arrives after our retry at 3 s replaced its
+/// `request_id` in the store is dropped by the SDK; the second question's reply must still
+/// arrive before retry #2 (at 15 s) and bring all keys intact. Uses the real production
+/// `KEY_WAIT` schedule.
+#[tokio::test(flavor = "multi_thread")]
+async fn slow_first_secret_reply_dropped_after_retry_is_recovered_by_the_second_request() {
+    let mut pair = Pair::new(OTHER).await;
+    pair.share_secrets = true;
+    // Use the exact production `KEY_WAIT` (retries at 3 s and 15 s). Hold the signature
+    // until all 3 encrypted R1 replies are captured so `await_signing_keys` starts its
+    // 3 s clock only after R1's replies are safely stashed, even under heavy load.
+    {
+        let mut home = pair.home.lock().unwrap();
+        home.held = Some(Vec::new());
+        home.hold_other_encrypted = Some(Vec::new());
+    }
+
+    let sas = pair.we_ask(VerifyCmd::Request).await;
+    // Old device confirms first, so it trusts ours immediately and answers R1.
+    pair.they_confirm(&sas).await;
+    pair.until("mac arrives", |pair| {
+        matches!(pair.stage(), Some(VerifyStage::Compare { .. }))
+    })
+    .await;
+    pair.answers(Answer::Match).await;
+    pair.until("first encrypted secret replies held before Done", |pair| {
+        let home = pair.home.lock().unwrap();
+        home.held.as_ref().is_some_and(|h| !h.is_empty())
+            && home
+                .hold_other_encrypted
+                .as_ref()
+                .is_some_and(|held| held.len() >= 3)
+    })
+    .await;
+    // Stash R1's encrypted replies separately so they stay delayed past the 3 s retry.
+    let slow_first_replies: Vec<Value> = std::mem::take(
+        pair.home
+            .lock()
+            .unwrap()
+            .hold_other_encrypted
+            .as_mut()
+            .unwrap(),
+    );
+    for name in CROSS_SIGNING_SECRETS {
+        assert_eq!(pair.secret_requests(name).len(), 1);
+    }
+    assert!(!has_signing_keys(&pair.client).await);
+
+    // Release the signature so `OURS` transitions to `Done` and starts `KEY_WAIT` at t=0.
+    pair.home.lock().unwrap().other_is_back();
+    pair.until("verified with signature", |pair| {
+        pair.stage() == Some(&VerifyStage::Done)
+    })
+    .await;
+    let done_at = std::time::Instant::now();
+
+    // Wait for production retry #1 at 3 s to replace R1 with R2 and send R2 to `other`.
+    pair.until("retry #1 sent with new request_id", |pair| {
+        CROSS_SIGNING_SECRETS
+            .iter()
+            .all(|name| pair.secret_requests(name).len() == 2)
+    })
+    .await;
+    for name in CROSS_SIGNING_SECRETS {
+        let ids = pair.secret_requests(name);
+        assert_ne!(ids[0], ids[1], "{name} retry must use a fresh request_id");
+    }
+    // Wait until at least 4 s after Done (inside the 3–9 s slow-reply window) before
+    // delivering the slow first replies, while keeping R2's replies held for a beat.
+    while done_at.elapsed() < Duration::from_secs(4) {
+        pair.round().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    pair.until("R2 replies produced by peer", |pair| {
+        pair.home
+            .lock()
+            .unwrap()
+            .hold_other_encrypted
+            .as_ref()
+            .is_some_and(|held| held.len() >= 3)
+    })
+    .await;
+    // Deliver ONLY the slow R1 replies now (~4 s) and confirm the SDK drops them because
+    // R2 replaced R1 in the store.
+    pair.home.lock().unwrap().for_us.extend(slow_first_replies);
+    for _ in 0..4 {
+        pair.round().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        !has_signing_keys(&pair.client).await,
+        "SDK must drop slow R1 replies after R2 replaced them"
+    );
+
+    // Now release R2's replies (~4.5–5 s, well before retry #2 at 15 s): R2 brings all keys.
+    {
+        let mut home = pair.home.lock().unwrap();
+        let second_replies = home.hold_other_encrypted.take().unwrap();
+        home.for_us.extend(second_replies);
+    }
+    pair.until("R2 replies deliver all signing keys", |pair| {
+        pair.status
+            .last()
+            .is_some_and(|s| s.signing_keys && s.master_key)
+    })
+    .await;
+    assert!(pair.has_all_cross_signing().await);
+    for name in CROSS_SIGNING_SECRETS {
+        assert_eq!(
+            pair.secret_requests(name).len(),
+            2,
+            "retry #2 should not fire once R2 brought {name}"
+        );
+    }
+    pair.verifier.abandon().await;
+}
+
+/// When keys arrive promptly on the first request, no second request is ever sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn keys_that_arrive_in_time_cause_no_second_request() {
+    let mut pair = Pair::new(OTHER).await;
+    pair.share_secrets = true;
+    pair.verifier.key_wait = &DELAYED_KEY_WAIT;
+
+    let sas = pair.we_ask(VerifyCmd::Request).await;
+    // Old device confirms first so initial secret requests succeed immediately.
+    pair.they_confirm(&sas).await;
+    pair.answers(Answer::Match).await;
+    pair.until("verified with all keys and watcher done", |pair| {
+        pair.stage() == Some(&VerifyStage::Done)
+            && !pair.is_busy()
+            && pair
+                .status
+                .last()
+                .is_some_and(|s| s.signing_keys && s.master_key)
+    })
+    .await;
+    // `await_signing_keys` has already exited cleanly (`!is_busy()`); run a few more sync
+    // rounds to ensure no late request is queued.
+    for _ in 0..5 {
+        pair.round().await;
+    }
+    assert!(pair.has_all_cross_signing().await);
+    for name in CROSS_SIGNING_SECRETS {
+        assert_eq!(
+            pair.secret_requests(name).len(),
+            1,
+            "{name} arrived in time and must not be requested twice"
+        );
+    }
+    pair.verifier.abandon().await;
+}
+
+/// If the other device never answers, secret requests are retried at most twice — both in
+/// the production `KEY_WAIT` schedule and under the hard `MAX_SECRET_RETRIES` cap.
+#[tokio::test(flavor = "multi_thread")]
+async fn missing_keys_are_retried_at_most_twice() {
+    // Check the production schedule invariants directly.
+    let retry_times: Vec<Duration> = KEY_WAIT
+        .iter()
+        .scan(Duration::ZERO, |acc, &(delay, ask)| {
+            *acc += delay;
+            Some((*acc, ask))
+        })
+        .filter_map(|(at, ask)| ask.then_some(at))
+        .collect();
+    assert_eq!(retry_times.len(), usize::from(MAX_SECRET_RETRIES));
+    assert_eq!(
+        retry_times,
+        [Duration::from_secs(3), Duration::from_secs(15)]
+    );
+
+    let mut pair = Pair::new(OTHER).await;
+    pair.share_secrets = true;
+    // Even with 3 `ask` slots in the schedule, `MAX_SECRET_RETRIES` caps at 2.
+    pair.verifier.key_wait = &THREE_ASK_WAIT;
+    pair.home.lock().unwrap().drop_other_encrypted = true;
+
+    let sas = pair.we_ask(VerifyCmd::Request).await;
+    pair.both_confirm(&sas).await;
+    assert_eq!(pair.ended(), (THIS, "Done".to_owned()));
+    pair.until("key wait finishes", |pair| !pair.is_busy())
+        .await;
+    for _ in 0..10 {
+        pair.round().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!pair.has_all_cross_signing().await);
+    for name in CROSS_SIGNING_SECRETS {
+        assert_eq!(
+            pair.secret_requests(name).len(),
+            1 + usize::from(MAX_SECRET_RETRIES),
+            "{name}: 1 initial request + at most 2 retries"
+        );
+    }
+    pair.verifier.abandon().await;
+}
+
+/// No secret retry is sent while the other device's signature on this device is still
+/// missing; once the signature arrives, asking again brings all keys.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_secret_retry_before_the_other_device_signs_this_one() {
+    let mut pair = Pair::new(OTHER).await;
+    pair.share_secrets = true;
+    pair.verifier.key_wait = &RETRY_KEY_WAIT;
+    {
+        let mut home = pair.home.lock().unwrap();
+        home.held = Some(Vec::new());
+        home.hold_ours_done = true;
+    }
+
+    let sas = pair.we_ask(VerifyCmd::Request).await;
+    pair.answers(Answer::Match).await;
+    pair.they_confirm(&sas).await;
+
+    // Initial requests overtake `done` and are dropped by `other`.
+    pair.until("initial requests dropped while done held", |pair| {
+        !pair.home.lock().unwrap().held_ours_done.is_empty()
+            && CROSS_SIGNING_SECRETS
+                .iter()
+                .all(|name| pair.secret_requests(name).len() == 1)
+    })
+    .await;
+    for _ in 0..3 {
+        pair.round().await;
+    }
+    // Release `done` so `other` signs into `held` (not yet visible on the server).
+    pair.home.lock().unwrap().release_ours_done();
+    pair.until("reaches Unsigned while signature is held", |pair| {
+        pair.stage() == Some(&VerifyStage::Unsigned)
+    })
+    .await;
+    // Wait past `RETRY_KEY_WAIT`'s first retry time (400 ms), bounded well below
+    // `ASK_FOR_SIGNATURE` (10 s in tests) so the signature release below still lands in
+    // time even under heavy load.
+    let unsigned_at = std::time::Instant::now();
+    while unsigned_at.elapsed() < Duration::from_millis(800) {
+        pair.round().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for name in CROSS_SIGNING_SECRETS {
+        assert_eq!(
+            pair.secret_requests(name).len(),
+            1,
+            "{name} must not be retried before the other device's signature arrives"
+        );
+    }
+
+    // Now the signature reaches the server: verification turns Done and retries bring keys.
+    pair.home.lock().unwrap().other_is_back();
+    pair.until("Done and all keys arrived after signature", |pair| {
+        pair.stage() == Some(&VerifyStage::Done)
+            && pair
+                .status
+                .last()
+                .is_some_and(|s| s.signing_keys && s.master_key)
+    })
+    .await;
+    assert!(pair.has_all_cross_signing().await);
+    pair.verifier.abandon().await;
+}
+
+/// Stopping the verifier (logout) or starting a second verification cancels any pending
+/// secret retry from the finished verification.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_secret_retry_after_logout_or_second_verification() {
+    // First ask is 2.5 s after Done: plenty of headroom for `stop()` or flow 2 to cancel
+    // `await_signing_keys` even under heavy load, then we wait past 2.5 s to confirm 0 retries.
+    const CANCEL_KEY_WAIT: [(Duration, bool); 4] = [
+        (Duration::ZERO, false),
+        (Duration::from_millis(2500), true),
+        (Duration::from_millis(500), true),
+        (Duration::from_millis(200), false),
+    ];
+
+    // Case 1: logout (`stop`) right after Done, before the first retry fires.
+    {
+        let mut pair = Pair::new(OTHER).await;
+        pair.share_secrets = true;
+        pair.verifier.key_wait = &CANCEL_KEY_WAIT;
+        pair.home.lock().unwrap().drop_other_encrypted = true;
+
+        let sas = pair.we_ask(VerifyCmd::Request).await;
+        pair.both_confirm(&sas).await;
+        assert_eq!(pair.ended(), (THIS, "Done".to_owned()));
+        let done_at = std::time::Instant::now();
+        for name in CROSS_SIGNING_SECRETS {
+            assert_eq!(pair.secret_requests(name).len(), 1);
+        }
+        pair.verifier.stop().await;
+        if let Some(left) = Duration::from_millis(3000).checked_sub(done_at.elapsed()) {
+            tokio::time::sleep(left).await;
+        }
+        pair.client
+            .sync_once(SyncSettings::default())
+            .await
+            .unwrap();
+        for name in CROSS_SIGNING_SECRETS {
+            assert_eq!(
+                secret_requests_on(&pair.server, name).len(),
+                1,
+                "{name} must not be retried after logout"
+            );
+        }
+    }
+
+    // Case 2: a second verification begins right after Done, before the first retry fires.
+    {
+        let mut pair = Pair::new(OTHER).await;
+        pair.share_secrets = true;
+        pair.verifier.key_wait = &CANCEL_KEY_WAIT;
+        pair.home.lock().unwrap().drop_other_encrypted = true;
+
+        let sas = pair.we_ask(VerifyCmd::Request).await;
+        let flow1 = sas.flow_id().as_str().to_owned();
+        pair.both_confirm(&sas).await;
+        assert_eq!(pair.ended(), (THIS, "Done".to_owned()));
+        let done_at = std::time::Instant::now();
+        // Let both sides finish and garbage-collect flow 1's Done request before flow 2
+        // begins: `matrix-sdk-crypto` 0.21's `insert_request` cancels both when an old
+        // `Done` request has not yet been swept by a subsequent sync (`garbage_collect`).
+        while !sas.is_done()
+            || pair
+                .client
+                .encryption()
+                .get_verification_request(me(), &flow1)
+                .await
+                .is_some()
+            || pair.other.get_verification_request(me(), &flow1).is_some()
+        {
+            assert!(
+                done_at.elapsed() < Duration::from_secs(10),
+                "flow 1 was never swept"
+            );
+            pair.round().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Start a second verification (aborts `await_signing_keys` of flow 1).
+        pair.verifier.handle(VerifyCmd::Request).await;
+        pair.until("second verification starts", |pair| {
+            pair.stage() == Some(&VerifyStage::Waiting)
+        })
+        .await;
+        while done_at.elapsed() < Duration::from_millis(3000) {
+            pair.round().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        for name in CROSS_SIGNING_SECRETS {
+            assert_eq!(
+                pair.secret_requests(name).len(),
+                1,
+                "{name} must not be retried once a second verification has begun"
+            );
+        }
+        pair.verifier.abandon().await;
+    }
+}
+
+/// Measured real-browser race: both devices confirm within one round trip, and the new
+/// device's `done` arrives at the verified old device (`OURS`) ahead of its own `mac` in
+/// the same sync answer (`[done, mac]`). `on_request(Done)` immediately invokes
+/// `catch_up`, which feeds `done` back to `Sas` and hurries the queued signature upload
+/// (`m.dummy`) instead of waiting for a 30 s encryption sync poll.
+#[tokio::test(flavor = "multi_thread")]
+async fn done_before_mac_at_old_device_uploads_signature_at_once() {
+    let mut pair = Pair::new(OURS).await;
+    let theirs = pair.they_ask().await;
+    // New device (`OTHER`) confirms first; hold its `mac` so `done` can overtake it.
+    let (mac_requests, signature) = theirs.confirm().await.unwrap();
+    assert!(signature.is_none());
+    // Old device (`OURS`) confirms and sends its `mac` to `home.from_us`. Wait without
+    // calling `sync_once` so `OURS` sees neither `done` nor `mac` until we batch them.
+    pair.answers(Answer::Match).await;
+    let began = std::time::Instant::now();
+    loop {
+        pair.take_events();
+        let mac_sent = pair
+            .home
+            .lock()
+            .unwrap()
+            .from_us
+            .iter()
+            .any(|ev| ev["type"] == "m.key.verification.mac");
+        if mac_sent && pair.stage() == Some(&VerifyStage::Confirmed) {
+            break;
+        }
+        assert!(
+            began.elapsed() < Duration::from_secs(20),
+            "OURS never confirmed and sent mac: {:?}",
+            pair.stages
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Deliver `OURS`'s `mac` to `OTHER` so `OTHER` queues its `done`.
+    let came: Vec<_> = pair.home.lock().unwrap().from_us.drain(..).collect();
+    let mut changed = DeviceLists::new();
+    changed.changed.push(me().to_owned());
+    let changes = EncryptionSyncChanges {
+        to_device_events: came
+            .iter()
+            .map(|event| Raw::from_json_string(event.to_string()).unwrap())
+            .collect(),
+        changed_devices: &changed,
+        one_time_keys_counts: &serde_json::from_value(json!({ "signed_curve25519": 50 })).unwrap(),
+        unused_fallback_keys: None,
+        next_batch_token: None,
+    };
+    let settings = DecryptionSettings {
+        sender_device_trust_requirement: TrustRequirement::Untrusted,
+    };
+    pair.other
+        .receive_sync_changes(changes, &settings)
+        .await
+        .unwrap();
+    // Queue `OTHER`'s `done` into `home.for_us`, then append `OTHER`'s held `mac` directly
+    // behind it so a single sync delivers `[done, mac]` in that exact order.
+    for request in pair.other.outgoing_requests().await.unwrap() {
+        if let AnyOutgoingRequest::ToDeviceRequest(to_device) = request.request() {
+            pair.sends(to_device).await;
+        }
+    }
+    for request in mac_requests {
+        pair.sends_this(request).await;
+    }
+    {
+        let home = pair.home.lock().unwrap();
+        let types: Vec<&str> = home
+            .for_us
+            .iter()
+            .filter_map(|ev| ev["type"].as_str())
+            .collect();
+        let done_pos = types
+            .iter()
+            .position(|t| *t == "m.key.verification.done")
+            .expect("done queued for ours");
+        let mac_pos = types
+            .iter()
+            .position(|t| *t == "m.key.verification.mac")
+            .expect("mac queued for ours");
+        assert!(done_pos < mac_pos, "expected [done, mac], got {types:?}");
+    }
+    let nudges_before = pair.dummy_nudges();
+    let uploads_before = pair
+        .server
+        .requests()
+        .iter()
+        .filter(|r| r.path.ends_with("/signatures/upload"))
+        .count();
+
+    // One sync delivers `[done, mac]` to `OURS`; `catch_up` finishes the comparison and
+    // hurries the queued signature upload via `m.dummy`.
+    pair.client
+        .sync_once(SyncSettings::default())
+        .await
+        .unwrap();
+    pair.until("done and hurry nudge sent", |pair| {
+        pair.stage() == Some(&VerifyStage::Done) && pair.dummy_nudges() > nudges_before
+    })
+    .await;
+    assert_eq!(pair.ended(), (THE_OTHER, "Done".to_owned()));
+    let uploads_after = pair
+        .server
+        .requests()
+        .iter()
+        .filter(|r| r.path.ends_with("/signatures/upload"))
+        .count();
+    assert!(
+        uploads_after > uploads_before,
+        "verified device must upload its signature for the new device immediately"
+    );
+    let other_device = pair
+        .client
+        .encryption()
+        .get_device(me(), OTHER.into())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(other_device.is_verified());
+    pair.verifier.abandon().await;
+}
+
+/// When `done` overtakes `mac`, `Flow::catch_up` feeds `done` back to the SDK outside sync:
+/// once that completes the comparison, it nudges `send_queued` (`m.dummy`) so the queued
+/// signature upload (on the verified device) or secret requests (on the new one) leave right
+/// away instead of waiting for the 30 s encryption sync poll. While `mac` has not arrived
+/// yet, no-op `catch_up` ticks do not spam nudges.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_done_that_overtakes_the_confirmation_hurries_what_was_queued() {
+    for (owner, command, verifies) in [
+        (OTHER, VerifyCmd::Request, THIS),
+        (OURS, the_other(), THE_OTHER),
+    ] {
+        let mut pair = Pair::new(owner).await;
+        let theirs = pair.we_ask(command).await;
+        let ours = pair.client.encryption();
+        let ours = ours
+            .get_verification_request(me(), theirs.flow_id().as_str())
+            .await
+            .unwrap();
+        let (confirmation, signature) = theirs.confirm().await.unwrap();
+        assert!(signature.is_none());
+        pair.answers(Answer::Match).await;
+        pair.until("the word that it is done", |_| ours.is_done())
+            .await;
+        let nudges_before_mac = pair.dummy_nudges();
+        // While `mac` is still on its way, `catch_up` ticks are no-ops and send no nudges.
+        for _ in 0..20 {
+            pair.round().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(pair.stage(), Some(&VerifyStage::Confirmed), "{owner}");
+        assert_eq!(
+            pair.dummy_nudges(),
+            nudges_before_mac,
+            "{owner}: no-op catch_up ticks must not spam m.dummy"
+        );
+        for request in confirmation {
+            pair.sends_this(request).await;
+        }
+        pair.until("the end", |pair| {
+            pair.stage().is_some_and(VerifyStage::is_final)
+        })
+        .await;
+        assert_eq!(pair.ended(), (verifies, "Done".to_owned()));
+        pair.until("catch_up hurried queued outgoing work", |pair| {
+            pair.dummy_nudges() > nudges_before_mac
+        })
+        .await;
+        pair.verifier.abandon().await;
+    }
+}
+
 /// The other one said that they match, too, and went away before it had signed this one:
 /// nobody else counts this device as verified, so it does not call itself that, until the
 /// signature is there.
@@ -941,7 +1833,12 @@ async fn this_device_is_not_called_verified_before_the_other_one_has_signed_it()
     let done = |update: &VerifyUpdate| update.stage == VerifyStage::Done;
     assert!(!pair.stages.iter().any(done), "{:?}", pair.stages);
     assert!(!pair.was_verified(), "{:?}", pair.status);
-    assert!(!pair.home.lock().unwrap().held.as_ref().unwrap().is_empty());
+    pair.until("the other device uploads its signature into held", |pair| {
+        !pair.home.lock().unwrap().held.as_ref().unwrap().is_empty()
+    })
+    .await;
+    assert!(!pair.stages.iter().any(done), "{:?}", pair.stages);
+    assert!(!pair.was_verified(), "{:?}", pair.status);
     pair.home.lock().unwrap().other_is_back();
     pair.until("the signature", |pair| pair.stages.iter().any(done))
         .await;
@@ -1316,6 +2213,190 @@ async fn after_a_request_that_was_not_sent_the_next_one_counts() {
         assert_eq!(pair.ended(), (THIS, "Done".to_owned()), "{arrived}");
         pair.verifier.abandon().await;
     }
+}
+
+/// If a request arrived without its answer and the user asks again while `not_sent` is still
+/// withdrawing the first request over a slow connection, the new flow waits for the cancel
+/// to finish instead of aborting it and letting the other device see two requests at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_request_waits_for_the_cancelled_one_to_be_withdrawn() {
+    let mut pair = Pair::new(OTHER).await;
+    {
+        let mut home = pair.home.lock().unwrap();
+        home.loses_answers = true;
+        home.cancel_late = true;
+    }
+    pair.verifier.handle(VerifyCmd::Request).await;
+    let over = async {
+        while !pair.stage().is_some_and(VerifyStage::is_final) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            pair.take_events();
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), over)
+        .await
+        .expect("first request is never over");
+    assert_eq!(pair.ended(), (THIS, "Cancelled".to_owned()));
+    // Note flow #1's transaction id (it arrived on the server despite the lost 500 answer).
+    let first_flow = pair
+        .home
+        .lock()
+        .unwrap()
+        .from_us
+        .iter()
+        .find(|ev| ev["type"] == "m.key.verification.request")
+        .and_then(|ev| ev["content"]["transaction_id"].as_str())
+        .expect("request #1 arrived at server")
+        .to_owned();
+    pair.home.lock().unwrap().loses_answers = false;
+
+    // Ask again right away while `not_sent` is still sending the cancel for request #1.
+    // The other device receives request #1 first, then cancel #1, then request #2 cleanly.
+    pair.verifier.handle(VerifyCmd::Request).await;
+    pair.until("request #2 arrives uncancelled at other", |pair| {
+        pair.asked()
+            .is_some_and(|r| r.flow_id().as_str() != first_flow)
+    })
+    .await;
+    let request = pair.asked().unwrap();
+    let ready = request
+        .accept_with_methods(vec![VerificationMethod::SasV1])
+        .unwrap();
+    pair.sends_this(ready).await;
+    pair.until("our device begins", |pair| pair.their_sas().is_some())
+        .await;
+    let sas = pair.their_sas().unwrap();
+    pair.sends_this(sas.accept().unwrap()).await;
+    let sas = pair.up_to_the_emoji(sas).await;
+    pair.both_confirm(&sas).await;
+    assert_eq!(pair.ended(), (THIS, "Done".to_owned()));
+
+    // The withdrawal of request #1 must have been sent before request #2 went out.
+    let sent: Vec<String> = pair
+        .server
+        .requests()
+        .into_iter()
+        .filter_map(|r| {
+            let (_, rest) = r.path.split_once("/sendToDevice/")?;
+            Some(rest.split('/').next()?.to_owned())
+        })
+        .collect();
+    let reqs: Vec<usize> = sent
+        .iter()
+        .enumerate()
+        .filter_map(|(i, k)| (k == "m.key.verification.request").then_some(i))
+        .collect();
+    let cancel = sent
+        .iter()
+        .position(|k| k == "m.key.verification.cancel")
+        .expect("cancel of failed request was sent");
+    assert_eq!(reqs.len(), 2, "sent={sent:?}");
+    assert!(
+        reqs[0] < cancel && cancel < reqs[1],
+        "expected request1 < cancel < request2, got {sent:?}"
+    );
+    pair.verifier.abandon().await;
+}
+
+/// Cancelling a second verification while it waits for the first one's withdrawal does not
+/// abort that withdrawal: the first cancel still reaches the server, and a third request
+/// right after waits for it too and succeeds.
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelling_a_waiting_request_still_finishes_the_first_withdrawal() {
+    let mut pair = Pair::new(OTHER).await;
+    {
+        let mut home = pair.home.lock().unwrap();
+        home.loses_answers = true;
+        home.cancel_late = true;
+    }
+    pair.verifier.handle(VerifyCmd::Request).await;
+    let began = std::time::Instant::now();
+    while !pair.stage().is_some_and(VerifyStage::is_final) {
+        assert!(began.elapsed() < Duration::from_secs(20), "flow 1 hung");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        pair.take_events();
+    }
+    assert_eq!(pair.ended(), (THIS, "Cancelled".to_owned()));
+    let first_flow = pair
+        .home
+        .lock()
+        .unwrap()
+        .from_us
+        .iter()
+        .find(|ev| ev["type"] == "m.key.verification.request")
+        .and_then(|ev| ev["content"]["transaction_id"].as_str())
+        .expect("request #1 arrived at server")
+        .to_owned();
+    pair.home.lock().unwrap().loses_answers = false;
+
+    // Flow 2 begins waiting for flow 1's slow cancel, and the user cancels flow 2 immediately.
+    pair.verifier.handle(VerifyCmd::Request).await;
+    let began = std::time::Instant::now();
+    while !pair
+        .stages
+        .last()
+        .is_some_and(|u| u.flow == 2 && u.stage == VerifyStage::Waiting)
+    {
+        assert!(began.elapsed() < Duration::from_secs(20), "flow 2 waiting");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        pair.take_events();
+    }
+    pair.answers(Answer::Cancel).await;
+    let began = std::time::Instant::now();
+    while !pair
+        .stages
+        .last()
+        .is_some_and(|u| u.flow == 2 && matches!(u.stage, VerifyStage::Cancelled { .. }))
+    {
+        assert!(began.elapsed() < Duration::from_secs(20), "flow 2 cancel");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        pair.take_events();
+    }
+
+    // Flow 3 starts right away: it must still wait for flow 1's cancel and succeed.
+    pair.verifier.handle(VerifyCmd::Request).await;
+    pair.until("request #3 arrives uncancelled at other", |pair| {
+        pair.asked()
+            .is_some_and(|r| r.flow_id().as_str() != first_flow)
+    })
+    .await;
+    let request = pair.asked().unwrap();
+    let ready = request
+        .accept_with_methods(vec![VerificationMethod::SasV1])
+        .unwrap();
+    pair.sends_this(ready).await;
+    pair.until("our device begins", |pair| pair.their_sas().is_some())
+        .await;
+    let sas = pair.their_sas().unwrap();
+    pair.sends_this(sas.accept().unwrap()).await;
+    let sas = pair.up_to_the_emoji(sas).await;
+    pair.both_confirm(&sas).await;
+    assert_eq!(pair.ended(), (THIS, "Done".to_owned()));
+
+    let sent: Vec<String> = pair
+        .server
+        .requests()
+        .into_iter()
+        .filter_map(|r| {
+            let (_, rest) = r.path.split_once("/sendToDevice/")?;
+            Some(rest.split('/').next()?.to_owned())
+        })
+        .collect();
+    let reqs: Vec<usize> = sent
+        .iter()
+        .enumerate()
+        .filter_map(|(i, k)| (k == "m.key.verification.request").then_some(i))
+        .collect();
+    let cancel = sent
+        .iter()
+        .position(|k| k == "m.key.verification.cancel")
+        .expect("cancel of failed request #1 was sent");
+    assert_eq!(reqs.len(), 2, "flow 2 should not have sent: sent={sent:?}");
+    assert!(
+        reqs[0] < cancel && cancel < reqs[1],
+        "expected request1 < cancel < request3, got {sent:?}"
+    );
+    pair.verifier.abandon().await;
 }
 
 /// Both devices ask before they hear of each other: that ends both requests, and it was not the

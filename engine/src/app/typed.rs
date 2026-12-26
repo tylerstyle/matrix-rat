@@ -482,6 +482,7 @@ impl App {
         let app_did = app_did.into_iter().flatten().flatten();
         let app_did = app_did.chain(self.field_taken.as_mut());
         let app_did = app_did.chain(self.drafts.unseen_shown());
+        let app_did = app_did.chain(self.attach.back_since());
         for at in self.verify.last_key.iter_mut().chain(app_did) {
             *at = at.checked_sub(time).expect("the clock goes back that far");
         }
