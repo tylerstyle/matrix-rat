@@ -1095,7 +1095,12 @@ async function realKeyboard(profile, layout) {
     await sleep(200);
   };
   const intoBox = async (tab) => {
-    await click(tab, await until(() => tab.find("3 Message", { last: true }), 5000));
+    const box = await until(() => tab.find("3 Message", { last: true }), 5000);
+    // By way of the messages, so that the page gives its field the focus once more: playwright tells the
+    // page that the window has the focus before it has. A field that got it then is not known to the
+    // window system's input method, and dead keys lose their accents there.
+    await click(tab, { x: box.x, y: box.y - 200 });
+    await click(tab, box);
   };
   // The whole screen as a picture, the browser's own windows with it (--shots, with ImageMagick).
   const picture = async (name) => {
