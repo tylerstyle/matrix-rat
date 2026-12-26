@@ -16,6 +16,26 @@ use crate::modal::{Modal, RecoveryForm};
 use crate::model::{ItemRef, MsgKind};
 use crate::verify::{VerifyPopup, keys_missing};
 
+/// A pasted recovery key as its field, which has one line, takes it. Copied from where it
+/// was wrapped it comes in several, and the space between its groups means nothing: they
+/// are put together. One that came on a single line stays as it is. The copy is wiped, and
+/// its buffer never grows (that would leave part of the key behind).
+pub(super) fn key_on_one_line(raw: &str) -> zeroize::Zeroizing<String> {
+    let lines = || {
+        raw.split(['\n', '\r'])
+            .filter(|line| !line.trim().is_empty())
+    };
+    let wrapped = lines().nth(1).is_some();
+    let mut key = zeroize::Zeroizing::new(String::with_capacity(raw.len()));
+    for line in lines() {
+        if !key.is_empty() {
+            key.push(' ');
+        }
+        key.push_str(if wrapped { line.trim() } else { line });
+    }
+    key
+}
+
 impl App {
     /// There is an account to ask; says so if not.
     fn devices_usable(&mut self) -> bool {
@@ -942,14 +962,19 @@ impl App {
 
     /// A paste into the secret field that has the focus, if one has: a password, a
     /// passphrase, the recovery key, in whichever popup. It goes in as it came (its
-    /// first line, with every space), not by the way of other pastes, which trim and
-    /// copy. True if it was taken; the caller then wipes its copy of the text.
+    /// first line, with every space; of a recovery key all lines, see
+    /// [`key_on_one_line`]), not by the way of other pastes, which trim and copy. True if
+    /// it was taken; the caller then wipes its copy of the text.
     pub(super) fn paste_secret(&mut self, raw: &str) -> bool {
+        let mut recovery_key = false;
         let field = match &mut self.modal {
             Some(Modal::Login(form)) if form.busy.is_none() => {
                 form.field_mut().filter(|field| field.is_secret())
             }
-            Some(Modal::Recovery(form)) if !form.busy => Some(&mut form.key),
+            Some(Modal::Recovery(form)) if !form.busy => {
+                recovery_key = true;
+                Some(&mut form.key)
+            }
             Some(Modal::Verify(popup)) if popup.field_focused && popup.has_field(&self.verify) => {
                 popup.password.as_mut()
             }
@@ -983,6 +1008,7 @@ impl App {
                 }
                 KeysStage::SetUp(form) => form.password_mut(),
                 KeysStage::Catch(form) => {
+                    recovery_key = true;
                     form.typed();
                     form.field_mut()
                 }
@@ -996,7 +1022,11 @@ impl App {
         let Some(field) = field.filter(|field| field.is_secret()) else {
             return false;
         };
-        field.paste(raw);
+        if recovery_key {
+            field.paste(&key_on_one_line(raw));
+        } else {
+            field.paste(raw);
+        }
         self.dirty = true;
         true
     }
@@ -2426,6 +2456,54 @@ pub(super) mod tests {
 
     /// What a made-up recovery key looks like.
     const RECOVERY_KEY: &str = "EsTx Test Key1 2345 6789 abcd efgh ijkm nopq rstu vwxy zABC";
+
+    /// A recovery key that was wrapped where it was copied from comes in several lines:
+    /// all of it is the key, wherever one is asked for. What is not one keeps to its first
+    /// line.
+    #[test]
+    fn a_recovery_key_pasted_over_several_lines_is_put_together() {
+        let (one, two) = RECOVERY_KEY.split_at(30);
+        let (one, two) = (one.trim(), two.trim());
+        let wrapped = [
+            format!("{one}\n{two}"),
+            format!("  {one}\r\n  {two}\r\n"),
+            format!("{one}\r{two}"),
+            format!("\n{RECOVERY_KEY}\n"),
+            format!(" \r\n\r\n{one}\n\n\t{two}\n \n"),
+        ];
+        let mut wrong = Vec::new();
+        for (at, text) in wrapped.iter().enumerate() {
+            let (mut app, _terminal, mut commands) = connected();
+            drain(&mut commands);
+            app.modal = Some(Modal::Recovery(crate::modal::RecoveryForm::default()));
+            app.on_event(InputEvent::Paste(text.clone()));
+            app.on_event(key(KeyCode::Enter));
+            let sent = drain(&mut commands);
+            if !matches!(sent.as_slice(), [MatrixCmd::Recover { key }] if key.as_str() == RECOVERY_KEY)
+            {
+                wrong.push(("the recovery key", at));
+            }
+
+            let form = crate::catching::CatchForm::open(Some(crate::matrix::Catching::Off));
+            app.modal = Some(Modal::Keys(Box::new(crate::devices::KeysPopup {
+                stage: KeysStage::Catch(form),
+                focus: None,
+            })));
+            app.on_event(InputEvent::Paste(text.clone()));
+            app.on_event(key(KeyCode::Enter));
+            let sent = drain(&mut commands);
+            if !matches!(
+                sent.as_slice(),
+                [MatrixCmd::Devices(DevicesCmd::Catch {
+                    command: crate::matrix::CatchCmd::On { key, .. },
+                    ..
+                })] if key.as_str() == RECOVERY_KEY
+            ) {
+                wrong.push(("the key to catch messages with", at));
+            }
+        }
+        assert!(wrong.is_empty(), "not the whole key: {wrong:?}");
+    }
 
     fn set_up_form(app: &mut App) -> Option<&mut crate::recovery::SetUpForm> {
         match &mut app.modal {

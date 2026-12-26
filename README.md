@@ -1528,7 +1528,8 @@ There is no command that lists or removes profiles; a profile is its two folders
   verification before it says so: the keys normally come within seconds.
 - **Passwords, passphrases and the recovery key** are wiped from matrix-rat's own
   memory when they have been sent or their field is closed. A paste goes in as it is,
-  spaces included; only its first line is taken, and control characters are dropped.
+  spaces included; only its first line is taken (a recovery key that was copied over
+  several lines is put together), and control characters are dropped.
   What stays outside its reach: the recovery key is shown in the clear while you type
   it (so it is on screen and in the screen's buffer), your terminal and the library
   that reads the keyboard keep their own copies for a while, so do the Matrix

@@ -9066,17 +9066,7 @@ impl App {
             }
             Some(Modal::Recovery(form)) => {
                 if !form.busy {
-                    // Whitespace is insignificant in recovery keys: join wrapped lines into
-                    // a zeroized buffer so multi-line copied keys are never cut off at the
-                    // first newline and leave no unzeroized copy on the heap.
-                    let mut joined = zeroize::Zeroizing::new(String::with_capacity(text.len()));
-                    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
-                        if !joined.is_empty() {
-                            joined.push(' ');
-                        }
-                        joined.push_str(line);
-                    }
-                    form.key.paste(&joined);
+                    form.key.paste(devices::key_on_one_line(&text).trim());
                 }
                 return;
             }
