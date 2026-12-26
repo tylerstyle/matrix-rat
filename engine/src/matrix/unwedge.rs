@@ -579,17 +579,6 @@ async fn run_worker(
         } else if next_recheck.is_none() {
             next_recheck = Some(Instant::now() + PENDING_RECHECK_INTERVAL);
         }
-        let recheck = async {
-            match next_recheck {
-                None => std::future::pending::<()>().await,
-                Some(deadline) => {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if !remaining.is_zero() {
-                        rt::sleep(remaining).await;
-                    }
-                }
-            }
-        };
         tokio::select! {
             maybe_candidate = rx.recv() => {
                 let Some(candidate) = maybe_candidate else {
@@ -631,7 +620,7 @@ async fn run_worker(
                     .await;
                 }
             }
-            () = recheck => {
+            () = rt::until(next_recheck) => {
                 next_recheck = None;
                 let lookup = ClientPeerLookup(&client);
                 let resolved = Box::pin(recheck_pending(
