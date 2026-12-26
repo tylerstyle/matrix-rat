@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use matrix_sdk::deserialized_responses::{RawAnySyncOrStrippedTimelineEvent, TimelineEvent};
-use matrix_sdk::event_cache::RoomEventCache;
+use matrix_sdk::event_cache::{RoomEventCache, RoomEventCacheGenericUpdate};
 use matrix_sdk::ruma::events::receipt::{ReceiptThread, ReceiptType};
 use matrix_sdk::ruma::events::room::message::MessageType;
 use matrix_sdk::ruma::events::{AnySyncMessageLikeEvent, AnySyncTimelineEvent};
@@ -17,7 +17,7 @@ use matrix_sdk::ruma::{
 use matrix_sdk::sync::Notification;
 use matrix_sdk::{Client, Room};
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::watch;
+use tokio::sync::{broadcast, mpsc, watch};
 
 use super::MatrixEvent;
 use super::left::LeftRooms;
@@ -330,9 +330,8 @@ fn thread_of(event_json: &str) -> Option<String> {
         .flatten()
 }
 
-/// Announces what came into a room before our membership of it was known: the SDK applied
+/// Announces what came into rooms before our membership of them was known: the SDK applied
 /// no notification rules to that, and so told no one ([`watch`]) of it.
-#[derive(Clone)]
 struct Announcer {
     client: Client,
     events: crate::matrix::MatrixEventTx,
@@ -347,27 +346,59 @@ impl Announcer {
     /// be on its way there.
     const STILL_COMING: Duration = Duration::from_secs(10);
 
-    /// Announces the messages of `room` that came without rules, each once, by the rules as
-    /// they are now and as [`notice`] does any other.
-    async fn announce(self, room: Room) {
+    /// Announces the messages that came without rules into the rooms that `rooms` names, as
+    /// their members come: each once, by the rules as they are now and as [`notice`] does
+    /// any other. `changes`: the rooms whose cache got something. One task for all rooms,
+    /// that keeps none of their messages: after a login the members of hundreds can come
+    /// within seconds.
+    async fn run(
+        self,
+        mut rooms: mpsc::UnboundedReceiver<OwnedRoomId>,
+        mut changes: broadcast::Receiver<RoomEventCacheGenericUpdate>,
+    ) {
+        // Until when each room is looked at, and which of its messages were.
+        let mut looking: HashMap<OwnedRoomId, (Instant, HashSet<OwnedEventId>)> = HashMap::new();
+        loop {
+            let changed = tokio::select! {
+                room = rooms.recv() => {
+                    let Some(room) = room else {
+                        return;
+                    };
+                    let until = Instant::now() + Self::STILL_COMING;
+                    looking.insert(room.clone(), (until, HashSet::new()));
+                    vec![room]
+                }
+                change = changes.recv() => match change {
+                    Ok(change) => vec![change.room_id],
+                    // More at once than there is room for: it could be any of them.
+                    Err(RecvError::Lagged(_)) => looking.keys().cloned().collect(),
+                    Err(RecvError::Closed) => return,
+                },
+            };
+            let now = Instant::now();
+            looking.retain(|_, (until, _)| now < *until);
+            for id in changed {
+                let Some((_, seen)) = looking.get_mut(&id) else {
+                    continue;
+                };
+                let look = crate::crash::catch_unwind_future(self.look(&id, seen));
+                if look.await.is_err() {
+                    tracing::warn!("announcing late messages panicked");
+                }
+            }
+        }
+    }
+
+    /// One look at what the cache holds of a room.
+    async fn look(&self, id: &RoomId, seen: &mut HashSet<OwnedEventId>) {
+        let Some(room) = self.client.get_room(id) else {
+            return;
+        };
         let Some((cache, _handles)) = super::cache::room(&room).await else {
             return;
         };
-        let Ok((mut events, mut updates)) = cache.subscribe().await else {
-            return;
-        };
-        let until = Instant::now() + Self::STILL_COMING;
-        let mut seen = HashSet::new();
-        loop {
-            self.look_at(&room, &events, &mut seen).await;
-            match rt::timeout_at(until, updates.recv()).await {
-                Ok(Ok(_) | Err(RecvError::Lagged(_))) => {}
-                Ok(Err(RecvError::Closed)) | Err(_) => return,
-            }
-            let Ok(now) = cache.events().await else {
-                return;
-            };
-            events = now;
+        if let Ok(events) = cache.events().await {
+            self.look_at(&room, &events, seen).await;
         }
     }
 
@@ -507,10 +538,10 @@ pub struct OwnMembers {
     late_counting: HashSet<OwnedRoomId>,
     /// Background event-cache reads for late counts.
     late_tasks: rt::JoinSet<Option<LateCountOutcome>>,
-    /// Who announces what came into a room before its members (nobody in most tests).
-    announcer: Option<Announcer>,
-    /// Its work, one task for each room whose members came lately.
-    announcing: rt::JoinSet<()>,
+    /// Tells the [`Announcer`] of a room whose members came (nobody in most tests).
+    announce: Option<mpsc::UnboundedSender<OwnedRoomId>>,
+    /// The announcer, which ends with this.
+    _announcer: rt::JoinSet<()>,
 }
 
 /// What the notification rules make of one message.
@@ -545,13 +576,20 @@ impl OwnMembers {
         ignored: watch::Receiver<IgnoredSet>,
         left: LeftRooms,
     ) -> Self {
+        let (announce, rooms) = mpsc::unbounded_channel();
+        let announcer = Announcer {
+            client,
+            events,
+            ignored,
+            left,
+        };
+        let mut task = rt::JoinSet::new();
+        if let Some(changes) = super::cache::changes(&announcer.client) {
+            task.spawn(announcer.run(rooms, changes));
+        }
         Self {
-            announcer: Some(Announcer {
-                client,
-                events,
-                ignored,
-                left,
-            }),
+            announce: Some(announce),
+            _announcer: task,
             ..Self::default()
         }
     }
@@ -609,25 +647,11 @@ impl OwnMembers {
         };
         self.late.entry(room_id.clone()).or_default();
         self.late_stamp.remove(&room_id);
-        self.announce_late(&room_id);
+        if let Some(announce) = &self.announce {
+            // (No more than `MOST` rooms are ever told.)
+            let _ = announce.send(room_id);
+        }
         unread
-    }
-
-    /// Has the messages announced that came into the room before its members did.
-    fn announce_late(&mut self, room_id: &RoomId) {
-        while self.announcing.try_join_next().is_some() {}
-        let Some(announcer) = self.announcer.clone() else {
-            return;
-        };
-        let Some(room) = announcer.client.get_room(room_id) else {
-            return;
-        };
-        self.announcing.spawn(async move {
-            let work = announcer.announce(room);
-            if crate::crash::catch_unwind_future(work).await.is_err() {
-                tracing::warn!("announcing late messages panicked");
-            }
-        });
     }
 
     /// Applies one completed background late-count task; returns `true` when cached counts
@@ -2250,7 +2274,10 @@ mod tests {
         ];
         let (_server, client, room) = late_room(answers, false).await;
         let (announcer, mut events) = announcer(&client);
-        let work = tokio::spawn(announcer.announce(room.clone()));
+        let (members_came, rooms) = mpsc::unbounded_channel();
+        members_came.send(room.room_id().to_owned()).unwrap();
+        let changes = crate::matrix::cache::changes(&client).unwrap();
+        let work = tokio::spawn(announcer.run(rooms, changes));
         client.sync_once(SyncSettings::default()).await.unwrap();
         room.sync_members().await.unwrap();
         client.sync_once(SyncSettings::default()).await.unwrap();
@@ -2261,6 +2288,39 @@ mod tests {
         client.sync_once(SyncSettings::default()).await.unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(told(&mut events), [""; 0]);
+        work.abort();
+    }
+
+    /// So much changed at once that nobody can say in which rooms: the rooms that are waited
+    /// for are looked at all the same.
+    #[tokio::test]
+    async fn a_message_still_on_its_way_is_announced_when_too_much_changed_at_once() {
+        use serde_json::json;
+
+        let late = timeline_message_json("$1", now_ms(), "on its way", None);
+        let answers = vec![
+            json!({ "timeline": { "events": [] } }),
+            json!({ "timeline": { "events": [late] } }),
+        ];
+        let (_server, client, room) = late_room(answers, false).await;
+        let (announcer, mut events) = announcer(&client);
+        let (members_came, rooms) = mpsc::unbounded_channel();
+        members_came.send(room.room_id().to_owned()).unwrap();
+        // Room for one change.
+        let (tell, changes) = broadcast::channel(1);
+        let work = tokio::spawn(announcer.run(rooms, changes));
+        client.sync_once(SyncSettings::default()).await.unwrap();
+        room.sync_members().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(told(&mut events), [""; 0]);
+        for other in ["!a:localhost", "!b:localhost"] {
+            let room_id = RoomId::parse(other).unwrap();
+            tell.send(RoomEventCacheGenericUpdate { room_id }).unwrap();
+        }
+        let first = tokio::time::timeout(Duration::from_secs(5), events.recv()).await;
+        assert!(
+            matches!(first, Ok(Some(MatrixEvent::LateNotice(notice))) if notice.body == "on its way")
+        );
         work.abort();
     }
 
