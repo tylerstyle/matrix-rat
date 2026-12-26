@@ -4890,6 +4890,66 @@ pub(super) mod tests {
         assert!(took < Duration::from_secs(32), "{took:?}");
     }
 
+    /// Nor does the link take the change of the space beyond its time, however long that one
+    /// took by itself.
+    #[tokio::test]
+    async fn a_room_put_into_a_space_late_is_told_as_put_there_although_its_link_gets_no_answer() {
+        use crate::matrix::spaces::fake;
+
+        let held = Arc::new(tokio::sync::Semaphore::new(0));
+        let permits = held.clone();
+        let changes = |request: &fake::Request| request.path.contains("/state/m.space.child/");
+        let links = |request: &fake::Request| request.path.contains("/state/m.space.parent/");
+        let server = fake::Server::answering(
+            serde_json::json!({ "join": {
+                "!space:localhost": fake::joined(true, vec![]),
+                "!room:localhost": fake::joined(false, vec![]),
+            } }),
+            Box::new(move |request| {
+                if links(request) {
+                    return Some(fake::Reply::Never);
+                }
+                let sent = || r#"{"event_id":"$sent"}"#.to_owned();
+                changes(request).then(|| fake::Reply::Held(permits.clone(), sent()))
+            }),
+        )
+        .await;
+        let client = fake::waiting_client(&server).await;
+        let (mut manager, mut received) = commands(&client, &LeftRooms::default()).await;
+        manager.handle(ManageCmd::EditSpace {
+            request: 1,
+            space_id: "!space:localhost".into(),
+            child_id: "!room:localhost".into(),
+            edit: SpaceEdit::Add,
+        });
+        let until = async |asked: &dyn Fn(&fake::Request) -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while !server.requests().iter().any(asked) {
+                assert!(std::time::Instant::now() < deadline, "it does not ask");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        until(&changes).await;
+        // The answer takes its time, and comes.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(40)).await;
+        tokio::time::resume();
+        held.add_permits(1);
+        until(&links).await;
+        tokio::time::pause();
+        let event = loop {
+            if let MatrixEvent::Manage(event) = received.recv().await.expect("events closed")
+                && is_answer(&event)
+            {
+                break event;
+            }
+        };
+        assert!(
+            matches!(&event, ManageEvent::SpaceEdited { result: Ok(()), .. }),
+            "{event:?}"
+        );
+    }
+
     /// A room just joined does not say yet whether it is encrypted. The server is asked, and
     /// the window does not wait for ever for what it says.
     #[tokio::test]

@@ -3,6 +3,7 @@
 //! them out. The SDK keeps the hierarchy up to date; this turns it into plain data.
 
 use std::collections::HashMap;
+use std::pin::Pin;
 use std::time::Duration;
 
 use matrix_sdk::deserialized_responses::RawSyncOrStrippedState;
@@ -479,6 +480,22 @@ async fn create_space(
     Ok(created.room_id().to_string())
 }
 
+/// How long after the start of a change the room's own half of its link to the space is still
+/// worked on: the change itself was made before that, and is told so before the time that it
+/// gets in all ([`EDITING`]) is over.
+const LINK_BY: Duration = STEPS.saturating_sub(Duration::from_secs(5));
+
+/// Works on `extra` for no longer than until it is `late`; not at all if it is that already.
+async fn until(late: Pin<&mut impl Future<Output = ()>>, extra: impl Future<Output = ()>) {
+    tokio::select! {
+        biased;
+        () = late => {
+            tracing::warn!(why = %crate::logsafe::TIMED_OUT, "no time left for the room's link to its space");
+        }
+        () = extra => {}
+    }
+}
+
 /// A space or room left here can look joined while it is not (see `super::left`):
 /// `left` tells those apart.
 async fn edit_space(
@@ -489,6 +506,7 @@ async fn edit_space(
     edit: SpaceEdit,
 ) -> Result<(), Failed> {
     let what = edit.what();
+    let late = std::pin::pin!(rt::sleep(LINK_BY));
     let space = super::manage::room(client, space_id)?;
     let child =
         RoomId::parse(child_id).map_err(|_| format!("Could not {what}: that is not a room id."))?;
@@ -520,7 +538,7 @@ async fn edit_space(
                 .send_state_event_for_key(&child, content)
                 .await
                 .map_err(|err| failed(what, &err))?;
-            link_parent(&room, &space, &own, true).await;
+            until(late, link_parent(&room, &space, &own, true)).await;
         }
         SpaceEdit::Remove => {
             // Empty content, not a redaction: a redacted state event takes no part in
@@ -531,7 +549,7 @@ async fn edit_space(
                 .map_err(|err| failed(what, &err))?;
             // Only in a room we are in: the server would refuse it anyway.
             if let Some(room) = client.get_room(&child).filter(|room| !left.gone(room)) {
-                link_parent(&room, &space, &own, false).await;
+                until(late, link_parent(&room, &space, &own, false)).await;
             }
         }
         SpaceEdit::Suggest(on) => {
