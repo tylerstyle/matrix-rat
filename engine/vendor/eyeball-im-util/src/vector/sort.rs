@@ -258,7 +258,7 @@ where
         ) -> Ordering,
     {
         let mut initial_values = initial_values.into_iter().enumerate().collect::<Vector<_>>();
-        initial_values.sort_by(|(_, left), (_, right)| compare(left, right));
+        initial_values.sort_by(|(at, left), (other, right)| compare(left, right).then(at.cmp(other)));
 
         (
             initial_values.iter().map(|(_, value)| value.clone()).collect(),
@@ -343,7 +343,7 @@ where
                     .collect::<Vector<_>>();
 
                 // Now, we can sort `new_values`.
-                new_values.sort_by(|(_, left), (_, right)| compare(left, right));
+                new_values.sort_by(|(at, left), (other, right)| compare(left, right).then(at.cmp(other)));
 
                 new_values
             };
@@ -685,7 +685,7 @@ where
             let mut new_values = new_values.into_iter().enumerate().collect::<Vector<_>>();
 
             // Now, we can sort `new_values`.
-            new_values.sort_by(|(_, left), (_, right)| compare(left, right));
+            new_values.sort_by(|(at, left), (other, right)| compare(left, right).then(at.cmp(other)));
 
             // Finally, update `buffered_vector` and create the `VectorDiff::Reset`.
             *buffered_vector = new_values.clone();
