@@ -45,9 +45,14 @@ pub const LOADING_AGAIN: &str = "The browser put this page to sleep in the middl
 pub const RELOAD_TO_CONTINUE: &str = "The browser put this page to sleep in the middle of its \
      work. Reload to continue.";
 
-/// [`RELOAD_TO_CONTINUE`], and what is to be done before it or again after it, for what is
-/// lost then.
+/// [`RELOAD_TO_CONTINUE`], with what is lost then ([`with_what_is_lost`]).
 pub fn reload_to_continue(loses: ReloadLoses) -> String {
+    with_what_is_lost(RELOAD_TO_CONTINUE, loses)
+}
+
+/// What a stopped page `said`, and what is to be done before its Reload or again after it,
+/// for what is lost then.
+pub fn with_what_is_lost(said: &str, loses: ReloadLoses) -> String {
     let ReloadLoses {
         files,
         recovery_key,
@@ -55,6 +60,7 @@ pub fn reload_to_continue(loses: ReloadLoses) -> String {
         begun_chat,
         kept_chat,
         archive,
+        edit,
     } = loses;
     let again = [
         // The one thing that can still be saved, and by the button beside this.
@@ -62,6 +68,16 @@ pub fn reload_to_continue(loses: ReloadLoses) -> String {
             begun_chat,
             "The message you began for a new chat is stored nowhere: take it along with \
              “Copy unsent draft”, or write it again.",
+        ),
+        // (The button has one text, and that of a new chat goes first.)
+        (
+            edit && !begun_chat,
+            "The message you were editing is not changed yet: take your text along with \
+             “Copy unsent draft”, or edit it again.",
+        ),
+        (
+            edit && begun_chat,
+            "The message you were editing has to be edited again.",
         ),
         (
             kept_chat,
@@ -82,9 +98,9 @@ pub fn reload_to_continue(loses: ReloadLoses) -> String {
         ),
         (archive, "The room's archive has to be made again."),
     ];
-    let said = again.into_iter().filter(|(lost, _)| *lost);
-    std::iter::once(RELOAD_TO_CONTINUE)
-        .chain(said.map(|(_, sentence)| sentence))
+    let lost = again.into_iter().filter(|(lost, _)| *lost);
+    std::iter::once(said)
+        .chain(lost.map(|(_, sentence)| sentence))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -805,7 +821,16 @@ mod tests {
             archive: true,
             ..nothing
         };
+        let edit = ReloadLoses {
+            edit: true,
+            ..nothing
+        };
         for (loses, sentence) in [
+            (
+                edit,
+                "The message you were editing is not changed yet: take your text along with \
+                 “Copy unsent draft”, or edit it again.",
+            ),
             (
                 files,
                 "Files or a recording that were not sent have to be added again.",
@@ -834,7 +859,22 @@ mod tests {
                 reload_to_continue(loses),
                 format!("{RELOAD_TO_CONTINUE} {sentence}")
             );
+            // The same where another tab took over.
+            for said in [TAKEN_OVER, MOVED_TO_ANOTHER_TAB] {
+                assert_eq!(with_what_is_lost(said, loses), format!("{said} {sentence}"));
+            }
         }
+        assert_eq!(with_what_is_lost(TAKEN_OVER, nothing), TAKEN_OVER);
+        // The button copies one text, that of the new chat.
+        let two_texts = ReloadLoses {
+            begun_chat: true,
+            edit: true,
+            ..nothing
+        };
+        assert!(
+            reload_to_continue(two_texts)
+                .ends_with(" The message you were editing has to be edited again.")
+        );
         // More than one: each, in this order.
         let both = ReloadLoses {
             files: true,

@@ -3461,6 +3461,12 @@ impl Shell {
         Some(page::reload_to_continue(loses.unwrap_or_default()))
     }
 
+    /// What the page says when another tab took over: `said`, and what its Reload loses. (Asked
+    /// before the page stops, which lets go of the files.)
+    pub(crate) fn taken_over(&self, said: &str) -> String {
+        page::with_what_is_lost(said, self.reload_loses().unwrap_or_default())
+    }
+
     /// Whether the store holds all that is written and not sent, as far as known.
     fn drafts_stored(&self) -> bool {
         !self.draft_refused.get() && self.app.try_borrow().is_ok_and(|app| app.drafts_stored())
