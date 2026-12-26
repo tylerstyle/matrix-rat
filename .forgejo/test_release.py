@@ -800,8 +800,8 @@ class Preflight(unittest.TestCase):
         # to syntax-check and exercise the generated crash-overlay loader scaffold.
         self.assertRegex(
             checks,
-            r"apt-get install[^\n]*\bnodejs\b[\s\S]*sh \.forgejo/as-builder\.sh node --version[\s\S]*web/tools/test_tools\.py",
-            "checks.yml must install nodejs and verify it via as-builder.sh before running web/tools/test_tools.py",
+            r"apt-get install[^\n]*\bnodejs\b[\s\S]*sh \.forgejo/as-builder\.sh node --version[\s\S]*sh \.forgejo/as-builder\.sh sh scripts/test-tools\.sh",
+            "checks.yml must install nodejs and verify it via as-builder.sh before running scripts/test-tools.sh",
         )
 
         workflow = (HERE / "workflows" / "release.yml").read_text(encoding="utf-8")
@@ -833,16 +833,72 @@ class Preflight(unittest.TestCase):
         self.assertIn("web/tools/precompress.py", workflow)
         self.assertEqual(workflow.count("--require-precompressed"), 3)
 
+    def test_rust_installer_is_shared_by_both_workflows(self) -> None:
+        import subprocess
+        import tomllib
+
+        installer_path = HERE / "install-rust.sh"
+        installer = installer_path.read_text(encoding="utf-8")
+        self.assertEqual(
+            subprocess.run(["sh", "-n", str(installer_path)], check=False).returncode,
+            0,
+            "install-rust.sh failed sh -n syntax check",
+        )
+        rust_ver = re.search(r'(?m)^RUST_VERSION="(\d+\.\d+\.\d+)"$', installer)
+        rustup_ver = re.search(r'(?m)^RUSTUP_VERSION="(\d+\.\d+\.\d+)"$', installer)
+        rustup_sha = re.search(r'(?m)^RUSTUP_SHA256="([0-9a-f]{64})"$', installer)
+        self.assertIsNotNone(rust_ver)
+        self.assertIsNotNone(rustup_ver)
+        self.assertIsNotNone(rustup_sha)
+        cargo = tomllib.loads((HERE.parent / "Cargo.toml").read_text(encoding="utf-8"))
+        msrv = cargo["workspace"]["package"]["rust-version"]
+        self.assertTrue(
+            rust_ver.group(1) == msrv or rust_ver.group(1).startswith(f"{msrv}."),
+            f"install-rust.sh RUST_VERSION {rust_ver.group(1)!r} does not match Cargo.toml rust-version {msrv!r}",
+        )
+        self.assertIn("sh .forgejo/as-builder.sh setup", installer)
+        self.assertIn("sha256sum -c", installer)
+        self.assertIn('sh .forgejo/as-builder.sh /home/builder/rustup-init', installer)
+
+        checks = (HERE / "workflows" / "checks.yml").read_text(encoding="utf-8")
+        workflow = (HERE / "workflows" / "release.yml").read_text(encoding="utf-8")
+        self.assertIn("sh .forgejo/install-rust.sh -c clippy -c rustfmt -t wasm32-unknown-unknown", checks)
+        self.assertIn("sh .forgejo/install-rust.sh -t aarch64-unknown-linux-gnu", workflow)
+        self.assertIn("sh .forgejo/install-rust.sh -t wasm32-unknown-unknown", workflow)
+        for name, text in (("checks.yml", checks), ("release.yml", workflow)):
+            code_lines = "\n".join(
+                line for line in text.splitlines() if not line.lstrip().startswith("#")
+            )
+            for var in ("RUST_VERSION", "RUSTUP_VERSION", "RUSTUP_SHA256", "rustup-init"):
+                self.assertNotIn(
+                    var, code_lines, f"{name} should delegate Rust setup to .forgejo/install-rust.sh"
+                )
+
     def test_ci_runs_every_tool_test_the_local_gate_runs(self) -> None:
+        import subprocess
+
         gate = (HERE.parent / "scripts" / "check.sh").read_text(encoding="utf-8")
         checks = (HERE / "workflows" / "checks.yml").read_text(encoding="utf-8")
-        tool_tests = re.findall(r"(?m)^python3 -I -B (\S+)$", gate)
+        runner_path = HERE.parent / "scripts" / "test-tools.sh"
+        runner = runner_path.read_text(encoding="utf-8")
+        self.assertEqual(
+            subprocess.run(["sh", "-n", str(runner_path)], check=False).returncode,
+            0,
+            "scripts/test-tools.sh failed sh -n syntax check",
+        )
+        self.assertIn("sh scripts/test-tools.sh", gate)
+        self.assertIn("sh .forgejo/as-builder.sh sh scripts/test-tools.sh", checks)
+        tool_tests = re.findall(r"(?m)^python3 -I -B (\S+)$", runner)
         self.assertGreaterEqual(len(tool_tests), 4)
-        steps = {line.strip() for line in checks.splitlines()}
+        for expected in (
+            "web/tools/test_tools.py",
+            ".forgejo/test_release.py",
+            "fuzz/test_run.py",
+            "scripts/test_typing_latency.py",
+        ):
+            self.assertIn(expected, tool_tests)
         for path in tool_tests:
-            with self.subTest(path=path):
-                self.assertTrue(f"sh .forgejo/as-builder.sh python3 -I -B {path}" in steps,
-                                f"checks.yml does not run {path}")
+            self.assertTrue((HERE.parent / path).is_file(), f"missing tool test {path}")
 
 
 if __name__ == "__main__":
