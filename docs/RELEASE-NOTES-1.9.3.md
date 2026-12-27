@@ -50,10 +50,11 @@ tapped, and the same keys move in every window with a list.
 
 ### Keys that are held down
 
-- **The `Enter` that opened a question no longer answers it,** however long you hold it: another press counts after 0.7
-  seconds. The same goes for sending a sticker, a reaction or a vote, for `Del`, and for the key that asks before a
-  large file is saved. In menus and settings another press counts at once in the browser; in a terminal, which mostly
-  cannot tell a held key, it also takes 0.7 seconds.
+- **The `Enter` that opened a window with a question no longer answers it,** however long you hold it: another press
+  counts after 0.7 seconds. The same goes for every page an `Enter` leads to in a window, for sending a sticker, a
+  reaction or a vote, and for the key that asks before a large file is saved. In menus and settings another press counts
+  at once in the browser; in a terminal, which mostly cannot tell a held key, it also takes 0.7 seconds.
+- **`Del` held down** no longer answers the question it asked, where the browser or the terminal tells a held key.
 - **An `Enter` held a moment too long** in the command palette or a menu no longer sends the draft in the message box.
 - **`Ctrl-Q` held down** no longer quits past a question about an unsent voice message or a new recovery key.
 
@@ -90,7 +91,7 @@ tapped, and the same keys move in every window with a list.
 - **Known:** the first login with thousands of rooms is slow, in the browser about 105 seconds for 5,000 rooms on a
   fast computer. Later starts take about a second.
 - **Tests:** @N@ unit tests, @N@ tests against a real homeserver, all of them on Continuwuity and on Tuwunel, @N@
-  checks in a headless Chromium, @N@ in Firefox on Linux, @18@ fuzz targets for 30 minutes each, and a round on an
+  checks in a headless Chromium, @N@ in Firefox on Linux, 18 fuzz targets for 30 minutes each, and a round on an
   Android phone.
 
 ## For packagers and server operators
@@ -99,6 +100,6 @@ tapped, and the same keys move in every window with a list.
   the supported browsers are unchanged.
 - **`eyeball-im-util` 0.11.0 is a patched copy in the repository now** (`engine/vendor/eyeball-im-util`, MPL-2.0, named in
   `NOTICE`), beside `ruma-html`, `syntect` and `ratzilla`.
-- Ten packages fewer in `Cargo.lock`: the browser app's copy of `ratzilla` holds only the backend it draws with.
+- Ten packages fewer in `Cargo.lock`: the browser app's copy of `ratzilla` holds only what the app draws with.
 - The first visit loads @X@ MiB (5.14 MiB with 1.9.2), or about @X@ MiB (7.1 MiB) where the web server compresses
   the files itself.
