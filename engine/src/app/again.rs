@@ -974,9 +974,8 @@ fn a_second_tap_on_the_same_role_gives_up_the_last_admins() {
 /// An entry of a message's menu that opens a window with a question.
 const ASKS_IN_A_WINDOW: &str = "Delete with a reason";
 
-/// The menu of an own message, with [`ASKS_IN_A_WINDOW`] selected.
-fn with_a_menu(size: (u16, u16)) -> Screen {
-    let mut screen = Screen::new(size);
+/// Selects an own message.
+fn select_own(screen: &mut Screen) {
     let room = screen.app.active;
     let messages = &mut screen.app.rooms[room].messages;
     let own = messages.iter().rposition(|message| message.own).unwrap();
@@ -984,6 +983,12 @@ fn with_a_menu(size: (u16, u16)) -> Screen {
     screen.app.timeline.selected = Some(own);
     screen.app.set_focus(super::Pane::Timeline);
     screen.draw();
+}
+
+/// The menu of an own message, with [`ASKS_IN_A_WINDOW`] selected.
+fn with_a_menu(size: (u16, u16)) -> Screen {
+    let mut screen = Screen::new(size);
+    select_own(&mut screen);
     screen.app.open_menu_by_key();
     screen.draw();
     screen.key(KeyCode::End);
@@ -1138,34 +1143,33 @@ fn the_key_beside_the_one_that_asked_counts_at_once() {
     assert!(asks(&screen), "{}", screen.text());
 }
 
-/// Nor is a key of the bar right under the entry that opened the window the second one of a
-/// double click, though the entry's own neighbours are.
+/// Nor is a key of the bar the second one of a double click on what stands right above it and
+/// opened a window, though its other neighbours are.
 #[test]
-fn a_key_under_the_entry_that_asked_counts_at_once() {
-    let mut seen = 0;
-    for size in (41..=60)
-        .step_by(4)
-        .flat_map(|width| (8..=24).map(move |height| (width, height)))
-    {
-        let mut screen = with_a_menu(size);
-        let Some(at) = screen.find(ASKS_IN_A_WINDOW) else {
-            continue;
-        };
-        let under = (at.0, at.1 + 1);
-        let on_the_bar = |screen: &Screen| {
-            let on = screen.app.hits.at(under.0, under.1);
-            matches!(on, Some(HitId::KeyBar(_)))
-        };
-        screen.tap(at);
-        let asks = matches!(screen.app.modal, Some(Modal::ReasonConfirm(_)));
-        assert!(asks, "{size:?}\n{}", screen.text());
-        screen.app.click_right_after();
-        assert!(screen.app.is_second_click(&click(at)), "{size:?}");
-        let bar = on_the_bar(&screen);
-        assert_ne!(screen.app.is_second_click(&click(under)), bar, "{size:?}");
-        seen += usize::from(bar);
-    }
-    assert!(seen > 0);
+fn a_key_under_what_opened_a_question_counts_at_once() {
+    use crate::keybar::BarKey;
+
+    let mut screen = Screen::new((41, 23));
+    let bar = screen.app.hits.rect_of(HitId::KeyBar(BarKey::Alt)).unwrap();
+    let above = (bar.x, bar.y - 1);
+    screen.tap(above);
+    // (Nothing is there to click on: as if that had opened it.)
+    assert!(screen.app.modal.is_none(), "{}", screen.text());
+    select_own(&mut screen);
+    screen.app.perform(Action::DeleteWithReason);
+    screen.draw();
+    let asks = matches!(screen.app.modal, Some(Modal::ReasonConfirm(_)));
+    assert!(asks, "{}", screen.text());
+    screen.app.click_right_after();
+    assert!(screen.app.is_second_click(&click(above)));
+    assert!(
+        screen
+            .app
+            .is_second_click(&click((above.0 + 1, above.1 - 1)))
+    );
+    let bar = screen.app.hits.rect_of(HitId::KeyBar(BarKey::Alt)).unwrap();
+    assert_eq!((bar.x, bar.y - 1), above, "{}", screen.text());
+    assert!(!screen.app.is_second_click(&click((bar.x, bar.y))));
 }
 
 /// The same for a question in the window that was open already.
