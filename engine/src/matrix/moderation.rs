@@ -598,8 +598,6 @@ pub(super) async fn forward_message(
         return Err("Cannot forward a deleted message.".to_owned());
     }
 
-    let to_encrypted = on_server::encrypted(to_room).await.unwrap_or(false);
-
     match event.raw().deserialize() {
         Ok(AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomMessage(msg))) => {
             let SyncRoomMessageEvent::Original(orig) = msg else {
@@ -610,6 +608,7 @@ pub(super) async fn forward_message(
             let msgtype = replaced.unwrap_or_else(|| orig.content.msgtype.clone());
 
             if let Some(media) = extract_media_forward(&msgtype) {
+                let to_encrypted = encrypts(to_room, "media").await?;
                 let src_encrypted = source_is_encrypted(&media.source);
                 let thumb_matches = media
                     .thumbnail_source
@@ -630,6 +629,7 @@ pub(super) async fn forward_message(
             let SyncStickerEvent::Original(orig) = sticker else {
                 return Err("Cannot forward a deleted sticker.".to_owned());
             };
+            let to_encrypted = encrypts(to_room, "sticker").await?;
             #[expect(clippy::wildcard_enum_match_arm, reason = "foreign ruma MediaSource")]
             match MediaSource::from(orig.content.source.clone()) {
                 MediaSource::Plain(url) if !to_encrypted => {
@@ -669,6 +669,17 @@ pub(super) async fn forward_message(
         }
         _ => Err("This message type cannot be forwarded.".to_owned()),
     }
+}
+
+/// Whether the files in `to_room` are encrypted. While nobody can say so, that `what` does not go
+/// there: as it is, others than the people of the room might read it. (Of a text the SDK asks
+/// the same by itself before it sends it.)
+async fn encrypts(to_room: &Room, what: &str) -> Result<bool, String> {
+    on_server::encrypted(to_room).await.ok_or_else(|| {
+        format!(
+            "Could not forward that {what}: the server does not say whether that room is encrypted."
+        )
+    })
 }
 
 /// Sends the copy of a forwarded message.
@@ -1656,6 +1667,115 @@ mod tests {
             tokio::time::resume();
             let says = format!("{says}: the server did not answer in time");
             assert_eq!(said, Err(says), "{command}");
+        }
+    }
+
+    /// A picture or a sticker goes as it is into a room that is not encrypted, and nowhere while
+    /// nobody says whether that one is. (Of a text the SDK asks it, and once.)
+    #[tokio::test]
+    async fn no_file_is_forwarded_to_a_room_that_nobody_can_say_is_not_encrypted() {
+        use super::super::search::testing::Came::InTheClear;
+        use super::super::search::testing::{event, keep, message, text};
+        use super::super::spaces::fake;
+        use matrix_sdk::ruma::room_id;
+        use serde_json::json;
+
+        const ASKS: &str = "/state/m.room.encryption";
+        let none = fake::Reply::Status(404, r#"{"errcode":"M_NOT_FOUND","error":"none"}"#.into());
+        let broken = fake::Reply::Status(500, r#"{"errcode":"M_UNKNOWN","error":"no"}"#.into());
+        // What the first question is answered, and what one after it is, as the SDK asks one
+        // before it sends: the event would be encrypted then, and the file in it is not.
+        let encrypted = fake::Reply::Json(r#"{"algorithm":"m.megolm.v1.aes-sha2"}"#.into());
+        for (answer, later, says) in [
+            (broken.clone(), encrypted, None),
+            (fake::Reply::Never, fake::Reply::Never, None),
+            (broken.clone(), broken, None),
+            (none.clone(), none, Some(false)),
+        ] {
+            for (id, what) in [
+                ("$picture", "media"),
+                ("$sticker", "sticker"),
+                ("$text", "message"),
+            ] {
+                let answered = !matches!(answer, fake::Reply::Never);
+                // (The SDK's question before a text ends with FORWARD_TIMEOUT only.)
+                if id == "$text" && !answered {
+                    continue;
+                }
+                let (reply, later) = (answer.clone(), later.clone());
+                let first = std::sync::atomic::AtomicBool::new(true);
+                let server = fake::Server::answering(
+                    json!({ "join": {
+                        "!from:localhost": fake::joined(false, vec![]),
+                        "!to:localhost": fake::joined(false, vec![]),
+                    } }),
+                    Box::new(move |request| {
+                        let path = request.path.as_str();
+                        if path.contains(ASKS) {
+                            match first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                                true => Some(reply.clone()),
+                                false => Some(later.clone()),
+                            }
+                        } else if path.contains("/send/") {
+                            Some(fake::Reply::Json(r#"{"event_id":"$sent"}"#.into()))
+                        } else if path.ends_with("/members") {
+                            Some(fake::Reply::Json(r#"{"chunk":[]}"#.into()))
+                        } else {
+                            None
+                        }
+                    }),
+                )
+                .await;
+                let client = match answered {
+                    true => fake::impatient_client(&server, Duration::from_secs(30)).await,
+                    false => fake::waiting_client(&server).await,
+                };
+                let from = client.get_room(room_id!("!from:localhost")).unwrap();
+                let to = client.get_room(room_id!("!to:localhost")).unwrap();
+                let info = json!({ "mimetype": "image/png", "size": 5, "w": 1, "h": 1 });
+                let picture = json!({
+                    "msgtype": "m.image", "body": "a.png", "url": "mxc://localhost/a", "info": info,
+                });
+                let mut sticker = message(
+                    "$sticker",
+                    json!({ "body": "cat", "url": "mxc://localhost/cat", "info": info }),
+                );
+                sticker["type"] = json!("m.sticker");
+                let kept = [
+                    event(&message("$picture", picture), InTheClear),
+                    event(&sticker, InTheClear),
+                    event(&message("$text", text("hello")), InTheClear),
+                ];
+                keep(&from, &kept).await;
+                let asked = |what: &str| {
+                    let requests = server.requests();
+                    requests.iter().filter(|r| r.path.contains(what)).count()
+                };
+                let forward = super::forward_message(&client, &from, &to, id, None);
+                let said = tokio::time::timeout(Duration::from_secs(20), forward)
+                    .await
+                    .unwrap_or_else(|_| panic!("{id}: waited for the server"));
+                if says == Some(false) {
+                    assert_eq!(said, Ok(()), "{id}");
+                    assert_eq!(asked("/send/"), 1, "{id}");
+                } else {
+                    let why = said.unwrap_err();
+                    assert!(
+                        why.starts_with(&format!("Could not forward that {what}: ")),
+                        "{why}"
+                    );
+                    if id != "$text" {
+                        assert!(why.ends_with("does not say whether that room is encrypted."));
+                    }
+                    assert_eq!(asked("/send/"), 0, "{id}");
+                }
+                assert_eq!(
+                    (asked("/media/v3/upload"), asked("/download/")),
+                    (0, 0),
+                    "{id}"
+                );
+                assert_eq!(asked(ASKS), 1, "{id}");
+            }
         }
     }
 
