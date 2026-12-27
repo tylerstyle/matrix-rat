@@ -17,7 +17,7 @@ use matrix_sdk::{Client, Room, RoomState};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 
-use super::manage::{ManageEvent, RoomJoinRule, failed, room};
+use super::manage::{Failed, ManageEvent, RoomJoinRule, failed, room};
 use super::on_server::{self, NoState};
 use super::{MatrixEvent, requests};
 use crate::rt;
@@ -319,7 +319,7 @@ pub(super) async fn set_join_rule(
     rule: RoomJoinRule,
     add: &[String],
     remove: &[String],
-) -> Result<(), String> {
+) -> Result<(), Failed> {
     const WHAT: &str = "update who can join";
     let kind = StateEventType::RoomJoinRules;
     let current = state_on_server(room, kind, ASK_TIMEOUT, WHAT).await?;
@@ -331,10 +331,10 @@ pub(super) async fn set_join_rule(
         .map_err(|err| failed(WHAT, &err))
 }
 
-pub(super) async fn set_guest_access(room: &Room, access: RoomGuestAccess) -> Result<(), String> {
+pub(super) async fn set_guest_access(room: &Room, access: RoomGuestAccess) -> Result<(), Failed> {
     let access = access
         .to_ruma()
-        .ok_or_else(|| "That guest access cannot be selected.".to_owned())?;
+        .ok_or("That guest access cannot be selected.")?;
     room.send_state_event(RoomGuestAccessEventContent::new(access))
         .await
         .map(|_| ())
@@ -343,7 +343,7 @@ pub(super) async fn set_guest_access(room: &Room, access: RoomGuestAccess) -> Re
 
 /// Puts the room into the homeserver's public directory, or takes it out. Who may do so
 /// is the server's own business: its answer is what the user gets to see.
-pub(super) async fn set_listed(room: &Room, listed: bool) -> Result<(), String> {
+pub(super) async fn set_listed(room: &Room, listed: bool) -> Result<(), Failed> {
     let (visibility, what) = if listed {
         (Visibility::Public, "list this in the public directory")
     } else {
@@ -364,7 +364,7 @@ async fn listed(room: &Room, limit: Duration) -> Result<bool, String> {
         Ok(Ok(_)) => {
             Err("The server's answer about its public directory is not known here.".into())
         }
-        Ok(Err(err)) => Err(failed(WHAT, &err)),
+        Ok(Err(err)) => Err(failed(WHAT, &err).could_not()),
         Err(_) => Err(requests::late(WHAT)),
     }
 }
@@ -685,6 +685,7 @@ mod tests {
         assert!(
             result
                 .unwrap_err()
+                .could_not()
                 .starts_with("Could not update who can join")
         );
         assert!(server.sent_state(ROOM).is_empty());
@@ -772,7 +773,7 @@ mod tests {
         })
         .await;
         assert_eq!(
-            set_listed(&room, true).await,
+            set_listed(&room, true).await.map_err(Failed::could_not),
             Err(
                 "Could not list this in the public directory: not allowed (Ask a moderator.)"
                     .to_owned()

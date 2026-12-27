@@ -1212,6 +1212,39 @@ async function serverHasCatchPlace(server) {
   }
   return catchPlace;
 }
+
+// The Enter that opened a window counts for a moment longer (`GUARD` in `engine/src/verify.rs`,
+// 700 ms): a press in it waits this long, as somebody does who reads the window first.
+const WINDOW_READ = 800;
+
+// The settings' own words, without what is beside them, on one line.
+function settingsWords(text) {
+  const lines = text.split("\n");
+  const top = lines.find((line) => line.includes("╭ Settings")) ?? "";
+  const left = Math.max(top.indexOf("╭ Settings"), 0);
+  const right = top.indexOf("╮", left);
+  return lines.map((line) => line.slice(left + 1, right < 0 ? 0 : right)).join(" ").replace(/\s+/g, " ");
+}
+
+// "Log out" in the palette opens the settings at that row, and Enter there asks. `open` opens
+// the palette. Whether it asked.
+async function askLogOut(page, open = () => page.key("p", "KeyP", 80, 2)) {
+  await open();
+  await page.waitText("Command palette", 10000);
+  await page.type("log out");
+  await sleep(300);
+  await page.key("Enter", "Enter", 13);
+  if (!(await page.waitText("╭ Settings", 10000))) return false;
+  await sleep(WINDOW_READ);
+  await page.key("Enter", "Enter", 13);
+  return page.waitFor((t) => /(Enter|Tap) again logs out/.test(settingsWords(t)), "the logout's question", 10000);
+}
+
+// The same, and the next Enter logs out.
+async function logOut(page, open) {
+  if (await askLogOut(page, open)) await page.key("Enter", "Enter", 13);
+}
+
 // Puts away what follows a saved recovery key. "ok" when the offer came where the server
 // has the place, and only there, also when it came late, and none of the pages is open.
 async function putAwayKeyPages(page, server) {
@@ -7410,6 +7443,119 @@ if (part("kb")) {
     `reached=${ekToSend}, row=${JSON.stringify(ekSendRow.trim())}, reopened=${ekReopened.activeId || "-"}, alt=${JSON.stringify(ekSendAlt.ta?.value)}, four=${JSON.stringify(ekFour.ta?.value)}, notSent=${ekFourNotSent}, sent=${ekSent}, after=${JSON.stringify(ekAfterSend.ta?.value)}/${ekAfterSend.activeId}`);
   // The page had a browser context of its own and closes now: no later check reads "send".
   await ek.close();
+
+  // An Enter that is pressed again counts at once in a menu, however soon it comes, and one
+  // that is held down does nothing in the window it opened. A reaction, which others see,
+  // is sent by neither.
+  const desk = await Page.open("kb-enter", demoUrl, 1280, 800);
+  try {
+    await desk.waitText("Rooms");
+    // Every keydown of Enter: when it came, and whether the key was held then.
+    await desk.eval(`(() => {
+      window.__enters = [];
+      addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter') window.__enters.push({ at: performance.now(), held: ev.repeat });
+      }, true);
+      return true;
+    })()`);
+    const enter = () => desk.key("Enter", "Enter", 13);
+    const holdEnter = async () => {
+      const key = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 };
+      await desk.cmd("Input.dispatchKeyEvent", { type: "rawKeyDown", ...key });
+      await sleep(400);
+      for (let i = 0; i < 15; i++) {
+        await desk.cmd("Input.dispatchKeyEvent", { type: "rawKeyDown", autoRepeat: true, ...key });
+        await sleep(40);
+      }
+      await desk.cmd("Input.dispatchKeyEvent", { type: "keyUp", ...key });
+    };
+    // Runs `press` at the entry of the palette, the newest message selected (or in `pane`).
+    const fromPalette = async (entry, shown, press, pane = 2) => {
+      await desk.key(`${pane}`, `Digit${pane}`, 48 + pane, 1);
+      await desk.key("p", "KeyP", 80, 2);
+      const open = await desk.waitText("Command palette", 5000);
+      await desk.type(entry);
+      const found = await desk.waitText(shown, 5000);
+      await desk.eval("window.__enters.length = 0; true");
+      await press();
+      return open && found ? desk.eval("window.__enters") : [];
+    };
+    const reactions = async () => ((await desk.text()).match(/\p{Extended_Pictographic}\s+\d+/gu) ?? []).join(",");
+    const shows = (id) => desk.eval(`document.getElementById('${id}')?.hidden === false`);
+
+    const twice = await fromPalette("menu for", "Menu for what has the focus", async () => {
+      await enter();
+      await enter();
+    });
+    const replied = await desk.waitText("Replying to", 5000);
+    const apart = twice.length === 2 ? Math.round(twice[1].at - twice[0].at) : null;
+    ok("Enter, and Enter again within 200 ms: the menu that the first one opened has its first entry run",
+      replied && twice.length === 2 && twice.every((key) => !key.held) && apart < 200 && !(await desk.text()).includes("Message details"),
+      `enters=${twice.length}, apart=${apart} ms, replied=${replied}`);
+    await desk.key("Escape", "Escape", 27);
+    await desk.waitGone("Replying to", 5000);
+
+    const held = await fromPalette("menu for", "Menu for what has the focus", holdEnter);
+    const menuStays = await desk.waitText("Message details", 5000);
+    const heldReplied = (await desk.text()).includes("Replying to");
+    await enter();
+    const repliedAfter = await desk.waitText("Replying to", 5000);
+    ok("An Enter that is held down leaves the menu it opened as it is, and the next press runs the entry",
+      menuStays && !heldReplied && repliedAfter && held.filter((key) => key.held).length === 15,
+      `held=${held.filter((key) => key.held).length}, menu=${menuStays}, replied=${heldReplied}, after=${repliedAfter}`);
+    await desk.key("Escape", "Escape", 27);
+    await desk.waitGone("Replying to", 5000);
+
+    const before = await reactions();
+    const quick = await fromPalette("react with", "React with an emoji", async () => {
+      await enter();
+      await enter();
+    });
+    await sleep(300);
+    const pillStays = await shows("quick-react-pill");
+    const afterQuick = await reactions();
+    // Its last slot opens the page's own window, which takes Enter itself.
+    for (let i = 0; i < 7; i++) await desk.key("ArrowRight", "ArrowRight", 39);
+    await holdEnter();
+    await sleep(300);
+    const windowStays = await shows("emoji-overlay");
+    const afterHeld = await reactions();
+    await sleep(WINDOW_READ);
+    await enter();
+    await sleep(300);
+    const windowClosed = !(await shows("emoji-overlay"));
+    const afterPress = await reactions();
+    ok("A reaction is sent by no Enter that comes right after the one that offered it, nor by one that is held down in the page's emoji window; a later press sends it",
+      quick.length === 2 && pillStays && afterQuick === before && windowStays && afterHeld === before && windowClosed && afterPress !== before,
+      `pill=${pillStays}, window=${windowStays}, closed=${windowClosed}, reactions=${JSON.stringify([before, afterQuick, afterHeld, afterPress])}`);
+
+    // What stands in the message box goes out by a press of its own only.
+    const inChat = async (words) => (await desk.text()).split("3 Message")[0].includes(words);
+    const goesOut = async (draft) => {
+      await enter();
+      return desk.waitFor((t) => t.split("3 Message")[0].includes(draft), "the draft sent", 5000);
+    };
+    const drafts = { palette: "held-draft-one", reply: "held-draft-two" };
+    await desk.key("3", "Digit3", 51, 1);
+    await desk.type(drafts.palette);
+    const down = await fromPalette("big emoji", "Big emoji", holdEnter, 3);
+    const closed = await desk.waitGone("Command palette", 5000);
+    await sleep(300);
+    const early = await inChat(drafts.palette);
+    const later = await goesOut(drafts.palette);
+    await desk.type(drafts.reply);
+    await desk.key("2", "Digit2", 50, 1);
+    await holdEnter();
+    const begun = await desk.waitText("Replying to", 5000);
+    await sleep(300);
+    const earlyReply = await inChat(drafts.reply);
+    const laterReply = await goesOut(drafts.reply);
+    ok("An Enter that is held down at an entry of the palette or at a message does not send the draft in the message box; the next press does",
+      down.filter((key) => key.held).length === 15 && closed && !early && later && begun && !earlyReply && laterReply,
+      `held=${down.filter((key) => key.held).length}, closed=${closed}, early=${early}, later=${later}, reply=${begun}, early=${earlyReply}, later=${laterReply}`);
+  } finally {
+    await desk.close();
+  }
 }
 
 // --- 2g. Typing on a computer: dead keys, input methods, and no difference without them ---
@@ -7860,6 +8006,7 @@ if (part("desktop-typing")) {
       await frames(mac);
       await mac.key("Enter", "Enter", 13);
       const editorOpen = await mac.waitText("Enter rebind", 5000);
+      await sleep(WINDOW_READ);
       // The first row, which is chosen when the editor opens, is "Next pane".
       await mac.key("Enter", "Enter", 13);
       const asksKey = await mac.waitText("Press new key", 5000);
@@ -10739,15 +10886,7 @@ if (sessionUrl && part("session")) {
   // Logout: the palette's Log out, confirmed. The page reloads itself, and its start
   // deletes the stores.
   await page.eval("window.__beforeLogout = 1");
-  await page.key("p", "KeyP", 80, 2);
-  await page.waitText("Command palette");
-  await page.type("log out");
-  await sleep(300);
-  await page.key("Enter", "Enter", 13);
-  await sleep(300);
-  await page.key("Enter", "Enter", 13);
-  await sleep(300);
-  await page.key("Enter", "Enter", 13);
+  await logOut(page);
   let reloaded = false;
   for (let i = 0; i < 300 && !reloaded; i++) {
     await sleep(100);
@@ -11605,15 +11744,7 @@ if (sessionUrl && part("session")) {
       await cs("POST", `/_matrix/client/v3/rooms/${encRoom}/forget`, step12AliceToken, {}).catch(() => {});
       step12AliceToken = "";
     }
-    await page.key("p", "KeyP", 80, 2);
-    await page.waitText("Command palette");
-    await page.type("log out");
-    await sleep(300);
-    await page.key("Enter", "Enter", 13);
-    await sleep(300);
-    await page.key("Enter", "Enter", 13);
-    await sleep(300);
-    await page.key("Enter", "Enter", 13);
+    await logOut(page);
     for (let i = 0; i < 300; i++) {
       await sleep(100);
       if ((await page.eval("document.readyState === 'complete' && window.__s12Logout === undefined").catch(() => false)) === true) {
@@ -11793,15 +11924,7 @@ if (sessionUrl && part("session")) {
         await recPhone.pressBar("esc", 43);
         await sleep(150);
         await recPhone.eval("window.__recLogout = 1");
-        await recPhone.pressBar("palette", 44);
-        await recPhone.waitText("Command palette", 10000);
-        await recPhone.type("log out");
-        await sleep(250);
-        await recPhone.key("Enter", "Enter", 13);
-        await sleep(250);
-        await recPhone.key("Enter", "Enter", 13);
-        await sleep(250);
-        await recPhone.key("Enter", "Enter", 13);
+        await logOut(recPhone, () => recPhone.pressBar("palette", 44));
         for (let i = 0; i < 150; i++) {
           await sleep(100);
           if ((await recPhone.eval("document.readyState === 'complete' && window.__recLogout === undefined").catch(() => false)) === true) {
@@ -11947,13 +12070,7 @@ if (oauthHomeserver && part("oauth")) {
   const tokens = (await page.eval(read))?.tokens ?? record?.tokens ?? {};
   noted.secret("token", tokens.access, tokens.refresh);
   await page.eval("window.__beforeLogout = 1");
-  await page.key("p", "KeyP", 80, 2);
-  await page.waitText("Command palette");
-  await page.type("log out");
-  for (const _ of [1, 2, 3]) {
-    await sleep(300);
-    await page.key("Enter", "Enter", 13);
-  }
+  await logOut(page);
   let reloaded = false;
   for (let i = 0; i < 300 && !reloaded; i++) {
     await sleep(100);
@@ -12384,23 +12501,8 @@ if (sessionUrl && part("old-logins")) {
     await page.screenshot("old-logins.png");
 
     // The logout still takes the newest one with it, and says so.
-    await page.key("p", "KeyP", 80, 2);
-    await page.waitText("Command palette");
-    await page.type("log out");
-    await sleep(300);
-    // The first Enter opens the settings there, the second asks.
-    await page.key("Enter", "Enter", 13);
-    await page.waitText("╭ Settings", 10000);
-    await page.key("Enter", "Enter", 13);
-    // The settings' own words, without what is beside them, on one line.
-    const words = (text) => {
-      const lines = text.split("\n");
-      const left = lines.find((line) => line.includes("╭ Settings"))?.indexOf("╭ Settings") ?? 0;
-      const right = lines.find((line) => line.includes("╭ Settings"))?.indexOf("╮", left) ?? 0;
-      return lines.map((line) => line.slice(left + 1, right)).join(" ").replace(/\s+/g, " ");
-    };
-    const asks = await page.waitFor((t) => words(t).includes("Enter again logs out"), "the logout's question", 10000);
-    const counts = words(await page.text()).match(/Logging out also deletes the .*? login/)?.[0] ?? "";
+    const asks = await askLogOut(page);
+    const counts = settingsWords(await page.text()).match(/Logging out also deletes the .*? login/)?.[0] ?? "";
     await page.key("Enter", "Enter", 13);
     const out = await page.waitText("Log in to Matrix", 60000);
     const none = await waitKeeps((now) => now.stores === "" && now.noted === "");
@@ -13875,15 +13977,7 @@ if (sessionUrl && part("avatars")) {
     // Logout: reload returns to the login screen with ZERO avatar elements left AND every
     // created avatar blob: URL explicitly revoked before reload.
     await avPage.eval("window.__beforeAvLogout = 1");
-    await avPage.key("p", "KeyP", 80, 2);
-    await avPage.waitText("Command palette");
-    await avPage.type("log out");
-    await sleep(250);
-    await avPage.key("Enter", "Enter", 13);
-    await sleep(250);
-    await avPage.key("Enter", "Enter", 13);
-    await sleep(250);
-    await avPage.key("Enter", "Enter", 13);
+    await logOut(avPage);
     let avLoggedOut = false;
     for (let i = 0; i < 300 && !avLoggedOut; i++) {
       await sleep(100);
@@ -20112,15 +20206,7 @@ if (sessionUrl && part("voice")) {
       window.__mrVoice.markStopKey = "__mrVoiceLogoutStop";
       window.__beforeVoiceLogout = 1;
     })()`);
-    await deskPage.key("p", "KeyP", 80, 2);
-    await deskPage.waitText("Command palette", 5000);
-    await deskPage.type("log out");
-    await sleep(200);
-    await deskPage.key("Enter", "Enter", 13);
-    await sleep(250);
-    await deskPage.key("Enter", "Enter", 13);
-    await sleep(250);
-    await deskPage.key("Enter", "Enter", 13);
+    await logOut(deskPage);
     let loggedOut = false;
     for (let i = 0; i < 200 && !loggedOut; i++) {
       await sleep(100);
@@ -24543,13 +24629,7 @@ if (sessionUrl && part("session-end")) {
       };
     })()`);
     await tabB.cmd("Page.bringToFront");
-    await tabB.key("p", "KeyP", 80, 2);
-    await tabB.waitText("Command palette");
-    await tabB.type("log out");
-    for (let i = 0; i < 3; i++) {
-      await sleep(300);
-      await tabB.key("Enter", "Enter", 13);
-    }
+    await logOut(tabB);
     const reloaded = async (page, timeout) => {
       const end = Date.now() + timeout;
       while (Date.now() < end) {

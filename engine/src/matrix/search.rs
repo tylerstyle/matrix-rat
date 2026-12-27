@@ -2092,9 +2092,9 @@ mod tests {
         );
 
         // 7b. Leaving a room excludes its hits immediately and prunes its index directory.
-        b2.send(MatrixCmd::Leave {
+        b2.send(MatrixCmd::Manage(crate::matrix::ManageCmd::Leave {
             room_id: plain_room_id.clone(),
-        });
+        }));
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 if let MatrixEvent::Rooms(rooms) = events2.recv().await.expect("worker2 stopped")

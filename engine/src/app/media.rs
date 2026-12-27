@@ -4178,6 +4178,7 @@ mod tests {
         if let Some(crate::modal::Modal::Palette(palette)) = &mut app.modal {
             palette.place.selected = idx;
         }
+        app.after_a_pause();
         app.on_event(key(KeyCode::Enter));
     }
 

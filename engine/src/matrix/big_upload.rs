@@ -40,7 +40,7 @@ use matrix_sdk::ruma::{EventId, OwnedMxcUri, UInt};
 use matrix_sdk_base::crypto::AttachmentEncryptor;
 use matrix_sdk_ui::timeline::Timeline;
 
-use super::MatrixEvent;
+use super::{MatrixEvent, on_server};
 use crate::files::PickedFile;
 use crate::format::Outgoing;
 use crate::locks::lock_or_recover;
@@ -956,14 +956,10 @@ async fn send(
         .map(EventId::parse)
         .transpose()
         .map_err(|_| "the message it answers is not known".to_owned())?;
-    let encrypted = room
-        .latest_encryption_state()
+    // (Asked of a room that was joined just now. The file stays, to be sent again.)
+    let encrypted = on_server::encrypted(room)
         .await
-        .map_err(|err| {
-            tracing::warn!(why = %logsafe::kind(&err), "could not tell whether a room is encrypted");
-            "the room could not be asked whether it is encrypted".to_owned()
-        })?
-        .is_encrypted();
+        .ok_or("the room could not be asked whether it is encrypted")?;
     if encrypted {
         tell(BigUploadState::Encrypting);
     }
@@ -2342,6 +2338,98 @@ mod tests {
             Some(BigUploadState::Failed("too large for the server".into()))
         );
         assert_eq!(failed.cancel(), Some(false));
+    }
+
+    /// A big file is not uploaded, encrypted or not, while nobody says whether the room it is for
+    /// is encrypted; and its upload does not wait for that for ever.
+    #[tokio::test]
+    async fn no_big_file_goes_to_a_room_that_nobody_can_say_is_not_encrypted() {
+        use std::time::Duration;
+
+        use matrix_sdk::ruma::room_id;
+        use matrix_sdk_ui::timeline::RoomExt as _;
+        use serde_json::json;
+
+        use crate::matrix::spaces::fake;
+
+        const ASKS: &str = "/state/m.room.encryption";
+        let error = |status, code: &str| {
+            fake::Reply::Status(status, format!(r#"{{"errcode":"{code}","error":"no"}}"#))
+        };
+        let unknown = "the room could not be asked whether it is encrypted";
+        for (answer, ends) in [
+            (
+                fake::Reply::Never,
+                BigUploadState::Failed(unknown.to_owned()),
+            ),
+            (
+                error(500, "M_UNKNOWN"),
+                BigUploadState::Failed(unknown.to_owned()),
+            ),
+            (error(404, "M_NOT_FOUND"), BigUploadState::Sent),
+        ] {
+            let opening = AtomicBool::new(true);
+            let server = fake::Server::answering(
+                json!({ "join": { "!room:localhost": fake::joined(false, vec![]) } }),
+                Box::new(move |request| {
+                    let path = request.path.as_str();
+                    if path.contains(ASKS) {
+                        // (The SDK asks, too, as the room opens, which waits for an answer.)
+                        match opening.swap(false, Ordering::SeqCst) {
+                            true => Some(error(500, "M_UNKNOWN")),
+                            false => Some(answer.clone()),
+                        }
+                    } else if fake::asks_for_the_limit(request) {
+                        Some(fake::Reply::Json(fake::UPLOADS.into()))
+                    } else if path.contains("/upload") {
+                        let uri = r#"{"content_uri":"mxc://localhost/big"}"#;
+                        Some(fake::Reply::Json(uri.into()))
+                    } else if path.contains("/send/") {
+                        Some(fake::Reply::Json(r#"{"event_id":"$sent"}"#.into()))
+                    } else {
+                        None
+                    }
+                }),
+            )
+            .await;
+            let client = fake::impatient_client(&server, Duration::from_secs(600)).await;
+            let room = client.get_room(room_id!("!room:localhost")).unwrap();
+            let timeline = Arc::new(room.timeline().await.unwrap());
+            let asked = |what: &str| {
+                let requests = server.requests();
+                requests.iter().filter(|r| r.path.contains(what)).count()
+            };
+            let (events, mut told) = crate::matrix::matrix_event_channel();
+            let mut uploads = BigUploads::new(client, events);
+            let file = Started {
+                upload: 1,
+                attempt: 1,
+                file: picked("a.bin", "", &noise(5_000)),
+                caption: None,
+                reply_to: None,
+                metadata: Metadata::Keep,
+            };
+            uploads.start(file, timeline).await;
+            let end = async {
+                loop {
+                    let event = told.recv().await.expect("the worker goes on");
+                    if let MatrixEvent::BigUpload(BigUploadUpdate { state, .. }) = event {
+                        match state {
+                            BigUploadState::Encrypting => panic!("it is not said to be"),
+                            BigUploadState::Uploading { .. } => {}
+                            end => return end,
+                        }
+                    }
+                }
+            };
+            let end = tokio::time::timeout(Duration::from_secs(20), end)
+                .await
+                .unwrap_or_else(|_| panic!("waited for ever: {ends:?}"));
+            assert_eq!(end, ends);
+            let uploaded = usize::from(ends == BigUploadState::Sent);
+            assert_eq!(asked("/media/v3/upload"), uploaded, "{ends:?}");
+            assert_eq!(asked(ASKS), 2, "{ends:?}");
+        }
     }
 
     /// The worker answers every cancel once: an upload on its way is stopped (its task

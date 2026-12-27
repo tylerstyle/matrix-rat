@@ -8,7 +8,7 @@ use super::rooms::{NO_ACCOUNT, room_text_change};
 use crate::action::Action;
 use crate::collect::SUMMARY_MESSAGES;
 use crate::complete::{Member, MentionKind, MentionMark};
-use crate::manage::{Address, Confirm, InfoRow, Stage, clean_input, parse_address, parse_user};
+use crate::manage::{Address, InfoRow, Stage, clean_input, parse_address, parse_user};
 use crate::matrix::{MatrixCmd, fallback_localpart};
 use crate::modal::{Modal, ReasonConfirmPopup};
 use crate::people::UserAction;
@@ -76,7 +76,11 @@ impl RoomCommand {
             Self::Topic => ("some text", "<new topic>"),
             Self::RoomName => ("a name", "<new room name>"),
             Self::Goto => return "/goto needs a date: /goto YYYY-MM-DD".into(),
-            Self::Leave => return "/leave takes nothing after it: it leaves the open room".into(),
+            Self::Leave => {
+                return "/leave takes nothing after it: it leaves the open room, declines the \
+                        invitation or withdraws your request to join"
+                    .into();
+            }
             Self::Help => return "/help takes nothing after it".into(),
             Self::Archive => {
                 return "/archive takes nothing after it: it asks how far back".into();
@@ -385,12 +389,12 @@ impl App {
         match typed.command {
             RoomCommand::Join => self.join_command(typed),
             RoomCommand::Leave => {
-                self.open_room_or_say()?;
-                self.open_info(self.open_index(), Some(InfoRow::Leave));
-                // Typing the command was the first step; the question is the second.
-                if let Some(Modal::RoomInfo(info)) = &mut self.modal {
-                    info.ask(Confirm::Leave);
+                // An invitation or a join request, too: it is declined or withdrawn.
+                if self.room().is_none() {
+                    return Err("No room is open".to_owned());
                 }
+                // Typing the command was the first step; the question is the second.
+                self.ask_to_leave(self.open_index());
                 Ok(false)
             }
             RoomCommand::Invite | RoomCommand::DirectChat => {
@@ -1138,6 +1142,7 @@ mod tests {
                 app.on_event(key(KeyCode::Char(c)));
             }
             app.on_event(key(KeyCode::Enter));
+            app.after_a_pause();
             app.on_event(key(KeyCode::Enter));
             assert!(matches!(
                 sent(&mut commands).as_slice(),
@@ -1148,9 +1153,14 @@ mod tests {
 
         #[test]
         fn leave_asks_in_room_info_and_takes_nothing_after_it() {
+            let clock = crate::time::given::GivenClock::start();
             let (mut app, mut commands) = connected(false);
             run(&mut app, "/leave #mice:example.org");
-            assert!(toast(&app).starts_with("/leave takes nothing after it"));
+            assert_eq!(
+                toast(&app),
+                "/leave takes nothing after it: it leaves the open room, declines the invitation \
+                 or withdraws your request to join"
+            );
             assert!(app.modal.is_none());
             run(&mut app, "/leave");
             let Some(Modal::RoomInfo(info)) = &app.modal else {
@@ -1160,6 +1170,8 @@ mod tests {
             assert_eq!(info.current(), Some(InfoRow::Leave));
             assert_eq!(info.confirm, Some(Confirm::Leave));
             sent(&mut commands);
+            // (What the Enter still down answers: `crate::app::again`.)
+            clock.pass(crate::verify::GUARD);
             app.on_event(key(KeyCode::Enter));
             assert!(sent(&mut commands).iter().any(|command| matches!(
                 command,

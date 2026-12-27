@@ -24,6 +24,7 @@ mod fs_query;
 mod gallery;
 pub mod global_search;
 pub(crate) mod grant;
+mod held;
 mod identity;
 #[cfg(any(test, feature = "fuzzing"))]
 mod inventory;
@@ -840,6 +841,11 @@ pub struct App {
     /// Monotonic generation bumped whenever a modal opens, closes, or is replaced so late
     /// modal-scoped background filesystem replies never apply to a reopened modal.
     modal_gen: u64,
+    /// Until when an Enter is still the one that opened or closed a window, or moved the focus
+    /// ([`held`]).
+    enter_moved: Option<Instant>,
+    /// What the last key or click asked, for the same to answer (see `held`).
+    asked: Option<held::Asked>,
     /// Bounded queue of `(request_id, active text target)` pairs recorded when async
     /// `OsRequest::ReadClipboard { id }` calls were issued, so late or out-of-order
     /// clipboard reads are matched by ID, never mis-paired after a dropped/hung read,
@@ -855,8 +861,8 @@ pub struct App {
     pub(crate) compose_mode: ComposeMode,
     pub(crate) composer_view: ComposerView,
     pub(crate) help_open: bool,
-    /// Lines the help is scrolled down by, where it does not fit the window.
-    pub(crate) help_scroll: usize,
+    /// Where the help is scrolled to, where it does not fit the window.
+    pub(crate) help_lines: crate::scroll::Text,
     /// A popup that takes all input while it is open.
     pub(crate) modal: Option<Modal>,
     /// `None` in demo mode.
@@ -1522,6 +1528,8 @@ impl App {
             worker_restart_requested: false,
             fs_queries: fs_query::FsQueryState::default(),
             modal_gen: 0,
+            enter_moved: None,
+            asked: None,
             pending_pastes: std::collections::VecDeque::new(),
             next_paste_id: 1,
             rooms,
@@ -1540,7 +1548,7 @@ impl App {
                 ..ComposerView::default()
             },
             help_open: false,
-            help_scroll: 0,
+            help_lines: crate::scroll::Text::default(),
             modal: None,
             matrix: None,
             sync: None,
@@ -2237,6 +2245,8 @@ impl App {
             && !self.message_holds_leaving(crate::recovery::Leave::Quit)
         {
             self.should_quit = true;
+        } else {
+            self.asks_for_it_again();
         }
     }
 
@@ -4591,7 +4601,9 @@ impl App {
             // its open thread, until the next input.)
             focus: _,
             help_open: _,
-            help_scroll: _,
+            help_lines: _,
+            enter_moved: _,
+            asked: _,
             key_bar_latch: _,
             dragging_splitter: _,
             typing_from: _,
@@ -6410,7 +6422,7 @@ impl App {
             }
             Action::ToggleHelp => {
                 self.help_open = !self.help_open;
-                self.help_scroll = 0;
+                self.help_lines = crate::scroll::Text::default();
                 if self.help_open {
                     self.composer.set_selection(None);
                 }
@@ -6728,17 +6740,8 @@ impl App {
                     self.send_matrix(MatrixCmd::Join { room_id });
                 }
             }
-            Action::DeclineInvite => self.ask_to_decline(),
-            Action::WithdrawKnock => {
-                let knocked = self.room().filter(|room| room.kind == RoomKind::Knock);
-                if let Some(room_id) = knocked.map(|room| room.id.clone()) {
-                    if !self.is_demo() && !self.worker_live() {
-                        self.show_toast("Not connected; try again once reconnected");
-                        return;
-                    }
-                    self.send_matrix(MatrixCmd::Leave { room_id });
-                }
-            }
+            Action::DeclineInvite => self.ask_to_give_up(RoomKind::Invite),
+            Action::WithdrawKnock => self.ask_to_give_up(RoomKind::Knock),
             Action::OpenEmoji => {
                 if self.modal.is_none() {
                     self.set_focus(Pane::Composer);
@@ -8603,6 +8606,7 @@ impl App {
                 self.note_draft();
             }
             InputEvent::Paste(mut text) => {
+                self.enter_let_go();
                 // A secret is taken as it is and our copy of it wiped; everything
                 // else goes the usual way.
                 if self.paste_secret(&text) {
@@ -8625,7 +8629,13 @@ impl App {
                 zeroize::Zeroize::zeroize(&mut text);
             }
             InputEvent::Shell(command) => {
+                // (The Enter of an on-screen keyboard, which sends a slash command.)
+                let enter = command == crate::input::ShellCommand::Submit;
+                let place = self.enter_place();
                 self.on_shell(command);
+                if enter {
+                    self.note_enter(place);
+                }
                 self.update_typing();
                 self.note_draft();
             }
@@ -8894,6 +8904,18 @@ impl App {
     fn on_key_from(&mut self, key: KeyEvent, from: KeyFrom) {
         self.dirty = true;
         self.verify.last_key = Some(Instant::now());
+        if self.is_held(key) {
+            return;
+        }
+        let place = self.enter_place();
+        self.take_key(key, from);
+        self.note_asked(key);
+        if key.code == KeyCode::Enter {
+            self.note_enter(place);
+        }
+    }
+
+    fn take_key(&mut self, key: KeyEvent, from: KeyFrom) {
         let (code, mods) = keymap::normalize(key);
 
         if self.is_keybinds_capturing() {
@@ -8926,12 +8948,9 @@ impl App {
             match (code, mods) {
                 (KeyCode::Esc | KeyCode::F(1) | KeyCode::Enter, _)
                 | (KeyCode::Char('?' | 'q'), KeyModifiers::NONE) => self.help_open = false,
-                // The drawing keeps this within what there is to scroll.
-                (KeyCode::Up, _) => self.help_scroll = self.help_scroll.saturating_sub(1),
-                (KeyCode::Down, _) => self.help_scroll += 1,
-                (KeyCode::PageUp | KeyCode::Home, _) => self.help_scroll = 0,
-                (KeyCode::PageDown | KeyCode::End, _) => self.help_scroll += 10,
-                _ => {}
+                _ => {
+                    self.help_lines.key(code, mods);
+                }
             }
             return;
         }
@@ -8999,6 +9018,9 @@ impl App {
                 && !self.phone_enter_sends()
             {
                 action = Action::Newline;
+            }
+            if action == Action::Send && self.is_still_down(key) {
+                return;
             }
             self.perform(action);
             return;
@@ -9334,6 +9356,9 @@ impl App {
                 self.on_event(event);
             }
             return;
+        }
+        if matches!(mouse.kind, MouseEventKind::Down(_)) {
+            self.enter_let_go();
         }
         if self.menu_mouse(&mouse, hit) {
             return;
@@ -9721,12 +9746,7 @@ impl App {
             return;
         }
         if self.help_open && self.modal.is_none() {
-            let step = amount.abs_lines(2);
-            self.help_scroll = if up {
-                self.help_scroll.saturating_sub(step)
-            } else {
-                self.help_scroll.saturating_add(step)
-            };
+            self.help_lines.wheel(amount.delta(2));
             self.dirty = true;
             return;
         }

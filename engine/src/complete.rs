@@ -1866,6 +1866,14 @@ mod tests {
         );
         let (linked, _) = resolve_marks("hi :blob:", &marks_from_message(Some(html), None));
         assert_eq!(linked, format!("hi {EMOTE_OPEN}0{EMOTE_CLOSE}"));
+        // Also one with a name as long as Matrix allows.
+        let long = "x".repeat(100);
+        let html =
+            format!("<img data-mx-emoticon src=\"mxc://example.org/long\" alt=\":{long}:\">");
+        assert_eq!(
+            marks_from_message(Some(&html), None),
+            vec![MentionMark::emoticon(&long, "mxc://example.org/long")]
+        );
     }
 
     #[test]

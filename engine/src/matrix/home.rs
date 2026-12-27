@@ -92,7 +92,6 @@ impl MatrixCmd {
             | Self::SetUnread { .. }
             | Self::MarkRoomsRead { .. }
             | Self::Join { .. }
-            | Self::Leave { .. }
             | Self::FetchImage { .. }
             | Self::SaveFile { .. }
             | Self::FetchAudio { .. }
@@ -337,7 +336,6 @@ mod tests {
             public: false,
         },
         MatrixCmd::Join { .. } => MatrixCmd::Join { room_id: ROOM.into() },
-        MatrixCmd::Leave { .. } => MatrixCmd::Leave { room_id: ROOM.into() },
         MatrixCmd::FetchImage { .. } => MatrixCmd::FetchImage {
             key: PICTURE.into(),
             media: media(),
