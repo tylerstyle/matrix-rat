@@ -45,7 +45,7 @@ Press `i` on the message for details.
 | It says | It means |
 |---|---|
 | `⚠` beside the name, *from an unverified device* | The sender has not verified the device it came from. If it matters, ask them another way. |
-| `⚠` beside the name, *sender is no longer verified* | You had verified them, and that does not hold any more. See their details. |
+| `⚠` beside the name, *sender is no longer verified: see their details* | You had verified them, and that does not hold any more: their identity changed, or yours did. |
 | `⚠` beside the name, *sent on the sender's behalf (not this room's bridge)* | Somebody else sent it in their name. Messages that come through the room's own bridge have no such mark. |
 | *not encrypted* | It came without encryption into an encrypted room, so your server could read it. |
 | *sender not confirmed* | Its key did not come straight from the sender's device. Usual for older messages on a new device. |
@@ -188,6 +188,7 @@ people again whom you had verified. Until you do, their rooms say that your veri
 ## When the server lost this device's keys
 
 This happens when the device was signed out and logged in again as the same one, with some servers. matrix-rat looks at each start.
+If the server does not answer, it says nothing and looks again at the next one.
 
 - **"This device had been signed out, and others could not encrypt for it. That is mended now."** matrix-rat has sent the keys again.
   What was sent to you in between stays unreadable here, unless your key backup has its keys.

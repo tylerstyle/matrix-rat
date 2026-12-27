@@ -7,7 +7,8 @@ What to try first, what the status line tells you, and what to send along when y
 matrix-rat can tell you what it found on your computer: the terminal, pictures, notifications, clipboard, sound, and settings it did not
 understand. There are two ways to ask:
 
-- In the app: `Ctrl-P`, type `doctor`, choose **What the app found here**. It is in the settings (`F2`), too. `c` copies the report.
+- In the app: `Ctrl-P`, type `doctor`, choose **What the app found here**. In the settings (`F2`) it is **What the app found**. `c` copies
+  the report.
 - In a shell: `matrix-rat doctor`. It needs no login, and also works while matrix-rat runs. Run it in the terminal you use, since it asks
   that terminal what it can do.
 
@@ -90,7 +91,7 @@ again.
 **Over SSH,** matrix-rat runs on the far computer:
 
 - Notifications go through your terminal.
-- Voice messages are not played or recorded there; `s` saves one.
+- Voice messages are not played; `s` saves one. They are recorded only if you [name a recorder](SETTINGS.md#programs-for-sound) yourself.
 - Whether your desktop is dark or light is looked up only once, at the start.
 - Pasting a picture does not work, unless the X display is forwarded.
 

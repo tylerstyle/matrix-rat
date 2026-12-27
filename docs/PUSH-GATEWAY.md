@@ -86,8 +86,8 @@ Add the gateway to `/.well-known/matrix/client`, beside `m.homeserver`:
 
 The file has to be served with `Access-Control-Allow-Origin: *`, as for every Matrix client in a browser.
 
-The browser app reads this at login. Your users then find **Settings → Notifications when closed**, and each switches it on for each
-device.
+The browser app reads this each time it starts, and after a login. Your users then find **Settings → Notifications when closed**, and each
+switches it on for each device.
 
 ## Commands
 
@@ -105,8 +105,10 @@ nothing private.
 
 - **A subscription that is gone** (`404`, `410`) or cannot be used is reported to your homeserver as rejected, which then deletes it. So is one
   with another app ID.
-- **A push service that is busy** (`429`, `5xx`) or cannot be reached is asked once more: after the pause it names in `Retry-After`, or after
-  1 second. If it wants more than 5 seconds, or does not name a number of seconds, that notification is given up. So is one that timed out.
+- **A push service that is busy** (`429`, `5xx`) or cannot be reached is asked once more: after the pause it names in `Retry-After`, or
+  after 1 second if there is no such header. If the header asks for more than 5 seconds, or holds anything but a number of seconds (a
+  date, say), that notification is given up.
+- **A push service that was reached and did not answer in time** is not asked again, since it may have the notification already.
 - **An error with your key** (`401`, `403`) deletes nothing. A wrong key file does not cost your users their subscriptions.
 
 In all these cases your homeserver gets a `200`: the gateway does the repeating itself.
@@ -118,7 +120,7 @@ In all these cases your homeserver gets a `200`: the gateway does the repeating 
 | Connections | HTTP/1.1, one request each, 128 at once; the headers within 10 seconds |
 | A request | JSON, 64 KiB, within 10 seconds, 8 devices at most. `Content-Type`, if there is one, must be `application/json` |
 | Notifications handled at once | 32 |
-| What goes to a browser | 3 KB; names are cut to 64 columns |
+| What goes to a browser | 3 KiB; names are cut to 64 columns |
 | A delivery | 5 seconds to connect, 10 seconds for one try, 20 seconds in all |
 | Where it sends to | `https` on port 443: `*.push.apple.com`, `fcm.googleapis.com`, `updates.push.services.mozilla.com`, `*.notify.windows.com`. No redirects, and no HTTP proxy from the environment |
 

@@ -56,16 +56,17 @@ loginctl enable-linger "$USER"     # keep it running while you are logged out
 | `matrix-rat serve` | stays connected and serves the others, until `SIGTERM`, `SIGHUP` or `Ctrl-C` |
 | `matrix-rat rooms` | prints the rooms of the account (`id`, `name`, `encrypted`, `direct`) |
 | `matrix-rat send --room R TEXT…` | sends a message (Markdown, 16 KiB at most). A single `-` reads the text from stdin. Prints `{"event_id":"$…"}` |
-| `matrix-rat read --room R [--limit N] [--from @user:server]…` | prints the latest messages, oldest first: 20, or up to 100. With `--from` only what counts as that user's |
-| `matrix-rat listen --room R [--from @user:server]…` | prints messages as they come. With `--from` only what counts as that user's |
+| `matrix-rat read --room R [--limit N] [--from @user:server]… [--allow-unverified]` | prints the latest messages, oldest first: 20, or up to 100. With `--from` only what counts as that user's |
+| `matrix-rat listen --room R [--from @user:server]… [--allow-unverified]` | prints messages as they come. With `--from` only what counts as that user's |
 | `matrix-rat download --room R --from @user:server… --dir DIR EVENT_ID` | saves the file of one message in the folder `DIR` and prints where it is. See [Files](#files) |
 | `matrix-rat send-file --room R [--caption TEXT] [--reply-to EVENT_ID] FILE` | sends one picture or file, 25 MiB at most. Prints `{"event_id":"$…"}`. See [Files an agent sends](#files-an-agent-sends) |
-| `matrix-rat mcp --room R [--name N] [--from @user:server]… [--media-dir DIR] [--send-dir DIR]…` | an MCP server for one agent in one room. See [For a coding agent](#for-a-coding-agent-mcp) |
+| `matrix-rat mcp --room R [--name N] [--from @user:server]… [--allow-unverified] [--media-dir DIR] [--send-dir DIR]…` | an MCP server for one agent in one room. See [For a coding agent](#for-a-coding-agent-mcp) |
 
 - **`--profile`** works with all of them. All but `serve` need a `serve` that runs on that profile.
 - **`--room R`** takes a room ID (`!…`), the main address (`#name:server`) or the exact name. A name that fits several rooms is refused. What
   looks like an address is looked for among addresses only, so nobody can take one by naming a room like it. Best use the ID.
-- **`--from`** can be repeated, once for each account of the same person. Each is checked on its own.
+- **`--from`** can be repeated, once for each account of the same person. Each is checked on its own. `--allow-unverified` lowers the
+  [conditions](#whose-message-is-it-trust-model) for all of them.
 - **Options go before the text of `send`.** Everything after its first word is text.
 
 ### What they print
@@ -102,7 +103,7 @@ mark. Harmless ones, such as soft hyphens, are taken out without the mark. So th
 | `1` | another error. With `send-file` it can mean that nobody knows whether the file was sent; the message says so |
 | `2` | wrong usage. With `send-file` also: this file cannot be sent (not there, hidden, a link, too large) |
 | `3` | no `serve` runs on that profile |
-| `4` | `serve` refused, or the file of this message is not one that is downloaded |
+| `4` | `serve` refused, or is too old for this command, or the file of this message is not one that is downloaded |
 
 `serve` itself ends with:
 
@@ -271,7 +272,7 @@ sender's name alone is only what the homeserver says. A message from before the 
 | `not_encrypted` | it came without encryption |
 | `identity_changed` | the account was verified, and its encryption identity has changed since |
 | `sender_mismatch` | the sender is not the one the encryption names |
-| `undecryptable` | it, or its last edit, cannot be read |
+| `undecryptable` | it, or an edit of it, cannot be read |
 | `redacted` | it was deleted |
 | `edits_unknown` | it could not be made sure that this is its latest text |
 

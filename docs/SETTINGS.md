@@ -6,8 +6,9 @@ How to make matrix-rat look and behave the way you like: the settings menu, the 
 
 Everything is optional. Press `F2` for the settings menu; the command palette (`Ctrl-P`) finds single settings by name.
 
-The menu writes your choices into **`~/.config/matrix-rat/config.toml`** and keeps your comments there. You can also edit that
-file yourself. A changed theme shows at once, everything else counts from the next start:
+What you change in the menu counts at once. It is written into **`~/.config/matrix-rat/config.toml`**, and your comments there stay.
+
+You can also edit that file yourself. Then a changed theme shows at once, and everything else counts from the next start:
 
 ```toml
 theme = "nord"
@@ -137,7 +138,8 @@ Your messages and encryption keys lie in an encrypted store on your disk. `secre
   read your files can open the store.
 - `"keyring"`: in your desktop's keyring. Without the desktop session (over SSH, on a console) or with the keyring locked, the
   account does not open.
-- `"auto"`: in the keyring when it answers, otherwise in the file.
+- `"auto"`: in the keyring when it answers, otherwise in the file. **Once the key is in the keyring, the account opens only where the
+  keyring answers**, so perhaps not over SSH.
 
 After a change, the key moves at the next start.
 
@@ -167,8 +169,8 @@ with it can you pause, jump, and change the speed while it plays. For a command 
 added at the end. It must play the file and then quit.
 
 **Recording** (`audio_recorder`): `"auto"` takes the first of `parec`, `parecord`, `pw-record`, `ffmpeg` and `arecord` that fits your
-sound system, if a microphone seems to be there. `opusenc` (package `opus-tools`) or `ffmpeg` is needed as well. The room can see
-the encoder's name and version in the file, nothing else about your computer.
+sound system, if a microphone seems to be there. `opusenc` (package `opus-tools`) or `ffmpeg` is needed as well. With
+`opusenc`, the room can see its name and version in the file. Nothing else in it tells about your computer.
 
 To pick a microphone, name the command yourself:
 
@@ -257,8 +259,8 @@ encryption keys of this profile. **Have your recovery key first:** the keys may 
 
 It asks once more before it does so, and says what you would lose:
 
-- **"Some messages are not sent yet: logging out drops them."** This counts every room, also one you have not opened. Go back, and
-  wait until they are out. If it says that some messages **may** not be sent yet, matrix-rat cannot tell; treat it the same way.
+- **"3 messages are not sent yet: logging out drops them."** This counts every room, also one you have not opened. Go back, and wait
+  until they are out. If it says that some messages **may** not be sent yet, matrix-rat cannot tell; treat it the same way.
 - **Encrypted messages may not open again**, because key backup is not on. [Set it up](ENCRYPTION.md#recovery-key-and-key-backup) first.
 - **Earlier logins** of the same account that are [kept here](#getting-an-earlier-login-back) go as well.
 

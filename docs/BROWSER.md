@@ -37,8 +37,8 @@ Your login and your messages are stored in this browser, one account per browser
 Without a network the app still opens and shows the rooms it has stored.
 
 When there is a new version, the status line offers **Reload**. It waits until messages and uploads on their way are out. If you have files
-that are not sent yet, or have begun a message for a chat that does not exist yet, it asks once more before it goes on without them.
-`F1` shows which version runs.
+or a voice message that are not sent yet, or have begun a message for a chat that does not exist yet, it asks once more before it goes
+on without them. A new recovery key that is on the screen has to be saved first. `F1` shows which version runs.
 
 ## When the app crashes
 
@@ -126,7 +126,8 @@ Notifications, also while the app is closed, are explained in [Notifications](NO
 Your login, your messages and your keys are in this browser's storage. **Whoever can use your browser profile can use your account.** On a
 computer that is not yours, [log out](SETTINGS.md#logging-out-and-removing-a-profile) when you are done; closing the tab does not do that.
 
-An earlier login that ended without a logout is kept aside with its keys, though it cannot be opened again. A logout of that account deletes it.
+An earlier login that ended without a logout is [kept aside with its keys](SETTINGS.md#getting-an-earlier-login-back): the newest of each
+account until you log out, the others for at least 30 days.
 
 **Other pages of the same site** could read the storage as well. So no other page on `tergelius.de` runs any script, and the app itself
 takes scripts from its own address only.
