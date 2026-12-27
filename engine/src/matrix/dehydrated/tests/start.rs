@@ -25,7 +25,7 @@ fn drops() -> Trouble {
 }
 
 /// An app with its folder, which one after the other goes on with.
-struct App {
+pub(super) struct App {
     root: PathBuf,
 }
 
@@ -36,39 +36,49 @@ impl Drop for App {
 }
 
 impl App {
-    fn new(name: &str) -> Self {
+    pub(super) fn new(name: &str) -> Self {
         let root = crate::matrix::test_folder(&format!("start-{name}"));
         let _ = std::fs::remove_dir_all(&root);
         Self { root }
     }
 
-    fn starts(&self) -> (MatrixHandle, MatrixEventRx) {
+    pub(super) fn starts(&self) -> (MatrixHandle, MatrixEventRx) {
         // As `serve` has it: without anything that is only the app's.
         self.starts_with(WorkerOptions::agent(SecretStoreMode::File))
     }
 
-    fn starts_with(&self, options: WorkerOptions) -> (MatrixHandle, MatrixEventRx) {
+    pub(super) fn starts_with(&self, options: WorkerOptions) -> (MatrixHandle, MatrixEventRx) {
         spawn_with(worker_paths(&self.root, "app"), options)
+    }
+
+    pub(super) fn asks_to_log_in(house: &House, handle: &MatrixHandle) {
+        handle.send(MatrixCmd::LoginPassword {
+            homeserver: house.url().to_owned(),
+            username: "alice".to_owned(),
+            password: String::from("pw").into(),
+        });
+    }
+
+    /// Logs in, until the server has the keys of the device.
+    pub(super) async fn logs_in(&self, house: &House) -> (MatrixHandle, MatrixEventRx) {
+        let (handle, mut events) = self.starts();
+        Self::asks_to_log_in(house, &handle);
+        wait_for(&mut events, "the login", |e| {
+            matches!(e, MatrixEvent::LoggedIn { .. })
+        })
+        .await;
+        while !house.state().devices.contains_key(APP) {
+            goes_on(house, 1).await;
+        }
+        (handle, events)
     }
 
     /// Logs in and sets recovery up, while `house` drops the signatures: the identity is
     /// there, and has not signed this device.
     async fn is_not_signed(&self, house: &House) {
         house.trouble(drops());
-        let (handle, mut events) = self.starts();
-        handle.send(MatrixCmd::LoginPassword {
-            homeserver: house.url().to_owned(),
-            username: "alice".to_owned(),
-            password: String::from("pw").into(),
-        });
-        wait_for(&mut events, "the login", |e| {
-            matches!(e, MatrixEvent::LoggedIn { .. })
-        })
-        .await;
+        let (handle, mut events) = self.logs_in(house).await;
         // (Keys that go up after the identity was made have its signature with them.)
-        while !house.state().devices.contains_key(APP) {
-            goes_on(house, 1).await;
-        }
         goes_on(house, 6).await;
         handle.send(MatrixCmd::Devices(DevicesCmd::SetUpRecovery {
             request: 1,
@@ -84,7 +94,7 @@ impl App {
     }
 }
 
-async fn ends(handle: MatrixHandle, mut events: MatrixEventRx) {
+pub(super) async fn ends(handle: MatrixHandle, mut events: MatrixEventRx) {
     handle.send(MatrixCmd::Shutdown);
     while events.recv().await.is_some() {}
 }
@@ -107,7 +117,7 @@ async fn said(
 }
 
 /// `more` syncs are answered.
-async fn goes_on(house: &House, more: usize) {
+pub(super) async fn goes_on(house: &House, more: usize) {
     let until = house.syncs() + more;
     let waiting = async {
         while house.syncs() < until {

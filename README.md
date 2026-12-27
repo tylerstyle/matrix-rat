@@ -1565,6 +1565,18 @@ There is no command that lists or removes profiles; a profile is its two folders
   device again with another one, or enter your recovery key. Starting a verification of
   this session from the other device works too. matrix-rat waits 30 seconds after a
   verification before it says so: the keys normally come within seconds.
+- **"This device had been signed out, and others could not encrypt for it. That is mended now."**
+  Once at each start matrix-rat asks your server whether it still has this device's own keys,
+  which others need to encrypt messages for it. A server that signed the device out has deleted
+  them, and some (Tuwunel up to 2.1.1) let the app log in on the same device again after that.
+  matrix-rat then sends the same keys again, once, and says so. The device stays verified. What
+  was sent to you while they were missing stays unreadable here, unless your key backup has its
+  keys. If the server does not take them, or has another device's keys in their place, the app
+  says that others cannot encrypt for this device: log out (Settings → Log out) and log in again,
+  as a new device. Until it is mended the settings, the encryption status and the list of
+  sessions say so, too, and `matrix-rat serve` and `matrix-rat mcp` have a line in their log. If
+  the server does not answer the question, nothing is said and nothing is sent; the next start
+  asks again.
 - **Passwords, passphrases and the recovery key** are wiped from matrix-rat's own
   memory when they have been sent or their field is closed. A paste goes in as it is,
   spaces included; only its first line that is not empty is taken (a recovery key that

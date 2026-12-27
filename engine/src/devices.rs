@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use crate::lineedit::LineEdit;
 use crate::lists::Place;
 use crate::matrix::{
-    BackupStatus, BackupUpload, DeviceTrust, GrantSupport, RecoveryStatus, Security, ServerBackup,
-    Session, SessionList, SessionTrust,
+    BackupStatus, BackupUpload, DeviceTrust, GrantSupport, OwnKeys, RecoveryStatus, Security,
+    ServerBackup, Session, SessionList, SessionTrust,
 };
 use crate::model::UtdWhy;
 use crate::text::sanitize_line;
@@ -201,6 +201,16 @@ pub fn trust_text(trust: SessionTrust, vouched: bool) -> &'static str {
     }
 }
 
+/// How a session's row says it stands: of this one, the store alone does not know that the
+/// server has lost its keys.
+pub fn trust_here(session: &Session, own: OwnKeys) -> SessionTrust {
+    if session.current && own.missing() {
+        SessionTrust::NoKeys
+    } else {
+        session.trust
+    }
+}
+
 /// How a row's trust is to be read: only what this device checked is good news.
 pub fn trust_tone(trust: SessionTrust, vouched: bool) -> Tone {
     match (trust, vouched) {
@@ -237,9 +247,19 @@ pub fn warning(list: &SessionList) -> Option<String> {
 /// What stands above the list of sessions. "Verified" is only said (and only then
 /// in a good tone) when this device checked it; otherwise the server's account is
 /// given as that, with the reason.
-pub fn session_lines(list: &SessionList) -> Vec<(Tone, String)> {
+pub fn session_lines(list: &SessionList, own: OwnKeys) -> Vec<(Tone, String)> {
     if list.sessions.is_empty() {
         return vec![(Tone::Plain, "The server lists no sessions.".to_owned())];
+    }
+    if own.missing() {
+        let mut lines = vec![(
+            Tone::Warn,
+            "Others cannot encrypt for this device: Settings → Encryption says more.".to_owned(),
+        )];
+        // (Of the others, where this one can tell.)
+        let others = warning(list).filter(|_| list.vouched);
+        lines.extend(others.map(|text| (Tone::Warn, text)));
+        return lines;
     }
     if !list.vouched {
         let total = list.sessions.len();
@@ -1134,10 +1154,26 @@ mod tests {
         let all = |sessions: Vec<Session>, vouched| SessionList { sessions, vouched };
         let verified = || session("A", SessionTrust::Verified);
         assert_eq!(
-            session_lines(&all(vec![verified(), verified()], true)),
+            session_lines(&all(vec![verified(), verified()], true), OwnKeys::There),
             [(Tone::Good, "All 2 sessions are verified.".to_owned())]
         );
-        assert_eq!(session_lines(&list)[0].0, Tone::Warn);
+        assert_eq!(session_lines(&list, OwnKeys::There)[0].0, Tone::Warn);
+        // The server has lost the keys of this device: neither is it verified, nor are all.
+        let mut this = verified();
+        this.current = true;
+        let there = all(vec![this.clone(), verified()], true);
+        for own in [OwnKeys::Gone, OwnKeys::Lost] {
+            let lines = session_lines(&there, own);
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert_eq!(lines[0].0, Tone::Warn);
+            assert_eq!(session_lines(&list, own).len(), 2);
+            assert_eq!(trust_here(&this, own), SessionTrust::NoKeys);
+            assert_eq!(trust_here(&verified(), own), SessionTrust::Verified);
+        }
+        assert_eq!(
+            trust_here(&this, OwnKeys::SentAgain),
+            SessionTrust::Verified
+        );
         assert_eq!(trust_text(SessionTrust::Verified, true), "verified");
         assert_eq!(trust_tone(SessionTrust::Verified, true), Tone::Good);
         assert_eq!(trust_tone(SessionTrust::NoKeys, true), Tone::Warn);
@@ -1147,7 +1183,7 @@ mod tests {
             vec![verified(), session("B", SessionTrust::Unverified)],
             vec![verified()],
         ] {
-            let lines = session_lines(&all(sessions, false));
+            let lines = session_lines(&all(sessions, false), OwnKeys::There);
             assert!(
                 lines.iter().all(|(tone, _)| *tone != Tone::Good),
                 "{lines:?}"
@@ -1177,7 +1213,7 @@ mod tests {
         // No sessions at all (whatever went wrong): never "all 0 are verified".
         for vouched in [true, false] {
             assert_eq!(
-                session_lines(&all(Vec::new(), vouched)),
+                session_lines(&all(Vec::new(), vouched), OwnKeys::There),
                 [(Tone::Plain, "The server lists no sessions.".to_owned())]
             );
         }

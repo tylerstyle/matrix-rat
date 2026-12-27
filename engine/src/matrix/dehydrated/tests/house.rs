@@ -75,6 +75,12 @@ pub struct Trouble {
     pub old_keys: usize,
     /// It takes no signatures.
     pub no_signatures: bool,
+    /// It takes no device's own keys.
+    pub no_device_keys: bool,
+    /// It takes them, and does not give them out.
+    pub drops_device_keys: bool,
+    /// Asked for the account's keys, it answers nothing at all.
+    pub silent_keys: bool,
     /// It does not say which keys the account has.
     pub no_keys: bool,
     /// It takes no identity.
@@ -95,6 +101,8 @@ pub struct State {
     /// How often signatures came in, and how often it was asked for keys.
     signatures: usize,
     queries: usize,
+    /// The devices' own keys, each time that they were sent.
+    pub sent_keys: Vec<Value>,
     /// How many syncs of a whole app it answered.
     syncs: usize,
     /// `master_key`, `self_signing_key` and `user_signing_key`.
@@ -221,6 +229,13 @@ impl State {
         }
         if path.ends_with("/keys/upload") {
             if let Some(id) = body["device_keys"]["device_id"].as_str() {
+                self.sent_keys.push(body["device_keys"].clone());
+                if self.trouble.no_device_keys {
+                    return Some(refused());
+                }
+                if self.trouble.drops_device_keys {
+                    return json(json!({ "one_time_key_counts": {} }));
+                }
                 let there = if self.trouble.late_keys > 0 {
                     &mut self.coming
                 } else {
@@ -276,6 +291,9 @@ impl State {
         }
         if path.ends_with("/keys/query") {
             self.queries += 1;
+            if self.trouble.silent_keys {
+                return Some(Reply::Never);
+            }
             if self.trouble.no_keys {
                 return Some(refused());
             }

@@ -59,8 +59,8 @@ use crate::keybar::BarKey;
 use crate::keymap::{ACTIONS, Context, DEFAULT};
 use crate::manage::{Click as ManageClick, NewPopup, PermAction, SettingSubview, Stage};
 use crate::matrix::{
-    MatrixCmd, MatrixEvent, MatrixHandle, RecoveryStatus, Security, SpaceSummary, SyncStatus,
-    VerifyStage, VerifyUpdate,
+    MatrixCmd, MatrixEvent, MatrixHandle, OwnKeys, RecoveryStatus, Security, SpaceSummary,
+    SyncStatus, VerifyStage, VerifyUpdate,
 };
 use crate::modal::{LoginForm, Modal, ReasonConfirmPopup, ReportForm};
 use crate::model::demo_rooms;
@@ -767,6 +767,12 @@ impl<'a> Run<'a> {
                 other_devices: detail & 16 == 0,
                 signing_keys: detail & 32 == 0,
                 recovery: recovery(detail),
+                own_keys: match detail % 7 {
+                    0 => OwnKeys::Gone,
+                    1 => OwnKeys::Lost,
+                    2 => OwnKeys::SentAgain,
+                    _ => OwnKeys::There,
+                },
                 ..Security::default()
             }),
             7 => MatrixEvent::Recovery(recovery(detail)),

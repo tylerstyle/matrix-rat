@@ -2958,7 +2958,7 @@ impl App {
     /// [`Self::open_note`] at the next moment that suits. Over something that is typed the
     /// window would take the next keys, and while another one is open, its place: so this is a
     /// toast then, the status line announces it, and the window comes after it.
-    fn tell_until_read(&mut self, text: &str) {
+    pub(super) fn tell_until_read(&mut self, text: &str) {
         if self.nothing_open() && !self.verify.typing() && !self.something_typed() {
             self.open_note(text);
             return;
@@ -2968,7 +2968,8 @@ impl App {
         if !self.tell_later.contains(&text) {
             self.tell_later.push_back(text);
         }
-        // Each is the answer to something the user did: there are no more than a few.
+        // Each is the answer to something the user did, or comes once a session: there are no
+        // more than a few.
         if self.tell_later.len() > TELL_LATER_MAX {
             self.tell_later.pop_front();
         }

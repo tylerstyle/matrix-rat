@@ -13,7 +13,7 @@ use crate::matrix::{
     DevicesEvent, DirectoryPage, EditHistory, EditVersion, EmoteCatalog, EmotePack, EventSource,
     Fetching, GalleryEnd, GrantStep, GrantSupport, HistoryRun, Hold, IdentityCmd, IdentityEvent,
     Interrupted, InviteFailed, KeywordsCmd, KeywordsEvent, ManageCmd, ManageEvent, MatrixCmd,
-    MatrixEvent, Notice, OwnProfile, OwnProfileAction, PastMessages, PreviewJoinRule,
+    MatrixEvent, Notice, OwnKeys, OwnProfile, OwnProfileAction, PastMessages, PreviewJoinRule,
     PreviewMembership, PublicRoom, PushCmd, PushEvent, QrLoginStep, ReactionSenders, ReauthKind,
     ReauthTarget, RecoveryKey, RecoveryOutcome, RecoveryStatus, Retried, RingingCall, RoomCategory,
     RoomDetails, RoomGuestAccess, RoomMember, RoomPreview, RoomSummary, SavedCmd, SavedEvent,
@@ -421,6 +421,7 @@ samples! {
         signing_keys: true,
         devices: 2,
         recovery: RecoveryStatus::NeedsKey,
+        own_keys: OwnKeys::SentAgain,
         ..Security::default()
     })];
     Verification => |_| vec![

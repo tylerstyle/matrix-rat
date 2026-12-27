@@ -1416,8 +1416,8 @@ pub(super) mod tests {
     };
     use crate::matrix::{
         BackupStatus, BackupUpload, DeviceTrust, DevicesCmd, DevicesEvent, Identity, MatrixCmd,
-        MatrixEvent, MatrixHandle, RecoveryStatus, Retried, RoomCategory, RoomSummary, Security,
-        ServerBackup, Session, SessionList, SessionTrust, SignOutOutcome, VerifyCmd,
+        MatrixEvent, MatrixHandle, OwnKeys, RecoveryStatus, Retried, RoomCategory, RoomSummary,
+        Security, ServerBackup, Session, SessionList, SessionTrust, SignOutOutcome, VerifyCmd,
     };
     use crate::modal::{Modal, Setting};
     use crate::model::{ItemRef, Message, MsgKind, UtdWhy};
@@ -1489,6 +1489,7 @@ pub(super) mod tests {
             devices: 3,
             recovery,
             backup,
+            own_keys: OwnKeys::There,
         }
     }
 
@@ -1665,6 +1666,32 @@ pub(super) mod tests {
         ));
         app.on_matrix(listed(&app, Ok(sessions())));
         (app, terminal, commands)
+    }
+
+    /// The store has this device as verified, and the server has lost its keys.
+    #[test]
+    fn this_session_is_not_called_verified_while_the_server_lacks_its_keys() {
+        let (mut app, mut terminal, _commands) = with_sessions();
+        let this = |app: &mut App, terminal: &mut Terminal<TestBackend>| {
+            let text = screen(app, terminal);
+            let (_, row) = find(&text, "matrix-rat on laptop");
+            text.lines().nth(row.into()).unwrap().to_owned()
+        };
+        assert!(!this(&mut app, &mut terminal).contains("no encryption keys"));
+        let mut status = security(
+            DeviceTrust::Verified,
+            BackupStatus::Enabled,
+            RecoveryStatus::Ready,
+        );
+        status.own_keys = OwnKeys::Gone;
+        app.on_matrix(MatrixEvent::Security(status));
+        let row = this(&mut app, &mut terminal);
+        assert!(row.contains("no encryption keys"), "{row}");
+        let text = screen(&mut app, &mut terminal);
+        find(&text, "Others cannot encrypt for this device");
+        status.own_keys = OwnKeys::There;
+        app.on_matrix(MatrixEvent::Security(status));
+        assert!(!this(&mut app, &mut terminal).contains("no encryption keys"));
     }
 
     fn sign_out_stage(app: &App) -> &crate::devices::SignOut {

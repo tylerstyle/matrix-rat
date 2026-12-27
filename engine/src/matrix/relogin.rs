@@ -1,7 +1,7 @@
 //! Against a real homeserver, with the worker as the app runs it: a device the server
 //! forgot (signed out from another session, or by a change of the password), on which the
 //! user then logs in again. Can others still write to it, and does it still count as
-//! verified for them?
+//! verified for them? (Where the server has lost its keys, `matrix::own_keys` mends that.)
 //!
 //! `cargo test matrix::relogin -- --ignored --nocapture --test-threads=1`. Every test makes
 //! its own accounts and prints what it found.
@@ -22,7 +22,7 @@ use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
 use matrix_sdk::ruma::events::room::message::{
     OriginalSyncRoomMessageEvent, RoomMessageEventContent,
 };
-use matrix_sdk::ruma::{OneTimeKeyAlgorithm, OwnedDeviceId, OwnedUserId, RoomId};
+use matrix_sdk::ruma::{OneTimeKeyAlgorithm, OwnedDeviceId, OwnedEventId, OwnedUserId, RoomId};
 use matrix_sdk::{Client, Room};
 use matrix_sdk_base::deserialized_responses::EncryptionInfo;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
@@ -32,8 +32,8 @@ use super::verify::tests::{
     another_login, homeserver, new_account, plain_login, trace, wait_for, worker_paths,
 };
 use super::{
-    DeviceTrust, Identity, MatrixCmd, MatrixEvent, MatrixEventRx, MatrixHandle, SecretStoreMode,
-    SetUpOutcome, VerifyCmd, WorkerOptions, spawn_with,
+    DeviceTrust, Identity, MatrixCmd, MatrixEvent, MatrixEventRx, MatrixHandle, OwnKeys,
+    SecretStoreMode, SetUpOutcome, VerifyCmd, WorkerOptions, spawn_with,
 };
 use crate::model::{ItemRef, MsgKind};
 
@@ -41,7 +41,7 @@ use crate::model::{ItemRef, MsgKind};
 const PATIENCE: Duration = Duration::from_secs(20);
 
 /// How the server is made to forget the device of ann's app.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Way {
     /// Signed out in the list of sessions of another one (`POST /delete_devices`).
     SignedOut,
@@ -52,6 +52,21 @@ enum Way {
     /// It is not: only its tokens are no longer taken (a soft logout as the specification
     /// has it), and the server keeps the device with its keys.
     TokensOnly,
+    /// Signed out elsewhere, and the app keeps the device: what Tuwunel up to 2.1.1 makes of
+    /// [`Way::SignedOut`] by its answers, on any server.
+    KeptHere,
+}
+
+/// The app's look at its own keys names the device it asks for, which the SDK's questions do
+/// not.
+fn on_own_look(fault: Fault) -> Rule {
+    Rule::on("/keys/query", fault).method("POST").body("[\"")
+}
+
+/// The next look finds none: also with Continuwuity, which gives the keys of a device it
+/// forgot out again once there is a login on it.
+fn no_keys_at_the_next_look() -> Rule {
+    on_own_look(Fault::Says("{\"device_keys\":{}}")).times(1)
 }
 
 /// What the server hands out of a device to others.
@@ -101,6 +116,8 @@ struct Found {
     /// With what bob's client makes of the device it came from.
     bob_reads: Vec<(&'static str, Option<String>)>,
     at_last: OnServer,
+    /// What the app said of its keys on the server since the login, over the restart.
+    own_keys: Vec<OwnKeys>,
     /// What the app told since the login (the names of the events, and what they said).
     told: BTreeSet<String>,
 }
@@ -128,6 +145,8 @@ struct Stage {
     had: BTreeMap<String, String>,
     number: u64,
     trust: Option<DeviceTrust>,
+    /// One after the other, each as often as it changed.
+    own_keys: Vec<OwnKeys>,
     told: BTreeSet<String>,
     /// (Last: the app is told to stop first.)
     root: Folder,
@@ -231,6 +250,7 @@ impl Stage {
             had: BTreeMap::new(),
             number: 0,
             trust: Some(DeviceTrust::Verified),
+            own_keys: Vec::new(),
             told: BTreeSet::new(),
             root,
         };
@@ -254,6 +274,8 @@ impl Stage {
                 .expect("the worker stopped");
             if let MatrixEvent::Security(security) = &event {
                 self.trust = Some(security.device);
+                self.own_keys.push(security.own_keys);
+                self.own_keys.dedup();
             }
             let name = format!("{event:?}");
             let name = name
@@ -333,12 +355,19 @@ impl Stage {
 
     /// Bob writes, and what ann's app shows of it.
     async fn bob_to_ann(&mut self, text: &str) -> Shown {
-        let sent = self
-            .room
-            .send(RoomMessageEventContent::text_plain(text))
-            .await
-            .expect("bob writes");
-        let wanted = ItemRef::Event(sent.response.event_id.to_string());
+        let sent = self.bob_writes(text).await;
+        self.ann_shows(&sent, text).await
+    }
+
+    async fn bob_writes(&self, text: &str) -> OwnedEventId {
+        let text = RoomMessageEventContent::text_plain(text);
+        let sent = self.room.send(text).await.expect("bob writes");
+        sent.response.event_id
+    }
+
+    /// What ann's app shows of the message `sent` with `text`.
+    async fn ann_shows(&mut self, sent: &OwnedEventId, text: &str) -> Shown {
+        let wanted = ItemRef::Event(sent.to_string());
         self.number += 1;
         let number = self.number;
         self.ann.send(MatrixCmd::OpenRoom {
@@ -390,7 +419,10 @@ impl Stage {
 
     async fn forget_device(&mut self, way: Way, device: &OwnedDeviceId) {
         match way {
-            Way::SignedOut => {
+            Way::SignedOut | Way::KeptHere => {
+                if way == Way::KeptHere {
+                    self.proxy.add(Rule::on("/", Fault::SoftLogout));
+                }
                 let mut ask = delete_devices::v3::Request::new(vec![device.clone()]);
                 let refused = self
                     .elsewhere
@@ -450,6 +482,7 @@ impl Stage {
             })
             .await
             .expect("the end of the session");
+        self.proxy.clear();
         match ended {
             MatrixEvent::NeedReauth { reason, .. } => (true, reason),
             MatrixEvent::NeedLogin { reason } => (false, reason.unwrap_or_default()),
@@ -525,7 +558,11 @@ async fn found(what: &str, way: Way, tokens: Tokens) -> Found {
     stage.forget_device(way, &device).await;
     let signed_out = stage.on_server(&device).await;
     let (asked_again, said) = stage.end_of_session().await;
+    if way == Way::KeptHere {
+        stage.proxy.add(no_keys_at_the_next_look());
+    }
     stage.told.clear();
+    stage.own_keys.clear();
     stage.log_in_again(asked_again).await;
     let now = stage.device();
     // Whatever goes up by itself after a login has gone up by then.
@@ -582,6 +619,7 @@ async fn found(what: &str, way: Way, tokens: Tokens) -> Found {
             ("many syncs", bob_later),
         ],
         at_last,
+        own_keys: std::mem::take(&mut stage.own_keys),
         told: std::mem::take(&mut stage.told),
     };
     println!("{found:#?}");
@@ -618,6 +656,12 @@ fn as_before(found: &Found) {
             assert!(from.contains("UnverifiedIdentity"), "for bob: {from}");
         }
     }
+    // Told where there was something to mend, and not again after the restart.
+    let mended = found.same_device && (!found.signed_out.keys || found.way == Way::KeptHere);
+    let told = found.own_keys.iter();
+    let told = told.filter(|keys| **keys == OwnKeys::SentAgain).count();
+    assert_eq!(told, usize::from(mended), "{:?}", found.own_keys);
+    assert_eq!(found.own_keys.last(), Some(&OwnKeys::There));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -652,4 +696,93 @@ async fn a_device_whose_tokens_alone_were_taken_back_can_be_written_to_after_a_l
     assert!(found.same_device, "the device is kept");
     assert_eq!(found.signed_out, ALL_THERE, "the server keeps it, too");
     as_before(&found);
+}
+
+/// The mend as such, the same on every server.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a local homeserver"]
+async fn a_device_that_the_server_forgot_and_the_app_kept_can_be_written_to_again() {
+    let found = found("kept", Way::KeptHere, Tokens::AsGiven).await;
+    assert!(found.same_device, "the device is kept");
+    as_before(&found);
+}
+
+/// A device that lost its keys on the server in an earlier session (of an app that did not
+/// look, or got no answer): it is mended at the next start, without a login.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a local homeserver"]
+async fn a_device_that_lost_its_keys_earlier_is_mended_at_a_start_without_a_login() {
+    let mut stage = Stage::new("earlier", Tokens::AsGiven).await;
+    let device = stage.device();
+    assert_eq!(stage.bob_to_ann("before").await, Shown::Read, "before");
+    stage.forget_device(Way::KeptHere, &device).await;
+    let (asked_again, _) = stage.end_of_session().await;
+    assert!(asked_again);
+    let silent = Fault::Stall { after_head: false };
+    stage.proxy.add(on_own_look(silent));
+    stage.own_keys.clear();
+    stage.log_in_again(asked_again).await;
+    assert_eq!(stage.device(), device);
+    stage.syncs(6).await;
+    let broken = stage.on_server(&device).await;
+    println!("== without the mend: {broken:?}");
+    assert!(!broken.to_begin, "nobody can begin to talk to it");
+    let _ = stage.known_to_bob(&device).await;
+    stage.new_key().await;
+    let meanwhile = stage.bob_writes("meanwhile").await;
+    let shown = stage.ann_shows(&meanwhile, "meanwhile").await;
+    // (Without an answer nothing is said.)
+    assert_eq!(stage.own_keys, [OwnKeys::There]);
+
+    stage.stop().await;
+    stage.proxy.clear();
+    stage.proxy.add(no_keys_at_the_next_look());
+    let logins = stage.proxy.seen("/login").len();
+    (stage.ann, stage.events) = app(&stage.root.0);
+    stage.caught_up().await;
+    stage.syncs(6).await;
+    assert_eq!(stage.proxy.seen("/login").len(), logins, "no login");
+    assert_eq!(stage.own_keys.last(), Some(&OwnKeys::SentAgain));
+    assert_eq!(stage.on_server(&device).await, ALL_THERE);
+    assert_eq!(stage.known_to_bob(&device).await, Some(true));
+    stage.new_key().await;
+    assert_eq!(stage.bob_to_ann("after").await, Shown::Read);
+    assert!(stage.ann_to_bob("ann after").await.is_some());
+    // As the app says: what was written meanwhile stays locked. (With Continuwuity bob had the
+    // device's keys all along, and what he had begun with it goes on.)
+    println!("== meanwhile: {shown:?}");
+    if !broken.keys {
+        assert_ne!(shown, Shown::Read);
+        let now = stage.ann_shows(&meanwhile, "meanwhile").await;
+        assert!(matches!(now, Shown::Locked(_)), "{now:?}");
+    }
+    stage.stop().await;
+    let _ = stage.bob.matrix_auth().logout().await;
+    let _ = stage.elsewhere.matrix_auth().logout().await;
+}
+
+/// A device that was signed out and not logged in again stays away: a start on it sends no
+/// keys.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a local homeserver"]
+async fn a_device_that_was_signed_out_does_not_come_back_without_a_login() {
+    let mut stage = Stage::new("away", Tokens::AsGiven).await;
+    let device = stage.device();
+    let there = stage.on_server(&device).await;
+    assert_eq!(there, ALL_THERE);
+    stage.forget_device(Way::KeptHere, &device).await;
+    let (asked_again, _) = stage.end_of_session().await;
+    assert!(asked_again);
+    stage.stop().await;
+    let uploads = stage.proxy.seen("/keys/upload").len();
+    (stage.ann, stage.events) = app(&stage.root.0);
+    let _ = stage.end_of_session().await;
+    // Whatever were still under way has arrived by then.
+    stage.next(Duration::from_secs(5), |_| false).await;
+    assert_eq!(stage.proxy.seen("/keys/upload").len(), uploads);
+    let now = stage.on_server(&device).await;
+    assert!(!now.keys && !now.to_begin, "{now:?}");
+    stage.stop().await;
+    let _ = stage.bob.matrix_auth().logout().await;
+    let _ = stage.elsewhere.matrix_auth().logout().await;
 }

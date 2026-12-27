@@ -6,7 +6,7 @@ use std::time::Duration;
 use crate::devices::Tone;
 use crate::lineedit::LineEdit;
 use crate::matrix::{
-    BackupStatus, DeviceTrust, Identity, RecoveryStatus, SET_UP_ELSEWHERE, Security,
+    BackupStatus, DeviceTrust, Identity, OwnKeys, RecoveryStatus, SET_UP_ELSEWHERE, Security,
     THIS_DEVICE_FIRST, VerifyStage, VerifyUpdate,
 };
 use crate::time::Instant;
@@ -396,6 +396,29 @@ pub fn end_note(flow: &VerifyUpdate) -> Option<String> {
     }
 }
 
+/// Said once the server has this device's keys again, which it had lost.
+pub const KEYS_SENT_AGAIN: &str = "This device had been signed out, and others could not encrypt \
+                                   for it. That is mended now. Messages sent meanwhile stay \
+                                   unreadable here unless your key backup has their keys.";
+
+/// Said when it does not take them again, or has others in their place.
+pub const KEYS_LOST: &str = "Others cannot encrypt for this device: your server does not have its \
+                             keys, and does not take them. New messages stay unreadable here. \
+                             Log out (Settings → Log out) and log in again: that makes a new \
+                             device.";
+
+/// What there is to say of keys that the server does not have, in the status popup.
+pub fn missing_keys_note(security: &Security) -> Option<&'static str> {
+    match security.own_keys {
+        OwnKeys::There | OwnKeys::SentAgain => None,
+        OwnKeys::Gone => Some(
+            "Your server has lost this device's keys. matrix-rat sends them again, now or at its \
+             next start. New messages can stay unreadable here until then.",
+        ),
+        OwnKeys::Lost => Some(KEYS_LOST),
+    }
+}
+
 /// It is not known yet how this device stands, or whether the account has an identity: there
 /// is nothing to ask of another device ("checking…" in the settings).
 pub fn still_checking(security: &Security) -> bool {
@@ -414,6 +437,10 @@ pub fn setting(security: Option<Security>) -> (&'static str, Tone) {
         return ("unknown", Tone::Plain);
     };
     match (security.identity, security.device) {
+        _ if security.own_keys.missing() => (
+            "others cannot encrypt for it, Enter for details",
+            Tone::Warn,
+        ),
         (Identity::Missing, _) => ("not set up, Enter to set up", Tone::Warn),
         _ if security.replaced => ("your identity was replaced, Enter for details", Tone::Warn),
         _ if keys_missing(&security) => (
@@ -438,6 +465,7 @@ pub fn setting_text(security: Option<Security>) -> &'static str {
 /// The encryption status as label and value rows, for the status popup (and settings).
 pub fn describe(security: &Security) -> [(&'static str, &'static str); 4] {
     let device = match security.device {
+        _ if security.own_keys.missing() => "others cannot encrypt for it",
         DeviceTrust::Verified => "verified",
         DeviceTrust::Unverified => "not verified",
         DeviceTrust::Unknown => "checking…",

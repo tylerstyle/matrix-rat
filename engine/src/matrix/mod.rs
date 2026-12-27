@@ -51,6 +51,7 @@ mod media_store;
 mod moderation;
 mod notify;
 mod on_server;
+mod own_keys;
 mod paging;
 mod people;
 mod previews;
@@ -156,6 +157,7 @@ pub use qr_login::{Left, QrLoginEnd, QrLoginStep};
 // For `crate::logsafe` too.
 pub(crate) use big_upload::noted_name;
 pub use big_upload::{BigUploadCmd, BigUploadState, BigUploadUpdate, Interrupted, WaitingFile};
+pub use own_keys::OwnKeys;
 pub(crate) use paging::PageError;
 pub use people::{
     Membership, OwnProfile, OwnProfileAction, UserProfile, UserSharedRoom, UserVerifyStatus,
@@ -2429,7 +2431,8 @@ pub struct WorkerOptions {
     /// The pauses before a send queue that a passing failure stopped is started again
     /// ([`send_retry::PAUSES`]; shorter in tests).
     pub send_retry_pauses: &'static [Duration],
-    /// The pauses before each try to get this device signed after the start
+    /// The pauses before each try to get this device signed after the start, and before each
+    /// question whether its keys, which the server had lost, have arrived
     /// ([`recovery::SIGN_PAUSES`]; shorter in tests).
     pub sign_pauses: &'static [Duration],
     /// How much longer the worker takes from the start of the sync until it listens to it.
@@ -3806,6 +3809,8 @@ impl Worker {
             notices.told(),
         ));
 
+        // Before the start: with the first sync of a new login they go up.
+        let keys_went_up = own_keys::went_up_before(client, &active.crypto).await;
         start_sync(&sync, &sync_started).await;
         send_ops.enqueue(send_starter.clone().every_queue());
         #[cfg(test)]
@@ -4125,9 +4130,9 @@ impl Worker {
         if caught_up_at_start {
             session_tasks.spawn(latest::make_up(client.clone()));
         }
-        // Once a session: whether this device is signed ([`recovery::sign_after_start`]), and
-        // in the browser the old logins (`auth::old_logins`).
-        let mut looked_at_signature = false;
+        // Once a session: whether the server has this device's keys, and they are signed
+        // ([`own_keys::after_start`]), and in the browser the old logins (`auth::old_logins`).
+        let mut looked_at_keys = false;
         // The doctor's measuring of the stores, which a newer request replaces.
         let mut measuring: Option<rt::AbortHandle> = None;
         // When the room list's summary is due.
@@ -4331,10 +4336,14 @@ impl Worker {
                         }
                         // The server has this device's own keys by now, or is just getting
                         // them.
-                        if !looked_at_signature && !sync_paused && !self.is_fenced() {
-                            looked_at_signature = true;
-                            session_tasks.spawn(recovery::sign_after_start(
+                        if !looked_at_keys && !sync_paused && !self.is_fenced() {
+                            looked_at_keys = true;
+                            session_tasks.spawn(own_keys::after_start(
                                 client.clone(),
+                                active.crypto.clone(),
+                                keys_went_up,
+                                std::sync::Arc::clone(&self.fenced),
+                                verifier.own_keys(),
                                 self.options.sign_pauses,
                             ));
                             // The session works, and the clock is right enough for a server's

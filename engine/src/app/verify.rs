@@ -4,14 +4,14 @@ use super::App;
 use crate::input::{KeyCode, KeyModifiers};
 use crate::lineedit::{EditKeys, LineEdit};
 use crate::matrix::{
-    Answer, DeviceTrust, Identity, MatrixCmd, RecoveryStatus, Security, SetUpOutcome, VerifyCmd,
-    VerifyStage, VerifyUpdate,
+    Answer, DeviceTrust, Identity, MatrixCmd, OwnKeys, RecoveryStatus, Security, SetUpOutcome,
+    VerifyCmd, VerifyStage, VerifyUpdate,
 };
 use crate::modal::{Modal, RecoveryForm};
 use crate::time::Instant;
 use crate::verify::{
-    Approval, Button, PeopleRefusal, PopupKind, VerifyPopup, end_note, keys_missing,
-    still_checking, stuck,
+    Approval, Button, KEYS_LOST, KEYS_SENT_AGAIN, PeopleRefusal, PopupKind, VerifyPopup, end_note,
+    keys_missing, still_checking, stuck,
 };
 
 /// A note after a request was closed without an answer.
@@ -72,6 +72,10 @@ impl App {
         }
         let security = self.verify.security.unwrap_or_default();
         match (security.identity, security.device) {
+            // Nobody could verify it either, and what to do about it is said there.
+            _ if security.own_keys.missing() => {
+                self.open_modal(Modal::Verify(VerifyPopup::status()));
+            }
             (Identity::Missing, _) => self.open_modal(Modal::Verify(VerifyPopup::set_up())),
             // First what it means; the ways to verify this device are right there.
             _ if security.replaced => self.open_modal(Modal::Verify(VerifyPopup::replaced())),
@@ -415,6 +419,15 @@ impl App {
             && !self.flow_popup_open()
         {
             self.show_toast("This device is now verified");
+        }
+        // Once, as it is found: the next start finds the keys there, or says again that they are
+        // not.
+        if was.map(|was| was.own_keys).unwrap_or_default() != security.own_keys {
+            match security.own_keys {
+                OwnKeys::There | OwnKeys::Gone => {}
+                OwnKeys::SentAgain => self.tell_until_read(KEYS_SENT_AGAIN),
+                OwnKeys::Lost => self.tell_until_read(KEYS_LOST),
+            }
         }
         // Verifying brought the keys, or another app set encryption up: nothing is left to type.
         // The window stays until the user closes it, and says so in place of its field; what was
@@ -2747,5 +2760,98 @@ mod tests {
             stage: compare(),
         }));
         assert_eq!(order(&mut app, &mut terminal), "none");
+    }
+
+    /// A device that is as it should be, but for its keys on the server.
+    fn with_own_keys(own_keys: OwnKeys) -> MatrixEvent {
+        MatrixEvent::Security(Security {
+            signing_keys: true,
+            master_key: true,
+            recovery: RecoveryStatus::Ready,
+            own_keys,
+            ..without_keys()
+        })
+    }
+
+    /// The server had lost this device's keys and has them again: the user reads what that
+    /// means, all of it on the smallest screen, and once.
+    #[test]
+    fn keys_that_were_sent_again_are_told_once_in_a_window_that_stays() {
+        for (found, text) in [
+            (OwnKeys::SentAgain, KEYS_SENT_AGAIN),
+            (OwnKeys::Lost, KEYS_LOST),
+        ] {
+            let (mut app, _, mut commands) = connected();
+            let mut small = Terminal::new(TestBackend::new(41, 12)).unwrap();
+            app.on_matrix(with_own_keys(OwnKeys::There));
+            app.on_matrix(with_own_keys(OwnKeys::Gone));
+            assert!(app.modal.is_none() && app.toast.is_none(), "not yet");
+            app.on_matrix(with_own_keys(found));
+            let screen = redraw(&mut app, &mut small);
+            assert!(words(&screen).contains(text), "{screen}");
+            let Some(Modal::Toast(note)) = &mut app.modal else {
+                panic!("no window:\n{screen}");
+            };
+            assert!(
+                note.is_unasked(),
+                "it does not go by a key meant for the chat"
+            );
+            note.settle();
+            app.after_a_pause();
+            app.on_event(key(KeyCode::Esc));
+            assert!(app.modal.is_none(), "read");
+            // Something else changed.
+            app.on_matrix(match with_own_keys(found) {
+                MatrixEvent::Security(security) => MatrixEvent::Security(Security {
+                    devices: 7,
+                    ..security
+                }),
+                other => other,
+            });
+            app.tell_later_tick();
+            assert!(app.modal.is_none(), "once");
+            assert!(drain(&mut commands).is_empty(), "nothing by itself");
+        }
+    }
+
+    /// It waits for what is typed, like everything that has to be read.
+    #[test]
+    fn keys_that_were_sent_again_are_told_after_what_is_typed() {
+        let (mut app, _, _commands) = connected();
+        app.verify.last_key = Some(Instant::now());
+        app.on_matrix(with_own_keys(OwnKeys::SentAgain));
+        assert!(app.modal.is_none(), "not over what is typed");
+        stop_typing(&mut app);
+        app.tell_later_tick();
+        assert!(matches!(&app.modal, Some(Modal::Toast(note)) if note.text == KEYS_SENT_AGAIN));
+    }
+
+    /// Nobody can encrypt for this device: nothing says that all is well with it, and the
+    /// settings say what it is.
+    #[test]
+    fn a_device_whose_keys_are_missing_is_not_called_verified() {
+        for own_keys in [OwnKeys::Gone, OwnKeys::Lost] {
+            let (mut app, mut terminal, mut commands) = connected();
+            app.on_matrix(with_own_keys(own_keys));
+            app.modal = None;
+            let (text, tone) = crate::verify::setting(app.verify.security);
+            assert_eq!(text, "others cannot encrypt for it, Enter for details");
+            assert_eq!(tone, crate::devices::Tone::Warn);
+            app.perform(Action::StartVerification);
+            assert_eq!(popup_kind(&app), Some(PopupKind::Status));
+            let screen = redraw(&mut app, &mut terminal);
+            find(&screen, "This device    others cannot encrypt for it");
+            let note = crate::verify::missing_keys_note(&app.verify.security.unwrap()).unwrap();
+            assert!(words(&screen).contains(note), "{screen}");
+            assert!(drain(&mut commands).is_empty());
+        }
+        for own_keys in [OwnKeys::There, OwnKeys::SentAgain] {
+            let (mut app, _, _commands) = connected();
+            app.on_matrix(with_own_keys(own_keys));
+            assert_eq!(
+                crate::verify::setting_text(app.verify.security),
+                "this device is verified"
+            );
+        }
     }
 }

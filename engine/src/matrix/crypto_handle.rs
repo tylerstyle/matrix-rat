@@ -34,7 +34,8 @@ use matrix_sdk::ruma::events::secret::request::SecretName;
 use matrix_sdk::ruma::events::{AnyMessageLikeEvent, AnyTimelineEvent, AnyToDeviceEvent};
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{
-    MilliSecondsSinceUnixEpoch, OwnedUserId, RoomId, TransactionId, UserId, assign,
+    MilliSecondsSinceUnixEpoch, OneTimeKeyAlgorithm, OwnedUserId, RoomId, TransactionId, UInt,
+    UserId, assign,
 };
 use matrix_sdk::{Client, ClientBuildError, ClientBuilder};
 use matrix_sdk_base::cross_process_lock::CrossProcessLockConfig;
@@ -157,6 +158,37 @@ impl CryptoHandle {
         let taken = machine.receive_sync_changes_msc4186(changes, &inner.decryption_settings);
         if let Err(err) = taken.await {
             tracing::warn!(why = %crate::logsafe::kind_any(&err.into()), "could not take in a step of a verification");
+        }
+        true
+    }
+
+    /// Tells the SDK how many one-time keys the server has of this device, as an answer to an
+    /// upload of its keys says: it makes new ones where there are too few, and sends them with
+    /// the encryption sync's next request. It believes the last number it heard, and a server
+    /// that forgot the device need not say by itself that there are none. `false` where there
+    /// is no way to.
+    pub(super) async fn one_time_keys_left(
+        &self,
+        left: &BTreeMap<OneTimeKeyAlgorithm, UInt>,
+    ) -> bool {
+        let Some(inner) = self.inner.as_ref().and_then(Weak::upgrade) else {
+            return false;
+        };
+        let machine = inner.olm_machine().await;
+        let Some(machine) = machine.as_ref() else {
+            return false;
+        };
+        let changes = EncryptionSyncChanges {
+            to_device_events: Vec::new(),
+            changed_devices: &DeviceLists::new(),
+            one_time_keys_counts: left,
+            unused_fallback_keys: None,
+            next_batch_token: None,
+        };
+        let taken = machine.receive_sync_changes_msc4186(changes, &inner.decryption_settings);
+        if let Err(err) = taken.await {
+            tracing::warn!(why = %crate::logsafe::kind_any(&err.into()), "could not count this device's one-time keys");
+            return false;
         }
         true
     }
