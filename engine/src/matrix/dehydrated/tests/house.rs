@@ -682,14 +682,10 @@ impl Phone {
         use matrix_sdk::authentication::SessionTokens;
         use matrix_sdk::authentication::matrix::MatrixSession;
         let (store, crypto) = CryptoHandle::share(MemoryStore::new());
-        let client = Client::builder()
-            .homeserver_url(house.url())
-            .store_config(
-                StoreConfig::new(CrossProcessLockConfig::SingleProcess).crypto_store(store.clone()),
-            )
-            .build()
-            .await
-            .unwrap();
+        let stores = StoreConfig::new(CrossProcessLockConfig::SingleProcess);
+        let stores = stores.crypto_store(store.clone());
+        let builder = Client::builder().homeserver_url(house.url());
+        let (client, crypto) = crypto.build(builder, stores).await.unwrap();
         let session = matrix_sdk::AuthSession::Matrix(MatrixSession {
             meta: matrix_sdk::SessionMeta {
                 user_id: fake::ME.try_into().unwrap(),

@@ -136,10 +136,13 @@ let forgotten = "";
 // How often the app looked for its own keys, how often it sent them, and who waits for a look.
 let [keyLooks, keyUploads, lookers] = [0, 0, []];
 // What the driver answers itself; it has the whole body then.
-function ownAnswer(method, path, body) {
+function ownAnswer({ method, headers }, path, body) {
   if (forgotten === "ended") {
-    if (!path.endsWith("/login")) return [401, { errcode: "M_UNKNOWN_TOKEN", error: "ended", soft_logout: true }];
-    if (method === "POST") forgotten = "lost";
+    if (method === "POST" && path.endsWith("/login")) forgotten = "lost";
+    // (What it asks without a token has nothing to do with its session.)
+    else if (headers.authorization || path.endsWith("/refresh")) {
+      return [401, { errcode: "M_UNKNOWN_TOKEN", error: "ended", soft_logout: true }];
+    }
   }
   // (Only this question names a device.)
   if (path.endsWith("/keys/query") && body.includes('["') && forgotten === "lost") {
@@ -202,7 +205,7 @@ async function readFirst(path, ask, answer) {
       for (const done of lookers.splice(0)) done();
     });
   }
-  const own = ownAnswer(ask.method, path, body);
+  const own = ownAnswer(ask, path, body);
   if (!own) return handOn(ask, answer, body);
   return answer.writeHead(own[0], { "Content-Type": "application/json" }).end(JSON.stringify(own[1]));
 }
