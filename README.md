@@ -355,8 +355,8 @@ that is `off`: the list has no day lines).
 Commands for rooms and people do what the menus and popups do, and ask the same questions
 before anything changes. The `Enter` that runs a command does not answer its question, however long
 it is held down: press it again a moment after the question is there. The same goes for every window
-that an `Enter` opens, from the palette or a menu: while that one is down it does nothing there. A
-second `Enter` right after it runs the first entry of a menu, or changes the setting, at once in the
+that an `Enter` opens, from the palette or a menu, and for every page it leads to in a window, such as
+a setting of the room: while that one is down it does nothing there. A second `Enter` right after it runs the first entry of a menu, or changes the setting, at once in the
 browser, which tells it from a held one. Most terminals do not, and there it counts after that
 moment, as it does everywhere for a question, a sticker, a reaction, a vote and the room to forward
 a message to. The key that asks before a large file is saved is another press only after a moment,

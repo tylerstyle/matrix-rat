@@ -4713,6 +4713,12 @@ mod tests {
         })
     }
 
+    /// Enter, once what the last one opened has been read.
+    fn later_enter(app: &mut App) {
+        app.enter_let_go();
+        app.on_event(key(KeyCode::Enter));
+    }
+
     fn type_text(app: &mut App, text: &str) {
         for c in text.chars() {
             app.on_event(key(KeyCode::Char(c)));
@@ -9244,20 +9250,20 @@ mod tests {
         find(&text, "version 10 · upgrade…");
 
         // Asked first; Enter on the Cancel it starts on closes the question.
-        app.on_event(key(KeyCode::Enter));
+        later_enter(&mut app);
         let text = screen(&mut app, &mut terminal);
         find(&text, "closes this one for good");
         find(&text, "Members have to follow");
         find(&text, "[Upgrade room]");
         insta::assert_snapshot!("room_settings_upgrade_confirm", text);
-        app.on_event(key(KeyCode::Enter));
+        later_enter(&mut app);
         assert!(info(&app).setting_view.is_none());
         assert!(sent(&mut commands).is_empty());
 
         // Confirmed: sent, and the popup waits for the answer.
-        app.on_event(key(KeyCode::Enter));
+        later_enter(&mut app);
         app.on_event(key(KeyCode::Tab));
-        app.on_event(key(KeyCode::Enter));
+        later_enter(&mut app);
         let request = match sent(&mut commands).as_slice() {
             [ManageCmd::Upgrade { request, room_id }] if room_id == ROOM => *request,
             other => panic!("{other:?}"),
@@ -9662,7 +9668,7 @@ mod tests {
         select(&mut app, InfoRow::Setting(RoomSetting::Directory));
 
         // The question starts on Cancel, and says what listing means.
-        app.on_event(key(KeyCode::Enter));
+        later_enter(&mut app);
         let text = screen(&mut app, &mut terminal);
         find(&text, "public in the directory of example.org");
         find(
@@ -9672,7 +9678,7 @@ mod tests {
         find(&text, "Who can join stays as it is.");
         // This one is encrypted.
         find(&text, "The messages stay encrypted");
-        app.on_event(key(KeyCode::Enter));
+        later_enter(&mut app);
         assert!(info(&app).setting_view.is_none());
         assert!(sent(&mut commands).is_empty());
         // Esc leaves the question too, by the space bar it opens as well.
@@ -9683,9 +9689,9 @@ mod tests {
         assert!(sent(&mut commands).is_empty());
 
         // Confirmed, and refused by the server: its words, and what holds is asked for.
-        app.on_event(key(KeyCode::Enter));
+        later_enter(&mut app);
         app.on_event(key(KeyCode::Tab));
-        app.on_event(key(KeyCode::Enter));
+        later_enter(&mut app);
         assert!(matches!(
             sent(&mut commands).as_slice(),
             [ManageCmd::SetListed { room_id, listed: true }] if room_id == ROOM
@@ -9727,7 +9733,7 @@ mod tests {
         find(&screen(&mut app, &mut terminal), "Room directory  ● listed");
 
         // Taken off at once.
-        app.on_event(key(KeyCode::Enter));
+        later_enter(&mut app);
         assert!(info(&app).setting_view.is_none());
         assert!(matches!(
             sent(&mut commands).as_slice(),
@@ -9795,18 +9801,18 @@ mod tests {
         let yes = Ok(RoomGuestAccess::CanJoin);
         answer(&mut app, access(ROOM, request, Ok(false), yes));
         select(&mut app, InfoRow::Setting(RoomSetting::GuestAccess));
-        app.on_event(key(KeyCode::Enter));
+        later_enter(&mut app);
         let text = screen(&mut app, &mut terminal);
         find(&text, "▸ Can join (current)");
         find(&text, "people without an account");
         // What it is already changes nothing.
-        app.on_event(key(KeyCode::Enter));
+        later_enter(&mut app);
         assert!(info(&app).setting_view.is_none());
         assert!(sent(&mut commands).is_empty());
 
-        app.on_event(key(KeyCode::Enter));
+        later_enter(&mut app);
         app.on_event(key(KeyCode::Up));
-        app.on_event(key(KeyCode::Enter));
+        later_enter(&mut app);
         assert!(matches!(
             sent(&mut commands).as_slice(),
             [ManageCmd::SetGuestAccess {
@@ -9825,7 +9831,7 @@ mod tests {
         find(&text, "Guest access updated");
 
         // The right goes while the choice is open: so does the choice.
-        app.on_event(key(KeyCode::Enter));
+        later_enter(&mut app);
         assert!(info(&app).setting_view.is_some());
         let mut weak = open_to_change();
         weak.settings_power.can_guests = false;
@@ -9862,12 +9868,12 @@ mod tests {
         ]));
         open_settings(&mut app, &mut commands, open_to_change());
         select(&mut app, InfoRow::Setting(RoomSetting::JoinRule));
-        app.on_event(key(KeyCode::Enter));
+        later_enter(&mut app);
         for _ in 0..3 {
             app.on_event(key(KeyCode::Down));
         }
         find(&screen(&mut app, &mut terminal), "▸ Members of a space");
-        app.on_event(key(KeyCode::Enter));
+        later_enter(&mut app);
         let text = screen(&mut app, &mut terminal);
         find(&text, "Spaces whose members may join");
         find(&text, "▸ ○ Cheese");
@@ -9877,7 +9883,7 @@ mod tests {
         assert!(sent(&mut commands).is_empty());
 
         // None ticked: nothing is sent, and it says why.
-        app.on_event(key(KeyCode::Enter));
+        later_enter(&mut app);
         assert!(sent(&mut commands).is_empty());
         find(
             &screen(&mut app, &mut terminal),
@@ -9889,7 +9895,7 @@ mod tests {
             info(&app).setting_view,
             Some(SettingSubview::JoinRule { selected: 3 })
         ));
-        app.on_event(key(KeyCode::Enter));
+        later_enter(&mut app);
 
         // Both, by key and by mouse; the button saves.
         app.on_event(key(KeyCode::Char(' ')));
@@ -9934,12 +9940,12 @@ mod tests {
         // The second name has no room beside the count of the others, which stays.
         find(&text, "Members of a space · a space you are not in,… (+1)");
         select(&mut app, InfoRow::Setting(RoomSetting::JoinRule));
-        app.on_event(key(KeyCode::Enter));
+        later_enter(&mut app);
         find(
             &screen(&mut app, &mut terminal),
             "▸ Members of a space (current)",
         );
-        app.on_event(key(KeyCode::Enter));
+        later_enter(&mut app);
         // The room's own first, ticked.
         let text = screen(&mut app, &mut terminal);
         find(&text, "▸ ● a space you are not in");
@@ -9948,13 +9954,13 @@ mod tests {
         find(&text, "1 other condition stays as it is.");
         assert!(!text.contains("theirs"), "{text}");
         // As it is: nothing to save.
-        app.on_event(key(KeyCode::Enter));
+        later_enter(&mut app);
         assert!(info(&app).setting_view.is_none());
         assert!(sent(&mut commands).is_empty());
 
         // Mice out, Cheese in; what the user is not in is not named, and stays.
-        app.on_event(key(KeyCode::Enter));
-        app.on_event(key(KeyCode::Enter));
+        later_enter(&mut app);
+        later_enter(&mut app);
         app.on_event(key(KeyCode::Down));
         app.on_event(key(KeyCode::Char(' ')));
         app.on_event(key(KeyCode::Down));
@@ -9963,7 +9969,7 @@ mod tests {
         // followed, and what the user ticked stays so.
         let new = || allowed("!new:example.org", None);
         tell(&mut app, restricted(vec![theirs(), new()]));
-        app.on_event(key(KeyCode::Enter));
+        later_enter(&mut app);
         let (rule, add, remove) = join_rule_sent(&mut commands);
         assert_eq!(rule, RoomJoinRule::Restricted);
         assert_eq!(add, [CHEESE]);
@@ -9976,15 +9982,15 @@ mod tests {
         app.on_event(key(KeyCode::Home));
         app.on_event(key(KeyCode::Char(' ')));
         app.on_event(key(KeyCode::Tab));
-        app.on_event(key(KeyCode::Enter));
+        later_enter(&mut app);
         let (_, add, remove) = join_rule_sent(&mut commands);
         assert_eq!(add, [CHEESE]);
         assert_eq!(remove, ["!theirs:example.org"]);
         changed(&mut app, Change::JoinRule, Ok(()));
 
         // The right to change it goes while the spaces are open: so do they.
-        app.on_event(key(KeyCode::Enter));
-        app.on_event(key(KeyCode::Enter));
+        later_enter(&mut app);
+        later_enter(&mut app);
         assert!(matches!(
             info(&app).setting_view,
             Some(SettingSubview::JoinSpaces { .. })
@@ -10449,12 +10455,12 @@ mod tests {
         if let Some(Modal::RoomInfo(i)) = &mut app.modal {
             i.select(InfoRow::Setting(RoomSetting::JoinRule));
         }
-        app.on_event(key(KeyCode::Enter));
+        later_enter(&mut app);
         let text = screen(&mut app, &mut terminal);
         find(&text, "Who can join");
         find(&text, "Invite only (current)");
         app.on_event(key(KeyCode::Down));
-        app.on_event(key(KeyCode::Enter));
+        later_enter(&mut app);
         assert!(matches!(
             sent(&mut commands).as_slice(),
             [ManageCmd::SetJoinRule {
@@ -10483,7 +10489,7 @@ mod tests {
         if let Some(Modal::RoomInfo(i)) = &mut app.modal {
             i.select(InfoRow::Setting(RoomSetting::JoinRule));
         }
-        app.on_event(key(KeyCode::Enter));
+        later_enter(&mut app);
         assert!(info(&app).setting_view.is_none());
         assert!(info(&app).error.is_some());
 
@@ -10497,14 +10503,14 @@ mod tests {
         if let Some(Modal::RoomInfo(i)) = &mut app.modal {
             i.select(InfoRow::Setting(RoomSetting::History));
         }
-        app.on_event(key(KeyCode::Enter));
+        later_enter(&mut app);
         let text = screen(&mut app, &mut terminal);
         find(&text, "WARNING:");
         find(&text, "only affects future");
         find(&text, "messages.");
         insta::assert_snapshot!("room_settings_history_warning", text);
         app.on_event(key(KeyCode::Down));
-        app.on_event(key(KeyCode::Enter));
+        later_enter(&mut app);
         assert!(matches!(
             sent(&mut commands).as_slice(),
             [ManageCmd::SetHistoryVisibility {
@@ -10522,9 +10528,9 @@ mod tests {
         if let Some(Modal::RoomInfo(i)) = &mut app.modal {
             i.select(InfoRow::Setting(RoomSetting::Encryption));
         }
-        app.on_event(key(KeyCode::Enter));
+        later_enter(&mut app);
         type_text(&mut app, "encrypt");
-        app.on_event(key(KeyCode::Enter));
+        later_enter(&mut app);
         assert!(sent(&mut commands).is_empty());
         let text = screen(&mut app, &mut terminal);
         find(&text, "Type ENCRYPT in capitals");
@@ -10532,7 +10538,7 @@ mod tests {
             app.on_event(key(KeyCode::Backspace));
         }
         type_text(&mut app, "ENCRYPT");
-        app.on_event(key(KeyCode::Enter));
+        later_enter(&mut app);
         assert!(matches!(
             sent(&mut commands).as_slice(),
             [ManageCmd::EnableEncryption { room_id }] if room_id == ROOM
@@ -10551,7 +10557,7 @@ mod tests {
         if let Some(Modal::RoomInfo(i)) = &mut app.modal {
             i.select(InfoRow::Setting(RoomSetting::Encryption));
         }
-        app.on_event(key(KeyCode::Enter));
+        later_enter(&mut app);
         assert!(info(&app).setting_view.is_none());
         let text = screen(&mut app, &mut terminal);
         find(&text, "on · cannot be turned off");
@@ -10574,7 +10580,7 @@ mod tests {
         if let Some(Modal::RoomInfo(i)) = &mut app.modal {
             i.select(InfoRow::Setting(RoomSetting::Picture));
         }
-        app.on_event(key(KeyCode::Enter));
+        later_enter(&mut app);
         let prefix = pic_dir.join("room-cr").display().to_string();
         type_text(&mut app, &prefix);
         app.on_event(key(KeyCode::Tab));
@@ -10586,12 +10592,12 @@ mod tests {
         app.on_event(key(KeyCode::Esc));
 
         // Drag-and-drop paste fills path and sets ready notice even if non-empty.
-        app.on_event(key(KeyCode::Enter));
+        later_enter(&mut app);
         let pasted = format!("'{}'\n", pic_file.display());
         app.on_event(InputEvent::Paste(pasted));
         let text = screen(&mut app, &mut terminal);
         find(&text, "Image file ready");
-        app.on_event(key(KeyCode::Enter));
+        later_enter(&mut app);
         assert!(matches!(
             sent(&mut commands).as_slice(),
             [ManageCmd::SetRoomAvatar { room_id, source: Source::Path(path), .. }]
@@ -10604,7 +10610,7 @@ mod tests {
         }));
 
         // Mid-edit permission withdrawal closes Picture subview.
-        app.on_event(key(KeyCode::Enter));
+        later_enter(&mut app);
         assert!(matches!(
             info(&app).setting_view,
             Some(SettingSubview::Picture { .. })
@@ -10629,7 +10635,7 @@ mod tests {
         if let Some(Modal::RoomInfo(i)) = &mut app.modal {
             i.select(InfoRow::Setting(RoomSetting::Picture));
         }
-        app.on_event(key(KeyCode::Enter));
+        later_enter(&mut app);
         let text = screen(&mut app, &mut terminal);
         let rem_btn = find(&text, "[Remove picture]");
         app.on_event(click(rem_btn.0 + 1, rem_btn.1));
@@ -10652,9 +10658,9 @@ mod tests {
         if let Some(Modal::RoomInfo(i)) = &mut app.modal {
             i.select(InfoRow::Setting(RoomSetting::Addresses));
         }
-        app.on_event(key(KeyCode::Enter));
+        later_enter(&mut app);
         type_text(&mut app, "extra");
-        app.on_event(key(KeyCode::Enter));
+        later_enter(&mut app);
         assert!(matches!(
             sent(&mut commands).as_slice(),
             [ManageCmd::CreateLocalAlias { room_id, alias }]
@@ -10776,7 +10782,7 @@ mod tests {
         if let Some(Modal::RoomInfo(i)) = &mut app.modal {
             i.select(InfoRow::Setting(RoomSetting::Permissions));
         }
-        app.on_event(key(KeyCode::Enter));
+        later_enter(&mut app);
         // Move to Invite -> Moderator (50), then Ban (row 3) -> Right tries 100 -> live error & blocked save.
         app.on_event(key(KeyCode::Down));
         app.on_event(key(KeyCode::Down));
@@ -10784,7 +10790,7 @@ mod tests {
         app.on_event(key(KeyCode::Right));
         let text = screen(&mut app, &mut terminal);
         find(&text, "above your own level (50)");
-        app.on_event(key(KeyCode::Enter));
+        later_enter(&mut app);
         assert!(sent(&mut commands).is_empty());
         app.on_event(key(KeyCode::Esc));
 
@@ -10793,12 +10799,12 @@ mod tests {
             room_id: ROOM.into(),
             result: Ok(Box::new(base_details())),
         }));
-        app.on_event(key(KeyCode::Enter));
+        later_enter(&mut app);
         app.on_event(key(KeyCode::Down));
         app.on_event(key(KeyCode::Right));
         let text = screen(&mut app, &mut terminal);
         insta::assert_snapshot!("room_settings_permissions", text);
-        app.on_event(key(KeyCode::Enter));
+        later_enter(&mut app);
         assert!(matches!(
             sent(&mut commands).as_slice(),
             [ManageCmd::SetPermissions {
@@ -10821,10 +10827,10 @@ mod tests {
             room_id: ROOM.into(),
             result: Ok(Box::new(plain_member)),
         }));
-        app.on_event(key(KeyCode::Enter));
+        later_enter(&mut app);
         let text = screen(&mut app, &mut terminal);
         find(&text, "Read-only: you do not have permission");
-        app.on_event(key(KeyCode::Enter));
+        later_enter(&mut app);
         assert!(info(&app).setting_view.is_none());
         assert!(sent(&mut commands).is_empty());
     }
