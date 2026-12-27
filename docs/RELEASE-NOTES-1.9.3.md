@@ -35,7 +35,8 @@ tapped, and the same keys move in every window with a list.
 
 - **A room you just joined, or left and joined again:** messages that came before matrix-rat knew that you are in it
   give their notification, number and mention, once. In a room joined again these could stay away
-  until the next start.
+  until the next start. What was written before you joined is not announced; in a lively room such a message could take
+  the place of the first new one.
 - **Somebody you just ignored on another device** is quiet at once, also when they call.
 - **Edited messages:** search, pinned and saved messages, threads, forwarding, the archive and the room list all go
   by one rule for which edits count.
@@ -48,8 +49,10 @@ tapped, and the same keys move in every window with a list.
   before it goes out, matrix-rat asks the server who has a new device. It waits four seconds at most, and sends it
   then in any case.
 
-### Keys that are held down
+### Double clicks, and keys that are held down
 
+- **The second one of a double click, or of a tap that lands twice, answers no question.** Another click there
+  counts after 0.7 seconds; elsewhere it counts at once.
 - **The `Enter` that opened a window with a question no longer answers it,** however long you hold it: another press
   counts after 0.7 seconds. The same goes for every page an `Enter` leads to in a window, for sending a sticker, a
   reaction or a vote, and for the key that asks before a large file is saved. In menus and settings another press counts
@@ -76,6 +79,7 @@ tapped, and the same keys move in every window with a list.
   end the app at every start, in the browser and in the terminal.
 - **Small windows and phones:** a narrow poll shows every answer when you vote, the window of a room's picture shows its
   **Back** button, and the status line keeps "do not disturb", due reminders and **Restart** in sight.
+- **In the pinned and the saved messages** the name on the highlighted row can be read in every theme.
 - **Custom emoji and stickers** may have names of up to 100 bytes, as Matrix allows.
 
 ### Logging out
