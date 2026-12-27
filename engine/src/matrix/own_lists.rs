@@ -12,6 +12,7 @@
 //! itself. Changes made here wait for each other: those of the ignored people in
 //! `super::safety`, those of the direct chats in [`DirectChats`].
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -32,11 +33,13 @@ use crate::{logsafe, rt};
 /// How long the server gets to say what is on a list.
 const ASK: Duration = Duration::from_secs(10);
 /// How long a change to the direct chats waits for the ones before it. With [`ASK`] that is one
-/// [`STEP`].
+/// [`STEP`], and sending gets another.
 const WAIT: Duration = STEP.saturating_sub(ASK);
-/// The longest list that is changed here, in bytes. One of thousands of people or chats has a
+/// The longest list that is changed or stored here, in bytes. One of thousands of people or chats has a
 /// few hundred thousand.
 const MAX_JSON: usize = 4 * 1024 * 1024;
+/// How many rooms before a room are looked at when it is left.
+const ROOMS_BEFORE: usize = 100;
 
 /// What such an event holds, as it came.
 pub(super) type List = Map<String, Value>;
@@ -51,8 +54,12 @@ pub(super) enum NotChanged {
     Late,
     /// What the server has is no list that is understood here: it is left alone.
     Unreadable,
+    /// It is longer than [`MAX_JSON`], and left alone, too.
+    TooLong,
     /// The server did not take the change, or did not say so.
     NotTaken(matrix_sdk::Error),
+    /// It was sent, and the server did not say within a [`STEP`] whether it took it.
+    Unanswered,
 }
 
 impl NotChanged {
@@ -60,11 +67,15 @@ impl NotChanged {
     pub fn told(&self) -> String {
         let (why, said) = match self {
             Self::NotHad(err) | Self::NotTaken(err) => (logsafe::kind(err), explain(err)),
-            Self::Late => (logsafe::TIMED_OUT, String::new()),
+            Self::Late | Self::Unanswered => (logsafe::TIMED_OUT, String::new()),
             Self::Busy => return "another change is still under way".to_owned(),
             Self::Unreadable => {
                 tracing::warn!("a list of the account could not be read");
                 return "the list on the server could not be read".to_owned();
+            }
+            Self::TooLong => {
+                tracing::warn!("a list of the account is too long");
+                return "the list on the server is too long".to_owned();
             }
         };
         tracing::warn!(%why, "could not change a list of the account");
@@ -80,7 +91,8 @@ impl NotChanged {
         match self {
             // Here the server may have taken it all the same.
             Self::NotTaken(err) => failed(what, &err),
-            Self::Busy | Self::NotHad(_) | Self::Late | Self::Unreadable => {
+            Self::Unanswered => Failed::unanswered(what),
+            Self::Busy | Self::NotHad(_) | Self::Late | Self::Unreadable | Self::TooLong => {
                 format!("Could not {what}: {}", self.told()).into()
             }
         }
@@ -89,8 +101,18 @@ impl NotChanged {
     /// The same for something that needs the list of direct chats first, and was not begun
     /// without it.
     pub fn first(self, what: &'static str) -> Failed {
-        let list = "your list of direct chats could not be fetched";
-        format!("Could not {what}: {list}: {}", self.told()).into()
+        let list = "your list of direct chats";
+        let why = self.told();
+        match self {
+            Self::TooLong => format!("Could not {what}: {list} is too long"),
+            Self::Busy
+            | Self::NotHad(_)
+            | Self::Late
+            | Self::Unreadable
+            | Self::NotTaken(_)
+            | Self::Unanswered => format!("Could not {what}: {list} could not be fetched: {why}"),
+        }
+        .into()
     }
 }
 
@@ -103,10 +125,7 @@ pub(super) async fn change(
     edit: impl FnOnce(&mut List) -> Option<()>,
 ) -> Result<List, NotChanged> {
     let own = own_id(client)?;
-    let before = match ask(client, kind.clone()).await? {
-        Some(content) => read(content.json().get()).ok_or(NotChanged::Unreadable)?,
-        None => List::new(),
-    };
+    let before = now(client, kind.clone()).await?;
     let mut list = before.clone();
     edit(&mut list).ok_or(NotChanged::Unreadable)?;
     if list != before {
@@ -117,10 +136,23 @@ pub(super) async fn change(
             content.cast_unchecked(),
         );
         let once = client.request_config().disable_retry();
-        let sent = client.send(send).with_request_config(once).await;
+        let sent = client.send(send).with_request_config(once);
+        let sent = rt::timeout(STEP, sent).await;
+        let sent = sent.map_err(|_| NotChanged::Unanswered)?;
         sent.map_err(|err| NotChanged::NotTaken(err.into()))?;
     }
     Ok(list)
+}
+
+/// The list `kind` as the server has it.
+pub(super) async fn now(
+    client: &Client,
+    kind: GlobalAccountDataEventType,
+) -> Result<List, NotChanged> {
+    match ask(client, kind).await? {
+        Some(content) => read(content.json().get()).ok_or(NotChanged::Unreadable),
+        None => Ok(List::new()),
+    }
 }
 
 fn own_id(client: &Client) -> Result<&UserId, NotChanged> {
@@ -129,13 +161,16 @@ fn own_id(client: &Client) -> Result<&UserId, NotChanged> {
     ))
 }
 
-/// The list `kind` as the server has it; `None` if nothing was ever kept there.
+/// What the server has as the list `kind`; `None` if nothing was ever kept there.
 async fn ask(
     client: &Client,
     kind: GlobalAccountDataEventType,
 ) -> Result<Option<Raw<AnyGlobalAccountDataEventContent>>, NotChanged> {
     let ask = get_global_account_data::v3::Request::new(own_id(client)?.to_owned(), kind);
     match rt::timeout(ASK, client.send(ask)).await {
+        Ok(Ok(answer)) if answer.account_data.json().get().len() > MAX_JSON => {
+            Err(NotChanged::TooLong)
+        }
         Ok(Ok(answer)) => Ok(Some(answer.account_data)),
         Ok(Err(err)) if err.client_api_error_kind() == Some(&ErrorKind::NotFound) => Ok(None),
         Ok(Err(err)) => Err(NotChanged::NotHad(err.into())),
@@ -144,9 +179,6 @@ async fn ask(
 }
 
 fn read(content: &str) -> Option<List> {
-    if content.len() > MAX_JSON {
-        return None;
-    }
     serde_json::from_str(content).ok()
 }
 
@@ -182,6 +214,9 @@ impl DirectChats {
 
     /// Does `join`, with which the SDK joins `room`. If that accepts an invitation to a direct
     /// chat, the server is asked for the list first, and without an answer nobody joins.
+    ///
+    /// (An invitation of which the sync tells only while an address is being joined is marked in
+    /// the list that the store has: asking for the list at every room would cost more.)
     pub async fn joining<T>(
         &self,
         client: &Client,
@@ -198,16 +233,16 @@ impl DirectChats {
         self.with_the_list(client, marks, join).await
     }
 
-    /// Does `leave`, with which the SDK leaves `room`. An invitation that is declined is forgotten
-    /// in the same go: if it is to a chat on the list, the server is asked for that first, and
-    /// without an answer nothing is declined.
+    /// Does `leave`, with which the SDK leaves `room` and the rooms before it. An invitation that
+    /// is declined is forgotten in the same go: if one of them is to a chat on the list, the server
+    /// is asked for that first, and without an answer nothing is left or declined.
     pub async fn leaving<T>(
         &self,
         room: &Room,
         leave: impl Future<Output = T>,
     ) -> Result<T, NotChanged> {
-        let unmarks = room.state() == RoomState::Invited && is_on_the_list(room);
-        self.with_the_list(&room.client(), unmarks, leave).await
+        self.with_the_list(&room.client(), leaving_unmarks(room), leave)
+            .await
     }
 
     /// Does `work`, in which the SDK changes the list if `changes`.
@@ -228,8 +263,12 @@ impl DirectChats {
     /// Forgets `room`, which was left.
     ///
     /// Without the list of the server the room stays on it: it is forgotten there all the same,
-    /// and here from the next start on. That a room is on the list in which nobody is any more
-    /// says nothing to anybody, while the list that the store has could take other chats off it.
+    /// and taken out of the store. That a room is on the list in which nobody is any more says
+    /// nothing to anybody, while the list that the store has could take other chats off it.
+    ///
+    /// (Until the next start the SDK still knows it as a room that was left. If the sync tells of
+    /// a list without it before that, the SDK stores it once more, as that: it is not shown, but
+    /// stays in the store.)
     pub async fn forget(&self, room: &Room) -> Result<(), logsafe::Why> {
         let client = room.client();
         // (Its time runs from when it is asked for.)
@@ -263,15 +302,36 @@ fn is_on_the_list(room: &Room) -> bool {
     room.direct_targets_length() != 0
 }
 
-/// Gives the store the list of direct chats that the server has. If that is no list at all there
-/// is nobody on it, and the store keeps its own.
+/// Whether the SDK takes a room off the list when `room` is left: it leaves the rooms before it,
+/// from which it was upgraded, in the same go, and forgets those that are invitations.
+fn leaving_unmarks(room: &Room) -> bool {
+    let client = room.client();
+    let mut seen = HashSet::new();
+    let mut next = Some(room.clone());
+    while let Some(room) = next {
+        // Longer than anybody looks: then it is as if there were one.
+        if seen.len() == ROOMS_BEFORE {
+            return true;
+        }
+        // Whoever invites says what came before a room, and it can be the room itself.
+        if !seen.insert(room.room_id().to_owned()) {
+            return false;
+        }
+        if room.state() == RoomState::Invited && is_on_the_list(&room) {
+            return true;
+        }
+        let before = room.predecessor_room();
+        next = before.and_then(|before| client.get_room(&before.room_id));
+    }
+    false
+}
+
+/// Gives the store the list of direct chats just as the server has it. The SDK changes only a list
+/// that it can read: with any other the room is joined or forgotten, and the list stays.
 async fn store_the_list(client: &Client) -> Result<(), NotChanged> {
     let kind = GlobalAccountDataEventType::Direct;
     let list = ask(client, kind.clone()).await?;
     let list = list.as_ref().map_or("{}", |list| list.json().get());
-    if !list.trim_start().starts_with('{') {
-        return Ok(());
-    }
     let event = format!(r#"{{"type":"{kind}","content":{list}}}"#);
     let event = Raw::from_json_string(event).map_err(|_| NotChanged::Unreadable)?;
     let mut changes = StateChanges::default();
@@ -419,6 +479,16 @@ pub(super) mod testing {
         json!({ "invite": Value::Object(invited.collect()) })
     }
 
+    /// Has the joined `room` of a sync, or the invitation, say that it is the upgrade of the
+    /// room `before`.
+    pub fn came_after(room: &mut Value, before: &str) {
+        let invited = room.get("invite_state").is_some();
+        let state = if invited { "invite_state" } else { "state" };
+        let made = &mut room[state]["events"][0];
+        assert_eq!(made["type"], "m.room.create");
+        made["content"]["predecessor"] = json!({ "room_id": before, "event_id": "$last" });
+    }
+
     /// Ways of the server not to hand a list out.
     pub fn no_answer() -> Vec<Reply> {
         let refused = r#"{"errcode":"M_FORBIDDEN","error":""}"#.to_owned();
@@ -441,7 +511,25 @@ pub(super) mod testing {
         vec![
             (Reply::Status(403, refused), "not allowed"),
             (Reply::Json("[]".to_owned()), "could not be read"),
+            (too_long(), "too long"),
         ]
+    }
+
+    /// A list, but one that is not read here.
+    pub fn too_long() -> Reply {
+        Reply::Json(json!({ "@bob:localhost": ["x".repeat(MAX_JSON)] }).to_string())
+    }
+
+    /// What is no list, or none that the SDK can read.
+    pub fn unreadable() -> Vec<Reply> {
+        let odd = [
+            "[]",
+            "null",
+            "7",
+            r#"{"@dave:localhost":7}"#,
+            r#"{"@dave:localhost":["!dave:localhost",7]}"#,
+        ];
+        odd.map(|odd| Reply::Json(odd.to_owned())).to_vec()
     }
 }
 
@@ -450,7 +538,9 @@ mod tests {
     use matrix_sdk::ruma::{room_id, user_id};
     use serde_json::json;
 
-    use super::testing::{Account, MADE, OTHER, invitations, no_answer, none_there};
+    use super::testing::{
+        Account, MADE, OTHER, came_after, invitations, no_answer, none_there, too_long, unreadable,
+    };
     use super::*;
     use crate::matrix::left::LeftRooms;
     use crate::matrix::spaces::fake::{self, Reply};
@@ -512,14 +602,80 @@ mod tests {
                 );
             }
         }
-        // There is no list yet, or what is there is none.
-        for nothing in [none_there(), Reply::Json("[]".to_owned())] {
+        // There is no list yet, or none any more.
+        for synced in [None, Some(behind)] {
             let rooms = invitations(&[NEW], true);
-            let account = Account::new("m.direct", rooms, None, nothing).await;
+            let account = Account::new("m.direct", rooms, synced, none_there()).await;
             let client = fake::client(&account.server).await;
             let joined = go_in(&client, &DirectChats::default(), NEW, false).await;
             assert_eq!(joined, Ok(()));
             assert_eq!(account.sent(), [json!({ "@bob:localhost": [NEW] })]);
+        }
+    }
+
+    /// The room is joined, and nothing is sent in place of what nobody here understands: least of
+    /// all the list that the last sync told of.
+    #[tokio::test]
+    async fn an_invitation_to_a_direct_chat_leaves_a_list_alone_that_cannot_be_read() {
+        for by_address in [false, true] {
+            for odd in unreadable() {
+                let rooms = invitations(&[NEW], true);
+                let behind = json!({ "@carol:localhost": ["!carol:localhost"] });
+                let account = Account::new("m.direct", rooms, Some(behind), odd).await;
+                let client = fake::client(&account.server).await;
+                let joined = go_in(&client, &DirectChats::default(), NEW, by_address).await;
+                assert_eq!(joined, Ok(()));
+                assert_eq!(state_of(&client, NEW), Some(RoomState::Joined));
+                assert_eq!(account.sent(), Vec::<Value>::new());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_invitation_to_a_direct_chat_is_not_accepted_if_the_list_is_too_long() {
+        let rooms = invitations(&[NEW], true);
+        let account = Account::new("m.direct", rooms, None, too_long()).await;
+        let client = fake::client(&account.server).await;
+        let joined = go_in(&client, &DirectChats::default(), NEW, false).await;
+        let said = "Could not join: your list of direct chats is too long";
+        assert_eq!(joined, Err(said.to_owned()));
+        assert_eq!(state_of(&client, NEW), Some(RoomState::Invited));
+        let stored = client.state_store();
+        let stored = stored.get_account_data_event(GlobalAccountDataEventType::Direct);
+        assert!(stored.await.unwrap().is_none());
+    }
+
+    /// The rooms before a room are looked at as far as anybody says there are some. (They are
+    /// invitations: of a room that was joined the SDK does not believe that it comes after itself.)
+    #[tokio::test]
+    async fn the_rooms_before_a_room_are_looked_at_once_each_and_not_for_ever() {
+        let name = |n: usize| format!("!r{n}:localhost");
+        // Each came after the one with the next number.
+        for (rooms, last_before, unmarks) in [
+            (1, None, false),
+            // The one before it is itself, or the first one again.
+            (1, Some(0), false),
+            (3, Some(0), false),
+            (ROOMS_BEFORE, None, false),
+            (ROOMS_BEFORE + 1, None, true),
+        ] {
+            let invited = (0..rooms).map(|n| {
+                let next = (n + 1 < rooms).then_some(n + 1).or(last_before);
+                let mut room = fake::invited(false);
+                if let Some(next) = next {
+                    came_after(&mut room, &name(next));
+                }
+                (name(n), room)
+            });
+            let invited = json!({ "invite": Value::Object(invited.collect()) });
+            let server = fake::Server::start(invited).await;
+            let client = fake::client(&server).await;
+            let first = client.get_room(name(0).as_str().try_into().unwrap());
+            assert_eq!(
+                leaving_unmarks(&first.unwrap()),
+                unmarks,
+                "{rooms} rooms, after the last {last_before:?}"
+            );
         }
     }
 

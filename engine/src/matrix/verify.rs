@@ -1922,6 +1922,8 @@ impl Flow {
         }
         unless_cancelled(answers, know_member(&chat, user_id)).await?;
         self.show(VerifyStage::Waiting);
+        // (If the chat was forgotten or unmarked meanwhile, the SDK starts another, without its
+        // turn in `direct_chats`, but in the list that the server has.)
         identity
             .request_verification_with_methods(vec![VerificationMethod::SasV1])
             .await

@@ -2084,7 +2084,10 @@ impl Manager {
                     move |_, room| async move {
                         const WHAT: &str = "update the direct-chat setting";
                         let people = if direct {
-                            let members = room.members(RoomMemberships::ACTIVE).await;
+                            let members = room.members(RoomMemberships::ACTIVE);
+                            let members = rt::timeout(MEMBERS_TIMEOUT, members).await;
+                            // Nothing was sent yet: it could not be done.
+                            let members = members.map_err(|_| requests::late(WHAT))?;
                             let members = members.map_err(|err| failed(WHAT, &err).could_not())?;
                             let ids = members.iter().map(|member| member.user_id());
                             let others = ids.filter(|&id| id != room.own_user_id());
@@ -2414,6 +2417,14 @@ pub(super) struct Failed {
 }
 
 impl Failed {
+    /// "Could not `what`", of a change that was sent and that nobody answered in time.
+    pub(super) fn unanswered(what: &'static str) -> Self {
+        Self {
+            text: requests::late(what),
+            timed_out: true,
+        }
+    }
+
     /// "Could not …": nothing was changed, as with every question, or that is told with it.
     pub(super) fn could_not(self) -> String {
         self.text
@@ -4695,7 +4706,7 @@ pub(super) mod tests {
                     room_id: room_id(),
                     direct: true,
                 },
-                120,
+                30,
                 "the direct-chat setting was changed",
             ),
             (
@@ -5706,23 +5717,66 @@ pub(super) mod tests {
         manager.stop();
     }
 
-    /// Has the worker leave [`CHAT`], a direct chat with Bob since the last sync, or an invitation to
-    /// that (`invited`), on a server whose list of direct chats is `now`.
+    /// Nothing was sent by then, so there is nothing that is not known.
+    #[tokio::test]
+    async fn a_direct_chat_is_not_marked_if_nobody_says_who_is_in_the_room() {
+        use crate::matrix::spaces::fake;
+
+        let members = |request: &fake::Request| request.path.ends_with("/members");
+        let server = fake::Server::answering(
+            serde_json::json!({ "join": { CHAT: fake::joined(false, Vec::new()) } }),
+            Box::new(move |request| members(request).then_some(fake::Reply::Never)),
+        )
+        .await;
+        let client = fake::waiting_client(&server).await;
+        let (mut manager, mut received) = commands(&client, &LeftRooms::default()).await;
+        let command = ManageCmd::SetDirect {
+            room_id: CHAT.to_owned(),
+            direct: true,
+        };
+        let (event, took) =
+            unanswered(&server, &mut manager, &mut received, command, members).await;
+        assert_eq!(
+            told(event),
+            "Could not update the direct-chat setting: the server did not answer in time"
+        );
+        assert!(took < Duration::from_secs(62), "{took:?}");
+        manager.stop();
+    }
+
+    /// How [`CHAT`], a direct chat with Bob, is there before it is left.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Before {
+        In,
+        Invited,
+        /// The same, and it is a room after it that is left. The SDK leaves both.
+        InvitedAndUpgraded,
+    }
+
+    /// Has the worker leave [`CHAT`], or the room after it, on a server whose list of direct chats
+    /// is `now`.
     async fn left_a_direct_chat(
-        invited: bool,
+        before: Before,
         now: crate::matrix::spaces::fake::Reply,
     ) -> (
         crate::matrix::own_lists::testing::Account,
         Client,
         Result<(), String>,
     ) {
-        use crate::matrix::own_lists::testing::{Account, invitations};
+        use crate::matrix::own_lists::testing::{Account, came_after, invitations};
         use crate::matrix::spaces::fake;
 
-        let rooms = if invited {
-            invitations(&[CHAT], true)
-        } else {
-            serde_json::json!({ "join": { CHAT: fake::joined(false, Vec::new()) } })
+        const AFTER: &str = "!after:localhost";
+        let mut joined = fake::joined(false, Vec::new());
+        let (rooms, leave) = match before {
+            Before::In => (serde_json::json!({ "join": { CHAT: joined } }), CHAT),
+            Before::Invited => (invitations(&[CHAT], true), CHAT),
+            Before::InvitedAndUpgraded => {
+                came_after(&mut joined, CHAT);
+                let mut rooms = invitations(&[CHAT], true);
+                rooms["join"] = serde_json::json!({ AFTER: joined });
+                (rooms, AFTER)
+            }
         };
         let account = Account::new("m.direct", rooms, Some(behind()), now).await;
         let client = fake::impatient_client(&account.server, Duration::from_secs(1)).await;
@@ -5730,7 +5784,7 @@ pub(super) mod tests {
         assert_eq!(room.direct_targets_length(), 1);
         let (mut manager, mut received) = commands(&client, &LeftRooms::default()).await;
         manager.handle(ManageCmd::Leave {
-            room_id: CHAT.to_owned(),
+            room_id: leave.to_owned(),
         });
         let told = loop {
             if let ManageEvent::Left { result, .. } = next_manage(&mut received).await {
@@ -5762,14 +5816,26 @@ pub(super) mod tests {
     async fn a_direct_chat_that_is_left_or_declined_goes_from_the_list_and_the_others_stay() {
         use crate::matrix::spaces::fake::Reply;
 
-        for invited in [false, true] {
+        for before in [Before::In, Before::Invited, Before::InvitedAndUpgraded] {
             let now = Reply::Json(with_dave().to_string());
-            let (account, _client, told) = left_a_direct_chat(invited, now).await;
-            assert_eq!(told, Ok(()), "invited: {invited}");
+            let (account, _client, told) = left_a_direct_chat(before, now).await;
+            assert_eq!(told, Ok(()), "{before:?}");
             let mut expected = with_dave();
             expected.as_object_mut().unwrap().remove("@bob:localhost");
-            assert_eq!(account.sent(), [expected], "invited: {invited}");
-            assert!(asked(&account, "/forget"), "invited: {invited}");
+            assert_eq!(account.sent(), [expected], "{before:?}");
+            assert!(asked(&account, "/forget"), "{before:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_direct_chat_that_is_left_leaves_a_list_alone_that_cannot_be_read() {
+        for before in [Before::In, Before::Invited, Before::InvitedAndUpgraded] {
+            for odd in crate::matrix::own_lists::testing::unreadable() {
+                let (account, _client, told) = left_a_direct_chat(before, odd).await;
+                assert_eq!(told, Ok(()), "{before:?}");
+                assert!(asked(&account, "/forget"), "{before:?}");
+                assert_eq!(account.sent(), Vec::<serde_json::Value>::new());
+            }
         }
     }
 
@@ -5778,8 +5844,10 @@ pub(super) mod tests {
     async fn a_direct_chat_that_is_left_is_forgotten_also_without_the_list() {
         use matrix_sdk_base::store::RoomLoadSettings;
 
-        for answer in crate::matrix::own_lists::testing::no_answer() {
-            let (account, client, told) = left_a_direct_chat(false, answer).await;
+        let mut answers = crate::matrix::own_lists::testing::no_answer();
+        answers.push(crate::matrix::own_lists::testing::too_long());
+        for answer in answers {
+            let (account, client, told) = left_a_direct_chat(Before::In, answer).await;
             assert_eq!(told, Ok(()));
             assert!(asked(&account, "/forget"));
             assert_eq!(account.sent(), Vec::<serde_json::Value>::new());
@@ -5792,13 +5860,15 @@ pub(super) mod tests {
     /// The SDK forgets it in the same go, with the list of the last sync: so it is not declined.
     #[tokio::test]
     async fn an_invitation_to_a_chat_on_the_list_is_not_declined_without_the_list() {
-        for answer in crate::matrix::own_lists::testing::no_answer() {
-            let (account, _client, told) = left_a_direct_chat(true, answer).await;
-            let said = told.unwrap_err();
-            let words = "Could not leave: your list of direct chats could not be fetched: ";
-            assert!(said.starts_with(words), "{said}");
-            assert!(!asked(&account, "/leave"));
-            assert_eq!(account.sent(), Vec::<serde_json::Value>::new());
+        for before in [Before::Invited, Before::InvitedAndUpgraded] {
+            for answer in crate::matrix::own_lists::testing::no_answer() {
+                let (account, _client, told) = left_a_direct_chat(before, answer).await;
+                let said = told.unwrap_err();
+                let words = "Could not leave: your list of direct chats could not be fetched: ";
+                assert!(said.starts_with(words), "{said}");
+                assert!(!asked(&account, "/leave"));
+                assert_eq!(account.sent(), Vec::<serde_json::Value>::new());
+            }
         }
     }
 
