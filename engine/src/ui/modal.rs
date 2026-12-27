@@ -1313,6 +1313,18 @@ const WITH_CODE: LoginBtn = (
     Action::LoginQr,
 );
 
+const LOG_OUT: LoginBtn = (" Log out ", LoginForm::LOGOUT_BUTTON, Action::LoginLogout);
+
+/// The button that logs in to a session again.
+fn login_again(kind: ReauthKind) -> LoginBtn {
+    match kind {
+        ReauthKind::Password => LOG_IN,
+        ReauthKind::Browser => WITH_BROWSER,
+    }
+}
+
+const LOGIN_WIDTH: u16 = 64;
+
 /// The ways to log in that the form offers for a new device, after "Try again" where the
 /// saved session may open now.
 fn ways_in(app: &App, form: &LoginForm) -> Vec<LoginBtn> {
@@ -1356,18 +1368,42 @@ fn plain_http_line(app: &App, form: &LoginForm, room: usize) -> Option<&'static 
     Some(if width(long) <= room { long } else { short })
 }
 
+/// What the login form asks before it logs out: as it is said where there is room, else in
+/// few words. `None`: it asks nothing, or there is no room in `area` for either with the
+/// control that has the focus and "Log out", which answers.
+pub(super) fn logout_question(app: &App, form: &LoginForm, area: Rect) -> Option<String> {
+    let reauth = form.reauth.as_ref()?;
+    if app.question() != Some(&About::LogoutAtLogin) {
+        return None;
+    }
+    let window = centered(area, LOGIN_WIDTH, u16::MAX)?;
+    let columns = usize::from(window.width.saturating_sub(4));
+    let rows = usize::from(window.height.saturating_sub(2));
+    let (label, primary, _) = login_again(reauth.kind);
+    let beside = width(label) + 2 + width(LOG_OUT.0) <= columns;
+    let one_row = form.focus == LoginForm::LOGOUT_BUTTON || form.focus == primary && beside;
+    let controls = if one_row { 1 } else { 2 };
+    let fits =
+        |words: &String| crate::text::wrap_at_spaces(words, columns).len() + controls <= rows;
+    [app.logout_offer(), app.logout_offer_in_short()]
+        .into_iter()
+        .find(fits)
+}
+
 fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
     if let Some(code) = &mut form.code {
         return super::qr_login::draw(frame, app, area, code);
     }
-    let mut urgent_lines = match (&form.browser_url, &form.busy) {
-        (Some(url), _) => vec![(
+    let question = logout_question(app, form, area);
+    let asks = question.is_some();
+    let mut urgent_lines = match (question, &form.browser_url, &form.busy) {
+        (Some(question), ..) => vec![(question, Role::Error)],
+        (None, Some(url), _) => vec![(
             format!("Approve the login in your browser. If it did not open, visit:\n{url}"),
             Role::Muted,
         )],
-        (None, Some(busy)) => vec![(sanitize(busy), Role::Muted)],
-        (None, None) if form.logout_offered => vec![(app.logout_offer(), Role::Error)],
-        (None, None) => match &form.error {
+        (None, None, Some(busy)) => vec![(sanitize(busy), Role::Muted)],
+        (None, None, None) => match &form.error {
             Some(error) => vec![(sanitize(error), Role::Error)],
             None => Vec::new(),
         },
@@ -1383,7 +1419,7 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
     // Why there is no login by the browser here goes with whatever else is said.
     if form.busy.is_none()
         && form.browser_url.is_none()
-        && !form.logout_offered
+        && !asks
         && form.offers_login()
         && let Some(why) = form.no_browser
     {
@@ -1396,23 +1432,17 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
             Role::Muted,
         ));
     }
-    let box_w = 64u16.min(area.width.saturating_sub(2));
+    let box_w = LOGIN_WIDTH.min(area.width.saturating_sub(2));
     let inner_w = box_w.saturating_sub(4).max(1) as usize;
     let ways = ways_in(app, form);
     let labels: Vec<&str> = ways.iter().map(|(label, ..)| *label).collect();
     // Those that do not fit beside the others go on the lines under them (a narrow
     // window, or "Try again" first).
     let placed = super::devices::button_rows(&labels, inner_w);
-    let reauth_buttons: Option<[LoginBtn; 2]> = form.reauth.as_ref().map(|reauth| {
-        let primary = match reauth.kind {
-            ReauthKind::Password => LOG_IN,
-            ReauthKind::Browser => WITH_BROWSER,
-        };
-        [
-            primary,
-            (" Log out ", LoginForm::LOGOUT_BUTTON, Action::LoginLogout),
-        ]
-    });
+    let reauth_buttons: Option<[LoginBtn; 2]> = form
+        .reauth
+        .as_ref()
+        .map(|reauth| [login_again(reauth.kind), LOG_OUT]);
     let reauth_placed = reauth_buttons
         .as_ref()
         .map(|btns| super::devices::button_rows(&btns.map(|(label, ..)| label), inner_w));
@@ -1451,9 +1481,12 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
         .saturating_add(paste_rows)
         .saturating_add(2)
         .max(15);
-    let Some(rect) = centered(area, 64, desired_h) else {
+    let Some(rect) = centered(area, LOGIN_WIDTH, desired_h) else {
         return;
     };
+    if asks {
+        app.question_is_shown();
+    }
     let quit = Action::Quit.available_on(app.platform).then(|| {
         app.keymap
             .label_in(Context::Global, Action::Quit)
@@ -1468,14 +1501,14 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
         (true, None) => "Esc cancel".to_owned(),
         (false, quit) => {
             // On "Log out", with what it loses shown, Enter is that.
-            let enter = if form.focus == LoginForm::LOGOUT_BUTTON && form.logout_offered {
+            let enter = if form.focus == LoginForm::LOGOUT_BUTTON && asks {
                 "Enter log out"
             } else {
                 "Enter continue"
             };
             let mut footer = format!("Tab next · {enter}");
             if form.is_reauth() {
-                footer.push_str(if form.logout_offered {
+                footer.push_str(if asks {
                     " · Esc back"
                 } else {
                     " · Esc log out"
@@ -1508,7 +1541,7 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
             .into_iter()
             .chain(wrapped_notes)
             .collect();
-        login_short(frame, app, inner, form, wrapped_urgent, notes);
+        login_short(frame, app, inner, form, (asks, wrapped_urgent), notes);
         return;
     }
 
@@ -1637,13 +1670,14 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
 
 /// Priority-based short-screen layout for [`login`]: keeps the focused field (never
 /// hidden), then errors/status, then the primary button, then the other fields, then the
-/// secondary button and notes.
+/// secondary button and notes. Where it `asks` whether to log out, all of that and "Log out"
+/// come right after the focus: there is room for them ([`logout_question`]).
 fn login_short(
     frame: &mut Frame,
     app: &mut App,
     inner: Rect,
     form: &mut LoginForm,
-    wrapped_urgent: Vec<(String, Role)>,
+    (asks, wrapped_urgent): (bool, Vec<(String, Role)>),
     wrapped_notes: Vec<(String, Role)>,
 ) {
     #[derive(Clone, Copy)]
@@ -1704,12 +1738,12 @@ fn login_short(
                         FieldSlot::PasswordEdit,
                     ],
                     LOG_IN,
-                    Some((" Log out ", LoginForm::LOGOUT_BUTTON, Action::LoginLogout)),
+                    Some(LOG_OUT),
                 ),
                 ReauthKind::Browser => (
                     vec![FieldSlot::HomeserverFixed, FieldSlot::AccountFixed],
                     WITH_BROWSER,
-                    Some((" Log out ", LoginForm::LOGOUT_BUTTON, Action::LoginLogout)),
+                    Some(LOG_OUT),
                 ),
             }
         } else {
@@ -1761,8 +1795,16 @@ fn login_short(
         rem -= 1;
     }
 
-    // 2. First line of any error / active status ahead of the primary button.
-    if !wrapped_urgent.is_empty() && rem > 0 {
+    // 2. The question with its answer, or the first line of any error / active status ahead of
+    //    the primary button.
+    if asks {
+        if !show_secondary && !(show_primary && buttons_same_row) {
+            rem = rem.saturating_sub(1);
+        }
+        show_secondary = true;
+        show_urgent = wrapped_urgent.len().min(rem);
+        rem -= show_urgent;
+    } else if !wrapped_urgent.is_empty() && rem > 0 {
         show_urgent = 1;
         rem -= 1;
     }

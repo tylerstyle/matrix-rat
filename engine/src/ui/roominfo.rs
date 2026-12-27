@@ -353,7 +353,8 @@ fn footer(form: &NewPopup) -> &'static str {
 }
 
 /// What the last line of the window says once Esc was pressed with a message written, in
-/// `room` columns: that the next one drops it. `touch`: the user taps, there or on Esc.
+/// `room` columns: that the next one drops it. `touch`: the user taps, there or on Esc. (The
+/// narrowest window there is has room for the short words.)
 pub(super) fn drop_words(touch: bool, room: usize) -> &'static str {
     let (whole, short) = if touch {
         ("Tap again to drop your message", "Tap again drops")
@@ -370,12 +371,12 @@ fn message_popup(
     app: &mut App,
     area: Rect,
     rect: Rect,
-    form: &NewPopup,
     (title, keys): (&str, &str),
 ) -> Rect {
-    if !form.drop_asked {
+    if app.question() != Some(&About::Message) {
         return popup(frame, app, area, rect, title, keys);
     }
+    app.question_is_shown();
     let words = drop_words(app.key_bar, usize::from(rect.width.saturating_sub(4)));
     let inner = popup(frame, app, area, rect, title, words);
     if app.hits.rect_of(HitId::PopupEscape).is_none() {
@@ -412,7 +413,7 @@ fn starting_chat(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPop
         return;
     };
     let words = (form.stage.title(), footer(form));
-    let inner = message_popup(frame, app, area, rect, form, words);
+    let inner = message_popup(frame, app, area, rect, words);
     let theme = app.theme.clone();
     // On a low screen the explanation gives way first, then the empty row, whom the chat is
     // with, and what is waited for: the field is there as long as the window is.
@@ -565,7 +566,7 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
             "Enter invite · Esc close"
         };
     }
-    let inner = message_popup(frame, app, area, rect, form, (&title, keys));
+    let inner = message_popup(frame, app, area, rect, (&title, keys));
     let theme = app.theme.clone();
     // It gives way to the button and the error.
     let kept = kept && inner.height > 3;

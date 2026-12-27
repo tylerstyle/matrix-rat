@@ -87,8 +87,6 @@ pub struct KeywordsPopup {
     pub total: usize,
     pub input: LineEdit,
     pub place: Place,
-    /// The keyword whose removal was asked about: removing it once more does it.
-    pub confirm: Option<String>,
     /// The request the worker is busy with, and what it is about.
     pub pending: Option<(u64, Pending)>,
     pub error: Option<String>,
@@ -101,7 +99,6 @@ impl std::fmt::Debug for KeywordsPopup {
             .field("listed", &self.list.as_ref().map(Vec::len))
             .field("total", &self.total)
             .field("selected", &self.place.selected)
-            .field("confirm", &self.confirm.is_some())
             .field("pending", &self.pending)
             .field("error", &self.error.is_some())
             .finish_non_exhaustive()
@@ -124,7 +121,6 @@ impl KeywordsPopup {
             total,
             input: LineEdit::new().with_max_bytes(Self::INPUT_MAX_BYTES),
             place: Place::default(),
-            confirm: None,
             pending: None,
             error: None,
         }
@@ -138,19 +134,13 @@ impl KeywordsPopup {
         self.keywords().get(self.place.selected).map(String::as_str)
     }
 
-    /// A new list: the selection stays on its keyword, and a question about a
-    /// keyword that is gone is dropped.
+    /// A new list: the selection stays on its keyword.
     pub fn set_list(&mut self, keywords: Vec<String>, total: usize) {
         let keep = self.selected_keyword().map(str::to_owned);
         let kept = keep.and_then(|wanted| keywords.iter().position(|known| *known == wanted));
         let last = keywords.len().saturating_sub(1);
         self.place
             .select(kept.unwrap_or(self.place.selected.min(last)));
-        if let Some(asked) = &self.confirm
-            && !keywords.contains(asked)
-        {
-            self.confirm = None;
-        }
         self.list = Some(keywords);
         self.total = total;
     }
@@ -180,20 +170,18 @@ impl KeywordsPopup {
         self.set_list(keywords, total);
     }
 
-    /// Selects the row at `index`; a question about another row is dropped.
+    /// Whether the question if `keyword` goes still holds: it is the one highlighted, and
+    /// nothing is under way.
+    pub fn question_stands(&self, keyword: &str) -> bool {
+        self.pending.is_none() && self.selected_keyword() == Some(keyword)
+    }
+
+    /// Selects the row at `index`.
     pub fn select(&mut self, index: usize) {
         if index >= self.keywords().len() {
             return;
         }
         self.place.select(index);
-        self.moved();
-    }
-
-    /// Another row may be highlighted: a question about one that is not is dropped.
-    pub fn moved(&mut self) {
-        if self.confirm.as_deref() != self.selected_keyword() {
-            self.confirm = None;
-        }
     }
 }
 
@@ -303,34 +291,36 @@ mod tests {
     }
 
     #[test]
-    fn the_selection_follows_its_keyword_and_a_question_about_a_gone_one_is_dropped() {
+    fn the_selection_follows_its_keyword_and_a_question_holds_for_that_one_only() {
         let mut popup = KeywordsPopup::new(Some((list(&["alpha", "beta", "gamma"]), 3)));
         popup.select(1);
         assert_eq!(popup.selected_keyword(), Some("beta"));
-        popup.confirm = Some("beta".into());
+        assert!(popup.question_stands("beta"));
         popup.set_list(list(&["aardvark", "alpha", "beta", "gamma"]), 4);
         assert_eq!(popup.selected_keyword(), Some("beta"));
-        assert!(popup.confirm.is_some());
+        assert!(popup.question_stands("beta"));
         popup.removed("beta");
         assert_eq!(popup.keywords(), ["aardvark", "alpha", "gamma"]);
         assert_eq!(popup.total, 3);
-        assert!(popup.confirm.is_none());
+        assert!(!popup.question_stands("beta"));
         assert_eq!(popup.selected_keyword(), Some("gamma"));
         popup.added("Beta");
         assert_eq!(popup.keywords(), ["aardvark", "alpha", "Beta", "gamma"]);
         assert_eq!(popup.selected_keyword(), Some("Beta"));
         assert_eq!(popup.total, 4);
-        // Moving to another row drops the question.
-        popup.confirm = Some("Beta".into());
+        // Not while something is under way, and not where another row is highlighted.
+        assert!(popup.question_stands("Beta"));
+        popup.pending = Some((1, Pending::Add("delta".into())));
+        assert!(!popup.question_stands("Beta"));
+        popup.pending = None;
         popup.select(1);
-        assert!(popup.confirm.is_none());
+        assert!(!popup.question_stands("Beta"));
     }
 
     #[test]
     fn debug_output_shows_no_keyword_and_nothing_typed() {
         let mut popup = KeywordsPopup::new(Some((list(&["secret-project"]), 1)));
         popup.input.set("other-secret");
-        popup.confirm = Some("secret-project".into());
         popup.pending = Some((3, Pending::Remove("secret-project".into())));
         popup.error = Some("Could not remove secret-project".into());
         let mut state = KeywordsState::default();

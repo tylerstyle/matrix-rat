@@ -5,6 +5,7 @@
 use zeroize::Zeroizing;
 
 use super::App;
+use super::question::{About, Pressed};
 use super::typed::Input;
 use crate::manage::{NewPopup, Stage};
 use crate::modal::Modal;
@@ -49,36 +50,31 @@ impl App {
         matches!(&self.modal, Some(Modal::New(popup)) if popup.message_written())
     }
 
-    /// The window asks whether that message goes ([`NewPopup::drop_asked`]).
+    /// The window asks whether that message goes, in its last line. Only leaving again drops it.
+    #[cfg(test)]
     pub(super) fn asks_to_drop(&self) -> bool {
-        matches!(&self.modal, Some(Modal::New(popup)) if popup.drop_asked)
+        self.question() == Some(&About::Message)
     }
 
     /// The user wants to leave the "New chat" window. With a message written the first time
     /// only asks, and the window stays (true); the second time the message goes.
     pub(super) fn message_holds_window(&mut self) -> bool {
-        let Some(popup) = self.window_written_in() else {
-            return false;
-        };
-        if std::mem::replace(&mut popup.drop_asked, true) {
-            popup.drop_asked = false;
-            popup.message.clear();
+        if !self.message_written() {
             return false;
         }
-        true
+        if self.pressed(About::Message) != Pressed::Yes {
+            return true;
+        }
+        if let Some(popup) = self.window_written_in() {
+            popup.message.clear();
+        }
+        false
     }
 
-    /// After the user's `input`; `asked`: the window asked before it whether the message goes.
-    /// If it still does, the answer was something else than leaving again.
-    pub(super) fn message_used(&mut self, input: Input, asked: bool) {
-        if input == Input::Other {
-            return;
-        }
-        if input != Input::Click {
+    /// After the user's `input`: who types on is asked anew before the app or the page goes.
+    pub(super) fn message_used(&mut self, input: Input) {
+        if !matches!(input, Input::Other | Input::Click) {
             self.manage.leaving.anyway = false;
-        }
-        if asked && let Some(Modal::New(popup)) = &mut self.modal {
-            popup.drop_asked = false;
         }
     }
 
@@ -160,11 +156,11 @@ mod tests {
 
     use super::*;
     use crate::action::Action;
-    use crate::app::{OsRequest, ReloadLoses, UpdateBanner};
+    use crate::app::{OsRequest, ReloadLoses, SelectedText, UpdateBanner};
     use crate::config::Config;
     use crate::input::{
         InputEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
-        MouseEventKind,
+        MouseEventKind, ShellCommand,
     };
     use crate::matrix::{
         ManageEvent, MatrixCmd, MatrixEvent, MatrixHandle, ReauthKind, ReauthTarget, RoomCategory,
@@ -367,6 +363,7 @@ mod tests {
             }
             press(&mut app, KeyCode::Esc);
             assert_eq!(message(&app), "see you", "{fails}");
+            app.is_seen();
             press(&mut app, KeyCode::Esc);
             assert!(app.modal.is_none(), "{fails}: {:?}", app.modal);
             assert!(app.composer.is_empty(), "{fails}");
@@ -378,12 +375,25 @@ mod tests {
     #[test]
     fn whatever_else_is_done_takes_the_question_back() {
         type Does = fn(&mut App);
-        let does: [(&str, Does); 7] = [
+        let does: [(&str, Does); 11] = [
             ("a letter", |app| type_in(app, "!")),
             ("a letter held down", |app| held(app, KeyCode::Char('!'))),
             ("a key", |app| press(app, KeyCode::Left)),
             ("a key held down", |app| held(app, KeyCode::Left)),
             ("a paste", |app| app.on_event(InputEvent::Paste("!".into()))),
+            // (The page's clipboard answers when the browser has asked whether it may.)
+            ("a paste asked for before", |app| {
+                app.on_event(InputEvent::Shell(ShellCommand::Paste));
+                let asked = app.take_os_requests();
+                let [OsRequest::ReadClipboard { id }] = asked.as_slice() else {
+                    panic!("the clipboard was not asked for: {asked:?}");
+                };
+                press(app, KeyCode::Esc);
+                app.is_seen();
+                app.take_dirty();
+                assert!(app.asks_to_drop());
+                app.on_clipboard_paste(*id, "!".into());
+            }),
             ("the page's field", |app| {
                 app.on_event(InputEvent::Edit {
                     text: "see you!".into(),
@@ -393,15 +403,35 @@ mod tests {
             ("a click", |app| {
                 click(app, HitId::Input(InputTarget::NewField(NewPopup::MESSAGE)));
             }),
+            ("a tap on the page's field", App::field_tapped),
+            ("a key, with text selected in the page's field", |app| {
+                let selected = SelectedText {
+                    text: "see you",
+                    start: 4,
+                    end: 7,
+                };
+                let right = KeyEvent::new(KeyCode::Right, KeyModifiers::NONE);
+                app.on_event_selected(InputEvent::Key(right), selected);
+            }),
+            ("a click on a notification", |app| {
+                app.on_matrix(MatrixEvent::NoticeClicked {
+                    room_id: CATS.into(),
+                    event: None,
+                });
+            }),
         ];
         for (what, does) in does {
             let (mut app, _commands) = begun("see you");
             press(&mut app, KeyCode::Esc);
+            app.is_seen();
             assert!(app.asks_to_drop(), "{what}");
+            app.take_dirty();
             does(&mut app);
             assert!(!app.asks_to_drop(), "{what}");
+            assert!(app.take_dirty(), "{what}: nothing draws that");
             press(&mut app, KeyCode::Esc);
             assert!(message(&app).starts_with("see you"), "{what}");
+            app.is_seen();
             press(&mut app, KeyCode::Esc);
             assert!(app.modal.is_none(), "{what}");
         }
@@ -414,6 +444,52 @@ mod tests {
         app.on_tick();
         rooms_come(&mut app);
         assert!(app.asks_to_drop());
+        // It is asked about this message, and about no other one that comes to stand there.
+        app.window_written_in().unwrap().message.paste("!");
+        app.check_question();
+        assert!(!app.asks_to_drop());
+    }
+
+    /// Several presses before the app comes to draw anything ask, and a key that is held down
+    /// asks on: the next press after that is the answer.
+    #[test]
+    fn presses_before_the_next_frame_only_ask_about_the_message() {
+        let (mut app, _commands) = begun("see you");
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Esc);
+            assert!(app.asks_to_drop());
+        }
+        app.is_seen();
+        held(&mut app, KeyCode::Esc);
+        assert!(app.asks_to_drop());
+        assert_eq!(message(&app), "see you");
+        press(&mut app, KeyCode::Esc);
+        assert!(app.modal.is_none());
+    }
+
+    /// The window has no room at all: nobody can read what the next Esc would do, so it does
+    /// not do it, and the status line says why. In a larger one it asks, and goes.
+    #[test]
+    fn a_message_does_not_go_from_a_window_that_cannot_ask() {
+        let (mut app, _commands) = begun("see you");
+        let screen = |app: &mut App, width, height| {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+            // (What was told shows with the next frame.)
+            terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+            terminal.backend().to_string()
+        };
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Esc);
+            let text = screen(&mut app, 21, 6);
+            assert!(text.contains("No room to ask"), "{text}");
+            assert_eq!(message(&app), "see you");
+        }
+        press(&mut app, KeyCode::Esc);
+        let text = screen(&mut app, 22, 7);
+        assert!(text.contains("Esc again drops"), "{text}");
+        press(&mut app, KeyCode::Esc);
+        assert!(app.modal.is_none(), "{text}");
     }
 
     /// A key that is held down comes again and again: that is one Esc.
@@ -422,6 +498,7 @@ mod tests {
         let (mut app, _commands) = begun("see you");
         press(&mut app, KeyCode::Esc);
         for _ in 0..5 {
+            app.is_seen();
             held(&mut app, KeyCode::Esc);
             assert_eq!(message(&app), "see you");
             assert!(app.asks_to_drop());
@@ -693,6 +770,7 @@ mod tests {
             assert_eq!(app.composer_text(), "see you");
             press(&mut app, KeyCode::Esc);
             assert!(app.reload_held(), "it is still there");
+            app.is_seen();
             press(&mut app, KeyCode::Esc);
             assert!(!app.reload_held());
         }
