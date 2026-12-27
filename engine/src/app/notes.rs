@@ -1017,6 +1017,25 @@ impl App {
 }
 
 #[cfg(test)]
+crate::app::fresh::fields!(NotesState {
+    notes,
+    transcribe_command,
+    transcribe_model,
+    transcriber,
+    translate_command,
+    translator,
+    translate_language,
+    keep,
+    stored,
+    owner,
+    dir,
+    next_id,
+    runs,
+    starts,
+    wavs,
+});
+
+#[cfg(test)]
 mod tests {
     use std::sync::Arc;
 

@@ -1352,6 +1352,29 @@ impl App {
 }
 
 #[cfg(test)]
+crate::app::fresh::fields!(AudioState {
+    setting,
+    player,
+    speed,
+    recorder_setting,
+    recorder,
+    take,
+    leave_asked,
+    leaving_anyway,
+    record_start,
+    ssh,
+    dir,
+    browser,
+    browser_control,
+    browser_record_supported,
+    browser_record_control,
+    next_id,
+    current,
+    start,
+    shown,
+});
+
+#[cfg(test)]
 mod tests {
     use std::sync::Arc;
 

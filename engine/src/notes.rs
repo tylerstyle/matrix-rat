@@ -701,6 +701,14 @@ impl TranslateFound {
 }
 
 #[cfg(test)]
+crate::app::fresh::fields!(Notes {
+    map,
+    next_seq,
+    rev,
+    locked,
+});
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::storage::FsStorage;

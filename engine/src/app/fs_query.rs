@@ -1554,6 +1554,24 @@ enum FsFailureKind {
 }
 
 #[cfg(test)]
+crate::app::fresh::fields!(FsQueryState {
+    async_mode,
+    next_id,
+    outbox,
+    upload_complete,
+    upload_command,
+    pending_send,
+    default_export,
+    export_stat,
+    import_stat,
+    path_complete,
+    avatar_prepare,
+    drop_single_file,
+    paste_paths,
+    saved_file,
+});
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::app::ComposeMode;

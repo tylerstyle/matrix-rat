@@ -585,4 +585,18 @@ impl App {
 const CHECKING_SWITCH: &str = "Waiting for the browser and your server.";
 
 #[cfg(test)]
+crate::app::fresh::fields!(PushState {
+    wanted,
+    support,
+    lang,
+    offer,
+    asking,
+    busy,
+    tidying,
+    active,
+    trouble,
+    next_request,
+});
+
+#[cfg(test)]
 mod tests;

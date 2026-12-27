@@ -196,3 +196,6 @@ impl App {
 fn is_click(mouse: &MouseEvent) -> bool {
     mouse.kind == MouseEventKind::Down(MouseButton::Left)
 }
+
+#[cfg(test)]
+crate::app::fresh::fields!(Clicks { last, once_more });

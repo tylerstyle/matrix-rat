@@ -249,6 +249,15 @@ impl PreviewStore {
 }
 
 #[cfg(test)]
+crate::app::fresh::fields!(PreviewStore {
+    slots,
+    order,
+    queue,
+    loading,
+    rev,
+});
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

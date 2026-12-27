@@ -20,6 +20,8 @@ mod emotes;
 mod external_editor;
 mod files;
 mod first_room;
+#[cfg(test)]
+pub(crate) mod fresh;
 mod fs_query;
 mod gallery;
 pub mod global_search;

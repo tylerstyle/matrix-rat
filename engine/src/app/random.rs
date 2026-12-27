@@ -1044,6 +1044,40 @@ impl<'a> Run<'a> {
     }
 }
 
+/// An app with a worker after the run `number`, for the test of what a session leaves
+/// (`app::fresh`); not `filled`: as that run starts. `None` where the run ends the app.
+#[cfg(test)]
+pub(super) fn played(
+    number: u64,
+    filled: bool,
+) -> Option<(GivenClock, App, UnboundedReceiver<MatrixCmd>)> {
+    let mut data = tests::bytes(number);
+    data[1] |= 8;
+    let (head, events) = data.split_first_chunk::<HEAD>()?;
+    let mut head = *head;
+    if !filled {
+        head[0] = 0;
+    }
+    let mut run = Run::new(&head, KNOWN);
+    run.draw();
+    for &[kind, a, b] in events.as_chunks::<EVENT>().0 {
+        if !filled {
+            break;
+        }
+        run.event(kind, a, b).ok()?;
+        if run.over {
+            return None;
+        }
+    }
+    let Run {
+        clock,
+        app,
+        commands,
+        ..
+    } = run;
+    Some((clock, app, commands?))
+}
+
 /// The app as `--demo` starts it, with nothing of this machine: no programs, no files.
 pub(super) fn demo() -> App {
     thread_local! {
@@ -1419,7 +1453,7 @@ mod tests {
     const THREADS: u64 = 4;
 
     /// The bytes of one run: always the same for one number.
-    fn bytes(number: u64) -> Vec<u8> {
+    pub(super) fn bytes(number: u64) -> Vec<u8> {
         let mut state = (number + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let mut next = move || {
             state ^= state << 13;

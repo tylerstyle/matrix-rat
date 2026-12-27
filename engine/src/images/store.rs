@@ -3821,6 +3821,59 @@ pub fn reconcile_oriented_size(original: (u32, u32), bitmap_size: (u32, u32)) ->
 }
 
 #[cfg(test)]
+crate::app::fresh::fields!(ImageStore {
+    graphics,
+    entries,
+    learned,
+    requests,
+    frame,
+    layout_rev,
+    viewer,
+    viewer_seq,
+    spinner,
+    animating,
+    unverified,
+    kitty_cells,
+    garbage,
+    next_id,
+    #[cfg(any(not(target_family = "wasm"), test))]
+    encoder,
+    avatars,
+    avatar_requests,
+    next_avatar_id,
+    avatar_bytes_by_id,
+    avatar_bytes_total,
+    pending_avatar_rescales,
+    avatar_placements,
+    avatar_guards,
+    avatar_retries,
+    browser_avatars_enabled,
+    picture_placements,
+    picture_guards,
+    picture_retries,
+    browser_pictures_enabled,
+    browser_metrics,
+    emotes,
+    emote_requests,
+    emote_bytes_by_id,
+    emote_bytes_total,
+    pending_emote_rescales,
+    emote_rev,
+    emotes_painted_over,
+    redraw,
+    encode_budget,
+    encoded_this_frame,
+    platform,
+    next_bitmap_id,
+    pending_decodes,
+    released_bitmaps,
+    busy_picture_retries,
+    bitmap_requests,
+    previews,
+    playing,
+});
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::images::EMOTE_CELLS;

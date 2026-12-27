@@ -1063,6 +1063,18 @@ impl std::fmt::Debug for SavedState {
 }
 
 #[cfg(test)]
+crate::app::fresh::fields!(SavedStore {
+    items,
+    stored,
+    owner,
+    locked,
+    copy_first,
+    announced,
+    next_due,
+    rev,
+});
+
+#[cfg(test)]
 pub mod tests {
     use std::path::{Path, PathBuf};
 

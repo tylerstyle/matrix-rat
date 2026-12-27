@@ -354,6 +354,15 @@ impl App {
 }
 
 #[cfg(test)]
+crate::app::fresh::fields!(EmoteState {
+    catalog,
+    requested,
+    room,
+    loaded,
+    rev,
+});
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::action::Action;

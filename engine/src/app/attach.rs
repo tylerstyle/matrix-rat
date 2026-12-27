@@ -1812,6 +1812,31 @@ fn same_picked_attachment(a: &Chosen, b: &Chosen) -> bool {
 }
 
 #[cfg(test)]
+crate::app::fresh::fields!(AttachState {
+    pending,
+    stash,
+    handed,
+    back,
+    sends,
+    limit,
+    hidden,
+    pasted,
+    voices,
+    reading,
+    readings,
+    reading_files,
+    reload_asked,
+    leaving_anyway,
+    session,
+    paste_request,
+    conversions,
+    transcode_starts,
+    converted,
+    conversion_ids,
+    video_found,
+});
+
+#[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
