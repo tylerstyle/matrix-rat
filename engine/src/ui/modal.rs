@@ -303,23 +303,41 @@ pub(super) fn logout_again(touch: bool) -> &'static str {
 }
 
 /// What a logout to confirm says below the settings, `width` columns wide: the question
-/// itself where its row has no room for it, what is lost ([`App::logout_losses`]) where
-/// that is more than the hint says, and after it what is not, if the messages are `caught`.
-fn logout_words(app: &App, in_row: bool, caught: bool, width: usize) -> Vec<(String, Role)> {
-    let hint = Setting::Logout.hint_for(app.platform).to_owned();
-    let losses = app.logout_losses().unwrap_or(hint);
-    let question = (!in_row).then(|| (logout_again(app.key_bar).to_owned(), Role::Error));
-    let caught = caught.then(|| (crate::app::LOGOUT_CAUGHT.to_owned(), Role::Muted));
-    question
-        .into_iter()
-        .chain([(losses, Role::Muted)])
-        .chain(caught)
-        .flat_map(|(text, role)| {
-            crate::text::wrap_at_spaces(&text, width)
-                .into_iter()
-                .map(move |line| (line, role))
-        })
-        .collect()
+/// itself where its row has no room for it, what is lost ([`App::logout_losses`], or in
+/// `short`) where that is more than the hint says, and after it what is not, if the messages
+/// are `caught`. And how many of these lines, from the first on, somebody has to have read who
+/// says yes: the question, and all that is lost.
+fn logout_words(
+    app: &App,
+    short: bool,
+    in_row: bool,
+    caught: bool,
+    width: usize,
+) -> (Vec<(String, Role)>, usize) {
+    let lines = |text: &str, role: Role| {
+        let lines = crate::text::wrap_at_spaces(text, width);
+        lines.into_iter().map(move |line| (line, role))
+    };
+    let mut words = Vec::new();
+    if !in_row {
+        words.extend(lines(logout_again(app.key_bar), Role::Error));
+    }
+    let mut needed = words.len();
+    let losses = match short {
+        true => app.logout_losses_in_short(),
+        false => app.logout_losses(),
+    };
+    match losses {
+        Some(losses) => {
+            words.extend(lines(&losses, Role::Muted));
+            needed = words.len();
+        }
+        None => words.extend(lines(Setting::Logout.hint_for(app.platform), Role::Muted)),
+    }
+    if caught {
+        words.extend(lines(crate::app::LOGOUT_CAUGHT, Role::Muted));
+    }
+    (words, needed)
 }
 
 /// What the selected row does, for the bottom of the settings. In the browser the
@@ -333,7 +351,7 @@ fn settings_hint(app: &App, menu: &SettingsMenu) -> std::borrow::Cow<'static, st
         return why.into();
     }
     if setting != Setting::Notifications || !app.platform.is_browser() {
-        return setting.hint_for(app.platform).into();
+        return setting.hint_with(app.platform, &app.keymap);
     }
     let hint = match app.notification_permission {
         NotificationPermission::Default => setting.hint_for(app.platform),
@@ -835,8 +853,23 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
     // asking moves nothing.
     if !fits && menu.current() == Setting::Logout && app.worker_live() {
         let caught = menu.logout_caught || app.may_catch();
-        let most = logout_words(app, question_lines.is_some(), caught, hint_width).len();
-        hint_lines = hint_lines.max(hint_rows(most));
+        let its_lines = (selected_last - selected_first + 1) as u16;
+        let others = inner.height.saturating_sub(its_lines);
+        // In full, if all rows but its own have room for that, else in short.
+        let words = [false, true].into_iter().find_map(|short| {
+            let in_row = question_lines.is_some();
+            let (words, needed) = logout_words(app, short, in_row, caught, hint_width);
+            let needed = u16::try_from(needed).unwrap_or(u16::MAX);
+            (needed <= others).then_some((words.len(), needed))
+        });
+        if let Some((lines, needed)) = words {
+            hint_lines = hint_lines.max(hint_rows(lines));
+            // The words stand below its row, which is the last one, or above it. Where neither
+            // has room for what must be read, the other rows give way to it.
+            if hint_lines.max(others.saturating_sub(hint_lines)) < needed {
+                hint_lines = needed;
+            }
+        }
     }
     let mut visible = if fits {
         lines.len()
@@ -844,12 +877,19 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
         inner.height.saturating_sub(hint_lines) as usize
     };
     let max_scroll = lines.len().saturating_sub(visible);
+    // Seen in the last draw, the selected row stays in sight: in a window of another size, when
+    // the rows above it take more lines, and when it was clicked and says more at the bottom
+    // than the row before. (`drawn` is empty once the user has scrolled.)
+    let follow = menu.seen.contains(&menu.selected)
+        && menu.drawn.is_some_and(|last| {
+            last.inner != inner || !(menu.scroll..menu.scroll + visible).contains(&selected_first)
+        });
     let mut scroll = if fits {
         menu.scroll = 0;
         menu.reveal = false;
         0
     } else {
-        if menu.reveal || menu.editing.is_some() {
+        if menu.reveal || menu.editing.is_some() || follow {
             menu.reveal = false;
             if selected_first < menu.scroll {
                 menu.scroll = selected_first;
@@ -893,7 +933,29 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
     // below it.)
     let in_row =
         question_lines.is_some_and(|its| its.start >= scroll && its.end <= scroll + visible);
-    if asking && in_row {
+    // What the selected row does, at the bottom.
+    let hint_top = if airy && fits { listed + 1 } else { listed };
+    // It asks while a line of its row is in sight, and leaves those lines free.
+    let row_start = selected_first.max(scroll);
+    let row_end = (selected_last + 1).min(scroll + visible).min(lines.len());
+    // Where the question or a part of what is lost cannot be read, also not in short, it is
+    // over, and the second press does not count.
+    let asked = [false, true].into_iter().find_map(|short| {
+        if !asking || row_start >= row_end {
+            return None;
+        }
+        let (words, needed) = logout_words(app, short, in_row, menu.logout_caught, hint_width);
+        let rows = words.len() as u16;
+        let at = if hint_top + rows <= inner.height {
+            hint_top..hint_top + rows
+        } else {
+            let pressed = blank + (row_start - scroll) as u16..blank + (row_end - scroll) as u16;
+            scroll::question_rows(inner.height, pressed, words.len())
+        };
+        (at.len() >= needed).then_some((words, at))
+    });
+    let asks_in_row = in_row && asked.is_some();
+    if asks_in_row {
         for (at, line) in lines[selected_first..=selected_last].iter_mut().enumerate() {
             if let (SettingVisual::WrappedText { text, role, .. }, Some(part)) =
                 (line, at.checked_sub(1))
@@ -903,36 +965,26 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
             }
         }
     }
-    // What the selected row does, at the bottom.
-    let hint_top = if airy && fits { listed + 1 } else { listed };
-    let asked = asking.then(|| {
-        let words = logout_words(app, in_row, menu.logout_caught, hint_width);
-        let rows = words.len() as u16;
-        let at = if hint_top + rows <= inner.height {
-            hint_top..hint_top + rows
-        } else {
-            let pressed = blank + (selected_first - scroll) as u16..listed;
-            scroll::question_rows(inner.height, pressed, words.len())
-        };
-        (words, at)
-    });
-    // Where the question cannot be read it is over, and the second press does not count.
-    let question_rows = crate::text::wrap_at_spaces(logout_again(app.key_bar), hint_width).len();
-    let asked = asked.filter(|(_, at)| in_row || at.len() >= question_rows);
     match asked {
         Some(_) => app.question_is_shown(),
         None => drawn.asked = None,
     }
     let (words, words_at) = asked.unwrap_or((hint, hint_top..inner.height));
     menu.drawn = Some(drawn);
-    let first_line = |line: &&SettingVisual| {
-        matches!(
-            line,
-            SettingVisual::Inline { .. } | SettingVisual::WrappedLabel { .. }
-        )
+    let label = |line: &SettingVisual| match line {
+        SettingVisual::Inline { index, .. } | SettingVisual::WrappedLabel { index, .. } => {
+            Some(*index)
+        }
+        SettingVisual::Heading(_)
+        | SettingVisual::Blank
+        | SettingVisual::WrappedCycle { .. }
+        | SettingVisual::WrappedNotify { .. }
+        | SettingVisual::WrappedText { .. }
+        | SettingVisual::WrappedConnection { .. } => None,
     };
     let shown = lines.iter().skip(scroll).take(visible);
-    menu.page = shown.filter(first_line).count();
+    menu.seen = shown.filter_map(label).collect();
+    menu.page = menu.seen.len();
     // Where rows are out of sight, the edge they are beyond says so.
     let (above, below) = (scroll > 0, scroll + visible < lines.len());
     let mut y = blank;
@@ -1140,7 +1192,7 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
                         ));
                     }
                     SettingKind::State => {
-                        let (text, role) = if asking && in_row && setting == Setting::Logout {
+                        let (text, role) = if asks_in_row && setting == Setting::Logout {
                             (logout_again(app.key_bar).to_owned(), Role::Error)
                         } else {
                             let role = state_role(app, setting, &value);

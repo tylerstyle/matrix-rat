@@ -1535,11 +1535,7 @@ impl App {
             }
             _ => {
                 let keys = EditKeys {
-                    arrows: blind
-                        || !matches!(
-                            row,
-                            Some(InfoRow::Notify | InfoRow::SettingsToggle | InfoRow::ImagePack(_))
-                        ),
+                    arrows: !info.row_has_arrows(),
                     home_end: false,
                     delete: blind
                         || !matches!(
@@ -2699,6 +2695,11 @@ impl App {
         change: Change,
         result: Result<PastShared, InviteFailed>,
     ) {
+        let result = result.map_err(|failed| InviteFailed {
+            text: failed.told(self.keymap.label_for(Action::RoomInfo)),
+            look: false,
+            ..failed
+        });
         let accepted = change == Change::AcceptKnock;
         let done = match &result {
             Ok(past) => invited_text(accepted, *past),
@@ -5276,6 +5277,7 @@ mod tests {
     fn not_shared() -> InviteFailed {
         InviteFailed {
             text: "Not invited. Past messages could not be shared: no luck.".into(),
+            look: false,
             sharing: true,
             doubt: None,
             to_be_read: false,
@@ -5330,6 +5332,7 @@ mod tests {
             ERIN,
             Err(InviteFailed {
                 text: "Could not invite: not allowed".into(),
+                look: false,
                 sharing: false,
                 doubt: None,
                 to_be_read: false,
@@ -5627,6 +5630,7 @@ mod tests {
     fn doubtful(doubt: Doubt) -> InviteFailed {
         InviteFailed {
             text: format!("{} Not invited yet.", doubt.reason()),
+            look: false,
             sharing: true,
             doubt: Some(doubt),
             to_be_read: true,
@@ -6098,6 +6102,40 @@ mod tests {
             told.text,
             format!("{ERIN} · Rats: Identity changed: ask them. It is not known whether.")
         );
+    }
+
+    /// The worker says that the member list knows, and the app by which key it is opened.
+    #[test]
+    fn an_invitation_that_may_have_gone_out_names_the_key_of_the_rooms_info() {
+        for (keys, way) in [
+            ("", "Open Room info (F4) and check the member list."),
+            (
+                "[keys]\nroom_info = \"f5\"",
+                "Open Room info (F5) and check the member list.",
+            ),
+            (
+                "[keys]\nroom_info = \"none\"",
+                "Open Room info and check the member list.",
+            ),
+        ] {
+            let (mut app, _terminal, _commands) = connected();
+            let config = crate::config::Config::parse(keys).unwrap();
+            app.keymap = crate::keymap::Keymap::from_config(&config).0;
+            hands_off(&mut app);
+            let maybe = InviteFailed {
+                look: true,
+                to_be_read: true,
+                ..InviteFailed::for_test("It is not known whether.")
+            };
+            invited(&mut app, ERIN, Err(maybe));
+            let Some(Modal::Toast(told)) = &app.modal else {
+                panic!("nothing is told: {:?}", app.modal)
+            };
+            assert_eq!(
+                told.text,
+                format!("{ERIN} · Rats: It is not known whether. {way}")
+            );
+        }
     }
 
     #[test]
@@ -6624,6 +6662,7 @@ mod tests {
             &mut app,
             Err(InviteFailed {
                 text: "Could not accept that join request: not allowed".into(),
+                look: false,
                 sharing: false,
                 doubt: None,
                 to_be_read: false,

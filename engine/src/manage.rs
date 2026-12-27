@@ -2879,6 +2879,15 @@ impl InfoPopup {
             && !matches!(self.current(), Some(InfoRow::Member(_)))
     }
 
+    /// The arrows are for the highlighted row, whatever stands in the filter.
+    pub fn row_has_arrows(&self) -> bool {
+        !self.typing_blind()
+            && matches!(
+                self.current(),
+                Some(InfoRow::Notify | InfoRow::SettingsToggle | InfoRow::ImagePack(_))
+            )
+    }
+
     /// Changes the member filter; the first match gets the selection.
     pub fn set_filter(&mut self, filter: String) {
         self.apply_filter(|edit| {

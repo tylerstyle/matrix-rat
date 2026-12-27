@@ -1,8 +1,13 @@
 //! State of the popups that take over input: login, recovery key, emoji picker.
 
+use std::borrow::Cow;
+
 use emojis::Emoji;
 
+use crate::action::Action;
 use crate::emoji;
+use crate::input::{KeyCode, KeyEvent, KeyModifiers};
+use crate::keymap::{Context, Keymap};
 use crate::lineedit::LineEdit;
 use crate::lists::{Move, Place};
 use crate::matrix::{CustomEmoji, EmoteCatalog, Hold, ReauthKind, ReauthTarget, StickerItem};
@@ -1987,6 +1992,54 @@ impl Setting {
         self.hint_for(crate::platform::Platform::Terminal)
     }
 
+    /// What it does, and the keys for that as they are bound.
+    pub fn hint_with(
+        self,
+        platform: crate::platform::Platform,
+        keys: &Keymap,
+    ) -> Cow<'static, str> {
+        /// `{key}` is the one that does this.
+        const NAMING_A_KEY: [(Setting, Action, &str); 5] = [
+            (
+                Setting::Theme,
+                Action::CycleTheme,
+                "{key} cycles this, or the active dark/light slot when paired; themes/ files reload live.",
+            ),
+            (
+                Setting::SearchHistory,
+                Action::SearchEverywhere,
+                "Fetch three months of every room's messages in the background, so {key} finds them. Costs data and disk.",
+            ),
+            (
+                Setting::DownloadDir,
+                Action::Save,
+                "Where {key} saves files and pictures. Enter to change; empty for the default.",
+            ),
+            (
+                Setting::AudioPlayer,
+                Action::PlayAudio,
+                "What {key} plays voice and audio with: auto, or a command (the file is added). Enter to change.",
+            ),
+            (
+                Setting::Keys,
+                Action::ToggleHelp,
+                "Edit key bindings or switch presets ({key} still opens the key overview).",
+            ),
+        ];
+        let alt_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT);
+        if self == Setting::PhoneEnter
+            && keys.lookup(Context::Composer, alt_enter) == Some(Action::Newline)
+        {
+            return "For the phone keyboard's Enter and the key bar's ↵. Line break: Alt then Enter, or Line break in the palette (☰).".into();
+        }
+        NAMING_A_KEY
+            .iter()
+            .find(|(setting, ..)| *setting == self)
+            .and_then(|(_, action, text)| Some(text.replace("{key}", keys.label_for(*action)?)))
+            .map_or_else(|| self.hint_for(platform).into(), Cow::Owned)
+    }
+
+    /// The same where no key is bound to it.
     pub fn hint_for(self, platform: crate::platform::Platform) -> &'static str {
         if !platform.has_key_files() && self == Setting::KeyBackup {
             return "Whether your message keys are backed up; set up recovery, or enter your recovery key.";
@@ -2055,7 +2108,7 @@ impl Setting {
         }
         match self {
             Setting::Theme => {
-                "F3 cycles this, or the active dark/light slot when paired; themes/ files reload live."
+                "Used unless dark or light mode has a theme of its own; themes/ files reload live."
             }
             Setting::ThemePairing => "Use separate themes for dark and light desktop appearance.",
             Setting::ThemeDark => "Used when dark mode is active; (unset) follows Theme.",
@@ -2087,7 +2140,7 @@ impl Setting {
                 "Esc in the composer, with nothing left to cancel, goes to the room list. Off: Esc stops at the composer."
             }
             Setting::PhoneEnter => {
-                "For the phone keyboard's Enter and the key bar's ↵. Line break: Alt then Enter, or Line break in the palette (☰)."
+                "For the phone keyboard's Enter and the key bar's ↵. The palette (☰) has a Line break, too."
             }
             Setting::RoomsBar => {
                 "Room list hidden: a line above the chat. Rooms opens the list; a click opens a room with new notifications."
@@ -2099,7 +2152,7 @@ impl Setting {
                 "Pictures go without place, date and camera. HEIC, TIFF, SVG and raw ones are then not sent. Videos keep theirs."
             }
             Setting::SearchHistory => {
-                "Fetch three months of every room's messages in the background, so Ctrl-G finds them. Costs data and disk."
+                "Fetch three months of every room's messages in the background, so the search of all rooms finds them. Costs data and disk."
             }
             Setting::Notifications => {
                 "Tell you about new messages while you are in another room or window."
@@ -2111,10 +2164,10 @@ impl Setting {
                 "Words that make a message notify you like a mention. Your server keeps them, so your other clients use them too."
             }
             Setting::DownloadDir => {
-                "Where s saves files and pictures. Enter to change; empty for the default."
+                "Where files and pictures are saved. Enter to change; empty for the default."
             }
             Setting::AudioPlayer => {
-                "What x plays voice and audio with: auto, or a command (the file is added). Enter to change."
+                "What plays voice and audio: auto, or a command (the file is added). Enter to change."
             }
             Setting::PlaybackSpeed => {
                 "1×, 1.25×, 1.5× or 2× for voice and audio. mpv changes it while playing; ffplay from the next play."
@@ -2146,9 +2199,7 @@ impl Setting {
             Setting::SummaryCommand => {
                 "Your Catch up command: summarises unread text or the last N (/catchup N). An online service gets encrypted text too."
             }
-            Setting::Keys => {
-                "Edit key bindings or switch presets (F1 still opens the key overview)."
-            }
+            Setting::Keys => "Edit key bindings or switch presets.",
             Setting::Connection => {
                 "Sync state with your homeserver. Offline or errors also show at the bottom."
             }
@@ -2206,6 +2257,9 @@ pub struct SettingsMenu {
     /// Whether the selected setting was on screen in the last draw (defaults to `true`
     /// so non-drawing tests act on the selected setting immediately).
     pub selected_visible: bool,
+    /// The settings whose label was on the screen in the last draw (indices into
+    /// `Setting::ALL`).
+    pub seen: Vec<usize>,
 }
 
 impl Default for SettingsMenu {
@@ -2222,6 +2276,7 @@ impl Default for SettingsMenu {
             page: 0,
             reveal: false,
             selected_visible: true,
+            seen: Vec::new(),
         }
     }
 }
@@ -3568,6 +3623,74 @@ pub(crate) mod tests {
         form.next();
         form.field_mut().unwrap().insert("a");
         assert_eq!(form.username, "a");
+    }
+
+    #[test]
+    fn a_setting_names_the_key_that_is_bound_and_none_where_there_is_none() {
+        let platform = crate::platform::Platform::Terminal;
+        let keys = |set: &str| {
+            let config = crate::config::Config::parse(set).unwrap();
+            Keymap::from_config(&config).0
+        };
+        // (The help has a key of its own for the messages and for the room list.)
+        let help = ["global", "timeline", "sidebar"];
+        for (setting, name, contexts, preset, before, after) in [
+            (
+                Setting::Theme,
+                "cycle_theme",
+                &["global"][..],
+                "F3",
+                "",
+                " cycles this",
+            ),
+            (
+                Setting::SearchHistory,
+                "search_all",
+                &["global"],
+                "Ctrl-G",
+                "so ",
+                " finds them",
+            ),
+            (
+                Setting::DownloadDir,
+                "save",
+                &["timeline"],
+                "s",
+                "Where ",
+                " saves files",
+            ),
+            (
+                Setting::AudioPlayer,
+                "play_audio",
+                &["timeline"],
+                "x",
+                "What ",
+                " plays voice",
+            ),
+            (
+                Setting::Keys,
+                "help",
+                &help,
+                "F1",
+                "(",
+                " still opens the key overview)",
+            ),
+        ] {
+            let hint = |key: &str| {
+                let set = contexts
+                    .iter()
+                    .map(|context| format!("[keys.{context}]\n{name} = \"{key}\"\n"));
+                setting.hint_with(platform, &keys(&set.collect::<String>()))
+            };
+            let hint_of_preset = setting.hint_with(platform, &keys(""));
+            assert!(hint_of_preset.contains(&format!("{before}{preset}{after}")));
+            assert!(hint("f9").contains(&format!("{before}F9{after}")));
+            assert_eq!(hint("none"), setting.hint(), "{setting:?}");
+        }
+        let hint = |keys| Setting::PhoneEnter.hint_with(platform, &keys);
+        assert!(hint(keys("")).contains("Alt then Enter"));
+        let other = "[keys.composer]\nnewline = \"shift-enter\"";
+        assert!(!hint(keys(other)).contains("Alt"));
     }
 
     #[test]

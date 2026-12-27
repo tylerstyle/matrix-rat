@@ -25,16 +25,25 @@ cargo clippy --workspace --all-targets -- -D warnings  # clippy.toml: no blockin
 # Its clippy.toml (scripts/wasm32/) adds the ban on std's clocks, which panic there.
 CLIPPY_CONF_DIR="$PWD/scripts/wasm32" \
   cargo clippy --target wasm32-unknown-unknown -p matrix-rat-engine -p matrix-rat-web --lib -- -D warnings
+# The worker's scenarios for a real browser (web/check/scenarios.sh), which are in no build of
+# the app: so that a change of the worker's does not stop them from compiling unseen.
+CLIPPY_CONF_DIR="$PWD/scripts/wasm32" \
+  cargo clippy --target wasm32-unknown-unknown -p matrix-rat-engine -p matrix-rat-web \
+  --features worker-scenarios --lib --example worker_scenarios -- -D warnings
 cargo test --workspace  # server-backed tests are extra — run against BOTH Continuwuity (`scripts/dev-homeserver.sh`) and Tuwunel (`scripts/dev-homeserver.sh tuwunel`) before each release: cargo test matrix:: -- --ignored --test-threads=1 --skip measure_
 # Patched crates live outside `[workspace.members]`, so `--workspace` skips their own tests.
 cargo test -p ruma-html
 sh scripts/test-tools.sh
-# Once more with the older Node and Python of the image that the repository's checks run them in:
+# Once more with the older Node and Python of the images that the repository's workflows run them in:
 # what is newer than those is found here, and not after the push. Fetched ready built, never built.
 if command -v nix-build >/dev/null; then
-  image_tools=$(nix-build --no-out-link --max-jobs 0 --builders '' scripts/image-tools.nix)
-  PATH="$(printf '%s/bin:' $image_tools)$PATH" \
+  image_tools() { nix-build --no-out-link --max-jobs 0 --builders '' -A "$1" scripts/image-tools.nix; }
+  tools=$(image_tools checks)
+  PATH="$(printf '%s/bin:' $tools)$PATH" \
     sh -c 'echo "the tool tests with Node $(node --version) and $(python3 --version)"; exec sh scripts/test-tools.sh'
+  python=$(image_tools binaries)/bin/python3
+  echo "the tests of release.py with $("$python" --version)"
+  "$python" -I -B .forgejo/test_release.py
 else
   echo "left out: the tool tests with the Node and Python of the repository's checks (no nix here)" >&2
 fi

@@ -7,7 +7,7 @@
 - `engine/` — `matrix-rat-engine`: TUI, Matrix worker, audio/media, and `engine/src/agent/` (`serve`, `mcp`, `send`/`read`/`listen`)
 - `web/` — `matrix-rat-web`: browser shell around the engine (see `web/AGENTS.md` for browser rules; not a default workspace member)
 - `docs/` — Design docs (`PLAN.md` §3–4 for architecture & workflow, `REVIEW-LOG.md`, `reviews/`, `screenshots/`)
-- `scripts/check.sh` — Milestone gate (`Cargo.lock` up to date, `fmt`, `deny`, `clippy` native + wasm32, `test`, tool tests, those again with the Node and Python of the image in `checks.yml` (`scripts/image-tools.nix`), `build`)
+- `scripts/check.sh` — Milestone gate (`Cargo.lock` up to date, `fmt`, `deny`, `clippy` native + wasm32, `test`, tool tests, those again with the Node and Python of the workflows' images (`scripts/image-tools.nix`), `build`)
 - `default.nix`, `shell.nix` — Nix package & matching Rust toolchain dev shell
 
 ## Architecture & Invariants (see `docs/PLAN.md` §3–4)
@@ -37,6 +37,8 @@ MATRIX_RAT_TEST_USER=alice MATRIX_RAT_TEST_PASSWORD=alicepass \
   cargo test matrix:: -- --ignored --test-threads=1 --skip measure_
 ```
 **The browser app in Firefox before each release**: `web/check/firefox.sh` against the test homeserver, all parts (see `web/AGENTS.md`).
+
+**The worker in a real browser before each release**: `web/check/scenarios.sh` against both test homeservers (see `web/AGENTS.md`).
 
 **Fuzzing before each release** (`fuzz/`, its own workspace and `Cargo.lock`, outside the gate; see `fuzz/README.md`):
 every target runs 30 minutes on the build machine with `nix-shell fuzz/shell.nix --run 'fuzz/run.sh all 1800 --keep-going'`.

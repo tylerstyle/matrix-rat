@@ -270,10 +270,138 @@ impl Action {
         matches!(self, Action::OpenPalette | Action::OpenSettings)
     }
 
-    /// Whether it opens or saves what a message has: once for each press, however long the key
-    /// is held.
-    pub fn opens_or_saves(self) -> bool {
-        matches!(self, Action::Open | Action::OpenExternal | Action::Save)
+    /// Whether it goes on while its key is held down: every time it comes again it is one step
+    /// farther, through what may be long, or one more line of what is written. Everything else is
+    /// done once for each press, however long that is (`App::perform_by`).
+    ///
+    /// Every action is named, so that a new one has to be placed.
+    pub fn goes_on_while_held(self) -> bool {
+        match self {
+            // Through the messages, the rooms, the spaces and what plays.
+            Action::PageUp
+            | Action::PageDown
+            | Action::SelectOlder
+            | Action::SelectNewer
+            | Action::SidebarUp
+            | Action::SidebarDown
+            | Action::RoomPrev
+            | Action::RoomNext
+            | Action::SpaceNext
+            | Action::SpacePrev
+            | Action::SeekAudio(_)
+            | Action::Newline => true,
+
+            Action::Quit
+            | Action::Suspend
+            | Action::FocusNext
+            | Action::FocusPrev
+            | Action::Focus(_)
+            | Action::FocusDir(_)
+            | Action::FocusRoomFilter
+            | Action::ToggleHelp
+            | Action::CycleTheme
+            | Action::ToggleSidebar
+            | Action::Back
+            | Action::CloseChat
+            | Action::JumpToNewest
+            | Action::SidebarOpen
+            | Action::Reply
+            | Action::Edit
+            | Action::React
+            | Action::Delete
+            | Action::DeleteWithReason
+            | Action::Copy
+            | Action::CopyCode
+            | Action::Open
+            | Action::OpenExternal
+            | Action::JumpToReply
+            | Action::Send
+            | Action::CancelCompose
+            | Action::EditLast
+            | Action::ComposeInEditor
+            | Action::OpenEmoji
+            | Action::AcceptInvite
+            | Action::DeclineInvite
+            | Action::WithdrawKnock
+            | Action::LoginSubmit
+            | Action::LoginBrowser
+            | Action::LoginQr
+            | Action::LoginLogout
+            | Action::LoginRetry
+            | Action::RecoverySubmit
+            | Action::CloseModal
+            | Action::OpenSettings
+            | Action::StartVerification
+            | Action::RoomActive
+            | Action::Search
+            | Action::SearchEverywhere
+            | Action::SpaceInfo
+            | Action::FilterUnread
+            | Action::FilterPeople
+            | Action::Save
+            | Action::Verify(_)
+            | Action::OpenThread
+            | Action::CloseThread
+            | Action::Attach
+            | Action::RecordVoice
+            | Action::PastePicture
+            | Action::OpenPalette
+            | Action::OpenRoom(_)
+            | Action::SelectTheme(_)
+            | Action::Setting(_)
+            | Action::NewRoom
+            | Action::RoomInfo
+            | Action::LeaveRoom
+            | Action::InviteUser
+            | Action::Manage(_)
+            | Action::ContextMenu
+            | Action::JumpToOldest
+            | Action::SidebarTop
+            | Action::SidebarBottom
+            | Action::JumpToUnread
+            | Action::ToggleUnread
+            | Action::MarkAllRead
+            | Action::PinMessage
+            | Action::OpenPinned
+            | Action::OpenThreads
+            | Action::OpenGallery
+            | Action::ForwardMessage
+            | Action::Devices(_)
+            | Action::RetryDecryption
+            | Action::UserInfo
+            | Action::MessageDetails
+            | Action::CreatePoll
+            | Action::OpenStickers
+            | Action::PlayAudio
+            | Action::PlayVoiceNote
+            | Action::PauseAudio
+            | Action::PlaybackSpeed
+            | Action::Transcribe
+            | Action::Translate
+            | Action::TranscribeAgain
+            | Action::TranslateAgain
+            | Action::SaveForLater
+            | Action::RemindMe
+            | Action::OpenSaved
+            | Action::Doctor
+            | Action::ShowCrashNote
+            | Action::ReadNotice
+            | Action::RestartWorker
+            | Action::ArchiveRoom
+            | Action::CatchUp
+            | Action::ApplyUpdate
+            | Action::OpenCall
+            | Action::DeclineCall
+            | Action::LastRoom
+            | Action::JumpToDate
+            | Action::SendNotice
+            | Action::GoToNewRoom
+            | Action::GoToOldRoom
+            | Action::IdentityChanges
+            | Action::AcceptIdentity
+            | Action::WithdrawVerification
+            | Action::Identity(_) => false,
+        }
     }
 
     /// Whether the action is about the open chat: its messages, its composer, or the

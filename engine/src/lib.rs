@@ -105,6 +105,11 @@ mod upload;
 mod verify;
 mod video;
 mod wakers;
+// The worker's scenarios, for a server test and for a real browser (web/check/scenarios.sh turns
+// the feature on).
+#[cfg(any(test, all(feature = "worker-scenarios", target_family = "wasm")))]
+#[doc(hidden)]
+pub mod worker_scenarios;
 
 // The terminal's and the OS's alone: `serve` and its clients, the desktop's portal and
 // window focus, the theme watch and the profile lock, the log file, the program's

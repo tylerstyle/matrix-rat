@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use ratatui::layout::Position;
+use ratatui::layout::{Margin, Position, Rect};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::App;
@@ -27,7 +27,7 @@ use crate::matrix::{
     BackupStatus, DeviceTrust, DevicesCmd, DevicesEvent, EmoteCatalog, EmotePack, Identity,
     ManageCmd, ManageEvent, MatrixCmd, MatrixEvent, MatrixHandle, PastMessages, PreviewJoinRule,
     PreviewMembership, RecoveryStatus, RoomDetails, RoomKnockRequest, RoomMember, RoomPreview,
-    Security, SpaceChild, SpaceDetails, StickerItem,
+    Security, SpaceChild, SpaceDetails, StickerItem, SyncTrouble,
 };
 use crate::menu::Anchor;
 use crate::modal::{Modal, Setting, SettingsMenu};
@@ -884,6 +884,530 @@ fn log_out_does_not_ask_where_it_cannot_be_read() {
     let at = screen.find("Log out").unwrap();
     screen.tap(at);
     assert!(ui::question_words(&screen.app).is_some());
+}
+
+/// Tapped on a line of a long address, with "Log out" itself above the upper edge of a low
+/// window: it asks on the lines of its row.
+#[test]
+fn log_out_asks_in_its_row_also_when_its_label_is_above_the_edge() {
+    let mut asked = 0;
+    for size in [(41, 8), (41, 9), (41, 12), (60, 8)] {
+        for notches in 1..4 {
+            let mut screen = Screen::new(size);
+            screen.app.user_id = Some(format!("@{}:example.org", "alice-".repeat(20)));
+            let menu = SettingsMenu::select_on(Setting::Logout, false, Platform::Browser);
+            screen.app.modal = Some(Modal::Settings(menu));
+            screen.draw();
+            for _ in 0..notches {
+                screen.app.on_event(InputEvent::Scroll {
+                    column: size.0 / 2,
+                    row: 2,
+                    lines: 1,
+                });
+                screen.draw();
+            }
+            if screen.find("Log out").is_some() {
+                continue;
+            }
+            let Some(at) = screen.find("alice-") else {
+                continue;
+            };
+            screen.tap(at);
+            let what = format!("{size:?}, {notches} lines down\n{}", screen.text());
+            if ui::question_words(&screen.app).is_none() {
+                continue;
+            }
+            asked += 1;
+            assert!(screen.find(&screen.asks("logs out")).is_some(), "{what}");
+            let target = screen.app.hits.at(at.0, at.1);
+            assert!(
+                matches!(target, Some(HitId::Setting(..))),
+                "{target:?}, {what}"
+            );
+        }
+    }
+    assert!(asked > 0);
+}
+
+/// The settings at "Log out" in a window of this size, with an address of this many times six
+/// letters, scrolled down by so many lines. The logout would lose something, which takes lines
+/// of its own.
+fn at_log_out(size: (u16, u16), bar: bool, address: usize, down: usize) -> Screen {
+    let mut screen = Screen::new(size);
+    let room = screen.app.active;
+    screen.app.rooms[room].messages[0].state = SendState::Sending;
+    screen.app.on_matrix(MatrixEvent::Security(Security {
+        backup: BackupStatus::Inactive,
+        recovery: RecoveryStatus::Ready,
+        ..Security::default()
+    }));
+    screen.app.user_id = Some(format!("@{}:example.org", "alice-".repeat(address)));
+    let menu = SettingsMenu::select_on(Setting::Logout, false, Platform::Browser);
+    screen.app.modal = Some(Modal::Settings(menu));
+    turn_to(&mut screen, size, bar);
+    for _ in 0..down {
+        screen.app.on_event(InputEvent::Scroll {
+            column: size.0 / 2,
+            row: 2,
+            lines: 1,
+        });
+        screen.draw();
+    }
+    screen
+}
+
+/// All messages are sent, and the keys are backed up.
+fn loses_nothing(screen: &mut Screen) {
+    let room = screen.app.active;
+    screen.app.rooms[room].messages[0].state = SendState::Sent;
+    screen.app.on_matrix(MatrixEvent::Security(Security {
+        backup: BackupStatus::Enabled,
+        recovery: RecoveryStatus::Ready,
+        ..Security::default()
+    }));
+    assert_eq!(screen.app.logout_losses(), None);
+    screen.draw();
+}
+
+/// Another size, with the key bar or without it, which takes rows of its own.
+fn turn_to(screen: &mut Screen, (width, height): (u16, u16), bar: bool) {
+    screen.app.set_key_bar(bar);
+    screen.terminal.backend_mut().resize(width, height);
+    screen.app.on_event(InputEvent::Resize(width, height));
+    screen.draw();
+}
+
+fn shows_a_setting(screen: &Screen) -> bool {
+    let targets = screen.app.hits.entries();
+    targets
+        .iter()
+        .any(|(_, target)| matches!(target, HitId::Setting(..)))
+}
+
+/// Tapped on a line of a long address, with its label above the edge; then the settings above
+/// take more lines, and the whole row is below the window. The question is over, and what
+/// there is of the settings is seen.
+#[test]
+fn log_out_asks_no_more_when_its_row_goes_out_of_sight() {
+    let narrower: fn(&mut Screen, bool) = |screen, bar| turn_to(screen, (41, 8), bar);
+    let trouble: fn(&mut Screen, bool) = |screen, _| {
+        let trouble = SyncTrouble {
+            why: "the server did not answer ".repeat(20),
+            at: "12:34".into(),
+            in_a_row: 3,
+            reload: false,
+        };
+        screen.app.on_matrix(MatrixEvent::SyncTrouble(trouble));
+        screen.draw();
+    };
+    for (then, what) in [(narrower, "a narrower window"), (trouble, "a longer row")] {
+        for bar in [false, true] {
+            let mut screen = at_log_out((60, 8), bar, 40, 1);
+            // (Its row has all lines of the window: there is none for what would be lost.)
+            loses_nothing(&mut screen);
+            assert!(screen.find("Log out").is_none(), "{}", screen.text());
+            let at = screen.find("alice-").unwrap();
+            screen.tap(at);
+            assert!(ui::question_words(&screen.app).is_some());
+            assert!(screen.find(&screen.asks("logs out")).is_some());
+            then(&mut screen, bar);
+            let what = format!("{what}, key bar: {bar}\n{}", screen.text());
+            assert!(shows_a_setting(&screen), "{what}");
+            assert_eq!(ui::question_words(&screen.app), None, "{what}");
+            assert!(screen.find(&screen.asks("logs out")).is_none(), "{what}");
+            // The next Enter only brings the row back.
+            screen.app.clicks_apart();
+            screen.key(KeyCode::Enter);
+            let sent = screen.sent();
+            assert!(!sent.iter().any(|cmd| matches!(cmd, MatrixCmd::Logout)));
+            assert!(screen.find("› Log out").is_some(), "{}", screen.text());
+        }
+    }
+}
+
+/// From a window with room for all settings into a low one, and from a narrow one into one that
+/// is wider and lower, where the address takes fewer lines.
+#[test]
+fn log_out_is_followed_with_its_question_into_a_lower_window() {
+    for (address, before, after) in [
+        (1, (80, 40), (80, 10)),
+        (1, (80, 40), (80, 8)),
+        (1, (80, 60), (80, 10)),
+        (8, (22, 12), (26, 6)),
+        (20, (22, 12), (26, 6)),
+    ] {
+        let mut screen = at_log_out(before, false, address, 0);
+        screen.key(KeyCode::Enter);
+        let what = format!("{before:?}\n{}", screen.text());
+        assert!(ui::question_words(&screen.app).is_some(), "{what}");
+        turn_to(&mut screen, after, false);
+        let what = format!("{before:?}, then {after:?}\n{}", screen.text());
+        assert!(screen.find("› Log out").is_some(), "{what}");
+    }
+}
+
+/// However the settings are scrolled and wherever "Log out" was tapped: the question never
+/// stands over all rows, and while it is open its first words are on the screen.
+#[test]
+fn the_question_of_log_out_leaves_a_row_in_every_window_that_changes() {
+    const FIRST: [(u16, u16); 6] = [(60, 8), (41, 8), (41, 12), (22, 12), (80, 24), (36, 23)];
+    const THEN: [(u16, u16); 7] = [
+        (41, 8),
+        (26, 6),
+        (22, 8),
+        (60, 8),
+        (100, 8),
+        (80, 9),
+        (41, 23),
+    ];
+    let mut asked = 0;
+    for before in FIRST {
+        for after in THEN {
+            for (address, down) in [(1, 0), (8, 1), (20, 0), (20, 2), (40, 1), (40, 4)] {
+                for bar in [false, true] {
+                    let mut screen = at_log_out(before, bar, address, down);
+                    // The lowest line of its row that is on the screen.
+                    let row = (0..before.1).rev().find_map(|y| {
+                        let at = (before.0 / 2, y);
+                        let target = screen.app.hits.at(at.0, at.1);
+                        matches!(target, Some(HitId::Setting(..))).then_some(at)
+                    });
+                    let Some(at) = row else {
+                        continue;
+                    };
+                    screen.tap(at);
+                    asked += usize::from(ui::question_words(&screen.app).is_some());
+                    for size in [after, before] {
+                        turn_to(&mut screen, size, bar);
+                        if screen.app.hits.last_rect_of(HitId::PopupEscape).is_none() {
+                            // Too low for the settings.
+                            continue;
+                        }
+                        let what = format!(
+                            "{before:?}, then {size:?}, address {address}, {down} down, \
+                             key bar: {bar}\n{}",
+                            screen.text()
+                        );
+                        assert!(shows_a_setting(&screen), "{what}");
+                        if let Some(words) = ui::question_words(&screen.app) {
+                            let (first, _) = words.split_once(" logs").unwrap();
+                            assert!(screen.find(first).is_some(), "{what}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(asked >= 200, "{asked}");
+}
+
+/// Asked in a wide window, which then gets narrow and low (a phone is turned, its keyboard
+/// comes up): the settings above take more lines now, and "Log out" is in sight with its
+/// question all the same. Where the question has no room, it is over.
+#[test]
+fn log_out_stays_in_sight_with_its_question_when_the_window_gets_low() {
+    let mut asked = 0;
+    for before in [(88, 12), (100, 14), (80, 24), (60, 20), (41, 40)] {
+        for after in [
+            (41, 8),
+            (41, 9),
+            (41, 12),
+            (36, 8),
+            (36, 23),
+            (22, 8),
+            (80, 9),
+        ] {
+            let mut screen = Screen::new(before);
+            let menu = SettingsMenu::select_on(Setting::Logout, false, Platform::Browser);
+            screen.app.modal = Some(Modal::Settings(menu));
+            screen.draw();
+            screen.key(KeyCode::Enter);
+            let question = screen.asks("logs out");
+            assert!(screen.find(&question).is_some(), "{}", screen.text());
+            screen.resize(after);
+            let what = format!("{before:?}, then {after:?}\n{}", screen.text());
+            let row = screen.find("› Log out");
+            assert!(row.is_some(), "{what}");
+            let Some(words) = ui::question_words(&screen.app) else {
+                continue;
+            };
+            asked += 1;
+            let question = words.split(" · ").next().unwrap();
+            assert!(screen.find(question).is_some(), "{what}");
+            screen.sent();
+            screen.app.clicks_apart();
+            screen.tap(row.unwrap());
+            let sent = screen.sent();
+            assert!(matches!(sent.as_slice(), [MatrixCmd::Logout]), "{what}");
+        }
+    }
+    assert!(asked >= 25, "{asked}");
+}
+
+/// What a logout loses: messages that wait to be sent, the keys without a backup, and the stores
+/// of earlier logins.
+#[derive(Clone, Copy, Debug)]
+struct Loses {
+    unsent: bool,
+    keys: bool,
+    stores: usize,
+}
+
+const LOSES: [Loses; 5] = {
+    let nothing = Loses {
+        unsent: false,
+        keys: false,
+        stores: 0,
+    };
+    [
+        Loses {
+            unsent: true,
+            ..nothing
+        },
+        Loses {
+            keys: true,
+            ..nothing
+        },
+        Loses {
+            stores: 1,
+            ..nothing
+        },
+        Loses {
+            unsent: true,
+            keys: true,
+            stores: 0,
+        },
+        Loses {
+            unsent: true,
+            keys: true,
+            stores: 2,
+        },
+    ]
+};
+
+/// The settings at `setting` in a window of this size, for an account that has all that to lose.
+fn with_losses(size: (u16, u16), bar: bool, setting: Setting, loses: Loses) -> Screen {
+    let mut screen = Screen::new(size);
+    if loses.unsent {
+        let room = screen.app.active;
+        screen.app.rooms[room].messages[0].state = SendState::Sending;
+    }
+    screen.app.on_matrix(MatrixEvent::Security(Security {
+        backup: match loses.keys {
+            true => BackupStatus::Inactive,
+            false => BackupStatus::Enabled,
+        },
+        recovery: RecoveryStatus::Ready,
+        ..Security::default()
+    }));
+    screen
+        .app
+        .on_matrix(MatrixEvent::EarlierStores(loses.stores));
+    let menu = SettingsMenu::select_on(setting, false, Platform::Browser);
+    screen.app.modal = Some(Modal::Settings(menu));
+    turn_to(&mut screen, size, bar);
+    screen.sent();
+    screen
+}
+
+/// Where the open window has its rows. `None` where the screen has no room for one.
+fn inner_window(screen: &Screen) -> Option<Rect> {
+    let last_row = screen.app.hits.last_rect_of(HitId::PopupEscape)?;
+    // (The key bar has such a target, too.)
+    let is_window = |(at, target): &&(Rect, HitId)| {
+        *target == HitId::Overlay && at.bottom() == last_row.bottom()
+    };
+    let (window, _) = screen.app.hits.entries().iter().find(is_window)?;
+    Some(window.inner(Margin::new(2, 1)))
+}
+
+/// The words in the open window, one space between them.
+fn words_in_window(screen: &Screen) -> String {
+    let buffer = screen.terminal.backend().buffer();
+    let window = inner_window(screen).unwrap_or_default();
+    let mut words = String::new();
+    for y in window.top()..window.bottom() {
+        for x in window.left()..window.right() {
+            words.push_str(buffer[(x, y)].symbol());
+        }
+        words.push(' ');
+    }
+    // (Without the marks at the edges beyond which there are more rows.)
+    let words = words.split(|c: char| c.is_whitespace() || "▲▼".contains(c));
+    let words = words.filter(|word| !word.is_empty()).collect::<Vec<_>>();
+    words.join(" ")
+}
+
+/// The question before a logout stands in the window, with what is lost: in full or in short,
+/// which is returned.
+fn reads_all_that_is_lost(screen: &Screen, what: &str) -> bool {
+    let words = words_in_window(screen);
+    assert!(words.contains(&screen.asks("logs out")), "{what}");
+    let in_full = words.contains(&screen.app.logout_losses().unwrap());
+    let short = screen.app.logout_losses_in_short().unwrap();
+    assert_ne!(in_full, words.contains(&short), "{what}");
+    in_full
+}
+
+/// How many rows the settings have for a question before the logout and what is lost, where all
+/// other rows give way, and how many they need: in full, and in short.
+fn rows_for_losses(screen: &Screen) -> (usize, [usize; 2]) {
+    let Some(window) = inner_window(screen) else {
+        return (0, [1, 1]);
+    };
+    let is_its = |y: &u16| match screen.app.hits.at(window.x, *y) {
+        Some(HitId::Setting(index, _)) => Setting::ALL[index] == Setting::Logout,
+        _ => false,
+    };
+    let others = (window.top()..window.bottom()).filter(|y| !is_its(y));
+    let rows = |text: &str| crate::text::wrap_at_spaces(text, usize::from(window.width)).len();
+    // The question itself is in its row, or needs rows, too.
+    let question = screen.asks("logs out");
+    let in_row = screen.find(&question[..9]).is_some_and(|(_, y)| is_its(&y));
+    let question = match in_row {
+        true => 0,
+        false => rows(&format!("{question} · Esc stays")),
+    };
+    let app = &screen.app;
+    let losses = [app.logout_losses(), app.logout_losses_in_short()];
+    let needed = losses.map(|losses| question + rows(&losses.unwrap()));
+    (others.count(), needed)
+}
+
+/// A yes counts only to what can be read, all of it. And no frame says that the next press logs
+/// out where it does not. It asks wherever there is room, in full if there is room for that.
+#[test]
+fn log_out_asks_only_where_all_that_is_lost_can_be_read() {
+    let mut asked = [0; LOSES.len()];
+    for (width, height) in [22, 30, 41, 60, 80, 100]
+        .into_iter()
+        .flat_map(|width| (5..=16).map(move |height| (width, height)))
+    {
+        for (at, loses) in LOSES.into_iter().enumerate() {
+            for bar in [false, true] {
+                let mut screen = with_losses((width, height), bar, Setting::Logout, loses);
+                screen.key(KeyCode::Enter);
+                let what = format!(
+                    "{width}x{height}, key bar: {bar}, {loses:?}\n{}",
+                    screen.text()
+                );
+                let asks = ui::question_words(&screen.app).is_some();
+                let (rows, [in_full, in_short]) = rows_for_losses(&screen);
+                if asks {
+                    asked[at] += 1;
+                    let reads_in_full = reads_all_that_is_lost(&screen, &what);
+                    assert_eq!(reads_in_full, in_full <= rows, "{what}");
+                } else {
+                    let words = words_in_window(&screen);
+                    assert!(!words.contains("logs out"), "{what}");
+                    assert!(in_short > rows, "{what}");
+                }
+                screen.key(KeyCode::Enter);
+                let sent = screen.sent();
+                let logs_out = sent.iter().any(|cmd| matches!(cmd, MatrixCmd::Logout));
+                assert_eq!(logs_out, asks, "{what}");
+            }
+        }
+    }
+    assert!(asked.iter().all(|asked| *asked >= 80), "{asked:?}");
+}
+
+/// A phone with its keyboard open, held sideways and upright: whatever is lost, "Log out" asks
+/// and logs out, with Enter and with taps.
+#[test]
+fn log_out_can_be_answered_over_a_phones_keyboard_whatever_is_lost() {
+    let all = (0..3).flat_map(|stores| {
+        [(false, false), (true, false), (false, true), (true, true)].map(|(unsent, keys)| Loses {
+            unsent,
+            keys,
+            stores,
+        })
+    });
+    for loses in all.filter(|it| it.unsent || it.keys || it.stores > 0) {
+        for size in [(100, 8), (100, 14), (41, 12)] {
+            for tapped in [false, true] {
+                let from = match tapped {
+                    true => Setting::Theme,
+                    false => Setting::Logout,
+                };
+                let mut screen = with_losses(size, true, from, loses);
+                for _ in 0..80 * usize::from(tapped) {
+                    screen.app.on_event(InputEvent::Scroll {
+                        column: size.0 / 2,
+                        row: 1,
+                        lines: 1,
+                    });
+                    screen.draw();
+                }
+                let at = screen.find("Log out");
+                let press = |screen: &mut Screen| match tapped {
+                    true => screen.tap(at.unwrap()),
+                    false => screen.key(KeyCode::Enter),
+                };
+                press(&mut screen);
+                let what = format!("{size:?}, {loses:?}, tapped: {tapped}\n{}", screen.text());
+                assert!(ui::question_words(&screen.app).is_some(), "{what}");
+                reads_all_that_is_lost(&screen, &what);
+                screen.sent();
+                screen.app.clicks_apart();
+                press(&mut screen);
+                let sent = screen.sent();
+                let logs_out = sent.iter().any(|cmd| matches!(cmd, MatrixCmd::Logout));
+                assert!(logs_out, "{what}");
+            }
+        }
+    }
+}
+
+#[test]
+fn what_a_logout_loses_is_said_in_few_words_too() {
+    let words = |unsent, keys, stores| {
+        let loses = Loses {
+            unsent,
+            keys,
+            stores,
+        };
+        let screen = with_losses((80, 24), false, Setting::Logout, loses);
+        screen.app.logout_losses_in_short()
+    };
+    assert_eq!(words(false, false, 0), None);
+    for (loses, says) in [
+        (words(true, false, 0), "Lost: unsent messages"),
+        (words(false, true, 0), "Lost: keys (no backup)"),
+        (words(false, false, 1), "Lost: 1 old store"),
+        (
+            words(true, true, 0),
+            "Lost: unsent messages, keys (no backup)",
+        ),
+        (
+            words(true, true, 2),
+            "Lost: unsent messages, keys (no backup), 2 old stores",
+        ),
+    ] {
+        assert_eq!(loses.as_deref(), Some(says));
+    }
+}
+
+/// In a window of another size what is lost may stand there in short, or in full again: it is
+/// the same, so the answer to it counts at once.
+#[test]
+fn what_a_logout_loses_is_no_news_in_fewer_words() {
+    let (large, low) = ((100, 40), (100, 8));
+    for (before, after) in [(large, low), (low, large)] {
+        for loses in &LOSES[3..] {
+            let mut screen = with_losses(before, true, Setting::Logout, *loses);
+            screen.key(KeyCode::Enter);
+            let in_full = reads_all_that_is_lost(&screen, &screen.text());
+            assert_eq!(in_full, before == large, "{}", screen.text());
+            turn_to(&mut screen, after, true);
+            let in_full = reads_all_that_is_lost(&screen, &screen.text());
+            assert_eq!(in_full, after == large, "{}", screen.text());
+            screen.sent();
+            screen.key(KeyCode::Enter);
+            let sent = screen.sent();
+            assert!(sent.iter().any(|cmd| matches!(cmd, MatrixCmd::Logout)));
+        }
+    }
 }
 
 /// The way out of the "New chat" window with a message written: the words for Esc, on the

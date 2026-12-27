@@ -1694,6 +1694,15 @@ pub(super) mod fake {
         client
     }
 
+    /// What a message holds that is encrypted as messages in rooms are, and for which nobody
+    /// here has the key.
+    pub fn locked() -> Value {
+        json!({
+            "algorithm": "m.megolm.v1.aes-sha2", "session_id": "s",
+            "ciphertext": format!("AwgAEhAA{}", "A".repeat(116)),
+        })
+    }
+
     /// A state event, sent by `ME` unless `sender` says otherwise.
     pub fn state(kind: &str, key: &str, content: Value) -> Value {
         static NEXT: AtomicU64 = AtomicU64::new(1);

@@ -5,7 +5,9 @@ use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 
 use super::hit::HitId;
 use super::modal::{popup_footer, register_popup_escape};
+use crate::action::Action;
 use crate::app::App;
+use crate::input::{KeyCode, KeyEvent, KeyModifiers};
 use crate::keymap::{Context, Keymap, Preset};
 use crate::platform::Platform;
 use crate::theme::{Role, Theme};
@@ -13,23 +15,31 @@ use crate::theme::{Role, Theme};
 const MOUSE_HINT: &str =
     "Mouse: click to focus · right click for a menu · wheel scrolls · drag the room list's edge";
 const KEYBAR_HINT: &str = "Ctrl/Alt: tap = next key, hold = lock, tap = release";
-const MISMATCH_LEGEND: &str =
-    "by a sender's name: sent on their behalf (not this room's bridge); press i for details";
+const MISMATCH_LEGEND: &str = "by a sender's name: sent on their behalf (not this room's bridge)";
 
 /// The keys of every list, whatever window it is in. The arrows, a page up and down go without
 /// saying.
-const LIST_KEYS: [(&str, &str); 4] = [
-    ("Ctrl-N", "Down"),
-    ("Ctrl-P", "Up (in the command palette: Alt-P)"),
-    ("j / k", "Down / up, where letters are free"),
-    ("Home / End", "First / last, unless in a text field"),
-];
+fn list_keys(keymap: &Keymap) -> [(&'static str, &'static str); 4] {
+    // The key that opens the palette closes it.
+    let ctrl_p = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL);
+    let up = match keymap.lookup(Context::Global, ctrl_p) {
+        Some(Action::OpenPalette) => "Up (in the command palette: Alt-P)",
+        _ => "Up",
+    };
+    [
+        ("Ctrl-N", "Down"),
+        ("Ctrl-P", up),
+        ("j / k", "Down / up, where letters are free"),
+        ("Home / End", "First / last, unless in a text field"),
+    ]
+}
 
 /// Appends the keys that nobody can bind to something else: those of the lists, and those of
 /// the picture viewer (`← → / h l`, browser `1×` swipe, and `Esc`).
 fn append_fixed_keys(
     columns: &mut [Vec<Line<'static>>],
     theme: &Theme,
+    keymap: &Keymap,
     platform: Platform,
     col_w: usize,
     spaced: bool,
@@ -42,7 +52,8 @@ fn append_fixed_keys(
     let Some(target) = columns.last_mut() else {
         return;
     };
-    for (title, rows) in [("Lists", &LIST_KEYS[..]), ("Picture viewer", &viewer)] {
+    let lists = list_keys(keymap);
+    for (title, rows) in [("Lists", &lists[..]), ("Picture viewer", &viewer)] {
         if spaced && !target.is_empty() {
             target.push(Line::default());
         }
@@ -75,6 +86,7 @@ fn append_fixed_keys(
 fn append_signs_legend(
     columns: &mut [Vec<Line<'static>>],
     theme: &Theme,
+    keymap: &Keymap,
     col_w: usize,
     spaced: bool,
 ) {
@@ -88,7 +100,11 @@ fn append_signs_legend(
         "Signs",
         theme.style(Role::SidebarSection),
     )));
-    for (idx, (prefix, part)) in super::wrap_choice(" \u{26a0} ", MISMATCH_LEGEND, col_w)
+    let legend = match keymap.label_in(Context::Timeline, Action::MessageDetails) {
+        Some(key) => format!("{MISMATCH_LEGEND}; press {key} for details"),
+        None => MISMATCH_LEGEND.to_owned(),
+    };
+    for (idx, (prefix, part)) in super::wrap_choice(" \u{26a0} ", &legend, col_w)
         .into_iter()
         .enumerate()
     {
@@ -309,12 +325,19 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     let room = area.height.saturating_sub(3) as usize;
     let rows_of = |columns: &[Vec<Line>]| columns.iter().map(Vec::len).max().unwrap_or(0);
     let mut columns = flow(&theme, &sections, columns_wanted, true);
-    append_fixed_keys(&mut columns, &theme, app.platform, col_w, true);
-    append_signs_legend(&mut columns, &theme, col_w, true);
+    append_fixed_keys(&mut columns, &theme, &app.keymap, app.platform, col_w, true);
+    append_signs_legend(&mut columns, &theme, &app.keymap, col_w, true);
     if rows_of(&columns) > room {
         columns = flow(&theme, &sections, columns_wanted, false);
-        append_fixed_keys(&mut columns, &theme, app.platform, col_w, false);
-        append_signs_legend(&mut columns, &theme, col_w, false);
+        append_fixed_keys(
+            &mut columns,
+            &theme,
+            &app.keymap,
+            app.platform,
+            col_w,
+            false,
+        );
+        append_signs_legend(&mut columns, &theme, &app.keymap, col_w, false);
     }
     let rows = rows_of(&columns);
     let keybar_visible = app.key_bar_visible();
@@ -509,10 +532,11 @@ mod tests {
     #[test]
     fn signs_legend_explains_mismatch_mark_and_fits_column_width() {
         let theme = Theme::builtin(crate::theme::DEFAULT_THEME).unwrap();
+        let keymap = Keymap::default();
         let warn_style = theme.style(Role::Error);
         for col_w in [20, 32, 46] {
             let mut cols = vec![vec![Line::from("existing")]];
-            append_signs_legend(&mut cols, &theme, col_w, true);
+            append_signs_legend(&mut cols, &theme, &keymap, col_w, true);
             for line in &cols[0] {
                 assert!(
                     crate::text::width(&line.to_string()) <= col_w,
@@ -541,10 +565,11 @@ mod tests {
     #[test]
     fn the_keys_of_lists_and_of_the_picture_viewer_are_in_the_help_and_fit_its_columns() {
         let theme = Theme::builtin(crate::theme::DEFAULT_THEME).unwrap();
+        let keymap = Keymap::default();
         for platform in [Platform::Terminal, Platform::Browser] {
             for col_w in [20, 32, 46] {
                 let mut cols = vec![vec![Line::from("existing")]];
-                append_fixed_keys(&mut cols, &theme, platform, col_w, true);
+                append_fixed_keys(&mut cols, &theme, &keymap, platform, col_w, true);
                 for line in &cols[0] {
                     assert!(
                         crate::text::width(&line.to_string()) <= col_w,
@@ -557,7 +582,7 @@ mod tests {
                     .map(|l| l.to_string().trim().to_owned())
                     .collect::<Vec<_>>()
                     .join(" ");
-                for (key, _) in LIST_KEYS {
+                for (key, _) in list_keys(&keymap) {
                     assert!(joined.contains(key), "{key} in {joined}");
                 }
                 assert!(joined.contains("Picture viewer"), "{joined}");
@@ -567,5 +592,29 @@ mod tests {
                 assert!(joined.contains("Esc"), "{joined}");
             }
         }
+    }
+
+    #[test]
+    fn the_help_names_other_keys_where_others_are_bound() {
+        let theme = Theme::builtin(crate::theme::DEFAULT_THEME).unwrap();
+        let shown = |keys: &str| {
+            let config = crate::config::Config::parse(keys).unwrap();
+            let keymap = Keymap::from_config(&config).0;
+            let mut cols = vec![Vec::new()];
+            append_fixed_keys(&mut cols, &theme, &keymap, Platform::Terminal, 200, false);
+            append_signs_legend(&mut cols, &theme, &keymap, 200, false);
+            text(&cols).concat().join("\n")
+        };
+        let preset = shown("");
+        assert!(preset.contains("Up (in the command palette: Alt-P)"));
+        assert!(preset.ends_with("; press i for details"), "{preset}");
+        let other = shown("[keys]\npalette = \"f9\"\n[keys.timeline]\nmessage_details = \"alt-d\"");
+        assert!(
+            other.contains("Ctrl-P") && !other.contains("Alt-P"),
+            "{other}"
+        );
+        assert!(other.ends_with("; press Alt-D for details"), "{other}");
+        let none = shown("[keys.timeline]\nmessage_details = \"none\"");
+        assert!(none.ends_with("(not this room's bridge)"), "{none}");
     }
 }
