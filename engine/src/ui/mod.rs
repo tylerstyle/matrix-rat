@@ -1760,6 +1760,10 @@ mod tests {
             .iter()
             .position(|r| r.name == "carol")
             .expect("demo carol room");
+        // The bridge's notice after carol's message, just before the ones added here.
+        app.rooms[carol_idx].messages.swap(0, 1);
+        app.rooms[carol_idx].messages[1].day = "Today".into();
+        app.rooms[carol_idx].messages[1].time = "09:05".into();
         app.show_room(carol_idx);
         // Add a second consecutive bridge notice (grouped) and a user message followed by
         // a `/notice` from the same sender (breaks grouping) and another normal message.

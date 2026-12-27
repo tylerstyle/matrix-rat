@@ -1902,16 +1902,17 @@ pub fn demo_rooms() -> Vec<Room> {
         RoomKind::Person,
         0,
         vec![
-            msg("carol", "Yesterday", "18:03", "See you tomorrow!"),
             Message {
                 kind: MsgKind::Notice,
                 ..msg(
                     "Signal bridge",
-                    "Today",
-                    "09:05",
+                    "Yesterday",
+                    "17:58",
                     "Warning: failed to bridge reaction (recipient key changed)",
                 )
             },
+            // Last, so that the room list of the demo and of the pictures shows a chat's line.
+            msg("carol", "Yesterday", "18:03", "See you tomorrow!"),
         ],
     );
     carol.bridges = vec!["Signal".into()];
