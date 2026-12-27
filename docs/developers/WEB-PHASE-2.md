@@ -92,6 +92,9 @@ profile.
   takes it, and then waits until the first page's worker has ended, whose last act saves the tokens.
   Reload on the page it was taken from takes the session back without the question: the loader leaves
   the time of the tap in `sessionStorage`, which counts once, for 10 seconds. The demo takes no lock.
+  A page that the browser froze, that lost the session or that crashed arms a write fence
+  (`set_browser_write_fenced`): it saves no session and no tokens any more, unless it gets the lock
+  back. Whatever writes for the session has to ask the fence first.
   `web/src/lock.rs` has the whole protocol, and what happens without Web Locks.
 - *Login by the browser (OAuth)* goes by redirect. The SDK keeps a login under way only in memory, and
   the redirect loads the page anew; so the verifier, the state and the device id wait in
@@ -256,5 +259,5 @@ checks it. The site serves that archive, pinned by hash.
   can hold up the screen.
 - **Safari's 7 days.** Safari deletes what a site stored after 7 days without a visit, which is a logout.
   Apps on the home screen are exempt, and the app asks for storage that is kept.
-- **Without `indexedDB.databases()`** (Firefox before 126) no store is deleted at the start, and a start
-  cannot see that a session's stores are gone. What stays cannot be read without its passphrase.
+- **Without `indexedDB.databases()`** (Firefox before 126) stores that no session needs any more are not
+  deleted at the start. What stays cannot be read without its passphrase.

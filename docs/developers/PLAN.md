@@ -288,8 +288,8 @@ There are no dates.
   browser a panic cannot be caught, and the page stops.
 - **A one-to-one encryption session that broke** is not repaired by the SDK in two cases (#3427,
   #7488), and messages then stay on "sender not confirmed". `matrix::unwedge` repairs it. Two narrower
-  gaps stay: a broken session younger than an hour waits until it is older, and a failed first message
-  over an existing session is not noticed.
+  gaps stay: a broken session younger than an hour waits until it is older, and a PreKey message that
+  cannot be decrypted while a session exists is not noticed.
 - **A message twice in a timeline:** the last known way to it was fixed in the SDK with 0.21.0 (#7570).
   What the app shows and collects still keeps each event once, at its first place, as a safety net.
 - **Unmaintained crates** in the tree, with no known flaw, are listed with their reasons in

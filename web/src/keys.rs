@@ -94,8 +94,7 @@ pub fn key_event(down: &KeyDown) -> Option<KeyEvent> {
 }
 
 /// Whether `event` is a browser paste chord (`Ctrl-V`, `Ctrl-Shift-V`, or `Shift-Insert`),
-/// which must never be prevented so the browser fires the `paste` event
-/// (docs/developers/WEB-PHASE-2.md §2). `Cmd-V` is already skipped by [`key_event`] via `meta`.
+/// which must never be prevented so the browser fires the `paste` event. `Cmd-V` is already skipped by [`key_event`] via `meta`.
 pub fn is_paste(event: KeyEvent) -> bool {
     let ctrl_v = event.modifiers.contains(KeyModifiers::CONTROL)
         && !event.modifiers.contains(KeyModifiers::ALT)
