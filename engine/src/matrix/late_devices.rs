@@ -340,7 +340,8 @@ mod tests {
                         raised.get().unwrap().store(true, Ordering::SeqCst);
                     }
                     if request.body.contains("@them:localhost") {
-                        fake::Reply::Json(told.clone())
+                        // (After the refusal of the other part.)
+                        fake::Reply::Late(told.clone())
                     } else if rest == Rest::Refused {
                         fake::Reply::Status(400, "{}".to_owned())
                     } else {
