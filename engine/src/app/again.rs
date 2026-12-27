@@ -2118,10 +2118,18 @@ fn an_enter_that_is_held_down_does_nothing_on_the_page_it_led_to() {
                 .window_open()
                 .is_some_and(|now| Some(now) != before);
             assert!(other_page, "{case}: no page\n{}", led_to.0);
-            hold_enter(&mut screen, &clock, kind);
-            let sent = screen.sent();
-            assert!(sent.is_empty(), "{case}: {sent:?}");
-            assert_eq!(screen.shown(), led_to, "{case}");
+            // Looked at after each: a question that every other one puts away is back at the end.
+            clock.pass(Duration::from_millis(500));
+            let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+            for press in 1..=20 {
+                let held = KeyEvent { kind, ..enter };
+                screen.app.on_event(InputEvent::Key(held));
+                screen.draw();
+                let sent = screen.sent();
+                assert!(sent.is_empty(), "{case}, {press}: {sent:?}");
+                assert_eq!(screen.shown(), led_to, "{case}, {press}");
+                clock.pass(Duration::from_millis(40));
+            }
             clock.pass(GUARD);
             screen.key(KeyCode::Enter);
             let goes_on = screen.shown() != led_to || !screen.sent().is_empty();
