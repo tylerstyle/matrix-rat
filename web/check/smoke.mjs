@@ -28160,9 +28160,10 @@ if (sessionUrl && part("first-room")) {
         return { label: !!label, focused };
       },
     };
-    // A room that is open for so long stays (`FIRST_ROOM_MOST` in the app). Where the answer
-    // took longer, on a busy machine, the room says nothing about the way: once more, then.
-    const STAYS = 15000;
+    // A room that is open for 15 s stays (`FIRST_ROOM_MOST` in the app, whose clock may have
+    // begun some ticks before ours). Where the answer took longer, on a busy machine, the room
+    // says nothing about the way: once more, then.
+    const STAYS = 14000;
     const goes = async (way, putAway, triesLeft) => {
       const again = await its.inPage("first-room", async (page) => {
         await page.cmd("Emulation.setCPUThrottlingRate", { rate: 9 });
@@ -28180,12 +28181,12 @@ if (sessionUrl && part("first-room")) {
         const at = ids.indexOf(await opened());
         await page.cmd("Emulation.setCPUThrottlingRate", { rate: 1 });
         const seen = JSON.stringify({ asked, ...did, gone, early, waited, room: at, of: ids.length });
-        if (at >= 0 && at < ids.length - 1 && waited >= STAYS && triesLeft > 0) {
+        const done = asked && Object.values(did).every(Boolean) && gone;
+        if (done && at >= 0 && at < ids.length - 1 && waited >= STAYS && triesLeft > 0) {
           info(`first-room: ${way}: the answer took too long, once more  (${seen})`);
           return true;
         }
-        ok(`first-room: ${way}: the topmost room opens`,
-          asked && Object.values(did).every(Boolean) && gone && at === ids.length - 1, seen);
+        ok(`first-room: ${way}: the topmost room opens`, done && at === ids.length - 1, seen);
         return false;
       });
       if (again) await goes(way, putAway, triesLeft - 1);
