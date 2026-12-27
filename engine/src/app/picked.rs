@@ -92,7 +92,7 @@ impl App {
             }
             Some(Modal::RoomInfo(info))
                 if info.busy.is_none()
-                    && matches!(info.setting_view, Some(SettingSubview::Picture { .. })) =>
+                    && matches!(info.on_top.page(), Some(SettingSubview::Picture { .. })) =>
             {
                 Place::RoomAvatar(info.room_id.clone(), self.modal_gen)
             }
@@ -352,7 +352,7 @@ impl App {
             error,
             notice,
             picked,
-        }) = &mut info.setting_view
+        }) = info.on_top.page_mut()
         else {
             return;
         };
@@ -408,7 +408,7 @@ mod tests {
         InputEvent, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     };
     use crate::lineedit::LineEdit;
-    use crate::manage::InfoPopup;
+    use crate::manage::{InfoPopup, OnTop};
     use crate::matrix::{ManageCmd, MatrixCmd, MatrixHandle, RoomDetails};
     use crate::model::{Room, RoomKind};
     use crate::platform::Platform;
@@ -1105,7 +1105,7 @@ mod tests {
             let mut details = RoomDetails::default();
             details.settings_power.can_avatar = true;
             info.details = Some(details);
-            info.setting_view = Some(SettingSubview::Picture {
+            info.on_top = OnTop::Page(SettingSubview::Picture {
                 path: LineEdit::new(),
                 focus: 0,
                 error: None,
@@ -1121,7 +1121,7 @@ mod tests {
     }
 
     fn picked(app: &mut App) -> (String, bool, Option<String>) {
-        match &picture_view(app).setting_view {
+        match picture_view(app).on_top.page() {
             Some(SettingSubview::Picture {
                 path,
                 picked,

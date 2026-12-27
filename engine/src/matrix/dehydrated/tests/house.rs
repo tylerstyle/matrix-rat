@@ -75,6 +75,23 @@ pub struct Trouble {
     pub old_keys: usize,
     /// It takes no signatures.
     pub no_signatures: bool,
+    /// To a device's own keys it says no with this status.
+    pub refuses_device_keys: Option<u16>,
+    /// It says that it takes them, and does not have them.
+    pub drops_device_keys: bool,
+    /// Whatever it does with them, it answers that it is in trouble.
+    pub unsure_of_device_keys: bool,
+    /// Whatever it does with them, it answers nothing at all.
+    pub silent_device_keys: bool,
+    /// It gives them out only once a device has asked for its own so many times.
+    pub slow_device_keys: usize,
+    /// Once they came, it does not say any more which keys the account has.
+    pub no_keys_after: bool,
+    /// Asked for the account's keys, it answers nothing at all.
+    pub silent_keys: bool,
+    /// Asked for them, it answers that it could not reach the account's server, and names no
+    /// keys.
+    pub unreached_keys: bool,
     /// It does not say which keys the account has.
     pub no_keys: bool,
     /// It takes no identity.
@@ -95,6 +112,13 @@ pub struct State {
     /// How often signatures came in, and how often it was asked for keys.
     signatures: usize,
     queries: usize,
+    /// How often a device asked for its own keys, which the SDK never does, and got what there
+    /// was to say.
+    pub own_looks: usize,
+    /// The devices' own keys, each time that they were sent.
+    pub sent_keys: Vec<Value>,
+    /// How often one-time keys were sent.
+    pub one_time_keys: usize,
     /// How many syncs of a whole app it answered.
     syncs: usize,
     /// `master_key`, `self_signing_key` and `user_signing_key`.
@@ -220,13 +244,33 @@ impl State {
             }));
         }
         if path.ends_with("/keys/upload") {
+            let one_time = body["one_time_keys"].as_object();
+            self.one_time_keys += usize::from(one_time.is_some_and(|keys| !keys.is_empty()));
             if let Some(id) = body["device_keys"]["device_id"].as_str() {
-                let there = if self.trouble.late_keys > 0 {
+                self.sent_keys.push(body["device_keys"].clone());
+                if let Some(status) = self.trouble.refuses_device_keys {
+                    let why = match status {
+                        401 => "M_UNKNOWN_TOKEN",
+                        429 => "M_LIMIT_EXCEEDED",
+                        _ => "M_FORBIDDEN",
+                    };
+                    let why = json!({ "errcode": why, "error": "-" });
+                    return Some(Reply::Status(status, why.to_string()));
+                }
+                let there = if self.trouble.late_keys > 0 || self.trouble.slow_device_keys > 0 {
                     &mut self.coming
                 } else {
                     &mut self.devices
                 };
-                there.insert(id.to_owned(), body["device_keys"].clone());
+                if !self.trouble.drops_device_keys {
+                    there.insert(id.to_owned(), body["device_keys"].clone());
+                }
+                if self.trouble.unsure_of_device_keys {
+                    return Some(Reply::Status(502, String::new()));
+                }
+                if self.trouble.silent_device_keys {
+                    return Some(Reply::Never);
+                }
             }
             return json(json!({ "one_time_key_counts": { "signed_curve25519": 50 } }));
         }
@@ -276,8 +320,24 @@ impl State {
         }
         if path.ends_with("/keys/query") {
             self.queries += 1;
-            if self.trouble.no_keys {
+            let one = body["device_keys"][fake::ME].as_array();
+            if one.is_some_and(|ids| !ids.is_empty()) {
+                self.own_looks += 1;
+                if self.trouble.slow_device_keys > 0 && !self.coming.is_empty() {
+                    self.trouble.slow_device_keys -= 1;
+                    if self.trouble.slow_device_keys == 0 {
+                        self.devices.append(&mut self.coming);
+                    }
+                }
+            }
+            if self.trouble.silent_keys {
+                return Some(Reply::Never);
+            }
+            if self.trouble.no_keys || self.trouble.no_keys_after && !self.sent_keys.is_empty() {
                 return Some(refused());
+            }
+            if self.trouble.unreached_keys {
+                return json(json!({ "device_keys": {}, "failures": { "localhost": {} } }));
             }
             if let Some(before) = &self.before
                 && self.trouble.old_keys > 0
@@ -632,6 +692,7 @@ impl House {
 pub struct Phone {
     pub client: Client,
     pub catcher: Catcher,
+    pub crypto: CryptoHandle,
     pub store: Arc<DynCryptoStore>,
     pub events: MatrixEventRx,
     pub imported: UnboundedReceiver<()>,
@@ -649,14 +710,10 @@ impl Phone {
         use matrix_sdk::authentication::SessionTokens;
         use matrix_sdk::authentication::matrix::MatrixSession;
         let (store, crypto) = CryptoHandle::share(MemoryStore::new());
-        let client = Client::builder()
-            .homeserver_url(house.url())
-            .store_config(
-                StoreConfig::new(CrossProcessLockConfig::SingleProcess).crypto_store(store.clone()),
-            )
-            .build()
-            .await
-            .unwrap();
+        let stores = StoreConfig::new(CrossProcessLockConfig::SingleProcess);
+        let stores = stores.crypto_store(store.clone());
+        let builder = Client::builder().homeserver_url(house.url());
+        let (client, crypto) = crypto.build(builder, stores).await.unwrap();
         let session = matrix_sdk::AuthSession::Matrix(MatrixSession {
             meta: matrix_sdk::SessionMeta {
                 user_id: fake::ME.try_into().unwrap(),
@@ -675,13 +732,20 @@ impl Phone {
         client.sync_once(SyncSettings::default()).await.unwrap();
         let (events, seen) = matrix_event_channel();
         let (imported, came) = tokio::sync::mpsc::unbounded_channel();
-        let mut catcher = Catcher::new(client.clone(), crypto, events, Arc::default(), imported);
+        let mut catcher = Catcher::new(
+            client.clone(),
+            crypto.clone(),
+            events,
+            Arc::default(),
+            imported,
+        );
         catcher.limits.request = Duration::from_secs(5);
         catcher.times.start = Duration::ZERO;
         catcher.times.spread = Duration::ZERO;
         Self {
             client,
             catcher,
+            crypto,
             store,
             events: seen,
             imported: came,

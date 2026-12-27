@@ -4,11 +4,12 @@ use std::fmt;
 
 use crate::lineedit::LineEdit;
 use crate::lists::Move;
-use crate::manage::{BanPrompt, Confirm, RoleChooser, enter_or_tap};
+use crate::manage::{Confirm, OnTop, enter_or_tap};
 use crate::matrix::{
     Membership, OwnProfile, OwnProfileAction, RoomMember, UserProfile, UserSharedRoom,
     UserVerifyStatus, fallback_localpart,
 };
+use crate::person::{self, Own, Person, PersonStep};
 use crate::scroll::Drawn;
 use crate::text::is_blank;
 
@@ -92,7 +93,8 @@ pub enum UserPending {
     Identity(u64),
     /// A step on them in the room, by the number of the request.
     Step(u64),
-    Ignore(bool),
+    /// They are to be ignored, or no longer, by the number of the request.
+    Ignore(u64),
 }
 
 /// Modal showing another user's (or own) profile, shared rooms, and contextual actions.
@@ -120,8 +122,8 @@ pub struct UserInfoPopup {
     pub line: Option<usize>,
     /// How it was drawn last: a row that asks stays where it was.
     pub drawn: Option<Drawn>,
-    pub ban_prompt: Option<BanPrompt>,
-    pub role_chooser: Option<RoleChooser>,
+    /// What is typed or chosen about them on top of the rows.
+    pub on_top: OnTop,
     pub busy: Option<&'static str>,
     pub pending: Option<UserPending>,
 }
@@ -171,14 +173,16 @@ impl UserInfoPopup {
             reveal: true,
             line: None,
             drawn: None,
-            ban_prompt: None,
-            role_chooser: None,
+            on_top: OnTop::Nothing,
             busy: None,
             pending: None,
         }
     }
 
+    /// Locks the window until the answer `pending` is there. What was chosen or typed about
+    /// them closes, whatever it is that begins.
     pub fn wait_for(&mut self, pending: UserPending, label: &'static str) {
+        self.clear_subprompts();
         self.busy = Some(label);
         self.pending = Some(pending);
     }
@@ -230,6 +234,34 @@ impl UserInfoPopup {
             return name.to_owned();
         }
         fallback_localpart(&self.user_id)
+    }
+
+    /// Whom `step` would be about: them, unless it is one for whoever is in the room, and they
+    /// are not. `own`: the window is about us.
+    pub fn person(&self, step: PersonStep, own: bool) -> Option<Person> {
+        let member = self
+            .effective_member()
+            .map(|member| Person::from_member(member, !self.permissions_pending()));
+        match step {
+            PersonStep::Ignore | PersonStep::Unignore => {
+                Some(Person::outside(&self.user_id, self.display_name(), own))
+            }
+            PersonStep::Remove | PersonStep::Ban | PersonStep::Unban | PersonStep::Role => {
+                let name = self.display_name();
+                member.map(|person| Person { name, ..person })
+            }
+            // (These are for a request to join, which only Room info shows.)
+            PersonStep::Accept | PersonStep::Decline | PersonStep::BanKnock => None,
+        }
+    }
+
+    /// What we are in the room ourselves.
+    pub fn own_rank(&self) -> Own {
+        Own {
+            creator: self.own_is_creator,
+            level: self.own_power_level,
+            admins: self.admin_count,
+        }
     }
 
     pub fn avatar_url(&self) -> Option<&str> {
@@ -382,20 +414,19 @@ impl UserInfoPopup {
 
     /// What is chosen or typed at the highlighted row closes.
     pub fn clear_subprompts(&mut self) {
-        self.ban_prompt = None;
-        self.role_chooser = None;
+        self.on_top.close_about_them();
     }
 
-    /// What is open to ban them or to change their role closes where that is not among `rows`
-    /// any more.
-    pub fn close_what_is_not_offered(&mut self, rows: &[UserInfoRow]) {
-        let offered = |action| rows.contains(&UserInfoRow::Action(action));
-        if !offered(UserAction::Ban) {
-            self.ban_prompt = None;
+    /// They are looked up: what is typed or chosen about them closes where that is for nothing
+    /// now, and the window says so.
+    pub fn follow_them(&mut self) {
+        let mut on_top = std::mem::take(&mut self.on_top);
+        let own = self.profile.as_ref().is_some_and(|profile| profile.own);
+        let who = |step, _: &str| self.person(step, own);
+        if let Some(why) = person::follow(&mut on_top, self.own_rank(), who) {
+            self.error = Some(why);
         }
-        if !offered(UserAction::Role) {
-            self.role_chooser = None;
-        }
+        self.on_top = on_top;
     }
 
     pub fn step(&mut self, delta: isize, ctx: &UserInfoCtx) {
@@ -432,34 +463,6 @@ impl UserInfoPopup {
             self.scroll = 0;
             self.reveal = false;
         }
-    }
-
-    pub fn open_ban_prompt(&mut self) {
-        let name = self.display_name();
-        self.clear_subprompts();
-        self.notice = None;
-        self.error = None;
-        self.ban_prompt = Some(BanPrompt::new(self.user_id.clone(), name));
-    }
-
-    pub fn open_role_chooser(&mut self) {
-        let Some(member) = self.effective_member().cloned() else {
-            return;
-        };
-        let chooser = RoleChooser::new(
-            &member,
-            self.own_is_creator,
-            self.own_power_level,
-            self.admin_count,
-        );
-        self.clear_subprompts();
-        self.notice = None;
-        if chooser.options.is_empty() {
-            self.error = Some("Your role does not allow changing this member's role.".to_owned());
-            return;
-        }
-        self.error = None;
-        self.role_chooser = Some(chooser);
     }
 
     /// What `question` says, where it is one of this window's. `touch`: see [`enter_or_tap`].
@@ -610,6 +613,7 @@ impl OwnProfilePopup {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::manage::BanPrompt;
     use crate::matrix::MemberRole;
 
     fn sample_member(own: bool) -> RoomMember {
@@ -669,8 +673,8 @@ mod tests {
         );
         popup.error = Some("secret failure detail".into());
         popup.notice = Some("secret notice".into());
-        popup.ban_prompt = Some(BanPrompt::new("@secret_target:hs".into(), "Secret".into()));
-        if let Some(bp) = &mut popup.ban_prompt {
+        popup.on_top = OnTop::Reason(BanPrompt::new("@secret_target:hs".into(), "Secret".into()));
+        if let Some(bp) = popup.on_top.reason_mut() {
             bp.reason.set("top secret reason");
         }
         let dbg = format!("{popup:?}");

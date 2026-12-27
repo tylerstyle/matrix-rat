@@ -666,6 +666,7 @@ samples! {
     };
     IgnoredUsers => |_| vec![MatrixEvent::IgnoredUsers(vec![text("@mallory:example.org")])];
     IgnoreResult => |_| vec![MatrixEvent::IgnoreResult {
+        request: 1,
         user_id: text("@mallory:example.org"),
         ignored: true,
         result: Ok(()),

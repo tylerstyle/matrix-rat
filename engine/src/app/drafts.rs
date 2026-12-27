@@ -2461,11 +2461,14 @@ impl App {
         self.offline_drafts.mark_file_locked();
     }
 
-    /// The account that just logged in has no `pending-drafts.json`.
+    /// `user_id`, who has logged in, has no `pending-drafts.json`. (If another account has
+    /// logged in since, its file is still to be read.)
     #[cfg(not(target_family = "wasm"))]
-    pub fn no_pending_drafts_file(&mut self) {
-        self.offline_drafts.clear_file_locked();
-        self.offline_drafts.no_file_due();
+    pub fn no_pending_drafts_file(&mut self, user_id: &str) {
+        if self.offline_drafts.file_due.as_deref() == Some(user_id) {
+            self.offline_drafts.clear_file_locked();
+            self.offline_drafts.no_file_due();
+        }
     }
 
     /// What `pending-drafts.json` is to hold from now on, once for each change: the drafts of

@@ -7,7 +7,7 @@ use crate::devices::SessionStage;
 use crate::keymap::EditorStage;
 use crate::lists::{Keys, Move, Place};
 use crate::manage::{
-    InfoPopup, NewPopup, PermAction, RoomSetting, SettingSubview, Stage as NewStage,
+    InfoPopup, NewPopup, OnTop, PermAction, RoomSetting, SettingSubview, Stage as NewStage,
     address_entries,
 };
 use crate::matrix::{RoomGuestAccess, RoomHistory, RoomJoinRule};
@@ -114,11 +114,11 @@ impl App {
             Modal::Collect(CollectPopup::Archive(popup)) => {
                 matches!(popup.stage, ArchiveStage::Asking).then_some(Keys::FREE.and_tab())
             }
-            Modal::UserInfo(popup) if popup.role_chooser.is_some() => {
+            Modal::UserInfo(popup) if popup.on_top.roles().is_some() => {
                 popup.busy.is_none().then_some(Keys::FREE)
             }
             Modal::UserInfo(popup) => {
-                let free = popup.busy.is_none() && popup.ban_prompt.is_none();
+                let free = popup.busy.is_none() && popup.on_top.reason().is_none();
                 free.then_some(Keys::FREE.and_tab())
             }
             Modal::RoomInfo(info) => room_info_keys(info),
@@ -236,8 +236,10 @@ impl App {
         let Some(Modal::UserInfo(popup)) = &mut self.modal else {
             return;
         };
-        if let Some(chooser) = &mut popup.role_chooser {
-            chooser.step(to.rows(chooser.options.len()));
+        if let Some(chooser) = popup.on_top.roles_mut() {
+            if popup.busy.is_none() {
+                chooser.step(to.rows(chooser.options.len()));
+            }
             return;
         }
         let user_id = popup.user_id.clone();
@@ -320,14 +322,11 @@ impl App {
 
 /// Whether a room's info shows the room itself: no page, question or field of its own is open.
 pub(super) fn on_first_page(info: &InfoPopup) -> bool {
-    info.setting_view.is_none()
-        && info.ban_prompt.is_none()
-        && info.role_chooser.is_none()
-        && info.editing.is_none()
+    !info.on_top.is_open()
 }
 
 fn room_info_keys(info: &InfoPopup) -> Option<Keys> {
-    if let Some(view) = &info.setting_view {
+    if let Some(view) = info.on_top.page() {
         let editable = |setting| info.setting_editable(setting);
         return match view {
             _ if info.busy.is_some() => None,
@@ -350,21 +349,19 @@ fn room_info_keys(info: &InfoPopup) -> Option<Keys> {
             | SettingSubview::Picture { .. } => None,
         };
     }
-    if info.ban_prompt.is_some() {
-        None
-    } else if info.role_chooser.is_some() {
-        Some(Keys::FREE)
-    } else {
+    match info.on_top {
         // Typing anywhere filters the members.
-        info.editing.is_none().then_some(Keys::TAKEN.and_tab())
+        OnTop::Nothing => Some(Keys::TAKEN.and_tab()),
+        OnTop::Roles(_) => info.busy.is_none().then_some(Keys::FREE),
+        OnTop::Field(..) | OnTop::Reason(_) | OnTop::Page(_) => None,
     }
 }
 
 fn move_in_room_info(info: &mut InfoPopup, to: Move) {
-    if let Some(chooser) = &mut info.role_chooser
-        && info.setting_view.is_none()
-    {
-        chooser.step(to.rows(chooser.options.len()));
+    if let Some(chooser) = info.on_top.roles_mut() {
+        if info.busy.is_none() {
+            chooser.step(to.rows(chooser.options.len()));
+        }
         return;
     }
     let addresses = info
@@ -372,7 +369,7 @@ fn move_in_room_info(info: &mut InfoPopup, to: Move) {
         .as_ref()
         .map_or(0, |d| address_entries(d).len());
     let round = |selected: &mut usize, len| *selected = to.round_from(*selected, len, len);
-    match &mut info.setting_view {
+    match info.on_top.page_mut() {
         None => info.go(to),
         Some(SettingSubview::JoinRule { selected }) => {
             round(selected, RoomJoinRule::EDITABLE.len());

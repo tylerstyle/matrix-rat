@@ -122,6 +122,9 @@ struct Shelf<'a> {
     asides: RefCell<&'a mut Vec<Aside>>,
     note: RefCell<&'a mut Note>,
     store: RefCell<&'a mut HashMap<Scope, String>>,
+    /// Which stores this start could not read, and which it did.
+    unreadable: RefCell<Vec<String>>,
+    found: RefCell<Vec<String>>,
 }
 
 impl Shelf<'_> {
@@ -147,10 +150,12 @@ impl Stores for Shelf<'_> {
         if self.fails(12) {
             return Look::TookTooLong;
         }
+        let aside = &self.asides.borrow()[*at];
         if self.fails(12) {
+            self.unreadable.borrow_mut().push(aside.name.clone());
             return Look::Unreadable;
         }
-        let aside = &self.asides.borrow()[*at];
+        self.found.borrow_mut().push(aside.name.clone());
         Look::Found(Box::new(Found {
             texts: aside.waited.clone(),
             drafts: aside.drafts().collect(),
@@ -263,6 +268,9 @@ struct World {
     /// has a text with them as well, or they are in the store below a draft that the app was
     /// not told before the worker went, so that it cannot know they are.
     may_double: HashSet<String>,
+    /// The last kind of them by itself ([`Self::below_the_unknown`]): of these alone the copy at
+    /// the top of the composer may go ([`Self::older_ones_go`]).
+    below_unknown: HashSet<String>,
     /// Words that may be back though they were sent or deleted: a text of the drafts file,
     /// which the app reads only later, has them; or only a part of a stored draft was deleted,
     /// and nobody but the file knows.
@@ -350,6 +358,7 @@ impl World {
             in_view: HashSet::new(),
             changed: HashSet::new(),
             may_double: HashSet::new(),
+            below_unknown: HashSet::new(),
             may_return: HashSet::new(),
             twice: HashSet::new(),
             out: HashMap::new(),
@@ -514,9 +523,12 @@ impl World {
             asides: RefCell::new(&mut self.asides),
             note: RefCell::new(&mut self.note),
             store: RefCell::new(&mut self.store),
+            unreadable: RefCell::default(),
+            found: RefCell::default(),
         };
         let taken = bring_back(&shelf).now_or_never();
         let came_back = taken.expect("nothing here waits").came_back;
+        let (unreadable, found) = (shelf.unreadable.take(), shelf.found.take());
         self.waiting = Some(dice);
         // (None: it cannot say where.)
         let places = came_back.clone().unwrap_or_else(|| Self::scopes().into());
@@ -525,7 +537,7 @@ impl World {
             let event = MatrixEvent::DraftsCameBack(came_back.clone());
             self.events.push_back(event);
         }
-        self.come_again();
+        self.come_again(&unreadable, &found);
         let left: Vec<_> = self.left_aside().map(|aside| &aside.name).collect();
         let said = format!(
             "  drafts came back: {came_back:?}, taken {:?}, left {left:?}, the store {:?}",
@@ -590,8 +602,9 @@ impl World {
     }
 
     /// What a start could not finish the next one does again: until then the user has some of
-    /// it here already, to change it, to send it or to delete it.
-    fn come_again(&mut self) {
+    /// it here already, to change it, to send it or to delete it. `unreadable` and `found`: the
+    /// stores this start could not read, and those it did.
+    fn come_again(&mut self, unreadable: &[String], found: &[String]) {
         let mut again: Vec<String> = Vec::new();
         let left = |aside: &&Aside| !aside.marked && !self.note.taken.contains(&aside.name);
         for aside in self.asides.iter().filter(left) {
@@ -604,9 +617,14 @@ impl World {
                 let here = words_of(&text).filter(|word| here.contains(word));
                 again.extend(here.map(str::to_owned));
             }
-            // Only this one knew that those were done with, and it cannot be read.
-            let others = self.asides.iter();
-            for other in others.filter(|other| aside.note.taken.contains(&other.name)) {
+            // Only this one knew that those were done with, and it could not be read, while they
+            // were.
+            if !unreadable.contains(&aside.name) {
+                continue;
+            }
+            let known = |it: &&Aside| aside.note.taken.contains(&it.name);
+            let others = self.asides.iter().filter(known);
+            for other in others.filter(|other| found.contains(&other.name)) {
                 let texts = other.texts();
                 let words = texts.iter().flat_map(|(_, text)| words_of(text));
                 again.extend(words.map(str::to_owned));
@@ -877,8 +895,9 @@ impl World {
                 self.app.clear_pending_drafts_file_locked();
                 self.app.restore_and_flush_pending_drafts(&user, drafts);
                 self.drain();
+                self.file_is_beside_what_came_back();
             }
-            Some(_) => self.app.no_pending_drafts_file(),
+            Some((user, _)) => self.app.no_pending_drafts_file(&user),
             None => {}
         }
     }
@@ -920,6 +939,7 @@ impl World {
                 let ours = words_of(held.unwrap_or_default()).filter(|word| !above.contains(word));
                 let ours: Vec<String> = ours.map(str::to_owned).collect();
                 self.may_return.extend(ours.iter().cloned());
+                self.below_unknown.extend(ours.iter().cloned());
                 self.may_double.extend(ours);
             }
         }
@@ -976,7 +996,6 @@ impl World {
                 self.may_return.extend(twice.iter().cloned());
                 self.may_double.extend(twice);
             }
-            self.beside_what_came_back(&scope, &draft.text);
             let aside = self.app.drafts.aside.contains_key(&scope);
             let stashed = !self.app.attach.stashed(&scope).is_empty();
             let editing = self.editing() && self.app.attach_scope().as_ref() == Some(&scope);
@@ -1003,11 +1022,19 @@ impl World {
         }
     }
 
-    /// What the app has for `scope` is changed, by the user or by the drafts file (`other`),
-    /// while the store's draft, where something came back, is not told yet; or while the app
-    /// has not even heard that something did. An earlier version of it may be a part of that,
-    /// and the app cannot know: both stay.
-    fn beside_what_came_back(&mut self, scope: &Scope, other: &str) {
+    /// The text of the drafts file was put to what the app has.
+    fn file_is_beside_what_came_back(&mut self) {
+        for scope in Self::scopes() {
+            self.beside_what_came_back(&scope, &[]);
+        }
+    }
+
+    /// What the app has for `scope` was changed, by the user or by the drafts file, while the
+    /// store's draft, where something came back, is not told yet; or while the app has not even
+    /// heard that something did. An earlier version of it may be a part of that, and the app
+    /// cannot know: where the two are not the same any more, both stay, and what the user has
+    /// sent or deleted of it (`gone`) comes back.
+    fn beside_what_came_back(&mut self, scope: &Scope, gone: &[String]) {
         let app = &self.app;
         let unheard = self.events.iter().any(|event| {
             matches!(event, MatrixEvent::DraftsCameBack(places)
@@ -1020,11 +1047,20 @@ impl World {
         let Some(stored) = self.store.get(scope) else {
             return;
         };
-        let stored: HashSet<&str> = words_of(stored).collect();
-        let here = self.texts_of(scope);
-        let here = here.iter().flat_map(|text| words_of(text));
-        let twice = here.chain(words_of(other));
-        let twice = twice.filter(|word| stored.contains(word));
+        let held: HashSet<&str> = words_of(stored).collect();
+        let gone = gone.iter().filter(|word| held.contains(word.as_str()));
+        self.may_return.extend(gone.cloned());
+        // (Also what is on its way into the store, or was written for the next start.)
+        let file = self.file.iter().flat_map(|file| &file.drafts);
+        let file = file.filter(|it| (&it.room_id, &it.thread) == (&scope.0, &scope.1));
+        let there = self.queue.iter().filter_map(saved).map(str::to_owned);
+        let there = there.chain(file.map(|it| it.text.clone()));
+        let there = there.chain(self.texts_of(scope));
+        let others: Vec<String> = there
+            .filter(|text| below_stored(stored, text) != *stored)
+            .collect();
+        let twice = others.iter().flat_map(|text| words_of(text));
+        let twice = twice.filter(|word| held.contains(word));
         let twice: Vec<String> = twice.map(str::to_owned).collect();
         self.may_return.extend(twice.iter().cloned());
         self.may_double.extend(twice);
@@ -1045,7 +1081,8 @@ impl World {
         let left: HashSet<&str> = words_of(left).collect();
         for word in words_of(&unseen[..stored]) {
             let fate = &mut self.words.get_mut(word).expect("a word").1;
-            if *fate == Fate::Written && self.may_double.contains(word) && !left.contains(word) {
+            let older = self.below_unknown.contains(word) && !left.contains(word);
+            if *fate == Fate::Written && older {
                 *fate = Fate::Open;
             }
         }
@@ -1168,6 +1205,7 @@ impl World {
         if let Some(file) = self.app.take_unsaved_drafts_for_quit() {
             self.write_file(file);
         }
+        self.file_is_beside_what_came_back();
         self.tell_all();
         if self.up {
             while self.app.texts_out() && (self.work() | self.hear_next()) {}
@@ -1369,7 +1407,7 @@ impl World {
         }
         if self.app.composer.text() != before {
             self.see();
-            self.beside_what_came_back(scope, "");
+            self.beside_what_came_back(scope, &[]);
         }
         self.part_of_a_command();
     }
@@ -1494,7 +1532,7 @@ impl World {
             self.words.get_mut(word).expect("a word").1 = fate;
         }
         if let Some(scope) = self.app.attach_scope() {
-            self.beside_what_came_back(&scope, &words.join(" "));
+            self.beside_what_came_back(&scope, words);
         }
         self.one_of_two(words);
     }
@@ -1642,7 +1680,7 @@ impl World {
         self.app.modal = None;
         self.steps.push(format!("  {word} in {}", ROOMS[at]));
         self.in_view.insert(word);
-        self.beside_what_came_back(&(ROOMS[at].to_owned(), None), "");
+        self.beside_what_came_back(&(ROOMS[at].to_owned(), None), &[]);
         // An Enter within a second is still for the window.
         self.app.time_passes(Duration::from_secs(1));
     }
@@ -2228,7 +2266,7 @@ fn what_waited_at_the_end_of_a_session_survives_whatever_order_things_happen_in(
 
 /// Orders that lost a word, doubled one or sent it unseen, at one time or another. (A change of
 /// what is done here makes other orders of the same numbers.)
-const FAILED_ONCE: [u64; 94] = [
+const FAILED_ONCE: [u64; 97] = [
     77, 109, 200, 206, 346, 376, 406, 530, 649, 901, 1_060, 1_835, 2_559, 2_951, 3_226, 3_258,
     3_391, 3_624, 4_007, 4_185, 4_925, 4_942, 5_095, 5_099, 5_140, 5_485, 5_584, 5_669, 6_360,
     6_375, 8_735, 10_102, 10_385, 10_443, 10_462, 10_871, 11_899, 12_052, 12_412, 12_685, 14_391,
@@ -2236,8 +2274,8 @@ const FAILED_ONCE: [u64; 94] = [
     26_190, 27_062, 28_239, 28_825, 29_489, 33_566, 36_823, 38_925, 44_690, 55_594, 75_699, 76_388,
     91_809, 97_162, 105_938, 107_921, 109_227, 118_362, 119_674, 129_812, 149_328, 154_876,
     203_447, 232_329, 265_024, 271_673, 291_336, 2_048_389, 2_053_775, 2_071_950, 2_093_948,
-    10_017_655, 10_036_072, 10_037_850, 10_042_466, 10_045_085, 10_047_505, 20_030_259, 700050601,
-    1100061764, 1400009310,
+    10_017_655, 10_036_072, 10_037_850, 10_042_466, 10_045_085, 10_047_505, 20_005_206, 20_021_819,
+    20_030_259, 20_083_117, 700050601, 1100061764, 1400009310,
 ];
 
 #[test]

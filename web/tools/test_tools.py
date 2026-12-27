@@ -1857,6 +1857,22 @@ async function answer({ id, method, params }) {
   if (how === "is red") return threw("told nothing");
   const [part, given] = JSON.parse(`[${/play\((.*)\)\)$/.exec(params.expression)[1]}]`);
   const cast = JSON.parse(given);
+  if (how === "asks for a refresh") {
+    const { homeserver, elsewhere } = cast;
+    const seen = [];
+    for (const [method, way, what] of [
+      ["POST", homeserver, "client/v3/refresh"],
+      ["POST", elsewhere, "client/v3/refresh"],
+      ["GET", homeserver, "client/v3/refresh"],
+      ["POST", homeserver, "client/v3/rooms/refresh"],
+      ["POST", homeserver, "client/v3/refresh?goes=well"],
+    ]) {
+      const body = method === "POST" ? "{}" : undefined;
+      const said = await fetch(`${way}/_matrix/${what}`, { method, body });
+      seen.push(`${said.status} ${(await said.json()).errcode ?? "ok"}`);
+    }
+    return say({ id, result: { result: { value: seen.join(", ") } } });
+  }
   if (PARTS[part]) return say({ id, result: { result: { value: await PARTS[part](cast) } } });
   const { ann } = cast;
   const asked = await fetch(`${page}_matrix/client/v3/login`, { method: "POST", body: "{}" });
@@ -1906,7 +1922,13 @@ class StandInHomeserverAnswer(BaseHTTPRequestHandler):
             return
         self._answer(*self._said(self.path.rsplit("/", 1)[-1], asked))
 
+    def do_GET(self) -> None:
+        self._answer(*self._said(self.path.rsplit("/", 1)[-1], {}))
+
     def _said(self, what: str, asked: dict) -> tuple[int, dict]:
+        if what == "refresh":
+            # As Tuwunel says it of a device that was signed out.
+            return 403, {"errcode": "M_FORBIDDEN"}
         if what not in ("register", "deactivate"):
             return 200, {"room": self.server.ROOM}
         if "auth" not in asked:
@@ -2066,6 +2088,19 @@ class ScenarioDriverTests(unittest.TestCase):
         code, said, _ = self._play("goes well", scenario="written-while-offline")
         self.assertEqual(code, 0, said)
         self.assertIn(": true/true, held false, false/true, true/true, 1 databases", said)
+
+    def test_only_the_app_whose_session_ends_for_good_is_told_so_at_its_refresh(self) -> None:
+        # The app's refresh, somebody else's, one that is only looked at, another address that
+        # ends the same, and a refresh that goes well.
+        others = "403 M_FORBIDDEN, 403 M_FORBIDDEN, 403 M_FORBIDDEN, 200 ok"
+        for scenario, told in (
+            ("waits-as-the-session-ends", "401 M_UNKNOWN_TOKEN"),
+            ("joins-a-lively-room", "403 M_FORBIDDEN"),
+        ):
+            with self.subTest(scenario=scenario):
+                code, said, _ = self._play("asks for a refresh", scenario=scenario)
+                self.assertEqual(code, 0, said)
+                self.assertIn(f": {told}, {others}, 1 databases", said)
 
     def test_what_a_logout_leaves_behind_fails_the_round(self) -> None:
         scenario = "another-account-after-a-logout"

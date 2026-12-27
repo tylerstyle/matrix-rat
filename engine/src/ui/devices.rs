@@ -12,7 +12,7 @@ use crate::catching::{CatchForm, CatchStep, catch_label, catch_lines};
 use crate::devices::{
     BROWSER_KEYS_UNAVAILABLE, Click, ExportForm, ImportForm, KeysPopup, KeysStage, SessionStage,
     SessionsPopup, Tone, backup_lines, label, last_seen, no_recovery_key_reason, session_lines,
-    status_buttons, trust_text, trust_tone, wants_recovery_key,
+    status_buttons, trust_here, trust_text, trust_tone, wants_recovery_key,
 };
 use crate::lineedit::LineEdit;
 use crate::matrix::{Identity, Session};
@@ -372,6 +372,7 @@ pub fn draw_sessions(frame: &mut Frame, app: &mut App, area: Rect, state: &mut S
 
 fn sessions_list(frame: &mut Frame, app: &mut App, area: Rect, state: &mut SessionsPopup) {
     let list = app.devices.list.clone();
+    let own_keys = app.verify.security.unwrap_or_default().own_keys;
     let inner_width = LIST_WIDTH
         .min(area.width.saturating_sub(2))
         .saturating_sub(4) as usize;
@@ -388,7 +389,7 @@ fn sessions_list(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Sessi
             &[]
         }
         Some(Ok(list)) => {
-            for (tone, text) in session_lines(list) {
+            for (tone, text) in session_lines(list, own_keys) {
                 head.push((text, tone_role(tone)));
             }
             &list.sessions
@@ -501,8 +502,9 @@ fn sessions_list(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Sessi
         let name_room = (at.width as usize).saturating_sub(2 + beside + width(this));
         let name = truncate(&label(session), name_room);
         let pad = (at.width as usize).saturating_sub(2 + width(&name) + width(this) + right);
-        let trust = trust_text(session.trust, vouched);
-        let trust_style = theme.style(match trust_tone(session.trust, vouched) {
+        let stands = trust_here(session, own_keys);
+        let trust = trust_text(stands, vouched);
+        let trust_style = theme.style(match trust_tone(stands, vouched) {
             Tone::Good => Role::StatusOk,
             Tone::Warn => Role::Error,
             Tone::Plain => Role::Muted,

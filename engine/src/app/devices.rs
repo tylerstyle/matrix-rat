@@ -14,7 +14,7 @@ use crate::matrix::{
 };
 use crate::modal::{Modal, RecoveryForm};
 use crate::model::{ItemRef, MsgKind};
-use crate::verify::{VerifyPopup, keys_missing};
+use crate::verify::{Standing, VerifyPopup, keys_missing};
 
 /// A pasted recovery key as its field, which has one line, takes it. Copied from where it
 /// was wrapped it comes in several, and the space between its groups means nothing: they
@@ -216,7 +216,9 @@ impl App {
     /// sense: one of the two has to be verified already. Two verified ones may verify
     /// each other again: that is how a session that lacks the signing keys gets them.
     fn verify_session(&mut self, device_id: String, current: bool, trust: SessionTrust) {
-        if current {
+        // (Or it says what is wrong with this device, which can vouch for none then.)
+        let standing = self.verify.security.unwrap_or_default().standing();
+        if current || standing == Standing::OwnKeysGone {
             self.modal = None;
             return self.start_verification();
         }
@@ -1416,8 +1418,8 @@ pub(super) mod tests {
     };
     use crate::matrix::{
         BackupStatus, BackupUpload, DeviceTrust, DevicesCmd, DevicesEvent, Identity, MatrixCmd,
-        MatrixEvent, MatrixHandle, RecoveryStatus, Retried, RoomCategory, RoomSummary, Security,
-        ServerBackup, Session, SessionList, SessionTrust, SignOutOutcome, VerifyCmd,
+        MatrixEvent, MatrixHandle, OwnKeys, RecoveryStatus, Retried, RoomCategory, RoomSummary,
+        Security, ServerBackup, Session, SessionList, SessionTrust, SignOutOutcome, VerifyCmd,
     };
     use crate::modal::{Modal, Setting};
     use crate::model::{ItemRef, Message, MsgKind, UtdWhy};
@@ -1489,6 +1491,7 @@ pub(super) mod tests {
             devices: 3,
             recovery,
             backup,
+            own_keys: OwnKeys::There,
         }
     }
 
@@ -1665,6 +1668,41 @@ pub(super) mod tests {
         ));
         app.on_matrix(listed(&app, Ok(sessions())));
         (app, terminal, commands)
+    }
+
+    /// The store has this device as verified, and the server has lost its keys.
+    #[test]
+    fn this_session_is_not_called_verified_while_the_server_lacks_its_keys() {
+        let (mut app, mut terminal, mut commands) = with_sessions();
+        let this = |app: &mut App, terminal: &mut Terminal<TestBackend>| {
+            let text = screen(app, terminal);
+            let (_, row) = find(&text, "matrix-rat on laptop");
+            text.lines().nth(row.into()).unwrap().to_owned()
+        };
+        assert!(!this(&mut app, &mut terminal).contains("no encryption keys"));
+        let mut status = security(
+            DeviceTrust::Verified,
+            BackupStatus::Enabled,
+            RecoveryStatus::Ready,
+        );
+        status.own_keys = OwnKeys::Gone;
+        app.on_matrix(MatrixEvent::Security(status));
+        let row = this(&mut app, &mut terminal);
+        assert!(row.contains("no encryption keys"), "{row}");
+        let text = screen(&mut app, &mut terminal);
+        find(&text, "Others cannot encrypt for this device");
+        // It cannot vouch for another one either: the app says why, and asks nobody.
+        drain(&mut commands);
+        app.verify_session("PHONEDEVICE".to_owned(), false, SessionTrust::Unverified);
+        let text = screen(&mut app, &mut terminal);
+        find(&text, "Your server has lost this device's keys");
+        assert!(drain(&mut commands).is_empty());
+        app.modal = None;
+        app.perform(Action::Setting(Setting::Sessions));
+        app.on_matrix(listed(&app, Ok(sessions())));
+        status.own_keys = OwnKeys::There;
+        app.on_matrix(MatrixEvent::Security(status));
+        assert!(!this(&mut app, &mut terminal).contains("no encryption keys"));
     }
 
     fn sign_out_stage(app: &App) -> &crate::devices::SignOut {

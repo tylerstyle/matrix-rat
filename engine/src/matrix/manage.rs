@@ -7399,8 +7399,14 @@ pub(super) mod tests {
                             power.can_kick_user(me, target),
                             power.can_ban_user(me, target),
                             power.can_unban_user(me, target),
+                            power.can_change_role_of(me, target),
                         ];
-                        let by_member = [joined.removable, joined.bannable, banned.unbannable];
+                        let by_member = [
+                            joined.removable,
+                            joined.bannable,
+                            banned.unbannable,
+                            joined.role_editable,
+                        ];
                         allowed += by_member.iter().filter(|may| **may).count();
                         if by_power != by_member {
                             wrong.push(format!(
@@ -7414,6 +7420,75 @@ pub(super) mod tests {
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
         assert!(allowed > 0);
+    }
+
+    /// What is asked before somebody gets a role says whether we can take it back: we can where
+    /// the room lets us change their role again once they have it.
+    #[test]
+    fn what_is_asked_before_a_role_says_whether_it_is_for_good() {
+        use matrix_sdk::ruma::events::room::power_levels::{
+            RoomPowerLevelsEventContent, RoomPowerLevelsSource,
+        };
+        use matrix_sdk::ruma::room_version_rules::AuthorizationRules;
+
+        use crate::manage::{RoleAsks, RoleChooser};
+        use crate::person::{Own, Person};
+
+        let me = UserId::parse("@me:example.org").unwrap();
+        let them = UserId::parse("@them:example.org").unwrap();
+        let mut asked = std::collections::BTreeMap::new();
+        for (version, rules) in [(11, AuthorizationRules::V11), (12, AuthorizationRules::V12)] {
+            for (own, theirs) in [None, Some(150), Some(100), Some(75), Some(50)]
+                .iter()
+                .flat_map(|own| [100, 75, 50, 0].map(|theirs| (*own, theirs)))
+            {
+                // (`None`: the creator, who has the highest level where it is not above all.)
+                let in_room = |level: i32| {
+                    let mut content = RoomPowerLevelsEventContent::new(&rules);
+                    content.users.insert(them.clone(), Int::from(level));
+                    // Whoever may do anything else may change roles, too.
+                    content
+                        .events
+                        .insert(TimelineEventType::RoomPowerLevels, Int::from(50));
+                    let mut creators = Vec::new();
+                    match own {
+                        Some(own) => _ = content.users.insert(me.clone(), Int::from(own)),
+                        None if version == 12 => creators.push(me.clone()),
+                        None => _ = content.users.insert(me.clone(), Int::from(100)),
+                    }
+                    let source = RoomPowerLevelsSource::Original(content);
+                    let levels = RoomPowerLevels::new(source, &rules, creators);
+                    build_member(&them, "them", EntryStatus::Joined, Some(&levels), &me)
+                };
+                let member = in_room(theirs);
+                if !member.role_editable {
+                    continue;
+                }
+                let creator = own.is_none() && version == 12;
+                let own = Own {
+                    creator,
+                    level: own.map_or(100, i64::from),
+                    admins: 1,
+                };
+                let list = RoleChooser::new(&Person::from_member(&member, true), own);
+                for &(level, _) in &list.options {
+                    let what = format!("version {version}, {own:?}, {theirs} to {level}");
+                    if level == member.power_level {
+                        assert_eq!(list.asks(level), None, "{what}");
+                        continue;
+                    }
+                    let then = in_room(i32::try_from(level).unwrap());
+                    let expected = match (then.role_editable, level >= 100) {
+                        (true, false) => None,
+                        (true, true) => Some(RoleAsks::Raises { for_good: false }),
+                        (false, _) => Some(RoleAsks::Raises { for_good: true }),
+                    };
+                    assert_eq!(list.asks(level), expected, "{what}");
+                    *asked.entry(format!("{expected:?}")).or_insert(0) += 1;
+                }
+            }
+        }
+        assert_eq!(asked.len(), 3, "{asked:?}");
     }
 
     #[test]

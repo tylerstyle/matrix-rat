@@ -15,8 +15,8 @@ use crate::files::Source;
 use crate::input::{InputEvent, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
 use crate::lineedit::{EditKeys, LineEdit};
 use crate::manage::{
-    BanPrompt, BrowseTarget, Click, Confirm, DIR_FALLBACK, FIELD_MAX, InfoPopup, InfoRow, NAME_MAX,
-    NO_SPACE_CHOSEN, NewPopup, PAST_NOT_YET, Pending, PermAction, PreviewButton, RoleChooser,
+    BrowseTarget, Click, Confirm, DIR_FALLBACK, FIELD_MAX, InfoPopup, InfoRow, NAME_MAX,
+    NO_SPACE_CHOSEN, NewPopup, OnTop, PAST_NOT_YET, Pending, PermAction, PreviewButton,
     RoomSetting, SettingSubview, Stage, address_entries, clean_input, invited_text,
     invited_without_text, normalize_alias_input, parse_alias_local, parse_user, space_choices,
     validate_permissions_draft,
@@ -28,6 +28,7 @@ use crate::matrix::{
 };
 use crate::modal::{Modal, ToastPopup};
 use crate::model::{MsgKind, RoomKind};
+use crate::person::PersonStep;
 use crate::rowguard::RowGuard;
 use crate::text::sanitize_line;
 use crate::time::Instant;
@@ -45,7 +46,7 @@ pub(super) const NO_ACCOUNT: &str = "The demo has no account to do this with.";
 pub(super) const NO_INVITING: &str = "You are not allowed to invite people here";
 /// How many windows wait at most to tell what became of an invitation: more than anybody
 /// has on its way at once.
-const TELL_LATER_MAX: usize = 16;
+pub(super) const TELL_LATER_MAX: usize = 16;
 /// How far Page Up and Page Down go in the text of a confirmation.
 const UPGRADE_PAGE: usize = 5;
 
@@ -1268,27 +1269,21 @@ impl App {
                 }
             }
             Some(Modal::RoomInfo(info)) => {
-                // The spaces were opened from the join rules: back to those.
-                if let Some(SettingSubview::JoinSpaces { rule, .. }) = &info.setting_view {
-                    info.error = None;
-                    info.setting_view = Some(join_rule_view(Some(*rule)));
-                    return;
-                }
-                let left_subview = info.setting_view.is_some();
-                if info.ban_prompt.take().is_some()
-                    || info.role_chooser.take().is_some()
-                    || info.editing.take().is_some()
-                    || info.setting_view.take().is_some()
-                {
-                    if left_subview && info.setting_view.is_none() {
+                match std::mem::take(&mut info.on_top) {
+                    // The spaces were opened from the join rules: back to those.
+                    OnTop::Page(SettingSubview::JoinSpaces { rule, .. }) => {
+                        info.error = None;
+                        info.on_top = OnTop::Page(join_rule_view(Some(rule)));
+                    }
+                    OnTop::Page(_) => {
                         self.bump_modal_gen();
                         self.fs_queries.clear_avatar_and_drops();
                     }
-                    // Stepped back from typing, choosing a role, or a room setting.
-                } else if !info.filter.is_empty() {
-                    info.set_filter(String::new());
-                } else {
-                    self.close_manage();
+                    OnTop::Field(..) | OnTop::Reason(_) | OnTop::Roles(_) => {}
+                    OnTop::Nothing if !info.filter.is_empty() => {
+                        info.set_filter(String::new());
+                    }
+                    OnTop::Nothing => self.close_manage(),
                 }
             }
             _ => {}
@@ -1317,7 +1312,7 @@ impl App {
                 }
             }
             Some(Modal::RoomInfo(info)) => {
-                if let Some(subview) = &mut info.setting_view {
+                if let Some(subview) = info.on_top.page_mut() {
                     if info.busy.is_some() {
                         return;
                     }
@@ -1390,9 +1385,9 @@ impl App {
                         | SettingSubview::Permissions { .. }
                         | SettingSubview::UpgradeConfirm { .. } => {}
                     }
-                } else if let Some(prompt) = &mut info.ban_prompt {
+                } else if let Some(prompt) = info.on_top.reason_mut() {
                     prompt.reason.paste(first_line);
-                } else if let Some((_, edit)) = &mut info.editing {
+                } else if let Some((_, edit)) = info.on_top.field_mut() {
                     edit.paste(first_line);
                 } else {
                     info.apply_filter(|f| f.paste(first_line));
@@ -1417,7 +1412,7 @@ impl App {
         };
         if acts
             && let Some(Modal::RoomInfo(info)) = &mut self.modal
-            && info.editing.is_some()
+            && info.on_top.field().is_some()
         {
             info.reveal = true;
         }
@@ -1431,24 +1426,24 @@ impl App {
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
             return;
         };
-        if info.setting_view.is_some() {
+        if info.on_top.page().is_some() {
             return self.on_setting_view_key(code, mods);
         }
-        if let Some(prompt) = &mut info.ban_prompt {
+        if let Some(prompt) = info.on_top.reason_mut() {
             if code == KeyCode::Enter && plain {
-                self.submit_ban_prompt();
+                self.person_reason_given();
             } else {
                 prompt.reason.handle_key(code, mods, EditKeys::FULL);
             }
             return;
         }
-        if info.role_chooser.is_some() {
+        if info.on_top.roles().is_some() {
             if code == KeyCode::Enter && plain {
-                self.submit_role_chooser();
+                self.person_role_chosen();
             }
             return;
         }
-        if let Some((_, edit)) = &mut info.editing {
+        if let Some((_, edit)) = info.on_top.field_mut() {
             if code == KeyCode::Enter {
                 self.submit_edit();
             } else {
@@ -1535,7 +1530,7 @@ impl App {
                 }
             }
             KeyCode::Delete if matches!(row, Some(InfoRow::KnockRequest(_))) && plain && !blind => {
-                self.decline_knock()
+                self.person_pressed(PersonStep::Decline)
             }
             // Keep App::binds in step with any Ctrl/Alt/F-key chord handled here.
             KeyCode::Char('i')
@@ -1548,12 +1543,12 @@ impl App {
                     && !blind
                     && matches!(row, Some(InfoRow::Member(_) | InfoRow::KnockRequest(_))) =>
             {
-                self.open_ban_prompt();
+                self.ban_or_decline_for_good();
             }
             KeyCode::Char('r')
                 if mods == KeyModifiers::ALT && matches!(row, Some(InfoRow::Member(_))) =>
             {
-                self.open_role_chooser();
+                self.person_pressed(PersonStep::Role);
             }
             _ => {
                 let keys = EditKeys {
@@ -1596,8 +1591,8 @@ impl App {
                 }
             }
             Click::Submit => match &mut self.modal {
-                Some(Modal::RoomInfo(info)) if info.ban_prompt.is_some() => {
-                    self.submit_ban_prompt();
+                Some(Modal::RoomInfo(info)) if info.on_top.reason().is_some() => {
+                    self.person_reason_given();
                 }
                 Some(Modal::New(popup)) if popup.busy.is_none() => {
                     // The invitation's button is no slot of its own.
@@ -1655,7 +1650,7 @@ impl App {
                 let Some(row) = info.rows().get(index).copied() else {
                     return;
                 };
-                if info.editing.is_some() {
+                if !info.on_top.leaves_the_rows() {
                     return;
                 }
                 // Also where it only highlights the row: the next key acts on that.
@@ -1665,6 +1660,7 @@ impl App {
                 let Some(Modal::RoomInfo(info)) = &mut self.modal else {
                     return;
                 };
+                info.clear_subprompts();
                 info.point_at(index);
                 let step = if let Click::Step(_, step) = click {
                     step
@@ -1682,19 +1678,19 @@ impl App {
                     self.open_member_direct_chat(row);
                 }
             }
-            Click::MemberRemove => self.remove_member(),
-            Click::MemberBan => self.open_ban_prompt(),
-            Click::MemberUnban => self.unban_member(),
-            Click::MemberRole => self.open_role_chooser(),
-            Click::RoleOption(index) => self.pick_role_option(index),
+            Click::MemberRemove => self.person_pressed(PersonStep::Remove),
+            Click::MemberBan => self.person_pressed(PersonStep::Ban),
+            Click::MemberUnban => self.person_pressed(PersonStep::Unban),
+            Click::MemberRole => self.person_pressed(PersonStep::Role),
+            Click::RoleOption(index) => self.person_role_picked(index),
             Click::MemberIgnore => self.toggle_ignore_member(),
             Click::KnockAccept => {
                 if self.row_click_counts(None) {
-                    self.accept_knock();
+                    self.person_pressed(PersonStep::Accept);
                 }
             }
-            Click::KnockDecline => self.decline_knock(),
-            Click::KnockBan => self.open_ban_prompt(),
+            Click::KnockDecline => self.person_pressed(PersonStep::Decline),
+            Click::KnockBan => self.person_pressed(PersonStep::BanKnock),
             Click::Favourite => self.toggle_room_tag(false),
             Click::LowPriority => self.toggle_room_tag(true),
             // The name above the messages is the open room's, wherever the focus is.
@@ -1715,7 +1711,7 @@ impl App {
                         error,
                         notice,
                         ..
-                    }) = &mut info.setting_view
+                    }) = info.on_top.page_mut()
                 {
                     *selected = idx;
                     info.address_guard.chosen(idx);
@@ -1773,7 +1769,7 @@ impl App {
                         draft,
                         selected,
                         error,
-                    }) = &mut info.setting_view
+                    }) = info.on_top.page_mut()
                 {
                     *selected = row_idx;
                     action.set(&mut draft.next, level);
@@ -1939,7 +1935,7 @@ impl App {
                 } else {
                     NAME_MAX
                 };
-                info.editing = Some((row, LineEdit::with_text(current).with_max_bytes(limit)));
+                info.on_top = OnTop::Field(row, LineEdit::with_text(current).with_max_bytes(limit));
                 // Its row may be out of sight, after a look around with the wheel.
                 info.reveal = true;
                 return;
@@ -1953,7 +1949,7 @@ impl App {
                 }
                 (ManageCmd::Leave { room_id }, Pending::Leave, "Leaving…")
             }
-            InfoRow::KnockRequest(_) => return self.accept_knock(),
+            InfoRow::KnockRequest(_) => return self.person_pressed(PersonStep::Accept),
             InfoRow::AddToSpace => return self.add_to_space_from_info(),
             InfoRow::RemoveFromSpace => {
                 let Some(space) = &info.in_space else {
@@ -2031,7 +2027,7 @@ impl App {
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
             return;
         };
-        if info.busy.is_some() {
+        if info.busy.is_some() || !info.on_top.leaves_the_rows() {
             return;
         }
         info.error = None;
@@ -2063,408 +2059,42 @@ impl App {
         });
     }
 
-    /// While the room's permissions have not arrived, what the selected row says may be done
-    /// to somebody goes by the defaults: neither a step nor a refusal is right then, and that
-    /// is said instead. Only of a step that is for such a row: `members` says of which it is
-    /// for, `requests` whether it is for requests to join.
-    fn permissions_awaited(
-        &mut self,
-        members: impl FnOnce(&RoomMember) -> bool,
-        requests: bool,
-    ) -> bool {
-        let Some(Modal::RoomInfo(info)) = &mut self.modal else {
-            return false;
-        };
-        let pending = info.details.as_ref().is_some_and(|d| d.permissions_pending);
-        let step = match info.selected_member() {
-            Some(member) => members(member),
-            None => requests && info.selected_knock_request().is_some(),
-        };
-        if !pending || !step || info.busy.is_some() || info.editing.is_some() {
-            return false;
-        }
-        info.clear_subprompts();
-        self.refuse(crate::manage::PERMISSIONS_NOT_YET);
-        true
-    }
-
-    /// Del on a member: asks first, removes on the second press.
-    fn remove_member(&mut self) {
-        if self.permissions_awaited(|member| !member.own, false) {
-            return;
-        }
-        let connected = self.worker_live();
-        let offline_reason = self.offline_or_demo_reason();
-        let request = self.next_request();
-        let Some(Modal::RoomInfo(info)) = &mut self.modal else {
-            return;
-        };
-        if info.busy.is_some() || info.editing.is_some() {
-            return;
-        }
-        info.error = None;
-        let Some(member) = info.selected_member().cloned() else {
-            return;
-        };
-        if !member.removable {
-            return self.refuse(if member.own {
-                "To go yourself, use “Leave”."
-            } else {
-                "You are not allowed to remove this member."
-            });
-        }
-        let user_id = member.user_id;
-        if !self.row_pressed(Confirm::Remove(user_id.clone())) {
-            return;
-        }
-        if !connected {
-            return self.refuse(offline_reason);
-        }
-        let Some(Modal::RoomInfo(info)) = &mut self.modal else {
-            return;
-        };
-        info.wait_for(Pending::Step(request), "Removing…");
-        let room_id = info.room_id.clone();
-        self.manage(ManageCmd::Kick {
-            request,
-            room_id,
-            user_id,
-            reason: None,
-        });
-    }
-
-    /// Del on a member row unbans a banned user or removes a joined/invited member.
+    /// Del on a member: lets a banned one back in, or removes them.
     fn remove_or_unban_member(&mut self) {
         let banned = matches!(
             &self.modal,
             Some(Modal::RoomInfo(info))
-                if info.selected_member().is_some_and(|m| m.banned)
+                if info.selected_member().is_some_and(|member| member.banned)
         );
-        if banned {
-            self.unban_member();
-        } else {
-            self.remove_member();
-        }
-    }
-
-    fn accept_knock(&mut self) {
-        if self.permissions_awaited(|_| false, true) {
-            return;
-        }
-        let connected = self.worker_live();
-        let request = self.next_request();
-        let offline_reason = self.offline_or_demo_reason();
-        let Some(Modal::RoomInfo(info)) = &mut self.modal else {
-            return;
-        };
-        if info.busy.is_some() || info.editing.is_some() {
-            return;
-        }
-        info.error = None;
-        info.clear_subprompts();
-        let Some(req) = info.selected_knock_request().cloned() else {
-            return;
-        };
-        if !req.acceptable {
-            return self.refuse("You are not allowed to accept this request.");
-        }
-        if !connected {
-            return self.refuse(offline_reason);
-        }
-        info.wait_for(Pending::Accept(request), "Accepting…");
-        let room_id = info.room_id.clone();
-        self.manage(ManageCmd::AcceptKnock {
-            request,
-            room_id,
-            user_id: req.user_id,
-            share: true,
-            despite: None,
+        self.person_pressed(match banned {
+            true => PersonStep::Unban,
+            false => PersonStep::Remove,
         });
     }
 
-    /// Del on an incoming knock request: asks first, declines on the second press.
-    fn decline_knock(&mut self) {
-        if self.permissions_awaited(|_| false, true) {
-            return;
-        }
-        let connected = self.worker_live();
-        let offline_reason = self.offline_or_demo_reason();
-        let request = self.next_request();
-        let Some(Modal::RoomInfo(info)) = &mut self.modal else {
-            return;
-        };
-        if info.busy.is_some() || info.editing.is_some() {
-            return;
-        }
-        info.error = None;
-        info.clear_subprompts();
-        let Some(req) = info.selected_knock_request().cloned() else {
-            return;
-        };
-        if !req.declinable {
-            return self.refuse("You are not allowed to decline this request.");
-        }
-        let user_id = req.user_id;
-        if !self.row_pressed(Confirm::DeclineKnock(user_id.clone())) {
-            return;
-        }
-        if !connected {
-            return self.refuse(offline_reason);
-        }
-        let Some(Modal::RoomInfo(info)) = &mut self.modal else {
-            return;
-        };
-        info.wait_for(Pending::Step(request), "Declining…");
-        let room_id = info.room_id.clone();
-        self.manage(ManageCmd::DeclineKnock {
-            request,
-            room_id,
-            user_id,
-        });
-    }
-
-    fn open_ban_prompt(&mut self) {
-        if self.permissions_awaited(|member| !member.own && !member.banned, true) {
-            return;
-        }
-        let Some(Modal::RoomInfo(info)) = &mut self.modal else {
-            return;
-        };
-        if info.busy.is_some() || info.editing.is_some() {
-            return;
-        }
-        info.error = None;
-        info.role_chooser = None;
-        if let Some(member) = info.selected_member().cloned() {
-            if !member.bannable {
-                return self.refuse(if member.own {
-                    "You cannot ban yourself."
-                } else if member.banned {
-                    "This user is already banned."
-                } else {
-                    "You are not allowed to ban this member."
-                });
-            }
-            let name = display_user_label(&member.name, &member.user_id);
-            info.ban_prompt = Some(BanPrompt::new(member.user_id, name));
-        } else if let Some(req) = info.selected_knock_request().cloned() {
-            if !req.bannable {
-                return self.refuse("You are not allowed to ban this user.");
-            }
-            let name = display_user_label(&req.name, &req.user_id);
-            info.ban_prompt = Some(BanPrompt::for_knock(req.user_id, name));
-        }
-    }
-
-    fn submit_ban_prompt(&mut self) {
-        let connected = self.worker_live();
-        let offline_reason = self.offline_or_demo_reason();
-        let request = self.next_request();
-        let Some(Modal::RoomInfo(info)) = &mut self.modal else {
-            return;
-        };
-        let Some(prompt) = info.ban_prompt.take() else {
-            return;
-        };
-        if !connected {
-            info.error = Some(offline_reason.to_owned());
-            return;
-        }
-        let reason = {
-            let trimmed = sanitize_line(prompt.reason.as_str()).trim().to_owned();
-            (!trimmed.is_empty()).then_some(trimmed)
-        };
-        info.error = None;
-        let room_id = info.room_id.clone();
-        let user_id = prompt.user_id;
-        let cmd = if prompt.knock {
-            ManageCmd::BanKnock {
-                request,
-                room_id,
-                user_id,
-                reason,
-            }
-        } else {
-            ManageCmd::Ban {
-                request,
-                room_id,
-                user_id,
-                reason,
-            }
-        };
-        info.wait_for(Pending::Step(request), "Banning…");
-        self.manage(cmd);
-    }
-
-    fn unban_member(&mut self) {
-        if self.permissions_awaited(|member| !member.own, false) {
-            return;
-        }
-        let connected = self.worker_live();
-        let offline_reason = self.offline_or_demo_reason();
-        let request = self.next_request();
-        let Some(Modal::RoomInfo(info)) = &mut self.modal else {
-            return;
-        };
-        if info.busy.is_some() || info.editing.is_some() {
-            return;
-        }
-        info.error = None;
-        info.clear_subprompts();
-        let Some(member) = info.selected_member().cloned() else {
-            return;
-        };
-        if !member.unbannable {
-            return self.refuse("You are not allowed to unban this user.");
-        }
-        let user_id = member.user_id;
-        if !self.row_pressed(Confirm::Unban(user_id.clone())) {
-            return;
-        }
-        if !connected {
-            return self.refuse(offline_reason);
-        }
-        let Some(Modal::RoomInfo(info)) = &mut self.modal else {
-            return;
-        };
-        info.wait_for(Pending::Step(request), "Unbanning…");
-        let room_id = info.room_id.clone();
-        self.manage(ManageCmd::Unban {
-            request,
-            room_id,
-            user_id,
-            reason: None,
-        });
-    }
-
-    fn open_role_chooser(&mut self) {
-        if self.permissions_awaited(|_| true, false) {
-            return;
-        }
-        let Some(Modal::RoomInfo(info)) = &mut self.modal else {
-            return;
-        };
-        if info.busy.is_some() || info.editing.is_some() {
-            return;
-        }
-        info.error = None;
-        info.ban_prompt = None;
-        let Some(member) = info.selected_member().cloned() else {
-            return;
-        };
-        if !member.role_editable {
-            return self.refuse("You are not allowed to change this member's role.");
-        }
-        let Some(details) = info.details.as_ref() else {
-            return;
-        };
-        let chooser = RoleChooser::new(
-            &member,
-            details.own_is_creator,
-            details.own_power_level,
-            details.admin_count,
+    /// Alt-B on a member, or on a request to join.
+    fn ban_or_decline_for_good(&mut self) {
+        let asks = matches!(
+            &self.modal,
+            Some(Modal::RoomInfo(info)) if info.selected_knock_request().is_some()
         );
-        if chooser.options.is_empty() {
-            return self.refuse("No roles can be assigned with your power level.");
-        }
-        info.role_chooser = Some(chooser);
-    }
-
-    fn pick_role_option(&mut self, index: usize) {
-        if let Some(Modal::RoomInfo(info)) = &mut self.modal
-            && let Some(chooser) = &mut info.role_chooser
-        {
-            if !chooser.select(index) {
-                return;
-            }
-        } else {
-            return;
-        }
-        self.submit_role_chooser();
-    }
-
-    fn submit_role_chooser(&mut self) {
-        let connected = self.worker_live();
-        let offline_reason = self.offline_or_demo_reason();
-        let request = self.next_request();
-        let Some(Modal::RoomInfo(info)) = &mut self.modal else {
-            return;
-        };
-        if info.details.is_none() || info.busy.is_some() {
-            return;
-        }
-        let Some(chooser) = info.role_chooser.as_mut() else {
-            return;
-        };
-        let Some((level, _)) = chooser.chosen() else {
-            return;
-        };
-        if level == chooser.current_level {
-            info.role_chooser = None;
-            return;
-        }
-        let (user_id, asks) = (
-            chooser.user_id.clone(),
-            chooser.needs_last_admin_confirm(level),
-        );
-        if asks && !self.last_admin_pressed(&user_id, level) {
-            return;
-        }
-        let Some(Modal::RoomInfo(info)) = &mut self.modal else {
-            return;
-        };
-        info.role_chooser = None;
-        if !connected {
-            info.error = Some(offline_reason.to_owned());
-            return;
-        }
-        info.error = None;
-        info.wait_for(Pending::Step(request), "Updating role…");
-        let room_id = info.room_id.clone();
-        self.manage(ManageCmd::SetRole {
-            request,
-            room_id,
-            user_id,
-            level,
+        self.person_pressed(match asks {
+            true => PersonStep::BanKnock,
+            false => PersonStep::Ban,
         });
     }
 
     fn toggle_ignore_member(&mut self) {
-        let connected = self.worker_live();
-        let offline_reason = self.offline_or_demo_reason();
-        let already = {
-            let Some(Modal::RoomInfo(info)) = &self.modal else {
-                return;
-            };
-            info.selected_member()
+        let ignored = matches!(
+            &self.modal,
+            Some(Modal::RoomInfo(info)) if info
+                .selected_member()
                 .is_some_and(|member| self.ignored_users.contains(&member.user_id))
-        };
-        let Some(Modal::RoomInfo(info)) = &mut self.modal else {
-            return;
-        };
-        if info.busy.is_some() || info.editing.is_some() {
-            return;
-        }
-        info.error = None;
-        let Some(member) = info.selected_member().cloned() else {
-            return;
-        };
-        if member.own {
-            return self.refuse("You cannot ignore your own account.");
-        }
-        let user_id = member.user_id;
-        let question = if already {
-            Confirm::Unignore(user_id.clone())
-        } else {
-            Confirm::Ignore(user_id.clone())
-        };
-        if !self.row_pressed(question) {
-            return;
-        }
-        if !connected {
-            return self.refuse(offline_reason);
-        }
-        self.send_ignore_user(user_id, !already);
+        );
+        self.person_pressed(match ignored {
+            true => PersonStep::Unignore,
+            false => PersonStep::Ignore,
+        });
     }
 
     /// Enter while the name or topic is being typed.
@@ -2474,10 +2104,9 @@ impl App {
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
             return;
         };
-        let Some((row, text)) = &info.editing else {
+        let Some((row, text)) = info.on_top.field() else {
             return;
         };
-        let row = *row;
         let text = clean_input(text.trim());
         let room_id = info.room_id.clone();
         let unchanged = info.details.as_ref().is_some_and(|details| match row {
@@ -2505,7 +2134,7 @@ impl App {
             | InfoRow::Member(_) => crate::text::sanitize_line(&details.topic) == text,
         });
         if unchanged {
-            info.editing = None;
+            info.on_top = OnTop::Nothing;
             return;
         }
         let (command, change) = match room_text_change(row, room_id, text) {
@@ -2515,7 +2144,7 @@ impl App {
                 return;
             }
         };
-        info.editing = None;
+        info.on_top = OnTop::Nothing;
         if !connected {
             info.error = Some(offline_reason.to_owned());
             return;
@@ -2939,7 +2568,8 @@ impl App {
         if !self.tell_later.contains(&text) {
             self.tell_later.push_back(text);
         }
-        // Each is the answer to something the user did: there are no more than a few.
+        // Each is the answer to something the user did, or comes once a session: there are no
+        // more than a few.
         if self.tell_later.len() > TELL_LATER_MAX {
             self.tell_later.pop_front();
         }
@@ -3036,7 +2666,7 @@ impl App {
                                     error,
                                     notice,
                                     ..
-                                }) = &mut info.setting_view
+                                }) = info.on_top.page_mut()
                                 {
                                     if change != Change::DeleteLocalAlias {
                                         input.clear();
@@ -3053,7 +2683,7 @@ impl App {
                             | Change::RoomAvatar
                             | Change::RemoveRoomAvatar
                             | Change::Permissions => {
-                                info.setting_view = None;
+                                info.on_top = OnTop::Nothing;
                                 if !done.is_empty() {
                                     info.notice = Some(done.to_owned());
                                 }
@@ -3085,7 +2715,7 @@ impl App {
                         // Asked again, the server would say no again, at more length than
                         // the confirmation has room for: the info shows it.
                         if matches!(change, Change::Listed(_)) {
-                            info.setting_view = None;
+                            info.on_top = OnTop::Nothing;
                         }
                         self.setting_view_error(error);
                         // What was shown ahead of the answer is not true; look again.
@@ -3259,7 +2889,7 @@ impl App {
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
             return;
         };
-        match &mut info.setting_view {
+        match info.on_top.page_mut() {
             Some(SettingSubview::EncryptConfirm { error, .. }) => *error = Some(message),
             Some(SettingSubview::Picture { error, notice, .. }) => {
                 *error = Some(message);
@@ -3337,7 +2967,7 @@ impl App {
             &details.allow,
             joined.into_iter().filter(|(id, _)| *id != info.room_id),
         );
-        info.setting_view = Some(SettingSubview::JoinSpaces {
+        info.on_top = OnTop::Page(SettingSubview::JoinSpaces {
             rule,
             rows,
             selected: 0,
@@ -3355,7 +2985,7 @@ impl App {
                 focus,
                 error,
                 ..
-            }) = &mut info.setting_view
+            }) = info.on_top.page_mut()
             && let Some(row) = rows.get_mut(idx)
         {
             row.on = !row.on;
@@ -3369,7 +2999,7 @@ impl App {
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
             return;
         };
-        let Some(SettingSubview::JoinSpaces { rule, rows, .. }) = &info.setting_view else {
+        let Some(SettingSubview::JoinSpaces { rule, rows, .. }) = info.on_top.page() else {
             return;
         };
         let rule = *rule;
@@ -3386,7 +3016,7 @@ impl App {
         let (add, remove) = (ids(true), ids(false));
         let current = info.details.as_ref().and_then(|d| d.join_rule);
         if current == Some(rule) && add.is_empty() && remove.is_empty() {
-            info.setting_view = None;
+            info.on_top = OnTop::Nothing;
             return;
         }
         let room_id = info.room_id.clone();
@@ -3420,7 +3050,7 @@ impl App {
                     );
                     return;
                 }
-                info.setting_view = Some(join_rule_view(details.join_rule));
+                info.on_top = OnTop::Page(join_rule_view(details.join_rule));
             }
             RoomSetting::GuestAccess => {
                 if !editable {
@@ -3433,12 +3063,12 @@ impl App {
                     .known()
                     .and_then(|cur| RoomGuestAccess::ALL.iter().position(|g| g == cur))
                     .unwrap_or(0);
-                info.setting_view = Some(SettingSubview::GuestAccess { selected });
+                info.on_top = OnTop::Page(SettingSubview::GuestAccess { selected });
             }
             RoomSetting::Directory => match info.listed.value() {
                 // On Cancel: making a room public takes a step more.
                 Some(Ok(false)) => {
-                    info.setting_view = Some(SettingSubview::ListConfirm {
+                    info.on_top = OnTop::Page(SettingSubview::ListConfirm {
                         focus: 2,
                         scroll: 0,
                     });
@@ -3459,7 +3089,7 @@ impl App {
                     .history_visibility
                     .and_then(|cur| RoomHistory::ALL.iter().position(|h| *h == cur))
                     .unwrap_or(0);
-                info.setting_view = Some(SettingSubview::History { selected });
+                info.on_top = OnTop::Page(SettingSubview::History { selected });
             }
             RoomSetting::Encryption => {
                 if details.encrypted == Some(true) {
@@ -3476,7 +3106,7 @@ impl App {
                         Some("You do not have permission to turn on encryption.".to_owned());
                     return;
                 }
-                info.setting_view = Some(SettingSubview::EncryptConfirm {
+                info.on_top = OnTop::Page(SettingSubview::EncryptConfirm {
                     confirm: LineEdit::new().with_max_bytes(16),
                     focus: 0,
                     error: None,
@@ -3488,7 +3118,7 @@ impl App {
                         Some("You do not have permission to change the room picture.".to_owned());
                     return;
                 }
-                info.setting_view = Some(SettingSubview::Picture {
+                info.on_top = OnTop::Page(SettingSubview::Picture {
                     path: LineEdit::new().with_max_bytes(FIELD_MAX),
                     focus: 0,
                     error: None,
@@ -3498,7 +3128,7 @@ impl App {
             }
             RoomSetting::Addresses => {
                 info.address_guard = RowGuard::default();
-                info.setting_view = Some(SettingSubview::Addresses {
+                info.on_top = OnTop::Page(SettingSubview::Addresses {
                     input: LineEdit::new().with_max_bytes(FIELD_MAX),
                     focus: 0,
                     selected: 0,
@@ -3507,7 +3137,7 @@ impl App {
                 });
             }
             RoomSetting::Permissions => {
-                info.setting_view = Some(SettingSubview::Permissions {
+                info.on_top = OnTop::Page(SettingSubview::Permissions {
                     draft: PermissionsEdit::of(details.permissions),
                     selected: 0,
                     error: None,
@@ -3520,7 +3150,7 @@ impl App {
                     return;
                 }
                 // On Cancel: upgrading is for good, it takes a step more to do it.
-                info.setting_view = Some(SettingSubview::UpgradeConfirm {
+                info.on_top = OnTop::Page(SettingSubview::UpgradeConfirm {
                     focus: 2,
                     error: None,
                     scroll: 0,
@@ -3548,7 +3178,7 @@ impl App {
             .details
             .as_ref()
             .is_some_and(|d| d.canonical_alias.is_some());
-        match &mut info.setting_view {
+        match info.on_top.page_mut() {
             Some(
                 SettingSubview::JoinRule { selected }
                 | SettingSubview::GuestAccess { selected }
@@ -3582,7 +3212,7 @@ impl App {
                     }
                     KeyCode::Enter if plain => {
                         if *focus == 2 {
-                            info.setting_view = None;
+                            info.on_top = OnTop::Nothing;
                         } else {
                             self.submit_enable_encryption();
                         }
@@ -3780,7 +3410,7 @@ impl App {
             }) => {
                 if !can_edit_permissions {
                     if code == KeyCode::Enter && plain {
-                        info.setting_view = None;
+                        info.on_top = OnTop::Nothing;
                     }
                     return;
                 }
@@ -3823,7 +3453,7 @@ impl App {
                     }
                     KeyCode::Enter if plain => {
                         if *selected == max_sel {
-                            info.setting_view = None;
+                            info.on_top = OnTop::Nothing;
                         } else {
                             self.submit_permissions();
                         }
@@ -3843,7 +3473,7 @@ impl App {
             return;
         }
         let room_id = info.room_id.clone();
-        match &mut info.setting_view {
+        match info.on_top.page_mut() {
             Some(SettingSubview::JoinRule { selected }) => {
                 let Some(&rule) = RoomJoinRule::EDITABLE.get(idx) else {
                     return;
@@ -3860,7 +3490,7 @@ impl App {
                     return;
                 }
                 if info.details.as_ref().and_then(|d| d.join_rule) == Some(rule) {
-                    info.setting_view = None;
+                    info.on_top = OnTop::Nothing;
                     return;
                 }
                 self.send_room_setting(
@@ -3881,7 +3511,7 @@ impl App {
                 };
                 *selected = idx;
                 if info.guests.known() == Some(&access) {
-                    info.setting_view = None;
+                    info.on_top = OnTop::Nothing;
                     return;
                 }
                 self.send_room_setting(
@@ -3896,7 +3526,7 @@ impl App {
                 };
                 *selected = idx;
                 if info.details.as_ref().and_then(|d| d.history_visibility) == Some(visibility) {
-                    info.setting_view = None;
+                    info.on_top = OnTop::Nothing;
                     return;
                 }
                 self.send_room_setting(
@@ -3919,17 +3549,17 @@ impl App {
         if info.busy.is_some() {
             return;
         }
-        match &info.setting_view {
+        match info.on_top.page() {
             Some(SettingSubview::EncryptConfirm { .. }) => match slot {
                 1 => self.submit_enable_encryption(),
-                2 => info.setting_view = None,
+                2 => info.on_top = OnTop::Nothing,
                 _ => {}
             },
             Some(SettingSubview::Picture { .. }) => match slot {
                 1 => self.submit_room_avatar(),
                 2 => self.submit_remove_room_avatar(),
                 3 => {
-                    info.setting_view = None;
+                    info.on_top = OnTop::Nothing;
                     self.bump_modal_gen();
                     self.fs_queries.clear_avatar_and_drops();
                 }
@@ -3943,17 +3573,17 @@ impl App {
             },
             Some(SettingSubview::Permissions { .. }) => match slot {
                 0 => self.submit_permissions(),
-                1 => info.setting_view = None,
+                1 => info.on_top = OnTop::Nothing,
                 _ => {}
             },
             Some(SettingSubview::UpgradeConfirm { .. }) => match slot {
                 1 => self.submit_upgrade(),
-                2 => info.setting_view = None,
+                2 => info.on_top = OnTop::Nothing,
                 _ => {}
             },
             Some(SettingSubview::ListConfirm { .. }) => match slot {
                 1 => self.set_listed(true),
-                2 => info.setting_view = None,
+                2 => info.on_top = OnTop::Nothing,
                 _ => {}
             },
             Some(SettingSubview::JoinSpaces { .. }) => match slot {
@@ -3985,7 +3615,7 @@ impl App {
         if let Some(Modal::RoomInfo(info)) = &mut self.modal {
             info.error = None;
             info.notice = None;
-            if let Some(SettingSubview::UpgradeConfirm { error, .. }) = &mut info.setting_view {
+            if let Some(SettingSubview::UpgradeConfirm { error, .. }) = info.on_top.page_mut() {
                 *error = None;
             }
             info.wait_for(Pending::Upgrade(request), "Upgrading the room…");
@@ -4003,7 +3633,7 @@ impl App {
             return;
         }
         let room_id = info.room_id.clone();
-        let typed = match &info.setting_view {
+        let typed = match info.on_top.page() {
             Some(SettingSubview::EncryptConfirm { confirm, .. }) => {
                 confirm.as_str().trim().to_owned()
             }
@@ -4039,7 +3669,7 @@ impl App {
             error,
             notice,
             ..
-        }) = &mut info.setting_view
+        }) = info.on_top.page_mut()
         else {
             return;
         };
@@ -4072,7 +3702,7 @@ impl App {
 
     fn complete_room_avatar_path(&mut self) {
         let current = match &mut self.modal {
-            Some(Modal::RoomInfo(info)) => match &mut info.setting_view {
+            Some(Modal::RoomInfo(info)) => match info.on_top.page_mut() {
                 Some(SettingSubview::Picture {
                     path,
                     error,
@@ -4097,7 +3727,7 @@ impl App {
             return;
         }
         if let Some(Modal::RoomInfo(info)) = &mut self.modal
-            && let Some(SettingSubview::Picture { error, notice, .. }) = &mut info.setting_view
+            && let Some(SettingSubview::Picture { error, notice, .. }) = info.on_top.page_mut()
         {
             *error = None;
             *notice = Some("Looking…".to_owned());
@@ -4135,7 +3765,7 @@ impl App {
             error,
             notice,
             ..
-        }) = &mut info.setting_view
+        }) = info.on_top.page_mut()
         else {
             return;
         };
@@ -4178,7 +3808,7 @@ impl App {
                     );
                     return;
                 }
-                match &info.setting_view {
+                match info.on_top.page() {
                     Some(SettingSubview::Picture { path, picked, .. }) => (
                         info.room_id.clone(),
                         path.as_str().to_owned(),
@@ -4219,7 +3849,7 @@ impl App {
         }
         if let Some(Modal::RoomInfo(info)) = &mut self.modal {
             info.busy = Some("Checking picture…");
-            if let Some(SettingSubview::Picture { error, notice, .. }) = &mut info.setting_view {
+            if let Some(SettingSubview::Picture { error, notice, .. }) = info.on_top.page_mut() {
                 *error = None;
                 *notice = None;
             }
@@ -4253,7 +3883,7 @@ impl App {
             Some(Modal::RoomInfo(info))
                 if info.room_id == room_id
                     && info.pending.is_none()
-                    && matches!(info.setting_view, Some(SettingSubview::Picture { .. })) =>
+                    && matches!(info.on_top.page(), Some(SettingSubview::Picture { .. })) =>
             {
                 info.busy = None;
                 true
@@ -4309,7 +3939,7 @@ impl App {
             let Some(details) = &info.details else {
                 return None;
             };
-            let Some(SettingSubview::Addresses { input, .. }) = &info.setting_view else {
+            let Some(SettingSubview::Addresses { input, .. }) = info.on_top.page() else {
                 return None;
             };
             (
@@ -4543,7 +4173,7 @@ impl App {
         if !info.may_delete(&alias) {
             return;
         }
-        let Some(SettingSubview::Addresses { error, notice, .. }) = &mut info.setting_view else {
+        let Some(SettingSubview::Addresses { error, notice, .. }) = info.on_top.page_mut() else {
             return;
         };
         *error = None;
@@ -4565,7 +4195,7 @@ impl App {
         let Some(details) = &info.details else {
             return;
         };
-        let Some(SettingSubview::Permissions { draft, .. }) = &info.setting_view else {
+        let Some(SettingSubview::Permissions { draft, .. }) = info.on_top.page() else {
             return;
         };
         if let Err(err) = validate_permissions_draft(details, draft) {
@@ -4706,14 +4336,6 @@ fn demo_details(room: &crate::model::Room) -> RoomDetails {
         can_invite: false,
         members,
         ..RoomDetails::default()
-    }
-}
-
-fn display_user_label(name: &str, user_id: &str) -> String {
-    if name.is_empty() {
-        user_id.to_owned()
-    } else {
-        sanitize_line(name)
     }
 }
 
@@ -7076,7 +6698,7 @@ mod tests {
         assert!(sent(&mut commands).is_empty());
         assert!(info(&app).error.is_some());
         app.on_event(key(KeyCode::Esc));
-        assert!(info(&app).editing.is_none());
+        assert!(info(&app).on_top.field().is_none());
         // Topic: may be emptied.
         app.on_event(key(KeyCode::Down));
         app.on_event(key(KeyCode::Enter));
@@ -7758,7 +7380,7 @@ mod tests {
             assert_eq!(info(&app).current(), Some(row));
             app.on_event(key(KeyCode::Enter));
             app.on_event(InputEvent::Paste("y".repeat(FIELD_MAX + 10)));
-            let typed = info(&app).editing.as_ref().unwrap().1.len();
+            let typed = info(&app).on_top.field().unwrap().1.len();
             assert_eq!(
                 typed,
                 if row == InfoRow::Name {
@@ -7768,7 +7390,7 @@ mod tests {
                 }
             );
             app.on_event(key(KeyCode::Esc));
-            assert!(info(&app).editing.is_none());
+            assert!(info(&app).on_top.field().is_none());
         }
     }
 
@@ -7783,7 +7405,7 @@ mod tests {
         assert_eq!(info(&app).current(), Some(InfoRow::Name));
         app.on_event(key(KeyCode::Enter));
         type_text(&mut app, "!");
-        assert!(info(&app).editing.is_some());
+        assert!(info(&app).on_top.field().is_some());
         let mut plain = details();
         plain.can_rename = false;
         answer(
@@ -7793,12 +7415,12 @@ mod tests {
                 result: Ok(Box::new(plain)),
             },
         );
-        assert!(info(&app).editing.is_none());
+        assert!(info(&app).on_top.field().is_none());
         find(&screen(&mut app, &mut terminal), "no longer allowed");
         // Enter, meant to save the name, does nothing: the row is gone, and no other one is
         // highlighted for it.
         app.on_event(key(KeyCode::Enter));
-        assert!(info(&app).editing.is_none());
+        assert!(info(&app).on_top.field().is_none());
         assert!(
             sent(&mut commands)
                 .iter()
@@ -7941,7 +7563,7 @@ mod tests {
             app.on_event(key(KeyCode::Char(c)));
         }
         assert_eq!(
-            info(&app).editing.as_ref().unwrap().1,
+            info(&app).on_top.field().unwrap().1.as_str(),
             format!("Rats{clean}{clean}")
         );
         let text = screen(&mut app, &mut terminal);
@@ -8182,7 +7804,10 @@ mod tests {
             app.on_event(key(KeyCode::Down));
         }
         app.on_event(key(KeyCode::Enter));
-        assert!(matches!(info(&app).editing, Some((InfoRow::Name, _))));
+        assert!(matches!(
+            info(&app).on_top.field(),
+            Some((InfoRow::Name, _))
+        ));
         app.on_event(ctrl('u'));
         type_text(&mut app, "Big Rats");
         app.on_event(ctrl('a'));
@@ -8192,7 +7817,7 @@ mod tests {
         app.on_event(click(col + 4, row)); // after "Big" in "*Big Rats" -> before ' '
         app.on_event(key(KeyCode::Delete));
         assert_eq!(
-            info(&app).editing.as_ref().map(|(_, t)| t.as_str()),
+            info(&app).on_top.field().map(|(_, t)| t.as_str()),
             Some("*BigRats")
         );
         app.on_event(key(KeyCode::Esc)); // close inline edit
@@ -9373,7 +8998,7 @@ mod tests {
         find(&text, "[Upgrade room]");
         insta::assert_snapshot!("room_settings_upgrade_confirm", text);
         later_enter(&mut app);
-        assert!(info(&app).setting_view.is_none());
+        assert!(info(&app).on_top.page().is_none());
         assert!(sent(&mut commands).is_empty());
 
         // Confirmed: sent, and the popup waits for the answer.
@@ -9395,7 +9020,7 @@ mod tests {
                 result: Ok(Box::new(closed)),
             },
         );
-        assert!(info(&app).setting_view.is_some());
+        assert!(info(&app).on_top.page().is_some());
         answer(
             &mut app,
             ManageEvent::Opened {
@@ -9681,7 +9306,7 @@ mod tests {
         // Not known yet: nothing to change, and Enter says so.
         select(&mut app, InfoRow::Setting(RoomSetting::Directory));
         app.on_event(key(KeyCode::Enter));
-        assert!(info(&app).setting_view.is_none());
+        assert!(info(&app).on_top.page().is_none());
         assert!(sent(&mut commands).is_empty());
         find(&screen(&mut app, &mut terminal), "has not answered yet");
 
@@ -9795,13 +9420,13 @@ mod tests {
         // This one is encrypted.
         find(&text, "The messages stay encrypted");
         later_enter(&mut app);
-        assert!(info(&app).setting_view.is_none());
+        assert!(info(&app).on_top.page().is_none());
         assert!(sent(&mut commands).is_empty());
         // Esc leaves the question too, by the space bar it opens as well.
         app.on_event(key(KeyCode::Char(' ')));
-        assert!(info(&app).setting_view.is_some());
+        assert!(info(&app).on_top.page().is_some());
         app.on_event(key(KeyCode::Esc));
-        assert!(info(&app).setting_view.is_none());
+        assert!(info(&app).on_top.page().is_none());
         assert!(sent(&mut commands).is_empty());
 
         // Confirmed, and refused by the server: its words, and what holds is asked for.
@@ -9818,7 +9443,7 @@ mod tests {
             Change::Listed(true),
             Err("Could not list this in the public directory: not allowed (No.)".into()),
         );
-        assert!(info(&app).setting_view.is_none());
+        assert!(info(&app).on_top.page().is_none());
         let text = screen(&mut app, &mut terminal);
         find(&text, "Could not list this in the public directory");
         find(&text, "not allowed (No.)");
@@ -9850,7 +9475,7 @@ mod tests {
 
         // Taken off at once.
         later_enter(&mut app);
-        assert!(info(&app).setting_view.is_none());
+        assert!(info(&app).on_top.page().is_none());
         assert!(matches!(
             sent(&mut commands).as_slice(),
             [ManageCmd::SetListed { listed: false, .. }]
@@ -9873,9 +9498,9 @@ mod tests {
         let request = asked_access(&mut commands);
         select(&mut app, InfoRow::Setting(RoomSetting::Directory));
         app.on_event(key(KeyCode::Enter));
-        assert!(info(&app).setting_view.is_some());
+        assert!(info(&app).on_top.page().is_some());
         answer(&mut app, access(ROOM, request, Ok(true), no()));
-        assert!(info(&app).setting_view.is_none());
+        assert!(info(&app).on_top.page().is_none());
         assert!(info(&app).notice.is_some());
         assert!(sent(&mut commands).is_empty());
     }
@@ -9899,13 +9524,13 @@ mod tests {
         find(&text, "The server may refuse");
         app.on_event(key(KeyCode::Up));
         app.on_event(key(KeyCode::Enter));
-        assert!(info(&app).setting_view.is_none());
+        assert!(info(&app).on_top.page().is_none());
         assert!(info(&app).error.is_some());
         app.on_event(key(KeyCode::Down));
         app.on_event(key(KeyCode::Enter));
         assert!(info(&app).error.is_none());
         assert!(matches!(
-            info(&app).setting_view,
+            info(&app).on_top.page(),
             Some(SettingSubview::ListConfirm { focus: 2, .. })
         ));
     }
@@ -9923,7 +9548,7 @@ mod tests {
         find(&text, "people without an account");
         // What it is already changes nothing.
         later_enter(&mut app);
-        assert!(info(&app).setting_view.is_none());
+        assert!(info(&app).on_top.page().is_none());
         assert!(sent(&mut commands).is_empty());
 
         later_enter(&mut app);
@@ -9941,18 +9566,18 @@ mod tests {
             Change::GuestAccess(RoomGuestAccess::Forbidden),
             Ok(()),
         );
-        assert!(info(&app).setting_view.is_none());
+        assert!(info(&app).on_top.page().is_none());
         let text = screen(&mut app, &mut terminal);
         find(&text, "Guest access    Forbidden");
         find(&text, "Guest access updated");
 
         // The right goes while the choice is open: so does the choice.
         later_enter(&mut app);
-        assert!(info(&app).setting_view.is_some());
+        assert!(info(&app).on_top.page().is_some());
         let mut weak = open_to_change();
         weak.settings_power.can_guests = false;
         tell(&mut app, weak);
-        assert!(info(&app).setting_view.is_none());
+        assert!(info(&app).on_top.page().is_none());
         assert!(info(&app).error.is_some());
     }
 
@@ -10008,7 +9633,7 @@ mod tests {
         // Esc goes back to the rules, on the one it came from, then out.
         app.on_event(key(KeyCode::Esc));
         assert!(matches!(
-            info(&app).setting_view,
+            info(&app).on_top.page(),
             Some(SettingSubview::JoinRule { selected: 3 })
         ));
         later_enter(&mut app);
@@ -10025,7 +9650,7 @@ mod tests {
         assert_eq!(add, [CHEESE, MICE]);
         assert!(remove.is_empty());
         changed(&mut app, Change::JoinRule, Ok(()));
-        assert!(info(&app).setting_view.is_none());
+        assert!(info(&app).on_top.page().is_none());
     }
 
     fn allowed(id: &str, name: Option<&str>) -> crate::matrix::AllowedSpace {
@@ -10071,7 +9696,7 @@ mod tests {
         assert!(!text.contains("theirs"), "{text}");
         // As it is: nothing to save.
         later_enter(&mut app);
-        assert!(info(&app).setting_view.is_none());
+        assert!(info(&app).on_top.page().is_none());
         assert!(sent(&mut commands).is_empty());
 
         // Mice out, Cheese in; what the user is not in is not named, and stays.
@@ -10108,13 +9733,13 @@ mod tests {
         later_enter(&mut app);
         later_enter(&mut app);
         assert!(matches!(
-            info(&app).setting_view,
+            info(&app).on_top.page(),
             Some(SettingSubview::JoinSpaces { .. })
         ));
         let mut weak = restricted(vec![theirs()]);
         weak.settings_power.can_join_rule = false;
         tell(&mut app, weak);
-        assert!(info(&app).setting_view.is_none());
+        assert!(info(&app).on_top.page().is_none());
         find(
             &screen(&mut app, &mut terminal),
             "no longer allowed to change who can join",
@@ -10158,7 +9783,7 @@ mod tests {
             "Not possible in this room: needs room version 10 or newer.",
         );
         assert!(matches!(
-            info(&app).setting_view,
+            info(&app).on_top.page(),
             Some(SettingSubview::JoinRule { selected: 4 })
         ));
         assert!(sent(&mut commands).is_empty());
@@ -10178,7 +9803,7 @@ mod tests {
         tell(&mut app, custom);
         app.on_event(key(KeyCode::Enter));
         assert!(matches!(
-            info(&app).setting_view,
+            info(&app).on_top.page(),
             Some(SettingSubview::JoinSpaces {
                 rule: RoomJoinRule::KnockRestricted,
                 ..
@@ -10203,7 +9828,7 @@ mod tests {
         find(&text, "Members of a space · too many to show (read-only)");
         find(&text, "is too long to be changed");
         app.on_event(key(KeyCode::Enter));
-        assert!(info(&app).setting_view.is_none());
+        assert!(info(&app).on_top.page().is_none());
         assert!(info(&app).error.is_some());
 
         // Left over under a plain rule, it only stands in the way of the rules that use it.
@@ -10227,13 +9852,13 @@ mod tests {
         app.on_event(key(KeyCode::Enter));
         click_on(&mut app, &mut terminal, "Members of a space");
         assert!(matches!(
-            info(&app).setting_view,
+            info(&app).on_top.page(),
             Some(SettingSubview::JoinSpaces { .. })
         ));
         let mut grown = open_to_change();
         grown.allow.locked = Some(crate::matrix::AllowLock::TooLong);
         tell(&mut app, grown);
-        assert!(info(&app).setting_view.is_none());
+        assert!(info(&app).on_top.page().is_none());
         assert_eq!(
             info(&app).error.as_deref(),
             Some(crate::matrix::AllowLock::TooLong.reason())
@@ -10298,7 +9923,7 @@ mod tests {
                 assert!(text.contains("▸ "), "{size} {rule:?}: {text}");
             }
             assert!(matches!(
-                info(&app).setting_view,
+                info(&app).on_top.page(),
                 Some(SettingSubview::JoinRule { selected: 4 })
             ));
 
@@ -10386,7 +10011,7 @@ mod tests {
         find(&text, "have not arrived yet");
         assert!(!text.contains("permission to upgrade"), "{text}");
         app.on_event(key(KeyCode::Enter));
-        assert!(info(&app).setting_view.is_none());
+        assert!(info(&app).on_top.page().is_none());
         assert_eq!(
             info(&app).error.as_deref(),
             Some(crate::manage::PERMISSIONS_NOT_YET)
@@ -10404,7 +10029,7 @@ mod tests {
         find(&text, "version 10 · upgrade…");
         app.on_event(key(KeyCode::Enter));
         assert!(matches!(
-            info(&app).setting_view,
+            info(&app).on_top.page(),
             Some(SettingSubview::UpgradeConfirm { .. })
         ));
     }
@@ -10444,7 +10069,7 @@ mod tests {
         find(&text, "version 10 (bridged)");
         find(&text, "A bridged room can't be upgraded here.");
         app.on_event(key(KeyCode::Enter));
-        assert!(info(&app).setting_view.is_none());
+        assert!(info(&app).on_top.page().is_none());
         assert_eq!(
             info(&app).error.as_deref(),
             Some(crate::manage::BRIDGED_NO_UPGRADE)
@@ -10474,14 +10099,14 @@ mod tests {
         }
         app.on_event(key(KeyCode::Enter));
         assert!(matches!(
-            info(&app).setting_view,
+            info(&app).on_top.page(),
             Some(SettingSubview::UpgradeConfirm { .. })
         ));
         app.on_matrix(MatrixEvent::RoomBridges {
             room_id: ROOM.into(),
             networks: vec!["Signal".into()],
         });
-        assert!(info(&app).setting_view.is_none());
+        assert!(info(&app).on_top.page().is_none());
         assert_eq!(
             info(&app).error.as_deref(),
             Some(crate::manage::BRIDGED_NO_UPGRADE)
@@ -10591,7 +10216,7 @@ mod tests {
             change: Change::JoinRule,
             result: Ok(()),
         }));
-        assert!(info(&app).setting_view.is_none());
+        assert!(info(&app).on_top.page().is_none());
 
         // A private (or unknown) join rule is clearly read-only and refuses editing.
         let mut private = base_details();
@@ -10606,7 +10231,7 @@ mod tests {
             i.select(InfoRow::Setting(RoomSetting::JoinRule));
         }
         later_enter(&mut app);
-        assert!(info(&app).setting_view.is_none());
+        assert!(info(&app).on_top.page().is_none());
         assert!(info(&app).error.is_some());
 
         // Restore editable details.
@@ -10674,7 +10299,7 @@ mod tests {
             i.select(InfoRow::Setting(RoomSetting::Encryption));
         }
         later_enter(&mut app);
-        assert!(info(&app).setting_view.is_none());
+        assert!(info(&app).on_top.page().is_none());
         let text = screen(&mut app, &mut terminal);
         find(&text, "on · cannot be turned off");
 
@@ -10700,7 +10325,7 @@ mod tests {
         let prefix = pic_dir.join("room-cr").display().to_string();
         type_text(&mut app, &prefix);
         app.on_event(key(KeyCode::Tab));
-        if let Some(SettingSubview::Picture { path, .. }) = &info(&app).setting_view {
+        if let Some(SettingSubview::Picture { path, .. }) = info(&app).on_top.page() {
             assert_eq!(path.as_str(), pic_file.display().to_string());
         } else {
             panic!("expected Picture subview");
@@ -10728,7 +10353,7 @@ mod tests {
         // Mid-edit permission withdrawal closes Picture subview.
         later_enter(&mut app);
         assert!(matches!(
-            info(&app).setting_view,
+            info(&app).on_top.page(),
             Some(SettingSubview::Picture { .. })
         ));
         let mut no_pic = base_details();
@@ -10737,7 +10362,7 @@ mod tests {
             room_id: ROOM.into(),
             result: Ok(Box::new(no_pic)),
         }));
-        assert!(info(&app).setting_view.is_none());
+        assert!(info(&app).on_top.page().is_none());
         assert!(info(&app).error.is_some());
 
         // Remove existing picture.
@@ -10789,7 +10414,7 @@ mod tests {
         }));
         // Stays open on Addresses and clears input.
         assert!(matches!(
-            info(&app).setting_view,
+            info(&app).on_top.page(),
             Some(SettingSubview::Addresses { .. })
         ));
 
@@ -10845,7 +10470,7 @@ mod tests {
         find(&text, "Delete local #local:example.org?");
         app.on_event(key(KeyCode::Esc));
         assert!(matches!(
-            info(&app).setting_view,
+            info(&app).on_top.page(),
             Some(SettingSubview::Addresses { .. })
         ));
         assert_eq!(app.window_asks(), None);
@@ -10867,7 +10492,7 @@ mod tests {
             result: Ok(()),
         }));
         app.on_event(key(KeyCode::Esc));
-        assert!(info(&app).setting_view.is_none());
+        assert!(info(&app).on_top.page().is_none());
 
         // 6. Direct chat toggle via Space.
         if let Some(Modal::RoomInfo(i)) = &mut app.modal {
@@ -10947,7 +10572,7 @@ mod tests {
             change: Change::Permissions,
             result: Ok(()),
         }));
-        assert!(info(&app).setting_view.is_none());
+        assert!(info(&app).on_top.page().is_none());
 
         // Read-only permissions view when can_permissions is false.
         let mut plain_member = base_details();
@@ -10961,7 +10586,7 @@ mod tests {
         let text = screen(&mut app, &mut terminal);
         find(&text, "Read-only: you do not have permission");
         later_enter(&mut app);
-        assert!(info(&app).setting_view.is_none());
+        assert!(info(&app).on_top.page().is_none());
         assert!(sent(&mut commands).is_empty());
     }
 

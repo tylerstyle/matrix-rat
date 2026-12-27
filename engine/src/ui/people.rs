@@ -9,8 +9,8 @@ use super::hit::{HitId, InputTarget};
 use super::image::{Avatar, avatar_tile, draw_avatar};
 use super::modal::{button, centered, field, popup, row};
 use super::roominfo::{
-    BAN_PROMPT_ROWS, Words, ask, draw_ban_prompt, draw_role_chooser, draw_words, more_after,
-    role_chooser_rows,
+    BAN_PROMPT_ROWS, RoleQuestion, RoleRows, Words, ask, at_stake, draw_ban_prompt,
+    draw_role_chooser, draw_words, more_after, title_naming, title_room,
 };
 use crate::app::App;
 use crate::app::question::About;
@@ -47,12 +47,21 @@ pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut U
         Some(About::Row(question)) => info.confirm_prompt(question, app.key_bar),
         _ => None,
     };
-    let footer = if info.ban_prompt.is_some() || info.role_chooser.is_some() || question.is_some() {
+    let footer = if info.on_top.is_open() || question.is_some() {
         "Enter apply · Esc cancel"
     } else {
         "↑↓ select · Enter · c copy ID · Esc close"
     };
-    let inner = popup(frame, app, area, rect, "User info", footer);
+    let title = match at_stake(app, info.on_top.reason()) {
+        Some(user_id) => title_naming(
+            "User info",
+            &info.display_name(),
+            &user_id,
+            title_room(rect),
+        ),
+        None => "User info".to_owned(),
+    };
+    let inner = popup(frame, app, area, rect, &title, footer);
     let theme = app.theme.clone();
     if inner.width < 10 || inner.height == 0 {
         return;
@@ -183,15 +192,18 @@ pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut U
     // A prompt has what the keys act on: in a low window the list gives way to it, down to
     // one row.
     let status = inner.height >= 4;
-    let prompt_rows: usize = if let Some(chooser) = &info.role_chooser {
-        role_chooser_rows(chooser, room)
-    } else if info.ban_prompt.is_some() {
-        BAN_PROMPT_ROWS
+    let height = inner.height as usize;
+    let most = height.saturating_sub(usize::from(status) + 1);
+    let role_question = RoleQuestion::open(app, room);
+    let rows = |it| RoleRows::new(it, room, most, role_question.as_ref());
+    let role_rows = info.on_top.roles().map(rows).unwrap_or_default();
+    let prompt_rows: usize = if info.on_top.roles().is_some() {
+        role_rows.all()
+    } else if info.on_top.reason().is_some() {
+        BAN_PROMPT_ROWS.min(most)
     } else {
         0
     };
-    let height = inner.height as usize;
-    let prompt_rows = prompt_rows.min(height.saturating_sub(usize::from(status) + 1));
     let page = height
         .saturating_sub(usize::from(status) + prompt_rows)
         .max(1);
@@ -231,7 +243,7 @@ pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut U
             if info.selected == 0 && line < page {
                 info.scroll = 0;
             } else if line < info.scroll + 1 {
-                info.scroll = line.saturating_sub(1);
+                info.scroll = line.saturating_sub(usize::from(page > 1));
             } else if line >= info.scroll + page {
                 info.scroll = line + 1 - page;
             }
@@ -246,7 +258,7 @@ pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut U
         Words {
             lines: if status { vec![line] } else { Vec::new() },
             top: inner.height - u16::from(status),
-            listed: page,
+            listed: page.min(height.saturating_sub(usize::from(status) + prompt_rows)),
             more,
         }
     };
@@ -384,7 +396,7 @@ pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut U
         height: inner.height - u16::from(status),
         ..inner
     };
-    if let Some(prompt) = &mut info.ban_prompt {
+    if let Some(prompt) = info.on_top.reason_mut() {
         let at = draw_ban_prompt(
             frame,
             app,
@@ -396,13 +408,13 @@ pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut U
             HitId::UserInfoBanSubmit,
         );
         cursor = at.or(cursor);
-    } else if let Some(chooser) = &mut info.role_chooser {
+    } else if let Some(chooser) = info.on_top.roles_mut() {
         draw_role_chooser(
             frame,
             app,
             &theme,
             prompt_area,
-            prompt_rows,
+            role_rows,
             chooser,
             HitId::UserInfoRoleOption,
         );
@@ -433,10 +445,10 @@ fn user_status_text(
     if let Some(notice) = &info.notice {
         return (sanitize_line(notice), Role::StatusOk);
     }
-    if info.ban_prompt.is_some() {
+    if info.on_top.reason().is_some() {
         return ("Enter to ban, Esc to cancel".to_owned(), Role::Muted);
     }
-    if info.role_chooser.is_some() {
+    if info.on_top.roles().is_some() {
         return (
             "↑↓ choose · Enter apply · Esc cancel".to_owned(),
             Role::Muted,

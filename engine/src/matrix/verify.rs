@@ -48,6 +48,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use super::crypto_handle::CryptoHandle;
 use super::on_server::{self, NoState};
+use super::own_keys::{self, OwnKeys};
 use super::own_lists::{DirectChats, NotChanged};
 use super::recovery::{NotPublished, publish};
 use super::{MatrixEvent, RecoveryStatus, Secret, recovery_status};
@@ -124,6 +125,8 @@ pub struct Security {
     pub devices: usize,
     pub recovery: RecoveryStatus,
     pub backup: BackupStatus,
+    /// Whether others can encrypt for this device ([`super::own_keys`]).
+    pub own_keys: OwnKeys,
 }
 
 impl Default for Security {
@@ -138,6 +141,7 @@ impl Default for Security {
             devices: 0,
             recovery: RecoveryStatus::Unknown,
             backup: BackupStatus::Inactive,
+            own_keys: OwnKeys::There,
         }
     }
 }
@@ -610,6 +614,8 @@ pub struct Verifier {
     tasks: JoinSet<()>,
     /// Asks the status watcher to look again.
     refresh: Arc<Notify>,
+    /// What the look at this device's own keys found.
+    own_keys: own_keys::Found,
     /// Rations the wakes made for messages that cannot be decrypted.
     key_wakes: Arc<Mutex<KeyRequestWakes>>,
     /// Has the SDK send what it queued; see [`send_queued`].
@@ -868,12 +874,14 @@ impl Verifier {
             let poke = poke.clone();
             async move { poke.notify_one() }
         });
+        let own_keys = own_keys::Found::new(refresh.clone(), wake.clone());
         let mut tasks = JoinSet::new();
         {
             let client = client.clone();
             let events = events.clone();
             let refresh = refresh.clone();
             let askable = askable.clone();
+            let own_keys = own_keys.clone();
             tasks.spawn(async move {
                 crate::reply_guard::supervise_background_loop(
                     "verify::watch_security",
@@ -883,6 +891,7 @@ impl Verifier {
                             events.clone(),
                             refresh.clone(),
                             askable.clone(),
+                            own_keys.clone(),
                         )
                     },
                 )
@@ -925,11 +934,17 @@ impl Verifier {
             running: None,
             tasks,
             refresh,
+            own_keys,
             key_wakes,
             hurry,
             #[cfg(test)]
             key_wait: &KEY_WAIT,
         }
+    }
+
+    /// Where the look at this device's own keys tells what it found.
+    pub(super) fn own_keys(&self) -> own_keys::Found {
+        self.own_keys.clone()
     }
 
     /// With what the whole session changes its direct chats by.
@@ -2969,6 +2984,7 @@ async fn watch_security(
     events: crate::matrix::MatrixEventTx,
     refresh: Arc<Notify>,
     askable: Arc<AtomicBool>,
+    own_keys: own_keys::Found,
 ) {
     let Some(user_id) = client.user_id().map(ToOwned::to_owned) else {
         return;
@@ -2988,7 +3004,8 @@ async fn watch_security(
     let mut checks = IdentityChecks::default();
     let mut last = None;
     loop {
-        let now = security(&client, &user_id, &mut checks).await;
+        let mut now = security(&client, &user_id, &mut checks).await;
+        now.own_keys = own_keys.get();
         askable.store(can_ask_for_keys(&client).await, Ordering::Relaxed);
         if last != Some(now) {
             tracing::info!(?now, "encryption status");
@@ -3218,6 +3235,8 @@ async fn security(client: &Client, user_id: &UserId, checks: &mut IdentityChecks
         devices,
         recovery: recovery_here(client).await,
         backup,
+        // (Not this one's to know: see `watch_security`.)
+        own_keys: OwnKeys::There,
     }
 }
 

@@ -409,6 +409,24 @@ async fn what_was_not_told_is_told_at_the_next_start() {
     assert_eq!(draft(&client, ROOM, None).await, "hello");
 }
 
+/// A note may say that something was not told, and not what: that is no news.
+#[tokio::test(flavor = "multi_thread")]
+async fn of_nothing_that_was_not_told_nothing_is_said() {
+    let folder = Folder::new("nothing-untold");
+    let client = session_in(&[ROOM]).await;
+    let store = client.state_store();
+    let nothing = Note {
+        untold: Some(Untold::default()),
+        ..Note::default()
+    };
+    let nothing = serde_json::to_vec(&nothing).unwrap();
+    for raw in [nothing, br#"{"untold":{}}"#.to_vec()] {
+        store.set_custom_value_no_read(NOTE, raw).await.unwrap();
+        assert!(read_note(store).await.unwrap().untold.is_some());
+        assert!(takes(&client, &folder).await.is_none());
+    }
+}
+
 /// Everything else is counted: a file once, whatever its parts are.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_cannot_be_a_draft_is_counted() {
@@ -850,6 +868,16 @@ async fn the_longest_note_is_read_again() {
     note.taken = vec!["x".repeat(MAX_NOTE_BYTES)];
     assert!(write_note(store, &note).await.is_err());
     assert_eq!(read_note(store).await.unwrap().taken.len(), MAX_TAKEN);
+
+    // Nor is one read that is there all the same.
+    let mut raw = br#"{"taken":[]}"#.to_vec();
+    raw.resize(MAX_NOTE_BYTES, b' ');
+    let there = store.set_custom_value_no_read(NOTE, raw.clone());
+    there.await.unwrap();
+    assert!(read_note(store).await.unwrap().taken.is_empty());
+    raw.push(b' ');
+    store.set_custom_value_no_read(NOTE, raw).await.unwrap();
+    assert!(read_note(store).await.is_err());
 }
 
 /// A session that took texts ends for good itself: those still unsent go on to the next, those

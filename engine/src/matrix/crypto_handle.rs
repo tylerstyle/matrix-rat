@@ -34,7 +34,8 @@ use matrix_sdk::ruma::events::secret::request::SecretName;
 use matrix_sdk::ruma::events::{AnyMessageLikeEvent, AnyTimelineEvent, AnyToDeviceEvent};
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{
-    MilliSecondsSinceUnixEpoch, OwnedUserId, RoomId, TransactionId, UserId, assign,
+    MilliSecondsSinceUnixEpoch, OneTimeKeyAlgorithm, OwnedUserId, RoomId, TransactionId, UInt,
+    UserId, assign,
 };
 use matrix_sdk::{Client, ClientBuildError, ClientBuilder};
 use matrix_sdk_base::cross_process_lock::CrossProcessLockConfig;
@@ -159,6 +160,33 @@ impl CryptoHandle {
             tracing::warn!(why = %crate::logsafe::kind_any(&err.into()), "could not take in a step of a verification");
         }
         true
+    }
+
+    /// Tells the SDK that the server has no one-time keys of this device: it keeps that in its
+    /// store, makes new ones, and sends them with the encryption sync's next request. It
+    /// believes the last number it heard, and a server that forgot the device need not say by
+    /// itself that there are none.
+    pub(super) async fn no_one_time_keys_left(&self) {
+        let Some(inner) = self.inner.as_ref().and_then(Weak::upgrade) else {
+            return;
+        };
+        let machine = inner.olm_machine().await;
+        let Some(machine) = machine.as_ref() else {
+            return;
+        };
+        // (Named: a kind that is not is no news to the SDK.)
+        let none = BTreeMap::from([(OneTimeKeyAlgorithm::SignedCurve25519, UInt::from(0u32))]);
+        let changes = EncryptionSyncChanges {
+            to_device_events: Vec::new(),
+            changed_devices: &DeviceLists::new(),
+            one_time_keys_counts: &none,
+            unused_fallback_keys: None,
+            next_batch_token: None,
+        };
+        let taken = machine.receive_sync_changes_msc4186(changes, &inner.decryption_settings);
+        if let Err(err) = taken.await {
+            tracing::warn!(why = %crate::logsafe::kind_any(&err.into()), "could not count this device's one-time keys");
+        }
     }
 
     async fn say_done(&self, room: &RoomId, user: &UserId, flow: &str) -> bool {

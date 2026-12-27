@@ -3580,7 +3580,13 @@ async fn hears(
 ) -> Vec<Security> {
     home.lock().unwrap().down = true;
     let (tx, mut events) = crate::matrix::matrix_event_channel();
-    let watching = tokio::spawn(watch_security(client, tx, Arc::default(), Arc::default()));
+    let watching = tokio::spawn(watch_security(
+        client,
+        tx,
+        Arc::default(),
+        Arc::default(),
+        crate::matrix::own_keys::Found::new(Arc::default(), Arc::default()),
+    ));
     let mut said: Vec<Security> = Vec::new();
     let end = async {
         while !said.last().is_some_and(&there) {
