@@ -789,6 +789,84 @@ fn a_reason_or_a_role_is_for_whom_it_was_opened_for() {
     }
 }
 
+/// The connection went while a reason was typed: the window says so and keeps the reason, and
+/// the same key sends it when the connection is back. So with a role that was chosen.
+#[test]
+fn a_reason_or_a_role_waits_where_it_is_for_the_connection() {
+    let typed = |seat: &Seat| match &seat.app.modal {
+        Some(Modal::RoomInfo(info)) => info.ban_prompt.as_ref().map(|it| it.reason.clone()),
+        Some(Modal::UserInfo(popup)) => popup.ban_prompt.as_ref().map(|it| it.reason.clone()),
+        _ => None,
+    };
+    for (place, size) in PLACES.iter().flat_map(|p| SIZES.map(|size| (*p, size))) {
+        for change in [Change::Ban, Change::SetRole] {
+            let what = format!("{place:?} {size:?} {change:?}");
+            let mut seat = Seat::at(place, size, &bob(0));
+            match (place, change) {
+                (_, Change::SetRole) => {
+                    seat.open_roles();
+                    seat.key(KeyCode::Up);
+                }
+                (Place::RoomInfo, _) => seat.press(KeyCode::Char('b'), KeyModifiers::ALT),
+                (Place::UserInfo, _) => seat.choose(UserAction::Ban),
+            }
+            if change == Change::Ban {
+                seat.app.on_paste("spam");
+            }
+            seat.app.on_matrix(MatrixEvent::SessionRestarting);
+            seat.sent();
+            seat.key(KeyCode::Enter);
+            let text = seat.text();
+            assert!(text.contains("Not connected;"), "{what}\n{text}");
+            assert!(seat.sent().is_empty(), "{what}");
+            match change {
+                Change::Ban => {
+                    let typed = typed(&seat);
+                    let typed = typed.as_ref().map(|it| it.as_str());
+                    assert_eq!(typed, Some("spam"), "{what}");
+                    assert!(text.contains("› spam"), "{what}\n{text}");
+                }
+                _ => assert!(seat.roles().is_some(), "{what}"),
+            }
+            seat.app
+                .on_matrix(MatrixEvent::LoggedIn { user_id: ME.into() });
+            seat.sent();
+            seat.key(KeyCode::Enter);
+            let sent = seat.sent();
+            let its = |sent: &MatrixCmd| match sent {
+                MatrixCmd::Manage(ManageCmd::Ban { reason, .. }) => {
+                    change == Change::Ban && reason.as_deref() == Some("spam")
+                }
+                MatrixCmd::Manage(ManageCmd::SetRole { level, .. }) => {
+                    change == Change::SetRole && *level == 50
+                }
+                _ => false,
+            };
+            assert_eq!(
+                sent.iter().filter(|sent| its(sent)).count(),
+                1,
+                "{what}: {sent:?}"
+            );
+        }
+    }
+}
+
+/// The last admin is not asked either while nothing can be sent.
+#[test]
+fn the_last_admin_is_not_asked_for_nothing() {
+    for place in PLACES {
+        let mut seat = Seat::at(place, (80, 24), &me());
+        seat.open_roles();
+        seat.key(KeyCode::Down);
+        seat.app.on_matrix(MatrixEvent::SessionRestarting);
+        seat.key(KeyCode::Enter);
+        assert_eq!(ui::question_words(&seat.app), None, "{place:?}");
+        let why = "Not connected; try again once reconnected.";
+        assert_eq!(seat.error(), Some(why), "{place:?}");
+        assert!(seat.roles().is_some(), "{place:?}");
+    }
+}
+
 /// Whether to ignore somebody has nothing to do with the room: no answer about them there takes
 /// that question back.
 #[test]
@@ -1323,7 +1401,7 @@ Ban
   Banned: This user is already banned.
   NotKnown: This room's permissions have not arrived yet. Try again in a moment.
   Offline: Not connected; try again once reconnected.
-  ThenOffline: reason > Not connected; try again once reconnected.
+  ThenOffline: reason > reason + Not connected; try again once reconnected.
   Demo: The demo has no account to do this with.
   ThenNotAllowed, ThenGone: reason > You are no longer allowed to ban this member.
   ThenNotKnown: reason > This room's permissions have not arrived yet. Try again in a moment.
@@ -1344,7 +1422,7 @@ Role
   Myself: roles > asks + roles
   NotKnown: This room's permissions have not arrived yet. Try again in a moment.
   Offline: Not connected; try again once reconnected.
-  ThenOffline: roles > Not connected; try again once reconnected.
+  ThenOffline: roles > roles + Not connected; try again once reconnected.
   Demo: The demo has no account to do this with.
   ThenNotAllowed, ThenGone: roles > You are no longer allowed to change this role.
   ThenNotKnown: roles > This room's permissions have not arrived yet. Try again in a moment.
@@ -1385,7 +1463,7 @@ BanKnock
   NotAllowed: You are not allowed to ban this user.
   NotKnown: This room's permissions have not arrived yet. Try again in a moment.
   Offline: Not connected; try again once reconnected.
-  ThenOffline: reason > Not connected; try again once reconnected.
+  ThenOffline: reason > reason + Not connected; try again once reconnected.
   Demo: The demo has no account to do this with.
   ThenNotAllowed, ThenGone: reason > You are no longer allowed to ban this user.
   ThenNotKnown: reason > This room's permissions have not arrived yet. Try again in a moment.

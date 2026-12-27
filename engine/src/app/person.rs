@@ -86,9 +86,9 @@ impl App {
 
     /// Enter where the reason for a ban is typed, or the button beside it.
     pub(super) fn person_reason_given(&mut self) {
-        let prompt = match &mut self.modal {
-            Some(Modal::RoomInfo(info)) => info.ban_prompt.take(),
-            Some(Modal::UserInfo(popup)) => popup.ban_prompt.take(),
+        let prompt = match &self.modal {
+            Some(Modal::RoomInfo(info)) => info.ban_prompt.clone(),
+            Some(Modal::UserInfo(popup)) => popup.ban_prompt.clone(),
             _ => None,
         };
         let Some(prompt) = prompt else {
@@ -98,11 +98,27 @@ impl App {
             true => (PersonStep::BanKnock, Doing::BanKnock),
             false => (PersonStep::Ban, Doing::Ban),
         };
-        let Some(seat) = self.seat(step, Some(&prompt.user_id)) else {
-            return;
-        };
+        if let Some(seat) = self.still(step, &prompt.user_id) {
+            self.clear_subprompts();
+            self.person_does(doing, seat, prompt.reason.as_str());
+        }
+    }
+
+    /// Whom something was typed or chosen for, if `step` can be done to them now. If not, the
+    /// window says why, and what was typed or chosen stays.
+    fn still(&mut self, step: PersonStep, user_id: &str) -> Option<Seat> {
+        let seat = self.seat(step, Some(user_id))?;
         self.forget_what_was_said();
-        self.person_does(doing, seat, prompt.reason.as_str());
+        let offline = || self.offline_or_demo_reason().to_owned();
+        let why = person::refusal(step, &seat.person, LEAVE)
+            .or_else(|| (!self.worker_live()).then(offline));
+        match why {
+            Some(why) => {
+                self.refuse(why);
+                None
+            }
+            None => Some(seat),
+        }
     }
 
     /// A tap on a role in the list.
@@ -128,22 +144,18 @@ impl App {
             chooser.user_id.clone(),
             chooser.needs_last_admin_confirm(level),
         );
+        let Some(seat) = self.still(PersonStep::Role, &user_id) else {
+            return;
+        };
         if asks && !self.last_admin_pressed(&user_id, level) {
             return;
         }
-        let Some(seat) = self.seat(PersonStep::Role, Some(&user_id)) else {
-            return;
-        };
         self.clear_subprompts();
-        self.forget_what_was_said();
         self.person_does(Doing::Role(level), seat, "");
     }
 
     /// Sends what was decided about somebody, and has the window wait for the answer.
     fn person_does(&mut self, doing: Doing, seat: Seat, reason: &str) {
-        if !self.worker_live() {
-            return self.refuse(self.offline_or_demo_reason());
-        }
         let request = self.next_request();
         let user_id = seat.person.user_id;
         let (command, busy) = person::send(doing, request, seat.room_id, user_id, reason);

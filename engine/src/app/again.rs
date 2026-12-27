@@ -1701,13 +1701,9 @@ fn a_second_tap_on_the_same_role_gives_up_the_last_admins() {
                 panic!("room info");
             };
             info.select(InfoRow::Member(0));
-            let me = RoomMember {
-                user_id: "@alice:example.org".into(),
-                name: "Alice".into(),
-                power_level: 100,
-                own: true,
-                ..RoomMember::default()
-            };
+            let me = &mut info.details.as_mut().unwrap().members[0];
+            me.role_editable = true;
+            let me = me.clone();
             info.role_chooser = Some(RoleChooser::new(
                 &Person::from_member(&me, true),
                 Own {
@@ -2441,6 +2437,7 @@ fn asking_about_people() -> Vec<(&'static str, Screen, KeyEvent)> {
         name: "Alice".into(),
         power_level: 100,
         own: true,
+        role_editable: true,
         ..RoomMember::default()
     };
     let gives_it_up = || {
@@ -2461,21 +2458,29 @@ fn asking_about_people() -> Vec<(&'static str, Screen, KeyEvent)> {
                 panic!("room info");
             };
             info.select(row);
+            if chooser.is_some() {
+                info.details.as_mut().unwrap().members[0] = me();
+            }
             info.role_chooser = chooser;
             info.reveal = true;
         })
     };
     let user_info = |action: UserAction, chooser: Option<RoleChooser>| {
         Screen::open(SIZE, "user info idle", |app| {
-            let ctx = app.user_info_ctx("@bob:example.org");
+            // (Our own window, for what we would give up.)
+            let whom = match chooser {
+                Some(_) => "@alice:example.org",
+                None => "@bob:example.org",
+            };
+            let ctx = app.user_info_ctx(whom);
             let Some(Modal::UserInfo(popup)) = &mut app.modal else {
                 panic!("user info");
             };
+            popup.user_id = whom.to_owned();
+            popup.initial_member = chooser.is_some().then(me);
             let is_it = |row: &UserInfoRow| *row == UserInfoRow::Action(action);
             let at = popup.rows(&ctx).iter().position(is_it);
             popup.select(at.unwrap(), &ctx);
-            // (It is in the window of whoever gives it up, a member of the room.)
-            popup.initial_member = chooser.is_some().then(me);
             popup.role_chooser = chooser;
             popup.reveal = true;
         })
@@ -2496,7 +2501,7 @@ fn asking_about_people() -> Vec<(&'static str, Screen, KeyEvent)> {
         ),
         (
             "the last admin in user info",
-            user_info(UserAction::DirectChat, gives_it_up()),
+            user_info(UserAction::Role, gives_it_up()),
             enter,
         ),
     ]);
