@@ -365,13 +365,13 @@ impl App {
         }
     }
 
-    /// What was pressed at the highlighted row of Room info or user info cannot be done: the
-    /// window says why, and asks nothing any more.
+    /// What was pressed cannot be done: the window says why, and asks nothing any more.
     pub(super) fn refuse(&mut self, why: impl Into<String>) {
         self.asking.withdraw();
         let error = match &mut self.modal {
             Some(Modal::RoomInfo(info)) => &mut info.error,
             Some(Modal::UserInfo(popup)) => &mut popup.error,
+            Some(Modal::Keywords(popup)) => &mut popup.error,
             Some(Modal::Login(form)) => return form.set_attempt_error(why.into()),
             _ => return,
         };

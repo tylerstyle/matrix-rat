@@ -115,17 +115,13 @@ impl App {
         if popup.pending.is_some() {
             return;
         }
-        self.asking.withdraw();
         // "Loading…" says why nothing happens.
         let Some(list) = &popup.list else {
             return;
         };
         let keyword = match check_keyword(popup.input.as_str(), list, popup.total) {
             Ok(keyword) => keyword,
-            Err(error) => {
-                popup.error = Some(error);
-                return;
-            }
+            Err(error) => return self.refuse(error),
         };
         popup.error = None;
         if demo {
@@ -135,8 +131,7 @@ impl App {
             return;
         }
         if !worker_live {
-            popup.error = Some("Not connected; try again once reconnected.".to_owned());
-            return;
+            return self.refuse("Not connected; try again once reconnected.");
         }
         popup.pending = Some((request, Pending::Add(keyword.clone())));
         self.keywords.next_request = request;
@@ -561,6 +556,36 @@ mod tests {
         let (col, row) = find(&screen(&mut app, &mut terminal), "alpha");
         app.on_event(click(col, row));
         assert_eq!(popup(&app).selected_keyword(), Some("alpha"));
+    }
+
+    /// Enter adds what is typed: why it cannot is said in place of the question.
+    #[test]
+    fn enter_ends_the_question_of_a_keyword_whether_it_adds_one_or_says_why_not() {
+        let (mut app, mut terminal, mut commands) = with_list(&["alpha"]);
+        let asks = "“alpha” will no longer notify you";
+        app.on_event(key(KeyCode::Delete));
+        find(&screen(&mut app, &mut terminal), asks);
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(app.window_asks(), None);
+        let text = screen(&mut app, &mut terminal);
+        find(&text, "Type a word to add.");
+        assert!(!text.contains(asks), "{text}");
+        assert!(sent(&mut commands).is_empty());
+
+        type_text(&mut app, "beta");
+        app.on_event(key(KeyCode::Delete));
+        let text = screen(&mut app, &mut terminal);
+        find(&text, asks);
+        assert!(!text.contains("Type a word to add."), "{text}");
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(app.window_asks(), None);
+        let asked = sent(&mut commands);
+        assert!(
+            matches!(&asked[..], [KeywordsCmd::Add { keyword, .. }] if keyword == "beta"),
+            "{} commands",
+            asked.len()
+        );
+        find(&screen(&mut app, &mut terminal), "Adding…");
     }
 
     #[test]

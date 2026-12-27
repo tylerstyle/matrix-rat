@@ -3209,6 +3209,16 @@ fn the_login_does_not_ask_to_log_out_while_nothing_can_be_sent() {
             assert!(form.error.is_some(), "{what}\n{text}");
             assert_eq!(screen.app.question(), None, "{what}");
         }
+        // Going on to the button says nothing yet, and does not ask either.
+        let on_it = |screen: &Screen| match &screen.app.modal {
+            Some(Modal::Login(form)) => form.focus == LoginForm::LOGOUT_BUTTON,
+            _ => panic!("the login"),
+        };
+        while !on_it(&screen) {
+            screen.key(KeyCode::Tab);
+        }
+        assert_eq!(screen.app.question(), None, "{what}");
+        screen.key(KeyCode::Tab);
         // It broke off while it was asked: the press says so, too.
         screen.app.session_restarting = false;
         screen.key(KeyCode::Esc);
