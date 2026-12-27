@@ -12,8 +12,14 @@ use crate::devices::{KeysPopup, KeysStage};
 use crate::files::{Picked, Source};
 use crate::input::{InputEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crate::keymap::{Context, EditorStage, Keymap, Preset, parse_key};
-use crate::matrix::{MatrixCmd, MatrixHandle, RecoveryKey};
+use crate::lineedit::LineEdit;
+use crate::manage::{InfoPopup, InfoRow};
+use crate::matrix::{
+    Change, ManageCmd, ManageEvent, MatrixCmd, MatrixEvent, MatrixHandle, NotifyLevel, RecoveryKey,
+    RoomDetails, RoomImagePackInfo, RoomMember,
+};
 use crate::modal::{Modal, Setting, SettingKind, SettingsMenu};
+use crate::model::RoomKind;
 use crate::platform::Platform;
 use crate::recovery::ShownKey;
 use crate::time::given::GivenClock;
@@ -417,4 +423,74 @@ fn a_held_key_that_opens_a_field_in_its_window_is_not_typed_there() {
             "{what}"
         );
     }
+}
+
+/// The arrows are for some rows of Room info also while something stands in its field: each
+/// press is a change that is sent.
+#[test]
+fn a_held_arrow_changes_a_row_of_room_info_once_whatever_stands_in_its_field() {
+    let at = |row: InfoRow, filter: &str| {
+        let mut browser = Browser::new();
+        let mut info = InfoPopup::new("!room:example.org", "Room", RoomKind::Room);
+        info.set_details(RoomDetails {
+            notify: Some(NotifyLevel::All),
+            image_packs: vec![RoomImagePackInfo {
+                state_key: "cats".into(),
+                name: "Cats".into(),
+                emojis: 1,
+                stickers: 0,
+                is_enabled_globally: false,
+            }],
+            members: vec![RoomMember {
+                user_id: "@bob:example.org".into(),
+                name: "Bob".into(),
+                ..RoomMember::default()
+            }],
+            ..RoomDetails::default()
+        });
+        info.filter = LineEdit::from(filter);
+        info.select(row);
+        browser.app.modal = Some(Modal::RoomInfo(Box::new(info)));
+        browser.shown();
+        browser
+    };
+    let mut wrong = Vec::new();
+    for row in [
+        InfoRow::Notify,
+        InfoRow::ImagePack(0),
+        InfoRow::SettingsToggle,
+    ] {
+        for filter in ["", "bob"] {
+            for key in ["left", "right"].map(named) {
+                if !once(|| at(row, filter), key) {
+                    wrong.push(format!("{row:?} {filter:?} {:?}", key.code));
+                }
+            }
+        }
+    }
+    none(&wrong);
+    // Also where the server answers before the key comes again.
+    let mut browser = at(InfoRow::Notify, "bob");
+    browser.hold(named("right"), 0);
+    let mut sent = 0;
+    for _ in 0..TIMES {
+        while let Ok(command) = browser.commands.try_recv() {
+            if let MatrixCmd::Manage(ManageCmd::SetNotify { room_id, .. }) = command {
+                sent += 1;
+                let done = ManageEvent::Done {
+                    room_id,
+                    change: Change::Notify,
+                    result: Ok(()),
+                };
+                browser.app.on_matrix(MatrixEvent::Manage(done));
+            }
+        }
+        browser.again(named("right"));
+    }
+    assert_eq!(sent, 1);
+    // On a member they go through what is typed.
+    let mut browser = at(InfoRow::Member(0), "bob");
+    browser.hold(named("left"), 1);
+    browser.hold(named("backspace"), 0);
+    assert_eq!(browser.app.target_text().map(|it| it.1), Some("ob"));
 }

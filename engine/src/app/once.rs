@@ -113,6 +113,9 @@ impl App {
                     menu.current().kind() == SettingKind::Choice
                 }
                 Modal::Emoji(_) | Modal::QuickReact(_) => true,
+                Modal::RoomInfo(info) if plain && lists::on_first_page(info) => {
+                    edits && !info.row_has_arrows()
+                }
                 _ => edits,
             },
             // It is for the row, whatever stands in the field.

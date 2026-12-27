@@ -1543,11 +1543,7 @@ impl App {
             }
             _ => {
                 let keys = EditKeys {
-                    arrows: blind
-                        || !matches!(
-                            row,
-                            Some(InfoRow::Notify | InfoRow::SettingsToggle | InfoRow::ImagePack(_))
-                        ),
+                    arrows: !info.row_has_arrows(),
                     home_end: false,
                     delete: blind
                         || !matches!(
