@@ -9989,10 +9989,9 @@ impl App {
                 self.move_login_focus(|form| form.focus_slot(slot));
                 if let Some(Modal::Login(form)) = &mut self.modal
                     && form.busy.is_none()
+                    && let Some(field) = form.field_at_mut(slot)
                 {
-                    if let Some(field) = form.field_at_mut(slot) {
-                        field.place_at(rel_col, slot == 2);
-                    }
+                    field.place_at(rel_col, slot == 2);
                 }
             }
             InputTarget::Recovery => {

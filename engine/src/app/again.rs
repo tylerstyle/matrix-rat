@@ -3011,10 +3011,10 @@ fn a_question_is_open_only_where_it_can_be_read() {
 #[test]
 fn the_login_asks_with_all_that_is_lost_and_with_log_out_beside_it() {
     #[derive(Clone, Copy, Debug, PartialEq)]
-    enum Asked {
-        ByEsc,
-        ByTab,
-        ByPress,
+    enum By {
+        Esc,
+        Tab,
+        Press,
     }
     let button = HitId::Do(Action::LoginLogout);
     let named = [((100, 8), false), ((100, 14), false), ((41, 12), true)];
@@ -3026,13 +3026,13 @@ fn the_login_asks_with_all_that_is_lost_and_with_log_out_beside_it() {
         for bar in [false, true] {
             for window in LOGIN_AGAIN {
                 for stores in [0, 2] {
-                    for by in [Asked::ByEsc, Asked::ByTab, Asked::ByPress] {
+                    for by in [By::Esc, By::Tab, By::Press] {
                         let mut screen = login_again(window, stores);
                         turn_to(&mut screen, size, bar);
                         match by {
-                            Asked::ByEsc => screen.key(KeyCode::Esc),
-                            Asked::ByTab => screen.key(KeyCode::BackTab),
-                            Asked::ByPress => {
+                            By::Esc => screen.key(KeyCode::Esc),
+                            By::Tab => screen.key(KeyCode::BackTab),
+                            By::Press => {
                                 screen.app.perform(Action::LoginLogout);
                                 screen.draw();
                             }
@@ -3045,7 +3045,7 @@ fn the_login_asks_with_all_that_is_lost_and_with_log_out_beside_it() {
                             panic!("{what}");
                         };
                         let on_it = form.focus == LoginForm::LOGOUT_BUTTON;
-                        assert_eq!(on_it, by != Asked::ByEsc, "{what}");
+                        assert_eq!(on_it, by != By::Esc, "{what}");
                         assert!(!logs_out(&screen.sent()), "{what}");
                         let words = words_in_window(&screen);
                         if screen.app.question().is_none() {
@@ -3075,8 +3075,8 @@ fn the_login_asks_with_all_that_is_lost_and_with_log_out_beside_it() {
                             .collect();
                         assert_eq!(label, " Log out ", "{what}");
                         match by {
-                            Asked::ByEsc => screen.tap((at.x + 1, at.y)),
-                            Asked::ByTab | Asked::ByPress => screen.key(KeyCode::Enter),
+                            By::Esc => screen.tap((at.x + 1, at.y)),
+                            By::Tab | By::Press => screen.key(KeyCode::Enter),
                         }
                         assert!(logs_out(&screen.sent()), "{what}");
                     }
