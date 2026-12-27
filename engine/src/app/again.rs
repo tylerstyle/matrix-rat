@@ -3150,8 +3150,16 @@ fn a_role_is_not_chosen_while_something_is_under_way() {
             has(&mut screen, Some("Saving…"));
             screen.draw();
             screen.sent();
-            for _ in 0..2 {
-                press_and_see(&mut screen, key);
+            let option = match &screen.app.modal {
+                Some(Modal::RoomInfo(_)) => HitId::Do(Action::Manage(Click::RoleOption(1))),
+                _ => HitId::UserInfoRoleOption(1),
+            };
+            for clicked in [false, false, true, true] {
+                if clicked {
+                    click_on(&mut screen, option);
+                } else {
+                    press_and_see(&mut screen, key);
+                }
                 let sent = screen.sent();
                 assert!(sent.is_empty(), "{what}: {sent:?}");
                 assert_eq!(ui::question_words(&screen.app), None, "{what}");
