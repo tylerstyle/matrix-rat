@@ -183,14 +183,15 @@ impl Asking {
     }
 
     /// What the open question says is lost by a yes. Where that has become something else,
-    /// nobody has read it yet; where nothing is lost any more, there is nothing to read.
+    /// nobody has read it yet; where nothing is lost any more, there is nothing to read, and
+    /// what comes to be lost after that is news.
     fn loses(&mut self, losses: Option<String>) {
         let Some(open) = &mut self.open else {
             return;
         };
-        if open.shown.is_none() {
+        if open.shown.is_none() || losses.is_none() {
             open.losses = losses;
-        } else if losses.is_some() && losses != open.losses {
+        } else if losses != open.losses {
             open.losses = losses;
             open.by = By::Itself;
             open.shown = None;
@@ -567,16 +568,20 @@ mod tests {
         asking.loses(losses("a store"));
         asking.loses(losses("two stores"));
         shows(&mut asking);
-        // Not where it says the same, or less.
+        // Not where it says the same, or that nothing is lost any more.
+        let rested = |asking: &Asking| asking.open.as_ref().unwrap().has_rested();
         asking.loses(losses("two stores"));
         asking.loses(None);
-        asking.loses(losses("two stores"));
-        assert!(asking.open.as_ref().unwrap().has_rested());
-        asking.loses(losses("a store and messages"));
-        assert_eq!(asking.press(About::Logout, window), Pressed::Waits);
-        shows(&mut asking);
-        assert_eq!(asking.press(About::Logout, window), Pressed::Waits);
-        clock.pass(GUARD);
+        assert!(rested(&asking));
+        // Lost again after that, or something else: the screen said otherwise meanwhile.
+        for news in ["two stores", "a store and messages"] {
+            asking.loses(losses(news));
+            assert_eq!(asking.press(About::Logout, window), Pressed::Waits);
+            shows(&mut asking);
+            assert_eq!(asking.press(About::Logout, window), Pressed::Waits);
+            clock.pass(GUARD);
+            assert!(rested(&asking), "{news}");
+        }
         assert_eq!(asking.press(About::Logout, window), Pressed::Yes);
     }
 
