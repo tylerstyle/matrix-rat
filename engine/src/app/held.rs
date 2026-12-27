@@ -15,9 +15,12 @@
 //! neither, everywhere, and nothing that others see is sent by it: the second press of a double
 //! click on Enter would do it.
 //!
-//! A question that is asked in the window itself, by its own row or button, is answered by the
-//! next press at once after that moment: only where a key is said to be held does it wait to be
-//! let go of. (What a tap asks from outside of the window has [`InfoPopup::just_asked`].) So it
+//! A page that takes the place of another in the same window is a window here ([`Page`]), as is
+//! the question that a page of its own asks.
+//!
+//! A question that is asked at a row or button, which asks to be pressed again, is answered by
+//! the next press at once after that moment: only where a key is said to be held does it wait to
+//! be let go of. (What a tap asks from outside of the window has [`InfoPopup::just_asked`].) So it
 //! is with the other keys that ask and answer: Del at a row, and the ones that ignore a member
 //! or take a saved message off the list.
 //!
@@ -25,7 +28,7 @@
 //! down as the message box has the focus again, maybe with a draft in it, which others would get
 //! unfinished ([`App::is_still_down`]).
 
-use std::mem::Discriminant;
+use std::mem::{Discriminant, discriminant};
 use std::time::Duration;
 
 use super::App;
@@ -66,8 +69,70 @@ enum Kind {
 pub(super) struct Window {
     kind: Kind,
     opened: u64,
-    stage: Option<Stage>,
-    ban: bool,
+    page: Option<Page>,
+}
+
+/// A page that takes the place of the window's first one, and what is asked there: to Enter
+/// each is as good as a window of its own.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    New(Stage),
+    Setting(Discriminant<SettingSubview>),
+    Role,
+    Ban,
+    Sessions(Discriminant<SessionStage>),
+    Keys(Discriminant<KeysStage>),
+    Keybinds(Discriminant<EditorStage>),
+    Saved(Discriminant<SavedStage>),
+}
+
+/// The page that the window shows, where it has more than one.
+fn page_of(modal: &Modal) -> Option<Page> {
+    match modal {
+        Modal::New(form) => Some(Page::New(form.stage)),
+        Modal::RoomInfo(info) => {
+            let setting = || info.setting_view.as_ref().map(discriminant);
+            let role = || info.role_chooser.is_some().then_some(Page::Role);
+            let ban = info.ban_prompt.is_some().then_some(Page::Ban);
+            ban.or_else(role).or_else(|| setting().map(Page::Setting))
+        }
+        Modal::UserInfo(user) => {
+            let role = || user.role_chooser.is_some().then_some(Page::Role);
+            user.ban_prompt.is_some().then_some(Page::Ban).or_else(role)
+        }
+        Modal::Sessions(popup) => Some(Page::Sessions(discriminant(&popup.stage))),
+        Modal::Keys(popup) => Some(Page::Keys(discriminant(&popup.stage))),
+        Modal::Keybinds(editor) => Some(Page::Keybinds(discriminant(&editor.stage))),
+        Modal::Saved(popup) => Some(Page::Saved(discriminant(&popup.stage))),
+        // One page, or what comes next there comes by itself, or has a guard of its own.
+        Modal::Login(_)
+        | Modal::Recovery(_)
+        | Modal::Emoji(_)
+        | Modal::QuickReact(_)
+        | Modal::Settings(_)
+        | Modal::Verify(_)
+        | Modal::Search(_)
+        | Modal::Palette(_)
+        | Modal::GlobalSearch(_)
+        | Modal::OwnProfile(_)
+        | Modal::Menu(_)
+        | Modal::IgnoredUsers(_)
+        | Modal::Report(_)
+        | Modal::Pinned(_)
+        | Modal::ReasonConfirm(_)
+        | Modal::PollForm(_)
+        | Modal::PollVote(_)
+        | Modal::Stickers(_)
+        | Modal::Details(_)
+        | Modal::Threads(_)
+        | Modal::Keywords(_)
+        | Modal::Identities(_)
+        | Modal::Doctor(_)
+        | Modal::CrashNote(_)
+        | Modal::Collect(_)
+        | Modal::Gallery(_)
+        | Modal::Toast(_) => None,
+    }
 }
 
 /// Where Enter goes: the window that is open, or else what has the focus.
@@ -192,7 +257,7 @@ impl Asked {
 impl App {
     pub(super) fn window_open(&self) -> Option<Window> {
         let kind = match &self.modal {
-            Some(modal) => Kind::Modal(std::mem::discriminant(modal)),
+            Some(modal) => Kind::Modal(discriminant(modal)),
             None if self.help_open => Kind::Help,
             None if self.images.viewer_open() => Kind::Viewer,
             None => return None,
@@ -200,13 +265,7 @@ impl App {
         Some(Window {
             kind,
             opened: self.modal_gen,
-            stage: if let Some(Modal::New(form)) = &self.modal {
-                Some(form.stage)
-            } else {
-                None
-            },
-            ban: matches!(&self.modal, Some(Modal::UserInfo(user)) if user.ban_prompt.is_some())
-                || matches!(&self.modal, Some(Modal::RoomInfo(info)) if info.ban_prompt.is_some()),
+            page: self.modal.as_ref().and_then(page_of),
         })
     }
 

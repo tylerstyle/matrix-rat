@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use ratatui::layout::Position;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::App;
@@ -18,12 +19,14 @@ use crate::input::{
     InputEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
     MouseEventKind, ShellCommand,
 };
-use crate::manage::{Click, Confirm, InfoPopup, InfoRow, NewPopup, RoleChooser, Stage};
+use crate::manage::{
+    Click, Confirm, InfoPopup, InfoRow, NewPopup, RoleChooser, RoomSetting, Stage,
+};
 use crate::matrix::{
-    BackupStatus, DevicesCmd, DevicesEvent, EmoteCatalog, EmotePack, ManageCmd, ManageEvent,
-    MatrixCmd, MatrixEvent, MatrixHandle, PastMessages, PreviewJoinRule, PreviewMembership,
-    RecoveryStatus, RoomDetails, RoomKnockRequest, RoomMember, RoomPreview, Security, SpaceChild,
-    SpaceDetails, StickerItem,
+    BackupStatus, DeviceTrust, DevicesCmd, DevicesEvent, EmoteCatalog, EmotePack, Identity,
+    ManageCmd, ManageEvent, MatrixCmd, MatrixEvent, MatrixHandle, PastMessages, PreviewJoinRule,
+    PreviewMembership, RecoveryStatus, RoomDetails, RoomKnockRequest, RoomMember, RoomPreview,
+    Security, SpaceChild, SpaceDetails, StickerItem,
 };
 use crate::menu::Anchor;
 use crate::modal::{Modal, Setting, SettingsMenu};
@@ -112,6 +115,11 @@ impl Screen {
 
     fn text(&self) -> String {
         self.terminal.backend().to_string()
+    }
+
+    /// What is there, and where the cursor stands: in a form that is where typing goes.
+    fn shown(&mut self) -> (String, Position) {
+        (self.text(), self.terminal.get_cursor_position().unwrap())
     }
 
     /// The words of a question that begins so: on a phone it asks for a tap.
@@ -1991,25 +1999,137 @@ fn del_that_is_held_down_in_the_address_field_deletes_on() {
     assert_eq!(input.as_str(), "ts");
 }
 
+/// The highlight on this row of the settings of a room where the user may change everything.
+fn at_setting(screen: &mut Screen, setting: RoomSetting) {
+    let Some(Modal::RoomInfo(info)) = &mut screen.app.modal else {
+        panic!("{}", screen.text());
+    };
+    info.listed.set(Ok(false));
+    info.show_settings(true);
+    info.select(InfoRow::Setting(setting));
+    assert_eq!(info.current(), Some(InfoRow::Setting(setting)));
+}
+
 /// The questions of the room settings open on Cancel. The second of two quick presses leaves
 /// them on the screen, as nobody has read them yet, and a later one closes them.
 #[test]
 fn a_second_enter_does_not_put_a_question_of_the_room_settings_away() {
     let asks = |screen: &Screen| matches!(&screen.app.modal, Some(Modal::RoomInfo(info)) if info.setting_view.is_some());
-    for window in [
-        "room info listing question",
-        "extra: room info upgrade confirm",
-    ] {
+    for setting in [RoomSetting::Directory, RoomSetting::Upgrade] {
         for platform in [Platform::Browser, Platform::Terminal] {
             let clock = GivenClock::start();
-            let mut screen = Screen::on(platform, (80, 24)).with(window, |_| ());
-            screen.app.note_enter(Place::Pane(screen.app.focus));
-            clock.pass(SOON);
-            screen.key(KeyCode::Enter);
-            assert!(asks(&screen), "{window}, {platform:?}");
+            let mut screen =
+                Screen::on(platform, (80, 24)).with("extra: room info populated", |_| ());
+            at_setting(&mut screen, setting);
+            screen.draw();
             clock.pass(GUARD);
             screen.key(KeyCode::Enter);
-            assert!(!asks(&screen), "{window}, {platform:?}");
+            assert!(
+                asks(&screen),
+                "{setting:?}, {platform:?}\n{}",
+                screen.text()
+            );
+            clock.pass(SOON);
+            screen.key(KeyCode::Enter);
+            assert!(asks(&screen), "{setting:?}, {platform:?}");
+            clock.pass(GUARD);
+            screen.key(KeyCode::Enter);
+            assert!(!asks(&screen), "{setting:?}, {platform:?}");
+        }
+    }
+}
+
+/// A window with a page on which Enter shows another one, and what is ready for that.
+type Page = (&'static str, &'static str, Open);
+
+const PAGES: [Page; 10] = [
+    ("listing question", "extra: room info populated", |screen| {
+        at_setting(screen, RoomSetting::Directory);
+    }),
+    ("upgrade", "extra: room info populated", |screen| {
+        at_setting(screen, RoomSetting::Upgrade);
+    }),
+    ("join rule", "extra: room info populated", |screen| {
+        at_setting(screen, RoomSetting::JoinRule);
+    }),
+    ("encryption", "extra: room info populated", |screen| {
+        at_setting(screen, RoomSetting::Encryption);
+    }),
+    ("set up recovery", "keys status", |screen| {
+        screen.app.on_matrix(MatrixEvent::Security(Security {
+            device: DeviceTrust::Verified,
+            identity: Identity::Present,
+            signing_keys: true,
+            master_key: true,
+            recovery: RecoveryStatus::NotSetUp,
+            ..Security::default()
+        }));
+        at_button(screen, 0);
+    }),
+    ("export keys", "keys status", |screen| at_button(screen, 2)),
+    ("import keys", "keys status", |screen| at_button(screen, 3)),
+    ("next key", "keybinds browse", |_| ()),
+    ("from the join rule", "extra: room info join rule", |_| ()),
+    ("from the reminder", "saved list", |screen| {
+        let room = screen.app.active;
+        let message = &mut screen.app.rooms[room].messages[0];
+        message.item = Some(ItemRef::Event("$1:example.org".into()));
+        let list = screen.app.modal.take();
+        screen.app.focus = Pane::Timeline;
+        screen.app.timeline.selected = Some(0);
+        screen.app.perform(Action::SaveForLater);
+        assert_eq!(screen.app.bookmarks.store.items().len(), 1);
+        screen.app.modal = list;
+        screen.key(KeyCode::Char('r'));
+    }),
+];
+
+/// This button of the page "Encryption keys" has the focus.
+fn at_button(screen: &mut Screen, button: usize) {
+    let Some(Modal::Keys(popup)) = &mut screen.app.modal else {
+        panic!("{}", screen.text());
+    };
+    popup.focus = Some(button);
+}
+
+/// A page that takes the place of another in the same window is as good as a window of its own:
+/// the Enter that led there does nothing on it while it is down, and the next one does.
+#[test]
+fn an_enter_that_is_held_down_does_nothing_on_the_page_it_led_to() {
+    for (page, window, ready) in PAGES {
+        for (platform, kind) in HELD {
+            let case = format!("{page}, {platform:?} {kind:?}");
+            let clock = GivenClock::start();
+            let mut screen = Screen::on(platform, (80, 24)).with(window, |_| ());
+            ready(&mut screen);
+            screen.draw();
+            clock.pass(GUARD);
+            let before = screen.app.window_open();
+            screen.key(KeyCode::Enter);
+            screen.sent();
+            let led_to = screen.shown();
+            if window == "keys status" && page.ends_with("keys") && !platform.has_key_files() {
+                let why = "Not available in the browser";
+                assert!(led_to.0.contains(why), "{case}\n{}", led_to.0);
+                continue;
+            }
+            let other_page = screen
+                .app
+                .window_open()
+                .is_some_and(|now| Some(now) != before);
+            assert!(other_page, "{case}: no page\n{}", led_to.0);
+            hold_enter(&mut screen, &clock, kind);
+            let sent = screen.sent();
+            assert!(sent.is_empty(), "{case}: {sent:?}");
+            assert_eq!(screen.shown(), led_to, "{case}");
+            clock.pass(GUARD);
+            screen.key(KeyCode::Enter);
+            let goes_on = screen.shown() != led_to || !screen.sent().is_empty();
+            assert!(
+                goes_on,
+                "{case}: nothing came of the next one\n{}",
+                led_to.0
+            );
         }
     }
 }
