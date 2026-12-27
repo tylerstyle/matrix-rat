@@ -235,8 +235,11 @@ impl App {
                 {
                     popup.selected = idx;
                 } else {
+                    // The row that asked is gone, and its question with it.
+                    popup.confirm = None;
                     popup.selected = popup.selected.min(rows.len().saturating_sub(1));
                 }
+                popup.close_what_is_not_offered(&rows);
             }
             Err(err) => {
                 popup.error = Some(err);

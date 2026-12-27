@@ -20,7 +20,7 @@ use crate::matrix::{
 };
 use crate::modal::Modal;
 use crate::model::{RoomKind, RoomPower};
-use crate::people::{UserAction, UserInfoRow};
+use crate::people::{UserAction, UserInfoPopup, UserInfoRow};
 use crate::ui;
 
 const ROOM: &str = "!rats:example.org";
@@ -88,31 +88,36 @@ fn details(member: RoomMember) -> RoomDetails {
     }
 }
 
+/// The worker has signed in, and tells of one room.
+fn sign_in(app: &mut App) {
+    app.on_matrix(MatrixEvent::LoggedIn { user_id: ME.into() });
+    app.on_matrix(MatrixEvent::Rooms(vec![RoomSummary {
+        encrypted: false,
+        id: ROOM.into(),
+        name: "Rats".into(),
+        category: RoomCategory::Room,
+        notifications: 0,
+        server_notifications: 0,
+        mention: false,
+        mentions: 0,
+        unread: false,
+        marked_unread: false,
+        preview: None,
+        avatar: None,
+        alias: None,
+        direct: false,
+        muted: false,
+        call_participants: 0,
+        lineage: Default::default(),
+    }]));
+}
+
 impl Seat {
     /// The app with an account and one room, at a window of this size.
     fn new((width, height): (u16, u16)) -> Self {
         let (handle, commands) = MatrixHandle::for_test();
         let mut app = App::new(&Config::default(), PathBuf::new(), Some(handle));
-        app.on_matrix(MatrixEvent::LoggedIn { user_id: ME.into() });
-        app.on_matrix(MatrixEvent::Rooms(vec![RoomSummary {
-            encrypted: false,
-            id: ROOM.into(),
-            name: "Rats".into(),
-            category: RoomCategory::Room,
-            notifications: 0,
-            server_notifications: 0,
-            mention: false,
-            mentions: 0,
-            unread: false,
-            marked_unread: false,
-            preview: None,
-            avatar: None,
-            alias: None,
-            direct: false,
-            muted: false,
-            call_participants: 0,
-            lineage: Default::default(),
-        }]));
+        sign_in(&mut app);
         let terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         let mut seat = Self {
             app,
@@ -665,6 +670,55 @@ fn until_the_permissions_arrive_room_info_does_nothing_to_anybody() {
     }
     seat.key(KeyCode::Delete);
     assert_eq!(seat.error(), Some("To go yourself, use “Leave”."));
+}
+
+/// What somebody was about to do in User info when its answer came: that closes if the answer
+/// says that they are gone, that it may not be done, or that this is not known yet, and stays
+/// if it may be done.
+#[test]
+fn what_user_info_no_longer_offers_is_no_longer_open_there() {
+    let may = || Membership::Member(bob(50));
+    let may_not = || Membership::Member(untouchable());
+    // What it says, whether the permissions are still to come, and whether it stays open.
+    let answers = [
+        ("gone", Membership::Gone, false, false),
+        ("may not", may_not(), false, false),
+        ("may not, not known", may_not(), true, false),
+        ("may, not known", may(), true, false),
+        ("may", may(), false, true),
+        ("no answer", Membership::Unknown, false, true),
+    ];
+    type Open = fn(&Seat, &UserInfoPopup) -> bool;
+    let steps: [(UserAction, Open); 3] = [
+        (UserAction::Kick, |seat, _| {
+            seat.text().contains("again to remove")
+        }),
+        (UserAction::Ban, |_, popup| popup.ban_prompt.is_some()),
+        (UserAction::Role, |_, popup| popup.role_chooser.is_some()),
+    ];
+    for (step, is_open) in steps {
+        let open = |seat: &Seat| match &seat.app.modal {
+            Some(Modal::UserInfo(popup)) => is_open(seat, popup),
+            other => panic!("user info: {other:?}"),
+        };
+        for (said, answer, pending, stays) in &answers {
+            let what = format!("{step:?}: {said}");
+            let mut seat = Seat::at(Place::RoomInfo, (100, 30), &bob(50));
+            // The question about them is on its way.
+            seat.key(KeyCode::Enter);
+            seat.choose(step);
+            assert!(open(&seat), "{what}\n{}", seat.text());
+            seat.looked_up_with(&bob(50), answer.clone(), *pending);
+            assert_eq!(open(&seat), *stays, "{what}\n{}", seat.text());
+            seat.sent();
+            if !stays {
+                seat.key(KeyCode::Enter);
+                let sent = seat.sent();
+                let steps = |sent: &MatrixCmd| matches!(sent, MatrixCmd::Manage(_));
+                assert!(!sent.iter().any(steps), "{what}: {sent:?}");
+            }
+        }
+    }
 }
 
 /// User info says why nothing is offered, and looks again when the permissions are here.
