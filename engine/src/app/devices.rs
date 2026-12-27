@@ -14,7 +14,7 @@ use crate::matrix::{
 };
 use crate::modal::{Modal, RecoveryForm};
 use crate::model::{ItemRef, MsgKind};
-use crate::verify::{VerifyPopup, keys_missing};
+use crate::verify::{Standing, VerifyPopup, keys_missing};
 
 /// A pasted recovery key as its field, which has one line, takes it. Copied from where it
 /// was wrapped it comes in several, and the space between its groups means nothing: they
@@ -217,8 +217,8 @@ impl App {
     /// each other again: that is how a session that lacks the signing keys gets them.
     fn verify_session(&mut self, device_id: String, current: bool, trust: SessionTrust) {
         // (Or it says what is wrong with this device, which can vouch for none then.)
-        let own_keys = self.verify.security.unwrap_or_default().own_keys;
-        if current || own_keys.missing() {
+        let standing = self.verify.security.unwrap_or_default().standing();
+        if current || standing == Standing::OwnKeysGone {
             self.modal = None;
             return self.start_verification();
         }

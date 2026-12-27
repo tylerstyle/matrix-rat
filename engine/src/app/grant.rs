@@ -10,6 +10,7 @@ use crate::matrix::{
     DeviceTrust, DevicesCmd, GrantEnd, GrantStep, GrantSupport, Identity, MatrixCmd,
 };
 use crate::modal::Modal;
+use crate::verify::Standing;
 
 /// The buttons under the approval address, in their order.
 pub(crate) const APPROVE_BUTTONS: [(&str, Click); 3] = [
@@ -29,7 +30,7 @@ impl App {
             return Some(refusal);
         }
         if let Some(security) = &self.verify.security {
-            if security.own_keys.missing() {
+            if security.standing() == Standing::OwnKeysGone {
                 return Some(Refusal::OwnKeysGone);
             }
             // The new device gets all three signing keys from this one.

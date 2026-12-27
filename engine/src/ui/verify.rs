@@ -697,6 +697,14 @@ pub(super) fn status_notice(state: &VerifyState, modal: &Option<Modal>) -> Optio
                 "verification",
                 Action::Verify(Button::Show),
             ),
+            Hint::OwnKeysGone => (
+                "⚠",
+                Role::Error,
+                "this device's keys are gone",
+                "details",
+                "device keys gone",
+                Action::StartVerification,
+            ),
             Hint::Unverified => (
                 "⚠",
                 Role::Error,

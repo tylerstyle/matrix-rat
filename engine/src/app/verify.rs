@@ -10,8 +10,8 @@ use crate::matrix::{
 use crate::modal::{Modal, RecoveryForm};
 use crate::time::Instant;
 use crate::verify::{
-    Approval, Button, KEYS_LOST, KEYS_SENT_AGAIN, PeopleRefusal, PopupKind, VerifyPopup, end_note,
-    keys_missing, still_checking, stuck,
+    Approval, Button, KEYS_LOST, KEYS_SENT_AGAIN, PeopleRefusal, PopupKind, Standing, VerifyPopup,
+    end_note, keys_missing, stuck,
 };
 
 /// A note after a request was closed without an answer.
@@ -61,6 +61,11 @@ impl App {
             return self.show_toast("Not connected to an account");
         }
         if !self.worker_live() {
+            // What is wrong with this device can be read all the same.
+            let standing = self.verify.security.map(|security| security.standing());
+            if standing == Some(Standing::OwnKeysGone) {
+                return self.open_modal(Modal::Verify(VerifyPopup::status()));
+            }
             return self.show_toast("Not connected; try again once reconnected");
         }
         if self.verify.active().is_some() {
@@ -71,29 +76,31 @@ impl App {
             return;
         }
         let security = self.verify.security.unwrap_or_default();
-        match (security.identity, security.device) {
-            // Nobody could verify it either, and what to do about it is said there.
-            _ if security.own_keys.missing() => {
+        match security.standing() {
+            // Without its own keys on the server nobody could verify it either, and what to do
+            // about that is said there. Where it is not known yet what the device needs, that is
+            // said instead of asking nobody.
+            Standing::OwnKeysGone | Standing::Verified | Standing::Checking => {
                 self.open_modal(Modal::Verify(VerifyPopup::status()));
             }
-            (Identity::Missing, _) => self.open_modal(Modal::Verify(VerifyPopup::set_up())),
+            Standing::NotSetUp => self.open_modal(Modal::Verify(VerifyPopup::set_up())),
             // First what it means; the ways to verify this device are right there.
-            _ if security.replaced => self.open_modal(Modal::Verify(VerifyPopup::replaced())),
+            Standing::Replaced => self.open_modal(Modal::Verify(VerifyPopup::replaced())),
             // Verified, but the signing keys did not come: the ways to get them.
-            _ if keys_missing(&security) => {
+            Standing::KeysMissing => {
                 self.open_modal(Modal::Verify(VerifyPopup::keys_missing()));
             }
-            (_, DeviceTrust::Verified) => self.open_modal(Modal::Verify(VerifyPopup::status())),
-            // Nothing can vouch for this device, or it is not known yet what it needs: explain
-            // instead of asking nobody.
-            _ if stuck(&security) || still_checking(&security) => {
+            // Nothing can vouch for this device.
+            Standing::Unverified if stuck(&security) => {
                 self.open_modal(Modal::Verify(VerifyPopup::status()));
             }
-            _ if !security.other_devices && security.recovery == RecoveryStatus::NeedsKey => {
+            Standing::Unverified
+                if !security.other_devices && security.recovery == RecoveryStatus::NeedsKey =>
+            {
                 // No device to verify with, but the recovery key does the same job.
                 self.open_modal(Modal::Recovery(RecoveryForm::default()));
             }
-            _ => {
+            Standing::Unverified => {
                 self.verify.dismissed = None;
                 self.send_matrix(MatrixCmd::Verification(VerifyCmd::Request));
             }
@@ -416,6 +423,7 @@ impl App {
         // Say so when this device becomes verified after it was not (not at startup).
         if was.is_some_and(|was| was.device == DeviceTrust::Unverified)
             && security.device == DeviceTrust::Verified
+            && security.standing() != Standing::OwnKeysGone
             && !self.flow_popup_open()
         {
             self.show_toast("This device is now verified");
@@ -426,6 +434,8 @@ impl App {
             match security.own_keys {
                 OwnKeys::There | OwnKeys::Gone => {}
                 OwnKeys::SentAgain => self.tell_until_read(KEYS_SENT_AGAIN),
+                // (The status says the same, if it is what is open.)
+                OwnKeys::Lost if self.status_open() => {}
                 OwnKeys::Lost => self.tell_until_read(KEYS_LOST),
             }
         }
@@ -452,6 +462,10 @@ impl App {
             popup.kind = PopupKind::Status;
             popup.rearm();
         }
+    }
+
+    fn status_open(&self) -> bool {
+        matches!(&self.modal, Some(Modal::Verify(popup)) if popup.kind == PopupKind::Status)
     }
 
     /// The messages shown that could not be decrypted say what helps this device now.
@@ -1134,7 +1148,7 @@ mod tests {
             let line = line.trim_matches(bar);
             // What is behind it shows left and right of it, where there is room.
             line.split('│')
-                .max_by_key(|part| part.trim().len())
+                .max_by_key(|part| part.trim().chars().count())
                 .unwrap_or_default()
         });
         let parts: Vec<&str> = parts.flat_map(str::split_whitespace).collect();
@@ -2826,25 +2840,212 @@ mod tests {
         assert!(matches!(&app.modal, Some(Modal::Toast(note)) if note.text == KEYS_SENT_AGAIN));
     }
 
-    /// Nobody can encrypt for this device: nothing says that all is well with it, and the
-    /// settings say what it is.
-    #[test]
-    fn a_device_whose_keys_are_missing_is_not_called_verified() {
+    /// Every state of a device without its own keys on the server, as far as the rest goes.
+    fn without_own_keys() -> Vec<Security> {
+        let mut all = Vec::new();
         for own_keys in [OwnKeys::Gone, OwnKeys::Lost] {
-            let (mut app, mut terminal, mut commands) = connected();
-            app.on_matrix(with_own_keys(own_keys));
-            app.modal = None;
-            let (text, tone) = crate::verify::setting(app.verify.security);
-            assert_eq!(text, "others cannot encrypt for it, Enter for details");
-            assert_eq!(tone, crate::devices::Tone::Warn);
-            app.perform(Action::StartVerification);
-            assert_eq!(popup_kind(&app), Some(PopupKind::Status));
-            let screen = redraw(&mut app, &mut terminal);
-            find(&screen, "This device    others cannot encrypt for it");
-            let note = crate::verify::missing_keys_note(&app.verify.security.unwrap()).unwrap();
-            assert!(words(&screen).contains(note), "{screen}");
-            assert!(drain(&mut commands).is_empty());
+            for device in [
+                DeviceTrust::Verified,
+                DeviceTrust::Unverified,
+                DeviceTrust::Unknown,
+            ] {
+                for identity in [Identity::Present, Identity::Missing, Identity::Unknown] {
+                    for bits in 0..8 {
+                        all.push(Security {
+                            device,
+                            identity,
+                            replaced: bits & 1 != 0,
+                            signing_keys: bits & 2 != 0,
+                            master_key: bits & 2 != 0,
+                            other_devices: bits & 4 != 0,
+                            recovery: RecoveryStatus::Ready,
+                            own_keys,
+                            ..without_keys()
+                        });
+                    }
+                }
+            }
         }
+        all
+    }
+
+    /// Nobody can encrypt for this device, whatever else is known of it: every place that says
+    /// how it stands says that, and nothing is begun that takes a device which is fine. (A new
+    /// place of the kind is to ask [`Security::standing`], and belongs in here. See
+    /// `who_looks_at_the_trust_alone_has_a_reason`.)
+    #[test]
+    fn nothing_takes_a_device_without_its_own_keys_for_one_that_is_fine() {
+        use crate::devices::{Tone, trust_here, trust_tone};
+        use crate::matrix::{Session, SessionTrust};
+        use crate::verify::{Hint, describe, missing_keys_note, setting};
+        const GONE: &str = "others cannot encrypt for it";
+        for security in without_own_keys() {
+            let what = format!("{security:?}");
+            assert_eq!(security.standing(), Standing::OwnKeysGone, "{what}");
+            let (text, tone) = setting(Some(security));
+            assert_eq!(text, "others cannot encrypt for it, Enter for details");
+            assert_eq!(tone, Tone::Warn);
+            let rows = describe(&security);
+            assert_eq!(rows[0], ("This device", GONE), "{what}");
+            assert!(!rows[1].1.contains("this device can"), "{what}: {rows:?}");
+            let this = Session {
+                device_id: "DEVICE".into(),
+                name: None,
+                last_seen: None,
+                last_ip: None,
+                current: true,
+                trust: SessionTrust::Verified,
+            };
+            for vouched in [true, false] {
+                let stands = trust_here(&this, security.own_keys);
+                assert_eq!(trust_tone(stands, vouched), Tone::Warn, "{what}");
+            }
+
+            let (mut app, mut terminal, mut commands) = connected();
+            app.on_matrix(MatrixEvent::Security(Security {
+                device: DeviceTrust::Unverified,
+                ..security
+            }));
+            app.modal = None;
+            app.toast = None;
+            app.on_matrix(MatrixEvent::Security(security));
+            assert!(app.toast.is_none(), "{what}: {:?}", app.toast);
+            let now = Instant::now();
+            assert_eq!(app.verify.hint(false, now), Some(Hint::OwnKeysGone));
+            let refused = app.verify.people_refusal(now);
+            assert_eq!(refused, Some(PeopleRefusal::OwnKeysGone), "{what}");
+            let refused = app.grant_refusal();
+            assert_eq!(refused, Some(crate::grant::Refusal::OwnKeysGone), "{what}");
+            // Also while there is no connection.
+            for live in [true, false] {
+                app.session_restarting = !live;
+                app.modal = None;
+                app.perform(Action::StartVerification);
+                assert_eq!(popup_kind(&app), Some(PopupKind::Status), "{what}");
+            }
+            let screen = redraw(&mut app, &mut terminal);
+            find(&screen, &format!("This device    {GONE}"));
+            let note = missing_keys_note(&security).unwrap();
+            assert!(words(&screen).contains(note), "{screen}");
+            assert!(drain(&mut commands).is_empty(), "{what}");
+        }
+    }
+
+    /// The status line says it once nothing is open any more, with a way to more about it, and
+    /// before all else that it could say of this device.
+    #[test]
+    fn the_status_line_says_that_the_devices_keys_are_gone() {
+        for own_keys in [OwnKeys::Gone, OwnKeys::Lost] {
+            for device in [DeviceTrust::Verified, DeviceTrust::Unverified] {
+                let (mut app, mut terminal, _commands) = connected();
+                app.on_matrix(MatrixEvent::Security(Security {
+                    own_keys,
+                    device,
+                    ..without_keys()
+                }));
+                app.modal = None;
+                let screen = redraw(&mut app, &mut terminal);
+                find(&screen, "⚠ device keys gone");
+                assert!(!screen.contains("unverified device"), "{screen}");
+            }
+        }
+    }
+
+    /// The window with the status turns to what became of the keys by itself: the same is not
+    /// told once more after it. In any other case it is.
+    #[test]
+    fn what_the_open_status_says_is_not_told_again() {
+        for open in [true, false] {
+            let (mut app, mut terminal, _commands) = connected();
+            app.on_matrix(with_own_keys(OwnKeys::Gone));
+            if open {
+                app.perform(Action::StartVerification);
+                assert_eq!(popup_kind(&app), Some(PopupKind::Status));
+            }
+            app.on_matrix(with_own_keys(OwnKeys::Lost));
+            let screen = redraw(&mut app, &mut terminal);
+            assert!(words(&screen).contains(KEYS_LOST), "{screen}");
+            assert_eq!(popup_kind(&app), open.then_some(PopupKind::Status));
+            assert!(app.tell_later.is_empty() && app.toast.is_none());
+        }
+        // That they are there again, it does not say.
+        let (mut app, _, _commands) = connected();
+        app.on_matrix(with_own_keys(OwnKeys::Gone));
+        app.perform(Action::StartVerification);
+        app.on_matrix(with_own_keys(OwnKeys::SentAgain));
+        assert_eq!(app.tell_later, [KEYS_SENT_AGAIN]);
+    }
+
+    /// Whether this device is verified is one part of how it stands. Whoever looks at that part
+    /// alone is counted here, with the reason: all others ask [`Security::standing`].
+    #[test]
+    fn who_looks_at_the_trust_alone_has_a_reason() {
+        let reasons = [
+            // Whether the other device's signature came, which has its own window; and the
+            // notice of that, which asks for the standing, too.
+            ("app/verify.rs", 2),
+            // All three signing keys go to a new device: beside the standing.
+            ("app/grant.rs", 1),
+            // Whether it can vouch for another session: after the standing was asked.
+            ("app/devices.rs", 1),
+            // What it takes to read the backup: no matter who can encrypt for this device.
+            ("devices.rs", 1),
+            // Nor for the recovery, which is even needed more then.
+            ("recovery.rs", 2),
+            // The stored device that catches messages has keys of its own.
+            ("catching.rs", 1),
+            // What helps to read a message that came without its key.
+            ("model.rs", 2),
+            // The standing itself, two parts of it, and the rows with the single facts.
+            ("verify.rs", 5),
+            // Which of the two confirms first.
+            ("ui/verify.rs", 1),
+        ];
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut found = Vec::new();
+        for folder in ["", "app", "ui"] {
+            for file in std::fs::read_dir(src.join(folder)).unwrap() {
+                let path = file.unwrap().path();
+                if path.extension().is_none_or(|end| end != "rs") {
+                    continue;
+                }
+                let name = path.strip_prefix(&src).unwrap().to_str().unwrap();
+                let name = name.replace('\\', "/");
+                // (These are tests as a whole.)
+                if [
+                    "again",
+                    "late_news",
+                    "fresh",
+                    "samples",
+                    "inventory",
+                    "random",
+                    "twice",
+                ]
+                .iter()
+                .any(|tests| name == format!("app/{tests}.rs"))
+                {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                let tests = ["mod tests {", "pub(super) mod tests {"];
+                let tests = tests.map(|begin| format!("\n#[cfg(test)]\n{begin}"));
+                let end = tests.iter().find_map(|begin| text.find(begin.as_str()));
+                let code = &text[..end.unwrap_or(text.len())];
+                let times = code.matches("DeviceTrust::Verified").count();
+                if times > 0 {
+                    found.push((name, times));
+                }
+            }
+        }
+        found.sort();
+        let mut reasons = reasons.map(|(name, times)| (name.to_owned(), times));
+        reasons.sort();
+        assert_eq!(found, reasons);
+    }
+
+    /// The keys are there: nothing is wrong with the device.
+    #[test]
+    fn a_device_whose_keys_are_there_is_called_verified() {
         for own_keys in [OwnKeys::There, OwnKeys::SentAgain] {
             let (mut app, _, _commands) = connected();
             app.on_matrix(with_own_keys(own_keys));

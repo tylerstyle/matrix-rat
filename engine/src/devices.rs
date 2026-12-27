@@ -215,7 +215,8 @@ pub fn trust_here(session: &Session, own: OwnKeys) -> SessionTrust {
 pub fn trust_tone(trust: SessionTrust, vouched: bool) -> Tone {
     match (trust, vouched) {
         (SessionTrust::Verified, true) => Tone::Good,
-        (_, true) => Tone::Warn,
+        // (That the server has no keys of a session is nothing that would have to be checked.)
+        (_, true) | (SessionTrust::NoKeys, false) => Tone::Warn,
         (_, false) => Tone::Plain,
     }
 }
@@ -1203,13 +1204,10 @@ mod tests {
             trust_text(SessionTrust::Unverified, false),
             "says not verified"
         );
-        for trust in [
-            SessionTrust::Verified,
-            SessionTrust::Unverified,
-            SessionTrust::NoKeys,
-        ] {
+        for trust in [SessionTrust::Verified, SessionTrust::Unverified] {
             assert_eq!(trust_tone(trust, false), Tone::Plain);
         }
+        assert_eq!(trust_tone(SessionTrust::NoKeys, false), Tone::Warn);
         // No sessions at all (whatever went wrong): never "all 0 are verified".
         for vouched in [true, false] {
             assert_eq!(
