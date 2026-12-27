@@ -247,18 +247,26 @@ starts with the login form. Names are made of letters, digits, `-` and `_`, 64 a
 - **All profiles share** the settings file and the themes.
 - **Different profiles run side by side**, one window each. **The same one cannot be opened twice:** the second start ends with
   `matrix-rat is already running with profile "work"`. A running `matrix-rat serve` holds its profile in the same way.
+- **`matrix-rat --demo`** has a profile of its own and starts beside the others.
 - **To list them:** `ls ~/.local/share/matrix-rat/`.
 
-### Removing a profile
+### Logging out, and removing a profile
 
-**Have your recovery key first.** The encryption keys in the profile go with it, and they may exist nowhere else.
+**Log out** in the settings (`F2`) ends the session on your server. It deletes the login, the stored messages, your drafts and the
+encryption keys of this profile. **Have your recovery key first:** the keys may exist nowhere else.
 
-1. Start the profile and choose **Log out** in the settings (`F2`). Read the question that follows: it says when messages are not
-   sent yet or key backup is off.
-2. Quit, then delete what is left:
-   `rm -r ~/.local/share/matrix-rat/work ~/.local/state/matrix-rat/work`
+It asks once more before it does so, and says what you would lose:
 
-If you only delete the folders, the session stays listed on your account, and its key stays in your keyring if you use that.
+- **"Some messages are not sent yet: logging out drops them."** This counts every room, also one you have not opened. Go back, and
+  wait until they are out. If it says that some messages **may** not be sent yet, matrix-rat cannot tell; treat it the same way.
+- **Encrypted messages may not open again**, because key backup is not on. [Set it up](ENCRYPTION.md#recovery-key-and-key-backup) first.
+- **Earlier logins** of the same account that are [kept here](#getting-an-earlier-login-back) go as well.
+
+A logout at the login screen says the same.
+
+**To remove the profile altogether,** log out, quit, and delete what is left:
+`rm -r ~/.local/share/matrix-rat/work ~/.local/state/matrix-rat/work`. If you only delete the folders, the session stays listed on your
+account, and its key stays in your keyring if you use that.
 
 ### Getting an earlier login back
 
@@ -271,6 +279,5 @@ profile's folder, as `store.previous.1` (then `.2`, up to 20). To use it again:
 
 Messages that waited to be sent in that login go out then, also those that came back to you as drafts meanwhile.
 
-**Log out** deletes the set-aside logins of the same account too, and says how many. Those of other accounts stay. The browser app
-sets logins aside as well, but cannot open one again. It deletes them at a logout, and all but the newest of each account after 30
-days at the earliest.
+**Log out** deletes the set-aside logins of the same account. Those of other accounts stay. The browser app sets logins aside as well,
+but cannot open one again. All but the newest of each account are deleted there after 30 days at the earliest.

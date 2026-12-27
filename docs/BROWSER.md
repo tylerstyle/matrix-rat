@@ -124,9 +124,9 @@ Notifications, also while the app is closed, are explained in [Notifications](NO
 ## What is stored, and who can read it
 
 Your login, your messages and your keys are in this browser's storage. **Whoever can use your browser profile can use your account.** On a
-computer that is not yours, choose **Log out** in the settings when you are done; closing the tab does not log you out.
+computer that is not yours, [log out](SETTINGS.md#logging-out-and-removing-a-profile) when you are done; closing the tab does not do that.
 
-An earlier login that ended without a logout is kept aside with its keys, though it cannot be opened again. A logout deletes it.
+An earlier login that ended without a logout is kept aside with its keys, though it cannot be opened again. A logout of that account deletes it.
 
 **Other pages of the same site** could read the storage as well. So no other page on `tergelius.de` runs any script, and the app itself
 takes scripts from its own address only.
