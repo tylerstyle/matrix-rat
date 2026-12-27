@@ -1004,14 +1004,17 @@ impl World {
     }
 
     /// What the app has for `scope` is changed, by the user or by the drafts file (`other`),
-    /// while the store's draft, where something came back, is not told yet. An earlier version
-    /// of it may be a part of that, and the app cannot know: both stay.
+    /// while the store's draft, where something came back, is not told yet; or while the app
+    /// has not even heard that something did. An earlier version of it may be a part of that,
+    /// and the app cannot know: both stay.
     fn beside_what_came_back(&mut self, scope: &Scope, other: &str) {
         let app = &self.app;
-        if self.waiting.is_none()
-            || app.drafts.told.contains(scope)
-            || !app.offline_drafts.is_new(scope)
-        {
+        let unheard = self.events.iter().any(|event| {
+            matches!(event, MatrixEvent::DraftsCameBack(places)
+                if places.as_ref().is_none_or(|places| places.contains(scope)))
+        });
+        let untold = app.offline_drafts.is_new(scope) && !app.drafts.told.contains(scope);
+        if self.waiting.is_none() || !(unheard || untold) {
             return;
         }
         let Some(stored) = self.store.get(scope) else {
@@ -2225,7 +2228,7 @@ fn what_waited_at_the_end_of_a_session_survives_whatever_order_things_happen_in(
 
 /// Orders that lost a word, doubled one or sent it unseen, at one time or another. (A change of
 /// what is done here makes other orders of the same numbers.)
-const FAILED_ONCE: [u64; 93] = [
+const FAILED_ONCE: [u64; 94] = [
     77, 109, 200, 206, 346, 376, 406, 530, 649, 901, 1_060, 1_835, 2_559, 2_951, 3_226, 3_258,
     3_391, 3_624, 4_007, 4_185, 4_925, 4_942, 5_095, 5_099, 5_140, 5_485, 5_584, 5_669, 6_360,
     6_375, 8_735, 10_102, 10_385, 10_443, 10_462, 10_871, 11_899, 12_052, 12_412, 12_685, 14_391,
@@ -2233,8 +2236,8 @@ const FAILED_ONCE: [u64; 93] = [
     26_190, 27_062, 28_239, 28_825, 29_489, 33_566, 36_823, 38_925, 44_690, 55_594, 75_699, 76_388,
     91_809, 97_162, 105_938, 107_921, 109_227, 118_362, 119_674, 129_812, 149_328, 154_876,
     203_447, 232_329, 265_024, 271_673, 291_336, 2_048_389, 2_053_775, 2_071_950, 2_093_948,
-    10_017_655, 10_036_072, 10_037_850, 10_042_466, 10_045_085, 10_047_505, 700050601, 1100061764,
-    1400009310,
+    10_017_655, 10_036_072, 10_037_850, 10_042_466, 10_045_085, 10_047_505, 20_030_259, 700050601,
+    1100061764, 1400009310,
 ];
 
 #[test]
