@@ -217,7 +217,6 @@ impl<T: Debug> ByDebug for &&Pair<'_, T> {
 impl<T: Holds> ByCount for &Pair<'_, T> {
     fn compare(&self, look: &mut Look) {
         let new = self.1.count();
-        if look.path() == "images.avatars" && self.0.count() != new {}
         look.differs::<T>(self.0.count() != new);
         if new > 0 {
             look.by_debug
@@ -1356,7 +1355,9 @@ struct Report {
     /// As in [`Look`].
     by_debug: BTreeSet<String>,
     all: BTreeSet<String>,
-    runs: usize,
+    /// How often a session was ended, and how often it could not end so.
+    ended: usize,
+    not_ended: usize,
 }
 
 impl Report {
@@ -1373,11 +1374,12 @@ impl Report {
         self.filled.extend(other.filled);
         self.by_debug.extend(other.by_debug);
         self.all.extend(other.all);
-        self.runs += other.runs;
+        self.ended += other.ended;
+        self.not_ended += other.not_ended;
     }
 
     fn run(&mut self, name: &str, end: End, outcome: Outcome) {
-        self.runs += 1;
+        self.ended += 1;
         self.filled.extend(outcome.filled.differ.into_keys());
         for (later, look) in [(false, outcome.left), (true, outcome.left_after_login)] {
             for (path, of) in look.differ {
@@ -1410,8 +1412,9 @@ impl Report {
                             let mut found = Self::default();
                             for (name, filling) in fillings.iter().skip(thread).step_by(THREADS) {
                                 for end in ENDS {
-                                    if let Some(outcome) = run(*filling, end, platform) {
-                                        found.run(name, end, outcome);
+                                    match run(*filling, end, platform) {
+                                        Some(outcome) => found.run(name, end, outcome),
+                                        None => found.not_ended += 1,
                                     }
                                 }
                             }
@@ -1981,6 +1984,13 @@ const BY_DEBUG: &[(&str, &[&str])] = &[
 
 /// That what `part` left is allowed: its fields and fillings are told, nothing in them.
 fn assert_as_good_as_new(part: usize) {
+    let Report {
+        ended, not_ended, ..
+    } = Report::of(part);
+    assert!(
+        not_ended * 20 < *ended,
+        "{not_ended} sessions could not be ended, {ended} could"
+    );
     let not_allowed = not_allowed(part);
     assert!(
         not_allowed.is_empty(),
