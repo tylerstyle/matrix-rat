@@ -454,7 +454,9 @@ click with a draft waiting.
 To ignore or report someone, use the message menu (`m` or right-click) or Room info (`F4`, `Alt-I`);
 you can manage ignored users under **Settings → Ignored users** (`F2`). Where your room
 permissions allow, the message menu and Room info also let you pin or delete other members'
-messages with a reason, ban users (`Alt-B`; `Del` on a banned member lifts the ban), and change roles (`Alt-R`; the list opens at the level they have, whatever it is); `P` opens
+messages with a reason, ban users (`Alt-B`; `Del` on a banned member lifts the ban), and change roles (`Alt-R`; the list opens at the level they have, whatever it is). Before
+somebody becomes an admin, or gets a role that you could not take back from them, it asks once
+more, and says when it is for good; giving up your own role as the last admin asks, too. `P` opens
 pinned messages, and `Forward…` copies a message to another room without its reply or thread context.
 `Del` deletes a message of yours at once; **Delete with a reason…** in its menu (or the command
 palette) asks for a reason first. A deleted message says why, when a reason was given, and who

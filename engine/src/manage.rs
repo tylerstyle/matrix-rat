@@ -1956,7 +1956,8 @@ pub struct RoleChooser {
     pub name: String,
     pub current_level: i64,
     pub is_self: bool,
-    pub admin_count: usize,
+    /// What we are in the room ourselves.
+    pub own: Own,
     pub options: Vec<(i64, &'static str)>,
     pub selected: usize,
     /// First line of the options shown, where not all of them fit (as of the last draw).
@@ -1968,7 +1969,7 @@ impl std::fmt::Debug for RoleChooser {
         write!(
             f,
             "RoleChooser(current: {}, self: {}, admins: {})",
-            self.current_level, self.is_self, self.admin_count
+            self.current_level, self.is_self, self.own.admins
         )
     }
 }
@@ -2000,7 +2001,7 @@ impl RoleChooser {
             name: who.name.clone(),
             current_level: current,
             is_self: who.own,
-            admin_count: own.admins,
+            own,
             options,
             selected,
             scroll: 0,
@@ -2029,8 +2030,28 @@ impl RoleChooser {
     }
 
     pub fn needs_last_admin_confirm(&self, new_level: i64) -> bool {
-        self.is_self && self.current_level >= 100 && new_level < 100 && self.admin_count <= 1
+        self.is_self && self.current_level >= 100 && new_level < 100 && self.own.admins <= 1
     }
+
+    /// What is asked before they get `level`, if anything is. We can lower somebody again only
+    /// while we stand above them, as the creator of a room always does.
+    pub fn asks(&self, level: i64) -> Option<RoleAsks> {
+        if self.needs_last_admin_confirm(level) {
+            return Some(RoleAsks::LastAdmin);
+        }
+        let for_good = !self.own.creator && level >= self.own.level;
+        let raises = !self.is_self && level != self.current_level && (level >= 100 || for_good);
+        raises.then_some(RoleAsks::Raises { for_good })
+    }
+}
+
+/// What is asked before a role is given: see [`RoleChooser::asks`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoleAsks {
+    /// We are the last admin, and would be none any more.
+    LastAdmin,
+    /// Somebody else becomes an admin, or stands as high as we do: then it is for good, for us.
+    Raises { for_good: bool },
 }
 
 /// The answer the room info view is waiting for. Any other answer leaves it alone.

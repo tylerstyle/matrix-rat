@@ -206,6 +206,52 @@ impl Seat {
         self.draw();
     }
 
+    /// `member` highlighted, where we are what `own` says.
+    fn as_we_are(place: Place, size: (u16, u16), member: &RoomMember, own: Own) -> Self {
+        let mut seat = Self::at(place, size, member);
+        seat.we_are(member, own);
+        seat
+    }
+
+    /// The worker says the same of `member`, and of us what `own` says.
+    fn we_are(&mut self, member: &RoomMember, own: Own) {
+        let event = match &self.app.modal {
+            Some(Modal::RoomInfo(_)) => MatrixEvent::Manage(ManageEvent::Info {
+                room_id: ROOM.into(),
+                result: Ok(Box::new(RoomDetails {
+                    own_is_creator: own.creator,
+                    own_power_level: own.level,
+                    admin_count: own.admins,
+                    ..details(member.clone())
+                })),
+            }),
+            Some(Modal::UserInfo(_)) => {
+                self.app.ask_user_info_again(BOB.into(), Some(ROOM.into()));
+                let request = match self.sent().pop() {
+                    Some(MatrixCmd::FetchUserProfile { request, .. }) => request,
+                    other => panic!("nothing was asked about them: {other:?}"),
+                };
+                MatrixEvent::UserProfile {
+                    request,
+                    result: Ok(Box::new(UserProfile {
+                        user_id: member.user_id.clone(),
+                        display_name: Some(member.name.clone()),
+                        room_member: Membership::Member(member.clone()),
+                        room_name: Some("Rats".into()),
+                        own_is_creator: own.creator,
+                        own_power_level: own.level,
+                        admin_count: own.admins,
+                        ..UserProfile::default()
+                    })),
+                }
+            }
+            other => panic!("no window about a person: {other:?}"),
+        };
+        self.app.on_matrix(event);
+        self.draw();
+        self.sent();
+    }
+
     fn open_roles(&mut self) {
         match &self.app.modal {
             Some(Modal::RoomInfo(_)) => self.press(KeyCode::Char('r'), KeyModifiers::ALT),
@@ -316,6 +362,11 @@ fn a_level_of_its_own_stands_among_the_roles_by_its_height() {
             seat.open_roles();
             seat.key(code);
             seat.key(KeyCode::Enter);
+            // (An admin is made with a second press.)
+            if expected == 100 {
+                assert!(seat.sent().is_empty(), "{place:?}");
+                seat.key(KeyCode::Enter);
+            }
             let sent = seat.sent();
             assert!(
                 matches!(
@@ -331,6 +382,170 @@ fn a_level_of_its_own_stands_among_the_roles_by_its_height() {
         let text = seat.text();
         assert!(text.contains("▸ Moderator (50) (current)"), "{text}");
         assert!(!text.contains("Custom"), "{text}");
+    }
+}
+
+/// The words inside the open window, whatever rows they stand in.
+fn words_in_window(seat: &Seat) -> String {
+    let screen = seat.terminal.backend().buffer();
+    let at = |x, y| screen[(x, y)].symbol();
+    let row = |y, from, to| (from..to).map(|x| at(x, y)).collect::<String>();
+    let area = screen.area;
+    let titled = |x, y| {
+        let title = row(y, x + 1, area.width);
+        at(x, y) == "╭" && (title.starts_with(" Room info") || title.starts_with(" User info"))
+    };
+    let mut corners = (0..area.height).flat_map(|y| (0..area.width).map(move |x| (x, y)));
+    let (left, top) = corners.find(|(x, y)| titled(*x, *y)).expect("a window");
+    let right = (left..area.width).find(|x| at(*x, top) == "╮").unwrap();
+    let rows = (top + 1..area.height).take_while(|y| at(left, *y) == "│");
+    let rows: Vec<String> = rows.map(|y| row(y, left + 1, right)).collect();
+    let rows = rows.join(" ");
+    let words: Vec<&str> = rows.split_whitespace().collect();
+    words.join(" ")
+}
+
+/// Before somebody becomes an admin, or gets a role that we could not take back, it is asked
+/// once more: with the key and with a tap, in both windows, on phones as in terminals, and
+/// with words that are true. Nothing moves away from under the second tap.
+#[test]
+fn it_is_asked_before_somebody_becomes_an_admin_or_as_high_as_we_are() {
+    const ADMIN: &str = "again to make them an admin.";
+    const MODERATOR: &str = "again to make them a moderator.";
+    const DEFAULT: &str = "again to give them this role.";
+    const FOR_GOOD: &str = "You cannot take this back.";
+    let creator = |level| Own {
+        creator: true,
+        level,
+        admins: 1,
+    };
+    let of_level = |level| Own {
+        creator: false,
+        level,
+        admins: 1,
+    };
+    for (own, now, role, asks) in [
+        // An admin can lower a moderator again, but no other admin.
+        (of_level(100), 0, 50, None),
+        (of_level(100), 50, 0, None),
+        (of_level(100), 0, 100, Some((ADMIN, true))),
+        (of_level(150), 0, 100, Some((ADMIN, false))),
+        (of_level(150), 125, 100, Some((ADMIN, false))),
+        (of_level(150), 125, 50, None),
+        (of_level(50), 0, 50, Some((MODERATOR, true))),
+        (of_level(75), 0, 50, None),
+        (of_level(0), -5, 0, Some((DEFAULT, true))),
+        // The creator of a room stands above everybody.
+        (creator(i64::MAX), 0, 100, Some((ADMIN, false))),
+        (creator(i64::MAX), 0, 50, None),
+        (creator(i64::MAX), 100, 50, None),
+    ] {
+        for (place, tapped) in PLACES.iter().flat_map(|p| [false, true].map(|t| (*p, t))) {
+            for size in [(100, 30), (80, 24), (36, 23), (41, 12), (100, 10)] {
+                let what = format!("{own:?} {now} -> {role}, {place:?} {size:?} {tapped}");
+                let mut seat = Seat::as_we_are(place, size, &bob(now), own);
+                seat.app.set_key_bar(tapped);
+                seat.draw();
+                seat.open_roles();
+                let options = &seat.roles().unwrap().options;
+                let at = options.iter().position(|it| it.0 == role).unwrap();
+                let words = format!("{} ({role})", options[at].1);
+                let choose = |seat: &mut Seat| match tapped {
+                    true => seat.tap(&words),
+                    false => seat.key(KeyCode::Enter),
+                };
+                // (In a low window only the chosen one is on the screen.)
+                if !tapped || !seat.text().contains(&words) {
+                    let chosen = seat.roles().unwrap().selected;
+                    let code = if at < chosen {
+                        KeyCode::Up
+                    } else {
+                        KeyCode::Down
+                    };
+                    for _ in 0..at.abs_diff(chosen) {
+                        seat.key(code);
+                    }
+                }
+                let line = |seat: &Seat| {
+                    let text = seat.text();
+                    text.lines().position(|line| line.contains(&words))
+                };
+                let before = line(&seat);
+                choose(&mut seat);
+                if let Some((question, for_good)) = asks {
+                    let sent = seat.sent();
+                    assert!(sent.is_empty(), "{what}: {sent:?}");
+                    let text = words_in_window(&seat);
+                    let key = if tapped { "Tap" } else { "Press Enter" };
+                    let question = format!("{key} {question}");
+                    assert!(text.contains(&question), "{what}\n{}", seat.text());
+                    assert_eq!(text.contains(FOR_GOOD), for_good, "{what}\n{}", seat.text());
+                    // Whom it is about stands there, too, in the heading or in the list, but
+                    // where the words need all rows but one.
+                    if size.1 > 12 {
+                        assert!(text.contains("Bob"), "{what}\n{}", seat.text());
+                    }
+                    assert_eq!(line(&seat), before, "{what}\n{}", seat.text());
+                    choose(&mut seat);
+                }
+                let sent = seat.sent();
+                let level = match sent.as_slice() {
+                    [MatrixCmd::Manage(ManageCmd::SetRole { level, user_id, .. })]
+                        if user_id == BOB =>
+                    {
+                        *level
+                    }
+                    _ => panic!("{what}: {sent:?}\n{}", seat.text()),
+                };
+                assert_eq!(level, role, "{what}");
+            }
+        }
+    }
+}
+
+/// It is asked about one role: whoever looks at another one is asked anew. What the question
+/// says of taking it back holds as long as it stands there.
+#[test]
+fn the_question_before_a_role_is_about_that_role_and_true() {
+    let own = |level| Own {
+        creator: false,
+        level,
+        admins: 1,
+    };
+    for place in PLACES {
+        let mut seat = Seat::as_we_are(place, (80, 24), &bob(50), own(100));
+        seat.open_roles();
+        seat.key(KeyCode::Up);
+        seat.key(KeyCode::Enter);
+        assert!(ui::question_words(&seat.app).is_some(), "{place:?}");
+        for code in [KeyCode::Down, KeyCode::Up] {
+            seat.key(code);
+            assert_eq!(ui::question_words(&seat.app), None, "{place:?} {code:?}");
+        }
+        seat.key(KeyCode::Enter);
+        assert!(seat.sent().is_empty(), "{place:?}");
+        let asked = ui::question_words(&seat.app);
+        assert!(asked.is_some(), "{place:?}");
+        // The same news again: it stays. We have come to stand higher: that is another question.
+        for (level, stays) in [(100, true), (150, false)] {
+            seat.we_are(&bob(50), own(level));
+            let asks = ui::question_words(&seat.app);
+            assert_eq!(asks, asked.clone().filter(|_| stays), "{place:?} {level}");
+        }
+        seat.key(KeyCode::Enter);
+        assert!(seat.sent().is_empty(), "{place:?}");
+        let again = ui::question_words(&seat.app);
+        assert!(again.is_some() && again != asked, "{place:?} {again:?}");
+        // Esc takes it back with the list, and nothing was sent.
+        seat.key(KeyCode::Esc);
+        assert!(seat.roles().is_none(), "{place:?}");
+        assert_eq!(ui::question_words(&seat.app), None, "{place:?}");
+        assert!(seat.sent().is_empty(), "{place:?}");
+        // The role they have is no change.
+        seat.open_roles();
+        seat.key(KeyCode::Enter);
+        assert!(seat.roles().is_none(), "{place:?}");
+        assert!(seat.sent().is_empty(), "{place:?}");
     }
 }
 

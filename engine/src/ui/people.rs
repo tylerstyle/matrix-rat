@@ -9,8 +9,8 @@ use super::hit::{HitId, InputTarget};
 use super::image::{Avatar, avatar_tile, draw_avatar};
 use super::modal::{button, centered, field, popup, row};
 use super::roominfo::{
-    BAN_PROMPT_ROWS, Words, ask, draw_ban_prompt, draw_role_chooser, draw_words, more_after,
-    role_chooser_rows,
+    BAN_PROMPT_ROWS, RoleQuestion, RoleRows, Words, ask, draw_ban_prompt, draw_role_chooser,
+    draw_words, more_after,
 };
 use crate::app::App;
 use crate::app::question::About;
@@ -183,15 +183,18 @@ pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut U
     // A prompt has what the keys act on: in a low window the list gives way to it, down to
     // one row.
     let status = inner.height >= 4;
-    let prompt_rows: usize = if let Some(chooser) = &info.role_chooser {
-        role_chooser_rows(chooser, room)
+    let height = inner.height as usize;
+    let most = height.saturating_sub(usize::from(status) + 1);
+    let role_question = RoleQuestion::open(app, room);
+    let rows = |it| RoleRows::new(it, room, most, role_question.as_ref());
+    let role_rows = info.role_chooser.as_ref().map(rows).unwrap_or_default();
+    let prompt_rows: usize = if info.role_chooser.is_some() {
+        role_rows.all()
     } else if info.ban_prompt.is_some() {
-        BAN_PROMPT_ROWS
+        BAN_PROMPT_ROWS.min(most)
     } else {
         0
     };
-    let height = inner.height as usize;
-    let prompt_rows = prompt_rows.min(height.saturating_sub(usize::from(status) + 1));
     let page = height
         .saturating_sub(usize::from(status) + prompt_rows)
         .max(1);
@@ -246,7 +249,7 @@ pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut U
         Words {
             lines: if status { vec![line] } else { Vec::new() },
             top: inner.height - u16::from(status),
-            listed: page,
+            listed: page.min(height.saturating_sub(usize::from(status) + prompt_rows)),
             more,
         }
     };
@@ -402,7 +405,7 @@ pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut U
             app,
             &theme,
             prompt_area,
-            prompt_rows,
+            role_rows,
             chooser,
             HitId::UserInfoRoleOption,
         );

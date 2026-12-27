@@ -2169,14 +2169,21 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
     // in a low window the list gives way to them, down to one row.
     let has_status = inner.height >= 4;
     let height = inner.height as usize;
+    let most = height.saturating_sub(usize::from(has_status) + 1);
     let prompt_rows: usize = if let Some(chooser) = &info.role_chooser {
-        role_chooser_rows(chooser, room)
+        RoleRows::new(chooser, room, most, None).all()
     } else if info.ban_prompt.is_some() {
-        BAN_PROMPT_ROWS
+        BAN_PROMPT_ROWS.min(most)
     } else {
         0
     };
-    let prompt_rows = prompt_rows.min(height.saturating_sub(usize::from(has_status) + 1));
+    // What the list of roles asks has rows of its own, and the list behind it gives way to them.
+    let role_question = RoleQuestion::open(app, room);
+    let role_rows = |hint_rows: usize| {
+        let most = height.saturating_sub(hint_rows + 1);
+        let rows = |it| RoleRows::new(it, room, most, role_question.as_ref());
+        info.role_chooser.as_ref().map(rows)
+    };
     // What has to be in view: the selected row, or, while a filter is typed that
     // nobody matches, the line it is typed on. A row chosen since is shown.
     let typing_blind = info.typing_blind();
@@ -2226,24 +2233,37 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
         0
     };
     let more_after = |listed_to: usize| more_after(listed_to, entries.len());
+    let mut hint_rows = 0;
     let words = if let Some((stay, words)) = asked {
         info.scroll = stay.first;
         info.page = height.saturating_sub(words.lines.len()).max(1);
         words
     } else {
+        // An open list of roles stays where it is, wherever the list behind it goes on: its
+        // hint has the rows that it needs with the sign at its end.
+        let sign_after = |listed_to| match info.role_chooser {
+            Some(_) => MORE,
+            None => more_after(listed_to),
+        };
+        let prompt_rows = |status_rows| role_rows(status_rows).map_or(prompt_rows, RoleRows::all);
         let mut status_rows = if has_status {
             let guess_page = info
                 .page
                 .max(1)
-                .min(height.saturating_sub(1 + prompt_rows).max(1));
-            let guess_more = more_after(info.scroll + guess_page);
+                .min(height.saturating_sub(1 + prompt_rows(1)).max(1));
+            let guess_more = sign_after(info.scroll + guess_page);
             wrap_hint_with_more(&hint_text, room, guess_more, max_status_rows)
                 .len()
                 .max(1)
         } else {
             0
         };
-        let initial_page = height.saturating_sub(status_rows + prompt_rows).max(1);
+        let page_beside = |status_rows| {
+            height
+                .saturating_sub(status_rows + prompt_rows(status_rows))
+                .max(1)
+        };
+        let initial_page = page_beside(status_rows);
         // Decide once before the hint-height loop whether to scroll the selected row into view,
         // so changing `status_rows` between passes cannot flip reveal on/off or leave `info.scroll`
         // stale when the loop finishes its iterations.
@@ -2273,13 +2293,13 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
 
         let mut last_scroll = info.scroll;
         for _ in 0..3 {
-            let cur_page = height.saturating_sub(status_rows + prompt_rows).max(1);
+            let cur_page = page_beside(status_rows);
             let scroll = compute_scroll(info.scroll, cur_page);
             last_scroll = scroll;
             if !has_status {
                 break;
             }
-            let pass_more = more_after(scroll + cur_page);
+            let pass_more = sign_after(scroll + cur_page);
             let next_rows = wrap_hint_with_more(&hint_text, room, pass_more, max_status_rows)
                 .len()
                 .max(1);
@@ -2290,7 +2310,7 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
         }
         // Rebuild `page` from the final `status_rows` and always commit the final scroll so
         // the hint can never overlap the last row even when the loop runs all three passes.
-        let page = height.saturating_sub(status_rows + prompt_rows).max(1);
+        let page = page_beside(status_rows);
         let final_scroll = compute_scroll(last_scroll, page);
         let more = more_after(final_scroll + page);
         let lines = if has_status {
@@ -2300,13 +2320,16 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
         };
         info.scroll = final_scroll;
         info.page = page;
+        hint_rows = status_rows;
+        let beside = status_rows + prompt_rows(status_rows);
         Words {
             top: inner.height.saturating_sub(lines.len() as u16),
             lines,
-            listed: page,
+            listed: page.min(height.saturating_sub(beside)),
             more: if has_status { more } else { "" },
         }
     };
+    let role_rows = role_rows(hint_rows);
     info.reveal = false;
     info.line = selected_line.map(|line| (line, selected_end));
     let mut drawn = Drawn {
@@ -2442,16 +2465,15 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
             hit(Click::Submit),
         );
         cursor = at.or(cursor);
-    } else if let Some(chooser) = &mut info.role_chooser {
-        draw_role_chooser(
-            frame,
-            app,
-            &theme,
-            prompt_area,
-            prompt_rows,
-            chooser,
-            |idx| hit(Click::RoleOption(idx)),
-        );
+    } else if let Some(rows) = role_rows
+        && let Some(chooser) = &mut info.role_chooser
+    {
+        let area = Rect {
+            height: inner.height - hint_rows as u16,
+            ..inner
+        };
+        let option = |idx| hit(Click::RoleOption(idx));
+        draw_role_chooser(frame, app, &theme, area, rows, chooser, option);
     }
 
     draw_words(frame, &theme, inner, &words, hint_role);
@@ -3758,10 +3780,115 @@ fn role_lines(chooser: &RoleChooser, room: usize) -> Vec<(usize, String)> {
     lines
 }
 
-/// Total rows needed for [`draw_role_chooser`] at `room` columns: a line, a heading, the
-/// options.
-pub(super) fn role_chooser_rows(chooser: &RoleChooser, room: usize) -> usize {
-    2 + role_lines(chooser, room).len()
+/// The rows of [`draw_role_chooser`], from the last one up.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct RoleRows {
+    /// Lines of the options.
+    options: usize,
+    /// Lines of what is asked.
+    asked: usize,
+    heading: bool,
+    /// The line above them all.
+    rule: bool,
+}
+
+impl RoleRows {
+    /// The rows at `room` columns, `most` at most, which leaves one for the list behind them. In
+    /// a low window the line above them goes first; then the options scroll, and the heading goes
+    /// where the chosen one needs its row. `question` moves no option: whoever presses again finds
+    /// each where it was. Its words stand above them, all of them, if need be in the row of the
+    /// list, too; where there is no room for that, it is not there.
+    pub(super) fn new(
+        chooser: &RoleChooser,
+        room: usize,
+        most: usize,
+        question: Option<&RoleQuestion>,
+    ) -> Self {
+        let lines = role_lines(chooser, room);
+        let chosen = lines.iter().filter(|it| it.0 == chooser.selected).count();
+        let all = 2 + lines.len();
+        let rows = most.min(all);
+        let rule = rows == all;
+        let heading = rule || rows > chosen;
+        let options = rows - usize::from(rule) - usize::from(heading);
+        let quiet = Self {
+            options,
+            asked: 0,
+            heading,
+            rule,
+        };
+        let Some(question) = question else {
+            return quiet;
+        };
+        let asked = question.lines.len();
+        let with_the_list = most + usize::from(!question.is_heading);
+        if options < chosen || options + asked > with_the_list {
+            return quiet;
+        }
+        let left = most.saturating_sub(options + asked);
+        let heading = left > 0 && !question.is_heading;
+        Self {
+            options,
+            asked,
+            heading,
+            rule: left > usize::from(heading),
+        }
+    }
+
+    pub(super) fn all(self) -> usize {
+        self.options + self.asked + usize::from(self.heading) + usize::from(self.rule)
+    }
+}
+
+/// What is asked in the list of roles before the chosen one is given.
+pub(super) struct RoleQuestion {
+    lines: Vec<String>,
+    /// It takes the place of the heading.
+    is_heading: bool,
+}
+
+impl RoleQuestion {
+    /// The question that is open, at `room` columns. `None` where its keys have no room.
+    pub(super) fn open(app: &App, room: usize) -> Option<Self> {
+        match app.question() {
+            Some(About::LastAdmin { .. }) => {
+                // (The end of the line may be cut.)
+                let keys = last_admin(app.key_bar);
+                let line = fit(&format!("{keys} to demote yourself."), room);
+                line.starts_with(keys).then(|| Self {
+                    lines: vec![line],
+                    is_heading: true,
+                })
+            }
+            Some(About::Raise {
+                level, for_good, ..
+            }) => {
+                let words = raise_words(*level, *for_good, app.key_bar);
+                Some(Self {
+                    lines: wrap_words(&words, room),
+                    is_heading: false,
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// What is asked before somebody else gets a role that makes them an admin, or that we cannot
+/// take back; it says so only where that is so.
+pub(super) fn raise_words(level: i64, for_good: bool, touch: bool) -> String {
+    let again = if touch { "Tap" } else { "Press Enter" };
+    let what = match level {
+        100.. => "make them an admin",
+        50 => "make them a moderator",
+        _ => "give them this role",
+    };
+    let for_good = if for_good {
+        " You cannot take this back."
+    } else {
+        ""
+    };
+    format!("{again} again to {what}.{for_good}")
 }
 
 /// What is asked before the last admin gives it up; the end of the line may be cut.
@@ -3773,53 +3900,45 @@ pub(super) fn last_admin(touch: bool) -> &'static str {
     }
 }
 
-/// Inline role picker drawn on the last `rows` rows of `area` in Room Info and User Info.
-/// In a low window the line above it goes first; then the options scroll, and the heading
-/// goes where the chosen one needs its row. What is asked about the last admin takes the
-/// heading's row, so that the option to choose again stays where it is. Without that row it is
-/// not asked: whoever answers sees what they choose.
+/// Inline role picker drawn on the last rows of `area` in Room Info and User Info, with what is
+/// asked above the options. Without the rows for it it is not asked: whoever answers has read
+/// it, and sees what they choose.
 pub(super) fn draw_role_chooser(
     frame: &mut Frame,
     app: &mut App,
     theme: &Theme,
     area: Rect,
-    rows: usize,
+    rows: RoleRows,
     chooser: &mut RoleChooser,
     option_hit: impl Fn(usize) -> HitId,
 ) {
     let room = area.width as usize;
     let lines = role_lines(chooser, room);
-    let rows = rows.min(area.height as usize);
-    let whole = rows >= 2 + lines.len();
+    let shown = rows.options;
     let chosen = lines
         .iter()
         .filter(|(index, _)| *index == chooser.selected)
         .count();
-    let heading = whole || rows > chosen;
-    // Asked only where the words have room, but for the end of the line.
-    let question = format!("{} to demote yourself.", last_admin(app.key_bar));
-    let question = fit(&question, room);
-    let asks = matches!(app.question(), Some(About::LastAdmin { .. }))
-        && question.starts_with(last_admin(app.key_bar));
-    let shown = rows.saturating_sub(usize::from(whole) + usize::from(heading));
-    if whole {
-        prompt_rule(frame, theme, area, rows as u16);
+    if rows.rule {
+        prompt_rule(frame, theme, area, rows.all() as u16);
+    }
+    let mut above = Vec::new();
+    if rows.heading {
+        let head = format!("Change role for {}", sanitize_line(&chooser.name));
+        above.push((fit(&head, room), Role::TitleFocused));
+    }
+    if rows.asked > 0
+        && let Some(question) = RoleQuestion::open(app, room)
+    {
+        app.question_is_shown();
+        above.extend(question.lines.into_iter().map(|line| (line, Role::Error)));
     }
     let top = area.bottom() - shown as u16;
-    if heading && top > area.y {
-        let (head, role) = if asks {
-            app.question_is_shown();
-            (question, Role::Error)
-        } else {
-            let head = format!("Change role for {}", sanitize_line(&chooser.name));
-            (fit(&head, room), Role::TitleFocused)
-        };
+    for ((words, role), y) in above.iter().rev().zip((area.y..top).rev()) {
+        let style = theme.style(*role).add_modifier(Modifier::BOLD);
         frame.render_widget(
-            Line::from(Span::styled(
-                head,
-                theme.style(role).add_modifier(Modifier::BOLD),
-            )),
-            Rect::new(area.x, top - 1, area.width, 1),
+            Line::from(Span::styled(words.as_str(), style)),
+            Rect::new(area.x, y, area.width, 1),
         );
     }
     let first = lines
@@ -5723,6 +5842,8 @@ mod tests {
                 terminal
                     .draw(|frame| {
                         let area = frame.area();
+                        let question = RoleQuestion::open(&app, WIDTH.into());
+                        let rows = RoleRows::new(&list, WIDTH.into(), rows, question.as_ref());
                         draw_role_chooser(frame, &mut app, &theme, area, rows, &mut list, hit);
                     })
                     .unwrap();

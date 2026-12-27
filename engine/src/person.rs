@@ -347,7 +347,7 @@ pub fn follow(
         }
     }
     if let Some(chooser) = roles {
-        chooser.admin_count = own.admins;
+        chooser.own = own;
         why = for_nothing(PersonStep::Role, &chooser.user_id, "change this role");
         if why.is_some() {
             *roles = None;

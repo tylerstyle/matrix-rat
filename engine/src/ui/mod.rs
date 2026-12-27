@@ -6175,7 +6175,7 @@ mod tests {
                 name: "Alice".into(),
                 current_level: 100,
                 is_self: false,
-                admin_count: 1,
+                own: crate::person::Own::default(),
                 options: vec![
                     (100, "Administrator with full rights"),
                     (50, "Moderator"),

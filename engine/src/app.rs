@@ -18372,6 +18372,15 @@ mod tests {
         let asks = format!("{app:?} {:?}", app.text_focus());
         assert!(asks.contains("About::Row"), "{asks}");
         shown.push(asks);
+        let about = About::Raise {
+            user_id: "@bob:private.example".into(),
+            level: 100,
+            for_good: true,
+        };
+        app.asking.ask(about, here, question::By::Press);
+        let asks = format!("{app:?}");
+        assert!(asks.contains("About::Raise"), "{asks}");
+        shown.push(asks);
         // The first message to somebody, while the chat is made and after that failed.
         let mut chat = crate::manage::NewPopup::new(crate::manage::Stage::Direct);
         chat.user = LineEdit::from("@bob:private.example");

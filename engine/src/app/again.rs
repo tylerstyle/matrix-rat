@@ -2453,14 +2453,34 @@ fn asking_about_people() -> Vec<(&'static str, Screen, KeyEvent)> {
         assert!(chooser.select(1));
         Some(chooser)
     };
+    let bob = || RoomMember {
+        user_id: "@bob:example.org".into(),
+        name: "Bob".into(),
+        role_editable: true,
+        ..RoomMember::default()
+    };
+    let raises_him = || {
+        let own = Own {
+            creator: false,
+            level: 100,
+            admins: 1,
+        };
+        let mut chooser = RoleChooser::new(&Person::from_member(&bob(), true), own);
+        assert!(chooser.select(0));
+        Some(chooser)
+    };
     let room_info = |row: InfoRow, chooser: Option<RoleChooser>| {
         Screen::open(SIZE, "extra: room info populated", |app| {
             let Some(Modal::RoomInfo(info)) = &mut app.modal else {
                 panic!("room info");
             };
             info.select(row);
-            if chooser.is_some() {
-                info.details.as_mut().unwrap().members[0] = me();
+            if let Some(chooser) = &chooser {
+                let details = info.details.as_mut().unwrap();
+                details.members[0] = me();
+                details.members[1] = bob();
+                details.own_is_creator = chooser.own.creator;
+                details.own_power_level = chooser.own.level;
             }
             info.role_chooser = chooser;
             info.reveal = true;
@@ -2469,8 +2489,11 @@ fn asking_about_people() -> Vec<(&'static str, Screen, KeyEvent)> {
     let user_info = |action: UserAction, chooser: Option<RoleChooser>| {
         Screen::open(SIZE, "user info idle", |app| {
             // (Our own window, for what we would give up.)
-            let whom = match chooser {
-                Some(_) => "@alice:example.org",
+            let member = chooser
+                .as_ref()
+                .map(|it| if it.is_self { me() } else { bob() });
+            let whom = match &chooser {
+                Some(chooser) => chooser.user_id.as_str(),
                 None => "@bob:example.org",
             };
             let ctx = app.user_info_ctx(whom);
@@ -2478,7 +2501,11 @@ fn asking_about_people() -> Vec<(&'static str, Screen, KeyEvent)> {
                 panic!("user info");
             };
             popup.user_id = whom.to_owned();
-            popup.initial_member = chooser.is_some().then(me);
+            popup.initial_member = member;
+            if let Some(chooser) = &chooser {
+                popup.own_is_creator = chooser.own.creator;
+                popup.own_power_level = chooser.own.level;
+            }
             let is_it = |row: &UserInfoRow| *row == UserInfoRow::Action(action);
             let at = popup.rows(&ctx).iter().position(is_it);
             popup.select(at.unwrap(), &ctx);
@@ -2503,6 +2530,16 @@ fn asking_about_people() -> Vec<(&'static str, Screen, KeyEvent)> {
         (
             "the last admin in user info",
             user_info(UserAction::Role, gives_it_up()),
+            enter,
+        ),
+        (
+            "an admin to be",
+            room_info(InfoRow::Member(1), raises_him()),
+            enter,
+        ),
+        (
+            "an admin to be in user info",
+            user_info(UserAction::Role, raises_him()),
             enter,
         ),
     ]);
@@ -3159,11 +3196,11 @@ fn a_role_is_not_chosen_while_something_is_under_way() {
             let has = |screen: &mut Screen, busy| match &mut screen.app.modal {
                 Some(Modal::RoomInfo(info)) => {
                     info.busy = busy;
-                    info.role_chooser.as_mut().unwrap().admin_count = admins;
+                    info.role_chooser.as_mut().unwrap().own.admins = admins;
                 }
                 Some(Modal::UserInfo(popup)) => {
                     popup.busy = busy;
-                    popup.role_chooser.as_mut().unwrap().admin_count = admins;
+                    popup.role_chooser.as_mut().unwrap().own.admins = admins;
                 }
                 _ => panic!("{what}"),
             };

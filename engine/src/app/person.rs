@@ -4,6 +4,7 @@
 //! answer to a question.
 
 use super::App;
+use super::question::{About, Pressed};
 use crate::manage::{BanPrompt, Pending, RoleChooser};
 use crate::modal::Modal;
 use crate::people::UserPending;
@@ -140,14 +141,13 @@ impl App {
         if level == chooser.current_level {
             return self.clear_subprompts();
         }
-        let (user_id, asks) = (
-            chooser.user_id.clone(),
-            chooser.needs_last_admin_confirm(level),
-        );
+        let (user_id, asks) = (chooser.user_id.clone(), About::of_role(chooser));
         let Some(seat) = self.still(PersonStep::Role, &user_id) else {
             return;
         };
-        if asks && !self.last_admin_pressed(&user_id, level) {
+        if let Some(about) = asks
+            && self.pressed(about) != Pressed::Yes
+        {
             return;
         }
         self.clear_subprompts();
