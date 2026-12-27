@@ -956,11 +956,16 @@ pub(super) fn fixtures() -> Vec<Fixture> {
             name: "room info addresses confirm delete",
             setup: |app| {
                 let mut info = room_info_base();
+                let mut details = crate::matrix::RoomDetails {
+                    local_aliases: vec!["#old:example.org".into()],
+                    ..crate::matrix::RoomDetails::default()
+                };
+                details.settings_power.can_aliases = true;
+                info.set_details(details);
                 info.setting_view = Some(SettingSubview::Addresses {
                     input: LineEdit::new(),
                     focus: 0,
                     selected: 0,
-                    confirm_delete: None,
                     error: None,
                     notice: None,
                 });
@@ -1002,7 +1007,8 @@ pub(super) fn fixtures() -> Vec<Fixture> {
             name: "user info confirm",
             setup: |app| {
                 app.modal = Some(Modal::UserInfo(Box::new(user_info_base())));
-                app.set_window_asks(Some(About::Row(Confirm::Leave)));
+                let question = Confirm::Ignore("@bob:example.org".into());
+                app.set_window_asks(Some(About::Row(question)));
             },
             has_esc_footer: true,
             backdrop_ignored: false,
@@ -2503,7 +2509,6 @@ pub(super) fn extra_sweep_fixtures() -> Vec<Fixture> {
                     input: LineEdit::from("#new:example.org"),
                     focus: 0,
                     selected: 0,
-                    confirm_delete: None,
                     error: None,
                     notice: None,
                 });
@@ -2520,7 +2525,6 @@ pub(super) fn extra_sweep_fixtures() -> Vec<Fixture> {
                     input: LineEdit::new(),
                     focus: 0,
                     selected: 0,
-                    confirm_delete: None,
                     error: None,
                     notice: None,
                 });

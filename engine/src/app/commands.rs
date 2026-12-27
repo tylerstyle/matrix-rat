@@ -1207,6 +1207,7 @@ mod tests {
             assert_eq!(app.window_asks(), Some(About::Row(Confirm::Leave)));
             sent(&mut commands);
             // (What the Enter still down answers: `crate::app::again`.)
+            app.is_seen();
             clock.pass(crate::verify::GUARD);
             app.on_event(key(KeyCode::Enter));
             assert!(sent(&mut commands).iter().any(|command| matches!(
@@ -1312,6 +1313,7 @@ mod tests {
             );
             let asked = About::Row(Confirm::Ignore(BOB.into()));
             assert_eq!(app.window_asks(), Some(asked));
+            app.is_seen();
             app.on_event(key(KeyCode::Enter));
             assert!(sent(&mut commands).iter().any(
                 |command| matches!(command, MatrixCmd::IgnoreUser { user_id } if user_id == BOB)

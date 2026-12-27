@@ -20,8 +20,8 @@
 //!
 //! A question that is asked at a row or button, which asks to be pressed again, is answered by
 //! the next press at once after that moment: only where a key is said to be held does it wait to
-//! be let go of. (What a click asks has [`super::twice`], and [`InfoPopup::just_asked`] what one
-//! asks from outside of the window.) So it is with the other keys that ask and answer: Del at a
+//! be let go of. (What a click asks has [`super::twice`], and [`super::question`] what is asked
+//! from outside of the window.) So it is with the other keys that ask and answer: Del at a
 //! row, and the ones that ignore a member or take a saved message off the list.
 //!
 //! The Enter that takes "Reply" in a menu, a room in the list or an entry of the palette is still
@@ -36,9 +36,7 @@ use crate::action::{Action, Pane};
 use crate::devices::{KeysStage, SessionStage};
 use crate::input::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crate::keymap::EditorStage;
-#[cfg(doc)]
-use crate::manage::InfoPopup;
-use crate::manage::{RoleChooser, SettingSubview, Stage};
+use crate::manage::{SettingSubview, Stage};
 use crate::modal::Modal;
 #[cfg(doc)]
 use crate::platform::Platform;
@@ -162,11 +160,6 @@ enum Enter {
 /// its window ask from then on: `asks`, for the windows whose question is the app's, see
 /// [`super::question`].)
 fn enter_in(modal: &Modal, asks: bool) -> Enter {
-    let last_admin = |chooser: &Option<RoleChooser>| {
-        chooser
-            .as_ref()
-            .is_some_and(|chooser| chooser.confirm_last_admin)
-    };
     let settles = match modal {
         Modal::Search(_)
         | Modal::GlobalSearch(_)
@@ -177,24 +170,17 @@ fn enter_in(modal: &Modal, asks: bool) -> Enter {
         | Modal::CrashNote(_) => return Enter::Shows,
         // Its rows act at once, but for those that ask.
         Modal::RoomInfo(info) => {
-            info.confirm.is_some()
-                || info.ban_prompt.is_some()
-                || last_admin(&info.role_chooser)
+            asks || info.ban_prompt.is_some()
                 || matches!(
                     info.setting_view,
                     Some(
-                        SettingSubview::Addresses {
-                            confirm_delete: Some(_),
-                            ..
-                        } | SettingSubview::EncryptConfirm { .. }
+                        SettingSubview::EncryptConfirm { .. }
                             | SettingSubview::ListConfirm { .. }
                             | SettingSubview::UpgradeConfirm { .. }
                     )
                 )
         }
-        Modal::UserInfo(user) => {
-            user.confirm.is_some() || user.ban_prompt.is_some() || last_admin(&user.role_chooser)
-        }
+        Modal::UserInfo(user) => asks || user.ban_prompt.is_some(),
         // (Of what it runs at once only "Try sending again" and "Cancel upload" can come first,
         // in the menu of a message that did not go out: that is what it was opened for.)
         Modal::Menu(_) | Modal::Settings(_) => asks,
@@ -354,18 +340,6 @@ impl App {
         let delete = key.code == KeyCode::Delete;
         let typed = matches!(key.code, KeyCode::Char(_));
         match &self.modal {
-            Some(Modal::RoomInfo(info)) if delete || typed => {
-                info.confirm.is_some()
-                    || matches!(
-                        info.setting_view,
-                        // (0 is the field, where Del deletes on.)
-                        Some(SettingSubview::Addresses {
-                            confirm_delete: Some(_),
-                            focus: 1..,
-                            ..
-                        })
-                    )
-            }
             Some(Modal::Keywords(popup)) if delete || typed => popup.confirm.is_some(),
             Some(Modal::Saved(popup)) if delete => {
                 matches!(popup.stage, SavedStage::List) && self.bookmarks.confirm.is_some()

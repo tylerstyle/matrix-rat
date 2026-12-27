@@ -16,7 +16,8 @@ use crate::input::{
 use crate::manage::{Click, InfoRow, PERMISSIONS_NOT_YET, RoleChooser};
 use crate::matrix::{
     Change, ManageCmd, ManageEvent, MatrixCmd, MatrixEvent, MatrixHandle, MemberRole, Membership,
-    RoomCategory, RoomDetails, RoomKnockRequest, RoomMember, RoomSummary, UserProfile,
+    RoomCategory, RoomDetails, RoomKnockRequest, RoomMember, RoomSummary, SpaceChild, SpaceDetails,
+    UserProfile,
 };
 use crate::modal::Modal;
 use crate::model::{RoomKind, RoomPower};
@@ -757,6 +758,98 @@ fn what_user_info_no_longer_offers_is_no_longer_open_there() {
                 let sent = seat.sent();
                 let steps = |sent: &MatrixCmd| matches!(sent, MatrixCmd::Manage(_));
                 assert!(!sent.iter().any(steps), "{what}: {sent:?}");
+            }
+        }
+    }
+}
+
+/// Whether to ignore somebody has nothing to do with the room: no answer about them there takes
+/// that question back.
+#[test]
+fn user_info_asks_on_whether_to_ignore_somebody_whatever_they_are_in_the_room() {
+    for (answer, pending) in [
+        (Membership::Gone, false),
+        (Membership::Member(untouchable()), false),
+        (Membership::Member(bob(50)), true),
+        (Membership::Unknown, false),
+    ] {
+        let mut seat = Seat::at(Place::RoomInfo, (100, 30), &bob(50));
+        // The question about them is on its way.
+        seat.key(KeyCode::Enter);
+        seat.choose(UserAction::IgnoreToggle);
+        let asks = |seat: &Seat| seat.text().contains("again to ignore");
+        assert!(asks(&seat), "{}", seat.text());
+        seat.looked_up_with(&bob(50), answer, pending);
+        assert!(asks(&seat), "{}", seat.text());
+        seat.sent();
+        seat.key(KeyCode::Enter);
+        assert_eq!(seat.sent().len(), 1, "{}", seat.text());
+    }
+}
+
+/// Room info asks no more whether to take a step on somebody once it is not known whether that
+/// may be done. What does not go by the room's permissions is asked on.
+#[test]
+fn a_question_in_room_info_ends_where_the_permissions_are_not_known() {
+    let mut details = details(bob(0));
+    details.members.push(RoomMember {
+        user_id: "@dave:example.org".into(),
+        banned: true,
+        unbannable: true,
+        ..untouchable()
+    });
+    details.knock_requests = vec![RoomKnockRequest {
+        user_id: "@carol:example.org".into(),
+        name: "Carol".into(),
+        acceptable: true,
+        declinable: true,
+        ..RoomKnockRequest::default()
+    }];
+    details.space = Some(SpaceDetails {
+        children: vec![SpaceChild {
+            room_id: "!inside:example.org".into(),
+            name: "inside".into(),
+            ..SpaceChild::default()
+        }],
+        more: false,
+        can_edit: true,
+    });
+    for (row, step, stays) in [
+        (InfoRow::Child(0), Click::ChildRemove, false),
+        (InfoRow::Member(1), Click::MemberRemove, false),
+        (InfoRow::Member(2), Click::MemberUnban, false),
+        (InfoRow::KnockRequest(0), Click::KnockDecline, false),
+        (InfoRow::Member(1), Click::MemberIgnore, true),
+    ] {
+        for pending in [false, true] {
+            let mut seat = Seat::at(Place::RoomInfo, (100, 30), &bob(0));
+            let news = |permissions_pending| {
+                MatrixEvent::Manage(ManageEvent::Info {
+                    room_id: ROOM.into(),
+                    result: Ok(Box::new(RoomDetails {
+                        permissions_pending,
+                        ..details.clone()
+                    })),
+                })
+            };
+            seat.app.on_matrix(news(false));
+            if let Some(Modal::RoomInfo(info)) = &mut seat.app.modal {
+                info.select(row);
+            }
+            seat.app.perform(Action::Manage(step));
+            seat.draw();
+            assert!(ui::question_words(&seat.app).is_some(), "{}", seat.text());
+            seat.app.on_matrix(news(pending));
+            seat.draw();
+            let what = format!("{step:?}, {pending}\n{}", seat.text());
+            let asks = ui::question_words(&seat.app).is_some();
+            assert_eq!(asks, stays || !pending, "{what}");
+            // Pressed anew it says why it does not ask.
+            if !asks {
+                seat.app.perform(Action::Manage(step));
+                seat.draw();
+                assert_eq!(ui::question_words(&seat.app), None, "{what}");
+                assert_eq!(seat.error(), Some(PERMISSIONS_NOT_YET));
             }
         }
     }

@@ -645,6 +645,7 @@ mod tests {
 
         // Press Alt-I twice -> sends IgnoreUser.
         app.on_event(key_mod(KeyCode::Char('i'), KeyModifiers::ALT));
+        app.is_seen();
         app.on_event(key_mod(KeyCode::Char('i'), KeyModifiers::ALT));
         let sent = drain_cmds(&mut commands);
         assert!(matches!(
