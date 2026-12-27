@@ -50,7 +50,7 @@ mod poll;
 mod previews;
 mod push;
 mod qr_login;
-#[cfg(any(test, feature = "fuzzing"))]
+#[cfg_attr(not(test), expect(dead_code, reason = "no window asks this way yet"))]
 pub(crate) mod question;
 #[cfg(all(any(test, feature = "fuzzing"), not(target_family = "wasm")))]
 pub(crate) mod random;
