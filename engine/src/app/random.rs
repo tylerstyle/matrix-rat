@@ -978,8 +978,11 @@ impl<'a> Run<'a> {
                 };
                 continue;
             }
-            // What brings the app back to work stays over every window, on the status line.
-            if matches!(target, HitId::WorkerRestart | HitId::UpdateReload) {
+            // What brings the app back to work stays over every window, on the status line,
+            // which is the last one.
+            if matches!(target, HitId::WorkerRestart | HitId::UpdateReload)
+                && rect.bottom() == self.height
+            {
                 continue;
             }
             // The way out is on the frame's lower border.
