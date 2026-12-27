@@ -1196,7 +1196,7 @@ async fn fetch_user_profile(
     }
     if display_name.is_none() || avatar.is_none() {
         let (fallback_name, fallback_avatar) =
-            find_member_profile(client, left, &parsed, room_id).await;
+            find_member_profile(client, left, shared_checks, &parsed, room_id).await;
         if display_name.is_none() {
             display_name = fallback_name;
         }
@@ -1852,9 +1852,12 @@ async fn collect_shared_rooms(
     }
 }
 
+/// What somebody is called in a room, and their picture there, as the store has it: in
+/// `preferred_room`, where they may have left, or in one that they are in.
 async fn find_member_profile(
     client: &Client,
     left: &LeftRooms,
+    checks: &SharedRoomChecks,
     target: &UserId,
     preferred_room: Option<&str>,
 ) -> (Option<String>, Option<String>) {
@@ -1884,11 +1887,21 @@ async fn find_member_profile(
     {
         return (name, avatar);
     }
+    let now = Instant::now();
     for room in client.rooms() {
         if !matches!(room.state(), RoomState::Joined | RoomState::Invited) || left.gone(&room) {
             continue;
         }
+        // (The server may have said that they have left before the store knows.)
+        let said = checks.get(room.room_id().as_str(), target.as_str(), now);
+        if matches!(said, Some(MembershipCheck::NotMember)) {
+            continue;
+        }
         if let Ok(Some(member)) = room.get_member_no_sync(target).await
+            && !matches!(
+                *member.membership(),
+                MembershipState::Leave | MembershipState::Ban
+            )
             && consider(&mut name, &mut avatar, &member)
         {
             return (name, avatar);
@@ -1901,10 +1914,11 @@ async fn find_member_profile(
 async fn find_member_avatar(
     client: &Client,
     left: &LeftRooms,
+    checks: &SharedRoomChecks,
     target: &UserId,
     preferred_room: Option<&str>,
 ) -> Option<String> {
-    find_member_profile(client, left, target, preferred_room)
+    find_member_profile(client, left, checks, target, preferred_room)
         .await
         .1
 }
@@ -2201,16 +2215,16 @@ pub(super) mod tests {
         let left = LeftRooms::default();
         let shared = collect_shared_rooms(&client, &left, bob, None, &cooldown, &checks).await;
         assert_eq!(shared.rooms.len(), 1);
-        let (name, avatar) = find_member_profile(&client, &left, bob, None).await;
+        let (name, avatar) = find_member_profile(&client, &left, &checks, bob, None).await;
         assert_eq!(name.as_deref(), Some("bob"));
         assert_eq!(avatar.as_deref(), Some(BOB_PICTURE));
         assert_eq!(
-            find_member_avatar(&client, &left, bob, None)
+            find_member_avatar(&client, &left, &checks, bob, None)
                 .await
                 .as_deref(),
             Some(BOB_PICTURE)
         );
-        let in_room = find_member_avatar(&client, &left, bob, Some(room.as_str())).await;
+        let in_room = find_member_avatar(&client, &left, &checks, bob, Some(room.as_str())).await;
         assert_eq!(in_room.as_deref(), Some(BOB_PICTURE));
         let own = load_own_profile(&client, &left, &names).await;
         assert!(own.room_names.contains_key(room.as_str()));
@@ -2223,11 +2237,14 @@ pub(super) mod tests {
         assert!(shared.rooms.is_empty());
         assert!(!shared.incomplete, "nothing left to ask about either");
         assert_eq!(
-            find_member_profile(&client, &left, bob, None).await,
+            find_member_profile(&client, &left, &checks, bob, None).await,
             (None, None)
         );
-        assert_eq!(find_member_avatar(&client, &left, bob, None).await, None);
-        let in_room = find_member_avatar(&client, &left, bob, Some(room.as_str())).await;
+        assert_eq!(
+            find_member_avatar(&client, &left, &checks, bob, None).await,
+            None
+        );
+        let in_room = find_member_avatar(&client, &left, &checks, bob, Some(room.as_str())).await;
         assert_eq!(in_room, None);
         let own = load_own_profile(&client, &left, &names).await;
         assert!(own.room_names.is_empty());
@@ -3809,7 +3826,11 @@ pub(super) mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn the_name_from_a_room_that_they_have_left_is_not_used() {
         const BOB: &str = "@bob:localhost";
-        let member = |membership: &str, name: &str| serde_json::json!({ "membership": membership, "displayname": name });
+        let member = |membership: &str, name: &str| {
+            serde_json::json!({
+                "membership": membership, "displayname": name, "avatar_url": "mxc://localhost/bob",
+            })
+        };
         let was_there = fake::state("m.room.member", BOB, member("join", "Old Bob"));
         let is_there = fake::state("m.room.member", BOB, member("join", "Bob"));
         let rooms = serde_json::json!({
@@ -3837,6 +3858,48 @@ pub(super) mod tests {
             let found =
                 collect_shared_rooms(&client, &left, target, None, &cooldown, &checks).await;
             assert_eq!(found.member_name.as_deref(), name, "{still}");
+            // Nor is it where nothing else has a name: not as the server is asked, and not
+            // while its answer is remembered.
+            let names = OwnRoomNames::default();
+            for checks in [SharedRoomChecks::default(), checks] {
+                let look =
+                    fetch_user_profile(&client, &left, BOB, None, &names, &cooldown, &checks);
+                let profile = look.await.unwrap();
+                assert_eq!(profile.display_name.as_deref(), name, "{still}");
+                assert_eq!(profile.avatar.is_some(), name.is_some(), "{still}");
+            }
+        }
+    }
+
+    /// The same once the store knows that they have left. But in the room that they are looked up
+    /// in, their messages have the name and the picture that they had there.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn somebody_who_left_has_the_name_from_there_only_where_they_are_looked_up_there() {
+        const BOB: &str = "@bob:localhost";
+        const PICTURE: &str = "mxc://localhost/bob";
+        for membership in ["leave", "ban"] {
+            let gone = serde_json::json!({
+                "membership": membership, "displayname": "Old Bob", "avatar_url": PICTURE,
+            });
+            let left_it = fake::state("m.room.member", BOB, gone);
+            let rooms = serde_json::json!({
+                "!a_left:localhost": fake::joined(false, vec![left_it]),
+            });
+            let server = fake::Server::start(serde_json::json!({ "join": rooms })).await;
+            let client = fake::client(&server).await;
+            let left = LeftRooms::default();
+            let names = OwnRoomNames::default();
+            let cooldown = MemberSyncCooldown::default();
+            for (room, known) in [(None, false), (Some("!a_left:localhost"), true)] {
+                let checks = SharedRoomChecks::default();
+                let look =
+                    fetch_user_profile(&client, &left, BOB, room, &names, &cooldown, &checks);
+                let profile = look.await.unwrap();
+                let name = known.then_some("Old Bob");
+                assert_eq!(profile.display_name.as_deref(), name, "{membership}");
+                let picture = known.then_some(PICTURE);
+                assert_eq!(profile.avatar.as_deref(), picture, "{membership}");
+            }
         }
     }
 
