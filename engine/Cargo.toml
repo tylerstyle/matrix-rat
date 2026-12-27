@@ -14,6 +14,9 @@ bench-pictures = []
 # The fuzzers' way into the engine (`matrix_rat_engine::fuzzing`), for the crate in fuzz/
 # alone: it brings no dependency, and the app is never built with it.
 fuzzing = []
+# Scenarios of the Matrix worker for a real browser (`matrix_rat_engine::worker_scenarios`),
+# run by web/check/scenarios.sh against a test homeserver: the app is never built with it.
+worker-scenarios = []
 
 [dependencies]
 # What the core uses on both targets: the app, the drawing and the Matrix worker. What

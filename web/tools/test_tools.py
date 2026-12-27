@@ -844,7 +844,8 @@ for (const wrong of [
             wasm_file.write_bytes(
                 make_wasm(
                     payload=b"\x00" * (120 * 1024)
-                    + b"smoke_download\x00test_crash_hook\x00/home/alice/src/lib.rs\x00"
+                    + b"smoke_download\x00test_crash_hook\x00play_worker_scenario\x00"
+                    + b"/home/alice/src/lib.rs\x00"
                 )
             )
             html_file = stage / "index.html"
@@ -861,6 +862,7 @@ for (const wrong of [
             joined = "\n".join(errors)
             self.assertIn("debug/test symbol smoke_download", joined)
             self.assertIn("debug/test symbol test_crash_hook", joined)
+            self.assertIn("debug/test symbol worker_scenario", joined)
             self.assertIn("leaked local path (/home/)", joined)
             # Never echo the private path itself.
             self.assertNotIn("/home/alice", joined)

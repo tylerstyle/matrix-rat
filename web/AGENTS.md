@@ -20,6 +20,11 @@ Browser shell around `matrix-rat-engine`, compiled to `wasm32-unknown-unknown` w
   `--browser chromium` runs the same checks in Chromium, to tell the app from the browser). `check/firefox.nix` takes playwright
   and its browsers from the same nixpkgs as everything else, plus ffmpeg, a screen that nobody sees with real key presses, and a
   silent sound server. Exit code 1 if a check failed; accounts are made for the run and deactivated at its end.
+- **The worker's scenarios in a real browser** (`web/check/scenarios.sh`): the engine's Matrix worker, driven by `MatrixCmd` and
+  `MatrixEvent` (`engine/src/worker_scenarios.rs`) in headless Chromium, on IndexedDB, against a test homeserver. For what the
+  browser's stores do differently from SQLite, which the server tests run on. Inside `web/`:
+  `nix-shell --run 'check/scenarios.sh 6167 --rounds 5'`. The feature `worker-scenarios` is for this alone, is no part of the page's
+  build, and `tools/check_dist.py` rejects a page with it.
 - **Opt-in real-Wasm panic smoke** (`test-crash-hook`, disabled in normal builds and rejected by `tools/check_dist.py`):
   - Wasm clippy: `CLIPPY_CONF_DIR=scripts/wasm32 cargo clippy --target wasm32-unknown-unknown -p matrix-rat-engine -p matrix-rat-web --features test-crash-hook --lib -- -D warnings`
   - Standalone build & run (from `web/` inside `web/shell.nix`, into its own `dist-crash/`):
