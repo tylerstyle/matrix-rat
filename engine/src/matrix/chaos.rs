@@ -41,6 +41,8 @@ pub(super) enum Fault {
     Drip { bytes_per_s: usize },
     /// Not passed on: 200 with a body that is no JSON.
     Corrupt,
+    /// Not passed on: 200 with this body.
+    Says(&'static str),
     /// Not passed on: 401 `M_UNKNOWN_TOKEN` with `soft_logout: true`.
     SoftLogout,
 }
@@ -720,8 +722,11 @@ async fn answer(
             let _ = client.write_all(head.as_bytes()).await;
             let _ = client.write_all(body.as_bytes()).await;
         }
-        Some(Fault::Corrupt) => {
-            let body = "{\"pos\": this is no json";
+        Some(Fault::Corrupt | Fault::Says(_)) => {
+            let body = match fault {
+                Some(Fault::Says(body)) => body,
+                _ => "{\"pos\": this is no json",
+            };
             let head = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()

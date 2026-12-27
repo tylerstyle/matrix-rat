@@ -80,6 +80,8 @@ pub enum Refusal {
     VerifyFirst,
     /// It is, but not all of the account's signing keys came to it.
     KeysMissing,
+    /// The server does not have this device's own keys: nobody can encrypt for it.
+    OwnKeysGone,
     NeedsBrowserLogin,
     NotOffered,
     /// The server could not be asked: worth another try.
@@ -102,6 +104,7 @@ impl Refusal {
         match self {
             Self::VerifyFirst => "verify this device first",
             Self::KeysMissing => "this device lacks your signing keys",
+            Self::OwnKeysGone => "others cannot encrypt for this device",
             Self::NeedsBrowserLogin => "needs a login by the browser",
             Self::NotOffered => "this server does not offer it",
             Self::Unknown => "the server could not be asked; try again",
@@ -118,6 +121,10 @@ impl Refusal {
                 "A new device gets your account's keys from this one, and this device does \
                  not have all of them. Get them first, by verifying again or with the \
                  recovery key: Settings → Encryption."
+            }
+            Self::OwnKeysGone => {
+                "Others cannot encrypt for this device, so it cannot vouch for a new one. \
+                 Settings → Encryption says more."
             }
             Self::NeedsBrowserLogin => {
                 "This server lets a session add a device only if it logged in by the \

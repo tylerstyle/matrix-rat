@@ -6,7 +6,7 @@ use std::time::Duration;
 use crate::devices::Tone;
 use crate::lineedit::LineEdit;
 use crate::matrix::{
-    BackupStatus, DeviceTrust, Identity, RecoveryStatus, SET_UP_ELSEWHERE, Security,
+    BackupStatus, DeviceTrust, Identity, OwnKeys, RecoveryStatus, SET_UP_ELSEWHERE, Security,
     THIS_DEVICE_FIRST, VerifyStage, VerifyUpdate,
 };
 use crate::time::Instant;
@@ -57,9 +57,45 @@ pub struct VerifyState {
     pub keys_warned: bool,
 }
 
+/// How this device stands with its account and for others: what is worst about it, which is what
+/// has to be done first. Whatever says so, or takes a device that is fine, asks for this and not
+/// for the parts it is made of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    /// The server does not have this device's own keys: nobody can encrypt for it, nor check
+    /// what it signs.
+    OwnKeysGone,
+    /// The account has no cross-signing identity.
+    NotSetUp,
+    /// The account's identity is another one than this device had verified.
+    Replaced,
+    Unverified,
+    /// It is verified, but lacks the signing keys.
+    KeysMissing,
+    Verified,
+    /// Not known yet.
+    Checking,
+}
+
+impl Security {
+    pub fn standing(&self) -> Standing {
+        match (self.identity, self.device) {
+            _ if self.own_keys.missing() => Standing::OwnKeysGone,
+            (Identity::Missing, _) => Standing::NotSetUp,
+            _ if self.replaced => Standing::Replaced,
+            _ if keys_missing(self) => Standing::KeysMissing,
+            (_, DeviceTrust::Verified) => Standing::Verified,
+            (Identity::Present, DeviceTrust::Unverified) => Standing::Unverified,
+            _ => Standing::Checking,
+        }
+    }
+}
+
 /// Why this device cannot verify another person.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PeopleRefusal {
+    /// Others cannot encrypt for this device, nor check what it signs.
+    OwnKeysGone,
     /// The account has no cross-signing identity.
     NotSetUp,
     /// This device is not verified itself.
@@ -73,6 +109,7 @@ impl PeopleRefusal {
     /// before where, for a narrow window.
     pub fn short(self) -> &'static str {
         match self {
+            Self::OwnKeysGone => "Others cannot encrypt for this device (Settings → Encryption).",
             Self::NotSetUp => "Set up encryption (Settings → Encryption) first.",
             Self::Unverified => "Verify this device (Settings → Encryption) first.",
             Self::KeysMissing => "Get your signing keys (Settings → Encryption) first.",
@@ -82,6 +119,10 @@ impl PeopleRefusal {
     /// Why, and what to do.
     pub fn long(self) -> &'static str {
         match self {
+            Self::OwnKeysGone => {
+                "Others cannot encrypt for this device, so it cannot verify other people. \
+                 Settings → Encryption says more."
+            }
             Self::NotSetUp => {
                 "Your account has no keys to verify others with. Set up encryption first \
                  (Settings → Encryption)."
@@ -119,6 +160,8 @@ pub enum Hint {
     Pending {
         requested: bool,
     },
+    /// The server does not have this device's own keys.
+    OwnKeysGone,
     Unverified,
     /// The account's identity is another one than this device had verified.
     Replaced,
@@ -142,13 +185,13 @@ impl VerifyState {
                 requested: flow.stage == VerifyStage::Requested,
             });
         }
-        let security = self.security?;
-        match (security.identity, security.device) {
-            (Identity::Missing, _) => Some(Hint::NotSetUp),
-            _ if security.replaced => Some(Hint::Replaced),
-            (Identity::Present, DeviceTrust::Unverified) => Some(Hint::Unverified),
-            _ if self.keys_missing(now) => Some(Hint::KeysMissing),
-            _ => None,
+        match self.security?.standing() {
+            Standing::OwnKeysGone => Some(Hint::OwnKeysGone),
+            Standing::NotSetUp => Some(Hint::NotSetUp),
+            Standing::Replaced => Some(Hint::Replaced),
+            Standing::Unverified => Some(Hint::Unverified),
+            Standing::KeysMissing => self.keys_missing(now).then_some(Hint::KeysMissing),
+            Standing::Verified | Standing::Checking => None,
         }
     }
 
@@ -166,14 +209,14 @@ impl VerifyState {
     /// Why this device cannot verify another person now. Only what is known: nothing while the
     /// status is still loading, or while the signing keys may still come.
     pub fn people_refusal(&self, now: Instant) -> Option<PeopleRefusal> {
-        let security = self.security?;
-        match (security.identity, security.device) {
-            (Identity::Missing, _) => Some(PeopleRefusal::NotSetUp),
-            (Identity::Present, DeviceTrust::Unverified) => Some(PeopleRefusal::Unverified),
-            _ if keys_missing(&security) && !self.keys_may_come(now) => {
-                Some(PeopleRefusal::KeysMissing)
-            }
-            _ => None,
+        match self.security?.standing() {
+            Standing::OwnKeysGone => Some(PeopleRefusal::OwnKeysGone),
+            Standing::NotSetUp => Some(PeopleRefusal::NotSetUp),
+            // (The identity that this device had verified is not the account's any more.)
+            Standing::Replaced | Standing::Unverified => Some(PeopleRefusal::Unverified),
+            Standing::KeysMissing if self.keys_may_come(now) => None,
+            Standing::KeysMissing => Some(PeopleRefusal::KeysMissing),
+            Standing::Verified | Standing::Checking => None,
         }
     }
 
@@ -396,6 +439,30 @@ pub fn end_note(flow: &VerifyUpdate) -> Option<String> {
     }
 }
 
+/// Said once the server has this device's keys again, which it had lost.
+pub const KEYS_SENT_AGAIN: &str = "This device had been signed out, and others could not encrypt \
+                                   for it. That is mended now. Messages sent meanwhile stay \
+                                   unreadable here unless your key backup has their keys.";
+
+/// Said when it does not take them again, or has others in their place. (A logout deletes the
+/// keys that this device has: what is in no backup cannot be read after it.)
+pub const KEYS_LOST: &str = "Others cannot encrypt for this device: your server does not give out \
+                             its keys. Only a new login helps: Settings → Log out, then log in. \
+                             Messages that are not in your key backup are lost with that, so have \
+                             your recovery key ready first.";
+
+/// What there is to say of keys that the server does not have, in the status popup.
+pub fn missing_keys_note(security: &Security) -> Option<&'static str> {
+    match security.own_keys {
+        OwnKeys::There | OwnKeys::SentAgain => None,
+        OwnKeys::Gone => Some(
+            "Your server has lost this device's keys. matrix-rat sends them again, now or at its \
+             next start. New messages can stay unreadable here until then.",
+        ),
+        OwnKeys::Lost => Some(KEYS_LOST),
+    }
+}
+
 /// It is not known yet how this device stands, or whether the account has an identity: there
 /// is nothing to ask of another device ("checking…" in the settings).
 pub fn still_checking(security: &Security) -> bool {
@@ -413,21 +480,21 @@ pub fn setting(security: Option<Security>) -> (&'static str, Tone) {
     let Some(security) = security else {
         return ("unknown", Tone::Plain);
     };
-    match (security.identity, security.device) {
-        (Identity::Missing, _) => ("not set up, Enter to set up", Tone::Warn),
-        _ if security.replaced => ("your identity was replaced, Enter for details", Tone::Warn),
-        _ if keys_missing(&security) => (
+    match security.standing() {
+        Standing::OwnKeysGone => (
+            "others cannot encrypt for it, Enter for details",
+            Tone::Warn,
+        ),
+        Standing::NotSetUp => ("not set up, Enter to set up", Tone::Warn),
+        Standing::Replaced => ("your identity was replaced, Enter for details", Tone::Warn),
+        Standing::KeysMissing => (
             "verified, but without the signing keys, Enter to fix",
             Tone::Warn,
         ),
-        (_, DeviceTrust::Verified) => ("this device is verified", Tone::Good),
-        (Identity::Present, DeviceTrust::Unverified) if stuck(&security) => {
-            ("not verified, Enter for details", Tone::Warn)
-        }
-        (Identity::Present, DeviceTrust::Unverified) => {
-            ("not verified, Enter to verify", Tone::Warn)
-        }
-        _ => ("checking…", Tone::Plain),
+        Standing::Verified => ("this device is verified", Tone::Good),
+        Standing::Unverified if stuck(&security) => ("not verified, Enter for details", Tone::Warn),
+        Standing::Unverified => ("not verified, Enter to verify", Tone::Warn),
+        Standing::Checking => ("checking…", Tone::Plain),
     }
 }
 
@@ -437,14 +504,16 @@ pub fn setting_text(security: Option<Security>) -> &'static str {
 
 /// The encryption status as label and value rows, for the status popup (and settings).
 pub fn describe(security: &Security) -> [(&'static str, &'static str); 4] {
+    let own_keys_gone = security.standing() == Standing::OwnKeysGone;
     let device = match security.device {
+        _ if own_keys_gone => "others cannot encrypt for it",
         DeviceTrust::Verified => "verified",
         DeviceTrust::Unverified => "not verified",
         DeviceTrust::Unknown => "checking…",
     };
     let identity = match security.identity {
         Identity::Present if security.replaced => "replaced since this device verified it",
-        Identity::Present if security.device != DeviceTrust::Verified => "set up",
+        Identity::Present if own_keys_gone || security.device != DeviceTrust::Verified => "set up",
         Identity::Present if security.signing_keys => "set up, and this device can verify others",
         Identity::Present => "set up, but this device lacks the signing keys",
         Identity::Missing => "not set up",

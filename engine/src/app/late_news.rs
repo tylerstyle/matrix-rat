@@ -11,10 +11,10 @@ use crate::matrix::{
     Archived, BigUploadState, BigUploadUpdate, CollectEvent, DateJumpError, DetachedTimeline,
     DevicesEvent, DirectoryPage, EditHistory, EmoteCatalog, EmotePack, EventSource, HistoryRun,
     Hold, IdentityEvent, Interrupted, KeywordsEvent, ManageEvent, MatrixCmd, MatrixEvent,
-    MatrixHandle, Notice, OwnProfile, OwnProfileAction, PushEvent, QrLoginStep, ReauthKind,
-    ReauthTarget, Recovered, RecoveryStatus, Retried, RingingCall, RoomCategory, RoomSummary,
-    SavedEvent, Security, SetUpOutcome, SourceKind, SpaceSummary, SyncStatus, SyncTrouble,
-    ThreadPage, UserProfile, VerifyStage, VerifyUpdate,
+    MatrixHandle, Notice, OwnKeys, OwnProfile, OwnProfileAction, PushEvent, QrLoginStep,
+    ReauthKind, ReauthTarget, Recovered, RecoveryStatus, Retried, RingingCall, RoomCategory,
+    RoomSummary, SavedEvent, Security, SetUpOutcome, SourceKind, SpaceSummary, SyncStatus,
+    SyncTrouble, ThreadPage, UserProfile, VerifyStage, VerifyUpdate,
 };
 use crate::modal::{Modal, Setting};
 use crate::model::Message;
@@ -252,7 +252,10 @@ fn late(generation: u64) -> Vec<MatrixEvent> {
             },
             result: Err(crate::images::Refused::Failed),
         },
-        MatrixEvent::Security(Security::default()),
+        MatrixEvent::Security(Security {
+            own_keys: OwnKeys::Lost,
+            ..Security::default()
+        }),
         MatrixEvent::Verification(VerifyUpdate {
             flow: 1,
             peer: "@ann:example.org".into(),
@@ -748,6 +751,52 @@ fn nothing_the_app_kept_of_a_chat_is_left_when_the_session_has_ended() {
 
     need_login(&mut app);
     assert_eq!(names(&app, true), [""; 0], "left");
+}
+
+/// What the server has of a device's own keys goes with the session, whether the window about it
+/// is open or still waits: nothing of it is said to the next account.
+#[test]
+fn what_became_of_a_devices_own_keys_is_not_told_to_the_next_account() {
+    type End = (&'static str, fn(&mut App));
+    let ends: [End; 3] = [
+        ("a login is needed", need_login),
+        ("a login again is needed", need_reauth),
+        ("the user logs out", log_out),
+    ];
+    for (end, end_it) in ends {
+        for own_keys in [OwnKeys::Gone, OwnKeys::Lost, OwnKeys::SentAgain] {
+            for typing in [false, true] {
+                let what = format!("{end}, {own_keys:?}, typing: {typing}");
+                let (mut app, mut terminal, _commands) = session();
+                app.verify.last_key = typing.then(crate::time::Instant::now);
+                app.on_matrix(MatrixEvent::Security(Security {
+                    own_keys,
+                    ..Security::default()
+                }));
+                let told = own_keys != OwnKeys::Gone;
+                let open = matches!(app.modal, Some(Modal::Toast(_)));
+                assert_eq!(open, told && !typing, "{what}");
+                assert_eq!(!app.tell_later.is_empty(), told && typing, "{what}");
+                if end == "the user logs out" {
+                    // (Who does that has closed the window first.)
+                    app.modal = None;
+                }
+
+                end_it(&mut app);
+                need_login(&mut app);
+                app.on_matrix(MatrixEvent::LoggedIn {
+                    user_id: "@other:example.org".into(),
+                });
+                app.on_matrix(MatrixEvent::Rooms(vec![room("!c", "Gamma")]));
+                app.verify.last_key = None;
+                app.tell_later_tick();
+                let screen = state(&mut app, &mut terminal);
+                assert!(app.verify.security.is_none(), "{what}");
+                assert!(app.modal.is_none(), "{what}\n{screen}");
+                assert!(app.toast.is_none(), "{what}\n{screen}");
+            }
+        }
+    }
 }
 
 /// What the login screen, the login that comes and the worker's own state are told by is
