@@ -283,7 +283,9 @@ says that nothing was kept. Where a device could not be logged out, matrix-rat s
 sessions on the other device. An earlier login in the same profile stays as it is until
 the new one is complete.
 
-`F1` shows every key, `F2` opens the settings, `Ctrl-P` finds any command by name.
+`F1` shows every key, `F2` opens the settings, `Ctrl-P` finds any command by name. Where the keys do
+not all fit, `↑` `↓` (or `k` `j`), `PgUp` `PgDn` (or `Space`), `Home` `End` and the wheel move the
+list, and its title says which lines are in sight.
 
 ## Everyday keys
 
@@ -351,12 +353,22 @@ it was sent today, else its date as the `date_style` setting writes dates (`16 D
 that is `off`: the list has no day lines).
 
 Commands for rooms and people do what the menus and popups do, and ask the same questions
-before anything changes:
+before anything changes. The `Enter` that runs a command does not answer its question, however long
+it is held down: press it again a moment after the question is there. The same goes for every window
+that an `Enter` opens, from the palette or a menu: while that one is down it does nothing there. A
+second `Enter` right after it runs the first entry of a menu, or changes the setting, at once in the
+browser, which tells it from a held one. Most terminals do not, and there it counts after that
+moment, as it does everywhere for a question, a sticker, a reaction, a vote and the room to forward
+a message to. The key that asks before a large file is saved is another press only after a moment,
+too. Where the browser or the terminal tells a held key from one that is pressed again, no question
+at all is answered by the key that asked it, be it `Enter`, `Del` or another. An `Enter` that closed
+a window, began a reply or opened a room does not send what stands in the message box, nor run a
+command there, while it is still down; the next one does, in the same way.
 
 | Command | Does |
 |---|---|
 | `/join <room>` | opens a room you are in, or shows the preview of one you are not in, to join from; `<room>` is `#name:server`, a room ID or a link |
-| `/leave` | asks, then leaves the open room |
+| `/leave` | asks, then leaves the open room, declines the invitation or withdraws your request to join |
 | `/invite <user>` | opens the invitation to the open room with that person filled in: `Enter` sends it, once it says what of the past goes along |
 | `/kick <user> [reason]` | asks (with the reason filled in), then removes someone from the open room |
 | `/ban <user> [reason]` | asks, then bans someone from the open room |
@@ -527,7 +539,8 @@ one where the same steps would have led to another entry in the list you saw. Th
 says that the list just changed.
 
 **An invitation to you** has **Accept** and **Decline**. Decline asks first, in the invitation's Room
-info: `Enter` or a tap there declines it, `Esc` keeps it.
+info: `Enter` or a tap there declines it, `Esc` keeps it. **A room you asked to join** has **Withdraw**,
+which asks the same way before it takes your request back.
 
 **Inviting someone** (`/invite`, "Invite someone…" in Room info, or the command palette) says
 what they will be able to read of the past. In an encrypted room whose history is open to new
@@ -995,8 +1008,11 @@ There is no command that lists or removes profiles; a profile is its two folders
   again when you scroll up or the connection is back, never shown as the start of the
   room; so are newer ones after a jump, when you scroll down or the connection is back.
   A popup that waits on the server (sessions, keywords, ignoring, reporting, room and
-  space settings) says when the server did not answer in time, and the search for people
-  in the new chat and invite popups stops after 30 seconds. A download that brings less
+  space settings) says when the server did not answer in time. For a change in a room or
+  of your own profile that is after half a minute to a minute and a half; joining, making or
+  upgrading a room and a new picture may take longer. The server may have made the change all
+  the same, so the popup says then that this is not known. The search for people in the new chat and
+  invite popups stops after 30 seconds. A download that brings less
   than 4 KiB in 30 seconds is given up; a slow one goes on, within its own time (a picture
   gets a minute, a sound ten minutes, a video in the browser fifteen, a file forwarded
   between an encrypted and an unencrypted room half an hour). Saving an
@@ -1280,10 +1296,10 @@ There is no command that lists or removes profiles; a profile is its two folders
   thread, open `$EDITOR`, close the chat, switch to another window or press `Ctrl-Z`; the
   recording then waits in the chat it was begun in. `Esc` (with no popup open, while
   still recording) and logging out throw it away. Quitting would too, so the first Quit
-  (`Ctrl-Q`) only says so, and a second one within a few seconds leaves anyway. In the
-  browser the update's **Reload** asks the same way, an update started in another tab
-  waits until the voice message is sent or taken off, and closing the tab asks first.
-  At 5 minutes it stops by
+  (`Ctrl-Q`) only says so, and a second one within a few seconds leaves anyway (holding the
+  key down does not). In the browser the update's **Reload** asks the same way, an update
+  started in another tab waits until the voice message is sent or taken off, and closing
+  the tab asks first. At 5 minutes it stops by
   itself and is kept. One plays nothing while recording: a sound that plays (including a
   waiting voice message) is stopped first. A recorder that stops giving sound for 5
   seconds (a microphone unplugged) ends the recording, and it is kept; so does one that
@@ -1339,7 +1355,9 @@ There is no command that lists or removes profiles; a profile is its two folders
   those of other rooms you switched on for everywhere (packs are made in another client,
   such as Cinny or FluffyChat). They are loaded the first time something needs them
   (typing `:` and two letters, the emoji picker, the sticker picker, or a room with a
-  reaction made with a custom emoji), not at start.
+  reaction made with a custom emoji), not at start. One whose name is longer than the 100
+  bytes that Matrix allows (100 plain letters, or fewer with accents and other scripts) is left
+  out.
   With the kitty graphics protocol, custom emoji in messages and on reactions show as
   small pictures, two columns wide like any emoji. Until a picture has arrived, when it
   cannot be loaded, in other terminals and with pictures off, an emoji shows as its

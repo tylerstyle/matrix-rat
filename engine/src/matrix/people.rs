@@ -8,6 +8,7 @@ use std::time::Duration;
 use futures::StreamExt;
 use matrix_sdk::deserialized_responses::TimelineEvent;
 use matrix_sdk::ruma::api::client::profile::{AvatarUrl, DisplayName, get_profile};
+use matrix_sdk::ruma::api::error::ErrorKind;
 use matrix_sdk::ruma::events::room::member::{MembershipState, SyncRoomMemberEvent};
 use matrix_sdk::ruma::events::room::power_levels::UserPowerLevel;
 use matrix_sdk::ruma::serde::Raw;
@@ -20,8 +21,8 @@ use tokio::sync::{Notify, watch};
 use super::MatrixEvent;
 use super::left::LeftRooms;
 use super::manage::{
-    MemberRole, MemberStatus, RoomMember, build_member, failed, numeric_level, role as member_role,
-    room as resolve_room,
+    Failed, MemberRole, MemberStatus, RoomMember, build_member, changed, failed, numeric_level,
+    role as member_role, room as resolve_room,
 };
 use super::on_server::{self, NoState};
 use super::{requests, safety};
@@ -36,7 +37,7 @@ use crate::upload;
 /// Bound profile and cross-signing queries so an unreachable peer homeserver cannot stall the UI.
 const PROFILE_TIMEOUT: Duration = Duration::from_secs(15);
 const KEYS_TIMEOUT: Duration = Duration::from_secs(5);
-const UPLOAD_TIMEOUT: Duration = Duration::from_secs(60);
+pub(super) const UPLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Policy bounds for falling back to server queries in [`collect_shared_rooms`] when a room's
 /// local member store is unsynced or stale:
@@ -1811,11 +1812,13 @@ pub(super) async fn lookup_verify_status(
 
 pub(super) async fn set_display_name(client: &Client, name: Option<String>) -> Result<(), String> {
     let cleaned = clean_name(name.as_deref());
-    client
-        .account()
-        .set_display_name(cleaned.as_deref())
-        .await
-        .map_err(|err| failed("update your display name", &err))
+    changed(
+        requests::STEP,
+        "update your display name",
+        "your display name was changed",
+        client.account().set_display_name(cleaned.as_deref()),
+    )
+    .await
 }
 
 /// Reads and validates an image, a local file or bytes in memory, for either an account
@@ -1910,42 +1913,48 @@ pub(super) async fn set_avatar(
     metadata: Metadata,
 ) -> Result<(), String> {
     let (mime, bytes) = prepare_avatar_upload(client, source, metadata).await?;
-    let mxc = rt::timeout(UPLOAD_TIMEOUT, client.account().upload_avatar(&mime, bytes))
-        .await
-        .map_err(|_| "Uploading the avatar took too long.".to_owned())?
-        .map_err(|err| failed("upload your avatar", &err))?;
-    client
-        .account()
-        .set_avatar_url(Some(&mxc))
-        .await
-        .map_err(|err| failed("update your avatar", &err))
+    // (The SDK makes it the account's picture, too.)
+    changed(
+        UPLOAD_TIMEOUT,
+        "update your avatar",
+        "your avatar was changed",
+        client.account().upload_avatar(&mime, bytes),
+    )
+    .await
 }
 
 pub(super) async fn remove_avatar(client: &Client) -> Result<(), String> {
-    client
-        .account()
-        .set_avatar_url(None)
-        .await
-        .map_err(|err| failed("remove your avatar", &err))
+    changed(
+        requests::STEP,
+        "remove your avatar",
+        "your avatar was removed",
+        client.account().set_avatar_url(None),
+    )
+    .await
 }
 
 pub(super) async fn set_room_display_name(
     client: &Client,
     room_id: &str,
     name: Option<String>,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, Failed> {
     const WHAT: &str = "update your name in this room";
     let room = resolve_room(client, room_id)?;
     let target_name = match clean_name(name.as_deref()) {
         Some(custom) => Some(custom),
         // Clearing a per-room name restores the account's global display name.
-        None => client
-            .account()
-            .get_display_name()
-            .await
-            .ok()
-            .flatten()
-            .and_then(|global| clean_name(Some(&global))),
+        None => {
+            let global = rt::timeout(requests::STEP, client.account().get_display_name())
+                .await
+                .map_err(|_| requests::late(WHAT))?;
+            match global {
+                Ok(global) => clean_name(global.as_deref()),
+                // The account has none.
+                Err(err) if err.client_api_error_kind() == Some(&ErrorKind::NotFound) => None,
+                // (Asked for only: nothing was changed.)
+                Err(err) => return Err(failed(WHAT, &err).could_not().into()),
+            }
+        }
     };
     // Our member event as the server has it now, not as the local store does: the store may not
     // hold it yet (a room just created or joined, before sync brings its state; the SDK's
@@ -1960,7 +1969,7 @@ pub(super) async fn set_room_display_name(
         .map_err(|err| failed(WHAT, &err.into()))?;
     // Sent back, it would also change our membership: only while we are in the room.
     if content.membership != MembershipState::Join {
-        return Err("Could not update your name in this room: you are not in it.".to_owned());
+        return Err("Could not update your name in this room: you are not in it.".into());
     }
     // The profile stays (avatar and the like); what belongs to the join itself does not: who
     // authorised it (a restricted room), a third-party invite, the join's reason.
@@ -2025,11 +2034,10 @@ fn clean_name(raw: Option<&str>) -> Option<String> {
 }
 
 fn profile_error(err: &matrix_sdk::Error) -> String {
-    use matrix_sdk::ruma::api::error::ErrorKind;
     match err.client_api_error_kind() {
         Some(ErrorKind::NotFound) => "User not found.".to_owned(),
         Some(ErrorKind::Forbidden) => "This server does not share that profile.".to_owned(),
-        _ => failed("look up that user", err),
+        _ => failed("look up that user", err).could_not(),
     }
 }
 
@@ -2150,6 +2158,12 @@ mod tests {
         }
     }
 
+    /// Our name in the room, changed; or what a user is told whose change this was.
+    async fn named(client: &Client, name: Option<&str>) -> Result<Option<String>, String> {
+        let changed = set_room_display_name(client, ROOM, name.map(str::to_owned)).await;
+        changed.map_err(|err| err.or_done("your name was changed"))
+    }
+
     #[tokio::test]
     async fn a_name_in_a_room_changes_nothing_else_of_our_membership() {
         let server = saying_of_members(Reply::Json(
@@ -2164,7 +2178,7 @@ mod tests {
         ))
         .await;
         let client = fake::client(&server).await;
-        let applied = set_room_display_name(&client, ROOM, Some("Al".into())).await;
+        let applied = named(&client, Some("Al")).await;
         assert_eq!(applied, Ok(Some("Al".to_owned())));
         assert_eq!(
             server.sent_state(ROOM),
@@ -2201,9 +2215,7 @@ mod tests {
         ] {
             let server = saying_of_members(answer).await;
             let client = fake::client(&server).await;
-            let said = set_room_display_name(&client, ROOM, Some("Al".into()))
-                .await
-                .unwrap_err();
+            let said = named(&client, Some("Al")).await.unwrap_err();
             let said = said.strip_prefix(COULD_NOT).unwrap();
             assert!(said.starts_with(why), "{said}");
             assert!(server.sent_state(ROOM).is_empty());
@@ -2219,12 +2231,9 @@ mod tests {
         // Nothing answers from here on: the clock goes straight to the next limit.
         tokio::time::pause();
         let began = tokio::time::Instant::now();
-        let result = tokio::time::timeout(
-            STEP * 10,
-            set_room_display_name(&client, ROOM, Some("Al".into())),
-        )
-        .await
-        .expect("waited for ever");
+        let result = tokio::time::timeout(STEP * 10, named(&client, Some("Al")))
+            .await
+            .expect("waited for ever");
         assert_eq!(
             result,
             Err(format!(
@@ -2233,6 +2242,218 @@ mod tests {
         );
         assert!(began.elapsed() < STEP + Duration::from_secs(1));
         assert!(server.sent_state(ROOM).is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_name_to_go_back_to_is_not_waited_for_for_ever() {
+        use crate::matrix::requests::{STEP, TOO_SLOW};
+
+        // Clearing a name in a room asks for the account's own first.
+        let server = fake::Server::answering(
+            json!({ "join": { ROOM: fake::joined(false, vec![]) } }),
+            Box::new(|request| {
+                if request.path.contains("/profile/") {
+                    return Some(Reply::Never);
+                }
+                let member = || Reply::Json(r#"{"membership":"join","displayname":"Al"}"#.into());
+                asks_for_a_member(request).then(member)
+            }),
+        )
+        .await;
+        let client = fake::waiting_client(&server).await;
+        tokio::time::pause();
+        let began = tokio::time::Instant::now();
+        let result = tokio::time::timeout(STEP * 10, named(&client, None))
+            .await
+            .expect("waited for ever");
+        assert_eq!(
+            result,
+            Err(format!(
+                "Could not update your name in this room: {TOO_SLOW}"
+            ))
+        );
+        assert!(began.elapsed() < STEP + Duration::from_secs(1));
+        assert!(server.sent_state(ROOM).is_empty());
+    }
+
+    /// Clearing a name in a room puts the account's own there. Where nobody says which that is,
+    /// the name stays; an account without one leaves none.
+    #[tokio::test]
+    async fn a_name_in_a_room_is_cleared_only_when_the_accounts_own_is_known() {
+        let own = |name: Option<&str>| {
+            let mut content = json!({ "membership": "join" });
+            if let Some(name) = name {
+                content["displayname"] = json!(name);
+            }
+            content
+        };
+        let could_not = "Could not update your name in this room: not allowed (Not yours.)";
+        for (answer, result, sent) in [
+            (
+                Reply::Json(r#"{"displayname":"Alice"}"#.into()),
+                Ok(Some("Alice".to_owned())),
+                Some(own(Some("Alice"))),
+            ),
+            (
+                error(404, "M_NOT_FOUND", "No name."),
+                Ok(None),
+                Some(own(None)),
+            ),
+            (
+                error(403, "M_FORBIDDEN", "Not yours."),
+                Err(could_not.to_owned()),
+                None,
+            ),
+        ] {
+            let member = Reply::Json(r#"{"membership":"join","displayname":"Al"}"#.into());
+            let server = fake::Server::answering(
+                json!({ "join": { ROOM: fake::joined(false, vec![]) } }),
+                Box::new(move |request| {
+                    if request.path.contains("/profile/") {
+                        Some(answer.clone())
+                    } else {
+                        asks_for_a_member(request).then(|| member.clone())
+                    }
+                }),
+            )
+            .await;
+            let client = fake::client(&server).await;
+            assert_eq!(named(&client, None).await, result);
+            let went: Vec<_> = server.sent_state(ROOM);
+            let went: Vec<_> = went.into_iter().map(|(_, _, content)| content).collect();
+            assert_eq!(went, Vec::from_iter(sent), "{result:?}");
+        }
+    }
+
+    /// The own profile's name and picture are changed by requests that nothing else bounds in
+    /// the browser.
+    #[tokio::test]
+    async fn a_change_of_the_own_profile_without_an_answer_is_told_as_not_known() {
+        use std::pin::Pin;
+
+        use crate::matrix::requests::{STEP, TOO_SLOW};
+
+        type Changing<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + 'a>>;
+
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::new(2, 2)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let png = png.into_inner();
+        let picture = || Source::Bytes {
+            name: "me.png".to_owned(),
+            mime: "image/png".to_owned(),
+            data: png.as_slice().into(),
+            video: None,
+            small: None,
+        };
+        // Which request gets no answer, how long it may take, and what is told then.
+        for (command, silent, most, done) in [
+            ("name", "/profile/", STEP, "your display name was changed"),
+            (
+                "no name",
+                "/profile/",
+                STEP,
+                "your display name was changed",
+            ),
+            (
+                "picture",
+                "/media/v3/upload",
+                UPLOAD_TIMEOUT,
+                "your avatar was changed",
+            ),
+            (
+                "picture",
+                "/profile/",
+                UPLOAD_TIMEOUT,
+                "your avatar was changed",
+            ),
+            ("no picture", "/profile/", STEP, "your avatar was removed"),
+        ] {
+            let server = fake::Server::answering(
+                json!({}),
+                Box::new(move |request| {
+                    if request.path.contains(silent) {
+                        Some(Reply::Never)
+                    } else if fake::asks_for_the_limit(request) {
+                        Some(Reply::Json(fake::UPLOADS.into()))
+                    } else {
+                        let uri = r#"{"content_uri":"mxc://localhost/me"}"#;
+                        let uploads = request.path.contains("/media/v3/upload");
+                        uploads.then(|| Reply::Json(uri.into()))
+                    }
+                }),
+            )
+            .await;
+            let client = fake::waiting_client(&server).await;
+            let mut changing: Changing = match command {
+                "name" => Box::pin(set_display_name(&client, Some("Al".into()))),
+                "no name" => Box::pin(set_display_name(&client, None)),
+                "picture" => Box::pin(set_avatar(&client, picture(), Metadata::Keep)),
+                _ => Box::pin(remove_avatar(&client)),
+            };
+            let began = tokio::time::Instant::now();
+            let asked = async {
+                while !server.requests().iter().any(|r| r.path.contains(silent)) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::select! {
+                said = &mut changing => panic!("{command}: {said:?} before it asked"),
+                asked = tokio::time::timeout(Duration::from_secs(20), asked) => {
+                    asked.expect("it asks");
+                }
+            }
+            // Nothing answers from here on: the clock goes straight to the next limit.
+            tokio::time::pause();
+            let said = tokio::time::timeout(most * 10, changing)
+                .await
+                .unwrap_or_else(|_| panic!("{command}: waited for ever"));
+            let told = format!("It is not known whether {done}: {TOO_SLOW}");
+            assert_eq!(said, Err(told), "{command}, {silent}");
+            let took = began.elapsed();
+            assert!(took < most + Duration::from_secs(21), "{command}: {took:?}");
+            tokio::time::resume();
+        }
+    }
+
+    /// The picture is uploaded, and then made the account's: which of the two was refused is
+    /// not said.
+    #[tokio::test]
+    async fn a_picture_that_was_uploaded_and_refused_as_the_avatar_is_not_called_an_upload() {
+        use crate::matrix::spaces::fake;
+
+        let server = fake::Server::answering(
+            serde_json::json!({}),
+            Box::new(|request| {
+                let refused = r#"{"errcode":"M_FORBIDDEN","error":"no"}"#;
+                if fake::asks_for_the_limit(request) {
+                    Some(fake::Reply::Json(fake::UPLOADS.into()))
+                } else if request.path.contains("/media/v3/upload") {
+                    let uri = r#"{"content_uri":"mxc://localhost/me"}"#;
+                    Some(fake::Reply::Json(uri.into()))
+                } else {
+                    let changes = request.path.contains("/profile/");
+                    changes.then(|| fake::Reply::Status(403, refused.into()))
+                }
+            }),
+        )
+        .await;
+        let client = fake::client(&server).await;
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::new(2, 2)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let picture = Source::Bytes {
+            name: "me.png".to_owned(),
+            mime: "image/png".to_owned(),
+            data: png.into_inner().as_slice().into(),
+            video: None,
+            small: None,
+        };
+        let refused = set_avatar(&client, picture, Metadata::Keep).await;
+        let why = refused.unwrap_err();
+        assert!(why.starts_with("Could not update your avatar: "), "{why}");
     }
 
     #[test]

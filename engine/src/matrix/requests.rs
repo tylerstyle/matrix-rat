@@ -55,6 +55,13 @@ pub(super) fn late(what: &'static str) -> String {
     format!("Could not {what}: {TOO_SLOW}")
 }
 
+/// For the user, when the time for a change ran out: the server may have `done` it all the
+/// same ("the room was renamed"). The log gets a line too.
+pub(super) fn unsure(done: &'static str) -> String {
+    tracing::warn!(why = %crate::logsafe::TIMED_OUT, "it is not known whether {done}");
+    format!("It is not known whether {done}: {TOO_SLOW}")
+}
+
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use std::time::Duration;

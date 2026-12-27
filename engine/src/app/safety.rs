@@ -765,6 +765,7 @@ mod tests {
         app.open_report_modal(0);
         let text = screen(&mut app, &mut terminal);
         assert!(!text.contains("Also ignore this user"));
+        app.after_a_pause();
         app.on_event(key(KeyCode::Enter));
         let sent = drain_cmds(&mut commands);
         assert!(matches!(

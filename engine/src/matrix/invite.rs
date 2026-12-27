@@ -521,7 +521,7 @@ pub(super) async fn invite(
     let (text, why) = match rt::timeout(budget, invite_alone(&room, &user)).await {
         Ok(Ok(())) => return Ok(PastShared::No),
         Ok(Err(err)) => {
-            let text = failed(what, &err);
+            let text = failed(what, &err).could_not();
             if !may_be_done(&err) {
                 return Err(InviteFailed::itself(text));
             }
@@ -2572,7 +2572,9 @@ pub(in crate::matrix) mod tests {
         let (_server, client, _room) = invited_to_a_chat(None).await;
         let left = crate::matrix::left::LeftRooms::default();
         assert_eq!(
-            crate::matrix::manage::join(&client, &left, ROOM, &[]).await,
+            crate::matrix::manage::join(&client, &left, ROOM, &[])
+                .await
+                .map_err(crate::matrix::manage::Failed::could_not),
             Ok(ROOM.to_owned())
         );
         // One that is refused is a failure as before.

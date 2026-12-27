@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use matrix_rat_engine::engine::{
     App, AudioEnd, BROWSER_SEND_LIMIT, ColorScheme, CursorHint, EmojiCategory, FilePlace,
-    HeldEvents, InputEvent, Instant, KeyCode, KeyEvent, KeyModifiers, LineKind,
+    HeldEvents, InputEvent, Instant, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, LineKind,
     MAX_SYNTAX_PACK_BYTES, MatrixEvent, MatrixHandle, MissedTickBehavior, NothingHere,
     NotificationFailure, NotificationPermission, OsRequest, PageColors, Paths, Picked, PictureKind,
     Platform, PlayerEvent, PlayerUpdate, PushSubscribeFailure, PushSubscription, ReadyNotices,
@@ -419,6 +419,8 @@ pub(crate) enum Work {
         index: usize,
         rev: u64,
         keep_open: bool,
+        /// Of an Enter, whether it was pressed or is held; `None` for a click.
+        enter: Option<KeyEventKind>,
     },
     EmojiVisibleEmotes(Vec<usize>),
     EmojiTogglePack(usize),
@@ -2597,7 +2599,14 @@ impl Shell {
                     index,
                     rev,
                     keep_open,
+                    enter: None,
                 } => app.emoji_pick_at(index, rev, keep_open),
+                Work::EmojiPick {
+                    index,
+                    rev,
+                    keep_open,
+                    enter: Some(kind),
+                } => app.emoji_enter_at(index, rev, keep_open, kind),
                 Work::EmojiVisibleEmotes(indices) => app.set_browser_visible_emotes(indices),
                 Work::EmojiTogglePack(section_idx) => app.emoji_toggle_pack_global(section_idx),
                 Work::EmojiClose => app.emoji_close(),

@@ -148,7 +148,7 @@ impl App {
         true
     }
 
-    fn open_message_menu(&mut self, index: usize, at: Anchor) {
+    pub(super) fn open_message_menu(&mut self, index: usize, at: Anchor) {
         if !self.select_for_menu(index) {
             return;
         }

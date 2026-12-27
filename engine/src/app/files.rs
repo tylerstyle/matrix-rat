@@ -219,6 +219,7 @@ impl App {
         {
             self.show_toast(question);
             self.confirm_large = Some(file.key);
+            self.asks_for_it_again();
             return;
         }
         self.confirm_large = None;
@@ -293,7 +294,7 @@ impl App {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use matrix_sdk::ruma::OwnedMxcUri;
     use matrix_sdk::ruma::events::room::MediaSource;
     use tokio::sync::mpsc::UnboundedReceiver;
@@ -310,7 +311,7 @@ mod tests {
         InputEvent::Key(KeyEvent::new(code, KeyModifiers::NONE))
     }
 
-    fn file_message(name: &str, size: u64) -> Message {
+    pub fn file_message(name: &str, size: u64) -> Message {
         let key = format!("mxc://example.org/{name}");
         Message {
             id: name.to_owned(),

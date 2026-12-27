@@ -2592,7 +2592,44 @@ mod tests {
             app.on_event(key(KeyCode::Esc));
             assert!(!app.help_open);
             app.perform(Action::ToggleHelp);
-            assert_eq!(app.help_scroll, 0);
+            assert_eq!(app.help_lines.scroll, 0);
+        }
+    }
+
+    #[test]
+    fn the_help_pages_by_what_is_in_sight_and_its_title_says_where_it_is() {
+        for (w, h) in [(100, 24), (80, 24), (40, 30)] {
+            let mut app = App::demo();
+            app.perform(Action::ToggleHelp);
+            // The first and the last line in sight, and how many there are.
+            let mut lines = |code: Option<KeyCode>| -> (usize, usize, usize) {
+                if let Some(code) = code {
+                    app.on_event(key(code));
+                }
+                let text = render(&mut app, w, h);
+                let (_, title) = text.split_once(" Keys · ").expect("the title says where");
+                let (first, rest) = title.split_once('–').unwrap();
+                let (last, rest) = rest.split_once(" of ").unwrap();
+                let total = rest.split_once(' ').unwrap().0;
+                let number = |text: &str| text.parse().unwrap();
+                (number(first), number(last), number(total))
+            };
+            let (first, page, total) = lines(None);
+            assert_eq!(first, 1, "{w}x{h}");
+            assert!(page > 11 && total > page + 11, "{w}x{h}: {page} of {total}");
+            // The last line of a page is the first of the next.
+            let next = (page.min(total - page + 1), (2 * page - 1).min(total), total);
+            assert_eq!(lines(Some(KeyCode::PageDown)), next, "{w}x{h}");
+            assert_eq!(lines(Some(KeyCode::Down)).2, total, "{w}x{h}");
+            lines(Some(KeyCode::Up));
+            let end = (total - page + 1, total, total);
+            assert_eq!(lines(Some(KeyCode::End)), end, "{w}x{h}");
+            // Back by a page, not to the top.
+            let before = (total - page + 1).saturating_sub(page - 1).max(1);
+            let back = (before, before + page - 1, total);
+            assert_eq!(lines(Some(KeyCode::PageUp)), back, "{w}x{h}");
+            assert_eq!(lines(Some(KeyCode::End)), end, "{w}x{h}");
+            assert_eq!(lines(Some(KeyCode::Home)), (1, page, total), "{w}x{h}");
         }
     }
 
@@ -6352,7 +6389,7 @@ mod tests {
             app.help_open = true;
             let mut all_visible_lines = Vec::new();
             for scroll in (0..=40).step_by(8) {
-                app.help_scroll = scroll;
+                app.help_lines.scroll = scroll;
                 let v = render(&mut app, width, 36);
                 all_visible_lines.extend(extract_popup_body(&v));
             }
@@ -8997,6 +9034,74 @@ mod tests {
             screen.contains(":blob:  Blobs"),
             "expected full shortcode and pack name in footer:\n{screen}"
         );
+    }
+
+    #[test]
+    fn the_longest_names_of_custom_emoji_are_cut_at_the_edge_of_a_narrow_window() {
+        use crate::action::Action;
+        use crate::images::{ImageStore, testing::kitty};
+        use crate::matrix::{CustomEmoji, EmoteCatalog, EmotePack, MAX_SHORTCODE_LEN};
+
+        let long = "wide_rat_".repeat(12)[..MAX_SHORTCODE_LEN].to_owned();
+        let open = |pictures: bool| {
+            let mut app = App::demo();
+            if pictures {
+                app.images = ImageStore::new(kitty());
+            }
+            app.emotes.catalog = EmoteCatalog {
+                packs: vec![EmotePack {
+                    id: "p1".into(),
+                    name: "Rats".into(),
+                    emojis: vec![CustomEmoji {
+                        shortcode: long.clone(),
+                        url: "mxc://example.org/rat".into(),
+                        body: None,
+                        pack_name: "Rats".into(),
+                    }],
+                    stickers: Vec::new(),
+                    ..EmotePack::default()
+                }],
+            };
+            app
+        };
+        // The window `app` has open, whole: nothing of it is drawn over its borders.
+        let window = |app: &mut App| {
+            let mut term = Terminal::new(TestBackend::new(40, 24)).unwrap();
+            term.draw(|f| super::draw(f, app)).unwrap();
+            let rect = app.hits.last_rect_of(super::hit::HitId::Overlay).unwrap();
+            let buffer = term.backend().buffer();
+            for y in rect.y + 1..rect.bottom() - 1 {
+                for x in [rect.x, rect.right() - 1] {
+                    assert_eq!(buffer[(x, y)].symbol(), "│", "{}", term.backend());
+                }
+            }
+            let row = |y| (rect.x + 1..rect.right() - 1).map(move |x| buffer[(x, y)].symbol());
+            let rows = rect.y + 1..rect.bottom() - 1;
+            rows.map(|y| row(y).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        for pictures in [false, true] {
+            let mut app = open(pictures);
+            app.perform(Action::OpenEmoji);
+            let shown = window(&mut app);
+            assert!(shown.contains(":wide_rat_"), "{shown}");
+            assert!(shown.contains('…') && !shown.contains(&long), "{shown}");
+
+            let mut app = open(pictures);
+            app.perform(Action::Focus(Pane::Composer));
+            for c in "hi :wide".chars() {
+                app.on_event(key(KeyCode::Char(c)));
+            }
+            let shown = window(&mut app);
+            assert!(
+                shown.contains(":wide_rat_") && shown.contains('…'),
+                "{shown}"
+            );
+            // Chosen, it stands whole in the message.
+            app.on_event(key(KeyCode::Tab));
+            assert!(app.composer.text().contains(&format!(":{long}:")));
+        }
     }
 
     #[test]

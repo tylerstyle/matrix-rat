@@ -35,8 +35,9 @@ const MAX_PACKS_PER_ROOM: usize = 8;
 const MAX_PACKS: usize = 24;
 /// Images read per pack.
 const MAX_IMAGES_PER_PACK: usize = 300;
-/// Longest shortcode kept, in bytes.
-pub const MAX_SHORTCODE_LEN: usize = 64;
+/// Longest shortcode kept, in bytes: what Matrix allows ("The length of a shortcode MUST NOT
+/// exceed 100 bytes", Client-Server API, "Shortcode grammar").
+pub const MAX_SHORTCODE_LEN: usize = 100;
 /// Pack and sticker names are cut to this many columns.
 const MAX_NAME_WIDTH: usize = 64;
 const MAX_MXC_LEN: usize = 255;
@@ -1982,6 +1983,28 @@ mod tests {
         );
         assert!(reaction_shortcode("two words").is_none());
         assert!(reaction_shortcode("").is_none());
+    }
+
+    #[test]
+    fn a_name_as_long_as_matrix_allows_is_kept_and_goes_out_whole() {
+        // 100 bytes, however many letters they are.
+        for (kept, dropped) in [
+            ("x".repeat(100), "x".repeat(101)),
+            ("\u{e9}".repeat(50), "\u{e9}".repeat(51)),
+        ] {
+            let images = json!({
+                &kept: { "url": "mxc://example.org/kept" },
+                &dropped: { "url": "mxc://example.org/dropped" },
+            });
+            let pack = the_same_both_ways(&json!({ "images": images })).unwrap();
+            let emojis: Vec<_> = pack.emojis.iter().map(|e| e.shortcode.as_str()).collect();
+            assert_eq!(emojis, [kept.as_str()]);
+            let stickers: Vec<_> = pack.stickers.iter().map(|s| s.shortcode.as_str()).collect();
+            assert_eq!(stickers, [kept.as_str()]);
+            let extra = reaction_shortcode(&kept).expect("a name of a pack");
+            assert_eq!(extra["shortcode"], format!(":{kept}:"));
+            assert!(reaction_shortcode(&dropped).is_none());
+        }
     }
 
     #[test]

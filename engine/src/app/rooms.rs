@@ -996,7 +996,7 @@ impl App {
     }
 
     fn submit_preview_button(&mut self, button: PreviewButton) {
-        match button {
+        let knock = match button {
             PreviewButton::Cancel => {
                 let from_browse = matches!(
                     &self.modal,
@@ -1046,6 +1046,7 @@ impl App {
                     }
                     return;
                 }
+                false
             }
             PreviewButton::Withdraw => {
                 let room_id = match &self.modal {
@@ -1056,26 +1057,29 @@ impl App {
                         .unwrap_or_else(|| popup.preview_target.clone()),
                     _ => return,
                 };
-                if let Some(room_id) = self
+                let knocked = self
                     .rooms
                     .iter()
-                    .find(|r| r.id == room_id && r.kind == RoomKind::Knock)
-                    .map(|r| r.id.clone())
-                {
-                    if !self.worker_live() {
-                        let reason = self.offline_or_demo_reason();
-                        if let Some(Modal::New(popup)) = &mut self.modal {
-                            popup.error = Some(reason.to_owned());
-                        }
-                        return;
+                    .position(|r| r.id == room_id && r.kind == RoomKind::Knock);
+                let not_now = if !self.worker_live() {
+                    Some(self.offline_or_demo_reason())
+                } else if knocked.is_none() {
+                    Some("Your join request is not in the room list yet; try again in a moment")
+                } else {
+                    None
+                };
+                if let Some(why) = not_now {
+                    if let Some(Modal::New(popup)) = &mut self.modal {
+                        popup.error = Some(why.to_owned());
                     }
-                    self.close_manage();
-                    self.send_matrix(MatrixCmd::Leave { room_id });
                     return;
                 }
+                self.close_manage();
+                return self.ask_to_leave(knocked);
             }
-            PreviewButton::Join | PreviewButton::Knock => {}
-        }
+            PreviewButton::Join => false,
+            PreviewButton::Knock => true,
+        };
 
         let request = self.next_request();
         let Some(Modal::New(popup)) = &mut self.modal else {
@@ -1094,34 +1098,29 @@ impl App {
             })
             .unwrap_or_else(|| popup.preview_target.clone());
         let via = popup.preview_via.clone();
-        let (command, busy) = match button {
-            PreviewButton::Knock => {
-                let clean = sanitize_line(popup.preview_reason.as_str())
-                    .trim()
-                    .to_owned();
-                let reason = (!clean.is_empty()).then_some(clean);
-                (
-                    ManageCmd::Knock {
-                        request,
-                        target,
-                        via,
-                        reason,
-                    },
-                    "Asking to join…",
-                )
-            }
-            PreviewButton::Join
-            | PreviewButton::Open
-            | PreviewButton::Accept
-            | PreviewButton::Withdraw
-            | PreviewButton::Cancel => (
+        let (command, busy) = if knock {
+            let clean = sanitize_line(popup.preview_reason.as_str())
+                .trim()
+                .to_owned();
+            let reason = (!clean.is_empty()).then_some(clean);
+            (
+                ManageCmd::Knock {
+                    request,
+                    target,
+                    via,
+                    reason,
+                },
+                "Asking to join…",
+            )
+        } else {
+            (
                 ManageCmd::Join {
                     request,
                     target,
                     via,
                 },
                 "Joining…",
-            ),
+            )
         };
         popup.error = None;
         popup.busy = Some(busy);
@@ -1163,20 +1162,24 @@ impl App {
         self.manage(ManageCmd::Info { room_id });
     }
 
-    /// "Decline" at the invitation that is open: asks as "Decline invitation" in its Room
-    /// info does, and there.
-    pub(super) fn ask_to_decline(&mut self) {
-        let invited = self
-            .room()
-            .is_some_and(|room| room.kind == RoomKind::Invite);
-        if !invited || self.modal.is_some() {
+    /// "Decline" at the invitation that is open, "Withdraw" at the request to join: asks as
+    /// the row for it in the room's Room info does, and there.
+    pub(super) fn ask_to_give_up(&mut self, kind: RoomKind) {
+        let there = self.room().is_some_and(|room| room.kind == kind);
+        if !there || self.modal.is_some() {
             return;
         }
         if !self.is_demo() && !self.worker_live() {
             self.show_toast("Not connected; try again once reconnected");
             return;
         }
-        self.open_info(self.open_index(), Some(InfoRow::Leave));
+        self.ask_to_leave(self.open_index());
+    }
+
+    /// Room info of the room at `index` with the question whether to leave it, for a button
+    /// or a command outside of that window.
+    pub(super) fn ask_to_leave(&mut self, index: Option<usize>) {
+        self.open_info(index, Some(InfoRow::Leave));
         if let Some(Modal::RoomInfo(info)) = &mut self.modal {
             info.ask_from_outside(Confirm::Leave);
         }
@@ -7245,7 +7248,9 @@ mod tests {
             Some(Modal::UserInfo(popup)) if popup.user_id == "@carol:example.org"
         ));
         assert!(sent(&mut commands).is_empty());
-        // The first Enter on Direct chat only looks for a chat that exists.
+        // The first Enter on Direct chat only looks for a chat that exists. (It comes a moment
+        // later: the one that opened the window does nothing there.)
+        app.after_a_pause();
         app.on_event(key(KeyCode::Enter));
         let asked = sent(&mut commands);
         let (request, user, create) = chat_request(&asked[0]);
@@ -8937,13 +8942,17 @@ mod tests {
         app.on_event(key(KeyCode::Esc));
         sent(&mut commands);
 
-        // Clicking timeline Withdraw pill sends MatrixCmd::Leave.
+        // The timeline's Withdraw pill asks there too (`super::again` has what answers it).
         all_commands(&mut commands);
         app.perform(Action::WithdrawKnock);
+        assert!(screen(&mut app, &mut terminal).contains("Enter again to withdraw"));
         assert!(matches!(
             all_commands(&mut commands).as_slice(),
-            [MatrixCmd::Leave { room_id }] if room_id == "!club:other.org"
+            [MatrixCmd::Manage(ManageCmd::Info { room_id })] if room_id == "!club:other.org"
         ));
+        app.on_event(key(KeyCode::Esc));
+        app.on_event(key(KeyCode::Esc));
+        assert!(app.modal.is_none());
 
         // Accepting our knock server-side promotes the room and triggers timeline load.
         app.on_matrix(MatrixEvent::Rooms(vec![
