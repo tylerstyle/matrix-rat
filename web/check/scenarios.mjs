@@ -133,7 +133,8 @@ let cut = false;
 // "lost": its first question for its own keys finds none (Continuwuity gives those of a device
 // that it forgot out again once there is a login on it).
 let forgotten = "";
-// How often the app looked for its own keys, how often it sent them, and who waits for a look.
+// How often the app got an answer when it looked for its own keys, how often it sent them, and who
+// waits for a look. (What the end of the session answers is neither.)
 let [keyLooks, keyUploads, lookers] = [0, 0, []];
 // What the driver answers itself; it has the whole body then.
 function ownAnswer({ method, headers }, path, body) {
@@ -197,15 +198,17 @@ async function readFirst(path, ask, answer) {
   const pieces = [];
   for await (const piece of ask) pieces.push(piece);
   const body = Buffer.concat(pieces);
-  const isLook = path.endsWith("/keys/query") && body.includes('["');
-  if (path.endsWith("/keys/upload") && body.includes('"device_keys"')) keyUploads++;
-  if (isLook) {
+  // (Its way may have been cut meanwhile.)
+  if (answer.destroyed) return undefined;
+  const own = ownAnswer(ask, path, body);
+  const ended = own?.[0] === 401;
+  if (path.endsWith("/keys/upload") && body.includes('"device_keys"') && !ended) keyUploads++;
+  if (path.endsWith("/keys/query") && body.includes('["') && !ended) {
     answer.on("finish", () => {
       keyLooks++;
       for (const done of lookers.splice(0)) done();
     });
   }
-  const own = ownAnswer(ask, path, body);
   if (!own) return handOn(ask, answer, body);
   return answer.writeHead(own[0], { "Content-Type": "application/json" }).end(JSON.stringify(own[1]));
 }

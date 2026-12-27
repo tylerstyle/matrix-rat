@@ -327,6 +327,9 @@ async fn forget_the_app(
 ) -> Result<(), String> {
     let mut apps = devices_of(elsewhere).await?;
     apps.retain(|id| !others.contains(id));
+    if apps.is_empty() {
+        return Err("the app's device is not in the list".to_owned());
+    }
     let Err(asks) = elsewhere.delete_devices(&apps, None).await else {
         return Ok(());
     };

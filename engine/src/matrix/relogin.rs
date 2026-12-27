@@ -7,9 +7,11 @@
 //! its own accounts and prints what it found.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use futures::FutureExt;
 use matrix_sdk::ruma::api::client::device::delete_devices;
 use matrix_sdk::ruma::api::client::keys::{claim_keys, get_keys};
 use matrix_sdk::ruma::api::client::room::create_room::v3::Request as CreateRoom;
@@ -26,6 +28,7 @@ use matrix_sdk::ruma::{OneTimeKeyAlgorithm, OwnedDeviceId, OwnedEventId, OwnedUs
 use matrix_sdk::{Client, Room};
 use matrix_sdk_base::deserialized_responses::EncryptionInfo;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+use tokio::task::JoinHandle;
 
 use super::chaos::{Fault, Proxy, Rule, Tokens};
 use super::verify::tests::{
@@ -139,6 +142,7 @@ struct Stage {
     password: String,
     elsewhere: Client,
     bob: Client,
+    bobs_sync: JoinHandle<()>,
     /// Bob's side of the room they share.
     room: Room,
     read: UnboundedReceiver<(String, String)>,
@@ -211,7 +215,7 @@ impl Stage {
 
         let elsewhere = another_login(&ann_name, &password).await;
         let ann_id = elsewhere.user_id().unwrap().to_owned();
-        let (bob, _) = plain_login(&bob_name, &bob_password).await;
+        let (bob, bobs_sync) = plain_login(&bob_name, &bob_password).await;
         let (tell, read) = unbounded_channel();
         bob.add_event_handler(
             move |event: OriginalSyncRoomMessageEvent, info: Option<EncryptionInfo>| {
@@ -245,6 +249,7 @@ impl Stage {
             password,
             elsewhere,
             bob,
+            bobs_sync,
             room,
             read,
             had: BTreeMap::new(),
@@ -547,12 +552,37 @@ impl Stage {
         self.ann.send(MatrixCmd::Shutdown);
         while self.events.recv().await.is_some() {}
     }
+
+    /// The app is stopped, and the two others are logged out.
+    async fn over(mut self) {
+        let end = async {
+            self.stop().await;
+            self.bobs_sync.abort();
+            let _ = self.bob.matrix_auth().logout().await;
+            let _ = self.elsewhere.matrix_auth().logout().await;
+        };
+        let _ = tokio::time::timeout(PATIENCE * 3, end).await;
+    }
+}
+
+/// Plays on a stage of its own, which is cleared also after a play that failed.
+async fn on_stage<T>(what: &str, tokens: Tokens, play: impl AsyncFnOnce(&mut Stage) -> T) -> T {
+    let mut stage = Stage::new(what, tokens).await;
+    let played = AssertUnwindSafe(play(&mut stage)).catch_unwind().await;
+    stage.over().await;
+    played.unwrap_or_else(|why| std::panic::resume_unwind(why))
 }
 
 /// The whole way: before, the end of the session, the login again, and what can be read
 /// after it.
 async fn found(what: &str, way: Way, tokens: Tokens) -> Found {
-    let mut stage = Stage::new(what, tokens).await;
+    on_stage(what, tokens, async |stage: &mut Stage| {
+        whole_way(stage, way).await
+    })
+    .await
+}
+
+async fn whole_way(stage: &mut Stage, way: Way) -> Found {
     let device = stage.device();
     assert_eq!(stage.bob_to_ann("before").await, Shown::Read, "before");
     assert!(stage.ann_to_bob("ann before").await.is_some(), "before");
@@ -602,9 +632,6 @@ async fn found(what: &str, way: Way, tokens: Tokens) -> Found {
     let bob_later = stage.ann_to_bob("ann many syncs").await;
 
     let at_last = stage.on_server(&now).await;
-    stage.stop().await;
-    let _ = stage.bob.matrix_auth().logout().await;
-    let _ = stage.elsewhere.matrix_auth().logout().await;
     let found = Found {
         way,
         before,
@@ -720,7 +747,10 @@ async fn a_device_that_the_server_forgot_and_the_app_kept_can_be_written_to_agai
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a local homeserver"]
 async fn a_device_that_lost_its_keys_earlier_is_mended_at_a_start_without_a_login() {
-    let mut stage = Stage::new("earlier", Tokens::AsGiven).await;
+    on_stage("earlier", Tokens::AsGiven, lost_its_keys_earlier).await;
+}
+
+async fn lost_its_keys_earlier(stage: &mut Stage) {
     let device = stage.device();
     assert_eq!(stage.bob_to_ann("before").await, Shown::Read, "before");
     stage.forget_device(Way::KeptHere, &device).await;
@@ -765,9 +795,6 @@ async fn a_device_that_lost_its_keys_earlier_is_mended_at_a_start_without_a_logi
         let now = stage.ann_shows(&meanwhile, "meanwhile").await;
         assert!(matches!(now, Shown::Locked(_)), "{now:?}");
     }
-    stage.stop().await;
-    let _ = stage.bob.matrix_auth().logout().await;
-    let _ = stage.elsewhere.matrix_auth().logout().await;
 }
 
 /// A device that was signed out and not logged in again stays away: a start on it sends no
@@ -775,7 +802,10 @@ async fn a_device_that_lost_its_keys_earlier_is_mended_at_a_start_without_a_logi
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a local homeserver"]
 async fn a_device_that_was_signed_out_does_not_come_back_without_a_login() {
-    let mut stage = Stage::new("away", Tokens::AsGiven).await;
+    on_stage("away", Tokens::AsGiven, signed_out_and_started).await;
+}
+
+async fn signed_out_and_started(stage: &mut Stage) {
     let device = stage.device();
     let there = stage.on_server(&device).await;
     assert_eq!(there, ALL_THERE);
@@ -791,7 +821,4 @@ async fn a_device_that_was_signed_out_does_not_come_back_without_a_login() {
     assert_eq!(stage.proxy.seen("/keys/upload").len(), uploads);
     let now = stage.on_server(&device).await;
     assert!(!now.keys && !now.to_begin, "{now:?}");
-    stage.stop().await;
-    let _ = stage.bob.matrix_auth().logout().await;
-    let _ = stage.elsewhere.matrix_auth().logout().await;
 }
