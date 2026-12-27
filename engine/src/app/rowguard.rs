@@ -1225,7 +1225,7 @@ mod tests {
             self.sent()
                 .into_iter()
                 .filter_map(|command| match command {
-                    MatrixCmd::UnignoreUser { user_id } => Some(user_id),
+                    MatrixCmd::UnignoreUser { user_id, .. } => Some(user_id),
                     _ => None,
                 })
                 .collect()

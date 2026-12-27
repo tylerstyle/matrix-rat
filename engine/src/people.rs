@@ -93,7 +93,8 @@ pub enum UserPending {
     Identity(u64),
     /// A step on them in the room, by the number of the request.
     Step(u64),
-    Ignore(bool),
+    /// They are to be ignored, or no longer, by the number of the request.
+    Ignore(u64),
 }
 
 /// Modal showing another user's (or own) profile, shared rooms, and contextual actions.

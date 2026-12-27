@@ -208,8 +208,12 @@ mod tests {
         },
         MatrixCmd::CancelSearch => MatrixCmd::CancelSearch,
         MatrixCmd::SearchHistory { .. } => MatrixCmd::SearchHistory { enabled: false },
-        MatrixCmd::IgnoreUser { .. } => MatrixCmd::IgnoreUser { user_id: "@bob:localhost".into() },
+        MatrixCmd::IgnoreUser { .. } => MatrixCmd::IgnoreUser {
+            request: 1,
+            user_id: "@bob:localhost".into(),
+        },
         MatrixCmd::UnignoreUser { .. } => MatrixCmd::UnignoreUser {
+            request: 1,
             user_id: "@bob:localhost".into(),
         },
         MatrixCmd::ReportContent { .. } => MatrixCmd::ReportContent {

@@ -2178,8 +2178,8 @@ pub enum Pending {
     Change(crate::matrix::Change),
     /// A step on a person, by the number of the request.
     Step(u64),
-    /// Somebody to be ignored (`true`), or no longer: see [`InfoPopup::ignoring`].
-    Ignore(bool),
+    /// Somebody to be ignored, or no longer, by the number of the request.
+    Ignore(u64),
     /// Someone who asked to join to be let in, by the number of the request: the next one
     /// can be accepted while this answer is still to come.
     Accept(u64),
@@ -2412,8 +2412,6 @@ pub struct InfoPopup {
     /// it was left: until a row is chosen, the filter's line is what is in view and
     /// the keys for a row go to the filter.
     pub blind: bool,
-    /// About whom [`Pending::Ignore`] waits for the answer.
-    pub ignoring: Option<String>,
     /// Index into `Self::rows`. The highlighted row, unless none is: see `Self::current`.
     pub selected: usize,
     /// Keeps the keys and the clicks to the row that was seen as the rows change.
@@ -2474,7 +2472,6 @@ impl InfoPopup {
             notice: None,
             filter: LineEdit::new().with_max_bytes(FIELD_MAX),
             blind: false,
-            ignoring: None,
             selected: 0,
             guard: RowGuard::default(),
             address_guard: RowGuard::default(),

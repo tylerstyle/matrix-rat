@@ -8315,10 +8315,11 @@ impl App {
                 generation,
             } => self.on_threads_failed(&room_id, generation),
             MatrixEvent::IgnoreResult {
+                request,
                 user_id,
                 ignored,
                 result,
-            } => self.on_ignore_result(user_id, ignored, result),
+            } => self.on_ignore_result(request, user_id, ignored, result),
             MatrixEvent::ReportResult(result) => self.on_report_result(result),
             MatrixEvent::UserSearchResults {
                 generation,

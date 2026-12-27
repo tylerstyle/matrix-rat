@@ -1775,11 +1775,13 @@ mod tests {
         find(&screen(&mut app, &mut terminal), "Enter again to ignore");
         assert!(drain_cmds(&mut commands).is_empty());
         click_on(&mut app, &mut terminal, "Ignore user");
-        assert!(matches!(
-            drain_cmds(&mut commands).as_slice(),
-            [MatrixCmd::IgnoreUser { user_id }] if user_id == BOB
-        ));
+        let sent = drain_cmds(&mut commands);
+        let [MatrixCmd::IgnoreUser { request, user_id }] = sent.as_slice() else {
+            panic!("{sent:?}");
+        };
+        assert_eq!(user_id, BOB);
         app.on_matrix(MatrixEvent::IgnoreResult {
+            request: *request,
             user_id: BOB.into(),
             ignored: true,
             result: Ok(()),

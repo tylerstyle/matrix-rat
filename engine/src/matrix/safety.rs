@@ -37,7 +37,11 @@ pub(super) fn is_ignored_in(ignored: &watch::Receiver<IgnoredSet>, user: &UserId
 }
 
 enum IgnoreOp {
-    Set { user_id: String, ignore: bool },
+    Set {
+        request: u64,
+        user_id: String,
+        ignore: bool,
+    },
 }
 
 /// Keeps the session's `m.ignored_user_list` cached for all worker subsystems and
@@ -155,8 +159,12 @@ impl IgnoreTracker {
         self.rx.clone()
     }
 
-    pub(super) fn set(&self, user_id: String, ignore: bool) {
-        let _ = self.ops.send(IgnoreOp::Set { user_id, ignore });
+    pub(super) fn set(&self, request: u64, user_id: String, ignore: bool) {
+        let _ = self.ops.send(IgnoreOp::Set {
+            request,
+            user_id,
+            ignore,
+        });
     }
 
     pub(super) fn stop(self) {
@@ -179,9 +187,14 @@ async fn handle_ignore_op(
     op: IgnoreOp,
     budget: Duration,
 ) {
-    let IgnoreOp::Set { user_id, ignore } = op;
+    let IgnoreOp::Set {
+        request,
+        user_id,
+        ignore,
+    } = op;
     let Ok(parsed) = OwnedUserId::try_from(user_id.as_str()) else {
         let _ = events.send(MatrixEvent::IgnoreResult {
+            request,
             user_id,
             ignored: ignore,
             result: Err("Invalid Matrix user ID".to_owned()),
@@ -190,6 +203,7 @@ async fn handle_ignore_op(
     };
     if ignore && client.user_id() == Some(parsed.as_ref()) {
         let _ = events.send(MatrixEvent::IgnoreResult {
+            request,
             user_id,
             ignored: true,
             result: Err("You cannot ignore your own account".to_owned()),
@@ -204,6 +218,7 @@ async fn handle_ignore_op(
             Ok(existing) => existing,
             Err(err) => {
                 let _ = events.send(MatrixEvent::IgnoreResult {
+                    request,
                     user_id,
                     ignored: ignore,
                     result: Err(format!("{err:#}")),
@@ -237,6 +252,7 @@ async fn handle_ignore_op(
             let _ = tx.send(Arc::new(next));
             let _ = events.send(MatrixEvent::IgnoredUsers(ids));
             let _ = events.send(MatrixEvent::IgnoreResult {
+                request,
                 user_id,
                 ignored: ignore,
                 result: Ok(()),
@@ -244,6 +260,7 @@ async fn handle_ignore_op(
         }
         Err(why) => {
             let _ = events.send(MatrixEvent::IgnoreResult {
+                request,
                 user_id,
                 ignored: ignore,
                 result: Err(why),
@@ -477,6 +494,7 @@ mod tests {
         let (tx, _rx) = watch::channel(IgnoredSet::default());
         let mut local = None;
         let op = IgnoreOp::Set {
+            request: 7,
             user_id: "@bob:localhost".to_owned(),
             ignore: true,
         };
@@ -488,7 +506,9 @@ mod tests {
         .await;
         assert!(ignored.is_ok(), "the ignore queue waited on");
         let Ok(MatrixEvent::IgnoreResult {
-            result: Err(why), ..
+            request: 7,
+            result: Err(why),
+            ..
         }) = shown.try_recv()
         else {
             panic!("not told");
@@ -825,6 +845,7 @@ mod tests {
 
         // Ensure clean baseline in case a previous run aborted mid-test.
         h1.send(MatrixCmd::UnignoreUser {
+            request: 1,
             user_id: bob_id.clone(),
         });
         wait_for_ignored(&mut ev1, &bob_id, false).await;
@@ -1012,6 +1033,7 @@ mod tests {
         // Ignoring bob on client 1 syncs to client 2, hides bob's message on both
         // timelines, hides bob from room previews, and omits bob from user search.
         h1.send(MatrixCmd::IgnoreUser {
+            request: 1,
             user_id: bob_id.clone(),
         });
         wait_for_ignored(&mut ev1, &bob_id, true).await;
@@ -1198,6 +1220,7 @@ mod tests {
 
         // Unignoring bob syncs and restores bob's message in the live timeline.
         h1.send(MatrixCmd::UnignoreUser {
+            request: 1,
             user_id: bob_id.clone(),
         });
         wait_for_ignored(&mut ev1, &bob_id, false).await;
@@ -1237,7 +1260,10 @@ mod tests {
         })
         .await;
         if let Err(err) = outcome {
-            h1_guard.send(MatrixCmd::UnignoreUser { user_id: bob_guard });
+            h1_guard.send(MatrixCmd::UnignoreUser {
+                request: 2,
+                user_id: bob_guard,
+            });
             tokio::time::sleep(Duration::from_secs(1)).await;
             h1_guard.send(MatrixCmd::Shutdown);
             std::panic::resume_unwind(err.into_panic());

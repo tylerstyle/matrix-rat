@@ -163,15 +163,12 @@ impl App {
     /// Sends what was decided about somebody, and has the window wait for the answer.
     fn person_does(&mut self, doing: Doing, seat: Seat, reason: &str) {
         let request = self.next_request();
-        let (user_id, about) = (seat.person.user_id.clone(), seat.person.user_id);
+        let user_id = seat.person.user_id;
         let (command, busy) = person::send(doing, request, seat.room_id, user_id, reason);
         match &mut self.modal {
             Some(Modal::RoomInfo(info)) => match doing {
                 Doing::Accept => info.wait_for(Pending::Accept(request), busy),
-                Doing::Ignore(ignore) => {
-                    info.ignoring = Some(about);
-                    info.wait_for(Pending::Ignore(ignore), busy);
-                }
+                Doing::Ignore(_) => info.wait_for(Pending::Ignore(request), busy),
                 Doing::Remove
                 | Doing::Ban
                 | Doing::BanKnock
@@ -181,7 +178,7 @@ impl App {
             },
             Some(Modal::UserInfo(popup)) => {
                 let pending = match doing {
-                    Doing::Ignore(ignore) => UserPending::Ignore(ignore),
+                    Doing::Ignore(_) => UserPending::Ignore(request),
                     Doing::Remove
                     | Doing::Ban
                     | Doing::BanKnock
@@ -200,19 +197,18 @@ impl App {
     /// Whether somebody is ignored now, or no longer: the window that waits for it says so.
     pub(super) fn person_ignored(
         &mut self,
-        user_id: &str,
+        request: u64,
         ignored: bool,
         result: &Result<(), String>,
     ) {
         let (answered, error, notice) = match &mut self.modal {
             Some(Modal::RoomInfo(info)) => (
-                info.ignoring.as_deref() == Some(user_id)
-                    && info.answered(Pending::Ignore(ignored)),
+                info.answered(Pending::Ignore(request)),
                 &mut info.error,
                 &mut info.notice,
             ),
             Some(Modal::UserInfo(popup)) => (
-                popup.user_id == user_id && popup.answered(UserPending::Ignore(ignored)),
+                popup.answered(UserPending::Ignore(request)),
                 &mut popup.error,
                 &mut popup.notice,
             ),

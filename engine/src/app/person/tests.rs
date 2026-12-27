@@ -1027,18 +1027,26 @@ fn what_we_are_in_the_room_is_as_last_looked_up() {
     }
 }
 
-/// A window waits until it is known whether somebody is ignored, and says so. The answer about
-/// somebody else, or about the other way round, is not the one it waits for.
+/// A window waits until it is known whether somebody is ignored, and says so. The answer to
+/// what was asked for elsewhere, about the same person, too, is not the one it waits for.
 #[test]
 fn a_window_waits_for_the_answer_about_whom_it_ignores() {
-    let ignored = |user_id: &str, ignored, result| MatrixEvent::IgnoreResult {
+    let answer = |request, user_id: &str, ignored, result| MatrixEvent::IgnoreResult {
+        request,
         user_id: user_id.into(),
         ignored,
         result,
     };
+    let asked = |seat: &mut Seat| match seat.sent()[..] {
+        [MatrixCmd::IgnoreUser { request, .. }] => request,
+        ref other => panic!("nobody is ignored: {other:?}"),
+    };
     for place in PLACES {
         for result in [Ok(()), Err("Could not reach the server.".to_owned())] {
             let mut seat = Seat::at(place, (80, 24), &bob(0));
+            // (As from the menu of a message.)
+            seat.app.send_ignore_user(BOB.into(), true);
+            let earlier = asked(&mut seat);
             match place {
                 Place::RoomInfo => {
                     seat.press(KeyCode::Char('i'), KeyModifiers::ALT);
@@ -1050,15 +1058,17 @@ fn a_window_waits_for_the_answer_about_whom_it_ignores() {
                 }
             }
             assert!(seat.text().contains("Ignoring…"), "{}", seat.text());
-            assert_eq!(seat.sent().len(), 1, "{place:?}");
+            let request = asked(&mut seat);
             for other in [
-                ignored("@carol:example.org", true, Ok(())),
-                ignored(BOB, false, Ok(())),
+                answer(earlier, BOB, true, Err("Too late.".to_owned())),
+                answer(earlier, "@carol:example.org", true, Ok(())),
+                answer(earlier, BOB, false, Ok(())),
             ] {
                 seat.app.on_matrix(other);
                 assert!(seat.busy(), "{place:?}");
             }
-            seat.app.on_matrix(ignored(BOB, true, result.clone()));
+            seat.app
+                .on_matrix(answer(request, BOB, true, result.clone()));
             seat.draw();
             assert!(!seat.busy(), "{place:?}");
             assert_eq!(seat.error(), result.clone().err().as_deref(), "{place:?}");

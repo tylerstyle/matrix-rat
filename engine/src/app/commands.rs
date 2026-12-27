@@ -1262,7 +1262,7 @@ mod tests {
             app.is_seen();
             app.on_event(key(KeyCode::Enter));
             assert!(sent(&mut commands).iter().any(
-                |command| matches!(command, MatrixCmd::IgnoreUser { user_id } if user_id == BOB)
+                |command| matches!(command, MatrixCmd::IgnoreUser { user_id, .. } if user_id == BOB)
             ));
             app.modal = None;
             run(&mut app, "/ignore @me:example.org");

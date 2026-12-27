@@ -437,8 +437,12 @@ pub fn send(
             },
             "Declining…",
         ),
-        Doing::Ignore(true) => return (MatrixCmd::IgnoreUser { user_id }, "Ignoring…"),
-        Doing::Ignore(false) => return (MatrixCmd::UnignoreUser { user_id }, "Unignoring…"),
+        Doing::Ignore(true) => {
+            return (MatrixCmd::IgnoreUser { request, user_id }, "Ignoring…");
+        }
+        Doing::Ignore(false) => {
+            return (MatrixCmd::UnignoreUser { request, user_id }, "Unignoring…");
+        }
     };
     (MatrixCmd::Manage(command), busy)
 }
