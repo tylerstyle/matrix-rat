@@ -35,6 +35,7 @@ use tokio::sync::{Notify, watch};
 
 use super::MatrixEvent;
 use super::access::{KnownRules, RoomAllow, RoomGuestAccess};
+use super::crypto_handle::CryptoHandle;
 use super::invite::{Asked, Doubt, InviteFailed, PastMessages, PastShared};
 use super::on_server;
 use super::own_lists::DirectChats;
@@ -45,6 +46,8 @@ use crate::picture_metadata::Metadata;
 use crate::rt::{self, JoinHandle};
 use crate::text::{sanitize, sanitize_line, truncate};
 use crate::time::Instant;
+
+mod leaving;
 
 /// Above this many members, the list is asked for again at most this often while the
 /// room info is open: the request is a big one.
@@ -1147,6 +1150,8 @@ pub struct Manager {
     own_refresh: Arc<watch::Sender<u64>>,
     /// Rooms left in this session (see [`super::left`]).
     left: super::left::LeftRooms,
+    /// The way to the SDK's own note of the rooms, for one that is left.
+    crypto: CryptoHandle,
     /// The session's view of the push rules, which knows a change made here at once.
     notify: NotificationSettings,
     direct_chats: DirectChats,
@@ -1245,6 +1250,7 @@ impl Manager {
             people_poke,
             own_refresh,
             left,
+            crypto: CryptoHandle::default(),
             notify,
             direct_chats: DirectChats::default(),
             level_turns: super::levels::Turns::default(),
@@ -1259,6 +1265,12 @@ impl Manager {
     /// With what the whole session changes its direct chats by.
     pub(super) fn with_direct_chats(mut self, direct_chats: DirectChats) -> Self {
         self.direct_chats = direct_chats;
+        self
+    }
+
+    /// With the way to what is inside the session's client.
+    pub(super) fn with_crypto(mut self, crypto: CryptoHandle) -> Self {
+        self.crypto = crypto;
         self
     }
 
@@ -1471,21 +1483,18 @@ impl Manager {
                 );
             }
             ManageCmd::Leave { room_id } => {
-                let (left, direct) = (self.left.clone(), self.direct_chats.clone());
+                let direct = self.direct_chats.clone();
+                let leaving = leaving::Leaving {
+                    crypto: self.crypto.clone(),
+                    left: self.left.clone(),
+                };
                 let room_fail = room_id.clone();
                 let limit = Limit::changes(TASK_BUDGET, "you left the room");
                 self.spawn_guarded_task(
                     "manage::leave",
                     limit,
                     async move {
-                        let result = leave(&client, &direct, &room_id).await;
-                        // Remembered, so that a sync answer that was on its way cannot
-                        // bring the room back as one the user is in.
-                        if result.is_ok()
-                            && let Ok(room_id) = <&RoomId>::try_from(room_id.as_str())
-                        {
-                            left.mark(room_id);
-                        }
+                        let result = leave(&client, &direct, &leaving, &room_id).await;
                         let result = result.map_err(|err| limit.told(err));
                         emit(ManageEvent::Left { room_id, result });
                     },
@@ -2880,36 +2889,38 @@ async fn create(
     Ok(created.room_id().to_string())
 }
 
-async fn leave(client: &Client, direct: &DirectChats, room_id: &str) -> Result<(), Failed> {
+async fn leave(
+    client: &Client,
+    direct: &DirectChats,
+    leaving: &leaving::Leaving,
+    room_id: &str,
+) -> Result<(), Failed> {
     let room = room(client, room_id)?;
-    let before = room.state();
-    let mut forget = true;
-    if matches!(
-        before,
-        RoomState::Joined | RoomState::Invited | RoomState::Knocked
-    ) {
-        let leave = async { rt::timeout(STEPS, room.leave()).await };
-        let answer = direct.leaving(&room, leave).await;
-        let answer = answer.map_err(|not| not.first("leave"))?;
-        // Out all the same: then only something that comes after leaving got no answer, or the
-        // sync has told of it.
-        let out = matches!(room.state(), RoomState::Left | RoomState::Banned);
-        match &answer {
-            Ok(Ok(())) => {}
-            _ if out => {}
-            Ok(Err(err)) => return Err(failed("leave", err)),
-            Err(_) => return Err(requests::unsure("you left the room").into()),
+    let older = leaving::older_rooms(&room);
+    let left = direct.leaving(&room, leaving.leave(&room)).await;
+    left.map_err(|not| not.first("leave"))??;
+    // The room that was asked for is left, and that is what the user is told: whatever becomes
+    // of the rest gets a line in the log.
+    let along = async {
+        for older in &older {
+            match leaving.leave(older).await {
+                Ok(()) => cleanup_left_room(client, direct, older).await,
+                Err(_) => tracing::warn!("an older room did not go along with the one left"),
+            }
         }
-        // An invitation that was declined is forgotten by the SDK, or it tried to: once is
-        // enough.
-        forget = before != RoomState::Invited || matches!(answer, Ok(Err(_)));
+    };
+    let ((), along) = tokio::join!(
+        cleanup_left_room(client, direct, &room),
+        rt::timeout(STEPS, along),
+    );
+    if along.is_err() {
+        tracing::warn!(why = %crate::logsafe::TIMED_OUT, "not all older rooms went along with the one left");
     }
-    cleanup_left_room(client, direct, &room, forget).await;
     Ok(())
 }
 
-/// `forget`: ask the server to forget the room, too.
-async fn cleanup_left_room(client: &Client, direct: &DirectChats, room: &Room, forget: bool) {
+/// Forgets a room that was left, here and on the server.
+async fn cleanup_left_room(client: &Client, direct: &DirectChats, room: &Room) {
     // Forgetting does not remove the room's unsent text from the store. The UI asks
     // for that (with the threads it knows) when the room leaves its list; the room's
     // own draft goes here already, while there still is a room to ask.
@@ -2928,9 +2939,6 @@ async fn cleanup_left_room(client: &Client, direct: &DirectChats, room: &Room, f
     if matches!(room.state(), RoomState::Left | RoomState::Banned) {
         if let Some(cache) = super::cache::of(client) {
             let _ = cache.forget_room(room.room_id()).await;
-        }
-        if !forget {
-            return;
         }
         if let Err(why) = direct.forget(room).await {
             tracing::warn!(%why, "could not forget the room after leaving");
@@ -4318,7 +4326,7 @@ pub(super) mod tests {
     }
 
     /// The room commands of a session with `client`, and what they answer.
-    async fn commands(
+    pub(super) async fn commands(
         client: &Client,
         left: &LeftRooms,
     ) -> (Manager, crate::matrix::MatrixEventRx) {
@@ -4852,12 +4860,11 @@ pub(super) mod tests {
         use crate::matrix::spaces::fake;
 
         let forgets = |request: &fake::Request| request.path.ends_with("/forget");
-        for (was, room, patience, most) in [
-            ("join", fake::joined(false, vec![]), None, 31),
-            // An invitation is forgotten by the SDK itself.
-            ("invite", fake::invited(false), None, 61),
-            ("invite", fake::invited(false), Some(30), 32),
-            ("knock", fake::knocked(false), None, 31),
+        for (was, room, patience) in [
+            ("join", fake::joined(false, vec![]), None),
+            ("invite", fake::invited(false), None),
+            ("invite", fake::invited(false), Some(30)),
+            ("knock", fake::knocked(false), None),
         ] {
             let rooms = serde_json::json!({ was: { "!room:localhost": room } });
             let server = fake::Server::answering(
@@ -4865,12 +4872,11 @@ pub(super) mod tests {
                 Box::new(move |request| forgets(request).then_some(fake::Reply::Never)),
             )
             .await;
-            let client = match patience {
-                Some(secs) => fake::impatient_client(&server, Duration::from_secs(secs)).await,
-                None => fake::waiting_client(&server).await,
-            };
+            let patience = patience.map(Duration::from_secs);
+            let (client, inside) = fake::own_client(&server, patience).await;
             let left = LeftRooms::default();
-            let (mut manager, mut received) = commands(&client, &left).await;
+            let (manager, mut received) = commands(&client, &left).await;
+            let mut manager = manager.with_crypto(inside);
             let room = client.get_room(room_id!("!room:localhost")).unwrap();
             let command = ManageCmd::Leave {
                 room_id: "!room:localhost".into(),
@@ -4881,7 +4887,7 @@ pub(super) mod tests {
                 matches!(&event, ManageEvent::Left { result: Ok(()), .. }),
                 "{was}: {event:?}"
             );
-            assert!(took < Duration::from_secs(most), "{was}: {took:?}");
+            assert!(took < Duration::from_secs(32), "{was}: {took:?}");
             assert!(left.gone(&room));
             let asked = server.requests();
             let asked = asked.iter().filter(|r| forgets(r)).count();
@@ -5749,12 +5755,9 @@ pub(super) mod tests {
     enum Before {
         In,
         Invited,
-        /// The same, and it is a room after it that is left. The SDK leaves both.
-        InvitedAndUpgraded,
     }
 
-    /// Has the worker leave [`CHAT`], or the room after it, on a server whose list of direct chats
-    /// is `now`.
+    /// Has the worker leave [`CHAT`] on a server whose list of direct chats is `now`.
     async fn left_a_direct_chat(
         before: Before,
         now: crate::matrix::spaces::fake::Reply,
@@ -5763,28 +5766,22 @@ pub(super) mod tests {
         Client,
         Result<(), String>,
     ) {
-        use crate::matrix::own_lists::testing::{Account, came_after, invitations};
+        use crate::matrix::own_lists::testing::{Account, invitations};
         use crate::matrix::spaces::fake;
 
-        const AFTER: &str = "!after:localhost";
-        let mut joined = fake::joined(false, Vec::new());
-        let (rooms, leave) = match before {
-            Before::In => (serde_json::json!({ "join": { CHAT: joined } }), CHAT),
-            Before::Invited => (invitations(&[CHAT], true), CHAT),
-            Before::InvitedAndUpgraded => {
-                came_after(&mut joined, CHAT);
-                let mut rooms = invitations(&[CHAT], true);
-                rooms["join"] = serde_json::json!({ AFTER: joined });
-                (rooms, AFTER)
-            }
+        let rooms = match before {
+            Before::In => serde_json::json!({ "join": { CHAT: fake::joined(false, Vec::new()) } }),
+            Before::Invited => invitations(&[CHAT], true),
         };
         let account = Account::new("m.direct", rooms, Some(behind()), now).await;
-        let client = fake::impatient_client(&account.server, Duration::from_secs(1)).await;
+        let patience = Some(Duration::from_secs(1));
+        let (client, inside) = fake::own_client(&account.server, patience).await;
         let room = client.get_room(CHAT.try_into().unwrap()).unwrap();
         assert_eq!(room.direct_targets_length(), 1);
-        let (mut manager, mut received) = commands(&client, &LeftRooms::default()).await;
+        let (manager, mut received) = commands(&client, &LeftRooms::default()).await;
+        let mut manager = manager.with_crypto(inside);
         manager.handle(ManageCmd::Leave {
-            room_id: leave.to_owned(),
+            room_id: CHAT.to_owned(),
         });
         let told = loop {
             if let ManageEvent::Left { result, .. } = next_manage(&mut received).await {
@@ -5816,7 +5813,7 @@ pub(super) mod tests {
     async fn a_direct_chat_that_is_left_or_declined_goes_from_the_list_and_the_others_stay() {
         use crate::matrix::spaces::fake::Reply;
 
-        for before in [Before::In, Before::Invited, Before::InvitedAndUpgraded] {
+        for before in [Before::In, Before::Invited] {
             let now = Reply::Json(with_dave().to_string());
             let (account, _client, told) = left_a_direct_chat(before, now).await;
             assert_eq!(told, Ok(()), "{before:?}");
@@ -5829,7 +5826,7 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn a_direct_chat_that_is_left_leaves_a_list_alone_that_cannot_be_read() {
-        for before in [Before::In, Before::Invited, Before::InvitedAndUpgraded] {
+        for before in [Before::In, Before::Invited] {
             for odd in crate::matrix::own_lists::testing::unreadable() {
                 let (account, _client, told) = left_a_direct_chat(before, odd).await;
                 assert_eq!(told, Ok(()), "{before:?}");
@@ -5860,15 +5857,13 @@ pub(super) mod tests {
     /// The SDK forgets it in the same go, with the list of the last sync: so it is not declined.
     #[tokio::test]
     async fn an_invitation_to_a_chat_on_the_list_is_not_declined_without_the_list() {
-        for before in [Before::Invited, Before::InvitedAndUpgraded] {
-            for answer in crate::matrix::own_lists::testing::no_answer() {
-                let (account, _client, told) = left_a_direct_chat(before, answer).await;
-                let said = told.unwrap_err();
-                let words = "Could not leave: your list of direct chats could not be fetched: ";
-                assert!(said.starts_with(words), "{said}");
-                assert!(!asked(&account, "/leave"));
-                assert_eq!(account.sent(), Vec::<serde_json::Value>::new());
-            }
+        for answer in crate::matrix::own_lists::testing::no_answer() {
+            let (account, _client, told) = left_a_direct_chat(Before::Invited, answer).await;
+            let said = told.unwrap_err();
+            let words = "Could not leave: your list of direct chats could not be fetched: ";
+            assert!(said.starts_with(words), "{said}");
+            assert!(!asked(&account, "/leave"));
+            assert_eq!(account.sent(), Vec::<serde_json::Value>::new());
         }
     }
 
@@ -6409,7 +6404,7 @@ pub(super) mod tests {
         assert!(!format!("{details:?}").contains("secret"));
     }
 
-    async fn next_manage(events: &mut crate::matrix::MatrixEventRx) -> ManageEvent {
+    pub(super) async fn next_manage(events: &mut crate::matrix::MatrixEventRx) -> ManageEvent {
         let wait = async {
             loop {
                 match events.recv().await.expect("worker stopped") {
@@ -8675,7 +8670,7 @@ pub(super) mod tests {
     }
 
     /// The answer to the request numbered `wanted` that opens a room.
-    async fn answer(
+    pub(super) async fn answer(
         events: &mut crate::matrix::MatrixEventRx,
         wanted: u64,
     ) -> Result<String, String> {
@@ -8689,7 +8684,7 @@ pub(super) mod tests {
     }
 
     /// The first room list that is `ready`.
-    async fn rooms_until(
+    pub(super) async fn rooms_until(
         events: &mut crate::matrix::MatrixEventRx,
         ready: impl Fn(&[crate::matrix::RoomSummary]) -> bool,
     ) -> Vec<crate::matrix::RoomSummary> {
