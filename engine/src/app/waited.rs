@@ -1,0 +1,343 @@
+//! What still waited to be sent when an earlier session ended for good. The worker has put its
+//! texts into the store as drafts (`matrix::waited`); once there are rooms to name, the user is
+//! told, once.
+
+use std::time::Duration;
+
+use super::App;
+use crate::matrix::{MatrixCmd, Unsent, Waited};
+use crate::time::Instant;
+
+/// The most rooms that are named.
+const NAMED: usize = 3;
+/// The most of a room's name, in columns.
+const NAME: usize = 40;
+/// So long it waits for those to be listed: the server sends a long list bit by bit.
+const LISTED: Duration = Duration::from_secs(10);
+
+/// What was not told yet, and when it came.
+#[derive(Debug, Default)]
+pub(crate) struct ToTell(pub(super) Option<(Waited, Instant)>);
+
+impl App {
+    pub(super) fn on_waited(&mut self, waited: Waited) {
+        self.waited.0 = Some((waited, Instant::now()));
+        self.tell_waited();
+    }
+
+    /// Tells what waited, once the rooms to name are listed. It stays until it is read if not
+    /// all of it came back.
+    pub(super) fn tell_waited(&mut self) {
+        let listed = |id: &str| self.rooms.iter().any(|room| room.id == id);
+        let ready = |(waited, since): &mut (Waited, Instant)| {
+            let mut named = waited.rooms.iter().take(NAMED);
+            named.all(|(id, _)| listed(id)) || since.elapsed() >= LISTED
+        };
+        let Some((waited, _)) = self.waited.0.take_if(ready) else {
+            return;
+        };
+        let words = words(&waited, |id| {
+            let room = self.rooms.iter().find(|room| room.id == id)?;
+            Some(crate::text::truncate(&room.name, NAME))
+        });
+        match waited.unsent.is_empty() {
+            true => self.show_toast(words),
+            false => self.tell_until_read(&words),
+        }
+        self.send_matrix(MatrixCmd::WaitedTold);
+    }
+}
+
+fn words(waited: &Waited, name: impl Fn(&str) -> Option<String>) -> String {
+    let when = match waited.earlier {
+        true => "when an earlier session ended",
+        false => "when the session ended",
+    };
+    let here = waited.rooms.iter().map(|(_, texts)| texts).sum::<usize>();
+    let texts = here.saturating_add(waited.gone);
+    let mut said = String::new();
+    if texts > 0 {
+        said = match texts {
+            1 => format!("A message was still waiting {when}"),
+            n => format!("{n} messages were still waiting {when}"),
+        };
+        if here > 0 {
+            let place = places(waited, name);
+            said.push_str(&match (here, waited.gone) {
+                (1, 0) => format!(": it is back as a draft in {place}."),
+                (_, 0) => format!(": they are back as drafts in {place}."),
+                (1, _) => format!(": one is back as a draft in {place}."),
+                (n, _) => format!(": {n} are back as drafts in {place}."),
+            });
+            said.push_str(&match waited.gone {
+                0 => String::new(),
+                1 => " One is for a room you are not in any more: its draft is there if you join \
+                      again."
+                    .to_owned(),
+                n => format!(
+                    " {n} are for rooms you are not in any more: their drafts are there if you \
+                     join again."
+                ),
+            });
+        } else {
+            said.push_str(match texts {
+                1 => {
+                    ", for a room you are not in any more: it is there as a draft if you join again."
+                }
+                _ => {
+                    ", for rooms you are not in any more: they are there as drafts if you join \
+                     again."
+                }
+            });
+        }
+    }
+    if !waited.unsent.is_empty() {
+        let left = unsent(&waited.unsent);
+        said = match said.is_empty() {
+            true => format!("Still waiting {when}, and not sent: {left}."),
+            false => format!("{said} Not sent: {left}."),
+        };
+    }
+    said
+}
+
+/// The rooms by their names, as far as they are listed yet.
+fn places(waited: &Waited, name: impl Fn(&str) -> Option<String>) -> String {
+    let count = waited.rooms.len();
+    let first = waited.rooms.iter().take(NAMED);
+    let names: Option<Vec<String>> = first.map(|(id, _)| name(id)).collect();
+    match (names.as_deref(), count) {
+        (Some([one]), 1) => one.clone(),
+        (None, 1) => "1 room".to_owned(),
+        (Some([names @ .., last]), n) if n <= NAMED => format!("{} and {last}", names.join(", ")),
+        (Some(names), n) => format!("{} and {} more", names.join(", "), n - names.len()),
+        (None, n) => format!("{n} rooms"),
+    }
+}
+
+fn unsent(unsent: &Unsent) -> String {
+    // Every field is named, so that a new one is not left out.
+    let Unsent {
+        files,
+        changes,
+        deletions,
+        reactions,
+        votes,
+        polls,
+        stickers,
+        others,
+        texts,
+    } = *unsent;
+    [
+        (files, "file", "files"),
+        (changes, "change", "changes"),
+        (deletions, "deletion", "deletions"),
+        (reactions, "reaction", "reactions"),
+        (votes, "vote", "votes"),
+        (polls, "poll", "polls"),
+        (stickers, "sticker", "stickers"),
+        (
+            texts,
+            "message too long for the draft",
+            "messages too long for the draft",
+        ),
+        (others, "other thing", "other things"),
+    ]
+    .into_iter()
+    .filter(|(count, _, _)| *count > 0)
+    .map(|(count, one, many)| format!("{count} {}", if count == 1 { one } else { many }))
+    .collect::<Vec<_>>()
+    .join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    use super::*;
+    use crate::matrix::{MatrixEvent, MatrixHandle, RoomSummary};
+    use crate::modal::Modal;
+
+    fn app() -> (App, UnboundedReceiver<MatrixCmd>) {
+        let (handle, commands) = MatrixHandle::for_test();
+        let mut app = App::new_in_scheme(
+            &crate::config::Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(handle),
+            crate::theme::ColorScheme::Dark,
+        );
+        app.screen = ratatui::layout::Rect::new(0, 0, 80, 24);
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".into(),
+        });
+        app.toast = None;
+        (app, commands)
+    }
+
+    fn room(id: &str, name: &str) -> RoomSummary {
+        RoomSummary {
+            name: name.to_owned(),
+            ..crate::app::drafts::late::listed(id)
+        }
+    }
+
+    fn toast(app: &App) -> &str {
+        app.toast.as_ref().map_or("", |(text, _)| text)
+    }
+
+    /// How often the worker was told that the user knows.
+    fn told(commands: &mut UnboundedReceiver<MatrixCmd>) -> usize {
+        let all = std::iter::from_fn(|| commands.try_recv().ok());
+        all.filter(|command| matches!(command, MatrixCmd::WaitedTold))
+            .count()
+    }
+
+    fn in_rooms(rooms: &[(&str, usize)]) -> Waited {
+        Waited {
+            rooms: rooms
+                .iter()
+                .map(|(id, texts)| ((*id).to_owned(), *texts))
+                .collect(),
+            ..Waited::default()
+        }
+    }
+
+    /// The rooms are named, so it waits for them; and it is said once.
+    #[test]
+    fn what_waited_is_told_once_there_are_rooms_to_name() {
+        let (mut app, mut commands) = app();
+        app.on_matrix(MatrixEvent::Waited(in_rooms(&[("!a", 1), ("!b", 2)])));
+        // The server sends a long list bit by bit.
+        app.on_matrix(MatrixEvent::Rooms(vec![room("!a", "Ann")]));
+        app.on_tick();
+        assert_eq!((toast(&app), told(&mut commands)), ("", 0));
+        let rooms = || vec![room("!a", "Ann"), room("!b", "The\u{202e} club")];
+        app.on_matrix(MatrixEvent::Rooms(rooms()));
+        assert_eq!(
+            toast(&app),
+            "3 messages were still waiting when the session ended: they are back as drafts in \
+             Ann and The club."
+        );
+        assert!(app.modal.is_none());
+        assert_eq!(told(&mut commands), 1);
+        app.toast = None;
+        app.on_matrix(MatrixEvent::Rooms(rooms()));
+        assert_eq!((toast(&app), told(&mut commands)), ("", 0));
+    }
+
+    /// It does not wait for ever for one that is not listed.
+    #[test]
+    fn what_waited_is_told_without_names_after_a_while() {
+        let (mut app, mut commands) = app();
+        app.on_matrix(MatrixEvent::Waited(in_rooms(&[("!a", 1), ("!b", 2)])));
+        app.on_matrix(MatrixEvent::Rooms(vec![room("!a", "Ann")]));
+        let Some((_, since)) = &mut app.waited.0 else {
+            panic!("it waits");
+        };
+        *since = since.checked_sub(LISTED).unwrap();
+        app.on_tick();
+        assert_eq!(
+            toast(&app),
+            "3 messages were still waiting when the session ended: they are back as drafts in 2 \
+             rooms."
+        );
+        assert_eq!(told(&mut commands), 1);
+    }
+
+    /// Where something did not come back, it stays on the screen until the user has read it.
+    #[test]
+    fn what_did_not_come_back_is_told_until_it_is_read() {
+        let (mut app, mut commands) = app();
+        let unsent = Unsent {
+            files: 1,
+            changes: 2,
+            ..Unsent::default()
+        };
+        app.on_matrix(MatrixEvent::Waited(Waited {
+            unsent,
+            ..Waited::default()
+        }));
+        let Some(Modal::Toast(popup)) = &app.modal else {
+            panic!("a window");
+        };
+        assert_eq!(
+            popup.text,
+            "Still waiting when the session ended, and not sent: 1 file, 2 changes."
+        );
+        assert_eq!(told(&mut commands), 1);
+    }
+
+    #[test]
+    fn what_waited_is_told_in_plain_words() {
+        let name = |id: &str| (id != "!late").then(|| id[1..].to_owned());
+        let some = |rooms: &[(&str, usize)], gone| Waited {
+            gone,
+            ..in_rooms(rooms)
+        };
+        for (waited, text) in [
+            (
+                some(&[("!a", 1)], 0),
+                "A message was still waiting when the session ended: it is back as a draft in a.",
+            ),
+            (
+                some(&[("!a", 2)], 0),
+                "2 messages were still waiting when the session ended: they are back as drafts in \
+                 a.",
+            ),
+            (
+                some(&[("!a", 1), ("!b", 1), ("!c", 1)], 0),
+                "3 messages were still waiting when the session ended: they are back as drafts in \
+                 a, b and c.",
+            ),
+            (
+                some(
+                    &[("!a", 1), ("!b", 1), ("!c", 1), ("!d", 1), ("!late", 1)],
+                    0,
+                ),
+                "5 messages were still waiting when the session ended: they are back as drafts in \
+                 a, b, c and 2 more.",
+            ),
+            // One that is not listed yet has no name.
+            (
+                some(&[("!a", 1), ("!late", 1)], 0),
+                "2 messages were still waiting when the session ended: they are back as drafts in \
+                 2 rooms.",
+            ),
+            (
+                some(&[("!a", 1)], 1),
+                "2 messages were still waiting when the session ended: one is back as a draft in \
+                 a. One is for a room you are not in any more: its draft is there if you join \
+                 again.",
+            ),
+            (
+                some(&[("!a", 2)], 2),
+                "4 messages were still waiting when the session ended: 2 are back as drafts in a. \
+                 2 are for rooms you are not in any more: their drafts are there if you join \
+                 again.",
+            ),
+            (
+                some(&[], 1),
+                "A message was still waiting when the session ended, for a room you are not in \
+                 any more: it is there as a draft if you join again.",
+            ),
+            (
+                Waited {
+                    earlier: true,
+                    unsent: Unsent {
+                        files: 2,
+                        deletions: 1,
+                        votes: 1,
+                        texts: 1,
+                        ..Unsent::default()
+                    },
+                    ..some(&[("!a", 1)], 0)
+                },
+                "A message was still waiting when an earlier session ended: it is back as a draft \
+                 in a. Not sent: 2 files, 1 deletion, 1 vote, 1 message too long for the draft.",
+            ),
+        ] {
+            assert_eq!(words(&waited, name), text);
+        }
+    }
+}

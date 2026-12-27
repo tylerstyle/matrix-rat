@@ -38,6 +38,7 @@ use super::leftovers::{self, LogoutDecision, LogoutPlan};
 use super::oauth::{
     self, AfterInvalidClient, Answer, Pending, Refusal, Registration, Return, Unusable,
 };
+use super::old_logins;
 use super::page;
 use super::record::{self, Login, NotSetAside, Record, Relogin, Saved, Tokens};
 pub use super::{
@@ -1601,6 +1602,67 @@ pub async fn clear(_paths: &Paths, target: Option<&ReauthTarget>) {
 /// discards them with the session ([`clear`]), and its confirmation says so.
 pub async fn own_earlier_stores(_paths: &Paths, user_id: &str) -> usize {
     PageStorage::local().map_or(0, |local| record::previous_of(&local, user_id).len())
+}
+
+/// Stores set aside whose send queue was not looked into yet (`matrix::waited`).
+pub(in crate::matrix) struct LeftQueue {
+    /// What the store that took its texts calls it.
+    pub name: String,
+    /// Its session ended in this build, not in an older one.
+    pub ended_here: bool,
+    queue: old_logins::Queue,
+}
+
+/// Those of the account `user_id`, the oldest first.
+pub(in crate::matrix) async fn left_queues(_paths: &Paths, user_id: &str) -> Vec<LeftQueue> {
+    let queues = PageStorage::local().map(|local| old_logins::left_queues(&local, user_id));
+    let queues = queues.unwrap_or_default().into_iter();
+    queues
+        .map(|queue| LeftQueue {
+            name: queue.store.clone(),
+            ended_here: queue.ended_here,
+            queue,
+        })
+        .collect()
+}
+
+/// The state store with the queue, and only that: a client on it would send. `None` if it is
+/// not there.
+pub(in crate::matrix) async fn open_queue(
+    left: &LeftQueue,
+) -> anyhow::Result<Option<std::sync::Arc<matrix_sdk_base::store::DynStateStore>>> {
+    // Its database has the name of the stores. (Opened all the same, it would be made.)
+    let store = left.queue.store.as_str();
+    let there = match page::database_names().await {
+        Some(names) => Some(names.iter().any(|name| name == store)),
+        None => page::database_exists(store).await,
+    };
+    match there {
+        Some(true) => {}
+        Some(false) => return Ok(None),
+        None => return Err(anyhow!("the browser does not say whether it is there")),
+    }
+    let passphrase = PageStorage::local()
+        .and_then(|local| old_logins::passphrase_of(&local, &left.queue))
+        .ok_or_else(|| anyhow!("its passphrase is gone"))?;
+    page::hold_idb_shared_lock().await;
+    let store = matrix_sdk_indexeddb::IndexeddbStateStore::builder()
+        .name(store.to_owned())
+        .passphrase(passphrase.as_str().to_owned())
+        // Nothing in it is dropped.
+        .migration_conflict_strategy(matrix_sdk_indexeddb::MigrationConflictStrategy::Raise)
+        .build()
+        .await
+        .map_err(matrix_sdk_base::StoreError::from)?;
+    let store = matrix_sdk_base::store::IntoStateStore::into_state_store(store);
+    Ok(Some(store))
+}
+
+/// Notes at a session set aside that what waited in it is in a newer store: no start looks
+/// into it again. Whether it was written.
+pub(in crate::matrix) async fn mark_queue_taken(left: &LeftQueue) -> bool {
+    PageStorage::local()
+        .is_some_and(|local| old_logins::mark_queue_taken(&local, &left.queue).is_ok())
 }
 
 // ----- logging in -----------------------------------------------------------------

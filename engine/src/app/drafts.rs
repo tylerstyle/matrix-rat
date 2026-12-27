@@ -22,7 +22,7 @@ use super::attach::Scope;
 use super::typed::Input;
 use super::{App, ComposeMode};
 use crate::action::Pane;
-use crate::matrix::{MatrixCmd, below_stored};
+use crate::matrix::{MatrixCmd, below_stored, holds};
 use crate::model::ItemRef;
 #[cfg(test)]
 use crate::model::RoomKind;
@@ -199,6 +199,12 @@ pub struct OfflineDrafts {
     /// The app was quit without a session, and the file is written: what an earlier one
     /// still says of its store changes nothing in it.
     file_is_last: bool,
+    /// A session has ended for good in this run, so the store of the next one is a new one:
+    /// see [`Self::a_new_store_comes`].
+    store_is_new: bool,
+    /// The conversations for which that one, or one after it, held a draft, as far as this run
+    /// was told. It is kept over the end of its session like any other.
+    in_new_store: HashSet<Scope>,
     /// True when the on-disk file belongs to a newer version, could not be read within
     /// the timeout, or could not be set aside; quitting will not overwrite it.
     file_locked: bool,
@@ -234,6 +240,8 @@ impl std::fmt::Debug for OfflineDrafts {
             .field("file_due", &self.file_due.is_some())
             .field("first_told", &self.first_told.len())
             .field("file_is_last", &self.file_is_last)
+            .field("store_is_new", &self.store_is_new)
+            .field("in_new_store", &self.in_new_store.len())
             .field("file_locked", &self.file_locked)
             .field(
                 "unmerged_file",
@@ -252,6 +260,7 @@ impl OfflineDrafts {
         self.file_waits.clear();
         self.file_changed = false;
         self.file_is_last = false;
+        self.in_new_store.clear();
         self.no_file_due();
         self.file_locked = false;
         self.unmerged_file = None;
@@ -397,6 +406,29 @@ impl OfflineDrafts {
         if !bucket.dirty.contains_key(&scope) {
             bucket.resend_only.entry(scope).or_insert(draft);
         }
+    }
+
+    /// The next login, of whichever account, has a new store. What it holds then nobody has
+    /// seen: the texts that waited to be sent when the old session ended (`matrix::waited`). So
+    /// every draft that is kept goes below what the new one has, and takes the place of
+    /// nothing there; also those of the drafts file, whenever that is read
+    /// ([`Self::replaces_nothing`]).
+    pub(super) fn a_new_store_comes(&mut self) {
+        self.store_is_new = true;
+        let kept = self.by_owner.values_mut();
+        let kept = kept.flat_map(|bucket| [&mut bucket.dirty, &mut bucket.resend_only]);
+        for drafts in kept.chain([&mut self.file_waits]) {
+            for draft in drafts.values_mut() {
+                draft.below_stored = true;
+            }
+        }
+    }
+
+    /// Whether a text of the drafts file for `scope` takes the place of nothing that this run
+    /// has of it. `below_stored`: as the file says it, which speaks of the store of its time.
+    /// Where the new one held a draft, that is another one.
+    fn replaces_nothing(&self, scope: &Scope, below_stored: bool) -> bool {
+        below_stored || self.in_new_store.contains(scope)
     }
 
     /// The store of `owner` is gone with its session: what was thought to be in it is to be
@@ -834,22 +866,6 @@ pub(super) fn above(upper: &str, lower: &str) -> String {
     } else {
         format!("{upper}\n\n{lower}")
     }
-}
-
-/// Whether `draft` is one of the texts `text` was put together from ([`above`]), or it all.
-/// Blanks at the ends of either make no difference.
-fn holds(text: &str, draft: &str) -> bool {
-    let (text, draft) = (text.trim(), draft.trim());
-    if draft.is_empty() {
-        return text.is_empty();
-    }
-    let blank = |c: char| c != '\n' && c.is_whitespace();
-    text.match_indices(draft).any(|(at, _)| {
-        let before = text[..at].trim_end_matches(blank);
-        let after = text[at + draft.len()..].trim_start_matches(blank);
-        (before.is_empty() || before.ends_with("\n\n"))
-            && (after.is_empty() || after.starts_with("\n\n"))
-    })
 }
 
 /// Whether `text` is a slash command (excluding `//...`, which sends a literal `/`) and
@@ -2168,6 +2184,7 @@ impl App {
         if self.offline_drafts.was_stored_before(&scope, &text) {
             return;
         }
+        let below_stored = self.offline_drafts.replaces_nothing(&scope, below_stored);
         let open = self.draft_scope().as_ref() == Some(&scope);
         if open {
             self.note_draft();
@@ -2177,6 +2194,9 @@ impl App {
             true => above(&older, &text),
             false => text,
         };
+        // What a new store has, if it was not told yet, stays all the same.
+        let below_stored = below_stored
+            || (self.offline_drafts.store_is_new && !self.drafts.told.contains(&scope));
         if !below_stored {
             // The store's was in view as it was written. It may be on its way here.
             self.drafts.told.insert(scope.clone());
@@ -2453,6 +2473,8 @@ impl App {
                 // into a new store as it was.
                 let first = self.offline_drafts.first_told.get(&scope);
                 let untouched = |text: &String| first == Some(text);
+                let below_stored = self.offline_drafts.replaces_nothing(&scope, below_stored);
+                let store_is_new = self.offline_drafts.store_is_new;
                 // This run's own draft there is in the store by now, and is not written in
                 // plain text: it stays, and the file's goes below it.
                 let resent = resend_only.get(&scope).map(|draft| &draft.text);
@@ -2471,13 +2493,14 @@ impl App {
                         } else if !holds(&written.text, &text) {
                             written.text = above(&text, &written.text);
                         }
-                        written.below_stored &= below_stored;
+                        // (What the file replaces is not in a new store.)
+                        written.below_stored &= below_stored || store_is_new;
                     }
                     Entry::Vacant(_) if ours && text.trim().is_empty() => {}
                     Entry::Vacant(free) => {
                         free.insert(OfflineDraft {
                             text,
-                            below_stored: below_stored || ours,
+                            below_stored: below_stored || ours || store_is_new,
                         });
                     }
                 }
@@ -2665,6 +2688,9 @@ impl App {
             Some(above) if !written.is_empty() => above.strip_suffix("\n\n").unwrap_or(&text),
             _ => &text,
         };
+        if self.offline_drafts.store_is_new && !unseen.trim().is_empty() {
+            self.offline_drafts.in_new_store.insert(scope.clone());
+        }
         self.drafts
             .stored
             .insert(scope.clone(), below_stored(&text, &written));
@@ -2911,7 +2937,7 @@ pub fn load_pending_drafts_for_user(path: &Path, user_id: &str) -> PendingDrafts
 }
 
 #[cfg(test)]
-mod late;
+pub(super) mod late;
 #[cfg(test)]
 mod orders;
 

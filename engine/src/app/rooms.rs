@@ -2874,7 +2874,7 @@ impl App {
     /// [`Self::open_note`] at the next moment that suits. Over something that is typed the
     /// window would take the next keys, and while another one is open, its place: so this is a
     /// toast then, the status line announces it, and the window comes after it.
-    fn tell_until_read(&mut self, text: &str) {
+    pub(super) fn tell_until_read(&mut self, text: &str) {
         if self.nothing_open() && !self.verify.typing() && !self.something_typed() {
             self.open_note(text);
             return;

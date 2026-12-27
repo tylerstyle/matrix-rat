@@ -46,16 +46,34 @@ fn running() -> MemoryKv {
     kv
 }
 
-/// A session of `user` in the place `n`, on the stores `n`, set aside at `at`.
+/// A session of `user` in the place `n`, on the stores `n`, set aside at `at`, whose queue was
+/// looked into.
 fn put(kv: &MemoryKv, n: usize, user: &str, at: Option<u64>) {
     put_on(kv, n, user, n, at);
 }
 
 /// The same on the stores `number`.
 fn put_on(kv: &MemoryKv, n: usize, user: &str, number: usize, at: Option<u64>) {
+    put_with(kv, n, user, number, at, Some(true));
+}
+
+/// A session whose queue nobody has looked into, on the stores `number`.
+fn put_unread(kv: &MemoryKv, n: usize, user: &str, number: usize, at: Option<u64>) {
+    put_with(kv, n, user, number, at, None);
+}
+
+fn put_with(
+    kv: &MemoryKv,
+    n: usize,
+    user: &str,
+    number: usize,
+    at: Option<u64>,
+    queue_taken: Option<bool>,
+) {
     let mut record = login(user, "EARLIER", store(number));
     record.tokens = None;
     record.set_aside_at = at;
+    record.queue_taken = queue_taken;
     let (record_key, passphrase) = previous_keys(n);
     kv.set(&record_key, &serde_json::to_string(&record).unwrap())
         .unwrap();
@@ -1036,10 +1054,20 @@ impl History {
         self.logged_in(Some((n, None)));
     }
 
+    /// Every account has been back since, and what waited in its old logins was looked for.
+    fn queues_are_read(&self) {
+        for user in Self::USERS {
+            for queue in left_queues(&self.kv, user) {
+                mark_queue_taken(&self.kv, &queue).unwrap();
+            }
+        }
+    }
+
     fn look(&mut self) {
         let Some(clock) = self.clock() else {
             return;
         };
+        self.queues_are_read();
         let mut fault = self.fault();
         if self.chance.below(10) == 0 {
             let (record, passphrase) = previous_keys(1 + self.chance.below(PREVIOUS_MOST));
@@ -1143,6 +1171,7 @@ impl History {
     fn end(&mut self) {
         let newest = self.newest();
         self.start();
+        self.queues_are_read();
         for _ in 0..2 {
             drop_old(&self.kv, &self.names, self.user, RUNNING, self.now);
             self.start();
@@ -1170,4 +1199,93 @@ fn in_every_history_the_login_that_was_set_aside_last_stays() {
         }
         history.end();
     }
+}
+
+/// What waits to be sent in the logins set aside is looked for once in each, the oldest first,
+/// and only for their own account.
+#[test]
+fn a_queue_is_looked_into_once_and_for_its_own_account() {
+    let kv = running();
+    put_unread(&kv, 1, ALICE, 1, Some(NOW));
+    put_unread(&kv, 2, BOB, 2, Some(NOW - DAY));
+    put_unread(&kv, 3, ALICE, 3, Some(NOW - DAY));
+    let queues = |user: &str| left_queues(&kv, user);
+    let stores = |queues: Vec<Queue>| queues.into_iter().map(|queue| queue.store);
+    assert!(stores(queues(ALICE)).eq([store(3), store(1)]));
+    let [oldest, _] = &queues(ALICE)[..] else {
+        panic!("two are hers");
+    };
+    assert!(!oldest.ended_here, "a build before ended it");
+    let passphrase = passphrase_of(&kv, oldest);
+    assert_eq!(passphrase.as_ref().map(|it| it.as_str()), Some("earlier"));
+
+    // The mark leaves the rest as it is, also what this build does not know.
+    let (key, _) = previous_keys(3);
+    let text = kv
+        .peek(&key)
+        .unwrap()
+        .replacen('{', r#"{"later":[1,"x"],"#, 1);
+    kv.set(&key, &text).unwrap();
+    mark_queue_taken(&kv, oldest).unwrap();
+    let marked = kv.peek(&key).unwrap();
+    let mut fields: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(&marked).unwrap();
+    assert_eq!(fields.remove(QUEUE), Some(true.into()));
+    assert_eq!(
+        serde_json::Value::from(fields),
+        text.parse::<serde_json::Value>().unwrap()
+    );
+    assert!(stores(queues(ALICE)).eq([store(1)]));
+    assert!(stores(queues(BOB)).eq([store(2)]));
+
+    // Its place has another login by now.
+    let [left] = &queues(ALICE)[..] else {
+        panic!("one is hers");
+    };
+    put_unread(&kv, 1, ALICE, 7, Some(NOW));
+    assert!(mark_queue_taken(&kv, left).is_err());
+    assert!(stores(queues(ALICE)).eq([store(7)]));
+}
+
+/// A page that ended in the middle of a login leaves a copy of the running session: what waits
+/// there goes out by itself. Nobody knows which one that is while the session cannot be read.
+#[test]
+fn the_queue_of_the_running_session_is_not_an_old_one() {
+    let kv = running();
+    put_unread(&kv, 1, ALICE, 100, Some(NOW));
+    put_unread(&kv, 2, ALICE, 2, Some(NOW));
+    let stores = |queues: Vec<Queue>| queues.into_iter().map(|queue| queue.store);
+    assert!(stores(left_queues(&kv, ALICE)).eq([store(2)]));
+    kv.set(RECORD, "{").unwrap();
+    assert!(left_queues(&kv, ALICE).is_empty());
+}
+
+/// An old login is not deleted before somebody has looked for what waits in it, as long as that
+/// can be done.
+#[test]
+fn an_old_login_stays_until_its_queue_was_looked_into() {
+    let kv = running();
+    for n in [1, 2] {
+        put_unread(&kv, n, ALICE, n, Some(NOW - n as u64 * DAY));
+    }
+    let late = NOW + 40 * DAY;
+    assert_eq!(run(&kv, late), 0);
+    let [oldest, _] = &left_queues(&kv, ALICE)[..] else {
+        panic!("two are hers");
+    };
+    assert_eq!(oldest.store, store(2));
+    mark_queue_taken(&kv, oldest).unwrap();
+    assert_eq!(run(&kv, late), 1);
+    assert_eq!(taken(&kv), [1]);
+}
+
+/// The end of a session says that nobody has looked into its queue yet, whatever stood there.
+#[test]
+fn a_session_that_ends_has_a_queue_nobody_looked_into() {
+    let mut record = login(ALICE, RUNNING, store(1));
+    record.queue_taken = Some(true);
+    record.mark_ended();
+    assert_eq!(record.queue_taken, Some(false));
+    let text = serde_json::to_string(&record).unwrap();
+    assert!(matches!(record::parse(&text), Saved::Record(read) if read.queue_taken == Some(false)));
 }

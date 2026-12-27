@@ -42,6 +42,8 @@ const FIRST_NOW: u64 = FIRST_DATE + record::PREVIOUS_MOST as u64;
 const NO_CLOCK: u64 = 4_102_444_800;
 /// The date's name in the record ([`Record::set_aside_at`]).
 const DATE: &str = "set_aside_at";
+/// The same of [`Record::queue_taken`].
+const QUEUE: &str = "queue_taken";
 /// How many stores may be noted once this has added its own: a logout after it still has
 /// room for all of its account's, and pushes none out that is still to be deleted.
 const NOTED_MOST: usize = record::LOGGED_OUT_MOST - (record::PREVIOUS_MOST + 1);
@@ -82,16 +84,28 @@ impl Aside {
             .is_some_and(|at| now.saturating_sub(at) >= KEPT_FOR)
     }
 
-    /// Dates it. The rest of the record stays as it is, with what this build does not know.
+    /// Whether a message may still wait in it that did not come back in a later session.
+    fn keeps_a_queue(&self, names: &[String]) -> bool {
+        self.record.queue_taken != Some(true) && self.can_open(names)
+    }
+
+    /// Dates it.
     fn date(&mut self, kv: &dyn Kv, at: u64) -> Result<(), Refused> {
+        self.write(kv, DATE, at.into())?;
+        self.record.set_aside_at = Some(at);
+        Ok(())
+    }
+
+    /// Writes one field. The rest of the record stays as it is, with what this build does
+    /// not know.
+    fn write(&mut self, kv: &dyn Kv, field: &str, to: serde_json::Value) -> Result<(), Refused> {
         let mut fields: serde_json::Map<String, serde_json::Value> =
             serde_json::from_str(&self.text).map_err(|_| Refused)?;
-        fields.insert(DATE.to_owned(), at.into());
+        fields.insert(field.to_owned(), to);
         let text = serde_json::to_string(&fields).map_err(|_| Refused)?;
         let (record, _) = record::previous_keys(self.n);
         kv.set(&record, &text)?;
         self.text = text;
-        self.record.set_aside_at = Some(at);
         Ok(())
     }
 }
@@ -227,9 +241,9 @@ pub(crate) fn drop_old(kv: &dyn Kv, names: &[String], user: &str, device: &str, 
     old.len()
 }
 
-/// Those of `aside` that are to go: old, with a newer one of their account that can be
-/// opened, and with stores that no other place names (`others`: what the places hold that
-/// this build cannot read).
+/// Those of `aside` that are to go: old, with a newer one of their account that can be opened,
+/// with no queue that nobody has looked into, and with stores that no other place names
+/// (`others`: what the places hold that this build cannot read).
 fn old_ones<'a>(
     aside: &'a [Aside],
     others: &[String],
@@ -242,7 +256,7 @@ fn old_ones<'a>(
                 && other.order() > one.order()
                 && other.can_open(names)
         };
-        one.is_old(now) && aside.iter().any(newer)
+        one.is_old(now) && !one.keeps_a_queue(names) && aside.iter().any(newer)
     });
     old.into_iter()
         .filter(|one| {
@@ -251,6 +265,59 @@ fn old_ones<'a>(
                 && !others.iter().any(|text| text.contains(store))
         })
         .collect()
+}
+
+/// A session set aside whose send queue was not looked into yet (`matrix::waited`).
+pub(in crate::matrix) struct Queue {
+    n: usize,
+    pub store: String,
+    /// It ended in this build, not in an older one.
+    pub ended_here: bool,
+}
+
+/// Those of the account `user`, the oldest first. None while the saved session cannot be read:
+/// one of them may be a copy of it (a page that ended in the middle of a login leaves one), and
+/// what waits in the running session goes out by itself.
+pub(in crate::matrix) fn left_queues(kv: &dyn Kv, user: &str) -> Vec<Queue> {
+    let Some(running) = record::read(kv)
+        .stores_in_use()
+        .map(|it| it.map(str::to_owned))
+    else {
+        return Vec::new();
+    };
+    let mut aside = places(kv).aside;
+    aside.sort_by_key(Aside::order);
+    aside
+        .into_iter()
+        .filter(|one| {
+            one.record.user == user
+                && one.record.queue_taken != Some(true)
+                && running.as_ref() != Some(&one.record.store)
+        })
+        .map(|one| Queue {
+            n: one.n,
+            store: one.record.store,
+            ended_here: one.record.queue_taken == Some(false),
+        })
+        .collect()
+}
+
+/// The passphrase of its stores.
+pub(in crate::matrix) fn passphrase_of(
+    kv: &dyn Kv,
+    queue: &Queue,
+) -> Option<zeroize::Zeroizing<String>> {
+    let (_, passphrase) = record::previous_keys(queue.n);
+    kv.read(&passphrase).ok()?.map(zeroize::Zeroizing::new)
+}
+
+/// Notes that what waited in it is in a newer store: no start looks into it again.
+pub(in crate::matrix) fn mark_queue_taken(kv: &dyn Kv, queue: &Queue) -> Result<(), Refused> {
+    let mut aside = places(kv).aside.into_iter();
+    let mut one = aside
+        .find(|one| one.n == queue.n && one.record.store == queue.store)
+        .ok_or(Refused)?;
+    one.write(kv, QUEUE, true.into())
 }
 
 /// Notes the stores of `old` for the next start to delete. Those there is no room for leave

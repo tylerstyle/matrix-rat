@@ -447,8 +447,14 @@ more stays in the composer. If the app ends before their turn came, the next sta
 of them.
 Messages still waiting in the
 send queue from an earlier run go out once the app has caught up, without opening their
-room. Others see that you are typing only while you type: not for text that comes back
-into the composer (a discarded message, the editor's, a draft), nor while you scroll or
+room. If the session ends for good while they wait (you signed it out from another device,
+say), they are not sent: after the next login of the same account each text is a draft in its
+room or thread again, the oldest on top and above a draft you have there. Send it, change it
+or delete it. You are told once how many there were and in which rooms, and how many files,
+changes, deletions, reactions and votes also waited, which cannot be drafts. Another account
+that logs in before learns nothing of it. After a login again of the same session (it had only
+expired) they go out as usual. Others see that you are typing only while you type: not for
+text that comes back into the composer (a discarded message, the editor's, a draft), nor while you scroll or
 click with a draft waiting.
 To ignore or report someone, use the message menu (`m` or right-click) or Room info (`F4`, `Alt-I`);
 you can manage ignored users under **Settings → Ignored users** (`F2`). Where your room
@@ -890,9 +896,10 @@ There is no command that lists or removes profiles; a profile is its two folders
   key, in `store.previous.1` (then `.2`, up to 20) of the profile's folder, which holds
   its `store` folder and its `session.json`. To use it again, quit, move the current
   `store` and `session.json` into a folder of their own (rather than deleting them),
-  then move the two from `store.previous.<n>` in their place. A session the server
-  ended keeps its store and key the same way until the next login. **Log out** deletes the set-aside stores of the same
-  account with the rest (its confirmation says how many); those of other accounts, and
+  then move the two from `store.previous.<n>` in their place. Messages that waited to be sent
+  in that store go out then, also those that came back as drafts after the login since. A
+  session the server ended keeps its store and key the same way until the next login.
+  **Log out** deletes the set-aside stores of the same account with the rest (its confirmation says how many); those of other accounts, and
   ones whose account is not known (an older build's `store.previous`), stay. Where the
   new login takes over the keyring entry of the old one (the same device), the old key
   first gets an entry of its own, named for the folder it was set aside in with a random
@@ -908,7 +915,8 @@ There is no command that lists or removes profiles; a profile is its two folders
   `mr.previous.<n>.passphrase` (the key of its stores in IndexedDB), though it has no
   way yet to open one again. Of each account the newest one that still has its stores stays
   until a logout; the others are deleted for good, keys and all, 30 days after they were set
-  aside. A session the server ended stays in `mr.session`, without
+  aside, but not before their account has logged in again and got back what waited in them to be
+  sent. A session the server ended stays in `mr.session`, without
   its tokens, until a login sets it aside or a logout deletes it. The stores a logout
   leaves for the next start to delete are listed in `mr.logged_out` until they are
   gone. The room that is open is kept for this tab alone (`mr.open_room` in

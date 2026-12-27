@@ -11,6 +11,7 @@ use comrak::Options;
 use matrix_sdk::ruma::events::Mentions;
 
 use crate::complete::{EMOTE_CLOSE, EMOTE_OPEN, MentionKind, MentionMark, resolve_marks};
+use crate::model::MsgKind;
 
 /// What to do with a line of input.
 #[derive(Clone)]
@@ -123,6 +124,25 @@ const SHRUG: &str = "¯\\_(ツ)_/¯";
 const SHRUG_MD: &str = r"¯\\\_(ツ)\_/¯";
 const TABLEFLIP: &str = "(╯°□°)╯︵ ┻━┻";
 const LENNY: &str = "( ͡° ͜ʖ ͡°)";
+
+/// A message of ours as it is typed to be sent again: an action as `/me`, a notice as
+/// `/notice`, and text that begins with `/` escaped (`//`), so that it is sent as text
+/// and not run as a command. Nothing for other kinds, or for no text.
+pub fn written_again(kind: MsgKind, body: &str) -> Option<String> {
+    if body.trim().is_empty() {
+        return None;
+    }
+    match kind {
+        MsgKind::Emote => Some(format!("/me {body}")),
+        MsgKind::Notice => Some(format!("/notice {body}")),
+        MsgKind::Text if body.trim_start().starts_with('/') => {
+            Some(format!("/{}", body.trim_start()))
+        }
+        MsgKind::Text => Some(body.to_owned()),
+        // Not written by anyone: nothing to write again.
+        MsgKind::System | MsgKind::Redacted | MsgKind::Undecryptable | MsgKind::ReadMarker => None,
+    }
+}
 
 #[cfg(test)]
 pub fn parse(input: &str) -> Outgoing {

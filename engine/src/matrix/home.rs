@@ -44,6 +44,7 @@ impl MatrixCmd {
             | Self::Manage(_)
             | Self::SearchMessages { .. }
             | Self::CancelSearch
+            | Self::WaitedTold
             | Self::SearchHistory { .. }
             | Self::IgnoreUser { .. }
             | Self::UnignoreUser { .. }
@@ -207,6 +208,7 @@ mod tests {
             query: "word".into(),
         },
         MatrixCmd::CancelSearch => MatrixCmd::CancelSearch,
+        MatrixCmd::WaitedTold => MatrixCmd::WaitedTold,
         MatrixCmd::SearchHistory { .. } => MatrixCmd::SearchHistory { enabled: false },
         MatrixCmd::IgnoreUser { .. } => MatrixCmd::IgnoreUser { user_id: "@bob:localhost".into() },
         MatrixCmd::UnignoreUser { .. } => MatrixCmd::UnignoreUser {
