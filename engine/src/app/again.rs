@@ -3135,6 +3135,34 @@ fn the_login_s_question_goes_with_the_focus_and_waits_to_be_seen() {
     assert!(!logs_out(&screen.sent()));
 }
 
+/// Enter in the field logs in, whatever Esc has asked: how that goes is said then, not what a
+/// logout loses.
+#[test]
+fn a_login_that_is_under_way_ends_the_login_s_question() {
+    let mut screen = login_again(LOGIN_AGAIN[0], 0);
+    screen.key(KeyCode::Esc);
+    assert!(screen.app.question().is_some(), "{}", screen.text());
+    screen.key(KeyCode::Enter);
+    let sent = screen.sent();
+    let logs_in = |sent: &MatrixCmd| matches!(sent, MatrixCmd::ReauthPassword { .. });
+    assert!(sent.iter().any(logs_in), "{sent:?}");
+    for (news, says) in [
+        (None, "Re-authenticating"),
+        (Some("Wrong password"), "Wrong password"),
+    ] {
+        if let Some(error) = news {
+            screen
+                .app
+                .on_matrix(MatrixEvent::LoginFailed(error.to_owned()));
+            screen.draw();
+        }
+        let text = screen.text();
+        assert_eq!(screen.app.question(), None, "{text}");
+        assert!(text.contains(says), "{says}\n{text}");
+        assert!(!text.contains("Log out here?"), "{text}");
+    }
+}
+
 /// The stores of earlier logins are counted while it is asked: what is lost now has to be read
 /// for a moment. Where nothing more is lost than it says, the next press is the answer.
 #[test]
