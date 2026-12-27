@@ -2208,6 +2208,9 @@ pub struct SettingsMenu {
     /// Whether the selected setting was on screen in the last draw (defaults to `true`
     /// so non-drawing tests act on the selected setting immediately).
     pub selected_visible: bool,
+    /// The settings whose label was on the screen in the last draw (indices into
+    /// `Setting::ALL`).
+    pub seen: Vec<usize>,
 }
 
 impl Default for SettingsMenu {
@@ -2225,6 +2228,7 @@ impl Default for SettingsMenu {
             page: 0,
             reveal: false,
             selected_visible: true,
+            seen: Vec::new(),
         }
     }
 }

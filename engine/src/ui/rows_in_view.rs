@@ -13,17 +13,21 @@ use crate::app::App;
 use crate::app::global_search::GlobalSearch;
 use crate::gallery::{GalleryPopup, Item, Kind, Walk};
 use crate::identity::{ChangedPerson, Warning};
-use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+use crate::input::{
+    InputEvent, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use crate::keywords::KeywordsPopup;
 use crate::matrix::{
     DirectoryPage, EmoteCatalog, EmotePack, ManageEvent, MatrixCmd, MatrixEvent, MatrixHandle,
     PublicRoom, RoomCategory, RoomDetails, RoomMember, RoomSummary, SearchHit, Session,
-    SessionList, SessionTrust, StickerItem, UserMatch, UserProfile, UserSharedRoom,
+    SessionList, SessionTrust, StickerItem, SyncStatus, SyncTrouble, UserMatch, UserProfile,
+    UserSharedRoom,
 };
-use crate::modal::{IgnoredUsersPopup, Modal, StickerPicker, ThreadsPopup};
+use crate::modal::{IgnoredUsersPopup, Modal, Setting, SettingsMenu, StickerPicker, ThreadsPopup};
 use crate::model::{PinnedMessage, ThreadInfo};
 use crate::palette::{Category, ForwardTarget, Palette, Pick, PickItem};
 use crate::people::UserInfoPopup;
+use crate::platform::Platform;
 use crate::saved::{SavedDetails, SavedItem, SavedText};
 use crate::theme::{Role, Theme};
 use crate::ui::hit::HitId;
@@ -439,6 +443,10 @@ impl Seat {
     /// The window has this height now.
     pub(crate) fn resize(&mut self, height: u16) {
         let width = self.terminal.backend().buffer().area.width;
+        self.turn_to((width, height));
+    }
+
+    fn turn_to(&mut self, (width, height): (u16, u16)) {
         self.terminal.backend_mut().resize(width, height);
         self.app.on_event(InputEvent::Resize(width, height));
         self.look();
@@ -467,6 +475,23 @@ impl Seat {
         self.look();
     }
 
+    fn click(&mut self, (column, row): (u16, u16)) {
+        self.app.on_event(InputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }));
+        self.look();
+    }
+
+    fn line(&self, row: u16) -> String {
+        let buffer = self.terminal.backend().buffer();
+        (0..buffer.area.width)
+            .map(|x| buffer[(x, row)].symbol())
+            .collect()
+    }
+
     /// Which of the entries is seen highlighted, by its mark or its colour.
     pub(crate) fn highlighted(&self) -> Option<usize> {
         let popup = self.app.hits.last_rect_of(HitId::Overlay)?;
@@ -483,6 +508,32 @@ impl Seat {
             (text.contains('›') || coloured).then_some(entry)
         })
     }
+}
+
+/// The settings, opened at this one in a window of this size.
+fn settings_at(selected: Setting, platform: Platform, size: (u16, u16)) -> Seat {
+    let (handle, commands) = MatrixHandle::for_test();
+    let config = crate::config::Config::default();
+    let mut app = App::new(&config, std::path::PathBuf::new(), Some(handle));
+    app.set_platform(platform);
+    app.on_matrix(MatrixEvent::LoggedIn {
+        user_id: "@me:example.org".into(),
+    });
+    let mut seat = Seat::before(app, commands, size.0);
+    seat.turn_to(size);
+    let menu = SettingsMenu::select_on(selected, true, platform);
+    seat.app.modal = Some(Modal::Settings(menu));
+    seat.look();
+    seat
+}
+
+/// Whether the selected setting is seen, by its mark and its label.
+fn setting_in_sight(seat: &Seat) -> bool {
+    let Some(Modal::Settings(menu)) = &seat.app.modal else {
+        panic!("no settings");
+    };
+    let row = format!("› {}", menu.current().label());
+    seat.terminal.backend().to_string().contains(&row)
 }
 
 /// What went wrong, for all lists at once.
@@ -568,4 +619,167 @@ fn all_that_stands_on_the_highlighted_row_can_be_read() {
         }
     }
     none(&wrong);
+}
+
+/// The settings take one line or more each, by the width of the window: in a narrower one the
+/// selected row is further down.
+#[test]
+fn the_selected_setting_stays_in_sight_in_a_window_of_another_size() {
+    let mut wrong = Vec::new();
+    for platform in [Platform::Terminal, Platform::Browser] {
+        for selected in Setting::ALL {
+            if !selected.available_on(platform) {
+                continue;
+            }
+            for sizes in [
+                [(88, 12), (41, 8), (88, 12)],
+                [(80, 24), (41, 9), (100, 14)],
+                [(80, 60), (36, 12), (80, 9)],
+                [(41, 30), (41, 5), (41, 8)],
+                [(41, 12), (36, 23), (60, 8)],
+            ] {
+                let mut seat = settings_at(selected, platform, sizes[0]);
+                let label = selected.label();
+                assert!(setting_in_sight(&seat), "{label}, {:?}", sizes[0]);
+                for size in &sizes[1..] {
+                    seat.turn_to(*size);
+                    // (Of five rows the settings take none.)
+                    if size.1 > 5 && !setting_in_sight(&seat) {
+                        wrong.push(format!("{label}, {sizes:?}: out of sight at {size:?}"));
+                    }
+                }
+            }
+        }
+    }
+    none(&wrong);
+}
+
+#[test]
+fn a_setting_the_user_has_scrolled_away_from_stays_away() {
+    let mut seat = settings_at(Setting::Theme, Platform::Browser, (41, 23));
+    seat.wheel(ENTRIES);
+    assert!(!setting_in_sight(&seat));
+    for size in [(41, 9), (60, 12), (36, 23), (41, 23)] {
+        seat.turn_to(size);
+        assert!(!setting_in_sight(&seat), "{size:?}");
+    }
+    // The next key goes on from it, in sight again.
+    seat.press(KeyCode::Down);
+    seat.look();
+    assert!(setting_in_sight(&seat));
+}
+
+/// The connection's row says what went wrong, on lines of its own above "Log out".
+#[test]
+fn the_selected_setting_stays_in_sight_when_a_row_above_it_takes_more_lines() {
+    let trouble = || {
+        MatrixEvent::SyncTrouble(SyncTrouble {
+            why: "the server did not answer for a while".into(),
+            at: "12:34".into(),
+            in_a_row: 3,
+            reload: false,
+        })
+    };
+    for size in [(41, 23), (41, 9), (80, 14)] {
+        let mut seat = settings_at(Setting::Logout, Platform::Browser, size);
+        assert!(setting_in_sight(&seat), "{size:?}");
+        seat.app.on_matrix(trouble());
+        seat.look();
+        assert!(setting_in_sight(&seat), "{size:?}");
+        // Scrolled away from, it stays away.
+        for _ in 0..ENTRIES {
+            seat.wheel_up();
+        }
+        assert!(!setting_in_sight(&seat), "{size:?}");
+        seat.app.on_matrix(MatrixEvent::Sync(SyncStatus::Offline));
+        seat.look();
+        assert!(!setting_in_sight(&seat), "{size:?}");
+    }
+}
+
+/// The first or the last line of the settings that is a setting's, and which.
+fn setting_line(seat: &Seat, last: bool) -> Option<((u16, u16), usize)> {
+    let window = seat.app.hits.last_rect_of(HitId::Overlay)?;
+    let column = window.x + 3;
+    let mut rows: Vec<u16> = (window.y..window.bottom()).collect();
+    if last {
+        rows.reverse();
+    }
+    rows.into_iter()
+        .find_map(|row| match seat.app.hits.at(column, row) {
+            Some(HitId::Setting(index, _)) => Some(((column, row), index)),
+            _ => None,
+        })
+}
+
+/// A tap on the lowest setting on the screen, which then says more at the bottom of the window
+/// than the one before: the list goes up, and what the tap has changed is seen.
+#[test]
+fn a_setting_clicked_at_the_lower_edge_stays_in_sight() {
+    let mut wrong = Vec::new();
+    let mut clicked = 0;
+    for size in [(41, 12), (41, 16), (41, 23), (36, 23), (60, 20), (80, 24)] {
+        for selected in Setting::ALL {
+            if !selected.available_on(Platform::Browser) {
+                continue;
+            }
+            for notches in 0..6 {
+                let mut seat = settings_at(selected, Platform::Browser, size);
+                seat.wheel(notches);
+                let Some((at, index)) = setting_line(&seat, true) else {
+                    continue;
+                };
+                let label = Setting::ALL[index].label();
+                if !seat.line(at.1).contains(label) {
+                    continue;
+                }
+                seat.click(at);
+                if !matches!(&seat.app.modal, Some(Modal::Settings(_))) {
+                    continue;
+                }
+                clicked += 1;
+                if !setting_in_sight(&seat) {
+                    wrong.push(format!("{label} at {size:?}"));
+                }
+            }
+        }
+    }
+    none(&wrong);
+    assert!(clicked >= 300, "{clicked}");
+}
+
+/// Clicked on a line of a row whose label is above the upper edge, the list stays where it is:
+/// the next click on the same place means the same row.
+#[test]
+fn a_click_on_a_setting_cut_off_at_the_top_moves_no_row() {
+    let mut clicked = 0;
+    for selected in Setting::ALL {
+        if !selected.available_on(Platform::Browser) {
+            continue;
+        }
+        for notches in 0..12 {
+            let mut seat = settings_at(selected, Platform::Browser, (41, 16));
+            for _ in 0..notches {
+                seat.wheel_up();
+            }
+            let Some((at, index)) = setting_line(&seat, false) else {
+                continue;
+            };
+            let label = Setting::ALL[index].label();
+            if seat.line(at.1).contains(label) || !setting_in_sight(&seat) {
+                continue;
+            }
+            seat.click(at);
+            if !matches!(&seat.app.modal, Some(Modal::Settings(_))) {
+                continue;
+            }
+            clicked += 1;
+            let now = seat.app.hits.at(at.0, at.1);
+            assert!(
+                matches!(now, Some(HitId::Setting(same, _)) if same == index),
+                "{label}: {now:?}"
+            );
+        }
+    }
+    assert!(clicked > 0);
 }

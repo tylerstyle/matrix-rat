@@ -843,12 +843,19 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
         inner.height.saturating_sub(hint_lines) as usize
     };
     let max_scroll = lines.len().saturating_sub(visible);
+    // Seen in the last draw, the selected row stays in sight: in a window of another size, when
+    // the rows above it take more lines, and when it was clicked and says more at the bottom
+    // than the row before. (`drawn` is empty once the user has scrolled.)
+    let follow = menu.seen.contains(&menu.selected)
+        && menu.drawn.is_some_and(|last| {
+            last.inner != inner || !(menu.scroll..menu.scroll + visible).contains(&selected_first)
+        });
     let mut scroll = if fits {
         menu.scroll = 0;
         menu.reveal = false;
         0
     } else {
-        if menu.reveal || menu.editing.is_some() {
+        if menu.reveal || menu.editing.is_some() || follow {
             menu.reveal = false;
             if selected_first < menu.scroll {
                 menu.scroll = selected_first;
@@ -924,14 +931,20 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
     }
     let (words, words_at) = asked.unwrap_or((hint, hint_top..inner.height));
     menu.drawn = Some(drawn);
-    let first_line = |line: &&SettingVisual| {
-        matches!(
-            line,
-            SettingVisual::Inline { .. } | SettingVisual::WrappedLabel { .. }
-        )
+    let label = |line: &SettingVisual| match line {
+        SettingVisual::Inline { index, .. } | SettingVisual::WrappedLabel { index, .. } => {
+            Some(*index)
+        }
+        SettingVisual::Heading(_)
+        | SettingVisual::Blank
+        | SettingVisual::WrappedCycle { .. }
+        | SettingVisual::WrappedNotify { .. }
+        | SettingVisual::WrappedText { .. }
+        | SettingVisual::WrappedConnection { .. } => None,
     };
     let shown = lines.iter().skip(scroll).take(visible);
-    menu.page = shown.filter(first_line).count();
+    menu.seen = shown.filter_map(label).collect();
+    menu.page = menu.seen.len();
     // Where rows are out of sight, the edge they are beyond says so.
     let (above, below) = (scroll > 0, scroll + visible < lines.len());
     let mut y = blank;

@@ -810,6 +810,49 @@ fn log_out_does_not_ask_where_it_cannot_be_read() {
     assert!(ui::question_words(&screen.app).is_some());
 }
 
+/// Asked in a wide window, which then gets narrow and low (a phone is turned, its keyboard
+/// comes up): the settings above take more lines now, and "Log out" is in sight with its
+/// question all the same. Where the question has no room, it is over.
+#[test]
+fn log_out_stays_in_sight_with_its_question_when_the_window_gets_low() {
+    let mut asked = 0;
+    for before in [(88, 12), (100, 14), (80, 24), (60, 20), (41, 40)] {
+        for after in [
+            (41, 8),
+            (41, 9),
+            (41, 12),
+            (36, 8),
+            (36, 23),
+            (22, 8),
+            (80, 9),
+        ] {
+            let mut screen = Screen::new(before);
+            let menu = SettingsMenu::select_on(Setting::Logout, false, Platform::Browser);
+            screen.app.modal = Some(Modal::Settings(menu));
+            screen.draw();
+            screen.key(KeyCode::Enter);
+            let question = screen.asks("logs out");
+            assert!(screen.find(&question).is_some(), "{}", screen.text());
+            screen.resize(after);
+            let what = format!("{before:?}, then {after:?}\n{}", screen.text());
+            let row = screen.find("› Log out");
+            assert!(row.is_some(), "{what}");
+            let Some(words) = ui::question_words(&screen.app) else {
+                continue;
+            };
+            asked += 1;
+            let question = words.split(" · ").next().unwrap();
+            assert!(screen.find(question).is_some(), "{what}");
+            screen.sent();
+            screen.app.clicks_apart();
+            screen.tap(row.unwrap());
+            let sent = screen.sent();
+            assert!(matches!(sent.as_slice(), [MatrixCmd::Logout]), "{what}");
+        }
+    }
+    assert!(asked >= 25, "{asked}");
+}
+
 /// The way out of the "New chat" window with a message written: the words for Esc, on the
 /// window's last line, ask there, whole, and the second tap drops the message.
 #[test]
