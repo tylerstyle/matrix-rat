@@ -250,6 +250,23 @@ pub enum Doing {
     Ignore(bool),
 }
 
+impl Doing {
+    /// The step it is the end of.
+    pub fn step(self) -> PersonStep {
+        match self {
+            Self::Remove => PersonStep::Remove,
+            Self::Ban => PersonStep::Ban,
+            Self::BanKnock => PersonStep::BanKnock,
+            Self::Unban => PersonStep::Unban,
+            Self::Role(_) => PersonStep::Role,
+            Self::Accept => PersonStep::Accept,
+            Self::Decline => PersonStep::Decline,
+            Self::Ignore(true) => PersonStep::Ignore,
+            Self::Ignore(false) => PersonStep::Unignore,
+        }
+    }
+}
+
 /// What the first press of a step leads to.
 #[derive(Clone)]
 pub enum First {

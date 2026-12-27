@@ -116,6 +116,7 @@ impl App {
         let Some(Modal::ReasonConfirm(popup)) = &mut self.modal else {
             return;
         };
+        popup.error = None;
         if mods == KeyModifiers::NONE && code == KeyCode::Tab {
             popup.step(1);
             return;
@@ -146,57 +147,88 @@ impl App {
 
     pub(super) fn on_reason_confirm_paste(&mut self, first_line: &str) {
         if let Some(Modal::ReasonConfirm(popup)) = &mut self.modal {
+            popup.error = None;
             popup.focus_reason();
             popup.reason.paste(first_line);
         }
     }
 
+    /// Does what the reason window asks. Where it cannot be done now, the window stays with
+    /// what was typed and says why.
     pub(super) fn submit_reason_confirm(&mut self) {
-        let Some(Modal::ReasonConfirm(popup)) = self.modal.take() else {
+        let Some(Modal::ReasonConfirm(popup)) = &self.modal else {
             return;
         };
-        match popup.kind {
+        let (doing, room_id, user_id, name) = match popup.kind.clone() {
             ReasonConfirmKind::Redact { room_id, item, .. } => {
-                if !self.is_demo() {
-                    if !self.worker_live() {
-                        self.show_toast("Not connected; cannot delete message right now");
-                        return;
-                    }
-                    self.send_matrix(MatrixCmd::Redact {
-                        room_id,
-                        item,
-                        reason: person::reason(popup.reason.as_str()),
-                    });
-                } else if self.room_id().as_deref() == Some(room_id.as_str())
-                    && let Some(idx) = self.messages().iter().position(|m| {
-                        m.item.as_ref() == Some(&item)
-                            || matches!(&item, ItemRef::Event(id) if id == &m.id)
-                    })
-                {
-                    self.remove_demo_message(idx);
-                    self.show_toast("Message deleted");
-                }
+                let reason = person::reason(popup.reason.as_str());
+                return self.delete_for_a_reason(room_id, item, reason);
             }
             ReasonConfirmKind::Ban {
-                room_id, user_id, ..
-            } => self.moderates(Doing::Ban, room_id, user_id, popup.reason.as_str()),
+                room_id,
+                user_id,
+                user_name,
+            } => (Doing::Ban, room_id, user_id, user_name),
             ReasonConfirmKind::Kick {
-                room_id, user_id, ..
-            } => self.moderates(Doing::Remove, room_id, user_id, popup.reason.as_str()),
+                room_id,
+                user_id,
+                user_name,
+            } => (Doing::Remove, room_id, user_id, user_name),
             ReasonConfirmKind::Unban {
-                room_id, user_id, ..
-            } => self.moderates(Doing::Unban, room_id, user_id, popup.reason.as_str()),
+                room_id,
+                user_id,
+                user_name,
+            } => (Doing::Unban, room_id, user_id, user_name),
+        };
+        let own = self.user_id.as_deref();
+        // (A room that is not listed here any more: the server says what it thinks of it.)
+        let room = self.rooms.iter().find(|room| room.id == room_id);
+        let refused = room.and_then(|room| {
+            let who = Person::in_room(room, own, &user_id, name);
+            person::refusal(doing.step(), &who, LEAVE)
+        });
+        if let Some(why) = refused {
+            return self.reason_refused(why);
+        }
+        if !self.worker_live() {
+            return self.reason_refused(self.offline_or_demo_reason().to_owned());
+        }
+        let typed = popup.reason.as_str().to_owned();
+        self.modal = None;
+        let request = self.next_request();
+        let (command, _) = person::send(doing, request, room_id, user_id, &typed);
+        self.send_matrix(command);
+    }
+
+    fn reason_refused(&mut self, why: String) {
+        if let Some(Modal::ReasonConfirm(popup)) = &mut self.modal {
+            popup.error = Some(why);
         }
     }
 
-    /// Sends what the reason window has asked about somebody. The answer comes as a notice.
-    fn moderates(&mut self, doing: Doing, room_id: String, user_id: String, reason: &str) {
-        if !self.worker_live() {
-            return self.show_toast(self.offline_or_demo_reason());
+    fn delete_for_a_reason(&mut self, room_id: String, item: ItemRef, reason: Option<String>) {
+        if self.is_demo() {
+            self.modal = None;
+            if self.room_id().as_deref() == Some(room_id.as_str())
+                && let Some(idx) = self.messages().iter().position(|m| {
+                    m.item.as_ref() == Some(&item)
+                        || matches!(&item, ItemRef::Event(id) if id == &m.id)
+                })
+            {
+                self.remove_demo_message(idx);
+                self.show_toast("Message deleted");
+            }
+            return;
         }
-        let request = self.next_request();
-        let (command, _) = person::send(doing, request, room_id, user_id, reason);
-        self.send_matrix(command);
+        if !self.worker_live() {
+            return self.reason_refused(self.offline_or_demo_reason().to_owned());
+        }
+        self.modal = None;
+        self.send_matrix(MatrixCmd::Redact {
+            room_id,
+            item,
+            reason,
+        });
     }
 
     pub(super) fn toggle_pin_message(&mut self, index: Option<usize>) {
@@ -1031,6 +1063,113 @@ mod tests {
             panic!("no report form");
         };
         assert_eq!(form.sender_name, "bob (@bob:elsewhere.org)");
+    }
+
+    /// What the reason window asks about somebody, or about a message, is not lost where it
+    /// cannot be done: it stays open with what was typed, says why, and does it later.
+    #[test]
+    fn the_reason_window_stays_where_it_cannot_be_done() {
+        let all = power(true, true, true, false, false);
+        let nothing = power(false, false, false, false, false);
+        let not_yet = RoomPower {
+            levels_known: false,
+            ..nothing.clone()
+        };
+        let room_a = |power| MatrixEvent::RoomPower {
+            room_id: ROOM_A.into(),
+            power,
+        };
+        type Popup = fn(String, String, String) -> ReasonConfirmPopup;
+        let steps: [(&str, Popup, &str); 3] = [
+            ("remove", ReasonConfirmPopup::kick, "Kick"),
+            ("ban", ReasonConfirmPopup::ban, "Ban"),
+            ("unban", ReasonConfirmPopup::unban, "Unban"),
+        ];
+        for size in [(100, 30), (80, 24), (41, 23), (36, 23), (41, 12)] {
+            for (what, popup, sends) in steps {
+                let mut cases = vec![
+                    (
+                        MatrixEvent::SessionRestarting,
+                        "Not connected; try again once reconnected.",
+                    ),
+                    (room_a(not_yet.clone()), crate::manage::PERMISSIONS_NOT_YET),
+                ];
+                let may_not = format!("You are not allowed to {what} bob here.");
+                cases.push((room_a(nothing.clone()), &may_not));
+                for (event, why) in cases {
+                    let (mut app, _, mut commands) = connected();
+                    let mut terminal = Terminal::new(TestBackend::new(size.0, size.1)).unwrap();
+                    app.on_matrix(room_a(all.clone()));
+                    let popup = popup(ROOM_A.into(), BOB.into(), "bob".into());
+                    app.open_modal(Modal::ReasonConfirm(popup));
+                    type_text(&mut app, "spam");
+                    app.on_matrix(event);
+                    drain_cmds(&mut commands);
+                    app.on_event(key(KeyCode::Enter));
+                    let what = format!("{size:?} {what}: {why}");
+                    assert!(drain_cmds(&mut commands).is_empty(), "{what}");
+                    let text = screen(&mut app, &mut terminal);
+                    let Some(Modal::ReasonConfirm(popup)) = &app.modal else {
+                        panic!("{what}\n{text}");
+                    };
+                    assert_eq!(popup.reason.as_str(), "spam", "{what}");
+                    // All of it can be read, and what was typed, too.
+                    let words: Vec<&str> = text.split([' ', '\n', '│', '"']).collect();
+                    let missing = why.split(' ').find(|word| !words.contains(word));
+                    assert_eq!(missing, None, "{what}\n{text}");
+                    find(&text, "spam");
+                    assert!(text.contains("[Cancel]"), "{what}\n{text}");
+
+                    app.on_matrix(MatrixEvent::LoggedIn {
+                        user_id: ALICE.into(),
+                    });
+                    app.on_matrix(room_a(all.clone()));
+                    drain_cmds(&mut commands);
+                    app.on_event(key(KeyCode::Enter));
+                    assert!(app.modal.is_none(), "{what}");
+                    let sent = drain_cmds(&mut commands);
+                    let [MatrixCmd::Manage(command)] = sent.as_slice() else {
+                        panic!("{what}: {sent:?}");
+                    };
+                    assert_eq!(
+                        format!("{command:?}"),
+                        format!("{sends}(reason: true)"),
+                        "{what}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// So with a message to be deleted. What it says is gone with the next key.
+    #[test]
+    fn a_reason_for_a_deletion_waits_for_the_connection() {
+        let (mut app, mut terminal, mut commands) = connected();
+        app.open_redact_confirm(1);
+        type_text(&mut app, "wrong roo");
+        app.on_matrix(MatrixEvent::SessionRestarting);
+        drain_cmds(&mut commands);
+        app.on_event(key(KeyCode::Enter));
+        find(
+            &screen(&mut app, &mut terminal),
+            "Not connected; try again once reconnected.",
+        );
+        type_text(&mut app, "m");
+        assert!(!screen(&mut app, &mut terminal).contains("Not connected; try"));
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: ALICE.into(),
+        });
+        drain_cmds(&mut commands);
+        app.on_event(key(KeyCode::Enter));
+        let sent = drain_cmds(&mut commands);
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [MatrixCmd::Redact { reason: Some(reason), .. }] if reason == "wrong room"
+            ),
+            "{sent:?}"
+        );
+        assert!(app.modal.is_none());
     }
 
     /// In the words of the commands, whoever the message is from.

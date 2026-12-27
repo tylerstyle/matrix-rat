@@ -3222,6 +3222,24 @@ fn reason_confirm(frame: &mut Frame, app: &mut App, area: Rect, form: &mut Reaso
     } else {
         1
     };
+    if let Some(error) = &form.error {
+        // Between the field and the buttons; in a low window it takes the place of what stands
+        // above the field.
+        let lines = crate::text::wrap_at_spaces(&sanitize_line(error), inner.width as usize);
+        let below = inner.height.saturating_sub(reason_y + 2) as usize;
+        let (top, room) = match lines.len() <= below {
+            true => (reason_y + 1, below),
+            false => (0, reason_y as usize),
+        };
+        for y in top..top + room as u16 {
+            let text = lines.get((y - top) as usize).cloned().unwrap_or_default();
+            let line = format!("{text:<width$}", width = inner.width as usize);
+            frame.render_widget(
+                Line::from(Span::styled(line, theme.style(Role::Error))),
+                row(inner, y),
+            );
+        }
+    }
     let reason_rect = row(inner, reason_y);
     app.hits
         .add(reason_rect, HitId::Field(ReasonConfirmPopup::REASON));
