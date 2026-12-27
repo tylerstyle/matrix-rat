@@ -4,8 +4,9 @@
 
 use super::App;
 use super::held::Window;
+use super::question::About;
 use crate::input::{MouseButton, MouseEvent, MouseEventKind};
-use crate::manage::{Confirm, RoleChooser, SettingSubview};
+use crate::manage::{RoleChooser, SettingSubview};
 use crate::modal::{LoginForm, Modal};
 use crate::time::Instant;
 use crate::ui::hit::HitId;
@@ -19,21 +20,10 @@ const BESIDE: (u16, u16) = (4, 1);
 /// same window is another question.
 #[derive(PartialEq, Eq)]
 pub(super) enum Question {
-    /// An entry of a menu.
-    Entry(usize),
-    Logout,
-    /// The same on the login form. (What it says there moves the button away.)
-    LogoutAtLogin,
-    /// A keyword or an address to take away.
-    Named(String),
+    /// A row, a button or an entry of a menu.
+    Row(About),
     /// A saved message, by its room and its event.
     Saved(String, String),
-    /// A room's button, or one about a person.
-    Button(Confirm),
-    /// The role that the last admin would get.
-    LastAdmin(usize),
-    /// The message written in the "New chat" window, to drop.
-    Message,
 }
 
 /// The last click: where it was, on what, and when; and what was open before it.
@@ -75,18 +65,19 @@ impl App {
     pub(super) fn asks_again(&self) -> Option<Question> {
         let last_admin = |chooser: &Option<RoleChooser>| {
             let chooser = chooser.as_ref().filter(|it| it.confirm_last_admin)?;
-            Some(Question::LastAdmin(chooser.selected))
+            let (level, _) = chooser.chosen()?;
+            let user_id = chooser.user_id.clone();
+            Some(About::LastAdmin { user_id, level })
         };
-        match self.modal.as_ref()? {
-            Modal::Menu(menu) => menu.armed.map(Question::Entry),
-            Modal::Settings(menu) => menu.confirm_logout.then_some(Question::Logout),
-            Modal::Keywords(popup) => popup.confirm.clone().map(Question::Named),
+        let about = match self.modal.as_ref()? {
+            Modal::Menu(_) | Modal::Settings(_) => self.question().cloned(),
+            Modal::Keywords(popup) => popup.confirm.clone().map(About::Keyword),
             Modal::Saved(_) => {
                 let ((room, event), _) = self.bookmarks.confirm.clone()?;
-                Some(Question::Saved(room, event))
+                return Some(Question::Saved(room, event));
             }
             Modal::UserInfo(popup) => {
-                let button = popup.confirm.clone().map(Question::Button);
+                let button = popup.confirm.clone().map(About::Row);
                 button.or_else(|| last_admin(&popup.role_chooser))
             }
             Modal::RoomInfo(popup) => {
@@ -95,16 +86,17 @@ impl App {
                     ..
                 }) = &popup.setting_view
                 {
-                    return Some(Question::Named(address.clone()));
+                    return Some(Question::Row(About::Address(address.clone())));
                 }
-                let button = popup.confirm.clone().map(Question::Button);
+                let button = popup.confirm.clone().map(About::Row);
                 button.or_else(|| last_admin(&popup.role_chooser))
             }
-            Modal::New(form) => form.drop_asked.then_some(Question::Message),
-            // (Where Esc showed the offer, the focus is elsewhere, and Esc takes it back.)
+            Modal::New(form) => form.drop_asked.then_some(About::Message),
+            // (Where Esc showed the offer, the focus is elsewhere, and Esc takes it back. What
+            // it says moves the button away.)
             Modal::Login(form) => {
                 let asked = form.logout_offered && form.focus == LoginForm::LOGOUT_BUTTON;
-                asked.then_some(Question::LogoutAtLogin)
+                asked.then_some(About::LogoutAtLogin)
             }
             // What these ask has a window or a page of its own (see [`super::held`]).
             Modal::Recovery(_)
@@ -133,7 +125,8 @@ impl App {
             | Modal::Collect(_)
             | Modal::Gallery(_)
             | Modal::Toast(_) => None,
-        }
+        };
+        about.map(Question::Row)
     }
 
     /// A notice asks to do the same once more, which a click may have done.
@@ -239,7 +232,7 @@ mod tests {
         });
         let asked = |app: &App| {
             let click = app.clicks.last.as_ref()?;
-            Some(click.question == Some(Question::Named("lunch".into())))
+            Some(click.question == Some(Question::Row(About::Keyword("lunch".into()))))
         };
         assert_eq!(asked(&app), Some(true));
         app.on_matrix(MatrixEvent::NeedLogin { reason: None });

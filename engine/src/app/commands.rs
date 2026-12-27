@@ -946,6 +946,7 @@ mod tests {
 
         use crate::action::{Action, Pane};
         use crate::app::App;
+        use crate::app::question::About;
         use crate::complete::Member;
         use crate::config::Config;
         use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
@@ -1168,7 +1169,7 @@ mod tests {
             };
             assert_eq!(info.room_id, ROOM);
             assert_eq!(info.current(), Some(InfoRow::Leave));
-            assert_eq!(info.confirm, Some(Confirm::Leave));
+            assert_eq!(app.window_asks(), Some(About::Row(Confirm::Leave)));
             sent(&mut commands);
             // (What the Enter still down answers: `crate::app::again`.)
             clock.pass(crate::verify::GUARD);
@@ -1274,7 +1275,8 @@ mod tests {
                 popup.current(&ctx),
                 Some(UserInfoRow::Action(UserAction::IgnoreToggle))
             );
-            assert_eq!(popup.confirm, Some(Confirm::Ignore(BOB.into())));
+            let asked = About::Row(Confirm::Ignore(BOB.into()));
+            assert_eq!(app.window_asks(), Some(asked));
             app.on_event(key(KeyCode::Enter));
             assert!(sent(&mut commands).iter().any(
                 |command| matches!(command, MatrixCmd::IgnoreUser { user_id } if user_id == BOB)
@@ -1285,8 +1287,9 @@ mod tests {
             run(&mut app, "/whois carol");
             assert!(matches!(
                 &app.modal,
-                Some(Modal::UserInfo(popup)) if popup.user_id == "@carol:example.org" && popup.confirm.is_none()
+                Some(Modal::UserInfo(popup)) if popup.user_id == "@carol:example.org"
             ));
+            assert_eq!(app.window_asks(), None);
         }
 
         #[test]

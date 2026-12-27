@@ -203,7 +203,11 @@ impl App {
             }
             Some(Modal::Sessions(popup)) => popup.moved(self.devices.sessions()),
             Some(Modal::Emoji(picker)) => picker.step_rows(to.rows(picker.rows)),
-            Some(Modal::Settings(menu)) => menu.go(to),
+            Some(Modal::Settings(menu)) => {
+                menu.go(to);
+                // (Also where there is nothing further that way.)
+                self.asking.withdraw();
+            }
             Some(Modal::Keybinds(editor)) => editor.go(to),
             Some(Modal::Menu(menu)) => menu.go(to),
             Some(Modal::PollVote(popup)) => popup.step(to.rows(popup.answers.len())),
@@ -268,6 +272,7 @@ impl App {
             Some(Modal::Settings(menu)) => {
                 if menu.editing.is_none() {
                     menu.scroll_by(lines);
+                    self.asking.withdraw();
                 }
             }
             Some(Modal::PollForm(form)) => {

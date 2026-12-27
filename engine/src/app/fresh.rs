@@ -31,6 +31,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use super::doctor::Found;
 use super::inventory::{Fixture, extra_sweep_fixtures, fixtures};
 use super::late_news;
+use super::question::About;
 use super::samples::{self, Asked};
 use super::thread::Threads;
 use super::{App, ComposerView, Pane, SidebarState, TimelineState};
@@ -51,6 +52,7 @@ use crate::matrix::{
     BigUploadState, BigUploadUpdate, Interrupted, MatrixCmd, MatrixEvent, MatrixHandle,
     RecoveryStatus, RoomCategory, SyncStatus,
 };
+use crate::menu::Run;
 use crate::modal::{LoginForm, Modal, Setting, SettingKind};
 use crate::model::Room;
 use crate::platform::Platform;
@@ -278,6 +280,7 @@ fields!(App {
     moved_by,
     asked,
     clicks,
+    asking,
     pending_pastes,
     next_paste_id,
     rooms,
@@ -698,6 +701,14 @@ const BEGUN: &[Begun] = &[
             row,
             modifiers,
         }));
+    }),
+    ("a menu that asks before it deletes", BOTH, |stage| {
+        let own = samples::messages().iter().rposition(|it| it.own);
+        stage.app.set_focus(Pane::Timeline);
+        stage.app.timeline.selected = own;
+        stage.app.perform(Action::ContextMenu);
+        let delete = About::Entry(Run::Do(Action::Delete));
+        stage.app.set_window_asks(Some(delete));
     }),
     ("a message that is being written", BOTH, |stage| {
         for letter in "Hello @bo".chars() {
@@ -1138,7 +1149,15 @@ impl Stage {
         if end == End::Logout {
             self.app.modal = None;
             self.app.perform(Action::OpenSettings);
+            let Some(Modal::Settings(menu)) = &mut self.app.modal else {
+                return false;
+            };
+            let logout = Setting::ALL.iter().position(|it| *it == Setting::Logout);
+            menu.selected = logout.unwrap();
+            menu.reveal = true;
             self.app.change_setting(Setting::Logout, 0);
+            // They read what it asks.
+            self.draw();
             self.app.change_setting(Setting::Logout, 0);
             if !self.app.explicit_logout {
                 return false;
@@ -1802,6 +1821,8 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
     (
         "while an input is handled or a frame drawn, or for the shell to take",
         &[
+            "asking.by_held_key",
+            "asking.in_frame",
             "dragging_splitter",
             "editor_request",
             "images.garbage",

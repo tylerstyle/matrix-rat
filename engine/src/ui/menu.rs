@@ -160,10 +160,16 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut Menu) {
                 .buffer_mut()
                 .set_style(row, theme.style(Role::MessageSelected));
         }
+        // (Where there is no room for the question it is not asked: it could not be answered.)
+        let question = item
+            .confirm
+            .filter(|words| selected && app.question().is_some() && width(words) <= room);
+        if question.is_some() {
+            app.question_is_shown();
+        }
+        let shown = question.unwrap_or(&item.label);
         // The key gives way to the label where both do not fit.
-        let armed = menu.armed == Some(index);
-        let shown = menu.label(index);
-        let hint = if armed {
+        let hint = if question.is_some() {
             ""
         } else if width(shown) + 2 + width(&item.hint) <= room {
             item.hint.as_str()
@@ -173,7 +179,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut Menu) {
         let label = truncate(shown, room.saturating_sub(width(hint)));
         let gap = room.saturating_sub(width(&label) + width(hint));
         let label_role = match (item.run.is_some(), selected) {
-            _ if armed => Role::Error,
+            _ if question.is_some() => Role::Error,
             (true, true) => Role::TitleFocused,
             _ => Role::Text,
         };
