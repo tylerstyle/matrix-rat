@@ -954,6 +954,17 @@ impl App {
 }
 
 #[cfg(test)]
+crate::app::fresh::fields!(CollectState {
+    requests,
+    summary_setting,
+    command,
+    start,
+    running,
+    archive,
+    gallery,
+});
+
+#[cfg(test)]
 mod tests {
     use tokio::sync::mpsc::UnboundedReceiver;
 

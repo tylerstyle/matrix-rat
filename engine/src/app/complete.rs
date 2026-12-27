@@ -576,6 +576,19 @@ thread_local! {
 }
 
 #[cfg(test)]
+crate::app::fresh::fields!(CompleteState {
+    active,
+    marks,
+    edit_had_mentions,
+    draft_marks,
+    thread_marks,
+    edit_stash_marks,
+    room_members,
+    opened_for_room,
+    dismissed_start,
+});
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::action::Action;

@@ -357,6 +357,13 @@ impl Composer {
 }
 
 #[cfg(test)]
+crate::app::fresh::fields!(Composer {
+    text,
+    cursor,
+    selection,
+});
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

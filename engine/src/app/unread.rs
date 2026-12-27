@@ -712,6 +712,16 @@ impl App {
 }
 
 #[cfg(test)]
+crate::app::fresh::fields!(Unread {
+    line,
+    read,
+    wishes,
+    pending_mark,
+    catching_up,
+    caught_up_at,
+});
+
+#[cfg(test)]
 mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;

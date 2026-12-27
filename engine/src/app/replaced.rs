@@ -344,6 +344,16 @@ impl App {
 }
 
 #[cfg(test)]
+crate::app::fresh::fields!(Replaced {
+    last,
+    hidden,
+    kept,
+    shown,
+    following,
+    upgrading,
+});
+
+#[cfg(test)]
 mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;

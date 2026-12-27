@@ -2809,6 +2809,33 @@ fn corner_pills(
 }
 
 #[cfg(test)]
+crate::app::fresh::fields!(RowCache {
+    key,
+    rows,
+    wants,
+    emote_wants,
+    memo,
+    anchor,
+});
+
+#[cfg(test)]
+crate::app::fresh::fields!(RowKey {
+    room,
+    messages,
+    width,
+    theme,
+    revealed,
+    images,
+    previews,
+    emotes,
+    emote_pictures,
+    notes,
+    way_back,
+    dates,
+    big,
+});
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::images::Graphics;

@@ -759,6 +759,13 @@ impl App {
 }
 
 #[cfg(test)]
+crate::app::fresh::fields!(VideoState {
+    browser,
+    next_id,
+    current,
+});
+
+#[cfg(test)]
 mod tests {
     use matrix_sdk::ruma::events::room::MediaSource;
     use tokio::sync::mpsc::UnboundedReceiver;

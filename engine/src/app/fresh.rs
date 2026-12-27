@@ -1,20 +1,27 @@
 //! After a session has ended the app is as good as a new one.
 //!
 //! An app is filled with what a session can leave: every window (`app::inventory`), every
-//! action of the key bindings, every event a worker sends (`app::samples`), and the runs of
-//! `app::random`. Then the session ends, by the user's logout or by the server, and the app
-//! is compared, field by field, with one that has just been started; and once more after
-//! somebody else has logged in to both.
+//! action of the key bindings, every event a worker sends (`app::samples`), what a user can
+//! have under way ([`BEGUN`]), and the runs of `app::random`. Then the session ends, by the
+//! user's logout or by the server, and the app is compared, field by field, with one that has
+//! just been started; and once more after somebody else has logged in to both.
 //!
 //! What sees the fields is [`fields!`], a pattern without `..`: a new field of `App`, or of a
 //! state listed with it, does not compile here until it is named. A field is compared by its
 //! own fields where its type has such a line, else by `==`, else by its `Debug` text or the
-//! number of what it holds, which may hide something: where that can matter, the field is
-//! reported ([`Look::by_debug`]). A
-//! difference is told by its path and its type, never by what is in it.
+//! number of what it holds. A difference is told by its path and its type, never by what is
+//! in it.
+//!
+//! What may differ is in [`STAYS`], with the reason. What this cannot see is listed, too: the
+//! fields that nothing here fills ([`NEVER_FILLED`]), and those whose text may leave
+//! something out ([`BY_DEBUG`]). All three lists are held to what is found.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Debug;
+use std::fmt::{Debug, Write as _};
+use std::io::Cursor;
+use std::rc::Rc;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use ratatui::Terminal;
@@ -28,18 +35,28 @@ use super::samples::{self, Asked};
 use super::thread::Threads;
 use super::{App, ComposerView, SidebarState, TimelineState};
 use crate::action::Action;
+use crate::audio::record::{RecordEvent, RecordUpdate, Recording};
+use crate::clipboard::{self, Done, Ran, Tool};
 use crate::complete::COMMANDS;
 use crate::devices::DevicesState;
-use crate::files::{Picked, Source};
+use crate::files::{Picked, PickedFile, Source};
+use crate::gallery;
+use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
 use crate::keymap::ACTIONS;
 use crate::keywords::KeywordsState;
-use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle, RoomCategory, SyncStatus};
-use crate::modal::Setting;
+use crate::matrix::{
+    BigUploadState, BigUploadUpdate, Interrupted, MatrixCmd, MatrixEvent, MatrixHandle,
+    RoomCategory, SyncStatus,
+};
+use crate::modal::{LoginForm, Modal, Setting};
+use crate::model::Room;
 use crate::platform::Platform;
-use crate::saved::SavedState;
+use crate::saved::{LoadProblem, SavedState};
 use crate::storage::MemStorage;
 use crate::time::given::GivenClock;
+use crate::transcode::{self, Converted, TempVideo, Update};
 use crate::ui;
+use crate::upload::tests::Scratch;
 use crate::verify::VerifyState;
 
 /// What was found by comparing two apps.
@@ -101,6 +118,48 @@ impl<K, V, S> Holds for std::collections::HashMap<K, V, S> {
 /// A state whose fields are looked at one by one ([`fields!`]).
 pub(crate) trait Fields {
     fn look(&self, new: &Self, look: &mut Look);
+}
+
+/// How many there are, and then each.
+impl<T: Fields> Fields for Vec<T> {
+    fn look(&self, new: &Self, look: &mut Look) {
+        look.differs::<Self>(self.len() != new.len());
+        for (old, new) in self.iter().zip(new) {
+            look.field("each", |look| old.look(new, look));
+        }
+    }
+}
+
+impl<T: Fields> Fields for Option<T> {
+    fn look(&self, new: &Self, look: &mut Look) {
+        look.differs::<Self>(self.is_some() != new.is_some());
+        if let (Some(old), Some(new)) = (self, new) {
+            old.look(new, look);
+        }
+    }
+}
+
+/// Mostly the number of something that is under way: whether there is one is told apart from
+/// which it is.
+impl Fields for Option<u64> {
+    fn look(&self, new: &Self, look: &mut Look) {
+        look.differs::<Self>(self.is_some() != new.is_some());
+        if let (Some(old), Some(new)) = (self, new) {
+            look.field("number", |look| look.differs::<u64>(old != new));
+        }
+    }
+}
+
+/// The login form is what a session leaves on the screen: its fields one by one.
+impl Fields for Modal {
+    fn look(&self, new: &Self, look: &mut Look) {
+        match (self, new) {
+            (Self::Login(old), Self::Login(new)) => {
+                look.field("login", |look| old.look(new, look));
+            }
+            _ => (&&Pair(self, new)).compare(look),
+        }
+    }
 }
 
 /// A field of the app and of the new one. The traits below are tried in their order, by the
@@ -507,6 +566,51 @@ fields!(Threads {
     list_gen,
 });
 
+fields!(LoginForm {
+    homeserver,
+    username,
+    password,
+    focus,
+    busy,
+    error,
+    error_from_attempt,
+    note,
+    browser_url,
+    code,
+    no_code,
+    logout_offered,
+    no_browser,
+    reauth,
+    blocked,
+});
+
+fields!(Room {
+    id,
+    name,
+    kind,
+    unread,
+    bold,
+    marked_unread,
+    mention,
+    mentions,
+    online,
+    typing,
+    messages,
+    draft,
+    avatar,
+    preview,
+    server_count,
+    alias,
+    direct,
+    muted,
+    encrypted,
+    power,
+    pinned_ids,
+    bridges,
+    call_participants,
+    lineage,
+});
+
 fields!(ComposerView {
     area,
     width,
@@ -548,39 +652,202 @@ enum Filling {
     Random(u64),
 }
 
-/// What a user begins that no single action does, by its name.
-type Begun = (&'static str, fn(&mut App));
+const TERMINAL: &[Platform] = &[Platform::Terminal];
+const BROWSER: &[Platform] = &[Platform::Browser];
+const BOTH: &[Platform] = &[Platform::Terminal, Platform::Browser];
+
+/// What a user begins that no single action does: its name, where it can be done, and how.
+type Begun = (&'static str, &'static [Platform], fn(&mut Stage));
 
 const BEGUN: &[Begun] = &[
-    ("what the app keeps of a chat", late_news::keep_of_a_chat),
-    ("a chat to open again", |app| {
-        app.set_reopen_room("!gone:example.org".to_owned());
+    ("what the app keeps of a chat", BOTH, |stage| {
+        late_news::keep_of_a_chat(&mut stage.app);
     }),
-    ("a recording, and to leave", |app| {
-        app.perform(Action::RecordVoice);
-        app.quit_asked();
+    ("a chat to open again", BOTH, |stage| {
+        stage.app.set_reopen_room("!gone:example.org".to_owned());
     }),
-    ("files that wait", |app| app.on_files(picked())),
-    ("files that are sent", |app| {
-        app.on_files(picked());
-        app.perform(Action::Send);
+    ("a recording, and to leave", BROWSER, |stage| {
+        stage.app.perform(Action::RecordVoice);
+        stage.app.quit_asked();
+    }),
+    ("a voice message that waits", BROWSER, |stage| {
+        stage.app.perform(Action::RecordVoice);
+        for event in [
+            RecordEvent::Started,
+            RecordEvent::Done(Recording::from_bytes(
+                b"OggS and so on".to_vec(),
+                STEP,
+                vec![100, 1024],
+                false,
+                false,
+            )),
+        ] {
+            let id = stage.app.audio.next_id;
+            stage.app.on_recording(RecordUpdate { id, event });
+        }
+    }),
+    ("files that wait", BOTH, |stage| {
+        stage
+            .app
+            .on_files(vec![small("notes.txt"), small("cat.png")]);
+    }),
+    ("files that wait where nobody sees them", BOTH, |stage| {
+        stage.app.on_files(vec![small("notes.txt")]);
+        stage.draw_at(80, 4);
+    }),
+    ("files that wait, and to leave", BROWSER, |stage| {
+        stage.app.set_reading_files(2);
+        stage.app.files_hold_reload();
+    }),
+    ("files that wait, and to leave anyway", BROWSER, |stage| {
+        stage.app.set_reading_files(2);
+        stage.app.files_hold_reload();
+        stage.app.files_hold_reload();
+    }),
+    ("files that are sent", BOTH, |stage| {
+        stage.app.on_files(vec![small("notes.txt")]);
+        stage.app.perform(Action::Send);
+    }),
+    ("files that come back", BOTH, |stage| {
+        stage
+            .app
+            .on_files(vec![small("notes.txt"), small("cat.png")]);
+        stage.app.perform(Action::Send);
+        let send = stage.app.attach.last_send();
+        let refused = Err("The server said no".to_owned());
+        for (at, result) in [Ok(()), refused].into_iter().enumerate() {
+            stage.hear(MatrixEvent::FileOfSend { send, at, result });
+        }
+    }),
+    ("the clipboard is read", TERMINAL, |stage| {
+        stage.app.request_paste_with(vec![Tool::WlPaste]);
+    }),
+    ("a pasted picture", TERMINAL, |stage| {
+        let dir = folder();
+        stage.app.request_paste_with(vec![Tool::WlPaste]);
+        let request = stage.app.take_paste_request().unwrap();
+        let result = clipboard::paste(&request, &dir.0, |argv, _, _| {
+            Ran::Output(match argv.contains(&"--list-types") {
+                true => b"image/png\n".to_vec(),
+                false => png(),
+            })
+        });
+        let id = request.id;
+        stage.app.finish_paste(Done { id, result });
+    }),
+    ("a video that is looked at", TERMINAL, |stage| {
+        stage.a_video();
+    }),
+    ("a video that was converted", TERMINAL, |stage| {
+        let dir = stage.a_video();
+        let id = stage.app.attach.conversion_ids;
+        let file = TempVideo::create(&dir.0, "film.mp4").unwrap();
+        for event in [
+            transcode::Event::Found(transcode::Found::NoFfmpeg),
+            transcode::Event::Done(Converted { file, size: 3 }),
+        ] {
+            stage.app.on_transcode(Update { id, event });
+        }
+    }),
+    ("more files than are read at a time", TERMINAL, |stage| {
+        let dir = folder();
+        let path = dir.file("notes.txt", b"notes");
+        stage.app.set_async_fs_queries(false);
+        for _ in 0..6 {
+            stage
+                .app
+                .on_files(vec![Picked::Read(Source::Path(path.clone()))]);
+            stage.app.perform(Action::Send);
+        }
+        stage.app.set_async_fs_queries(true);
+        stage.turn();
+        // The turn of the fifth has come.
+        let first = stage.app.attach.last_send() - 5;
+        stage.hear(MatrixEvent::FilesSent(first));
+    }),
+    ("a big file, and one behind it", BROWSER, |stage| {
+        stage.a_big_file_and_one_behind_it();
+    }),
+    ("a file that waited is with the worker", BROWSER, |stage| {
+        stage.a_big_file_and_one_behind_it();
+        stage.the_big_file_is_sent();
+    }),
+    (
+        "the worker crashes with a file that waited",
+        BROWSER,
+        |stage| {
+            stage.a_big_file_and_one_behind_it();
+            stage.the_big_file_is_sent();
+            stage.hear(MatrixEvent::WorkerCrashing);
+            stage.hear(MatrixEvent::WorkerCrashed);
+            stage.next_worker();
+        },
+    ),
+    ("uploads cut off, before there are rooms", BOTH, |stage| {
+        stage.hear(MatrixEvent::NeedLogin { reason: None });
+        stage.hear(MatrixEvent::LoggedIn {
+            user_id: samples::ME.to_owned(),
+        });
+        stage.hear(MatrixEvent::BigUploadsInterrupted {
+            uploads: vec![Interrupted {
+                room_id: samples::ROOM.to_owned(),
+                name: "cat.mp4".to_owned(),
+                size: 3,
+                waiting: false,
+            }],
+            more: 2,
+        });
+    }),
+    ("a count of unread messages that rises", BOTH, |stage| {
+        for _ in 0..5 {
+            stage.clock.pass(STEP);
+        }
+        let mut room = samples::room(samples::ROOM, "Lunch", RoomCategory::Room);
+        room.server_notifications += 1;
+        stage.hear(MatrixEvent::Rooms(vec![room]));
+    }),
+    ("a jump to a message that is not there yet", BOTH, |stage| {
+        let message = "$earlier:example.org".to_owned();
+        stage
+            .app
+            .jump_to_event(samples::ROOM.to_owned(), message, None);
+    }),
+    ("a picture of the gallery", BOTH, |stage| {
+        stage.app.perform(Action::OpenGallery);
+        let Some(Modal::Gallery(list)) = &mut stage.app.modal else {
+            panic!("the gallery is open");
+        };
+        let picture = |item: &gallery::Item| item.kind == gallery::Kind::Picture;
+        list.place.selected = list.found.items().iter().position(picture).unwrap();
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        stage.app.on_event(InputEvent::Key(enter));
     }),
 ];
 
-/// Files as a browser hands them over.
-fn picked() -> Vec<Picked> {
-    ["cat.png", "notes.txt"]
-        .into_iter()
-        .map(|name| {
-            Picked::Read(Source::Bytes {
-                name: name.to_owned(),
-                mime: String::new(),
-                data: vec![1, 2, 3].into(),
-                video: None,
-                small: None,
-            })
-        })
-        .collect()
+/// A file as a browser hands it over.
+fn small(name: &str) -> Picked {
+    Picked::Read(Source::Bytes {
+        name: name.to_owned(),
+        mime: String::new(),
+        data: vec![1, 2, 3].into(),
+        video: None,
+        small: None,
+    })
+}
+
+fn png() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    crate::images::demo_picture(4, 4)
+        .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+        .unwrap();
+    bytes
+}
+
+/// A folder of its own, gone when it is dropped.
+fn folder() -> Scratch {
+    static MADE: AtomicUsize = AtomicUsize::new(0);
+    let number = MADE.fetch_add(1, Ordering::Relaxed);
+    Scratch::new(&format!("fresh-{number}"))
 }
 
 /// An app with what is around it.
@@ -590,11 +857,14 @@ struct Stage {
     /// What the worker was told, oldest first.
     told: Vec<MatrixCmd>,
     storage: MemStorage,
+    /// The shell takes nothing: it is still at what it was asked before.
+    shell_is_busy: bool,
+    clock: Rc<GivenClock>,
 }
 
 impl Stage {
     /// The app as it starts with a worker, at its login screen.
-    fn start(platform: Platform) -> Self {
+    fn start(platform: Platform, clock: &Rc<GivenClock>) -> Self {
         let storage = MemStorage::default();
         let (handle, worker) = MatrixHandle::for_test();
         let mut app = App::new_in_scheme(
@@ -618,23 +888,25 @@ impl Stage {
             app.record_voice = true;
             app.set_browser_metrics(8.0, 16.0, 1.0, (800.0, 480.0));
         }
-        let mut stage = Self {
-            app,
-            worker,
-            told: Vec::new(),
-            storage,
-        };
+        let mut stage = Self::of(app, worker, storage, clock);
         stage.hear(MatrixEvent::NeedLogin { reason: None });
         stage
     }
 
     /// An app that is under way.
-    fn of(app: App, worker: UnboundedReceiver<MatrixCmd>) -> Self {
+    fn of(
+        app: App,
+        worker: UnboundedReceiver<MatrixCmd>,
+        storage: MemStorage,
+        clock: &Rc<GivenClock>,
+    ) -> Self {
         Self {
             app,
             worker,
             told: Vec::new(),
-            storage: MemStorage::default(),
+            storage,
+            shell_is_busy: false,
+            clock: Rc::clone(clock),
         }
     }
 
@@ -643,9 +915,15 @@ impl Stage {
         self.turn();
     }
 
-    /// The shell takes what it is asked to do, before it hears of anything else, and the
-    /// worker its commands.
+    /// The worker takes its commands, and the shell what it is asked to do, before it hears
+    /// of anything else.
     fn turn(&mut self) {
+        while let Ok(command) = self.worker.try_recv() {
+            self.told.push(command);
+        }
+        if self.shell_is_busy {
+            return;
+        }
         let app = &mut self.app;
         app.take_os_requests();
         app.take_editor_request();
@@ -668,13 +946,14 @@ impl Stage {
         app.take_transcode_starts();
         app.take_summary_start();
         app.suspend_requested = false;
-        while let Ok(command) = self.worker.try_recv() {
-            self.told.push(command);
-        }
     }
 
     fn draw(&mut self) {
-        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        self.draw_at(100, 30);
+    }
+
+    fn draw_at(&mut self, width: u16, height: u16) {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
             .draw(|frame| ui::draw(frame, &mut self.app))
             .unwrap();
@@ -732,13 +1011,45 @@ impl Stage {
         self.draw();
     }
 
+    /// A video from the disk waits in the composer, and is looked at.
+    fn a_video(&mut self) -> Scratch {
+        let dir = folder();
+        let path = dir.file("film.mov", &[1, 2, 3]);
+        self.app
+            .on_files(vec![Picked::Read(Source::Path(path.clone()))]);
+        let scope = self.app.attach_scope().unwrap();
+        self.app.look_at_video(&scope, path, "film.mov".to_owned());
+        dir
+    }
+
+    /// Sent together: a file that the browser holds, and one that waits until that is sent.
+    fn a_big_file_and_one_behind_it(&mut self) {
+        let big = PickedFile::from_bytes("film.mp4", "video/mp4", vec![1; 1000]);
+        self.app
+            .on_files(vec![Picked::Read(Source::Picked(big)), small("notes.txt")]);
+        self.app.perform(Action::Send);
+        self.turn();
+    }
+
+    fn the_big_file_is_sent(&mut self) {
+        self.hear(MatrixEvent::BigUpload(BigUploadUpdate {
+            upload: 1,
+            attempt: 1,
+            state: BigUploadState::Sent,
+        }));
+    }
+
+    /// The shell starts another worker for one that is gone.
+    fn next_worker(&mut self) {
+        let (handle, worker) = MatrixHandle::for_test();
+        self.worker = worker;
+        self.app.attach_worker(handle);
+    }
+
     /// The session ends; `false` where the user cannot log out as things are.
     fn end(&mut self, end: End) -> bool {
-        // The shell starts another worker for one that crashed.
-        if self.app.matrix.is_none() {
-            let (handle, worker) = MatrixHandle::for_test();
-            self.worker = worker;
-            self.app.attach_worker(handle);
+        if self.app.matrix.is_none() || self.app.worker_crashing {
+            self.next_worker();
         }
         if end == End::Logout {
             self.app.modal = None;
@@ -774,41 +1085,36 @@ fn windows() -> Vec<Fixture> {
         .collect()
 }
 
-/// Everything the app is filled with, with its name.
-fn fillings() -> Vec<(String, Filling)> {
+/// Everything the app is filled with in `part`, with its name.
+fn fillings(part: Part) -> Vec<(String, Filling)> {
+    let Part::Steps(platform) = part else {
+        return (0..RUNS)
+            .map(|number| (format!("run {number}"), Filling::Random(number)))
+            .collect();
+    };
     let mut all = Vec::new();
+    let mut both = |name: String, filling: fn(usize, bool) -> Filling, at: usize| {
+        all.push((name.clone(), filling(at, false)));
+        all.push((format!("{name}, answers"), filling(at, true)));
+    };
     for (at, window) in windows().iter().enumerate() {
-        all.push((
-            format!("window {}", window.name),
-            Filling::Window(at, false),
-        ));
-        all.push((
-            format!("window {}, answers", window.name),
-            Filling::Window(at, true),
-        ));
+        both(format!("window {}", window.name), Filling::Window, at);
     }
     for (at, spec) in ACTIONS.iter().enumerate() {
-        if matches!(spec.action, Action::Quit | Action::Suspend) {
-            continue;
+        if !matches!(spec.action, Action::Quit | Action::Suspend) {
+            both(format!("action {}", spec.name), Filling::Action, at);
         }
-        all.push((format!("action {}", spec.name), Filling::Action(at, false)));
-        all.push((
-            format!("action {}, answers", spec.name),
-            Filling::Action(at, true),
-        ));
+    }
+    for (at, (name, on, _)) in BEGUN.iter().enumerate() {
+        if on.contains(&platform) {
+            both(format!("begun: {name}"), Filling::Begun, at);
+        }
     }
     for (at, (name, _)) in samples::EVENTS.iter().enumerate() {
         all.push((format!("event {name}"), Filling::Event(at)));
     }
     for (at, (name, _)) in COMMANDS.iter().enumerate() {
         all.push((format!("command {name}"), Filling::Command(at)));
-    }
-    for (at, (name, _)) in BEGUN.iter().enumerate() {
-        all.push((format!("begun: {name}"), Filling::Begun(at, false)));
-        all.push((format!("begun: {name}, answers"), Filling::Begun(at, true)));
-    }
-    for number in 0..RUNS {
-        all.push((format!("run {number}"), Filling::Random(number)));
     }
     all
 }
@@ -820,15 +1126,21 @@ fn run(filling: Filling, end: End, platform: Platform) -> Option<Outcome> {
     let (clock, mut old, mut new) = match filling {
         Filling::Random(number) => {
             // The same app, to which nothing happened. Its clock ends before the other's begins.
-            let (clock, app, worker) = super::random::played(number, false)?;
-            let new = Stage::of(app, worker);
+            let (clock, new, new_worker) = super::random::played(number, false)?;
             drop(clock);
-            let (clock, app, worker) = super::random::played(number, true)?;
-            (clock, Stage::of(app, worker), new)
+            let (clock, old, old_worker) = super::random::played(number, true)?;
+            let clock = Rc::new(clock);
+            let of = |app, worker| Stage::of(app, worker, MemStorage::default(), &clock);
+            let (old, new) = (of(old, old_worker), of(new, new_worker));
+            (clock, old, new)
         }
         _ => {
-            let clock = GivenClock::start();
-            (clock, Stage::start(platform), Stage::start(platform))
+            let clock = Rc::new(GivenClock::start());
+            let (old, new) = (
+                Stage::start(platform, &clock),
+                Stage::start(platform, &clock),
+            );
+            (clock, old, new)
         }
     };
     if !matches!(filling, Filling::Random(_)) {
@@ -836,6 +1148,14 @@ fn run(filling: Filling, end: End, platform: Platform) -> Option<Outcome> {
         old.log_in(samples::ME, samples::ROOM);
         clock.pass(STEP);
     }
+    // Where no answers come, the shell has not taken either what it is asked last.
+    old.shell_is_busy = match filling {
+        Filling::Window(_, answered)
+        | Filling::Action(_, answered)
+        | Filling::Begun(_, answered) => !answered,
+        Filling::Event(_) | Filling::Command(_) => true,
+        Filling::Random(_) => false,
+    };
     match filling {
         Filling::Window(at, answered) => {
             (windows()[at].setup)(&mut old.app);
@@ -869,9 +1189,9 @@ fn run(filling: Filling, end: End, platform: Platform) -> Option<Outcome> {
             old.draw();
         }
         Filling::Begun(at, answered) => {
-            BEGUN[at].1(&mut old.app);
-            old.draw();
+            BEGUN[at].2(&mut old);
             if answered {
+                old.draw();
                 old.answers();
             }
         }
@@ -880,6 +1200,7 @@ fn run(filling: Filling, end: End, platform: Platform) -> Option<Outcome> {
     let mut filled = Look::default();
     old.app.look(&new.app, &mut filled);
     clock.pass(STEP);
+    new.shell_is_busy = old.shell_is_busy;
     if !old.end(end) {
         return None;
     }
@@ -895,8 +1216,18 @@ fn run(filling: Filling, end: End, platform: Platform) -> Option<Outcome> {
     }
     clock.pass(STEP);
     for stage in [&mut old, &mut new] {
+        stage.shell_is_busy = false;
+        stage.turn();
         stage.told.clear();
         stage.log_in(NEXT, "!next:example.net");
+    }
+    // The list of saved messages that the server's end left in the storage is another
+    // account's: whoever logs in is told that, and no more.
+    if left.differ.contains_key("storage: saved")
+        && let Some((toast, _)) = old.app.toast.take()
+    {
+        let told = LoadProblem::OtherAccount { kept: true }.message();
+        assert!(toast == told, "the next account is told something else");
     }
     let mut left_after_login = Look::default();
     old.app.look(&new.app, &mut left_after_login);
@@ -907,107 +1238,704 @@ fn run(filling: Filling, end: End, platform: Platform) -> Option<Outcome> {
     })
 }
 
-#[test]
-fn an_app_whose_session_has_ended_is_as_good_as_new() {
-    let fillings = fillings();
-    let threads = 4;
-    let started = std::time::Instant::now();
-    // By field: its type, and which filling left it at which end.
-    type Left = BTreeMap<String, (&'static str, BTreeMap<String, Vec<String>>)>;
-    let (found, filled, by_debug, all, runs) = std::thread::scope(|scope| {
-        let threads: Vec<_> = (0..threads)
-            .map(|thread| {
-                let fillings = &fillings;
-                scope.spawn(move || {
-                    let mut found = Left::new();
-                    let mut filled: BTreeMap<String, usize> = BTreeMap::new();
-                    let mut by_debug = BTreeMap::new();
-                    let mut all = BTreeSet::new();
-                    let mut runs = 0;
-                    for (name, filling) in fillings.iter().skip(thread).step_by(threads) {
-                        let platforms = match filling {
-                            Filling::Random(_) => &[Platform::Terminal][..],
-                            _ => &[Platform::Terminal, Platform::Browser][..],
-                        };
-                        for (end, platform) in ENDS
-                            .into_iter()
-                            .flat_map(|end| platforms.iter().map(move |on| (end, *on)))
-                        {
-                            let Some(outcome) = run(*filling, end, platform) else {
-                                continue;
-                            };
-                            let name = &format!("{name} ({platform:?})");
-                            runs += 1;
-                            for path in outcome.filled.differ.into_keys() {
-                                *filled.entry(path).or_default() += 1;
-                            }
-                            for (when, look) in
-                                [("", outcome.left), (" + login", outcome.left_after_login)]
-                            {
-                                for (path, of) in look.differ {
-                                    let (_, by) =
-                                        found.entry(path).or_insert_with(|| (of, BTreeMap::new()));
-                                    by.entry(format!("{end:?}{when}"))
-                                        .or_default()
-                                        .push(name.clone());
+/// What one of the tests below looks at: they run beside each other.
+#[derive(Debug, Clone, Copy)]
+enum Part {
+    /// Every filling but the random runs, in an app of this kind.
+    Steps(Platform),
+    Random,
+}
+
+const PARTS: [Part; 3] = [
+    Part::Steps(Platform::Terminal),
+    Part::Steps(Platform::Browser),
+    Part::Random,
+];
+
+/// Where a field differed: at which end, and whether somebody else had logged in since.
+type Place = (End, bool);
+
+/// What the runs of a part found.
+#[derive(Default)]
+struct Report {
+    /// By field: its type, and which fillings left it where.
+    left: BTreeMap<String, (&'static str, BTreeMap<Place, Vec<String>>)>,
+    /// The fields that were filled just before an end.
+    filled: BTreeSet<String>,
+    /// As in [`Look`].
+    by_debug: BTreeSet<String>,
+    all: BTreeSet<String>,
+    runs: usize,
+}
+
+impl Report {
+    fn add(&mut self, other: Self) {
+        for (path, (of, places)) in other.left {
+            let (_, by) = self
+                .left
+                .entry(path)
+                .or_insert_with(|| (of, BTreeMap::new()));
+            for (place, names) in places {
+                by.entry(place).or_default().extend(names);
+            }
+        }
+        self.filled.extend(other.filled);
+        self.by_debug.extend(other.by_debug);
+        self.all.extend(other.all);
+        self.runs += other.runs;
+    }
+
+    fn run(&mut self, name: &str, end: End, outcome: Outcome) {
+        self.runs += 1;
+        self.filled.extend(outcome.filled.differ.into_keys());
+        for (later, look) in [(false, outcome.left), (true, outcome.left_after_login)] {
+            for (path, of) in look.differ {
+                let (_, by) = self
+                    .left
+                    .entry(path)
+                    .or_insert_with(|| (of, BTreeMap::new()));
+                by.entry((end, later)).or_default().push(name.to_owned());
+            }
+            self.by_debug.extend(look.by_debug.into_keys());
+            self.all.extend(look.all);
+        }
+    }
+
+    /// What `part` finds, looked for once.
+    fn of(part: usize) -> &'static Self {
+        static FOUND: [OnceLock<Report>; PARTS.len()] = [const { OnceLock::new() }; PARTS.len()];
+        FOUND[part].get_or_init(|| {
+            const THREADS: usize = 4;
+            let part = PARTS[part];
+            let platform = match part {
+                Part::Steps(platform) => platform,
+                Part::Random => Platform::Terminal,
+            };
+            let fillings = &fillings(part);
+            std::thread::scope(|scope| {
+                let threads: Vec<_> = (0..THREADS)
+                    .map(|thread| {
+                        scope.spawn(move || {
+                            let mut found = Self::default();
+                            for (name, filling) in fillings.iter().skip(thread).step_by(THREADS) {
+                                for end in ENDS {
+                                    if let Some(outcome) = run(*filling, end, platform) {
+                                        found.run(name, end, outcome);
+                                    }
                                 }
-                                by_debug.extend(look.by_debug);
-                                all.extend(look.all);
                             }
-                        }
+                            found
+                        })
+                    })
+                    .collect();
+                let mut found = Self::default();
+                for thread in threads {
+                    match thread.join() {
+                        Ok(more) => found.add(more),
+                        Err(panic) => std::panic::resume_unwind(panic),
                     }
-                    (found, filled, by_debug, all, runs)
-                })
-            })
-            .collect();
-        let mut sum = (
-            Left::new(),
-            BTreeMap::<String, usize>::new(),
-            BTreeMap::new(),
-            BTreeSet::new(),
-            0,
-        );
-        for thread in threads {
-            let (found, filled, by_debug, all, runs) = thread
-                .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-            for (path, (of, by)) in found {
-                let entry = sum.0.entry(path).or_insert_with(|| (of, BTreeMap::new()));
-                for (end, names) in by {
-                    entry.1.entry(end).or_default().extend(names);
                 }
+                found
+            })
+        })
+    }
+}
+
+/// The fields that differ and may not, with where and after what.
+fn not_allowed(part: usize) -> String {
+    let mut lines = String::new();
+    for (path, (of, places)) in &Report::of(part).left {
+        for ((end, later), names) in places {
+            if STAYS.iter().any(|stays| stays.allows(path, *end, *later)) {
+                continue;
             }
-            for (path, count) in filled {
-                *sum.1.entry(path).or_default() += count;
-            }
-            sum.2.extend(by_debug);
-            sum.3.extend(all);
-            sum.4 += runs;
+            let when = if *later { ", then a login" } else { "" };
+            let some = names.iter().take(3).cloned().collect::<Vec<_>>();
+            let _ = writeln!(
+                lines,
+                "{path} ({of}): {end:?}{when}: {} times, after {}",
+                names.len(),
+                some.join("; ")
+            );
         }
-        sum
-    });
-    println!(
-        "{runs} runs in {:?}, {} fields",
-        started.elapsed(),
-        all.len()
+    }
+    lines
+}
+
+/// When a field may differ from that of a new app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum When {
+    Always,
+    /// Until somebody logs in.
+    UntilALogin,
+    /// Where the server ended the session, and the account may come back to it: its own
+    /// login finds it again, and no other. A logout takes it.
+    ForItsAccount,
+}
+
+/// Fields that may differ, and why.
+struct Stays {
+    when: When,
+    why: &'static str,
+    fields: &'static [&'static str],
+}
+
+impl Stays {
+    fn allows(&self, path: &str, end: End, later: bool) -> bool {
+        let now = match self.when {
+            When::Always => true,
+            When::UntilALogin => !later,
+            When::ForItsAccount => end == End::ByTheServer,
+        };
+        now && self.fields.contains(&path)
+    }
+
+    /// Whether `path` still differs as long as it is said to.
+    fn is_true_of(&self, path: &str) -> bool {
+        (0..PARTS.len()).any(|part| {
+            Report::of(part).left.get(path).is_some_and(|(_, places)| {
+                places
+                    .keys()
+                    .any(|(_, later)| *later || self.when != When::Always)
+            })
+        })
+    }
+}
+
+const STAYS: &[Stays] = &[
+    Stays {
+        when: When::Always,
+        why: "each app of this test has its own",
+        fields: &["matrix", "probes", "storage"],
+    },
+    Stays {
+        when: When::Always,
+        why: "they count on, so that nothing late is taken for the next session's",
+        fields: &[
+            "attach.conversion_ids",
+            "attach.readings",
+            "attach.sends",
+            "attach.session",
+            "audio.next_id",
+            "big_uploads.next",
+            "big_uploads.next_deferred",
+            "big_uploads.order",
+            "collect.requests",
+            "dir_search_gen",
+            "doctor_generation",
+            "drafts.sends",
+            "fs_queries.next_id",
+            "generation",
+            "identities.last_number",
+            "identities.next_watch",
+            "images.emote_rev",
+            "images.frame",
+            "images.layout_rev",
+            "images.next_avatar_id",
+            "images.next_bitmap_id",
+            "images.next_id",
+            "images.playing.next_anim_id",
+            "images.spinner",
+            "images.viewer_seq",
+            "modal_gen",
+            "next_gen",
+            "next_paste_id",
+            "notes.notes.rev",
+            "previews.rev",
+            "push.next_request",
+            "search_gen",
+            "theme_rev",
+            "timeline_rev",
+            "user_info_requests",
+            "user_search_gen",
+            "video.next_id",
+        ],
+    },
+    Stays {
+        when: When::Always,
+        why: "numbers of the next session's own things, from the counters above",
+        fields: &[
+            "push.asking.number",
+            "push.tidying.number",
+            "row_cache.key.emote_pictures",
+            "row_cache.key.images",
+            "row_cache.key.messages",
+            "row_cache.key.notes",
+            "row_cache.key.previews",
+            "timeline.generation.number",
+        ],
+    },
+    Stays {
+        when: When::Always,
+        why: "settings: this device's, whoever is logged in",
+        fields: &[
+            "base_theme",
+            "config_theme",
+            "config_theme_light",
+            "date_style",
+            "keymap",
+            "link_previews",
+            "mouse",
+            "notify_mode",
+            "phone_enter",
+            "rooms_bar",
+            "sidebar.hidden",
+            "skin_tone",
+            "theme_light",
+            "wanted_theme",
+            "window_title",
+        ],
+    },
+    Stays {
+        when: When::Always,
+        why: "where the app runs, and what was found out about it",
+        fields: &[
+            "attach.video_found",
+            "clock_seen",
+            "crash_note",
+            "focus_lost_at",
+            "found.focus_reports",
+            "key_bar",
+            "today",
+            "window_focused",
+        ],
+    },
+    Stays {
+        when: When::Always,
+        why: "where the user's hands are: the login form, too, must know that somebody was \
+              just typing or clicking",
+        fields: &[
+            "clicks.last",
+            "enter_moved",
+            "field_place",
+            "focus",
+            "help_lines",
+            "identities.changed_at",
+            "key_bar_latch",
+            "keys_went",
+            "verify.last_key",
+        ],
+    },
+    Stays {
+        when: When::Always,
+        why: "they hold no id and last 0.7 s: a press within that time is still the one \
+              before, and answers nothing",
+        fields: &["asked", "clicks.once_more"],
+    },
+    Stays {
+        when: When::Always,
+        why: "of the last frame, by the settings and the size above: made anew with the next",
+        fields: &[
+            "composer_view.area",
+            "composer_view.cursor",
+            "composer_view.width",
+            "hits",
+            "row_cache.key.dates",
+            "row_cache.key.theme",
+            "row_cache.key.width",
+            "row_cache.rows",
+            "timeline.page",
+            "title_written",
+            "video_bottom_rows",
+        ],
+    },
+    Stays {
+        when: When::UntilALogin,
+        why: "of the last frame, or of the login screen itself",
+        fields: &[
+            "auto_opened",
+            "backdrop_dim",
+            "explicit_logout",
+            "field_taken",
+        ],
+    },
+    Stays {
+        when: When::UntilALogin,
+        why: "for the shell, which takes them at its next turn, before it hears of any event",
+        fields: &[
+            "audio.browser_record_control",
+            "field_stale",
+            "images.redraw",
+            "images.released_bitmaps",
+            "os_requests",
+            "pending_drafts_remove_requested",
+            "repaint",
+        ],
+    },
+    Stays {
+        when: When::ForItsAccount,
+        why: "what the account wrote and has not sent, and the messages it saved",
+        fields: &[
+            "offline_drafts.active_owner",
+            "offline_drafts.by_owner",
+            "offline_drafts.file_due",
+            "offline_drafts.first_told",
+            "offline_drafts.kept_chats",
+            "storage: saved",
+        ],
+    },
+];
+
+/// Fields that nothing here fills: whether they stay is not seen.
+const NEVER_FILLED: &[(&str, &[&str])] = &[
+    (
+        "settings, and what this machine or browser is: a session's end leaves them alone",
+        &[
+            "animated_images",
+            "audio.browser",
+            "audio.browser_record_supported",
+            "audio.dir",
+            "audio.player",
+            "audio.recorder",
+            "audio.recorder_setting",
+            "audio.setting",
+            "audio.speed",
+            "audio.ssh",
+            "big_emoji",
+            "bookmarks.clock",
+            "bookmarks.stored",
+            "browser_login",
+            "coarse_pointer",
+            "collect.command",
+            "collect.summary_setting",
+            "color_scheme",
+            "config_stored",
+            "config_theme_dark",
+            "crash_note_this_run",
+            "crash_pill_hidden",
+            "date_clock",
+            "do_not_disturb",
+            "download_dir",
+            "esc_closes_chat",
+            "found.config_broken",
+            "found.ignored_settings",
+            "found.image_mode",
+            "found.key_problems",
+            "found.keyboard_enhanced",
+            "found.placeholders_broken",
+            "found.secret_store",
+            "found.text_sizing",
+            "fs_queries.async_mode",
+            "images.browser_avatars_enabled",
+            "images.browser_metrics",
+            "images.browser_pictures_enabled",
+            "images.encode_budget",
+            "images.encoder",
+            "images.graphics",
+            "images.platform",
+            "images.playing.browser",
+            "images.playing.browser_max_bytes",
+            "images.playing.mode",
+            "images.playing.most_bytes",
+            "images.playing.reduced_motion",
+            "images.playing.rest",
+            "is_demo",
+            "keywords.demo",
+            "modal.login.no_browser",
+            "no_color",
+            "notes.dir",
+            "notes.keep",
+            "notes.stored",
+            "notes.transcribe_command",
+            "notes.transcribe_model",
+            "notes.transcriber",
+            "notes.translate_command",
+            "notes.translate_language",
+            "notes.translator",
+            "notification_click_command",
+            "notification_permission",
+            "notification_preview",
+            "notify_auto",
+            "notify_mode_on",
+            "page_note",
+            "platform",
+            "preview_commit",
+            "push.lang",
+            "push.support",
+            "push.wanted",
+            "quick_reactions_config",
+            "read_markers",
+            "read_receipts",
+            "record_voice",
+            "remove_picture_metadata",
+            "room_previews",
+            "search_history",
+            "sidebar.width",
+            "text_size",
+            "theme",
+            "theme_dark",
+            "theme_names",
+            "truecolor",
+            "typing_notices",
+            "update_banner",
+            "video.browser",
+        ],
+    ),
+    (
+        "what the user named at the start of the program, for the login to come",
+        &[
+            "startup_missing_since",
+            "startup_room",
+            "startup_room_wait",
+            "startup_target",
+        ],
+    ),
+    (
+        "counters: they count on, and nothing here counts them",
+        &[
+            "bookmarks.next_request",
+            "keywords.next_request",
+            "keywords.next_watch",
+            "notes.next_id",
+        ],
+    ),
+    (
+        "while an input is handled or a frame drawn, or for the shell to take",
+        &[
+            "dragging_splitter",
+            "editor_request",
+            "images.garbage",
+            "jumbo.pending",
+            "jumbo.placements",
+            "jumbo.standing",
+            "should_quit",
+            "suspend_requested",
+            "typing_from",
+            "worker_restart_requested",
+        ],
+    ),
+    (
+        "of the rows as they are drawn, laid out anew for the next session's room",
+        &[
+            "row_cache.anchor",
+            "row_cache.emote_wants",
+            "row_cache.key.big",
+            "row_cache.key.emotes",
+            "row_cache.key.revealed",
+            "row_cache.key.way_back",
+            "row_cache.wants",
+        ],
+    ),
+    (
+        "of the session: one of them that stayed would not be seen here",
+        &[
+            "audio.browser_control",
+            "audio.current",
+            "audio.leaving_anyway",
+            "audio.record_start",
+            "audio.shown",
+            "audio.start",
+            "bookmarks.confirm",
+            "bookmarks.notices",
+            "bookmarks.store.announced",
+            "bookmarks.store.copy_first",
+            "bookmarks.store.locked",
+            "bookmarks.store.next_due",
+            "bookmarks.waiting",
+            "collect.archive",
+            "collect.running",
+            "collect.start",
+            "complete.active",
+            "complete.dismissed_start",
+            "complete.draft_marks",
+            "complete.edit_had_mentions",
+            "complete.marks",
+            "complete.thread_marks",
+            "composer.selection",
+            "devices.backup",
+            "devices.catch_again",
+            "devices.catching",
+            "devices.grant",
+            "devices.grant_support",
+            "devices.leave_asked",
+            "devices.leaving_anyway",
+            "devices.next_watch",
+            "devices.pending_dismiss_hint",
+            "devices.pending_key",
+            "devices.recovery_reset",
+            "devices.retried",
+            "devices.upload",
+            "devices.watch",
+            "drafts.late",
+            "drafts.unseen_elsewhere",
+            "fs_queries.avatar_prepare",
+            "fs_queries.default_export",
+            "fs_queries.drop_single_file",
+            "fs_queries.export_stat",
+            "fs_queries.import_stat",
+            "fs_queries.paste_paths",
+            "fs_queries.path_complete",
+            "fs_queries.pending_send",
+            "fs_queries.saved_file",
+            "fs_queries.upload_complete",
+            "identities.pending",
+            "images.avatar_requests",
+            "images.avatar_retries",
+            "images.busy_picture_retries",
+            "images.emote_bytes_by_id",
+            "images.emote_bytes_total",
+            "images.emote_requests",
+            "images.emotes",
+            "images.emotes_painted_over",
+            "images.kitty_cells",
+            "images.pending_avatar_rescales",
+            "images.pending_emote_rescales",
+            "images.picture_guards",
+            "images.picture_placements",
+            "images.picture_retries",
+            "images.playing.browser_anim_in_decode",
+            "images.playing.browser_anim_no_room",
+            "images.playing.browser_anim_ready",
+            "images.playing.browser_anim_retry",
+            "images.playing.browser_anim_unplayable",
+            "images.playing.browser_requests",
+            "images.playing.full_anim_requested",
+            "images.playing.known",
+            "images.playing.motions",
+            "images.playing.requests",
+            "images.playing.started",
+            "images.playing.too_large",
+            "images.previews",
+            "images.unverified",
+            "keywords.watch",
+            "manage.demo_suggested",
+            "manage.leaving",
+            "manage.pending_open",
+            "modal.login.error_from_attempt",
+            "modal.login.logout_offered",
+            "modal.login.password",
+            "notes.notes.locked",
+            "notes.notes.map",
+            "notes.notes.next_seq",
+            "notes.runs",
+            "notes.starts",
+            "notes.wavs",
+            "offline_drafts.applied_file_owner",
+            "offline_drafts.file_changed",
+            "offline_drafts.file_is_last",
+            "offline_drafts.file_locked",
+            "offline_drafts.file_waits",
+            "offline_drafts.unmerged_file",
+            "push.active",
+            "push.busy",
+            "push.trouble",
+            "replaced.following",
+            "replaced.hidden",
+            "replaced.kept",
+            "replaced.last",
+            "replaced.shown",
+            "timeline.auto_fill_failed",
+            "timeline.count_at_request",
+            "timeline.detached",
+            "timeline.detached_new",
+            "timeline.forward_count_at_request",
+            "timeline.hidden_read_state",
+            "timeline.loading_newer",
+            "timeline.loading_older",
+            "timeline.marked_read",
+            "timeline.older_failed",
+            "timeline.older_failures",
+            "timeline.reveal_unread",
+            "timeline.want_newer",
+            "unread.read",
+            "verify.keys_warned",
+            "verify.unsigned",
+        ],
+    ),
+];
+
+/// Fields compared by a text that leaves something out ([`Look::by_debug`]), and why that
+/// hides nothing of a session.
+const BY_DEBUG: &[(&str, &[&str])] = &[
+    (
+        "no session's: the worker's channel, the settings and the clock",
+        &["bookmarks.clock", "keymap", "matrix", "theme"],
+    ),
+    (
+        "a new app has none at its login screen, where one that was left is seen: only after \
+         the login there are some in both",
+        &[
+            "images.avatars",
+            "images.entries",
+            "images.requests",
+            "rooms.each.messages",
+            "row_cache.memo",
+        ],
+    ),
+    ("their text leaves nothing out", &["hits", "manage.leaving"]),
+];
+
+/// That what `part` left is allowed: its fields and fillings are told, nothing in them.
+fn assert_as_good_as_new(part: usize) {
+    let not_allowed = not_allowed(part);
+    assert!(
+        not_allowed.is_empty(),
+        "left of the session; each goes in `App::reset_session`, or stays for a reason that \
+         `STAYS` gives:\n{not_allowed}"
     );
-    println!("== differs");
-    for (path, (of, by)) in &found {
-        println!("{path} | {of}");
-        for (end, names) in by {
-            let mut shown = names.clone();
-            shown.sort();
-            shown.truncate(4);
-            println!("    {end}: {} | {}", names.len(), shown.join("; "));
+}
+
+#[test]
+fn a_terminal_app_whose_session_has_ended_is_as_good_as_new() {
+    assert_as_good_as_new(0);
+}
+
+#[test]
+fn a_browser_app_whose_session_has_ended_is_as_good_as_new() {
+    assert_as_good_as_new(1);
+}
+
+#[test]
+fn whatever_was_done_an_app_whose_session_has_ended_is_as_good_as_new() {
+    assert_as_good_as_new(2);
+}
+
+/// Red for a field that is new in one of the lists of what is not seen, and for one that is
+/// in a list and need not be.
+#[test]
+fn the_lists_of_what_stays_and_of_what_is_not_seen_are_true() {
+    let mut wrong = String::new();
+    for stays in STAYS {
+        for path in stays.fields {
+            if !stays.is_true_of(path) {
+                let _ = writeln!(
+                    wrong,
+                    "{path} does not differ as `STAYS` says ({:?}: {})",
+                    stays.when, stays.why
+                );
+            }
         }
     }
-    println!("== never filled");
-    for path in all.iter().filter(|path| !filled.contains_key(*path)) {
-        println!("{path}");
+    let (mut filled, mut by_debug, mut all) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    for part in 0..PARTS.len() {
+        let report = Report::of(part);
+        filled.extend(report.filled.iter().chain(report.left.keys()));
+        by_debug.extend(&report.by_debug);
+        all.extend(&report.all);
     }
-    println!("== by Debug");
-    for (path, of) in &by_debug {
-        println!("{path} | {of}");
+    let never: BTreeSet<_> = all
+        .into_iter()
+        .filter(|path| {
+            // The rooms of an app are looked at one by one only where the new one has some.
+            let whole = path.split_once(".each.").map(|(whole, _)| whole.to_owned());
+            !filled.contains(*path) && whole.is_none_or(|whole| !filled.contains(&whole))
+        })
+        .collect();
+    for (list, found, listed) in [
+        ("NEVER_FILLED", never, NEVER_FILLED),
+        ("BY_DEBUG", by_debug, BY_DEBUG),
+    ] {
+        let listed: BTreeSet<_> = listed.iter().flat_map(|(_, fields)| *fields).collect();
+        for path in &found {
+            if !listed.contains(&path.as_str()) {
+                let _ = writeln!(wrong, "{path} is not in `{list}`");
+            }
+        }
+        for path in listed {
+            if !found.iter().any(|found| found == path) {
+                let _ = writeln!(wrong, "{path} need not be in `{list}` any more");
+            }
+        }
     }
-    assert!(found.is_empty(), "{} fields differ", found.len());
+    assert!(wrong.is_empty(), "{wrong}");
 }

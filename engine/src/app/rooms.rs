@@ -4681,6 +4681,15 @@ fn display_user_label(name: &str, user_id: &str) -> String {
 }
 
 #[cfg(test)]
+crate::app::fresh::fields!(ManageState {
+    pending_open,
+    requests,
+    pending_space,
+    demo_suggested,
+    leaving,
+});
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::input::{InputEvent, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
