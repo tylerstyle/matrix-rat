@@ -2404,16 +2404,19 @@ impl InfoPopup {
             return false;
         };
         let member = |user_id: &String| self.member(row).filter(|it| it.user_id == *user_id);
+        // Without the room's permissions the rows go by the defaults.
+        let pending = |details: &RoomDetails| details.permissions_pending;
+        let known = !self.details.as_ref().is_some_and(pending);
         match question {
             Confirm::Leave => row == InfoRow::Leave,
-            Confirm::Remove(user_id) => member(user_id).is_some_and(|it| it.removable),
-            Confirm::Unban(user_id) => member(user_id).is_some_and(|it| it.unbannable),
+            Confirm::Remove(user_id) => member(user_id).is_some_and(|it| known && it.removable),
+            Confirm::Unban(user_id) => member(user_id).is_some_and(|it| known && it.unbannable),
             Confirm::Ignore(user_id) | Confirm::Unignore(user_id) | Confirm::NewChat(user_id) => {
                 member(user_id).is_some()
             }
             Confirm::DeclineKnock(user_id) => self
                 .knock_request(row)
-                .is_some_and(|it| it.user_id == *user_id && it.declinable),
+                .is_some_and(|it| known && it.user_id == *user_id && it.declinable),
             Confirm::RemoveFromSpace(space_id) => {
                 let this = |space: &SpaceRef| space.id == *space_id && space.can_edit;
                 row == InfoRow::RemoveFromSpace && self.in_space.as_ref().is_some_and(this)
