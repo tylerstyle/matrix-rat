@@ -21,4 +21,4 @@
 
 - [For agents and scripts](AUTOMATION.md): let a script or a coding agent write to you and read your answer
 - [A push gateway for your server](PUSH-GATEWAY.md): notifications for the closed browser app, for those who run a homeserver
-- [For developers](developers/README.md): building, testing, how it is made, and the release notes of [all versions](releases/)
+- [For developers](developers/README.md): building, testing, how it is made, and the release notes of [past versions](releases/)

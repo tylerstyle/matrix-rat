@@ -26,7 +26,7 @@ The same app runs in your browser and on your phone.
 
 - 🔐 **Private by default.** End-to-end encryption, devices verified by comparing emoji, key backup and recovery,
   and a clear warning when something cannot be trusted.
-- 🖱️ **Mouse and keyboard alike.** Click, scroll, drag, right-click for a menu. Or press `Ctrl-P` and type what you want.
+- 🖱️ **Mouse and keyboard alike.** Click, scroll, drag the divider, right-click for a menu. Or press `Ctrl-P` and type what you want.
 - 🖼️ **Real pictures in the terminal.** Photos, moving GIFs and stickers in kitty and Ghostty, coloured blocks everywhere else.
 - 💬 **Everything a chat needs.** Replies, edits, reactions, threads, polls, voice messages, custom emoji, Markdown and code.
 - 📬 **Pick up where you left off.** Jump to the first unread message, save messages for later, get reminded.
