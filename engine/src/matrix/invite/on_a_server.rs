@@ -104,7 +104,9 @@ async fn accept(client: &Client, room_id: &RoomId) {
             if let Some(room) = client.get_room(room_id)
                 && room.state() == RoomState::Invited
             {
-                return join(&room).await.unwrap();
+                let joined = join(&room, &DirectChats::default()).await;
+                assert!(matches!(joined, Ok(Ok(()))));
+                return;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
