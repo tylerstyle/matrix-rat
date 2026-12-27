@@ -1,18 +1,9 @@
 # Review log
 
-Every piece of work is reviewed by the agent that did not write it (`matrix-agy` and
-`matrix-claude`; helpers write under one of them) before it is merged. This table has one row per
-review, oldest first; the reviews themselves are in [`docs/reviews/`](reviews/). Section numbers
-such as §4 or §6a in early rows refer to the original plan,
-[`docs/history/original-plan.md`](history/original-plan.md). "PLAN §6a" and "§6b" in the rows of
-M33 to M38 mean [`history/0.8-ideas-from-faro.md`](history/0.8-ideas-from-faro.md) and
-[`history/0.9-agent-channel.md`](history/0.9-agent-channel.md), where those sections moved on 2026-11-20. "§6.1" and
-"§6.2" in rows up to 2026-11-21 mean [`history/1.0-road.md`](history/1.0-road.md) (moved on 2026-11-21). The plan
-of 1.1.0, §6.1 until then, moved to [`history/1.1-plan.md`](history/1.1-plan.md) on 2026-11-28, and
-§6.2 to §6.4 became §6.1 to §6.3. The plan of 1.2.0, §6.1 from then, moved to
-[`history/1.2-plan.md`](history/1.2-plan.md) on 2026-11-30; §6.1 is 1.3.0 since. The plan of 1.3.0 moved to
-[`history/1.3-plan.md`](history/1.3-plan.md) on 2026-12-02 and that of 1.4.0 to [`history/1.4-plan.md`](history/1.4-plan.md)
-on 2026-12-04; §6.1 is 1.5 since.
+Every piece of work is reviewed by the agent that did not write it (`matrix-agy` and `matrix-claude`;
+helpers write under one of them) before it is merged: one row per review, oldest first, new rows at the
+end. Section numbers and file names in a row are those of its day; the plans and reviews of the first
+weeks that they name are in git's history (`git show v1.9.3:docs/history/` and `docs/reviews/`).
 
 | Date | Reviewer | Verdict | Outcome |
 |---|---|---|---|
