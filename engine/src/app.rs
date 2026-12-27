@@ -8443,6 +8443,7 @@ impl App {
         let had_rooms = !self.rooms.is_empty();
         let mut risen = Vec::new();
         let mut ended_calls = Vec::new();
+        let mut chat_came = false;
         let mut old: std::collections::HashMap<String, Room> = self
             .rooms
             .drain(..)
@@ -8483,6 +8484,7 @@ impl App {
                     });
                 }
                 let had_call = known.as_ref().is_some_and(|r| r.call_participants > 0);
+                chat_came |= summary.direct && !known.as_ref().is_some_and(|r| r.direct);
                 let mut room = known.unwrap_or_else(|| Room::new(&summary.id, &summary.name, kind));
                 room.server_count = summary.server_notifications;
                 room.name = summary.name;
@@ -8506,6 +8508,10 @@ impl App {
                 room
             })
             .collect();
+
+        if chat_came {
+            self.direct_chat_came();
+        }
 
         // What is left over is gone from the list, and its drafts with it. An old room
         // left out as replaced is not gone: it keeps its drafts. The gallery of either

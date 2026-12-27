@@ -291,8 +291,8 @@ impl App {
             .position(|r| *r == UserInfoRow::Action(UserAction::DirectChat))
         {
             popup.select(idx, &ctx);
+            self.row_asks(Confirm::NewChat(user_id.to_owned()), By::Itself);
         }
-        self.row_asks(Confirm::NewChat(user_id.to_owned()), By::Itself);
         true
     }
 
@@ -441,6 +441,7 @@ impl App {
         let user_id = popup.user_id.clone();
         popup.error = None;
         popup.notice = Some("Copied Matrix ID".to_owned());
+        self.asking.withdraw();
         self.pending_copy = Some(user_id.into());
         self.show_toast("Matrix ID copied");
     }
@@ -484,10 +485,7 @@ impl App {
                     return;
                 };
                 let Some(room_idx) = self.rooms.iter().position(|r| r.id == room_id) else {
-                    if let Some(Modal::UserInfo(popup)) = &mut self.modal {
-                        popup.error = Some("That room is not in your room list yet.".to_owned());
-                    }
-                    return;
+                    return self.refuse("That room is not in your room list yet.");
                 };
                 self.modal = None;
                 self.show_room(room_idx);
@@ -590,21 +588,15 @@ impl App {
                         }
                     }
                     UserAction::Verify => {
-                        if !self.worker_live() {
-                            let reason = self.offline_or_demo_reason();
-                            if let Some(Modal::UserInfo(popup)) = &mut self.modal {
-                                popup.clear_subprompts();
-                                popup.error = Some(reason.to_owned());
-                            }
-                            return;
-                        }
-                        if self.verify.active().is_some() {
-                            if let Some(Modal::UserInfo(popup)) = &mut self.modal {
-                                popup.clear_subprompts();
-                                popup.error =
-                                    Some("Finish the active verification first.".to_owned());
-                            }
-                            return;
+                        let refusal = if let Some(reason) = offline {
+                            Some(reason)
+                        } else {
+                            let active = self.verify.active().is_some();
+                            active.then_some("Finish the active verification first.")
+                        };
+                        if let Some(reason) = refusal {
+                            self.clear_subprompts();
+                            return self.refuse(reason);
                         }
                         let user_id = {
                             let Some(Modal::UserInfo(popup)) = &mut self.modal else {

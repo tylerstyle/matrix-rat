@@ -1740,8 +1740,11 @@ impl App {
                     self.unpublish_alias_at(idx);
                 }
             }
-            // Asks first, by the address.
-            Click::AddressDeleteLocal(idx) => self.delete_local_alias_at(idx),
+            Click::AddressDeleteLocal(idx) => {
+                if self.row_click_counts(Some(idx)) {
+                    self.delete_local_alias_at(idx);
+                }
+            }
             Click::AddToSpace => self.add_target_room_to_space(),
             // Asked in the room's info, as leaving is.
             Click::RemoveFromSpace => {
@@ -4174,6 +4177,10 @@ impl App {
             return;
         }
         let alias = entry.alias.clone();
+        // (Asked is about the one that is highlighted.)
+        if !info.may_delete(&alias) {
+            return;
+        }
         let Some(SettingSubview::Addresses { error, notice, .. }) = &mut info.setting_view else {
             return;
         };

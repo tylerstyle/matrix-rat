@@ -259,6 +259,14 @@ impl App {
         let Some(child) = info.selected_child().cloned() else {
             return;
         };
+        // (Until the permissions are here, what may be done goes by the defaults.)
+        if info
+            .details
+            .as_ref()
+            .is_some_and(|it| it.permissions_pending)
+        {
+            return self.refuse(crate::manage::PERMISSIONS_NOT_YET);
+        }
         if !info.can_edit_children() {
             return self.refuse(NOT_ALLOWED);
         }

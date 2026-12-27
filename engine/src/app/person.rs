@@ -228,10 +228,11 @@ impl App {
         }
     }
 
+    /// The open list of roles, where one can be chosen: nothing else is under way.
     fn role_chooser(&mut self) -> Option<&mut RoleChooser> {
         match &mut self.modal {
-            Some(Modal::RoomInfo(info)) => info.role_chooser.as_mut(),
-            Some(Modal::UserInfo(popup)) => popup.role_chooser.as_mut(),
+            Some(Modal::RoomInfo(info)) if info.busy.is_none() => info.role_chooser.as_mut(),
+            Some(Modal::UserInfo(popup)) if popup.busy.is_none() => popup.role_chooser.as_mut(),
             _ => None,
         }
     }

@@ -164,14 +164,16 @@ fn read(content: &str) -> Option<Levels> {
 /// has which.
 fn with_role(levels: &mut Levels, user: &UserId, level: i64) -> Option<()> {
     let default = levels.get("users_default").map_or(Some(0), number);
-    let users = levels
-        .entry("users")
-        .or_insert_with(|| Map::new().into())
-        .as_object_mut()?;
     if default == Some(level) {
         // What everybody has needs no entry.
-        users.remove(user.as_str());
+        if let Some(users) = levels.get_mut("users") {
+            users.as_object_mut()?.remove(user.as_str());
+        }
     } else {
+        let users = levels
+            .entry("users")
+            .or_insert_with(|| Map::new().into())
+            .as_object_mut()?;
         users.insert(user.as_str().to_owned(), level.into());
     }
     Some(())
@@ -313,6 +315,10 @@ mod tests {
             changed(json!({ "users": { "@bob:x": 50 } }), 0),
             Some(json!({ "users": {} }))
         );
+        // Nobody has a level of their own, and that is what is wanted.
+        for alone in [json!({ "invite": 50 }), json!({ "users_default": 0 })] {
+            assert_eq!(changed(alone.clone(), 0), Some(alone));
+        }
         // What everybody has cannot be read: the entry says it.
         assert_eq!(
             changed(json!({ "users_default": [] }), 0),

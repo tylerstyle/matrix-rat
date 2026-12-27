@@ -250,18 +250,25 @@ impl Proxy {
         self.state.lock().unwrap().poll_cap = Some(cap);
     }
 
-    /// From here on no sync gets an answer. No news from before is under way then: the room
-    /// list asks again once it has taken an answer in, and it is that question which hangs.
+    /// From here on no sync gets an answer. No news of rooms or of the account's data is under
+    /// way then: the room list, whose connection alone brings them, asks again once it has taken
+    /// an answer in, and it is that question which hangs.
     pub(super) async fn hold_sync(&self) {
-        let asked = || {
-            let seen = self.seen("/sync").into_iter();
-            seen.filter(|sync| String::from_utf8_lossy(&sync.body).contains("\"room-list\""))
+        let asked = |state: &State| {
+            let seen = state.seen.iter();
+            seen.filter(|request| request.path.contains("/sync"))
+                .filter(|sync| String::from_utf8_lossy(&sync.body).contains("\"room-list\""))
                 .count()
         };
-        self.add(Rule::on("/sync", Fault::Stall { after_head: false }).method("POST"));
-        let before = asked();
+        // In one go: a question that came in between would be counted, and hang.
+        let before = {
+            let mut state = self.state.lock().unwrap();
+            let hangs = Rule::on("/sync", Fault::Stall { after_head: false }).method("POST");
+            state.rules.push(hangs);
+            asked(&state)
+        };
         tokio::time::timeout(Duration::from_secs(30), async {
-            while asked() == before {
+            while asked(&self.state.lock().unwrap()) == before {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         })

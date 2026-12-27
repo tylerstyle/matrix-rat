@@ -17,7 +17,8 @@ use crate::input::{
 use crate::manage::{Click, InfoRow, PERMISSIONS_NOT_YET, RoleChooser};
 use crate::matrix::{
     Change, ManageCmd, ManageEvent, MatrixCmd, MatrixEvent, MatrixHandle, MemberRole, Membership,
-    RoomCategory, RoomDetails, RoomKnockRequest, RoomMember, RoomSummary, UserProfile,
+    RoomCategory, RoomDetails, RoomKnockRequest, RoomMember, RoomSummary, SpaceChild, SpaceDetails,
+    UserProfile,
 };
 use crate::modal::Modal;
 use crate::model::{ItemRef, Message, RoomKind, RoomPower};
@@ -1155,7 +1156,17 @@ fn a_question_in_room_info_ends_where_the_permissions_are_not_known() {
         declinable: true,
         ..RoomKnockRequest::default()
     }];
+    details.space = Some(SpaceDetails {
+        children: vec![SpaceChild {
+            room_id: "!inside:example.org".into(),
+            name: "inside".into(),
+            ..SpaceChild::default()
+        }],
+        more: false,
+        can_edit: true,
+    });
     for (row, step, stays) in [
+        (InfoRow::Child(0), Click::ChildRemove, false),
         (InfoRow::Member(1), Click::MemberRemove, false),
         (InfoRow::Member(2), Click::MemberUnban, false),
         (InfoRow::KnockRequest(0), Click::KnockDecline, false),
@@ -1184,6 +1195,13 @@ fn a_question_in_room_info_ends_where_the_permissions_are_not_known() {
             let what = format!("{step:?}, {pending}\n{}", seat.text());
             let asks = ui::question_words(&seat.app).is_some();
             assert_eq!(asks, stays || !pending, "{what}");
+            // Pressed anew it says why it does not ask.
+            if !asks {
+                seat.app.perform(Action::Manage(step));
+                seat.draw();
+                assert_eq!(ui::question_words(&seat.app), None, "{what}");
+                assert_eq!(seat.error(), Some(PERMISSIONS_NOT_YET));
+            }
         }
     }
 }
