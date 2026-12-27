@@ -1187,9 +1187,9 @@ fn event_id(message: &Message) -> Option<&str> {
 /// reaches the interface in fewer snapshots than messages, and the last one has them
 /// all, newest last. (`forward` sends the whole timeline with every snapshot.) It
 /// pins the outcome, not how it comes about: one sync is likely one diff batch anyway.
-/// That `forward` needs no batching of its own rests on matrix-sdk-ui 0.19.1's subscriber
-/// merging every diff waiting at each poll; `measure_snapshots_of_bursts` shows it (126
-/// pages back over 5000 messages: 2 to 4 snapshots).
+/// That `forward` needs no batching of its own rests on matrix-sdk-ui's subscriber merging
+/// every diff waiting at each poll; `measure_snapshots_of_bursts` shows it (with 0.19.1: 126
+/// pages back over 5000 messages, 2 to 4 snapshots).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_burst_of_messages_reaches_the_interface_in_fewer_snapshots() {
     const BURST: usize = 60;
@@ -1610,7 +1610,7 @@ async fn a_request_for_older_messages_right_after_an_answer_is_answered() {
 /// Not a measurement: messages that come into a room's timeline while it is empty and
 /// its first page of older ones is on its way are all shown once the room has paged back
 /// to its start. The timeline shows only the last 20 items of what comes into it while
-/// empty, and a page that ends at the start shows no more of them (matrix-sdk-ui 0.19.1);
+/// empty, and a page that ends at the start shows no more of them (matrix-sdk-ui);
 /// the room said it had reached its start with all but its last messages hidden. The
 /// first page finds nothing and waits for a token (3 s) while the messages come in.
 #[tokio::test(flavor = "multi_thread")]

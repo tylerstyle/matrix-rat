@@ -88,7 +88,7 @@ const EMOTE_DOWNLOAD: u64 = 1024 * 1024;
 /// Why a picture is not shown when the details are of no use to the user.
 const FAILED: &str = "could not be loaded";
 /// Server name `matrix-sdk`'s send queue uses for locally cached media before upload
-/// (`matrix_sdk::media::LOCAL_MXC_SERVER_NAME`, private in `matrix-sdk` 0.20.0).
+/// (`matrix_sdk::media::LOCAL_MXC_SERVER_NAME`, which is private).
 const LOCAL_SEND_QUEUE_SERVER: &str = "send-queue.localhost";
 /// Reserved synthetic server name for verified encrypted media entries cached in the SDK
 /// media store under a SHA-256 digest of `(url, ciphertext_sha256, key, iv)`. Refused as

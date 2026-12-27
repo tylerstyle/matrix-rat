@@ -23,10 +23,9 @@ const LOG_NAME: &str = "matrix-rat.log";
 
 /// What is logged unless `MATRIX_RAT_LOG` says otherwise: this program's own notes, and
 /// nothing from the libraries. Most of the SDK's warnings and errors carry room, user,
-/// device or event ids, or an error as it came (in matrix-sdk 0.20 about three in four),
-/// and the spans around them add more ids to every line; so do new crates of the SDK, and
-/// a filter by target cannot name them in advance. This program logs every failure it
-/// handles itself, by kind and without those.
+/// device or event ids, or an error as it came, and the spans around them add more ids to
+/// every line; so do new crates of the SDK, and a filter by target cannot name them in
+/// advance. This program logs every failure it handles itself, by kind and without those.
 const DEFAULT_FILTER: &str = "off,matrix_rat=info";
 
 /// Starts logging to `<log_dir>/matrix-rat.log` (rotated daily, the last [`KEEP_LOGS`]
@@ -182,9 +181,11 @@ impl ThreadLog {
             }
         }
 
-        // With a second subscriber registered, tracing asks this one too at every call
-        // site, whatever another test's thread made of the call site before (as in the
-        // gateway's test of its log).
+        // tracing remembers for each call site whether anyone listens. While one subscriber
+        // is registered, it asks the thread that reaches a call site first: another test's
+        // thread, without a subscriber, would make a call site the tests share silent for
+        // good. With a second one registered (it takes nothing) it asks every registered
+        // subscriber, this one among them; and what was remembered before is asked anew.
         let second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
         let written = Written::default();
         let writer = written.clone();

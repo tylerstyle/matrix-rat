@@ -75,8 +75,8 @@ pub async fn open(room: &Room, root: &str) -> Result<Timeline> {
 /// previewed (the number of replies is the server's, and still counts it).
 pub fn summary(content: &MsgLikeContent, ignored: &HashSet<OwnedUserId>) -> Option<ThreadSummary> {
     let summary = content.thread_summary.as_ref()?;
-    // Every reply was deleted (matrix-sdk-ui 0.20 keeps the summary then, with no
-    // replies and no newest one): nothing to announce.
+    // Every reply was deleted (the SDK keeps the summary then, with no replies and no
+    // newest one): nothing to announce.
     if summary.num_replies == 0 {
         return None;
     }
@@ -593,9 +593,9 @@ mod tests {
         assert_eq!(shown(InTheClear, None), "as edited");
     }
 
-    /// Since matrix-sdk-ui 0.20 a root whose replies were all deleted keeps a summary,
-    /// with no replies and no newest one: it shows no thread line. One whose newest
-    /// reply is not known (yet) shows its count alone.
+    /// A root whose replies were all deleted keeps a summary, with no replies and no newest
+    /// one: it shows no thread line. One whose newest reply is not known (yet) shows its
+    /// count alone.
     #[test]
     fn a_thread_without_replies_shows_no_line() {
         let root = |num_replies| MsgLikeContent {

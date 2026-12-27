@@ -1,6 +1,6 @@
 //! Keeping the sync going when it fails, without a hot loop and without a blinking bar.
 //!
-//! matrix-sdk-ui's own offline mode (0.20) starts the sync again as soon as the server
+//! matrix-sdk-ui's own offline mode starts the sync again as soon as the server
 //! answers `/versions`: at once, however often the sync fails. On an iPhone (2026-12-03)
 //! the browser could not take in a big batch of the room list; the sync failed, started
 //! again and got the same batch, about once a second until the app was closed, and the bar
