@@ -5,14 +5,16 @@
 use std::time::Duration;
 
 use super::App;
-use crate::matrix::{MatrixCmd, Unsent, Waited};
+use crate::matrix::{MatrixCmd, UNNAMED_ROOM, Unsent, Waited};
+use crate::model::Room;
 use crate::time::Instant;
 
 /// The most rooms that are named.
 const NAMED: usize = 3;
 /// The most of a room's name, in columns.
 const NAME: usize = 40;
-/// So long it waits for those to be listed: the server sends a long list bit by bit.
+/// So long it waits for those to be listed with their names: the server sends a long list bit
+/// by bit.
 const LISTED: Duration = Duration::from_secs(10);
 
 /// What was not told yet, and when it came.
@@ -28,7 +30,8 @@ impl App {
     /// Tells what waited, once the rooms to name are listed. It stays until it is read if not
     /// all of it came back.
     pub(super) fn tell_waited(&mut self) {
-        let listed = |id: &str| self.rooms.iter().any(|room| room.id == id);
+        let named = |room: &Room| room.name != UNNAMED_ROOM;
+        let listed = |id: &str| self.rooms.iter().any(|room| room.id == id && named(room));
         let ready = |(waited, since): &mut (Waited, Instant)| {
             let mut named = waited.rooms.iter().take(NAMED);
             named.all(|(id, _)| listed(id)) || since.elapsed() >= LISTED
@@ -209,9 +212,12 @@ mod tests {
         let (mut app, mut commands) = app();
         app.on_matrix(MatrixEvent::Waited(in_rooms(&[("!a", 1), ("!b", 2)])));
         // The server sends a long list bit by bit.
-        app.on_matrix(MatrixEvent::Rooms(vec![room("!a", "Ann")]));
-        app.on_tick();
-        assert_eq!((toast(&app), told(&mut commands)), ("", 0));
+        for unnamed in [vec![], vec![room("!b", UNNAMED_ROOM)]] {
+            let ann = vec![room("!a", "Ann")];
+            app.on_matrix(MatrixEvent::Rooms([ann, unnamed].concat()));
+            app.on_tick();
+            assert_eq!((toast(&app), told(&mut commands)), ("", 0));
+        }
         let rooms = || vec![room("!a", "Ann"), room("!b", "The\u{202e} club")];
         app.on_matrix(MatrixEvent::Rooms(rooms()));
         assert_eq!(

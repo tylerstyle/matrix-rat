@@ -415,6 +415,8 @@ impl OfflineDrafts {
     /// ([`Self::replaces_nothing`]).
     pub(super) fn a_new_store_comes(&mut self) {
         self.store_is_new = true;
+        // (A run that is killed leaves the file as it is, and the next one goes by it.)
+        self.file_changed |= self.file_waits.values().any(|draft| !draft.below_stored);
         let kept = self.by_owner.values_mut();
         let kept = kept.flat_map(|bucket| [&mut bucket.dirty, &mut bucket.resend_only]);
         for drafts in kept.chain([&mut self.file_waits]) {
@@ -2157,6 +2159,10 @@ impl App {
         self.offline_drafts.file_waits.clear();
         self.offline_drafts.applied_file_owner = Some(user_id.to_owned());
         let in_file = drafts.len();
+        // It speaks of a store that is gone: a run that is killed before the new one has these
+        // must not leave it so to the next.
+        let outdated =
+            self.offline_drafts.store_is_new && drafts.iter().any(|draft| !draft.below_stored);
         for draft in drafts {
             if !draft.room_id.is_empty() {
                 let scope = (draft.room_id, draft.thread);
@@ -2169,7 +2175,7 @@ impl App {
         }
         self.offline_drafts.no_file_due();
         let waits = self.offline_drafts.file_waits.len();
-        self.offline_drafts.file_changed = waits == 0 || waits < in_file;
+        self.offline_drafts.file_changed = waits == 0 || waits < in_file || outdated;
         true
     }
 

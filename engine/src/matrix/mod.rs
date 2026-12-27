@@ -6923,6 +6923,10 @@ impl Previews {
     }
 }
 
+/// What the SDK calls a room of which it knows neither a name nor another member: so may one
+/// that has just come into the list, for a moment.
+pub(crate) const UNNAMED_ROOM: &str = "Empty Room";
+
 /// The room's name as the SDK knows it, without mutating its cache.
 ///
 /// Returns `room.cached_display_name()` when present. Otherwise computes a provisional
@@ -9851,7 +9855,7 @@ mod tests {
             .unwrap();
         assert!(room.cached_display_name().is_none());
 
-        assert_eq!(room_display_name(&room), "Empty Room");
+        assert_eq!(room_display_name(&room), UNNAMED_ROOM);
         assert!(
             room.cached_display_name().is_none(),
             "reading a provisional name must not write cached_display_name"

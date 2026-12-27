@@ -3253,6 +3253,24 @@ fn a_drafts_file_from_before_the_end_replaces_nothing_in_the_new_store() {
         }
     }
 
+    // Nor in the next run, if this one is killed before the store has taken it (which takes
+    // nothing for a room the client does not know yet).
+    for merged_first in [false, true] {
+        let mut run = Run::new(false);
+        run.store.full = true;
+        if merged_first {
+            run.read_file(KEPT, false);
+            run.app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+        } else {
+            run.new_device_with(WAITED);
+            run.read_file(KEPT, false);
+        }
+        let left = run.app.take_pending_drafts_left();
+        let left = left.expect("the file is written anew").drafts;
+        let left: Vec<_> = left.iter().map(|it| (&*it.text, it.below_stored)).collect();
+        assert_eq!(left, [(KEPT, true)], "{merged_first}");
+    }
+
     let mut run = Run::new(false);
     run.crash();
     let draft = PendingDraft {

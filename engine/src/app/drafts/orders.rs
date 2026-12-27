@@ -92,6 +92,9 @@ struct World {
     field: bool,
     /// The user begins with a command more often than others do.
     commands_often: bool,
+    /// As a session ends for good, messages wait to be sent, which are drafts in the store of
+    /// the next one (`matrix::waited`). With dice of their own.
+    waiting: Option<Dice>,
     /// What the store holds is in the drafts file as well. That is read soon, and the store
     /// tells its draft late, and takes nothing at first.
     from_both: bool,
@@ -191,6 +194,7 @@ impl World {
         let mut world = Self {
             quick: dice.one_in(2),
             field: false,
+            waiting: None,
             commands_often: false,
             from_both: false,
             dice,
@@ -754,6 +758,7 @@ impl World {
                 }
             }
             self.store.clear();
+            self.what_waited_is_there();
         }
         self.told(match end {
             End::ForGood => MatrixEvent::NeedLogin {
@@ -780,6 +785,21 @@ impl World {
         self.session = false;
         // The rooms come anew.
         self.listed.clear();
+    }
+
+    /// The new store has drafts the app knows nothing of.
+    fn what_waited_is_there(&mut self) {
+        let Some(mut dice) = self.waiting.take() else {
+            return;
+        };
+        for scope in Self::scopes() {
+            if dice.one_in(2) {
+                let word = self.word(&scope);
+                self.steps.push(format!("  {word} waited in {scope:?}"));
+                self.store.insert(scope, word);
+            }
+        }
+        self.waiting = Some(dice);
     }
 
     /// The app is closed (`finish_drafts_and_worker_at_quit`), and started again.
@@ -1678,8 +1698,9 @@ impl World {
 }
 
 /// Goes through an order of up to 60 steps for each number. `field`: typed in the browser.
-/// (Nothing else is another then: each number stands for the same order as ever.)
-fn go_through(seeds: impl ExactSizeIterator<Item = u64>, field: bool) {
+/// (Nothing else is another then: each number stands for the same order as ever.) `waiting`:
+/// see [`World::waiting`].
+fn go_through(seeds: impl ExactSizeIterator<Item = u64>, field: bool, waiting: bool) {
     let orders = seeds.len();
     let begun = Instant::now();
     // The shortest of each kind of failure (what, and after which step), and how many.
@@ -1688,6 +1709,7 @@ fn go_through(seeds: impl ExactSizeIterator<Item = u64>, field: bool) {
         std::panic::catch_unwind(|| {
             let mut world = World::new(seed, tell);
             world.field = field;
+            world.waiting = waiting.then_some(Dice(!seed));
             for _ in 0..10 + world.dice.below(50) {
                 world.step();
             }
@@ -1741,7 +1763,16 @@ const ORDERS: u32 = 200;
 #[test]
 fn a_draft_survives_whatever_order_things_happen_in() {
     for field in [false, true] {
-        go_through((0..ORDERS).map(u64::from), field);
+        go_through((0..ORDERS).map(u64::from), field, false);
+    }
+}
+
+/// Nor is what waited to be sent as a session ended for good, which is a draft in the store of
+/// the next one before the app hears of that.
+#[test]
+fn what_waited_at_the_end_of_a_session_survives_whatever_order_things_happen_in() {
+    for field in [false, true] {
+        go_through((0..ORDERS).map(u64::from), field, true);
     }
 }
 
@@ -1760,6 +1791,6 @@ const FAILED_ONCE: [u64; 83] = [
 #[test]
 fn a_draft_survives_the_orders_that_lost_one_before() {
     for field in [false, true] {
-        go_through(FAILED_ONCE.into_iter(), field);
+        go_through(FAILED_ONCE.into_iter(), field, false);
     }
 }
