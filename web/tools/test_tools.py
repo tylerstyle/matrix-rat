@@ -1794,7 +1794,7 @@ let [page, loaded] = ["", false];
 const [hers, his] = ["0a", "1b"].map((byte) => `mr-${byte.repeat(12)}`);
 const login = (store, user) => ({
   databases: [store, `${store}::crypto`],
-  entries: [["mr.homeserver", page], ["mr.session", JSON.stringify({ store, user, homeserver: page })], ["mr.passphrase", store.repeat(2)]],
+  entries: [["mr.homeserver", page], ["mr.session", JSON.stringify({ store, user, homeserver: page })], ["mr.passphrase", `passphrase-${store.slice(3, 7)}`]],
 });
 let kept = { databases: how === "keeps nothing" ? [] : ["one"], entries: [] };
 const PARTS = {

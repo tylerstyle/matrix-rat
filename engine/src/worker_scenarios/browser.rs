@@ -120,7 +120,8 @@ async fn write(app: &mut App, id: &str, text: &str) -> Result<(), String> {
     queued.await?
 }
 
-/// Whether `client` can read the message that comes next in a room, which has to be `text`.
+/// Whether `client` can read the message `text` once it comes in a room. (Any that it cannot read
+/// is that one.)
 async fn reads(client: &Client, room: &RoomId, text: &str) -> Result<bool, String> {
     let next = async {
         loop {
@@ -133,7 +134,7 @@ async fn reads(client: &Client, room: &RoomId, text: &str) -> Result<bool, Strin
                 let event = serde_json::from_str(event.raw().json().get());
                 let event: serde_json::Value = event.unwrap_or_default();
                 match event["type"].as_str() {
-                    Some("m.room.message") => return Ok(event["content"]["body"] == text),
+                    Some("m.room.message") if event["content"]["body"] == text => return Ok(true),
                     Some("m.room.encrypted") => return Ok(false),
                     _ => {}
                 }
@@ -142,6 +143,14 @@ async fn reads(client: &Client, room: &RoomId, text: &str) -> Result<bool, Strin
     };
     let ended = rt::timeout(AT_MOST, next).await;
     ended.unwrap_or_else(|_| Err("waited too long for a message elsewhere".to_owned()))
+}
+
+/// Writes in a room with a connection, until `reader` has read it.
+async fn says(app: &mut App, room: &Room, reader: &Client, text: &str) -> Result<(), String> {
+    write(app, room.room_id().as_str(), text).await?;
+    let can = reads(reader, room.room_id(), text).await?;
+    can.then_some(())
+        .ok_or_else(|| format!("{text:?} cannot be read, and there was a connection"))
 }
 
 async fn lively_room(cast: &Cast, app: &mut App) -> Result<String, String> {
@@ -175,14 +184,29 @@ async fn written_while_offline(cast: &Cast, app: &mut App) -> Result<String, Str
     };
     app.until("the join", is_joined).await?;
     open(app, &id).await?;
-    write(app, &id, "before").await?;
-    if !reads(&bob, room.room_id(), "before").await? {
-        return Err("what is written with a connection cannot be read".to_owned());
-    }
+    says(app, &room, &bob, "hello").await?;
 
     let (mut seen, mut all) = (Vec::new(), true);
-    for asleep in [false, true] {
-        let how = if asleep { "after a sleep" } else { "by itself" };
+    for (asleep, how, asks, answer) in [
+        (false, "by itself", "are you there", "yes"),
+        (true, "after a sleep", "and now", "still"),
+    ] {
+        // Bob asks and ann answers. With the key of his message the app has all that the server
+        // had to say of anybody's devices, and with hers it has asked for those. Otherwise news
+        // from before the outage could have it ask for bob's after it.
+        room.send(RoomMessageEventContent::text_plain(asks))
+            .await
+            .map_err(|err| format!("a message: {}", kind(&err)))?;
+        let is_read = |event| match event {
+            MatrixEvent::Timeline { messages, .. } => {
+                let asked = messages.iter().any(|message| message.body == asks);
+                asked.then_some(())
+            }
+            _ => None,
+        };
+        app.until("bob's question", is_read).await?;
+        says(app, &room, &bob, answer).await?;
+
         stage("cut").await?;
         write(app, &id, how).await?;
         // (The SDK encrypts it once, and tries to send it three times, over two seconds. With the
@@ -221,10 +245,7 @@ async fn logs_out(cast: &Cast, app: &mut App) -> Result<String, String> {
     let id = room.room_id().to_string();
     app.until("ann's room", |event| listed(event, &id)).await?;
     open(app, &id).await?;
-    write(app, &id, "hers").await?;
-    if !reads(&elsewhere, room.room_id(), "hers").await? {
-        return Err("ann's message did not come".to_owned());
-    }
+    says(app, &room, &elsewhere, "hers").await?;
     stage("look").await?;
     app.worker.send(MatrixCmd::Logout);
     let is_out = |event| matches!(event, MatrixEvent::LoggedOut).then_some(());
