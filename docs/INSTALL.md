@@ -170,8 +170,9 @@ older one leaves it alone and names the version you need.
 ## Removing it
 
 Have your recovery key at hand, then choose **Log out** in the settings (`F2`). That ends the session
-on the server and deletes the messages and encryption keys on this machine. The keys may exist nowhere
-else: [ENCRYPTION.md](ENCRYPTION.md) says how to back them up first.
+on the server and deletes the messages and encryption keys on this machine, with your drafts and whatever
+has not been sent yet. The keys may exist nowhere else: [ENCRYPTION.md](ENCRYPTION.md) says how to back
+them up first.
 
 Then delete the program. What is left are your settings in `~/.config/matrix-rat`, logs in
 `~/.local/state/matrix-rat`, and a small rest in `~/.local/share/matrix-rat`. If you use

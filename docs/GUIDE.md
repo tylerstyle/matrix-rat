@@ -76,7 +76,8 @@ You are then logged in, verified, and have your keys. `Esc` stops at any step.
   password, your login, and who you write to and when. Encrypted messages stay unreadable. The login
   screen warns you. Without `http://` typed, matrix-rat goes over `https://` only.
 - **If your session expires**, log in again with the same account. For another account, choose
-  **Log out** first, or [use a second profile](SETTINGS.md#several-accounts).
+  **Log out** first, or [use a second profile](SETTINGS.md#several-accounts). **Log out** drops
+  [what has not been sent](#when-a-message-does-not-go-out).
 - **If a login cannot be completed**, matrix-rat logs it out again, so that no stray device stays on
   your account. If that fails, too, it says so. Sign the device out in your list of sessions then.
 
@@ -235,7 +236,11 @@ somebody else's message. **Until you have dealt with it, what you send after it 
 If your session ends for good while messages wait, because you signed it out from another device, say, they
 are not sent. After the next login with the same account, each text is a draft in its room again. Files,
 reactions, edits and the like cannot come back, nor more text than fits into a draft. matrix-rat tells you
-how many there were.
+how many there were. If the session had only expired and you log in again, everything goes out as usual.
+
+**Logging out drops what has not been sent**, in every room, and your drafts with it. The question before it
+warns you of messages that still wait, also in rooms you have not opened since the start. If matrix-rat
+cannot tell whether any do, it warns you as well.
 
 Others see that you are typing only while you really type. Typing notices and read receipts can be turned
 off in the [settings](SETTINGS.md).
@@ -523,8 +528,8 @@ Select a member in the room info. What you may not do is not offered.
 
 `Del` on somebody else's message deletes it for everybody, and asks for a reason first.
 
-Before you make somebody an admin, or give a role that you could not take back, matrix-rat asks once more. It
-also asks when you give up your own role as the last admin.
+Before you make somebody an admin, or give a role that you could not take back, matrix-rat asks once more, and
+says when it is for good. It also asks when you give up your own role as the last admin.
 
 ### Commands for rooms and people
 
