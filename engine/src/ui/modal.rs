@@ -802,7 +802,6 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
     // A logout to confirm asks on its row, where it was pressed: beside the label, or on the
     // lines below it that show the account otherwise. Else the question stands with the words.
     let asking = app.question() == Some(&About::Logout);
-    let caught = asking && menu.logout_caught;
     let question = crate::text::wrap_at_spaces(logout_again(app.key_bar), widths.wrap_w);
     // The lines of the list that it takes there, if they have room for it.
     let question_lines = match lines.get(selected_first) {
@@ -835,8 +834,8 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
     // Where the rows scroll, the question before a logout has its lines before it is asked:
     // asking moves nothing.
     if !fits && menu.current() == Setting::Logout && app.worker_live() {
-        let may = caught || app.may_catch();
-        let most = logout_words(app, question_lines.is_some(), may, hint_width).len();
+        let caught = menu.logout_caught || app.may_catch();
+        let most = logout_words(app, question_lines.is_some(), caught, hint_width).len();
         hint_lines = hint_lines.max(hint_rows(most));
     }
     let mut visible = if fits {
@@ -907,7 +906,7 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
     // What the selected row does, at the bottom.
     let hint_top = if airy && fits { listed + 1 } else { listed };
     let asked = asking.then(|| {
-        let words = logout_words(app, in_row, caught, hint_width);
+        let words = logout_words(app, in_row, menu.logout_caught, hint_width);
         let rows = words.len() as u16;
         let at = if hint_top + rows <= inner.height {
             hint_top..hint_top + rows

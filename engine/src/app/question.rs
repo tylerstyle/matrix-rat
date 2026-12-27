@@ -874,6 +874,24 @@ mod tests {
         assert!(done(&mut commands));
     }
 
+    /// End on "Log out", the last row: somebody looks around, and answers nothing.
+    #[test]
+    fn a_list_key_takes_the_logout_back_also_where_the_list_ends() {
+        for code in [KeyCode::End, KeyCode::PageDown] {
+            let [_, (words, mut app, mut commands)] = asking_windows();
+            enter(&mut app);
+            assert!(on_screen(&mut app, SIZE).contains(words), "{code:?}");
+            press(&mut app, code);
+            let Some(Modal::Settings(menu)) = &app.modal else {
+                panic!("{code:?}");
+            };
+            assert_eq!(menu.current(), Setting::Logout, "{code:?}");
+            assert!(!on_screen(&mut app, SIZE).contains(words), "{code:?}");
+            enter(&mut app);
+            assert!(!done(&mut commands), "{code:?}");
+        }
+    }
+
     #[test]
     fn a_question_without_room_for_its_words_is_over() {
         // Too narrow for the words, and for anything.

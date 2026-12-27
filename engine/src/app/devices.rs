@@ -2,7 +2,6 @@
 //! message that could not be decrypted: actions, keys and worker events.
 
 use super::App;
-use super::question::About;
 use crate::devices::{
     Click, ExportForm, ImportForm, KeysStage, Rename, SessionStage, SessionsPopup, SignOut,
     check_passphrase, key_file_path, label, no_recovery_key_reason, wants_recovery_key,
@@ -1164,9 +1163,8 @@ impl App {
             DevicesEvent::Catching { state, .. } => self.on_catching(state),
             DevicesEvent::Catch { request, outcome } => self.on_catch(request, outcome),
             DevicesEvent::CatchesAfterLogout { request, caught } => {
-                // For a question that is no longer asked: nothing.
-                if self.question() == Some(&About::Logout)
-                    && let Some(Modal::Settings(menu)) = &mut self.modal
+                // Of the question that was asked last. (Where that is over, nothing shows it.)
+                if let Some(Modal::Settings(menu)) = &mut self.modal
                     && menu.logout_asked == Some(request)
                 {
                     menu.logout_asked = None;
