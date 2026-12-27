@@ -3898,6 +3898,16 @@ mod tests {
         assert!(!popup.question_stands(&remove));
         let chat = Confirm::NewChat("@bob:example.org".into());
         assert!(popup.question_stands(&chat));
+        // (Of somebody else it is not, and those who are not banned cannot be let in again.)
+        popup.select(InfoRow::Member(0));
+        assert!(!popup.question_stands(&chat));
+        popup.select(InfoRow::Member(1));
+        let unban = Confirm::Unban("@bob:example.org".into());
+        assert!(!popup.question_stands(&unban));
+        let mut banned = list.clone();
+        banned.members[1].unbannable = true;
+        popup.set_details(banned);
+        assert!(popup.question_stands(&unban) && popup.question_stands(&chat));
         popup.set_details(details(&[("alice", false)]));
         assert!(!popup.question_stands(&chat));
         // It is about the row that is selected, and only while nothing is under way.
@@ -3914,6 +3924,40 @@ mod tests {
         plain.can_set_topic = false;
         popup.set_details(plain);
         assert!(popup.editing.is_none() && popup.error.is_some());
+    }
+
+    /// The one that is highlighted, if it is on our own server and we may change them.
+    #[test]
+    fn a_question_about_an_address_is_about_one_that_can_be_deleted() {
+        let mut popup = InfoPopup::new("!r:example.org", "Rats", RoomKind::Room);
+        let mut list = details(&[("alice", true)]);
+        list.canonical_alias = Some("#main:elsewhere.org".into());
+        list.local_aliases = vec!["#rats:example.org".into(), "#mice:example.org".into()];
+        list.settings_power.can_aliases = true;
+        popup.set_details(list.clone());
+        let entries = address_entries(&list);
+        for (at, entry) in entries.iter().enumerate() {
+            popup.setting_view = Some(SettingSubview::Addresses {
+                input: LineEdit::new(),
+                focus: 1,
+                selected: at,
+                error: None,
+                notice: None,
+            });
+            for other in &entries {
+                let may = other.alias == entry.alias && entry.is_local;
+                assert_eq!(popup.may_delete(&other.alias), may);
+            }
+            popup.busy = Some("Saving…");
+            assert!(!popup.may_delete(&entry.alias));
+            popup.busy = None;
+            popup.details.as_mut().unwrap().settings_power.can_aliases = false;
+            assert!(!popup.may_delete(&entry.alias));
+            popup.set_details(list.clone());
+        }
+        assert_eq!(entries.iter().filter(|entry| entry.is_local).count(), 2);
+        popup.setting_view = None;
+        assert!(!popup.may_delete("#rats:example.org"));
     }
 
     #[test]

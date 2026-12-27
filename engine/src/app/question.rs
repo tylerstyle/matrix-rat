@@ -523,10 +523,13 @@ mod tests {
         InputEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
         MouseEventKind,
     };
-    use crate::matrix::{DevicesCmd, DevicesEvent, MatrixCmd, MatrixEvent, MatrixHandle};
+    use crate::matrix::{
+        DevicesCmd, DevicesEvent, MatrixCmd, MatrixEvent, MatrixHandle, RoomMember,
+    };
     use crate::menu::{Anchor, Item, Menu, Target};
     use crate::modal::SettingsMenu;
     use crate::model::ItemRef;
+    use crate::people::{UserAction, UserInfoRow};
     use crate::platform::Platform;
     use crate::time::given::GivenClock;
     use crate::ui::hit::HitId;
@@ -841,6 +844,81 @@ mod tests {
             assert_eq!(About::Logout.stands_in(&app), stands);
             assert!(!About::Entry(delete).stands_in(&app));
         }
+        // The role that is chosen, of whom it is to be chosen for.
+        let member = RoomMember {
+            user_id: "@alice:example.org".into(),
+            ..RoomMember::default()
+        };
+        let mut chooser = RoleChooser::new(&member, true, 100, 1);
+        assert!(chooser.select(1));
+        let level = chooser.chosen().unwrap().0;
+        let list = fixtures()
+            .into_iter()
+            .find(|it| it.name == "user info idle");
+        (list.unwrap().setup)(&mut app);
+        let Some(Modal::UserInfo(popup)) = &mut app.modal else {
+            panic!("user info");
+        };
+        popup.role_chooser = Some(chooser);
+        for (user_id, level, stands) in [
+            ("@alice:example.org", level, true),
+            ("@alice:example.org", level + 1, false),
+            ("@bob:example.org", level, false),
+        ] {
+            let user_id = user_id.to_owned();
+            let about = About::LastAdmin { user_id, level };
+            assert_eq!(about.stands_in(&app), stands);
+        }
+    }
+
+    /// Each at its own row, of the one the window is about, and not while something is under way.
+    #[test]
+    fn a_question_in_user_info_is_about_its_row() {
+        const BOB: &str = "@bob:example.org";
+        let mut app = App::demo();
+        let list = fixtures()
+            .into_iter()
+            .find(|it| it.name == "user info idle");
+        (list.unwrap().setup)(&mut app);
+        let ctx = app.user_info_ctx(BOB);
+        let to: [(UserAction, fn(String) -> Confirm); 4] = [
+            (UserAction::DirectChat, Confirm::NewChat),
+            (UserAction::IgnoreToggle, Confirm::Ignore),
+            (UserAction::Kick, Confirm::Remove),
+            (UserAction::Unban, Confirm::Unban),
+        ];
+        let mut seen = 0;
+        for banned in [false, true] {
+            let Some(Modal::UserInfo(popup)) = &mut app.modal else {
+                panic!("user info");
+            };
+            popup.initial_member = Some(RoomMember {
+                user_id: BOB.into(),
+                banned,
+                removable: !banned,
+                unbannable: banned,
+                ..RoomMember::default()
+            });
+            for at in 0..popup.rows(&ctx).len() {
+                for busy in [None, Some("Saving…")] {
+                    let Some(Modal::UserInfo(popup)) = &mut app.modal else {
+                        panic!("user info");
+                    };
+                    popup.select(at, &ctx);
+                    popup.busy = busy;
+                    let row = popup.current(&ctx);
+                    for (action, question) in to {
+                        let its = row == Some(UserInfoRow::Action(action)) && busy.is_none();
+                        seen += usize::from(its);
+                        let about = |user_id: &str| About::Row(question(user_id.to_owned()));
+                        assert_eq!(about(BOB).stands_in(&app), its, "{action:?}");
+                        assert!(!about("@eve:example.org").stands_in(&app), "{action:?}");
+                    }
+                }
+            }
+        }
+        // (Two rows are there in both.)
+        assert_eq!(seen, 6);
     }
 
     /// The app as it is used: a menu with "Delete" and the settings at "Log out", each with

@@ -1794,16 +1794,12 @@ impl App {
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
             return;
         };
-        if info.busy.is_some() || self.asking.opened_the_window() {
+        if info.busy.is_some() {
             return;
         }
         info.error = None;
         info.notice = None;
         let room_id = info.room_id.clone();
-        // Whatever else is asked at this row, this does not answer it.
-        if !matches!(row, InfoRow::Leave | InfoRow::RemoveFromSpace) {
-            self.asking.withdraw();
-        }
         // Nothing is changed, shown as changed or asked about where there is no
         // account to do it with.
         let sends = !matches!(

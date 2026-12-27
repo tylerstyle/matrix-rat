@@ -36,7 +36,7 @@ use crate::people::{UserAction, UserInfoRow};
 use crate::platform::Platform;
 use crate::time::given::GivenClock;
 use crate::ui;
-use crate::ui::hit::HitId;
+use crate::ui::hit::{HitId, InputTarget};
 use crate::verify::GUARD;
 
 /// Terminals and phones, upright, sideways and with the keyboard up.
@@ -2489,6 +2489,11 @@ fn press(screen: &mut Screen, key: KeyEvent) {
     screen.app.on_event(InputEvent::Key(key));
 }
 
+fn press_and_see(screen: &mut Screen, key: KeyEvent) {
+    press(screen, key);
+    screen.draw();
+}
+
 /// Two presses in one go, before the app comes to draw anything.
 #[test]
 fn presses_before_the_next_frame_only_ask_about_people() {
@@ -2631,6 +2636,251 @@ fn a_question_about_somebody_gives_way_to_what_else_is_pressed_there() {
         let sent = screen.sent();
         assert!(sent.is_empty(), "{with}: {sent:?}");
     }
+}
+
+/// Clicks `target`, wherever it is on the screen now, a while after the last click.
+fn click_on(screen: &mut Screen, target: HitId) {
+    let at = screen.app.hits.rect_of(target);
+    let at = at.unwrap_or_else(|| panic!("{target:?}\n{}", screen.text()));
+    screen.app.clicks_apart();
+    screen.tap((at.x + 1, at.y));
+}
+
+/// A ban or another role was begun at a member's row, and something is pressed there that asks
+/// first: the form or the list closes.
+#[test]
+fn a_question_about_a_member_closes_what_was_begun_at_their_row() {
+    let begun = |screen: &Screen| match &screen.app.modal {
+        Some(Modal::RoomInfo(info)) => info.ban_prompt.is_some() || info.role_chooser.is_some(),
+        _ => panic!("room info"),
+    };
+    let button = |click| HitId::Do(Action::Manage(click));
+    for begin in [Click::MemberBan, Click::MemberRole] {
+        for then in [Click::MemberIgnore, Click::MemberRemove, Click::MemberChat] {
+            let mut screen = Screen::open((120, 40), "extra: room info member selected", |_| ());
+            click_on(&mut screen, button(begin));
+            assert!(begun(&screen), "{begin:?}\n{}", screen.text());
+            click_on(&mut screen, button(then));
+            if then == Click::MemberChat {
+                there_is_no_chat(&mut screen);
+            }
+            let what = format!("{begin:?}, {then:?}\n{}", screen.text());
+            assert!(ui::question_words(&screen.app).is_some(), "{what}");
+            assert!(!begun(&screen), "{what}");
+        }
+    }
+}
+
+/// Something else is pressed at the row or the address that asks, and the window stays: it is
+/// no answer, and the question is over.
+#[test]
+fn a_question_about_people_goes_when_something_else_is_pressed_there() {
+    let slot = |slot| HitId::Do(Action::Manage(Click::SettingSlot(slot)));
+    let row = |at| HitId::Do(Action::Manage(Click::AddressRow(at)));
+    type Press = Box<dyn Fn(&mut Screen)>;
+    let click = |target: HitId| -> Press { Box::new(move |screen| click_on(screen, target)) };
+    let press = |code, mods| -> Press {
+        let key = InputEvent::Key(KeyEvent::new(code, mods));
+        Box::new(move |screen| screen.app.on_event(key.clone()))
+    };
+    let not_to_ban = |screen: &mut Screen| {
+        let Some(Modal::RoomInfo(info)) = &mut screen.app.modal else {
+            panic!("room info");
+        };
+        info.details.as_mut().unwrap().members[1].bannable = false;
+    };
+    let ways: [(&str, &str, Press); 5] = [
+        ("an address", "the address itself", click(row(3))),
+        ("an address", "to add one, with none typed", click(slot(1))),
+        (
+            "a member",
+            "the filter",
+            click(HitId::InputLabel(InputTarget::InfoFilter)),
+        ),
+        (
+            "a member",
+            "to ban who may not be banned",
+            press(KeyCode::Char('b'), KeyModifiers::ALT),
+        ),
+        (
+            "a room of a space",
+            "to suggest it",
+            press(KeyCode::Char(' '), KeyModifiers::NONE),
+        ),
+    ];
+    for (what, other, way) in ways {
+        let asking = asking_about_people().into_iter();
+        let (_, mut screen, key) = asking.into_iter().find(|it| it.0 == what).unwrap();
+        if what == "a member" {
+            not_to_ban(&mut screen);
+        }
+        if what == "an address" {
+            let Some(Modal::RoomInfo(info)) = &mut screen.app.modal else {
+                panic!("room info");
+            };
+            if let Some(SettingSubview::Addresses { input, .. }) = &mut info.setting_view {
+                input.clear();
+            }
+        }
+        press_and_see(&mut screen, key);
+        assert!(ui::question_words(&screen.app).is_some(), "{what}");
+        let window = screen.app.window_open();
+        way(&mut screen);
+        assert!(screen.app.window_open() == window, "{what}, {other}");
+        let left = ui::question_words(&screen.app);
+        assert_eq!(left, None, "{what}, {other}\n{}", screen.text());
+    }
+}
+
+/// What a row does on Enter opens another window, or is under way at once.
+#[test]
+fn enter_at_a_row_that_del_asks_about_leaves_no_question() {
+    for (what, mut screen, key) in asking_about_people() {
+        if !["a member", "a banned one", "a request", "a room of a space"].contains(&what) {
+            continue;
+        }
+        press_and_see(&mut screen, key);
+        assert!(ui::question_words(&screen.app).is_some(), "{what}");
+        press(
+            &mut screen,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        assert!(screen.app.question().is_none(), "{what}\n{}", screen.text());
+        screen.draw();
+        screen.key(KeyCode::Esc);
+        assert!(screen.app.question().is_none(), "{what}\n{}", screen.text());
+    }
+}
+
+/// A question stays at its row. One that is asked at another row while it is open leaves that
+/// row where it is, under the finger: for the clicks, and for keys that come in one go.
+#[test]
+fn a_question_at_another_row_leaves_that_row_where_it_is() {
+    let bob = |app: &mut App| {
+        let Some(Modal::UserInfo(popup)) = &mut app.modal else {
+            panic!("user info");
+        };
+        popup.initial_member = Some(RoomMember {
+            user_id: "@bob:example.org".into(),
+            name: "Bob".into(),
+            removable: true,
+            ..RoomMember::default()
+        });
+    };
+    let mut seen = 0;
+    for size in SIZES {
+        for other in ["Remove from room", "Direct chat"] {
+            let mut screen = Screen::open(size, "user info idle", bob);
+            let Some(at) = screen.find("Ignore user") else {
+                continue;
+            };
+            screen.tap(at);
+            assert!(ui::question_words(&screen.app).is_some(), "{size:?}");
+            let Some(at) = screen.find(other) else {
+                continue;
+            };
+            seen += 1;
+            screen.sent();
+            screen.app.clicks_apart();
+            // (Before the next frame, if the server is that fast.)
+            screen.app.on_event(InputEvent::Mouse(click(at)));
+            match other {
+                "Direct chat" => there_is_no_chat(&mut screen),
+                _ => screen.draw(),
+            }
+            let what = format!("{size:?}, {other}\n{}", screen.text());
+            assert!(ui::question_words(&screen.app).is_some(), "{what}");
+            assert_eq!(screen.find(other), Some(at), "{what}");
+        }
+    }
+    assert!(seen >= 12, "{seen}");
+
+    let del = KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE);
+    let mut screen = Screen::open((80, 24), "extra: room info member selected", |_| ());
+    press_and_see(&mut screen, del);
+    let at = screen.find("Carol").unwrap();
+    press(
+        &mut screen,
+        KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+    );
+    press_and_see(&mut screen, del);
+    assert!(ui::question_words(&screen.app).is_some());
+    // (The question names her, too.)
+    let row = screen.find("› Carol").unwrap().1;
+    assert_eq!(row, at.1, "{}", screen.text());
+}
+
+/// What the server says while something is asked may take a line above the row that asks: the
+/// row stays where it was pressed.
+#[test]
+fn the_row_that_asks_stays_where_it_is_when_a_line_comes_above_it() {
+    let bob = || RoomMember {
+        user_id: "@bob:example.org".into(),
+        name: "Bob".into(),
+        ..RoomMember::default()
+    };
+    // (In a window that shows not all of it, so that there is something to scroll.)
+    for (window, row, key) in [
+        ("user info idle", "Ignore user", KeyCode::Enter),
+        ("extra: room info member selected", "Bob", KeyCode::Delete),
+    ] {
+        let mut screen = Screen::open((60, 14), window, |app| {
+            let ctx = app.user_info_ctx("@bob:example.org");
+            if let Some(Modal::UserInfo(popup)) = &mut app.modal {
+                let ignore = UserInfoRow::Action(UserAction::IgnoreToggle);
+                let at = popup.rows(&ctx).iter().position(|row| *row == ignore);
+                popup.select(at.unwrap(), &ctx);
+            }
+        });
+        screen.key(key);
+        assert!(ui::question_words(&screen.app).is_some(), "{window}");
+        let at = screen.find(row).unwrap();
+        match &mut screen.app.modal {
+            // ("In room")
+            Some(Modal::UserInfo(popup)) => popup.initial_member = Some(bob()),
+            Some(Modal::RoomInfo(info)) => {
+                let mut details = info.details.clone().unwrap();
+                details.members.insert(0, bob());
+                details.members[0].user_id = "@aaron:example.org".into();
+                details.members[0].name = "Aaron".into();
+                info.set_details(details);
+            }
+            _ => panic!("{window}"),
+        }
+        for _ in 0..2 {
+            screen.draw();
+            let what = format!("{window}\n{}", screen.text());
+            assert!(ui::question_words(&screen.app).is_some(), "{what}");
+            assert_eq!(screen.find(row), Some(at), "{what}");
+        }
+    }
+}
+
+/// In a window of any size it is asked with all of its words, or not at all.
+#[test]
+fn a_question_about_people_is_asked_only_where_it_can_be_read() {
+    let mut asked = std::collections::BTreeMap::new();
+    for size in [18, 22, 26, 30, 36, 41, 60, 80]
+        .into_iter()
+        .flat_map(|width| (5..=16).map(move |height| (width, height)))
+    {
+        for (what, mut screen, key) in asking_about_people() {
+            screen.resize(size);
+            press_and_see(&mut screen, key);
+            let text = format!("{what}, {size:?}\n{}", screen.text());
+            let asks = ui::question_words(&screen.app);
+            let (yes, no) = asked.entry(what).or_insert((0, 0));
+            if let Some(words) = asks {
+                *yes += 1;
+                assert!(words_in_window(&screen).contains(&words), "{words}: {text}");
+            } else {
+                *no += 1;
+                assert!(!words_in_window(&screen).contains("again to"), "{text}");
+            }
+        }
+    }
+    let both = |(yes, no): &(i32, i32)| *yes > 0 && *no > 0;
+    assert!(asked.values().all(both), "{asked:?}");
 }
 
 /// It is about somebody, not about a line of the list. News from the server that leave them
