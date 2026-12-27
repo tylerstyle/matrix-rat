@@ -227,9 +227,11 @@ impl Notes {
         self.forget_oldest();
     }
 
-    /// Forgets every note (the account goes).
+    /// Forgets every note (the account goes), and that a file was not to be written over:
+    /// [`Self::load`] finds that out again, for whoever comes.
     pub fn clear(&mut self) {
         self.map.clear();
+        self.locked = false;
         self.rev += 1;
     }
 

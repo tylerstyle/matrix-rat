@@ -2007,6 +2007,39 @@ mod tests {
         assert!(!file.exists(), "NeedLogin removes notes.json");
     }
 
+    /// A file that is not to be written over is the first account's, and goes with it: the next
+    /// one's notes are kept as soon as it wants that.
+    #[test]
+    fn the_next_account_keeps_its_notes_where_the_last_ones_file_was_not_to_be_touched() {
+        let dir = Dir::new("notes-next");
+        let file = dir.0.join("notes.json");
+        std::fs::write(
+            &file,
+            r#"{"version":2,"owner":"@alice:example.org","notes":[]}"#,
+        )
+        .unwrap();
+        let (mut app, _commands) = app_with(Vec::new(), &dir, true);
+        app.notes.keep = true;
+        app.set_note_paths(dir.0.clone(), file.clone());
+        let log_in = |app: &mut App, user_id: &str| {
+            let user_id = user_id.to_owned();
+            app.on_matrix(MatrixEvent::LoggedIn { user_id });
+        };
+        log_in(&mut app, "@alice:example.org");
+        assert_eq!(toast(&app), crate::notes::NOTES_NEWER);
+        // Alice wants none kept any more, and logs out.
+        app.toggle_keep_notes();
+        app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+        assert!(!file.exists());
+
+        log_in(&mut app, "@bob:example.org");
+        let done = NoteState::Done("two".into());
+        app.notes.notes.set("$u", NoteKind::Translation, done);
+        app.toggle_keep_notes();
+        let kept = std::fs::read_to_string(&file).unwrap_or_default();
+        assert!(kept.contains("two") && kept.contains("@bob"), "{kept}");
+    }
+
     #[test]
     fn a_start_that_could_not_open_the_session_keeps_the_notes_file() {
         let dir = Dir::new("notes-blocked");
