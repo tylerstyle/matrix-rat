@@ -2431,6 +2431,9 @@ pub struct WorkerOptions {
     /// The pauses before each try to get this device signed after the start
     /// ([`recovery::SIGN_PAUSES`]; shorter in tests).
     pub sign_pauses: &'static [Duration],
+    /// How long the sync gets to tell of a change to the ignore list made here before the server
+    /// is asked ([`safety::LOCAL_IGNORE_GRACE`]; shorter in tests).
+    pub ignore_grace: Duration,
     /// How much longer the worker takes from the start of the sync until it listens to it.
     #[cfg(test)]
     pub start_takes: Duration,
@@ -2455,6 +2458,7 @@ impl WorkerOptions {
             list_patience: LIST_PATIENCE,
             send_retry_pauses: &send_retry::PAUSES,
             sign_pauses: &recovery::SIGN_PAUSES,
+            ignore_grace: safety::LOCAL_IGNORE_GRACE,
             #[cfg(test)]
             start_takes: Duration::ZERO,
             metadata: Metadata::Keep,
@@ -2476,6 +2480,7 @@ impl WorkerOptions {
             list_patience: LIST_PATIENCE,
             send_retry_pauses: &send_retry::PAUSES,
             sign_pauses: &recovery::SIGN_PAUSES,
+            ignore_grace: safety::LOCAL_IGNORE_GRACE,
             #[cfg(test)]
             start_takes: Duration::ZERO,
             metadata: Metadata::Keep,
@@ -3789,8 +3794,12 @@ impl Worker {
         // Who announces what is in place before the start: the first answers can bring news,
         // and what nobody hears of is not told again. After `LoggedIn`, though: the app shows
         // no notice while it is logged out.
-        let ignore_tracker =
-            safety::IgnoreTracker::start(client.clone(), self.events.clone()).await;
+        let ignore_tracker = safety::IgnoreTracker::start(
+            client.clone(),
+            self.events.clone(),
+            self.options.ignore_grace,
+        )
+        .await;
         let mut ignored = ignore_tracker.subscribe();
         let notices =
             notify::watch(client, self.events.clone(), ignored.clone(), left.clone()).await;
@@ -4331,6 +4340,9 @@ impl Worker {
                         let came = running && retry.silence.answered(now);
                         if (came || first) && running && !retry.down() {
                             self.emit(MatrixEvent::Sync(SyncStatus::Synced));
+                        }
+                        if came || (first && retry.has_answered()) {
+                            ignore_tracker.sync_is_back();
                         }
                         // The server has this device's own keys by now, or is just getting
                         // them.

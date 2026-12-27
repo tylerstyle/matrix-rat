@@ -16,6 +16,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use matrix_sdk::config::RequestConfig;
 use matrix_sdk::ruma::api::client::config::{get_global_account_data, set_global_account_data};
 use matrix_sdk::ruma::api::client::membership::forget_room;
 use matrix_sdk::ruma::api::error::ErrorKind;
@@ -86,6 +87,18 @@ impl NotChanged {
         }
     }
 
+    /// Whether asking again would bring the same: the server refuses, or has what nobody here
+    /// can read. (That it is asked too much is no refusal.)
+    pub fn is_final(&self) -> bool {
+        match self {
+            Self::NotHad(err) => err.as_client_api_error().is_some_and(|err| {
+                err.status_code.is_client_error() && err.status_code.as_u16() != 429
+            }),
+            Self::Unreadable | Self::TooLong => true,
+            Self::Late | Self::Busy | Self::NotTaken(_) | Self::Unanswered => false,
+        }
+    }
+
     /// "Could not `what`: …".
     pub fn failed(self, what: &'static str) -> Failed {
         match self {
@@ -116,19 +129,28 @@ impl NotChanged {
     }
 }
 
-/// Makes the change `edit` in the list `kind` that the server has, and gives the list as it is
-/// then. An `edit` that gives `None` does not understand the list. Nothing is sent where it
-/// changes nothing.
+/// What came of a change.
+pub(super) struct Changed {
+    /// The list as the server has it then.
+    pub list: List,
+    /// Whether it was sent. It is not where it was so already, and the sync has nothing to tell
+    /// then.
+    pub sent: bool,
+}
+
+/// Makes the change `edit` in the list `kind` that the server has. An `edit` that gives `None`
+/// does not understand the list.
 pub(super) async fn change(
     client: &Client,
     kind: GlobalAccountDataEventType,
     edit: impl FnOnce(&mut List) -> Option<()>,
-) -> Result<List, NotChanged> {
+) -> Result<Changed, NotChanged> {
     let own = own_id(client)?;
-    let before = now(client, kind.clone()).await?;
+    let before = list_in(ask(client, kind.clone(), client.request_config()).await?)?;
     let mut list = before.clone();
     edit(&mut list).ok_or(NotChanged::Unreadable)?;
-    if list != before {
+    let sent = list != before;
+    if sent {
         let content = Raw::new(&list).map_err(|_| NotChanged::Unreadable)?;
         let send = set_global_account_data::v3::Request::new_raw(
             own.to_owned(),
@@ -136,23 +158,21 @@ pub(super) async fn change(
             content.cast_unchecked(),
         );
         let once = client.request_config().disable_retry();
-        let sent = client.send(send).with_request_config(once);
-        let sent = rt::timeout(STEP, sent).await;
-        let sent = sent.map_err(|_| NotChanged::Unanswered)?;
-        sent.map_err(|err| NotChanged::NotTaken(err.into()))?;
+        let answer = client.send(send).with_request_config(once);
+        let answer = rt::timeout(STEP, answer).await;
+        let answer = answer.map_err(|_| NotChanged::Unanswered)?;
+        answer.map_err(|err| NotChanged::NotTaken(err.into()))?;
     }
-    Ok(list)
+    Ok(Changed { list, sent })
 }
 
-/// The list `kind` as the server has it.
+/// The list `kind` as the server has it, asked for by one request: whoever asks here asks again
+/// himself.
 pub(super) async fn now(
     client: &Client,
     kind: GlobalAccountDataEventType,
 ) -> Result<List, NotChanged> {
-    match ask(client, kind).await? {
-        Some(content) => read(content.json().get()).ok_or(NotChanged::Unreadable),
-        None => Ok(List::new()),
-    }
+    list_in(ask(client, kind, client.request_config().disable_retry()).await?)
 }
 
 fn own_id(client: &Client) -> Result<&UserId, NotChanged> {
@@ -165,9 +185,11 @@ fn own_id(client: &Client) -> Result<&UserId, NotChanged> {
 async fn ask(
     client: &Client,
     kind: GlobalAccountDataEventType,
+    config: RequestConfig,
 ) -> Result<Option<Raw<AnyGlobalAccountDataEventContent>>, NotChanged> {
     let ask = get_global_account_data::v3::Request::new(own_id(client)?.to_owned(), kind);
-    match rt::timeout(ASK, client.send(ask)).await {
+    let ask = client.send(ask).with_request_config(config);
+    match rt::timeout(ASK, ask).await {
         Ok(Ok(answer)) if answer.account_data.json().get().len() > MAX_JSON => {
             Err(NotChanged::TooLong)
         }
@@ -175,6 +197,14 @@ async fn ask(
         Ok(Err(err)) if err.client_api_error_kind() == Some(&ErrorKind::NotFound) => Ok(None),
         Ok(Err(err)) => Err(NotChanged::NotHad(err.into())),
         Err(_) => Err(NotChanged::Late),
+    }
+}
+
+/// The list in what the server has; an empty one, if nothing was ever kept there.
+fn list_in(content: Option<Raw<AnyGlobalAccountDataEventContent>>) -> Result<List, NotChanged> {
+    match content {
+        Some(content) => read(content.json().get()).ok_or(NotChanged::Unreadable),
+        None => Ok(List::new()),
     }
 }
 
@@ -330,7 +360,7 @@ fn leaving_unmarks(room: &Room) -> bool {
 /// that it can read: with any other the room is joined or forgotten, and the list stays.
 async fn store_the_list(client: &Client) -> Result<(), NotChanged> {
     let kind = GlobalAccountDataEventType::Direct;
-    let list = ask(client, kind.clone()).await?;
+    let list = ask(client, kind.clone(), client.request_config()).await?;
     let list = list.as_ref().map_or("{}", |list| list.json().get());
     let event = format!(r#"{{"type":"{kind}","content":{list}}}"#);
     let event = Raw::from_json_string(event).map_err(|_| NotChanged::Unreadable)?;
@@ -740,6 +770,20 @@ mod tests {
             let about = |asked: &fake::Request| asked.path.ends_with("/account_data/m.direct");
             assert!(!requests.iter().any(about), "{room}, {by_address}");
         }
+    }
+
+    /// The client itself would try again.
+    #[tokio::test]
+    async fn a_question_what_is_on_a_list_is_one_request() {
+        let kind = GlobalAccountDataEventType::IgnoredUserList;
+        let failed = Reply::Status(500, r#"{"errcode":"M_UNKNOWN","error":""}"#.to_owned());
+        let account = Account::new("m.ignored_user_list", json!({}), None, failed).await;
+        let client = fake::client(&account.server).await;
+        let answer = now(&client, kind).await;
+        assert!(matches!(answer, Err(NotChanged::NotHad(_))));
+        let requests = account.server.requests().into_iter();
+        let asked = requests.filter(|request| request.path.ends_with("/m.ignored_user_list"));
+        assert_eq!(asked.count(), 1);
     }
 
     #[test]
