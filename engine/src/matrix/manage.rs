@@ -1131,6 +1131,8 @@ pub struct Manager {
     left: super::left::LeftRooms,
     /// The session's view of the push rules, which knows a change made here at once.
     notify: NotificationSettings,
+    /// Changes to a room's levels, one at a time.
+    level_turns: super::levels::Turns,
     /// Has the session make the room list again.
     relist: Arc<Notify>,
     /// Tracks the session's space hierarchy for joined ancestor lookup.
@@ -1225,6 +1227,7 @@ impl Manager {
             own_refresh,
             left,
             notify,
+            level_turns: super::levels::Turns::default(),
             relist,
             space_service,
             bridges: super::bridge::BridgeStates::default(),
@@ -1705,38 +1708,25 @@ impl Manager {
                 let failed = step
                     .clone()
                     .answer(Err("Could not change that member's role.".to_owned()));
-                let limit = Limit::changes(STEP, "the role was changed");
+                let limit = Limit::changes(STEPS, "the role was changed");
+                let turns = self.level_turns.clone();
                 self.spawn_guarded_task(
                     "manage::set_role",
                     limit,
                     async move {
-                        let result = match Int::new(level) {
-                            None => {
-                                Err("Could not change role: power level out of range.".to_owned())
-                            }
-                            Some(lvl) => {
-                                let ok_room = room(&client, &step.room_id);
-                                let res = with_member(
-                                    &client,
-                                    &step.room_id,
-                                    &user_id,
-                                    "change that member's role",
-                                    async |room, user| {
-                                        room.update_power_levels(vec![(user, lvl)])
-                                            .await
-                                            .map(|_| ())
-                                    },
-                                )
-                                .await;
-                                if res.is_ok()
-                                    && let Ok(r) = ok_room
-                                {
-                                    emit_room_power(&events_tx, &r).await;
-                                    bump_refresh(&refresh, &step.room_id);
-                                }
-                                res.map_err(|err| limit.told(err))
-                            }
+                        let change = async {
+                            let level = Int::new(level)
+                                .ok_or("Could not change role: power level out of range.")?;
+                            let room = room(&client, &step.room_id)?;
+                            let user = UserId::parse(&user_id).map_err(
+                                |_| "Could not change that member's role: that is not a user ID.",
+                            )?;
+                            super::levels::set_role(&room, &turns, &user, level).await?;
+                            emit_room_power(&events_tx, &room).await;
+                            bump_refresh(&refresh, &step.room_id);
+                            Ok::<_, Failed>(())
                         };
+                        let result = change.await.map_err(|err| limit.told(err));
                         emit(step.answer(result));
                     },
                     failed,
@@ -4596,7 +4586,7 @@ pub(super) mod tests {
                     user_id: user_id(),
                     level: 50,
                 },
-                30,
+                60,
                 "the role was changed",
             ),
             (
@@ -5613,6 +5603,111 @@ pub(super) mod tests {
             };
             assert_eq!(details.permissions_pending, !known, "{id}");
         }
+        manager.stop();
+    }
+
+    const LEVELS: &str = "m.room.power_levels";
+
+    /// A server whose sync told of `synced` as the levels of `!room:localhost`, and which now
+    /// has `now`, as long as nobody sends others. What it has when it is asked is a moment on
+    /// its way.
+    async fn with_levels(
+        synced: serde_json::Value,
+        now: serde_json::Value,
+    ) -> crate::matrix::spaces::fake::Server {
+        use crate::matrix::spaces::fake;
+
+        let now = std::sync::Mutex::new(now.to_string());
+        let levels = fake::state(LEVELS, "", synced);
+        fake::Server::answering(
+            serde_json::json!({ "join": {
+                "!room:localhost": fake::joined(false, vec![levels]),
+            } }),
+            Box::new(move |request| {
+                if !request.path.contains("/state/m.room.power_levels") {
+                    return None;
+                }
+                let mut now = now.lock().unwrap();
+                if request.method == "PUT" {
+                    now.clone_from(&request.body);
+                    return None;
+                }
+                Some(fake::Reply::Late(now.clone()))
+            }),
+        )
+        .await
+    }
+
+    fn set_role(user_id: &str, level: i64) -> ManageCmd {
+        ManageCmd::SetRole {
+            request: 1,
+            room_id: "!room:localhost".to_owned(),
+            user_id: user_id.to_owned(),
+            level,
+        }
+    }
+
+    async fn role_answered(received: &mut crate::matrix::MatrixEventRx) -> Result<(), String> {
+        loop {
+            if let ManageEvent::StepDone { result, .. } = next_manage(received).await {
+                return result;
+            }
+        }
+    }
+
+    /// Somebody else has changed the levels since the last sync: that stays, and so does what
+    /// this client knows nothing of.
+    #[tokio::test]
+    async fn a_role_is_changed_in_what_the_server_has_and_nothing_else_is() {
+        use crate::matrix::spaces::fake;
+
+        let synced = serde_json::json!({ "users": { fake::ME: 100, "@bob:localhost": 100 } });
+        let now = serde_json::json!({
+            "users": { fake::ME: 100, "@carol:localhost": 75, "@dave:localhost": "50" },
+            "users_default": 10,
+            "ban": 60,
+            "events": { "m.room.name": 80 },
+            "notifications": { "room": 50, "org.example.all": 90 },
+            "org.example.kept": { "a": [1] },
+        });
+        let server = with_levels(synced, now.clone()).await;
+        let client = fake::client(&server).await;
+        let (mut manager, mut received) = commands(&client, &LeftRooms::default()).await;
+
+        manager.handle(set_role("@erin:localhost", 50));
+        assert_eq!(role_answered(&mut received).await, Ok(()));
+        let mut expected = now.clone();
+        expected["users"]["@erin:localhost"] = 50.into();
+        let sent = server.sent_state("!room:localhost");
+        assert_eq!(sent, [(LEVELS.to_owned(), String::new(), expected)]);
+
+        // The level that everybody has needs no entry.
+        manager.handle(set_role("@erin:localhost", 10));
+        assert_eq!(role_answered(&mut received).await, Ok(()));
+        let sent = server.sent_state("!room:localhost");
+        assert_eq!(sent.last().unwrap().2, now);
+        manager.stop();
+    }
+
+    #[tokio::test]
+    async fn roles_changed_at_once_in_a_room_all_hold() {
+        use crate::matrix::spaces::fake;
+
+        let levels = serde_json::json!({ "users": { fake::ME: 100 } });
+        let server = with_levels(levels.clone(), levels).await;
+        let client = fake::client(&server).await;
+        let (mut manager, mut received) = commands(&client, &LeftRooms::default()).await;
+        for (who, level) in [("@bob:localhost", 50), ("@carol:localhost", 75)] {
+            manager.handle(set_role(who, level));
+        }
+        for _ in 0..2 {
+            assert_eq!(role_answered(&mut received).await, Ok(()));
+        }
+        let sent = server.sent_state("!room:localhost");
+        let expected = serde_json::json!({
+            fake::ME: 100, "@bob:localhost": 50, "@carol:localhost": 75,
+        });
+        assert_eq!(sent.last().unwrap().2["users"], expected);
         manager.stop();
     }
 

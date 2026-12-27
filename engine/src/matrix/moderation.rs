@@ -2480,6 +2480,182 @@ mod tests {
         }
     }
 
+    /// A room of Alice's, who is signed in here, with Bob in it, who is not.
+    struct Pair {
+        root: PathBuf,
+        handle: MatrixHandle,
+        events: crate::matrix::MatrixEventRx,
+        room_id: String,
+        bob: Client,
+        bob_id: String,
+        /// Somebody who is not in the room: a level may be kept for anybody.
+        carol_id: String,
+    }
+
+    impl Pair {
+        async fn start(tag: &str, homeserver: &str) -> Self {
+            let user = std::env::var("MATRIX_RAT_TEST_USER").expect("MATRIX_RAT_TEST_USER");
+            let password =
+                std::env::var("MATRIX_RAT_TEST_PASSWORD").expect("MATRIX_RAT_TEST_PASSWORD");
+            let (root, handle, mut events, _) =
+                login_worker(tag, homeserver, &user, &password).await;
+            let (bob, bob_id) = login_bob(&hs()).await;
+            let room_id = create_room(&handle, &mut events, "matrix-rat levels", false).await;
+            invite_and_join_bob(&handle, &mut events, &bob, &room_id, &bob_id).await;
+            let server = bob.user_id().unwrap().server_name();
+            let carol_id = format!("@carol:{server}");
+            Self {
+                root,
+                handle,
+                events,
+                room_id,
+                bob,
+                bob_id,
+                carol_id,
+            }
+        }
+
+        fn set_role(&self, user_id: &str, level: i64) {
+            self.handle.send(MatrixCmd::Manage(ManageCmd::SetRole {
+                request: 1,
+                room_id: self.room_id.clone(),
+                user_id: user_id.to_owned(),
+                level,
+            }));
+        }
+
+        async fn role_is_set(&mut self) {
+            wait_done(&mut self.events, Change::SetRole).await.unwrap();
+        }
+
+        /// The room as Bob's client has it.
+        fn bobs(&self) -> Room {
+            let room_id = <&RoomId>::try_from(self.room_id.as_str()).unwrap();
+            self.bob.get_room(room_id).unwrap()
+        }
+
+        /// The room's levels as the server has them.
+        async fn levels(&self) -> serde_json::Value {
+            let kind = matrix_sdk::ruma::events::StateEventType::RoomPowerLevels;
+            let limit = Duration::from_secs(20);
+            let content = crate::matrix::on_server::state(&self.bobs(), kind, "", limit).await;
+            serde_json::from_str(content.unwrap().json().get()).unwrap()
+        }
+
+        async fn end(mut self, outcome: std::thread::Result<()>) {
+            let rooms = vec![self.room_id.clone()];
+            cleanup_rooms(
+                vec![(&self.handle, &mut self.events, &rooms)],
+                Some(&self.bob),
+                &rooms,
+                vec![self.root],
+            )
+            .await;
+            if let Err(err) = outcome {
+                std::panic::resume_unwind(err);
+            }
+        }
+    }
+
+    /// The second is made as soon as the first is answered, when the sync may not have told
+    /// of the first yet.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver"]
+    async fn server_two_roles_set_right_after_each_other_both_hold() {
+        let mut pair = Pair::start("levels-after", &hs()).await;
+        let outcome = AssertUnwindSafe(async {
+            let (bob, carol) = (pair.bob_id.clone(), pair.carol_id.clone());
+            pair.set_role(&bob, 50);
+            pair.role_is_set().await;
+            pair.set_role(&carol, 75);
+            pair.role_is_set().await;
+            let users = &pair.levels().await["users"];
+            let held = (users[&bob].as_i64(), users[&carol].as_i64());
+            assert_eq!(held, (Some(50), Some(75)), "Bob's and Carol's");
+        })
+        .catch_unwind()
+        .await;
+        pair.end(outcome).await;
+    }
+
+    /// Neither waits for the other's answer.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver"]
+    async fn server_two_roles_set_at_once_both_hold() {
+        let mut pair = Pair::start("levels-at-once", &hs()).await;
+        let outcome = AssertUnwindSafe(async {
+            let (bob, carol) = (pair.bob_id.clone(), pair.carol_id.clone());
+            pair.set_role(&bob, 50);
+            pair.set_role(&carol, 75);
+            pair.role_is_set().await;
+            pair.role_is_set().await;
+            let users = &pair.levels().await["users"];
+            let held = (users[&bob].as_i64(), users[&carol].as_i64());
+            assert_eq!(held, (Some(50), Some(75)), "Bob's and Carol's");
+        })
+        .catch_unwind()
+        .await;
+        pair.end(outcome).await;
+    }
+
+    /// Bob, an admin, gives up his rights while nothing of it reaches Alice: her sync gets no
+    /// answer. A role she then gives to Carol leaves him without them.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver"]
+    async fn server_a_role_set_while_the_sync_hangs_gives_nobody_their_rights_back() {
+        use crate::matrix::chaos::{Fault, Proxy, Rule};
+
+        let proxy = Proxy::start(&hs()).await;
+        proxy.short_polls(Duration::from_secs(1));
+        let mut pair = Pair::start("levels-behind", &proxy.url).await;
+        let outcome = AssertUnwindSafe(async {
+            let (bob, carol) = (pair.bob_id.clone(), pair.carol_id.clone());
+            pair.set_role(&bob, 100);
+            pair.role_is_set().await;
+            // Until her store has it.
+            let (handle, room_id) = (&pair.handle, &pair.room_id);
+            wait_info(handle, &mut pair.events, room_id, "bob-admin", |details| {
+                let mut members = details.members.iter();
+                members.any(|m| m.user_id == bob && m.power_level == 100)
+            })
+            .await;
+
+            // The room list asks again once it has taken an answer in: with the first question
+            // that hangs, no news is under way.
+            let asked = || {
+                let seen = proxy.seen("/sync").into_iter();
+                seen.filter(|sync| String::from_utf8_lossy(&sync.body).contains("\"room-list\""))
+                    .count()
+            };
+            proxy.add(Rule::on("/sync", Fault::Stall { after_head: false }).method("POST"));
+            let before = asked();
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while asked() == before {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("the room list asked again");
+
+            let mut levels = pair.levels().await;
+            levels["users"].as_object_mut().unwrap().remove(&bob);
+            let room = pair.bobs();
+            room.send_state_event_raw("m.room.power_levels", "", levels)
+                .await
+                .unwrap();
+            pair.set_role(&carol, 50);
+            pair.role_is_set().await;
+
+            let users = &pair.levels().await["users"];
+            assert_eq!(users[&carol].as_i64(), Some(50), "Carol's");
+            assert!(users[&bob].is_null(), "Bob has rights: {}", users[&bob]);
+        })
+        .catch_unwind()
+        .await;
+        proxy.clear();
+        pair.end(outcome).await;
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs a local homeserver"]
     async fn server_pin_and_unpin_sync_and_fetch_unloaded() {
