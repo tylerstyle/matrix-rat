@@ -10,8 +10,8 @@ use crate::input::{KeyCode, KeyModifiers};
 use crate::lineedit::EditKeys;
 use crate::manage::{Confirm, InfoRow, Pending};
 use crate::matrix::{
-    ManageCmd, MatrixCmd, OwnProfile, OwnProfileAction, RoomMember, UserProfile, UserVerifyStatus,
-    VerifyCmd, fallback_localpart,
+    ManageCmd, MatrixCmd, Membership, OwnProfile, OwnProfileAction, RoomMember, UserProfile,
+    UserVerifyStatus, VerifyCmd, fallback_localpart,
 };
 use crate::modal::Modal;
 use crate::model::MsgKind;
@@ -215,10 +215,8 @@ impl App {
         popup.loading = false;
         match result {
             Ok(profile) => {
-                if profile.own_is_creator
-                    || profile.own_power_level != 0
-                    || profile.admin_count != 0
-                {
+                // (Where they could not be looked up, neither were we.)
+                if profile.room_member != Membership::Unknown {
                     popup.own_is_creator = profile.own_is_creator;
                     popup.own_power_level = profile.own_power_level;
                     popup.admin_count = profile.admin_count;

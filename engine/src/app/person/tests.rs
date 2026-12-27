@@ -22,6 +22,7 @@ use crate::matrix::{
 use crate::modal::Modal;
 use crate::model::{RoomKind, RoomPower};
 use crate::people::{UserAction, UserInfoCtx, UserInfoPopup, UserInfoRow};
+use crate::person::Own;
 use crate::ui;
 
 const ROOM: &str = "!rats:example.org";
@@ -593,6 +594,42 @@ fn a_no_from_the_server_has_the_window_look_again() {
         seat.draw();
         assert_eq!(seat.error(), Some("Could not remove."), "{place:?}");
         assert!(!seat.text().contains("Remove from room"), "{}", seat.text());
+    }
+}
+
+/// What we are in the room comes with the answer about them, also where that is nothing: only
+/// where they could not be looked up does it stay as Room info had it.
+#[test]
+fn what_we_are_in_the_room_is_as_last_looked_up() {
+    let handed_over = Own {
+        level: 100,
+        admins: 1,
+        ..Own::default()
+    };
+    for (member, expected) in [
+        (Membership::Member(untouchable()), Own::default()),
+        (Membership::Unknown, handed_over),
+    ] {
+        let mut seat = Seat::at(Place::RoomInfo, (80, 24), &bob(0));
+        seat.key(KeyCode::Enter);
+        let own = |seat: &Seat| match &seat.app.modal {
+            Some(Modal::UserInfo(popup)) => popup.own_rank(),
+            other => panic!("user info: {other:?}"),
+        };
+        assert_eq!(own(&seat), handed_over);
+        let request = match seat.sent().pop() {
+            Some(MatrixCmd::FetchUserProfile { request, .. }) => request,
+            other => panic!("nothing was asked about them: {other:?}"),
+        };
+        seat.app.on_matrix(MatrixEvent::UserProfile {
+            request,
+            result: Ok(Box::new(UserProfile {
+                user_id: BOB.into(),
+                room_member: member,
+                ..UserProfile::default()
+            })),
+        });
+        assert_eq!(own(&seat), expected);
     }
 }
 
