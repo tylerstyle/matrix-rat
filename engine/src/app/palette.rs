@@ -996,6 +996,7 @@ mod tests {
 
         // Second Enter confirms and sends MatrixCmd::Logout, a moment after the window opened.
         app.after_a_pause();
+        app.is_seen();
         app.on_event(key(KeyCode::Enter));
         assert!(app.modal.is_none());
         assert!(matches!(

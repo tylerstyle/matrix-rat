@@ -46,6 +46,7 @@ use super::inventory::{
     Fixture, extra_sweep_fixtures, fixtures, is_bordered_popup, modal_variant, popup_hits_slice,
     popup_state,
 };
+use super::question::About;
 use super::twice::Question;
 use crate::action::Action;
 use crate::devices::{Click as DevicesClick, ExportForm, ImportForm, KeysStage, SessionStage};
@@ -680,7 +681,7 @@ impl<'a> Run<'a> {
             && open
             && now.is_some()
             && now != before
-            && now != Some(Question::LogoutAtLogin)
+            && now != Some(Question::Row(About::LogoutAtLogin))
             && let Some(button) = target
         {
             self.asked = Some(Asked {

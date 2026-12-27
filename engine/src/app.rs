@@ -50,7 +50,6 @@ mod poll;
 mod previews;
 mod push;
 mod qr_login;
-#[cfg_attr(not(test), expect(dead_code, reason = "no window asks this way yet"))]
 pub(crate) mod question;
 #[cfg(all(any(test, feature = "fuzzing"), not(target_family = "wasm")))]
 pub(crate) mod random;
@@ -133,6 +132,7 @@ use crate::theme::{ColorScheme, DEFAULT_LIGHT_THEME, DEFAULT_THEME, Theme};
 use crate::time::Instant;
 use crate::ui::hit::{Button, HitId, HitMap, InputTarget};
 use crate::ui::{SIDEBAR_MIN, max_sidebar};
+use question::{About, Pressed};
 
 const TOAST_TIME: Duration = Duration::from_secs(3);
 /// Truncated toasts (`…`, tappable for full text) stay longer so mobile users have time
@@ -851,6 +851,8 @@ pub struct App {
     asked: Option<held::Asked>,
     /// What the user's clicks asked (see `twice`).
     clicks: twice::Clicks,
+    /// What the open window asks to be pressed again (see `question`).
+    asking: question::Asking,
     /// Bounded queue of `(request_id, active text target)` pairs recorded when async
     /// `OsRequest::ReadClipboard { id }` calls were issued, so late or out-of-order
     /// clipboard reads are matched by ID, never mis-paired after a dropped/hung read,
@@ -1233,6 +1235,7 @@ impl std::fmt::Debug for App {
             .field("compose_mode", &self.compose_mode)
             .field("help_open", &self.help_open)
             .field("modal", &self.modal)
+            .field("asking", &self.asking)
             .field("gallery_behind", &self.gallery_behind)
             .field("timeline_viewer", &self.timeline_viewer)
             .field("connected", &self.worker_live())
@@ -1536,6 +1539,7 @@ impl App {
             enter_moved: None,
             asked: None,
             clicks: twice::Clicks::default(),
+            asking: question::Asking::default(),
             pending_pastes: std::collections::VecDeque::new(),
             next_paste_id: 1,
             rooms,
@@ -3592,25 +3596,28 @@ impl App {
                     self.show_toast("Not connected; restart the connection before logging out");
                     return;
                 }
-                let request = self.devices.next_request + 1;
-                let Some(Modal::Settings(menu)) = &mut self.modal else {
-                    return;
-                };
-                if menu.confirm_logout {
-                    self.modal = None;
-                    self.send_matrix(MatrixCmd::Logout);
-                    // Nothing may be sent for the old session from here on.
-                    self.reset_session();
-                    // At once: a quit before the worker is done must not leave them.
-                    self.forget_what_the_account_kept();
-                    self.show_toast("Logging out…");
-                } else {
-                    // The question does not wait for the answer.
-                    menu.ask_logout(request);
-                    self.devices.next_request = request;
-                    self.send_matrix(MatrixCmd::Devices(
-                        crate::matrix::DevicesCmd::CatchesAfterLogout { request },
-                    ));
+                match self.pressed(About::Logout) {
+                    Pressed::Yes => {
+                        self.modal = None;
+                        self.send_matrix(MatrixCmd::Logout);
+                        // Nothing may be sent for the old session from here on.
+                        self.reset_session();
+                        // At once: a quit before the worker is done must not leave them.
+                        self.forget_what_the_account_kept();
+                        self.show_toast("Logging out…");
+                    }
+                    Pressed::Asks => {
+                        // The question does not wait for the answer.
+                        let request = self.devices.next_request + 1;
+                        self.devices.next_request = request;
+                        if let Some(Modal::Settings(menu)) = &mut self.modal {
+                            menu.logout_asks(request);
+                        }
+                        self.send_matrix(MatrixCmd::Devices(
+                            crate::matrix::DevicesCmd::CatchesAfterLogout { request },
+                        ));
+                    }
+                    Pressed::Waits => {}
                 }
             }
         }
@@ -4450,6 +4457,7 @@ impl App {
             composer,
             compose_mode,
             modal,
+            asking,
             matrix,
             sync,
             sync_trouble,
@@ -4717,6 +4725,7 @@ impl App {
         saving.clear();
         saved.clear();
         *confirm_large = None;
+        *asking = Default::default();
         images.clear();
         previews.clear();
         attach.clear();
@@ -8570,6 +8579,7 @@ impl App {
     // ----- input ---------------------------------------------------------------------
 
     pub fn on_event(&mut self, event: InputEvent) {
+        self.check_question();
         if let InputEvent::Mouse(mouse) = &event
             && self.is_second_click(mouse)
         {
@@ -8717,6 +8727,7 @@ impl App {
         self.typing_from = None;
         self.message_used(input, asked);
         self.note_keys_went(input, &before);
+        self.check_question();
     }
 
     /// Whether what is typed goes into the message box: it has the focus, and nothing is over
@@ -9459,7 +9470,6 @@ impl App {
                         {
                             if menu.selected != index {
                                 menu.selected = index;
-                                menu.stay_logged_in();
                                 menu.editing = None;
                             }
                             if menu.editing.is_none() {
@@ -10338,8 +10348,10 @@ mod tests {
         );
         let _ = commands_sent(&mut commands);
         app.on_event(key(KeyCode::F(2)));
+        app.on_event(key(KeyCode::Up));
         app.change_setting(Setting::Logout, 0);
         let _ = commands_sent(&mut commands);
+        app.is_seen();
         app.change_setting(Setting::Logout, 0);
         assert_eq!(commands_sent(&mut commands), ["Logout"]);
         assert_eq!(storage.names(), ["config"]);
@@ -15716,6 +15728,7 @@ mod tests {
         app.on_event(key(KeyCode::Down));
         app.on_event(key(KeyCode::Enter));
         assert!(asked(&mut commands));
+        app.is_seen();
         app.on_event(key(KeyCode::Enter));
         assert_eq!(drain(&mut commands), ["Logout"]);
         assert!(app.modal.is_none());
@@ -18234,7 +18247,15 @@ mod tests {
             crate::matrix::Doubt::Changed(crate::matrix::IdentityKey::for_test("Hush")),
         );
         app.modal = Some(Modal::New(Box::new(invitation)));
-        shown.push(format!("{app:?} {:?}", app.text_focus()));
+        // (And a question about somebody, whichever window asks it.)
+        let window = app.window_open().unwrap();
+        let about = About::Row(crate::manage::Confirm::Remove(
+            "@bob:private.example".into(),
+        ));
+        app.asking.ask(about, window, question::By::Press);
+        let asks = format!("{app:?} {:?}", app.text_focus());
+        assert!(asks.contains("About::Row"), "{asks}");
+        shown.push(asks);
         // The first message to somebody, while the chat is made and after that failed.
         let mut chat = crate::manage::NewPopup::new(crate::manage::Stage::Direct);
         chat.user = LineEdit::from("@bob:private.example");

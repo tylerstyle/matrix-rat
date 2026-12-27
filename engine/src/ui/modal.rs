@@ -9,6 +9,7 @@ use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
 use super::hit::{HitId, InputTarget};
 use crate::action::Action;
 use crate::app::App;
+use crate::app::question::About;
 use crate::emoji::EmojiCategory;
 use crate::images::EMOTE_CELLS;
 use crate::keymap::Context;
@@ -800,7 +801,8 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
     let theme = app.theme.clone();
     // A logout to confirm asks on its row, where it was pressed: beside the label, or on the
     // lines below it that show the account otherwise. Else the question stands with the words.
-    let asking = menu.current() == Setting::Logout && menu.confirm_logout;
+    let asking = app.question() == Some(&About::Logout);
+    let caught = asking && menu.logout_caught;
     let question = crate::text::wrap_at_spaces(logout_again(app.key_bar), widths.wrap_w);
     // The lines of the list that it takes there, if they have room for it.
     let question_lines = match lines.get(selected_first) {
@@ -833,8 +835,8 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
     // Where the rows scroll, the question before a logout has its lines before it is asked:
     // asking moves nothing.
     if !fits && menu.current() == Setting::Logout && app.worker_live() {
-        let caught = menu.logout_caught || app.may_catch();
-        let most = logout_words(app, question_lines.is_some(), caught, hint_width).len();
+        let may = caught || app.may_catch();
+        let most = logout_words(app, question_lines.is_some(), may, hint_width).len();
         hint_lines = hint_lines.max(hint_rows(most));
     }
     let mut visible = if fits {
@@ -905,7 +907,7 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
     // What the selected row does, at the bottom.
     let hint_top = if airy && fits { listed + 1 } else { listed };
     let asked = asking.then(|| {
-        let words = logout_words(app, in_row, menu.logout_caught, hint_width);
+        let words = logout_words(app, in_row, caught, hint_width);
         let rows = words.len() as u16;
         let at = if hint_top + rows <= inner.height {
             hint_top..hint_top + rows
@@ -915,12 +917,12 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
         };
         (words, at)
     });
-    // Where the question cannot be read, the second press must not count.
+    // Where the question cannot be read it is over, and the second press does not count.
     let question_rows = crate::text::wrap_at_spaces(logout_again(app.key_bar), hint_width).len();
     let asked = asked.filter(|(_, at)| in_row || at.len() >= question_rows);
-    if asking && asked.is_none() {
-        menu.stay_logged_in();
-        drawn.asked = None;
+    match asked {
+        Some(_) => app.question_is_shown(),
+        None => drawn.asked = None,
     }
     let (words, words_at) = asked.unwrap_or((hint, hint_top..inner.height));
     menu.drawn = Some(drawn);

@@ -19,10 +19,14 @@ pub(crate) fn question_words(app: &App) -> Option<String> {
         asks.then(|| roominfo::last_admin(app.key_bar).to_owned())
     };
     match app.modal.as_ref()? {
-        Modal::Menu(menu) => menu.armed.map(|entry| menu.label(entry).to_owned()),
-        Modal::Settings(menu) => menu
-            .confirm_logout
-            .then(|| modal::logout_again(app.key_bar).to_owned()),
+        Modal::Menu(menu) => {
+            app.question()?;
+            menu.items[menu.selected].confirm.map(str::to_owned)
+        }
+        Modal::Settings(_) => {
+            app.question()?;
+            Some(modal::logout_again(app.key_bar).to_owned())
+        }
         Modal::Keywords(popup) => {
             let keyword = popup.confirm.as_ref()?;
             Some(keys(keywords::confirm_prompt(keyword, app.key_bar)))

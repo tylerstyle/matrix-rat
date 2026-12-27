@@ -10,6 +10,7 @@
 //! What a notice asks ("Again removes it and its reminder", quitting, a large file) is none of
 //! these: it has no row or button, and may be asked where no window is open.
 
+use super::App;
 use super::held::Window;
 use crate::manage::Confirm;
 use crate::menu::Run;
@@ -57,7 +58,7 @@ impl std::fmt::Debug for About {
 impl About {
     /// Whether that is what the window has highlighted: a question about anything else is not
     /// one that the next press there would be meant for.
-    pub(super) fn stands_in(&self, modal: &Modal) -> bool {
+    fn stands_in(&self, modal: &Modal) -> bool {
         match (self, modal) {
             (Self::Entry(run), Modal::Menu(menu)) => menu.run_at(menu.selected) == Some(*run),
             (Self::Logout, Modal::Settings(menu)) => menu.current() == Setting::Logout,
@@ -73,6 +74,10 @@ pub(super) enum By {
     /// By a press on what asks, in the window.
     Press,
     /// By a press elsewhere, which opened the window with its question.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "Room info keeps its own question yet")
+    )]
     Outside,
     /// By nobody's press: the server answered, or the question has come to say something else.
     Itself,
@@ -172,6 +177,10 @@ impl Asking {
     }
 
     /// The open question says more than it did: nobody has read that yet.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no question changes its words yet")
+    )]
     pub(super) fn says_more(&mut self) {
         if let Some(open) = &mut self.open {
             open.by = By::Itself;
@@ -197,6 +206,10 @@ impl Asking {
 
     /// Whether the window that is open came with a question, just now: a press there was still
     /// meant for what opened it.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "Room info keeps its own question yet")
+    )]
     pub(super) fn opened_the_window(&self) -> bool {
         let just = |open: &Question| open.by == By::Outside && !open.has_rested();
         self.open.as_ref().is_some_and(just)
@@ -212,14 +225,80 @@ impl Asking {
     }
 }
 
+impl App {
+    /// What the open window asks to be pressed again. (Not of those that keep their questions
+    /// themselves.)
+    pub(crate) fn question(&self) -> Option<&About> {
+        self.asking.about()
+    }
+
+    /// `about`, which asks first, was pressed in the open window, where it is highlighted.
+    #[must_use]
+    pub(super) fn pressed(&mut self, about: About) -> Pressed {
+        self.check_question();
+        let Some(window) = self.window_open() else {
+            return Pressed::Waits;
+        };
+        debug_assert!(
+            self.modal.as_ref().is_some_and(|it| about.stands_in(it)),
+            "what was pressed is not highlighted"
+        );
+        self.dirty = true;
+        self.asking.press(about, window, false)
+    }
+
+    /// Drops the question where it does not belong to what is open now. This runs before the
+    /// question counts for anything (an input, a press, a frame), and after whatever may
+    /// change a window or its list.
+    pub(crate) fn check_question(&mut self) {
+        let window = self.window_open();
+        let modal = self.modal.as_ref();
+        self.asking.check(window, |about| {
+            modal.is_some_and(|modal| about.stands_in(modal))
+        });
+    }
+
+    /// For what draws the question: see [`Asking::is_shown`].
+    pub(crate) fn question_is_shown(&mut self) {
+        self.asking.is_shown();
+    }
+
+    /// A frame was drawn, with everything in it.
+    pub(crate) fn question_frame_done(&mut self) {
+        self.asking.frame_done();
+    }
+
+    /// For the tests: the user sees what the app shows now, before the next press.
+    #[cfg(test)]
+    pub(crate) fn is_seen(&mut self) {
+        let size = match self.screen {
+            screen if screen.is_empty() => (100, 30),
+            screen => (screen.width, screen.height),
+        };
+        let backend = ratatui::backend::TestBackend::new(size.0, size.1);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| crate::ui::draw(frame, self)).unwrap();
+    }
+}
+
 /// What the tests and the fuzzers ask of the windows that keep their questions themselves, each
 /// in a field of its own.
 #[cfg(any(test, feature = "fuzzing"))]
 mod kept_by_windows {
     use super::About;
     use crate::app::App;
+    use crate::app::held::Window;
     use crate::manage::{RoleChooser, SettingSubview};
-    use crate::modal::Modal;
+    use crate::modal::{Modal, Setting};
+
+    impl super::Asking {
+        /// The user has pressed there once, and seen what it asks.
+        fn asks_and_is_read(&mut self, about: About, window: Window) {
+            self.ask(about, window, super::By::Press);
+            self.is_shown();
+            self.frame_done();
+        }
+    }
 
     impl App {
         /// What the open window asks. (It is an error to ask this where none is open: there a
@@ -232,8 +311,7 @@ mod kept_by_windows {
                 Some(About::LastAdmin { user_id, level })
             };
             match self.modal.as_ref().expect("a window is open") {
-                Modal::Menu(menu) => menu.run_at(menu.armed?).map(About::Entry),
-                Modal::Settings(menu) => menu.confirm_logout.then_some(About::Logout),
+                Modal::Menu(_) | Modal::Settings(_) => self.question().cloned(),
                 Modal::Login(form) => form.logout_offered.then_some(About::LogoutAtLogin),
                 Modal::Keywords(popup) => popup.confirm.clone().map(About::Keyword),
                 Modal::New(form) => form.drop_asked.then_some(About::Message),
@@ -254,12 +332,23 @@ mod kept_by_windows {
             }
         }
 
-        /// The open window asks this, or nothing any more, whatever asked it or answered.
+        /// The open window asks this, where it stands, or nothing any more, whatever asked it
+        /// or answered.
         pub(crate) fn set_window_asks(&mut self, about: Option<About>) {
+            let window = self.window_open().expect("a window is open");
             let modal = self.modal.as_mut().expect("a window is open");
             match (modal, about) {
-                (Modal::Settings(menu), None) => menu.confirm_logout = false,
-                (Modal::Settings(menu), Some(About::Logout)) => menu.confirm_logout = true,
+                (Modal::Settings(_), None) => self.asking.withdraw(),
+                (Modal::Menu(menu), Some(about @ About::Entry(run))) => {
+                    let at = menu.items.iter().position(|item| item.run == Some(run));
+                    menu.select(at.expect("it has that entry"));
+                    self.asking.asks_and_is_read(about, window);
+                }
+                (Modal::Settings(menu), Some(about @ About::Logout)) => {
+                    let at = Setting::ALL.iter().position(|it| *it == Setting::Logout);
+                    menu.selected = at.expect("it has that setting");
+                    self.asking.asks_and_is_read(about, window);
+                }
                 (Modal::Login(form), None) => form.logout_offered = false,
                 (Modal::Login(form), Some(About::LogoutAtLogin)) => form.logout_offered = true,
                 (Modal::Keywords(popup), Some(About::Keyword(word))) => popup.confirm = Some(word),
@@ -284,11 +373,18 @@ mod kept_by_windows {
 mod tests {
     use std::time::Duration;
 
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use tokio::sync::mpsc::UnboundedReceiver;
+
     use super::*;
     use crate::action::Action;
     use crate::app::App;
+    use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
+    use crate::matrix::{DevicesCmd, MatrixCmd, MatrixHandle};
     use crate::menu::{Anchor, Item, Menu, Target};
     use crate::modal::SettingsMenu;
+    use crate::model::ItemRef;
     use crate::platform::Platform;
     use crate::time::given::GivenClock;
 
@@ -522,6 +618,160 @@ mod tests {
             assert_eq!(About::Logout.stands_in(&settings), stands);
             assert!(!About::Entry(delete).stands_in(&settings));
         }
+    }
+
+    /// The app as it is used: a menu with "Delete" and the settings at "Log out", each with
+    /// the words of its question.
+    fn asking_windows() -> [(&'static str, App, UnboundedReceiver<MatrixCmd>); 2] {
+        let open = |setting: Option<Setting>| {
+            let mut app = App::demo();
+            let (handle, commands) = MatrixHandle::for_test();
+            app.is_demo = false;
+            app.matrix = Some(handle);
+            app.user_id = Some("@alice:example.org".into());
+            match setting {
+                Some(setting) => app.open_modal(Modal::Settings(settings(setting))),
+                None => {
+                    app.on_event(InputEvent::Key(KeyEvent::new(
+                        KeyCode::Up,
+                        KeyModifiers::ALT,
+                    )));
+                    let own = app.messages().iter().rposition(|it| it.own).unwrap();
+                    let id = ItemRef::Event("$own:example.org".into());
+                    let room = app.active;
+                    app.rooms[room].messages[own].item = Some(id);
+                    app.timeline.selected = Some(own);
+                    press(&mut app, KeyCode::Menu);
+                    let menu = open_menu(&mut app);
+                    let delete = |item: &Item| item.run == Some(Run::Do(Action::Delete));
+                    let at = menu.items.iter().position(delete);
+                    menu.select(at.unwrap_or_else(|| panic!("{:?}", menu.items)));
+                }
+            }
+            app.after_a_pause();
+            app.is_seen();
+            (app, commands)
+        };
+        let (menu, from_menu) = open(None);
+        let (settings, from_settings) = open(Some(Setting::Logout));
+        [
+            ("Again to delete", menu, from_menu),
+            ("Enter again logs out", settings, from_settings),
+        ]
+    }
+
+    fn open_menu(app: &mut App) -> &mut Menu {
+        match &mut app.modal {
+            Some(Modal::Menu(menu)) => menu,
+            other => panic!("no menu, but {other:?}"),
+        }
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        app.on_event(InputEvent::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+    }
+
+    fn enter(app: &mut App) {
+        press(app, KeyCode::Enter);
+    }
+
+    fn on_screen(app: &mut App, size: (u16, u16)) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(size.0, size.1)).unwrap();
+        terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+        terminal.backend().to_string()
+    }
+
+    /// What was asked for is done: the message is deleted, or the user is logged out.
+    fn done(commands: &mut UnboundedReceiver<MatrixCmd>) -> bool {
+        std::iter::from_fn(|| commands.try_recv().ok())
+            .any(|sent| matches!(sent, MatrixCmd::Logout | MatrixCmd::Redact { .. }))
+    }
+
+    const SIZE: (u16, u16) = (100, 30);
+
+    /// Two presses in one go, before the app comes to draw anything.
+    #[test]
+    fn two_presses_before_the_next_frame_only_ask() {
+        for (words, mut app, mut commands) in asking_windows() {
+            assert!(!on_screen(&mut app, SIZE).contains(words), "{words}");
+            for _ in 0..3 {
+                enter(&mut app);
+                assert!(!done(&mut commands), "{words}");
+            }
+            assert!(on_screen(&mut app, SIZE).contains(words), "{words}");
+            enter(&mut app);
+            assert!(done(&mut commands), "{words}");
+            assert!(app.question().is_none() && app.modal.is_none(), "{words}");
+        }
+    }
+
+    /// However often it was pressed before that could be the answer.
+    #[test]
+    fn the_worker_is_asked_once_for_a_question() {
+        let [_, (_, mut app, mut commands)] = asking_windows();
+        for _ in 0..3 {
+            enter(&mut app);
+        }
+        let sent: Vec<_> = std::iter::from_fn(|| commands.try_recv().ok()).collect();
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [MatrixCmd::Devices(DevicesCmd::CatchesAfterLogout { .. })]
+            ),
+            "{sent:?}"
+        );
+    }
+
+    #[test]
+    fn a_question_without_room_for_its_words_is_over() {
+        // Too narrow for the words, and for anything.
+        for size in [(18, 30), (6, 4)] {
+            for (words, mut app, mut commands) in asking_windows() {
+                enter(&mut app);
+                assert!(on_screen(&mut app, SIZE).contains(words), "{words}");
+                assert!(!on_screen(&mut app, size).contains("gain"), "{words}");
+                assert!(app.question().is_none(), "{words}");
+                // There is room again: whoever presses there now is asked.
+                assert!(!on_screen(&mut app, SIZE).contains(words), "{words}");
+                enter(&mut app);
+                assert!(!done(&mut commands), "{words}");
+                assert!(on_screen(&mut app, SIZE).contains(words), "{words}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_question_is_over_once_something_else_is_highlighted() {
+        let wheel = |lines| InputEvent::Scroll {
+            column: 50,
+            row: 15,
+            lines,
+        };
+        let key = |code| InputEvent::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        // There and back, with no frame in between.
+        for (away, back) in [
+            (key(KeyCode::Up), key(KeyCode::Down)),
+            (wheel(-1), wheel(1)),
+            (key(KeyCode::Home), key(KeyCode::End)),
+        ] {
+            for (words, mut app, mut commands) in asking_windows() {
+                enter(&mut app);
+                assert!(on_screen(&mut app, SIZE).contains(words), "{words}");
+                app.on_event(away.clone());
+                assert!(app.question().is_none(), "{words}: {away:?}");
+                app.on_event(back.clone());
+                assert!(
+                    !on_screen(&mut app, SIZE).contains(words),
+                    "{words}: {away:?}"
+                );
+                done(&mut commands);
+            }
+        }
+        // By its first letter, too, in a menu.
+        let [(words, mut app, _), _] = asking_windows();
+        enter(&mut app);
+        press(&mut app, KeyCode::Char('r'));
+        assert!(app.question().is_none(), "{words}");
     }
 
     #[test]

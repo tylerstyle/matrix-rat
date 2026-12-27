@@ -159,8 +159,9 @@ enum Enter {
 }
 
 /// What Enter does in this window as it is now. (A row that asks before it does something has
-/// its window ask from then on.)
-fn enter_in(modal: &Modal) -> Enter {
+/// its window ask from then on: `asks`, for the windows whose question is the app's, see
+/// [`super::question`].)
+fn enter_in(modal: &Modal, asks: bool) -> Enter {
     let last_admin = |chooser: &Option<RoleChooser>| {
         chooser
             .as_ref()
@@ -196,8 +197,7 @@ fn enter_in(modal: &Modal) -> Enter {
         }
         // (Of what it runs at once only "Try sending again" and "Cancel upload" can come first,
         // in the menu of a message that did not go out: that is what it was opened for.)
-        Modal::Menu(menu) => menu.armed.is_some(),
-        Modal::Settings(menu) => menu.confirm_logout,
+        Modal::Menu(_) | Modal::Settings(_) => asks,
         Modal::Keywords(popup) => popup.confirm.is_some(),
         Modal::Login(form) => form.logout_offered,
         Modal::New(form) => matches!(form.stage, Stage::Preview | Stage::Invite),
@@ -272,7 +272,7 @@ impl App {
     /// Whether the open window asks something, or at once sends what others see: nobody has
     /// read or chosen that yet as it opens.
     pub(super) fn enter_settles(&self) -> bool {
-        let settles = |modal: &Modal| enter_in(modal) == Enter::Settles;
+        let settles = |modal: &Modal| enter_in(modal, self.question().is_some()) == Enter::Settles;
         self.modal.as_ref().is_some_and(settles)
     }
 
@@ -296,7 +296,7 @@ impl App {
         self.enter_moved = self.enter_moved.and_then(|until| same_press(until, held));
         let opened = self.enter_moved.is_some();
         let enter = match &self.modal {
-            Some(modal) => enter_in(modal),
+            Some(modal) => enter_in(modal, self.question().is_some()),
             // It closes either, or plays the video that the viewer shows.
             None if self.help_open || self.images.viewer_open() => Enter::Acts,
             None => return held && self.key_answers(key),

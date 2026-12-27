@@ -455,6 +455,7 @@ impl App {
                 went.moved = Some(Instant::now());
             }
         }
+        self.check_question();
         done
     }
 

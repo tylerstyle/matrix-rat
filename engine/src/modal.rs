@@ -2182,10 +2182,8 @@ impl Setting {
 pub struct SettingsMenu {
     /// Index into `Setting::ALL`.
     pub selected: usize,
-    /// Log out was chosen once; choosing it again does it.
-    pub confirm_logout: bool,
-    /// The worker was asked, for that question, whether messages are caught after a
-    /// logout: its request.
+    /// The worker was asked, for the last question before a logout, whether messages are
+    /// caught after one: its request.
     pub logout_asked: Option<u64>,
     /// It said that they are. Until then, and where it does not, the question says nothing
     /// of it.
@@ -2214,7 +2212,6 @@ impl Default for SettingsMenu {
     fn default() -> Self {
         Self {
             selected: 0,
-            confirm_logout: false,
             logout_asked: None,
             logout_caught: false,
             editing: None,
@@ -2285,31 +2282,22 @@ impl SettingsMenu {
         let to = to.round_from(at.unwrap_or(0), self.page, shown.len());
         self.selected = shown.get(to).copied().unwrap_or(0);
         self.reveal = true;
-        self.stay_logged_in();
         self.editing = None;
     }
 
     pub fn scroll_by(&mut self, delta: isize) {
         self.scroll = self.scroll.saturating_add_signed(delta);
         self.reveal = false;
-        self.stay_logged_in();
         self.drawn = None;
     }
 
-    /// Asks before a logout; `request` asks the worker what goes with the question.
-    pub fn ask_logout(&mut self, request: u64) {
-        self.confirm_logout = true;
+    /// It asks now before a logout; `request` asks the worker what goes with the question.
+    pub fn logout_asks(&mut self, request: u64) {
         self.logout_asked = Some(request);
+        self.logout_caught = false;
         if let Some(drawn) = &mut self.drawn {
             drawn.asked = None;
         }
-    }
-
-    /// Withdraws the question of a logout, with what was asked for it.
-    pub fn stay_logged_in(&mut self) {
-        self.confirm_logout = false;
-        self.logout_asked = None;
-        self.logout_caught = false;
     }
 }
 

@@ -5,6 +5,7 @@
 //! entry is run, and a menu whose thing is gone closes (`menu_follow`).
 
 use super::App;
+use super::question::{About, Pressed};
 use crate::action::{Action, Pane};
 use crate::input::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use crate::manage::{Click, InfoRow};
@@ -643,12 +644,14 @@ impl App {
     /// Runs the entry at `index` of the open menu. The menu closes first: what runs
     /// may open a popup of its own.
     pub(super) fn run_menu_at(&mut self, index: usize) {
-        // An entry that asks first is only armed by the first Enter or click.
+        // Of an entry that asks first, the first Enter or click is only the question.
         if let Some(Modal::Menu(menu)) = &mut self.modal
-            && !menu.confirmed(index)
+            && let Some(run) = menu.asks_first(index)
         {
-            self.dirty = true;
-            return;
+            menu.selected = index;
+            if self.pressed(About::Entry(run)) != Pressed::Yes {
+                return;
+            }
         }
         let Some(Modal::Menu(menu)) = self.modal.take() else {
             return;
@@ -898,7 +901,6 @@ mod tests {
     use tokio::sync::mpsc::UnboundedReceiver;
 
     use super::*;
-    use crate::app::question::About;
     use crate::input::{InputEvent, KeyEvent};
     use crate::keymap::Context;
     use crate::matrix::{MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
@@ -1205,6 +1207,7 @@ mod tests {
         assert!(!screen(&mut app, &mut terminal).contains("Again to delete"));
         app.on_event(key(KeyCode::Enter));
         assert_eq!(app.messages().len(), count);
+        app.is_seen();
         app.on_event(key(KeyCode::Enter));
         assert!(app.modal.is_none());
         assert_eq!(app.messages().len(), count - 1);
@@ -1317,6 +1320,7 @@ mod tests {
         assert_eq!(menu.items[menu.selected].label, "Delete");
         app.on_event(key(KeyCode::Enter));
         assert!(sent(&mut commands).is_empty());
+        app.is_seen();
         app.on_event(key(KeyCode::Enter));
         assert_eq!(sent(&mut commands), [format!("Redact({ROOM})")]);
         assert_eq!(app.timeline.selected, Some(2));

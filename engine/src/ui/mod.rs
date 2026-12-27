@@ -357,6 +357,7 @@ pub(super) fn add_overlay_cutout(frame: &Frame, app: &mut App, rect: Rect) {
 }
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
+    app.check_question();
     app.hits.clear();
     app.backdrop_dim.clear();
     app.overlay_cutouts.clear();
@@ -656,6 +657,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
     jumbo::settle(frame, app);
     image::verify(frame, app);
+    app.question_frame_done();
 }
 
 pub fn max_sidebar(screen_width: u16) -> u16 {
@@ -2634,9 +2636,9 @@ mod tests {
         }
     }
 
-    /// The context menu of one of our own messages, with Delete armed or not, and a
-    /// title, hanging from the far corner.
-    fn menu_modal(armed: bool) -> Option<crate::modal::Modal> {
+    /// The context menu of one of our own messages, with Delete selected, which asks first, or
+    /// not, and a title, hanging from the far corner.
+    fn menu_modal(delete: bool) -> Option<crate::modal::Modal> {
         use crate::menu::{Anchor, Menu, MessageFacts, Target, message_items};
         let message = crate::model::Message {
             body: "hello".into(),
@@ -2649,9 +2651,8 @@ mod tests {
             room_id: "rust".into(),
         };
         let mut menu = Menu::new(target, "A title", items, Anchor::at(u16::MAX, u16::MAX))?;
-        if armed {
-            let delete = menu.items.iter().position(|item| item.label == "Delete")?;
-            assert!(!menu.confirmed(delete));
+        if delete {
+            menu.selected = menu.items.iter().position(|item| item.label == "Delete")?;
         }
         Some(crate::modal::Modal::Menu(menu))
     }
@@ -2884,6 +2885,12 @@ mod tests {
                         }
                         app.modal = modal;
                         for &(w, h) in sizes {
+                            // (Anew at every size: where there is no room for it, it is over.)
+                            if let Some(crate::modal::Modal::Menu(menu)) = &app.modal
+                                && let Some(run) = menu.asks_first(menu.selected)
+                            {
+                                app.set_window_asks(Some(About::Entry(run)));
+                            }
                             draw(&mut app, w, h);
                             if app.modal.is_none() {
                                 app.perform(Action::FocusNext);
