@@ -158,6 +158,16 @@ impl DevicesState {
     /// The most retries that are remembered at a time.
     pub const RETRIES: usize = 32;
 
+    /// The session ended.
+    pub fn reset_session(&mut self) {
+        *self = Self {
+            // They count on: a late answer is not the next session's.
+            next_watch: self.next_watch,
+            next_request: self.next_request,
+            ..Self::default()
+        };
+    }
+
     pub fn sessions(&self) -> &[Session] {
         match &self.list {
             Some(Ok(list)) => &list.sessions,

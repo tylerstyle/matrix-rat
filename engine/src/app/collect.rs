@@ -953,6 +953,17 @@ impl App {
     }
 }
 
+#[cfg(all(test, not(target_family = "wasm")))]
+crate::app::fresh::fields!(CollectState {
+    requests,
+    summary_setting,
+    command,
+    start,
+    running,
+    archive,
+    gallery,
+});
+
 #[cfg(test)]
 mod tests {
     use tokio::sync::mpsc::UnboundedReceiver;

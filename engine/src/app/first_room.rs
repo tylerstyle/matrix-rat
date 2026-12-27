@@ -24,6 +24,7 @@ const FIRST_ROOM_MOST: Duration = Duration::from_secs(15);
 
 /// Whether the topmost room may still take the place of the first one the app picked.
 #[derive(Clone, Copy, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(super) enum FirstRoom {
     /// No: the session is a saved one, or it is settled which room is open.
     #[default]

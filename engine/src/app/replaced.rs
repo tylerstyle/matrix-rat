@@ -343,6 +343,16 @@ impl App {
     }
 }
 
+#[cfg(all(test, not(target_family = "wasm")))]
+crate::app::fresh::fields!(Replaced {
+    last,
+    hidden,
+    kept,
+    shown,
+    following,
+    upgrading,
+});
+
 #[cfg(test)]
 mod tests {
     use ratatui::Terminal;
