@@ -357,6 +357,7 @@ pub(super) fn add_overlay_cutout(frame: &Frame, app: &mut App, rect: Rect) {
 }
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
+    app.check_question();
     app.hits.clear();
     app.backdrop_dim.clear();
     app.overlay_cutouts.clear();
@@ -656,6 +657,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
     jumbo::settle(frame, app);
     image::verify(frame, app);
+    app.question_frame_done();
 }
 
 pub fn max_sidebar(screen_width: u16) -> u16 {
@@ -753,6 +755,7 @@ mod tests {
 
     use crate::action::{Action, Pane};
     use crate::app::App;
+    use crate::app::question::About;
     use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
 
     /// The sidebar drew a room's row with ratatui's `Line`, which counts "لا" as one
@@ -1276,7 +1279,7 @@ mod tests {
         assert!(top.contains("▼"), "{top}");
         assert!(!top.contains("▲"), "{top}");
         let hint = match &app.modal {
-            Some(Modal::Settings(menu)) => menu.current().hint(),
+            Some(Modal::Settings(menu)) => menu.current().hint_with(app.platform, &app.keymap),
             _ => panic!("no settings"),
         };
         let first_words: String = hint
@@ -1293,8 +1296,8 @@ mod tests {
         // confirm fits its column.
         if let Some(Modal::Settings(menu)) = &mut app.modal {
             menu.go(crate::lists::Move::Up);
-            menu.confirm_logout = true;
         }
+        app.set_window_asks(Some(About::Logout));
         let bottom = render(&mut app, 80, 24);
         assert!(bottom.contains("▲") && !bottom.contains("▼"), "{bottom}");
         assert!(
@@ -1527,9 +1530,9 @@ mod tests {
                     .filter(|row| !row.is_empty())
                     .collect::<Vec<_>>()
                     .join(" ");
-                let hint = setting.hint();
+                let hint = setting.hint_with(app.platform, &app.keymap);
                 assert!(
-                    inside.ends_with(hint),
+                    inside.ends_with(&*hint),
                     "{setting:?}: {hint}\n{}",
                     render(&mut app, width, height)
                 );
@@ -1578,9 +1581,9 @@ mod tests {
                 .filter(|row| !row.is_empty())
                 .collect::<Vec<_>>()
                 .join(" ");
-            let hint = setting.hint_for(crate::platform::Platform::Browser);
+            let hint = setting.hint_with(crate::platform::Platform::Browser, &app.keymap);
             assert!(
-                inside.ends_with(hint),
+                inside.ends_with(&*hint),
                 "browser {setting:?}: {hint}\n{}",
                 render(&mut app, width, height)
             );
@@ -2633,9 +2636,9 @@ mod tests {
         }
     }
 
-    /// The context menu of one of our own messages, with Delete armed or not, and a
-    /// title, hanging from the far corner.
-    fn menu_modal(armed: bool) -> Option<crate::modal::Modal> {
+    /// The context menu of one of our own messages, with Delete selected, which asks first, or
+    /// not, and a title, hanging from the far corner.
+    fn menu_modal(delete: bool) -> Option<crate::modal::Modal> {
         use crate::menu::{Anchor, Menu, MessageFacts, Target, message_items};
         let message = crate::model::Message {
             body: "hello".into(),
@@ -2648,9 +2651,8 @@ mod tests {
             room_id: "rust".into(),
         };
         let mut menu = Menu::new(target, "A title", items, Anchor::at(u16::MAX, u16::MAX))?;
-        if armed {
-            let delete = menu.items.iter().position(|item| item.label == "Delete")?;
-            assert!(!menu.confirmed(delete));
+        if delete {
+            menu.selected = menu.items.iter().position(|item| item.label == "Delete")?;
         }
         Some(crate::modal::Modal::Menu(menu))
     }
@@ -2883,6 +2885,12 @@ mod tests {
                         }
                         app.modal = modal;
                         for &(w, h) in sizes {
+                            // (Anew at every size: where there is no room for it, it is over.)
+                            if let Some(crate::modal::Modal::Menu(menu)) = &app.modal
+                                && let Some(run) = menu.asks_first(menu.selected)
+                            {
+                                app.set_window_asks(Some(About::Entry(run)));
+                            }
                             draw(&mut app, w, h);
                             if app.modal.is_none() {
                                 app.perform(Action::FocusNext);
@@ -4987,9 +4995,8 @@ mod tests {
 
         // Login with LOGOUT_OFFER grows to show the full warning on 36x25.
         let mut login_warn = make_phone();
-        let mut lform = LoginForm::new(None);
-        lform.logout_offered = true;
-        login_warn.modal = Some(Modal::Login(lform));
+        login_warn.modal = Some(Modal::Login(LoginForm::new(None)));
+        login_warn.set_window_asks(Some(About::LogoutAtLogin));
         let login_v = render(&mut login_warn, 36, 25);
         assert!(
             login_v.contains("listed on your account."),
@@ -5543,14 +5550,10 @@ mod tests {
         }
         insta::assert_snapshot!("new_chat_not_started_phone", render(&mut phone, 41, 23));
         // Esc was pressed: the last line asks whether that goes.
-        if let Some(Modal::New(popup)) = &mut phone.modal {
-            popup.drop_asked = true;
-        }
+        phone.set_window_asks(Some(About::Message));
         insta::assert_snapshot!("new_chat_asks_again_phone", render(&mut phone, 41, 23));
         let mut asks = starting("Hello");
-        if let Some(Modal::New(popup)) = &mut asks.modal {
-            popup.drop_asked = true;
-        }
+        asks.set_window_asks(Some(About::Message));
         insta::assert_snapshot!("new_chat_asks_again", render(&mut asks, 80, 24));
     }
 

@@ -328,9 +328,9 @@ mod tests {
                     let told = format!("{size:?}, drawn: {drawn}, {people:?}");
                     let sent = seat.sent();
                     assert!(sent.is_empty(), "{told}: {sent:?}");
+                    assert_eq!(seat.app.window_asks(), None, "{told}");
                     let info = seat.info();
                     assert!(info.busy.is_none(), "{told}");
-                    assert!(info.confirm.is_none(), "{told}");
                     assert!(info.ban_prompt.is_none(), "{told}");
                     assert_eq!(info.filter.as_str(), "", "{told}");
                     // Also later: nobody is highlighted until the user chooses.
@@ -580,7 +580,7 @@ mod tests {
             let sent = seat.sent();
             assert!(sent.is_empty(), "drawn: {drawn}: {sent:?}");
             assert_eq!(seat.info().filter.as_str(), "");
-            assert!(seat.info().confirm.is_none());
+            assert_eq!(seat.app.window_asks(), None);
             seat.press(KeyCode::Down);
             seat.press(KeyCode::Char(' '));
             assert!(matches!(
@@ -747,12 +747,12 @@ mod tests {
         assert_eq!(seat.info().rows()[0], InfoRow::Leave);
         seat.press(KeyCode::Up);
         seat.press(KeyCode::Enter);
-        assert!(seat.info().confirm.is_none(), "{}", seat.toast());
+        assert_eq!(seat.app.window_asks(), None, "{}", seat.toast());
         assert_eq!(seat.toast(), "The list just changed: please try again");
         seat.look();
         seat.clock.pass(GUARD);
         seat.press(KeyCode::Enter);
-        assert!(seat.info().confirm.is_some());
+        assert!(seat.app.window_asks().is_some());
     }
 
     #[test]

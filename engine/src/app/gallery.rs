@@ -216,6 +216,7 @@ impl App {
             && !self.video_open()
             && let Some(list) = self.gallery_behind.take()
         {
+            self.bump_modal_gen();
             self.modal = Some(Modal::Gallery(list));
             // Also when a tick brings it back: nothing else may draw meanwhile.
             self.dirty = true;
@@ -311,7 +312,7 @@ impl App {
     }
 
     /// `held`: the key is said to be held down, and so was done with as it was pressed.
-    pub(super) fn on_gallery_key(&mut self, code: KeyCode, mods: KeyModifiers, held: bool) {
+    pub(super) fn on_gallery_key(&mut self, code: KeyCode, mods: KeyModifiers) {
         let Some(Modal::Gallery(list)) = &mut self.modal else {
             return;
         };
@@ -320,7 +321,7 @@ impl App {
                 let selected = list.place.selected;
                 self.activate_gallery_row(selected);
             }
-            (KeyCode::Char('s'), KeyModifiers::NONE) if !held => {
+            (KeyCode::Char('s'), KeyModifiers::NONE) => {
                 if let Some(item) = list.selected_item().cloned() {
                     self.save_gallery_item(&item, false, "s");
                 }

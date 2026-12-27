@@ -62,8 +62,15 @@ impl App {
             true => Context::Timeline,
             false => self.focus_context(),
         };
-        let action = self.keymap.lookup(context, key);
-        action.is_some_and(|it| opened_by.contains(&it) && it.available_on(self.platform))
+        // The find bar opens the palette and the settings by the key that does so everywhere,
+        // also where the pane below has another use for it.
+        [
+            self.keymap.lookup(context, key),
+            self.keymap.lookup_from_find_bar(code, mods),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|it| opened_by.contains(&it) && it.available_on(self.platform))
     }
 
     /// Closes the window whose key was pressed again, and not only the page it shows.
@@ -196,7 +203,11 @@ impl App {
             }
             Some(Modal::Sessions(popup)) => popup.moved(self.devices.sessions()),
             Some(Modal::Emoji(picker)) => picker.step_rows(to.rows(picker.rows)),
-            Some(Modal::Settings(menu)) => menu.go(to),
+            Some(Modal::Settings(menu)) => {
+                menu.go(to);
+                // (Also where there is nothing further that way.)
+                self.asking.withdraw();
+            }
             Some(Modal::Keybinds(editor)) => editor.go(to),
             Some(Modal::Menu(menu)) => menu.go(to),
             Some(Modal::PollVote(popup)) => popup.step(to.rows(popup.answers.len())),
@@ -261,6 +272,7 @@ impl App {
             Some(Modal::Settings(menu)) => {
                 if menu.editing.is_none() {
                     menu.scroll_by(lines);
+                    self.asking.withdraw();
                 }
             }
             Some(Modal::PollForm(form)) => {

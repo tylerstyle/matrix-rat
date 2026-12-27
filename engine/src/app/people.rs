@@ -1573,6 +1573,7 @@ mod tests {
     use tokio::sync::mpsc::UnboundedReceiver;
 
     use crate::action::Action;
+    use crate::app::question::About;
     use crate::complete::MentionKind;
     use crate::config::Config;
     use crate::input::{InputEvent, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
@@ -2195,13 +2196,10 @@ mod tests {
         click_on(&mut app, &mut terminal, "Change role");
         click_on(&mut app, &mut terminal, "Moderator");
         assert!(drain_cmds(&mut commands).is_empty());
-        assert!(
-            user_info(&app)
-                .role_chooser
-                .as_ref()
-                .unwrap()
-                .confirm_last_admin
-        );
+        assert!(matches!(
+            app.window_asks(),
+            Some(About::LastAdmin { level: 50, .. })
+        ));
         click_on(&mut app, &mut terminal, "Moderator");
         assert!(matches!(
             drain_cmds(&mut commands).as_slice(),
@@ -2305,7 +2303,7 @@ mod tests {
             let act = |app: &mut App| {
                 app.activate_user_info_row(UserInfoRow::Action(action));
                 if asks {
-                    assert!(user_info(app).confirm.is_some(), "{what}: it did not ask");
+                    assert!(app.window_asks().is_some(), "{what}: it did not ask");
                     app.activate_user_info_row(UserInfoRow::Action(action));
                 }
             };
@@ -2320,7 +2318,7 @@ mod tests {
                 continue;
             }
             // The question was answered: it does not stay for the next press.
-            assert!(popup.confirm.is_none(), "{what}");
+            assert_eq!(app.window_asks(), None, "{what}");
 
             // The connection is back: the same press does it.
             app.on_matrix(MatrixEvent::LoggedIn {
@@ -2350,7 +2348,7 @@ mod tests {
             request,
             user_id: BOB.into(),
         }));
-        assert!(user_info(&app).confirm.is_some());
+        assert!(app.window_asks().is_some());
         app.on_matrix(MatrixEvent::SessionRestarting);
         drain_cmds(&mut commands);
         app.activate_user_info_row(UserInfoRow::Action(UserAction::DirectChat));

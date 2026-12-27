@@ -314,7 +314,7 @@ const workerLog = [];
 // leftovers-live, avatars, decode, playback, video-poster, send-memory, big-upload,
 // download-memory, picture-metadata, video, emoji-web, voice, links, files, push, worker,
 // olm-unwedge, crash-note, browser-crash-safety, session-end, wake, phone-live, new-chat,
-// first-room; opt-in oauth, store-race, store-race-ungated, wake-count, wake-again and
+// first-room, held-keys; opt-in oauth, store-race, store-race-ungated, wake-count, wake-again and
 // crash-note-panic).
 const onlyList = process.env.SMOKE_ONLY
   ? process.env.SMOKE_ONLY.split(",").map((s) => s.trim()).filter(Boolean)
@@ -912,6 +912,18 @@ class Page {
   async key(key, code, keyCode, modifiers = 0, text = "") {
     const common = { key, code, windowsVirtualKeyCode: keyCode, nativeVirtualKeyCode: keyCode, modifiers };
     await this.cmd("Input.dispatchKeyEvent", { type: text ? "keyDown" : "rawKeyDown", text, ...common });
+    await this.cmd("Input.dispatchKeyEvent", { type: "keyUp", ...common });
+  }
+  // A key that stays down: pressed, and after a moment told as held so many times.
+  async hold(key, code, keyCode, times, modifiers = 0, text = "") {
+    const common = { key, code, windowsVirtualKeyCode: keyCode, nativeVirtualKeyCode: keyCode, modifiers };
+    const type = text ? "keyDown" : "rawKeyDown";
+    await this.cmd("Input.dispatchKeyEvent", { type, text, ...common });
+    await sleep(400);
+    for (let i = 0; i < times; i++) {
+      await this.cmd("Input.dispatchKeyEvent", { type, text, autoRepeat: true, ...common });
+      await sleep(40);
+    }
     await this.cmd("Input.dispatchKeyEvent", { type: "keyUp", ...common });
   }
   // Text, a key per character (the shell reads `key`).
@@ -7459,16 +7471,7 @@ if (part("kb")) {
       return true;
     })()`);
     const enter = () => desk.key("Enter", "Enter", 13);
-    const holdEnter = async () => {
-      const key = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 };
-      await desk.cmd("Input.dispatchKeyEvent", { type: "rawKeyDown", ...key });
-      await sleep(400);
-      for (let i = 0; i < 15; i++) {
-        await desk.cmd("Input.dispatchKeyEvent", { type: "rawKeyDown", autoRepeat: true, ...key });
-        await sleep(40);
-      }
-      await desk.cmd("Input.dispatchKeyEvent", { type: "keyUp", ...key });
-    };
+    const holdEnter = () => desk.hold("Enter", "Enter", 13, 15);
     // Runs `press` at the entry of the palette, the newest message selected (or in `pane`).
     const fromPalette = async (entry, shown, press, pane = 2) => {
       await desk.key(`${pane}`, `Digit${pane}`, 48 + pane, 1);
@@ -27764,9 +27767,12 @@ function throwaway(prefix) {
     return auth;
   };
   // The page as a phone, logged in with the form.
-  const loginOnPhone = async (page, { username }) => {
+  const loginOnPhone = async (page, who) => {
     await page.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
     await page.cmd("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+    await login(page, who);
+  };
+  const login = async (page, { username }) => {
     await page.navigate(sessionUrl);
     await page.waitText("Log in to Matrix", 60000);
     await page.clearField();
@@ -27784,8 +27790,8 @@ function throwaway(prefix) {
   };
   // A page for `use`, closed however that ends. What must not be in the console is noted
   // before. (A page that a dialog holds answers nothing.)
-  const inPage = async (name, use) => {
-    const page = await Page.open(name, null, 390, 844);
+  const inPage = async (name, use, [width, height] = [390, 844]) => {
+    const page = await Page.open(name, null, width, height);
     try {
       return await use(page);
     } finally {
@@ -27804,7 +27810,7 @@ function throwaway(prefix) {
       await api("POST", "logout/all", auth.access_token, {}).catch(() => {});
     }
   };
-  return { mark, pass, api, need, register, loginOnPhone, inPage, close };
+  return { mark, pass, api, need, register, login, loginOnPhone, inPage, close };
 }
 
 async function until(test, ms = 15000) {
@@ -28229,6 +28235,74 @@ if (sessionUrl && part("first-room")) {
   }
 } else if (part("first-room")) {
   info("the first room check needs a session page URL: skipped");
+}
+
+// --- A key that is held down --------------------------------------------------------
+// The browser presses it again and again, and says that it is held. It does once what it does:
+// the window that it opened stays open, and a call opens in one tab.
+if (sessionUrl && part("held-keys")) {
+  const its = throwaway("hk");
+  try {
+    const a = await its.register("a");
+    const made = its.need("a room", await its.api("POST", "createRoom", a.access_token,
+      { name: "Held Keys", preset: "private_chat" }));
+    const id = made.json.room_id;
+    noted.named("room", id);
+    const member = encodeURIComponent(`_${a.user_id}_${a.device_id}_m.call`);
+    its.need("a call", await its.api("PUT", `rooms/${encodeURIComponent(id)}/state/m.call.member/${member}`,
+      a.access_token, {
+        application: "m.call", call_id: "", scope: "m.room", device_id: a.device_id,
+        created_ts: Date.now(), expires: 3600000,
+        focus_active: { type: "livekit", focus_selection: "oldest_membership" },
+        foci_preferred: [{ type: "livekit", livekit_service_url: "https://livekit.example.org" }],
+      }));
+    await its.inPage("held-keys", async (page) => {
+      await its.login(page, a);
+      await page.waitText("Held Keys", 90000);
+      const offered = await page.waitText("Set up recovery", 30000);
+      await sleep(1000);
+      await page.key("Escape", "Escape", 27);
+      const ready = offered && (await page.waitGone("Set up recovery", 5000)) &&
+        (await page.waitText("call in progress", 60000));
+      ok("held-keys: the room with a call is open", ready, `offered=${offered}`);
+      // To the messages.
+      await page.key("2", "Digit2", 50, 1);
+      await page.eval(`(() => {
+        window.__opened = 0;
+        window.open = () => { window.__opened += 1; return null; };
+        return true;
+      })()`);
+      await page.hold("V", "KeyV", 86, 25, 8, "V");
+      const opened = await until(() => page.eval("window.__opened > 0"), 20000);
+      await sleep(2000);
+      const times = await page.eval("window.__opened");
+      const typed = (await page.text()).includes("VV");
+      ok("held-keys: a held V opens the call once", opened && times === 1 && !typed, `opened=${times}, typed=${typed}`);
+      for (const [name, code, keyCode, shows, modifiers, key] of [
+        ["F2", "F2", 113, "Follow dark/light", 0, "F2"],
+        ["F4", "F4", 115, "Invite someone", 0, "F4"],
+        ["Ctrl-P", "KeyP", 80, "Command palette", 2, "p"],
+      ]) {
+        const seen = [];
+        // An even and an odd number of times: a window that opens and closes is closed after one.
+        for (const times of [24, 25]) {
+          await page.hold(key, code, keyCode, times, modifiers);
+          await sleep(500);
+          seen.push((await page.text()).includes(shows));
+          await page.key(key, code, keyCode, modifiers);
+          seen.push(await page.waitGone(shows, 5000));
+        }
+        ok(`held-keys: the window that a held ${name} opens stays open, and closes with the next press`,
+          seen.every(Boolean), JSON.stringify(seen));
+      }
+    }, [1280, 800]);
+  } catch (error) {
+    ok("held-keys: the check came to its end", false, error.message);
+  } finally {
+    await its.close();
+  }
+} else if (part("held-keys")) {
+  info("the held keys check needs a session page URL: skipped");
 }
 
 // --- The console -----------------------------------------------------------------
