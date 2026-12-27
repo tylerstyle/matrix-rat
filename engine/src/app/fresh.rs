@@ -868,6 +868,9 @@ const BEGUN: &[Begun] = &[
         room.server_notifications += 1;
         stage.hear(MatrixEvent::Rooms(vec![room]));
     }),
+    ("the list of sessions", BOTH, |stage| {
+        stage.app.open_sessions()
+    }),
     ("the list of keywords", BOTH, |stage| {
         stage.app.open_keywords()
     }),
@@ -1519,6 +1522,8 @@ const STAYS: &[Stays] = &[
             "big_uploads.next_deferred",
             "big_uploads.order",
             "collect.requests",
+            "devices.next_request",
+            "devices.next_watch",
             "dir_search_gen",
             "doctor_generation",
             "drafts.sends",
@@ -1827,9 +1832,7 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
         &[
             "attach.stash",
             "devices.catch_request",
-            "devices.grant_asked",
             "devices.key_at_work",
-            "devices.next_request",
             "devices.recovery_request",
             "drafts.edited",
             "sidebar.scroll",
@@ -1864,20 +1867,14 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
             "complete.marks",
             "complete.thread_marks",
             "composer.selection",
-            "devices.backup",
             "devices.catch_again",
-            "devices.catching",
             "devices.grant",
-            "devices.grant_support",
             "devices.leave_asked",
             "devices.leaving_anyway",
-            "devices.next_watch",
             "devices.pending_dismiss_hint",
             "devices.pending_key",
             "devices.recovery_reset",
             "devices.retried",
-            "devices.upload",
-            "devices.watch",
             "drafts.late",
             "drafts.unseen_elsewhere",
             "fs_queries.avatar_prepare",

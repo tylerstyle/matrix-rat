@@ -4749,7 +4749,7 @@ impl App {
         ignored_users.clear();
         bump_search_gen(user_search_gen, user_search_debounce);
         bump_search_gen(dir_search_gen, dir_search_debounce);
-        *devices = Default::default();
+        devices.reset_session();
         // A copy not sent yet may be the account's recovery key: wiped as it goes.
         *pending_copy = None;
         keywords.reset_session();
