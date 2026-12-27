@@ -1625,7 +1625,7 @@ mod tests {
         let field = |app: &App| app.text_focus().map(|focus| focus.label());
         // Esc on this form offers the logout, or takes the offer back.
         let offers_logout =
-            |app: &App| matches!(&app.modal, Some(Modal::Login(form)) if form.logout_offered);
+            |app: &App| app.window_asks() == Some(crate::app::question::About::LogoutAtLogin);
         for begin in typing {
             for on_the_grid in [false, true] {
                 let (mut app, _commands) = connected();

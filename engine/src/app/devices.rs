@@ -3153,9 +3153,7 @@ pub(super) mod tests {
             app.platform,
         )));
         let arm = |app: &mut App, armed: bool| {
-            if let Some(Modal::Settings(menu)) = &mut app.modal {
-                menu.confirm_logout = armed;
-            }
+            app.set_window_asks(armed.then_some(crate::app::question::About::Logout));
         };
         // Backed up, nothing waiting: the hint as ever.
         arm(&mut app, true);

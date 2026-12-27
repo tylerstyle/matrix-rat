@@ -3,6 +3,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::*;
+use crate::app::question::About;
 use crate::config::Config;
 use crate::matrix::{Hold, MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
 use crate::modal::{Modal, Setting};
@@ -641,9 +642,7 @@ fn logging_out_drops_the_subscription_and_switches_the_setting_off() {
     // Log out, confirmed: the worker is told (it removes the pusher before it logs
     // out), the browser drops the subscription, and the setting is off.
     app.perform(crate::action::Action::OpenSettings);
-    if let Some(Modal::Settings(menu)) = &mut app.modal {
-        menu.confirm_logout = true;
-    }
+    app.set_window_asks(Some(About::Logout));
     app.change_setting(Setting::Logout, 0);
     let mut logout = false;
     while let Ok(command) = commands.try_recv() {

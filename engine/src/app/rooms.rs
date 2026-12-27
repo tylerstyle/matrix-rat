@@ -4685,6 +4685,7 @@ fn display_user_label(name: &str, user_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::question::About;
     use crate::input::{InputEvent, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
     use crate::manage::ACCEPTED_READ_PAST;
     use crate::matrix::{Doubt, IdentityKey, MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
@@ -4956,7 +4957,7 @@ mod tests {
             KeyCode::Delete,
             KeyModifiers::CONTROL,
         )));
-        assert!(info(&app).confirm.is_none());
+        assert_eq!(app.window_asks(), None);
         assert!(sent(&mut commands).is_empty());
 
         // Enter does not run a row that is out of view: not Leave, not a setting.
@@ -4965,7 +4966,7 @@ mod tests {
             type_text(&mut app, "zed");
             assert!(info(&app).typing_blind());
             app.on_event(key(KeyCode::Enter));
-            assert!(info(&app).confirm.is_none(), "{row:?}");
+            assert_eq!(app.window_asks(), None, "{row:?}");
             assert_eq!(info(&app).filter.as_str(), "zed");
             assert!(sent(&mut commands).is_empty(), "{row:?}");
             app.on_event(key(KeyCode::Esc));
@@ -6685,18 +6686,18 @@ mod tests {
         sent(&mut commands);
         // Selected, not armed: one Enter only asks.
         assert_eq!(info(&app).current(), Some(InfoRow::Leave));
-        assert_eq!(info(&app).confirm, None);
+        assert_eq!(app.window_asks(), None);
         app.on_event(key(KeyCode::Enter));
-        assert_eq!(info(&app).confirm, Some(Confirm::Leave));
+        assert_eq!(app.window_asks(), Some(About::Row(Confirm::Leave)));
         find(&screen(&mut app, &mut terminal), "Enter again to leave");
         assert!(sent(&mut commands).is_empty());
         // Esc takes the question back, moving away does too.
         app.on_event(key(KeyCode::Esc));
-        assert_eq!(info(&app).confirm, None);
+        assert_eq!(app.window_asks(), None);
         app.on_event(key(KeyCode::Enter));
         app.on_event(key(KeyCode::Up));
         app.on_event(key(KeyCode::Down));
-        assert_eq!(info(&app).confirm, None);
+        assert_eq!(app.window_asks(), None);
         assert!(sent(&mut commands).is_empty());
         app.on_event(key(KeyCode::Enter));
         app.on_event(key(KeyCode::Enter));
@@ -6790,10 +6791,13 @@ mod tests {
         // Removing needs a second Del, and the right to do it.
         app.on_event(key(KeyCode::Delete));
         assert!(sent(&mut commands).is_empty());
-        assert!(matches!(info(&app).confirm, Some(Confirm::Remove(_))));
+        assert!(matches!(
+            app.window_asks(),
+            Some(About::Row(Confirm::Remove(_)))
+        ));
         find(&screen(&mut app, &mut terminal), "Del again to remove");
         app.on_event(key(KeyCode::Esc));
-        assert_eq!(info(&app).confirm, None);
+        assert_eq!(app.window_asks(), None);
         assert_eq!(info(&app).filter, "bo");
         app.on_event(key(KeyCode::Delete));
         app.on_event(key(KeyCode::Delete));
@@ -7097,7 +7101,7 @@ mod tests {
         type_text(&mut app, "leave room");
         app.on_event(key(KeyCode::Enter));
         assert_eq!(info(&app).current(), Some(InfoRow::Leave));
-        assert_eq!(info(&app).confirm, None);
+        assert_eq!(app.window_asks(), None);
         app.on_event(key(KeyCode::Esc));
         app.on_event(ctrl('p'));
         type_text(&mut app, "room info");
@@ -7273,7 +7277,10 @@ mod tests {
         let Modal::UserInfo(popup) = app.modal.as_ref().unwrap() else {
             panic!("user info closed");
         };
-        assert_eq!(popup.confirm, Some(Confirm::NewChat(user.clone())));
+        assert_eq!(
+            app.window_asks(),
+            Some(About::Row(Confirm::NewChat(user.clone())))
+        );
         assert!(popup.busy.is_none());
         find(
             &screen(&mut app, &mut terminal),
@@ -7282,10 +7289,11 @@ mod tests {
         assert!(sent(&mut commands).is_empty());
         // Esc, or walking away, withdraws it: the next Enter asks afresh.
         app.on_event(key(KeyCode::Esc));
-        let Modal::UserInfo(popup) = app.modal.as_ref().unwrap() else {
-            panic!("user info closed on confirm cancel");
-        };
-        assert_eq!(popup.confirm, None);
+        assert!(
+            matches!(app.modal, Some(Modal::UserInfo(_))),
+            "user info closed on confirm cancel"
+        );
+        assert_eq!(app.window_asks(), None);
         app.on_event(key(KeyCode::Enter));
         let (request, _, create) = chat_request(&sent(&mut commands)[0]);
         assert!(!create);
@@ -7364,7 +7372,7 @@ mod tests {
                 user_id: "@gone:example.org".into(),
             },
         );
-        assert_eq!(info(&app).confirm, None);
+        assert_eq!(app.window_asks(), None);
         assert!(info(&app).busy.is_none());
     }
 
@@ -7567,7 +7575,7 @@ mod tests {
         }
         app.on_event(key(KeyCode::F(4)));
         app.on_event(key(KeyCode::Enter));
-        assert_eq!(info(&app).confirm, Some(Confirm::Leave));
+        assert_eq!(app.window_asks(), Some(About::Row(Confirm::Leave)));
         find(&screen(&mut app, &mut terminal), "Decline invitation");
         // Accepted elsewhere: it is a room now, and nothing stays armed.
         app.on_matrix(MatrixEvent::Rooms(vec![
@@ -7575,7 +7583,7 @@ mod tests {
             summary(CHAT, "bob", RoomCategory::Person),
             summary("!inv:example.org", "Party", RoomCategory::Room),
         ]));
-        assert_eq!(info(&app).confirm, None);
+        assert_eq!(app.window_asks(), None);
         assert_eq!(
             info(&app).rows(),
             [
@@ -7762,7 +7770,7 @@ mod tests {
         app.on_event(key(KeyCode::Enter));
         app.on_event(key(KeyCode::Enter));
         assert!(info(&app).details.as_ref() == Some(&before));
-        assert!(info(&app).busy.is_none() && info(&app).confirm.is_none());
+        assert!(info(&app).busy.is_none() && app.window_asks().is_none());
         assert_eq!(info(&app).error.as_deref(), Some(NO_ACCOUNT));
         find(&screen(&mut app, &mut terminal), NO_ACCOUNT);
     }
@@ -7922,7 +7930,7 @@ mod tests {
         app.perform(Action::LeaveRoom);
         sent(&mut commands);
         app.on_event(key(KeyCode::Enter));
-        assert_eq!(info(&app).confirm, Some(Confirm::Leave));
+        assert_eq!(app.window_asks(), Some(About::Row(Confirm::Leave)));
         // Says what else leaving does.
         find(
             &screen(&mut app, &mut terminal),
@@ -7932,7 +7940,7 @@ mod tests {
         // Enter is a first one again.
         let mut small = Terminal::new(TestBackend::new(22, 6)).unwrap();
         screen(&mut app, &mut small);
-        assert_eq!(info(&app).confirm, None);
+        assert_eq!(app.window_asks(), None);
         app.on_event(key(KeyCode::Enter));
         screen(&mut app, &mut small);
         app.on_event(key(KeyCode::Enter));
@@ -7944,19 +7952,19 @@ mod tests {
         let text = screen(&mut app, &mut low);
         find(&text, "Enter again to leave, Esc to stay");
         find(&text, "› Leave room");
-        assert_eq!(info(&app).confirm, Some(Confirm::Leave));
+        assert_eq!(app.window_asks(), Some(About::Row(Confirm::Leave)));
         // As narrow, but high enough: on more lines.
         let mut narrow = Terminal::new(TestBackend::new(22, 20)).unwrap();
         let text = screen(&mut app, &mut narrow);
         find(&text, "Enter again to");
         find(&text, "leave, Esc to");
         find(&text, "› Leave room");
-        assert_eq!(info(&app).confirm, Some(Confirm::Leave));
+        assert_eq!(app.window_asks(), Some(About::Row(Confirm::Leave)));
         // The explanation is what gets cut.
         let mut tight = Terminal::new(TestBackend::new(46, 20)).unwrap();
         let text = screen(&mut app, &mut tight);
         find(&text, "Enter again to leave, Esc to stay");
-        assert_eq!(info(&app).confirm, Some(Confirm::Leave));
+        assert_eq!(app.window_asks(), Some(About::Row(Confirm::Leave)));
         // An error that arrives meanwhile does not push the question off the screen.
         answer(
             &mut app,
@@ -8139,7 +8147,7 @@ mod tests {
         app.on_event(key(KeyCode::End)); // lands on bob (last visible row)
         assert!(matches!(info(&app).current(), Some(InfoRow::Member(_))));
         app.on_event(key(KeyCode::Delete));
-        assert!(info(&app).confirm.is_some());
+        assert!(app.window_asks().is_some());
         assert_eq!(info(&app).filter, "bo");
     }
 

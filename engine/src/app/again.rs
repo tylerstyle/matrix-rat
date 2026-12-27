@@ -12,6 +12,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use super::App;
 use super::held::Place;
 use super::inventory::{extra_sweep_fixtures, fixtures};
+use super::question::About;
 use crate::action::{Action, Pane};
 use crate::complete::Member;
 use crate::images::{Graphics, ImageStore};
@@ -1082,10 +1083,7 @@ fn a_second_tap_on_log_out_at_the_login_logs_out_but_not_right_after_the_first()
     let mut seen = 0;
     for size in SIZES {
         let mut screen = Screen::open(size, "extra: login reauth password", |app| {
-            let Some(Modal::Login(form)) = &mut app.modal else {
-                panic!("login");
-            };
-            form.logout_offered = false;
+            app.set_window_asks(None);
         });
         // (What is said there moves the button: it is looked for anew.)
         let button = |screen: &Screen| {
@@ -1219,10 +1217,8 @@ fn a_question_stays_open_in_a_window_of_another_size() {
     screen.tap(at);
     for size in [(41, 40), (41, 12), (90, 14), (41, 23)] {
         screen.resize(size);
-        let Some(Modal::RoomInfo(info)) = &screen.app.modal else {
-            panic!("room info");
-        };
-        assert_eq!(info.confirm, Some(Confirm::Leave), "{size:?}");
+        let asked = Some(About::Row(Confirm::Leave));
+        assert_eq!(screen.app.window_asks(), asked, "{size:?}");
         assert!(screen.find("Leave room").is_some(), "{}", screen.text());
         assert!(screen.find(&screen.asks("to leave")).is_some());
     }
@@ -1531,12 +1527,9 @@ fn an_enter_that_is_held_down_on_log_out_at_the_login_only_asks() {
             panic!("login");
         };
         form.focus = crate::modal::LoginForm::LOGOUT_BUTTON;
-        form.logout_offered = false;
+        app.set_window_asks(None);
     });
-    let offered = |screen: &Screen| match &screen.app.modal {
-        Some(Modal::Login(form)) => form.logout_offered,
-        _ => panic!("{}", screen.text()),
-    };
+    let offered = |screen: &Screen| screen.app.window_asks() == Some(About::LogoutAtLogin);
     let logs_out = |sent: &[MatrixCmd]| sent.iter().any(|sent| matches!(sent, MatrixCmd::Logout));
     screen.key(KeyCode::Enter);
     hold_enter(&mut screen, &clock, KeyEventKind::Repeat);
@@ -2044,8 +2037,7 @@ fn three_quick_enters_on_log_out_only_ask() {
     let clock = GivenClock::start();
     let mut screen = moderated((80, 24));
     from_palette(&mut screen, "Log out");
-    let asks =
-        |screen: &Screen| matches!(&screen.app.modal, Some(Modal::Settings(m)) if m.confirm_logout);
+    let asks = |screen: &Screen| screen.app.window_asks() == Some(About::Logout);
     let out = |sent: &[MatrixCmd]| sent.iter().any(|sent| matches!(sent, MatrixCmd::Logout));
     assert!(!asks(&screen), "{}", screen.text());
     for _ in 0..2 {
@@ -2216,18 +2208,12 @@ fn del_that_is_held_down_in_the_address_field_deletes_on() {
         let Some(Modal::RoomInfo(info)) = &mut app.modal else {
             panic!("room info");
         };
-        let Some(SettingSubview::Addresses {
-            input,
-            focus,
-            confirm_delete,
-            ..
-        }) = &mut info.setting_view
-        else {
+        let Some(SettingSubview::Addresses { input, focus, .. }) = &mut info.setting_view else {
             panic!("addresses");
         };
         input.set("cats");
         *focus = 0;
-        *confirm_delete = Some("#cats:example.org".into());
+        app.set_window_asks(Some(About::Address("#cats:example.org".into())));
     });
     screen.key(KeyCode::Home);
     let del = KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE);

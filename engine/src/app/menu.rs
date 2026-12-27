@@ -898,10 +898,14 @@ mod tests {
     use tokio::sync::mpsc::UnboundedReceiver;
 
     use super::*;
+    use crate::app::question::About;
     use crate::input::{InputEvent, KeyEvent};
     use crate::keymap::Context;
     use crate::matrix::{MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
     use crate::model::{Message, ReadBy, Reader, SendState};
+
+    /// "Delete", which asks first.
+    const DELETE: Run = Run::Do(Action::Delete);
 
     fn key(code: KeyCode) -> InputEvent {
         InputEvent::Key(KeyEvent::new(code, KeyModifiers::NONE))
@@ -1691,7 +1695,7 @@ mod tests {
         app.on_event(key(KeyCode::End));
         app.on_event(key(KeyCode::Up));
         app.on_event(key(KeyCode::Enter));
-        assert_eq!(open_menu(&app).armed, Some(open_menu(&app).items.len() - 2));
+        assert_eq!(app.window_asks(), Some(About::Entry(DELETE)));
         let mut deleted = message;
         deleted.kind = crate::model::MsgKind::Redacted;
         deleted.body = "Message deleted".into();
@@ -1817,12 +1821,12 @@ mod tests {
         assert_eq!(entries.pop().unwrap(), "Delete");
         assert!(text.contains("│ Delete "), "{text}");
         app.on_event(left(rect.x + 2, rect.bottom() - 3));
-        assert_eq!(open_menu(&app).armed, Some(count - 2));
+        assert_eq!(app.window_asks(), Some(About::Entry(DELETE)));
         // Moving the pointer over another entry or outside the menu changes nothing.
         app.dirty = false;
         app.on_event(mouse_event(MouseEventKind::Moved, rect.x + 2, rect.y + 1));
         assert_eq!(open_menu(&app).selected, count - 2);
-        assert_eq!(open_menu(&app).armed, Some(count - 2));
+        assert_eq!(app.window_asks(), Some(About::Entry(DELETE)));
         assert!(!app.dirty);
         app.on_event(mouse_event(MouseEventKind::Moved, 0, 0));
         assert!(!app.dirty);

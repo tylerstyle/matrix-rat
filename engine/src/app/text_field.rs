@@ -1938,6 +1938,7 @@ mod tests {
     use tokio::sync::mpsc::UnboundedReceiver;
 
     use super::*;
+    use crate::app::question::About;
     use crate::catching::CatchForm;
     use crate::complete::{Member, MentionKind, MentionMark};
     use crate::devices::{ExportForm, ImportForm, KeysPopup, Rename, SessionsPopup, SignOut};
@@ -2601,7 +2602,7 @@ mod tests {
                         members: vec![crate::matrix::RoomMember::default()],
                         ..crate::matrix::RoomDetails::default()
                     });
-                    info.confirm = Some(Confirm::Leave);
+                    app.set_window_asks(Some(About::Row(Confirm::Leave)));
                 },
                 kind: SEARCH,
                 label: "Filter",
@@ -2610,9 +2611,7 @@ mod tests {
                 submit: "Select",
                 enter: EnterHint::Go,
                 typed: "bob",
-                hook: Some(
-                    |app| matches!(&app.modal, Some(Modal::RoomInfo(i)) if i.confirm.is_none()),
-                ),
+                hook: Some(|app| app.window_asks().is_none()),
             },
             Case {
                 setup: |app| {
@@ -3023,10 +3022,11 @@ mod tests {
                         input: LineEdit::new(),
                         focus: 0,
                         selected: 0,
-                        confirm_delete: Some("#old:example.org".into()),
+                        confirm_delete: None,
                         error: Some("taken".into()),
                         notice: Some("created".into()),
                     });
+                    app.set_window_asks(Some(About::Address("#old:example.org".into())));
                 },
                 kind: IDENT,
                 label: "Address",
@@ -3038,13 +3038,8 @@ mod tests {
                 hook: Some(|app| {
                     matches!(&app.modal, Some(Modal::RoomInfo(i)) if matches!(
                         &i.setting_view,
-                        Some(SettingSubview::Addresses {
-                            confirm_delete: None,
-                            error: None,
-                            notice: None,
-                            ..
-                        })
-                    ))
+                        Some(SettingSubview::Addresses { error: None, notice: None, .. })
+                    )) && app.window_asks().is_none()
                 }),
             },
             Case {
@@ -3131,8 +3126,8 @@ mod tests {
                     let mut popup =
                         crate::keywords::KeywordsPopup::new(Some((vec!["lunch".into()], 1)));
                     popup.error = Some("already there".into());
-                    popup.confirm = Some("lunch".into());
                     app.modal = Some(Modal::Keywords(popup));
+                    app.set_window_asks(Some(About::Keyword("lunch".into())));
                 },
                 kind: IDENT,
                 label: "Keyword",
@@ -3142,8 +3137,8 @@ mod tests {
                 enter: EnterHint::Done,
                 typed: "dinner",
                 hook: Some(|app| {
-                    matches!(&app.modal, Some(Modal::Keywords(p))
-                        if p.error.is_none() && p.confirm.is_none())
+                    matches!(&app.modal, Some(Modal::Keywords(p)) if p.error.is_none())
+                        && app.window_asks().is_none()
                 }),
             },
             Case {
@@ -4184,7 +4179,7 @@ mod tests {
             ..crate::matrix::RoomDetails::default()
         });
         info(&mut app).select(InfoRow::Leave);
-        info(&mut app).confirm = Some(Confirm::Leave);
+        app.set_window_asks(Some(About::Row(Confirm::Leave)));
         draw_at(&mut app, 80, 50);
         let cell = app
             .hits
@@ -4192,7 +4187,7 @@ mod tests {
             .expect("filter on screen");
         press(&mut app, crate::input::MouseButton::Left, (cell.x, cell.y));
         assert!(matches!(info(&mut app).current(), Some(InfoRow::Member(_))));
-        assert_eq!(info(&mut app).confirm, None);
+        assert_eq!(app.window_asks(), None);
     }
 
     /// The caret the composer last had survives the keyboard closing, a tap on a message

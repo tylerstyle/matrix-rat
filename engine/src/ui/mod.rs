@@ -753,6 +753,7 @@ mod tests {
 
     use crate::action::{Action, Pane};
     use crate::app::App;
+    use crate::app::question::About;
     use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
 
     /// The sidebar drew a room's row with ratatui's `Line`, which counts "لا" as one
@@ -1293,8 +1294,8 @@ mod tests {
         // confirm fits its column.
         if let Some(Modal::Settings(menu)) = &mut app.modal {
             menu.go(crate::lists::Move::Up);
-            menu.confirm_logout = true;
         }
+        app.set_window_asks(Some(About::Logout));
         let bottom = render(&mut app, 80, 24);
         assert!(bottom.contains("▲") && !bottom.contains("▼"), "{bottom}");
         assert!(
@@ -4987,9 +4988,8 @@ mod tests {
 
         // Login with LOGOUT_OFFER grows to show the full warning on 36x25.
         let mut login_warn = make_phone();
-        let mut lform = LoginForm::new(None);
-        lform.logout_offered = true;
-        login_warn.modal = Some(Modal::Login(lform));
+        login_warn.modal = Some(Modal::Login(LoginForm::new(None)));
+        login_warn.set_window_asks(Some(About::LogoutAtLogin));
         let login_v = render(&mut login_warn, 36, 25);
         assert!(
             login_v.contains("listed on your account."),
@@ -5543,14 +5543,10 @@ mod tests {
         }
         insta::assert_snapshot!("new_chat_not_started_phone", render(&mut phone, 41, 23));
         // Esc was pressed: the last line asks whether that goes.
-        if let Some(Modal::New(popup)) = &mut phone.modal {
-            popup.drop_asked = true;
-        }
+        phone.set_window_asks(Some(About::Message));
         insta::assert_snapshot!("new_chat_asks_again_phone", render(&mut phone, 41, 23));
         let mut asks = starting("Hello");
-        if let Some(Modal::New(popup)) = &mut asks.modal {
-            popup.drop_asked = true;
-        }
+        asks.set_window_asks(Some(About::Message));
         insta::assert_snapshot!("new_chat_asks_again", render(&mut asks, 80, 24));
     }
 

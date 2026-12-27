@@ -756,6 +756,7 @@ mod tests {
 
     use super::*;
     use crate::action::{Action, Pane};
+    use crate::app::question::About;
     use crate::input::{
         InputEvent, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     };
@@ -1164,7 +1165,10 @@ mod tests {
         with_space_info(&mut app, &mut commands, true);
         select(&mut app, InfoRow::Child(0));
         app.on_event(key(KeyCode::Delete));
-        assert_eq!(info(&app).confirm, Some(Confirm::RemoveChild(RATS.into())));
+        assert_eq!(
+            app.window_asks(),
+            Some(About::Row(Confirm::RemoveChild(RATS.into())))
+        );
         find(
             &screen(&mut app, &mut terminal),
             "Del again to remove, Esc to keep",
@@ -1172,7 +1176,7 @@ mod tests {
         assert!(sent(&mut commands).is_empty());
         // Esc takes the question back.
         app.on_event(key(KeyCode::Esc));
-        assert!(info(&app).confirm.is_none());
+        assert_eq!(app.window_asks(), None);
         app.on_event(key(KeyCode::Delete));
         app.on_event(key(KeyCode::Delete));
         let request = last_request(&app);
@@ -1210,7 +1214,7 @@ mod tests {
         );
         select(&mut app, InfoRow::Child(0));
         app.on_event(key(KeyCode::Delete));
-        assert!(info(&app).confirm.is_none());
+        assert_eq!(app.window_asks(), None);
         assert_eq!(info(&app).error.as_deref(), Some(NOT_ALLOWED));
         assert!(sent(&mut commands).is_empty());
     }
@@ -1284,7 +1288,7 @@ mod tests {
         app.on_event(key(KeyCode::Left));
         app.on_event(key(KeyCode::Delete));
         assert_eq!(info(&app).filter.as_str(), "z");
-        assert!(info(&app).confirm.is_none());
+        assert_eq!(app.window_asks(), None);
         // Chosen with the arrows, the room is in view, and Del asks; not with Ctrl.
         app.on_event(key(KeyCode::Down));
         app.on_event(key(KeyCode::Up));
@@ -1294,9 +1298,12 @@ mod tests {
             KeyCode::Delete,
             KeyModifiers::CONTROL,
         )));
-        assert!(info(&app).confirm.is_none());
+        assert_eq!(app.window_asks(), None);
         app.on_event(key(KeyCode::Delete));
-        assert_eq!(info(&app).confirm, Some(Confirm::RemoveChild(RATS.into())));
+        assert_eq!(
+            app.window_asks(),
+            Some(About::Row(Confirm::RemoveChild(RATS.into())))
+        );
         assert!(sent(&mut commands).is_empty());
     }
 
@@ -1586,7 +1593,10 @@ mod tests {
         find(&screen(&mut app, &mut terminal), "Remove from space");
         sent(&mut commands);
         app.on_event(key(KeyCode::Enter));
-        assert_eq!(info(&app).confirm, Some(Confirm::RemoveFromSpace));
+        assert_eq!(
+            app.window_asks(),
+            Some(About::Row(Confirm::RemoveFromSpace))
+        );
         assert!(sent(&mut commands).is_empty());
         app.on_event(key(KeyCode::Enter));
         let request = last_request(&app);
@@ -1613,7 +1623,7 @@ mod tests {
             info(&app).error.as_deref(),
             Some("You are not allowed to take rooms out of Work.")
         );
-        assert!(info(&app).confirm.is_none());
+        assert_eq!(app.window_asks(), None);
     }
 
     /// What the room's menu and the palette offer for taking Rats out of the space

@@ -5,6 +5,7 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use tokio::sync::mpsc::UnboundedReceiver;
 
+use super::question::About;
 use super::{App, ComposeMode};
 use crate::matrix::{
     Archived, BigUploadState, BigUploadUpdate, CollectEvent, DateJumpError, DetachedTimeline,
@@ -83,9 +84,7 @@ fn need_reauth(app: &mut App) {
 /// The user logs out, and the worker is still at it.
 fn log_out(app: &mut App) {
     app.perform(crate::action::Action::OpenSettings);
-    if let Some(Modal::Settings(menu)) = &mut app.modal {
-        menu.confirm_logout = true;
-    }
+    app.set_window_asks(Some(About::Logout));
     app.change_setting(Setting::Logout, 0);
 }
 

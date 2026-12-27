@@ -50,6 +50,8 @@ mod poll;
 mod previews;
 mod push;
 mod qr_login;
+#[cfg(any(test, feature = "fuzzing"))]
+pub(crate) mod question;
 #[cfg(all(any(test, feature = "fuzzing"), not(target_family = "wasm")))]
 pub(crate) mod random;
 mod recovery;
@@ -18471,7 +18473,7 @@ mod tests {
         app.on_event(key(KeyCode::Right));
         assert_ne!(app.theme.name, initial_theme);
 
-        // Log out offscreen: first Enter only reveals it, second arms confirm_logout, third logs out.
+        // Log out offscreen: first Enter only reveals it, second asks, third logs out.
         let (handle, mut rx) = MatrixHandle::for_test();
         let mut app = App::new(&Config::default(), PathBuf::new(), Some(handle));
         app.set_platform(crate::platform::Platform::Browser);
@@ -18497,31 +18499,23 @@ mod tests {
             Some(Modal::Settings(menu)) if !menu.selected_visible
         ));
         app.on_event(key(KeyCode::Enter));
-        assert!(matches!(
-            &app.modal,
-            Some(Modal::Settings(menu)) if !menu.confirm_logout
-        ));
+        assert_eq!(app.window_asks(), None);
         assert!(rx.try_recv().is_err());
         redraw(&mut app, &mut terminal);
         assert!(matches!(
             &app.modal,
-            Some(Modal::Settings(menu)) if menu.selected_visible && !menu.confirm_logout
+            Some(Modal::Settings(menu)) if menu.selected_visible
         ));
+        assert_eq!(app.window_asks(), None);
         app.on_event(key(KeyCode::Enter));
-        assert!(matches!(
-            &app.modal,
-            Some(Modal::Settings(menu)) if menu.confirm_logout
-        ));
+        assert_eq!(app.window_asks(), Some(question::About::Logout));
         let mut sent_logout = false;
         while let Ok(cmd) = rx.try_recv() {
             if matches!(cmd, MatrixCmd::Logout) {
                 sent_logout = true;
             }
         }
-        assert!(
-            !sent_logout,
-            "first visible Enter must only arm confirm_logout"
-        );
+        assert!(!sent_logout, "first visible Enter must only ask");
         redraw(&mut app, &mut terminal);
         app.on_event(key(KeyCode::Enter));
         while let Ok(cmd) = rx.try_recv() {
@@ -18677,9 +18671,8 @@ mod tests {
         assert!(!app.has_dismissible_overlay());
 
         // Reauth logout offer or in-flight login IS dismissible so Back cancels it.
-        let mut reauth = LoginForm::new(None);
-        reauth.logout_offered = true;
-        app.open_modal(Modal::Login(reauth));
+        app.open_modal(Modal::Login(LoginForm::new(None)));
+        app.set_window_asks(Some(question::About::LogoutAtLogin));
         assert!(app.has_dismissible_overlay());
 
         let mut busy = LoginForm::new(None);
