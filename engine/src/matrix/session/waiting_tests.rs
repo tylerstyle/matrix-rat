@@ -426,6 +426,85 @@ async fn what_waited_at_a_soft_logout_goes_out_after_the_login() {
     }
 }
 
+/// What a user reads at "Log out", in the settings or in the form for a login again.
+fn warns(app: &App) -> bool {
+    let says = |words: String| words.contains("not sent yet");
+    match at_the_login(app) {
+        true => says(app.logout_offer()),
+        false => app.logout_losses().is_some_and(says),
+    }
+}
+
+/// A message waited when the app was closed, and it is started again without a connection. Its
+/// room was not opened since: "Log out", which drops it, says so all the same. Once it is sent,
+/// the question does not say it any more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_logout_warns_of_what_waits_in_a_room_that_was_not_opened_since_the_start() {
+    let stage = Stage::new("logout").await;
+    let mut alice = Person::starts(&stage.root);
+    alice.logs_in(&stage.server).await;
+    alice.opens(ROOM);
+    stage.connected(false);
+    alice.writes(WRITTEN);
+    alice.until_it_waits().await;
+    alice.opens(OTHER);
+    alice.quits().await;
+
+    let mut alice = Person::starts(&stage.root);
+    // (As the app does that was closed there.)
+    alice.app.set_reopen_room(OTHER.to_owned());
+    alice.until("the rooms", has_rooms).await;
+    assert_eq!(alice.app.open_room_id(), Some(OTHER));
+    alice.app.perform(Action::OpenSettings);
+    alice
+        .until("the answer", |app| app.queued.is_answered())
+        .await;
+    assert!(warns(&alice.app));
+
+    stage.connected(true);
+    alice.worker.send(MatrixCmd::NudgeSync);
+    alice.until("it to go out", |_| stage.has(WRITTEN)).await;
+    alice
+        .app
+        .set_window_asks(Some(crate::app::question::About::Logout));
+    alice.until("the warning to go", |app| !warns(app)).await;
+    alice.quits().await;
+}
+
+/// The same at the form for a login again, which has a "Log out", too: no session runs there.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_form_for_a_login_again_warns_of_what_waits() {
+    for waits in [true, false] {
+        let stage = Stage::new(&format!("form-{waits}")).await;
+        let mut alice = Person::starts(&stage.root);
+        alice.logs_in(&stage.server).await;
+        alice.opens(ROOM);
+        if waits {
+            stage.connected(false);
+            alice.writes(WRITTEN);
+            alice.until_it_waits().await;
+        }
+        *stage.turns.ended.lock().unwrap() = Some(Ended::Softly);
+        stage.connected(true);
+        alice.worker.send(MatrixCmd::NudgeSync);
+        alice.until("the login screen", at_the_login).await;
+        alice
+            .until("the answer", |app| app.queued.is_answered())
+            .await;
+        assert_eq!(warns(&alice.app), waits);
+        alice.quits().await;
+
+        // And at the next start.
+        let mut alice = Person::starts(&stage.root);
+        alice.until("the login screen", at_the_login).await;
+        alice
+            .until("the answer", |app| app.queued.is_answered())
+            .await;
+        assert_eq!(warns(&alice.app), waits);
+        alice.quits().await;
+    }
+}
+
 /// [`WRITTEN`] is written without a connection, and the server ends the session meanwhile.
 async fn waits_at_the_end(name: &str) -> (Stage, Person) {
     let stage = Stage::new(name).await;

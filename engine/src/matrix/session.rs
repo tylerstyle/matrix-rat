@@ -1417,7 +1417,7 @@ async fn open_queue_with<K: KeyringBackend>(
         (database.is_file(), read_saved(disk, &files))
     })
     .await;
-    // (Opened all the same, it would be made.)
+    // (Nobody is asked for the passphrase of what is not there.)
     if !there {
         return Ok(None);
     }
@@ -1429,8 +1429,21 @@ async fn open_queue_with<K: KeyringBackend>(
             .await?
             .ok_or_else(|| anyhow!("its passphrase is not in the keyring"))?,
     };
-    let passphrase = zeroize::Zeroizing::new(passphrase);
-    let config = store_config_in(&left.files.store_dir(), &passphrase);
+    open_state_store(&left.files, &zeroize::Zeroizing::new(passphrase)).await
+}
+
+/// The state store in these folders, and only that. `None` if it is not there.
+pub(super) async fn open_state_store(
+    files: &Paths,
+    passphrase: &str,
+) -> Result<Option<std::sync::Arc<matrix_sdk_base::store::DynStateStore>>> {
+    let dir = files.store_dir();
+    let database = dir.join(matrix_sdk::STATE_STORE_DATABASE_NAME);
+    // (Opened all the same, it would be made.)
+    if !on_disk(move |_| database.is_file()).await {
+        return Ok(None);
+    }
+    let config = store_config_in(&dir, passphrase);
     let store = matrix_sdk::SqliteStateStore::open_with_config(&config).await?;
     let store = matrix_sdk_base::store::IntoStateStore::into_state_store(store);
     Ok(Some(store))

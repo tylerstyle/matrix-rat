@@ -407,6 +407,7 @@ fields!(App {
     drafts,
     offline_drafts,
     waited,
+    queued,
     explicit_logout,
     #[cfg(not(target_family = "wasm"))]
     pending_drafts_load_user,

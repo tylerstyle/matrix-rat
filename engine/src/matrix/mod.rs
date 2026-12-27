@@ -186,7 +186,7 @@ pub use verify::{
     Answer, BackupStatus, DeviceTrust, Identity, SET_UP_ELSEWHERE, SasEmoji, Security,
     SetUpOutcome, THIS_DEVICE_FIRST, VerifyCmd, VerifyStage, VerifyUpdate,
 };
-pub use waited::{Unsent, Waited};
+pub use waited::{Queued, Unsent, Waited};
 
 use std::time::Duration;
 
@@ -618,6 +618,11 @@ pub enum MatrixCmd {
     BigUpload(BigUploadCmd),
     /// The app has told the user what waited in earlier sessions ([`Waited`]).
     WaitedTold,
+    /// Whether something waits to be sent, before a logout; answered with
+    /// [`MatrixEvent::Queued`].
+    AskQueued {
+        request: u64,
+    },
     /// Load joined members (once per room open) for `@` completions.
     FetchMembers {
         room_id: String,
@@ -970,6 +975,7 @@ impl MatrixCmd {
                 ],
             ),
             Self::WaitedTold => ("WaitedTold", vec![]),
+            Self::AskQueued { .. } => ("AskQueued", vec![]),
             Self::FetchMembers { room_id } => ("FetchMembers", vec![id(room_id)]),
             Self::Manage(command) => ("Manage", vec![Some(command.shown(ids))]),
             Self::ReauthPassword { .. } => ("ReauthPassword", vec![]),
@@ -1333,6 +1339,12 @@ pub enum MatrixEvent {
     /// are kept here. A logout deletes them with the session, so its confirmation says
     /// so; those of other accounts stay.
     EarlierStores(usize),
+    /// Whether something waits to be sent: the answer to [`MatrixCmd::AskQueued`], or, without
+    /// a request, what is said after `NeedReauth` of the session that waits for a login again.
+    Queued {
+        request: Option<u64>,
+        queued: Queued,
+    },
     /// The user logged out (`MatrixCmd::Logout`) and the session's files here are
     /// gone. What the account kept in the app's storage (saved messages, kept notes)
     /// is the app's to remove. Comes before the `NeedLogin` that follows; a session
@@ -1847,6 +1859,8 @@ impl MatrixEvent {
             Self::NewLogin => ("NewLogin", vec![]),
             Self::LoggedIn { user_id } => ("LoggedIn", vec![id(user_id)]),
             Self::EarlierStores(count) => ("EarlierStores", vec![Some(count.to_string())]),
+            // (That something waits is no secret; what does is never told.)
+            Self::Queued { queued, .. } => ("Queued", vec![Some(format!("{queued:?}"))]),
             Self::LoggedOut => ("LoggedOut", vec![]),
             Self::WorkerCrashed => ("WorkerCrashed", vec![]),
             Self::WorkerCrashing => ("WorkerCrashing", vec![]),
@@ -3076,6 +3090,12 @@ impl Worker {
                     // deletes these too, and says so.
                     let earlier = session::own_earlier_stores(&self.paths, &target.user_id).await;
                     self.emit(MatrixEvent::EarlierStores(earlier));
+                    // And what waits to be sent. (A daemon has no form.)
+                    if self.options.take_waited {
+                        let queued = Queued::of_ended(&self.paths, &passphrase).await;
+                        let request = None;
+                        self.emit(MatrixEvent::Queued { request, queued });
+                    }
                     let first = browser_login_back(&self.events, true);
                     match self
                         .wait_for_login(
@@ -4917,6 +4937,14 @@ impl Worker {
                         searcher.start(generation, query);
                     }
                     Some(MatrixCmd::WaitedTold) => waited::told(client, &self.fenced).await,
+                    Some(MatrixCmd::AskQueued { request }) => {
+                        let (client, events) = (client.clone(), self.events.clone());
+                        session_tasks.spawn(async move {
+                            let queued = Queued::of_session(&client).await;
+                            let request = Some(request);
+                            let _ = events.send(MatrixEvent::Queued { request, queued });
+                        });
+                    }
                     Some(MatrixCmd::CancelSearch) => searcher.cancel(),
                     Some(MatrixCmd::SearchHistory { enabled }) => {
                         // Kept for the next session too.
@@ -5518,6 +5546,7 @@ fn refuse_command_during_restart(command: MatrixCmd, events: &crate::matrix::Mat
         | MatrixCmd::ForgetDrafts { .. }
         | MatrixCmd::CancelSearch
         | MatrixCmd::WaitedTold
+        | MatrixCmd::AskQueued { .. }
         | MatrixCmd::CancelUserSearch
         | MatrixCmd::CancelDirectorySearch
         | MatrixCmd::CancelAudio
@@ -8748,6 +8777,16 @@ mod tests {
         assert_eq!(format!("{event:?}"), "Waited");
         assert_eq!(event.describe(), "Waited");
         assert_eq!(format!("{:?}", MatrixCmd::WaitedTold), "WaitedTold");
+        let event = MatrixEvent::Queued {
+            request: Some(7),
+            queued: Queued::Something,
+        };
+        assert_eq!(format!("{event:?}"), "Queued(Something)");
+        assert_eq!(event.describe(), "Queued(Something)");
+        assert_eq!(
+            format!("{:?}", MatrixCmd::AskQueued { request: 7 }),
+            "AskQueued"
+        );
         let bridges_ev = MatrixEvent::RoomBridges {
             room_id: "!room:example.org".into(),
             networks: vec!["Signal".into()],

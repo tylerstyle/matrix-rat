@@ -1688,8 +1688,8 @@ pub(super) mod tests {
     #[test]
     fn sessions_open_from_the_settings_list_live_and_stop_watching_when_closed() {
         let (mut app, mut terminal, mut commands) = connected();
-        drain(&mut commands);
         app.on_event(key(KeyCode::F(2)));
+        drain(&mut commands);
         // On a screen tall enough for the whole list of settings: the row is clicked.
         let mut tall = Terminal::new(TestBackend::new(100, 60)).unwrap();
         let mut text = screen(&mut app, &mut tall);
@@ -2363,8 +2363,8 @@ pub(super) mod tests {
     #[test]
     fn key_backup_status_and_the_recovery_key() {
         let (mut app, mut terminal, mut commands) = connected();
-        drain(&mut commands);
         app.on_event(key(KeyCode::F(2)));
+        drain(&mut commands);
         // The row is below the edge of a window this low: up from the first row
         // wraps to the last ones and the menu scrolls to them.
         app.on_event(key(KeyCode::Up));
@@ -3179,6 +3179,10 @@ pub(super) mod tests {
         };
         // Backed up, nothing waiting: the hint as ever.
         arm(&mut app, true);
+        app.on_matrix(MatrixEvent::Queued {
+            request: None,
+            queued: crate::matrix::Queued::Nothing,
+        });
         assert_eq!(app.logout_losses(), None);
         let text = screen(&mut app, &mut terminal);
         assert!(text.contains("Ends this session"), "{text}");

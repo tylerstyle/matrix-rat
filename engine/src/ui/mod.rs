@@ -2375,6 +2375,10 @@ mod tests {
             },
             reason: "Session expired; log in again to keep this device.".into(),
         });
+        app.on_matrix(MatrixEvent::Queued {
+            request: None,
+            queued: crate::matrix::Queued::Nothing,
+        });
         let rendered_pw = render(&mut app, 100, 30);
         insta::assert_snapshot!("reauth_form", rendered_pw);
         assert!(rendered_pw.contains("Re-authenticate session"));

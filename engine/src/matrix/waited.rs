@@ -17,6 +17,9 @@
 //!
 //! Of an old store only the state store is opened, never a client on it, which would send.
 //! One that does not open is left as it is, without a mark, and does not stop the session.
+//!
+//! A logout deletes the stores, and what waits in them with them: whether something does, the
+//! app asks before ([`Queued`]).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -65,6 +68,9 @@ const MAX_TAKEN: usize = 100;
 /// be waiting for its password. Those left are read at the next start.
 const ONE_STORE: Duration = Duration::from_secs(8);
 const ALL_STORES: Duration = Duration::from_secs(20);
+
+/// So long the app waits at most to hear whether something is in the queue.
+const LOOK: Duration = Duration::from_secs(3);
 
 /// A room, and in it the thread that starts at that event.
 pub(crate) type Place = (String, Option<String>);
@@ -530,6 +536,58 @@ pub(super) async fn tell(client: Client, untold: Untold, events: MatrixEventTx) 
         }
     }
     let _ = events.send(MatrixEvent::Waited(waited));
+}
+
+/// Whether anything the user sent waits in the send queue, in whichever room: a logout would
+/// lose it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Queued {
+    /// Nobody has looked yet, or the store cannot be read.
+    #[default]
+    Unknown,
+    Nothing,
+    Something,
+}
+
+impl Queued {
+    async fn of(store: &DynStateStore) -> Result<Self> {
+        let rooms = store.load_rooms_with_unsent_requests().await?;
+        Ok(match rooms.is_empty() {
+            true => Self::Nothing,
+            false => Self::Something,
+        })
+    }
+
+    /// What the running session has.
+    pub(super) async fn of_session(client: &Client) -> Self {
+        Self::in_time(Self::of(client.state_store())).await
+    }
+
+    /// What a session has that waits for a login again: it has no client.
+    pub(super) async fn of_ended(paths: &Paths, passphrase: &str) -> Self {
+        let look = async {
+            let Some(store) = session::open_state_store(paths, passphrase).await? else {
+                return Ok(Self::Nothing);
+            };
+            let queued = Self::of(&store).await;
+            let _ = store.close().await;
+            queued
+        };
+        Self::in_time(look).await
+    }
+
+    async fn in_time(look: impl Future<Output = Result<Self>>) -> Self {
+        match rt::timeout(LOOK, look).await {
+            Ok(Ok(queued)) => return queued,
+            Ok(Err(err)) => {
+                tracing::warn!(why = %logsafe::kind_any(&err), "could not look into the send queue");
+            }
+            Err(_) => {
+                tracing::warn!(why = %logsafe::TIMED_OUT, "could not look into the send queue");
+            }
+        }
+        Self::Unknown
+    }
 }
 
 async fn read_note(store: &DynStateStore) -> Result<Note> {

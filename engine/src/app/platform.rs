@@ -1487,6 +1487,10 @@ fn the_reauth_form_s_logout_offer_names_the_earlier_stores() {
         },
         reason: "Log in again.".to_owned(),
     });
+    app.on_matrix(MatrixEvent::Queued {
+        request: None,
+        queued: crate::matrix::Queued::Nothing,
+    });
     assert_eq!(app.logout_offer(), LoginForm::LOGOUT_OFFER);
     app.on_matrix(MatrixEvent::EarlierStores(2));
     key(&mut app, KeyCode::Esc);

@@ -735,6 +735,7 @@ impl Hub {
             | MatrixEvent::LoginTooLateToStop
             | MatrixEvent::SessionSaved(_)
             | MatrixEvent::EarlierStores(_)
+            | MatrixEvent::Queued { .. }
             | MatrixEvent::BrowserLoginUrl(_)
             | MatrixEvent::LoginQr { .. }
             | MatrixEvent::BrowserLoginBack { .. }

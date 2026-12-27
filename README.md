@@ -889,7 +889,9 @@ There is no command that lists or removes profiles; a profile is its two folders
   keys in the profile's store are gone, and they may exist nowhere else. Then start the
   profile and choose **Log out** in the settings (`F2`), then once more to confirm
   (the confirmation says so when key backup is not on, messages are not sent yet or
-  stores of earlier logins of the account go with it).
+  stores of earlier logins of the account go with it). Messages count in every room, also
+  one you have not opened since the start; where matrix-rat cannot tell whether some still
+  wait, it warns as if they did. **Log out** at the login screen says the same.
   That tells the server to end the session and deletes the login, the message store
   with its keys and the search index. Quit, then delete what is left (the lock file
   and the logs):

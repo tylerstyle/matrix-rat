@@ -699,6 +699,26 @@ async fn the_app_hears_where_drafts_came_back() {
     assert_eq!(start().await.unwrap(), []);
 }
 
+/// Before a logout deletes a store it is looked at. That it cannot be read is not the same
+/// answer as that nothing waits in it.
+#[tokio::test(flavor = "multi_thread")]
+async fn whether_something_waits_is_said_only_where_it_can_be_read() {
+    let folder = Folder::new("asked");
+    let paths = Paths {
+        data_dir: folder.session_file(1).with_file_name(""),
+        ..folder.paths.clone()
+    };
+    let asked = async |passphrase| Queued::of_ended(&paths, passphrase).await;
+    assert_eq!(asked(PASSPHRASE).await, Queued::Nothing);
+    assert!(!paths.store_dir().exists(), "none is made");
+    let mut old = folder.old(1, ME).await;
+    assert_eq!(asked(PASSPHRASE).await, Queued::Nothing);
+    old.text(ROOM, "still here").await;
+    assert_eq!(asked(PASSPHRASE).await, Queued::Something);
+    assert_eq!(asked("another").await, Queued::Unknown);
+    assert_eq!(asked(PASSPHRASE).await, Queued::Something);
+}
+
 /// Another account's texts are neither shown nor counted, and stay.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_waits_of_another_account_stays_its_own() {

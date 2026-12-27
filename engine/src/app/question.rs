@@ -1000,10 +1000,14 @@ mod tests {
     fn asking_windows() -> [(&'static str, App, UnboundedReceiver<MatrixCmd>); 2] {
         let open = |setting: Option<Setting>| {
             let mut app = App::demo();
-            let (handle, commands) = MatrixHandle::for_test();
+            let (handle, mut commands) = MatrixHandle::for_test();
             app.is_demo = false;
             app.matrix = Some(handle);
             app.user_id = Some("@alice:example.org".into());
+            app.on_matrix(MatrixEvent::Queued {
+                request: None,
+                queued: crate::matrix::Queued::Nothing,
+            });
             match setting {
                 Some(setting) => app.open_modal(Modal::Settings(settings(setting))),
                 None => {
@@ -1025,6 +1029,8 @@ mod tests {
             }
             app.after_a_pause();
             app.is_seen();
+            // (The settings ask as they open whether something waits to be sent.)
+            while commands.try_recv().is_ok() {}
             (app, commands)
         };
         let (menu, from_menu) = open(None);
@@ -1091,7 +1097,10 @@ mod tests {
         assert!(
             matches!(
                 sent.as_slice(),
-                [MatrixCmd::Devices(DevicesCmd::CatchesAfterLogout { .. })]
+                [
+                    MatrixCmd::Devices(DevicesCmd::CatchesAfterLogout { .. }),
+                    MatrixCmd::AskQueued { .. }
+                ]
             ),
             "{sent:?}"
         );
@@ -1117,9 +1126,17 @@ mod tests {
                     clock.pass(Duration::from_millis(40));
                 }
                 let sent: Vec<_> = std::iter::from_fn(|| commands.try_recv().ok()).collect();
-                // (For a logout the worker is asked something, once.)
+                // (For a logout the worker is asked whether messages are caught meanwhile.)
                 let asked = usize::from(matches!(app.modal, Some(Modal::Settings(_))));
-                assert_eq!(sent.len(), asked, "{what}: {sent:?}");
+                let catches = sent
+                    .iter()
+                    .filter(|sent| matches!(sent, MatrixCmd::Devices(_)));
+                assert_eq!(catches.count(), asked, "{what}: {sent:?}");
+                // (And whether something waits to be sent, now and then: that may change.)
+                let devices_or_queue = |sent: &MatrixCmd| {
+                    matches!(sent, MatrixCmd::Devices(_) | MatrixCmd::AskQueued { .. })
+                };
+                assert!(sent.iter().all(devices_or_queue), "{what}: {sent:?}");
                 // Let go of, and pressed again.
                 press(&mut app, code);
                 assert!(done(&mut commands), "{what}");

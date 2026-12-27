@@ -56,6 +56,7 @@ mod previews;
 mod push;
 mod qr_login;
 pub(crate) mod question;
+mod queued;
 #[cfg(all(any(test, feature = "fuzzing"), not(target_family = "wasm")))]
 pub(crate) mod random;
 mod recovery;
@@ -125,8 +126,8 @@ use crate::input::{
 use crate::keymap::{self, Context, Keymap};
 use crate::lineedit::{EditKeys, EditOutcome, LineEdit};
 use crate::matrix::{
-    MatrixCmd, MatrixEvent, MatrixHandle, Recovered, RecoveryStatus, RoomCategory, RoomSummary,
-    SyncStatus,
+    MatrixCmd, MatrixEvent, MatrixHandle, Queued, Recovered, RecoveryStatus, RoomCategory,
+    RoomSummary, SyncStatus,
 };
 use crate::modal::{
     EmojiPicker, LoginForm, Modal, Pick, ReportForm, Setting, SettingKind, SettingsMenu,
@@ -1177,6 +1178,8 @@ pub struct App {
     pub(crate) big_uploads: big_upload::BigUploads,
     /// What waited to be sent when an earlier session ended.
     pub(crate) waited: waited::ToTell,
+    /// What waits to be sent now, in whichever room.
+    pub(crate) queued: queued::Seen,
     /// What of the unsent text is in the store, to have it back after a restart.
     drafts: drafts::Drafts,
     /// Offline drafts held outside `Drafts` so session resets (`NeedReauth`, `NeedLogin`,
@@ -1365,6 +1368,7 @@ impl std::fmt::Debug for App {
             .field("explicit_logout", &self.explicit_logout)
             .field("offline_drafts", &self.offline_drafts)
             .field("waited", &self.waited)
+            .field("queued", &self.queued)
             .field("saving", &self.saving.len())
             .field("saved", &self.saved.len())
             .field("color_scheme", &self.color_scheme)
@@ -1750,6 +1754,7 @@ impl App {
             attach: Default::default(),
             big_uploads: Default::default(),
             waited: Default::default(),
+            queued: Default::default(),
             drafts: Default::default(),
             offline_drafts: Default::default(),
             explicit_logout: false,
@@ -3707,6 +3712,7 @@ impl App {
                         self.send_matrix(MatrixCmd::Devices(
                             crate::matrix::DevicesCmd::CatchesAfterLogout { request },
                         ));
+                        self.ask_queued();
                     }
                     Pressed::Waits => {}
                 }
@@ -3735,17 +3741,35 @@ impl App {
 
     /// The same in few words, for where these have no room.
     pub(crate) fn logout_offer_in_short(&self) -> String {
-        let offer = LoginForm::LOGOUT_OFFER_SHORT;
-        match self.old_stores_lost() {
-            Some(losses) => format!("{offer}, {losses}"),
-            None => offer.to_owned(),
+        let mut offer = LoginForm::LOGOUT_OFFER_SHORT.to_owned();
+        for lost in [self.unsent_lost(), self.old_stores_lost()]
+            .into_iter()
+            .flatten()
+        {
+            offer.push_str(", ");
+            offer.push_str(&lost);
         }
+        offer
     }
 
-    /// What a logout at the login screen loses beside what it always says there: the
-    /// stores of earlier logins.
+    /// What a logout at the login screen loses beside what it always says there: what
+    /// still waits to be sent, and the stores of earlier logins.
     pub(crate) fn losses_at_login(&self) -> Option<String> {
-        self.earlier_stores_lost()
+        let unsent = self.loses_unsent().then(|| LOGOUT_UNSENT.to_owned());
+        let lost = [unsent, self.earlier_stores_lost()];
+        let lost: Vec<String> = lost.into_iter().flatten().collect();
+        (!lost.is_empty()).then(|| lost.join(" "))
+    }
+
+    /// Whether messages go with a logout that are not sent yet. (Where nobody knows, it is not
+    /// said that nothing is lost.)
+    fn loses_unsent(&self) -> bool {
+        self.unsent() != Queued::Nothing
+    }
+
+    /// The same, in few words.
+    fn unsent_lost(&self) -> Option<String> {
+        self.loses_unsent().then(|| "unsent messages".to_owned())
     }
 
     /// The stores that go with a logout, in few words.
@@ -3793,9 +3817,9 @@ impl App {
     /// The same losses as [`App::logout_losses`] names, in few words, for where its
     /// sentences have no room.
     pub(crate) fn logout_losses_in_short(&self) -> Option<String> {
-        let (unsent, no_backup) = self.lost_by_logout();
+        let (_, no_backup) = self.lost_by_logout();
         let lost = [
-            unsent.then(|| "unsent messages".to_owned()),
+            self.unsent_lost(),
             no_backup.then(|| "keys (no backup)".to_owned()),
             self.old_stores_lost(),
         ];
@@ -3806,19 +3830,7 @@ impl App {
     /// Whether a logout loses messages not sent yet, and whether it loses the keys, since
     /// key backup is known not to be on.
     fn lost_by_logout(&self) -> (bool, bool) {
-        let waiting = |messages: &[crate::model::Message]| {
-            messages
-                .iter()
-                .any(|message| message.state == SendState::Sending || message.failed_any())
-        };
-        // A room whose thread is open keeps its own messages beside the thread's.
-        let unsent = self.sends_out()
-            || self.rooms.iter().any(|room| waiting(&room.messages))
-            || self
-                .threads
-                .open
-                .as_ref()
-                .is_some_and(|view| waiting(view.room_messages()));
+        let unsent = self.loses_unsent();
         let no_backup = self.verify.security.is_some_and(|security| {
             !matches!(
                 security.backup,
@@ -4638,6 +4650,7 @@ impl App {
             attach,
             big_uploads,
             waited,
+            queued,
             drafts,
             offline_drafts,
             #[cfg(not(target_family = "wasm"))]
@@ -4872,6 +4885,7 @@ impl App {
         // The worker stops them with the session.
         big_uploads.clear();
         *waited = Default::default();
+        *queued = Default::default();
         drafts.clear();
         offline_drafts.clear_owner_if_empty();
         *unread = Default::default();
@@ -7091,8 +7105,13 @@ impl App {
         self.help_open = false;
         self.bump_modal_gen();
         self.fs_queries.clear_modal();
+        let has_logout = matches!(modal, Modal::Settings(_));
         self.modal = Some(modal);
         self.prune_pending_pastes();
+        if has_logout {
+            // Before the user is there: the answer takes a moment.
+            self.ask_queued();
+        }
     }
 
     /// The window that is open from here on is another one, or none: what was asked in the one
@@ -7728,6 +7747,7 @@ impl App {
                 | MatrixEvent::EarlierStores(_)
                 // What the store of the login that comes has.
                 | MatrixEvent::DraftsCameBack(_)
+                | MatrixEvent::Queued { request: None, .. }
                 // The worker's own state. (`Error`: a login went well, and its session does
                 // not start.)
                 | MatrixEvent::SessionRestarting
@@ -7830,6 +7850,7 @@ impl App {
             }
             MatrixEvent::EarlierStores(count) => self.earlier_stores = count,
             MatrixEvent::DraftsCameBack(places) => self.on_drafts_came_back(places),
+            MatrixEvent::Queued { request, queued } => self.on_queued(request, queued),
             MatrixEvent::SessionSaved(saved) => {
                 if !saved && !self.session_unsaved {
                     self.show_toast(SESSION_UNSAVED_LONG);
@@ -10203,6 +10224,7 @@ impl App {
         self.verify_tick();
         self.tell_later_tick();
         self.waited_tick();
+        self.queued_tick();
         self.made_chat_tick();
         // Also after a window closed by itself (`on_event` sees the others close).
         self.gallery_back();
@@ -15882,13 +15904,14 @@ mod tests {
     #[test]
     fn logging_out_needs_a_second_enter() {
         let (mut app, mut terminal, mut commands) = connected();
-        drain(&mut commands);
         app.on_event(key(KeyCode::F(2)));
+        drain(&mut commands);
         app.on_event(key(KeyCode::Up));
         app.on_event(key(KeyCode::Enter));
         let asked = |commands: &mut _| {
             let sent = drain(commands);
-            matches!(sent.as_slice(), [one] if one.contains("CatchesAfterLogout"))
+            matches!(sent.as_slice(), [catches, queued]
+                if catches.contains("CatchesAfterLogout") && queued == "AskQueued")
         };
         assert!(asked(&mut commands));
         // Moving away withdraws the question.

@@ -982,6 +982,9 @@ mod tests {
             Some(Modal::Settings(menu)) if menu.current() == Setting::Logout
         ));
         assert_eq!(app.window_asks(), None);
+        // (Whether something waits to be sent, which would be lost.)
+        let asks_queued = |sent| matches!(sent, Ok(crate::matrix::MatrixCmd::AskQueued { .. }));
+        assert!(asks_queued(rx.try_recv()));
         assert!(rx.try_recv().is_err());
 
         // First Enter, a moment after the window opened, only arms confirmation; no Logout
@@ -989,13 +992,14 @@ mod tests {
         app.after_a_pause();
         app.on_event(key(KeyCode::Enter));
         assert_eq!(app.window_asks(), Some(About::Logout));
-        // (Only the question whether messages are caught meanwhile.)
+        // (Only that once more, and the question whether messages are caught meanwhile.)
         assert!(matches!(
             rx.try_recv(),
             Ok(crate::matrix::MatrixCmd::Devices(
                 crate::matrix::DevicesCmd::CatchesAfterLogout { .. }
             ))
         ));
+        assert!(asks_queued(rx.try_recv()));
         assert!(rx.try_recv().is_err());
 
         // Second Enter confirms and sends MatrixCmd::Logout, a moment after the window opened.
