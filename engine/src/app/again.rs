@@ -3207,19 +3207,27 @@ fn a_role_is_not_chosen_while_something_is_under_way() {
             has(&mut screen, Some("Saving…"));
             screen.draw();
             screen.sent();
-            let option = match &screen.app.modal {
-                Some(Modal::RoomInfo(_)) => HitId::Do(Action::Manage(Click::RoleOption(1))),
-                _ => HitId::UserInfoRoleOption(1),
+            let option = |index| match what {
+                "the last admin" => HitId::Do(Action::Manage(Click::RoleOption(index))),
+                _ => HitId::UserInfoRoleOption(index),
             };
-            for clicked in [false, false, true, true] {
-                if clicked {
-                    click_on(&mut screen, option);
-                } else {
-                    press_and_see(&mut screen, key);
+            let chosen = |screen: &Screen| match &screen.app.modal {
+                Some(Modal::RoomInfo(info)) => info.role_chooser.as_ref().map(|it| it.selected),
+                Some(Modal::UserInfo(popup)) => popup.role_chooser.as_ref().map(|it| it.selected),
+                _ => panic!("{what}"),
+            };
+            let before = chosen(&screen);
+            assert!(before.is_some(), "{what}");
+            // (The first one is the role they have.)
+            for clicked in [None, None, Some(1), Some(1), Some(2), Some(0)] {
+                match clicked {
+                    Some(index) => click_on(&mut screen, option(index)),
+                    None => press_and_see(&mut screen, key),
                 }
                 let sent = screen.sent();
                 assert!(sent.is_empty(), "{what}: {sent:?}");
                 assert_eq!(ui::question_words(&screen.app), None, "{what}");
+                assert_eq!(chosen(&screen), before, "{what}: {clicked:?}");
             }
             has(&mut screen, None);
             screen.draw();

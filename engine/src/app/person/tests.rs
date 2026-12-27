@@ -480,6 +480,20 @@ fn it_is_asked_before_somebody_becomes_an_admin_or_as_high_as_we_are() {
                     let question = format!("{key} {question}");
                     assert!(text.contains(&question), "{what}\n{}", seat.text());
                     assert_eq!(text.contains(FOR_GOOD), for_good, "{what}\n{}", seat.text());
+                    // No row of the list behind is under it: neither its words nor its target.
+                    if for_good {
+                        assert!(
+                            text.contains(&format!("{question} {FOR_GOOD}")),
+                            "{what}: {text}"
+                        );
+                    }
+                    for (row, line) in seat.text().lines().enumerate() {
+                        if ["again to", "back."].iter().any(|part| line.contains(part)) {
+                            let at = |column| seat.app.hits.at_rect(column, row as u16);
+                            let behind = (0..size.0).filter_map(at).find(|it| it.0.height == 1);
+                            assert_eq!(behind, None, "{what}\n{}", seat.text());
+                        }
+                    }
                     // Whom it is about stands there, too, in the heading or in the list, but
                     // where the words need all rows but one.
                     if size.1 > 12 {
@@ -501,6 +515,49 @@ fn it_is_asked_before_somebody_becomes_an_admin_or_as_high_as_we_are() {
             }
         }
     }
+}
+
+/// The question takes rows from the list behind, which then may go on where it ended before, and
+/// say so in the hint. The roles stay where they are.
+#[test]
+fn the_roles_stay_where_they_are_wherever_the_list_behind_them_ends() {
+    let mut moved = Vec::new();
+    let mut asked = 0;
+    for others in 0..3 {
+        for (width, height) in (40..=50).flat_map(|w| (26..=34).map(move |h| (w, h))) {
+            let mut seat = Seat::at(Place::RoomInfo, (width, height), &bob(0));
+            let mut details = details(bob(0));
+            for n in 0..others {
+                details.members.push(RoomMember {
+                    user_id: format!("@carol{n}:example.org"),
+                    name: format!("Carol {n}"),
+                    ..bob(0)
+                });
+            }
+            seat.app.on_matrix(MatrixEvent::Manage(ManageEvent::Info {
+                room_id: ROOM.into(),
+                result: Ok(Box::new(details)),
+            }));
+            seat.draw();
+            seat.open_roles();
+            seat.key(KeyCode::Up);
+            seat.key(KeyCode::Up);
+            let line = |seat: &Seat| {
+                let text = seat.text();
+                text.lines().position(|line| line.contains("▸ Admin (100)"))
+            };
+            let before = line(&seat);
+            seat.key(KeyCode::Enter);
+            if ui::question_words(&seat.app).is_some() {
+                asked += 1;
+                if line(&seat) != before {
+                    moved.push((others, width, height));
+                }
+            }
+        }
+    }
+    assert_eq!(moved, [], "of {asked}");
+    assert!(asked > 0);
 }
 
 /// It is asked about one role: whoever looks at another one is asked anew. What the question
