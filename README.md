@@ -831,7 +831,7 @@ Setting `preset = "vim"` keeps the default keys and adds:
 [Several accounts](#several-accounts)). Besides the app itself there are
 `matrix-rat doctor` (what matrix-rat finds here, see below) and the commands
 [for agents and scripts](#for-agents-and-scripts): `serve`, `rooms`, `send`, `read`,
-`listen`, `download` and `mcp`, and, for those who run a homeserver,
+`listen`, `download`, `send-file` and `mcp`, and, for those who run a homeserver,
 [`push-gateway`](#a-push-gateway-for-your-server). `matrix-rat --help` lists them all.
 
 ## Several accounts
@@ -855,8 +855,8 @@ the very first start.
   `matrix-rat is already running with profile "work"; use --profile <name> to start a
   second account`. `matrix-rat serve` holds its profile exactly like a window does.
   `--demo` runs on a profile of its own, whatever `--profile` says, so it starts beside
-  a running matrix-rat; one demo runs at a time. `rooms`, `send`, `read`, `listen`, `download` and `mcp`
-  hold nothing themselves, but they only work while a `matrix-rat serve` runs on that
+  a running matrix-rat; one demo runs at a time. `rooms`, `send`, `read`, `listen`, `download`, `send-file`
+  and `mcp` hold nothing themselves, but they only work while a `matrix-rat serve` runs on that
   profile: they talk to it. `matrix-rat doctor` holds nothing and runs anywhere, also
   beside a running matrix-rat.
 
