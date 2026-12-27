@@ -16,6 +16,7 @@ use crate::matrix::{
     RoomPermissions, SpaceChild,
 };
 use crate::model::RoomKind;
+use crate::person::{Own, Person, PersonStep};
 use crate::rowguard::RowGuard;
 use crate::scroll::Drawn;
 use crate::time::Instant;
@@ -1973,20 +1974,15 @@ impl std::fmt::Debug for RoleChooser {
 }
 
 impl RoleChooser {
-    pub fn new(
-        member: &RoomMember,
-        own_is_creator: bool,
-        own_level: i64,
-        admin_count: usize,
-    ) -> Self {
+    pub fn new(who: &Person, own: Own) -> Self {
         let roles = [(100, "Admin"), (50, "Moderator"), (0, "Default")];
         let mut options: Vec<(i64, &'static str)> = roles
             .into_iter()
-            .filter(|(lvl, _)| own_is_creator || own_level >= *lvl)
+            .filter(|(lvl, _)| own.creator || own.level >= *lvl)
             .collect();
         // The level they have is always one of them, and highlighted: whoever opens the list
         // and presses Enter changes nothing.
-        let current = member.power_level;
+        let current = who.level;
         let selected = match options.iter().position(|(lvl, _)| *lvl == current) {
             Some(at) => at,
             None => {
@@ -2000,11 +1996,11 @@ impl RoleChooser {
             }
         };
         Self {
-            user_id: member.user_id.clone(),
-            name: member.name.clone(),
-            current_level: member.power_level,
-            is_self: member.own,
-            admin_count,
+            user_id: who.user_id.clone(),
+            name: who.name.clone(),
+            current_level: current,
+            is_self: who.own,
+            admin_count: own.admins,
             options,
             selected,
             scroll: 0,
@@ -2813,6 +2809,34 @@ impl InfoPopup {
 
     pub fn selected_member(&self) -> Option<&RoomMember> {
         self.member(self.current()?)
+    }
+
+    /// Whom `step` would be about: who is highlighted, where the step is one for such a row.
+    pub fn person(&self, step: PersonStep) -> Option<Person> {
+        let known = !self.details.as_ref()?.permissions_pending;
+        match step {
+            PersonStep::Accept | PersonStep::Decline | PersonStep::BanKnock => self
+                .selected_knock_request()
+                .map(|request| Person::from_knock(request, known)),
+            PersonStep::Remove
+            | PersonStep::Ban
+            | PersonStep::Unban
+            | PersonStep::Role
+            | PersonStep::Ignore
+            | PersonStep::Unignore => self
+                .selected_member()
+                .map(|member| Person::from_member(member, known)),
+        }
+    }
+
+    /// What we are in the room ourselves.
+    pub fn own_rank(&self) -> Own {
+        let own = |details: &RoomDetails| Own {
+            creator: details.own_is_creator,
+            level: details.own_power_level,
+            admins: details.admin_count,
+        };
+        self.details.as_ref().map(own).unwrap_or_default()
     }
 
     /// Selects `row` if it is shown; before the details are in, as soon as it is.
@@ -4072,7 +4096,14 @@ mod tests {
             role_editable: true,
             ..RoomMember::default()
         };
-        let mut chooser = RoleChooser::new(&custom_mod, false, 80, 1);
+        let mut chooser = RoleChooser::new(
+            &Person::from_member(&custom_mod, true),
+            Own {
+                creator: false,
+                level: 80,
+                admins: 1,
+            },
+        );
         assert_eq!(
             chooser.options,
             [(75, "Custom"), (50, "Moderator"), (0, "Default")]
@@ -4091,7 +4122,14 @@ mod tests {
             role_editable: true,
             ..RoomMember::default()
         };
-        let self_admin_chooser = RoleChooser::new(&sole_admin, false, 100, 1);
+        let self_admin_chooser = RoleChooser::new(
+            &Person::from_member(&sole_admin, true),
+            Own {
+                creator: false,
+                level: 100,
+                admins: 1,
+            },
+        );
         assert!(self_admin_chooser.needs_last_admin_confirm(50));
         assert!(!self_admin_chooser.needs_last_admin_confirm(100));
 
@@ -4104,7 +4142,14 @@ mod tests {
             role_editable: true,
             ..RoomMember::default()
         };
-        let chooser_other = RoleChooser::new(&other, true, 100, 1);
+        let chooser_other = RoleChooser::new(
+            &Person::from_member(&other, true),
+            Own {
+                creator: true,
+                level: 100,
+                admins: 1,
+            },
+        );
         assert!(!chooser_other.needs_last_admin_confirm(50));
 
         let mut ban = BanPrompt::new("@bob:example.org".into(), "Bob Secret".into());

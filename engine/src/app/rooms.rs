@@ -15,10 +15,10 @@ use crate::files::Source;
 use crate::input::{InputEvent, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
 use crate::lineedit::{EditKeys, LineEdit};
 use crate::manage::{
-    BanPrompt, BrowseTarget, Click, Confirm, DIR_FALLBACK, FIELD_MAX, InfoPopup, InfoRow, NAME_MAX,
-    NO_SPACE_CHOSEN, NewPopup, PAST_NOT_YET, Pending, PermAction, PreviewButton, RoleChooser,
-    RoomSetting, SettingSubview, Stage, address_entries, clean_input, invited_text,
-    invited_without_text, normalize_alias_input, parse_alias_local, parse_user, space_choices,
+    BrowseTarget, Click, Confirm, DIR_FALLBACK, FIELD_MAX, InfoPopup, InfoRow, NAME_MAX,
+    NO_SPACE_CHOSEN, NewPopup, PAST_NOT_YET, Pending, PermAction, PreviewButton, RoomSetting,
+    SettingSubview, Stage, address_entries, clean_input, invited_text, invited_without_text,
+    normalize_alias_input, parse_alias_local, parse_user, space_choices,
     validate_permissions_draft,
 };
 use crate::matrix::{
@@ -28,6 +28,7 @@ use crate::matrix::{
 };
 use crate::modal::{Modal, ToastPopup};
 use crate::model::{MsgKind, RoomKind};
+use crate::person::PersonStep;
 use crate::rowguard::RowGuard;
 use crate::text::sanitize_line;
 use crate::time::Instant;
@@ -1436,7 +1437,7 @@ impl App {
         }
         if let Some(prompt) = &mut info.ban_prompt {
             if code == KeyCode::Enter && plain {
-                self.submit_ban_prompt();
+                self.person_reason_given();
             } else {
                 prompt.reason.handle_key(code, mods, EditKeys::FULL);
             }
@@ -1444,7 +1445,7 @@ impl App {
         }
         if info.role_chooser.is_some() {
             if code == KeyCode::Enter && plain {
-                self.submit_role_chooser();
+                self.person_role_chosen();
             }
             return;
         }
@@ -1535,7 +1536,7 @@ impl App {
                 }
             }
             KeyCode::Delete if matches!(row, Some(InfoRow::KnockRequest(_))) && plain && !blind => {
-                self.decline_knock()
+                self.person_pressed(PersonStep::Decline)
             }
             // Keep App::binds in step with any Ctrl/Alt/F-key chord handled here.
             KeyCode::Char('i')
@@ -1548,12 +1549,12 @@ impl App {
                     && !blind
                     && matches!(row, Some(InfoRow::Member(_) | InfoRow::KnockRequest(_))) =>
             {
-                self.open_ban_prompt();
+                self.ban_or_decline_for_good();
             }
             KeyCode::Char('r')
                 if mods == KeyModifiers::ALT && matches!(row, Some(InfoRow::Member(_))) =>
             {
-                self.open_role_chooser();
+                self.person_pressed(PersonStep::Role);
             }
             _ => {
                 let keys = EditKeys {
@@ -1597,7 +1598,7 @@ impl App {
             }
             Click::Submit => match &mut self.modal {
                 Some(Modal::RoomInfo(info)) if info.ban_prompt.is_some() => {
-                    self.submit_ban_prompt();
+                    self.person_reason_given();
                 }
                 Some(Modal::New(popup)) if popup.busy.is_none() => {
                     // The invitation's button is no slot of its own.
@@ -1682,19 +1683,19 @@ impl App {
                     self.open_member_direct_chat(row);
                 }
             }
-            Click::MemberRemove => self.remove_member(),
-            Click::MemberBan => self.open_ban_prompt(),
-            Click::MemberUnban => self.unban_member(),
-            Click::MemberRole => self.open_role_chooser(),
-            Click::RoleOption(index) => self.pick_role_option(index),
+            Click::MemberRemove => self.person_pressed(PersonStep::Remove),
+            Click::MemberBan => self.person_pressed(PersonStep::Ban),
+            Click::MemberUnban => self.person_pressed(PersonStep::Unban),
+            Click::MemberRole => self.person_pressed(PersonStep::Role),
+            Click::RoleOption(index) => self.person_role_picked(index),
             Click::MemberIgnore => self.toggle_ignore_member(),
             Click::KnockAccept => {
                 if self.row_click_counts(None) {
-                    self.accept_knock();
+                    self.person_pressed(PersonStep::Accept);
                 }
             }
-            Click::KnockDecline => self.decline_knock(),
-            Click::KnockBan => self.open_ban_prompt(),
+            Click::KnockDecline => self.person_pressed(PersonStep::Decline),
+            Click::KnockBan => self.person_pressed(PersonStep::BanKnock),
             Click::Favourite => self.toggle_room_tag(false),
             Click::LowPriority => self.toggle_room_tag(true),
             // The name above the messages is the open room's, wherever the focus is.
@@ -1950,7 +1951,7 @@ impl App {
                 }
                 (ManageCmd::Leave { room_id }, Pending::Leave, "Leaving…")
             }
-            InfoRow::KnockRequest(_) => return self.accept_knock(),
+            InfoRow::KnockRequest(_) => return self.person_pressed(PersonStep::Accept),
             InfoRow::AddToSpace => return self.add_to_space_from_info(),
             InfoRow::RemoveFromSpace => {
                 let Some(space) = &info.in_space else {
@@ -2060,408 +2061,42 @@ impl App {
         });
     }
 
-    /// While the room's permissions have not arrived, what the selected row says may be done
-    /// to somebody goes by the defaults: neither a step nor a refusal is right then, and that
-    /// is said instead. Only of a step that is for such a row: `members` says of which it is
-    /// for, `requests` whether it is for requests to join.
-    fn permissions_awaited(
-        &mut self,
-        members: impl FnOnce(&RoomMember) -> bool,
-        requests: bool,
-    ) -> bool {
-        let Some(Modal::RoomInfo(info)) = &mut self.modal else {
-            return false;
-        };
-        let pending = info.details.as_ref().is_some_and(|d| d.permissions_pending);
-        let step = match info.selected_member() {
-            Some(member) => members(member),
-            None => requests && info.selected_knock_request().is_some(),
-        };
-        if !pending || !step || info.busy.is_some() || info.editing.is_some() {
-            return false;
-        }
-        info.clear_subprompts();
-        self.refuse(crate::manage::PERMISSIONS_NOT_YET);
-        true
-    }
-
-    /// Del on a member: asks first, removes on the second press.
-    fn remove_member(&mut self) {
-        if self.permissions_awaited(|member| !member.own, false) {
-            return;
-        }
-        let connected = self.worker_live();
-        let offline_reason = self.offline_or_demo_reason();
-        let request = self.next_request();
-        let Some(Modal::RoomInfo(info)) = &mut self.modal else {
-            return;
-        };
-        if info.busy.is_some() || info.editing.is_some() {
-            return;
-        }
-        info.error = None;
-        let Some(member) = info.selected_member().cloned() else {
-            return;
-        };
-        if !member.removable {
-            return self.refuse(if member.own {
-                "To go yourself, use “Leave”."
-            } else {
-                "You are not allowed to remove this member."
-            });
-        }
-        let user_id = member.user_id;
-        if !self.row_pressed(Confirm::Remove(user_id.clone())) {
-            return;
-        }
-        if !connected {
-            return self.refuse(offline_reason);
-        }
-        let Some(Modal::RoomInfo(info)) = &mut self.modal else {
-            return;
-        };
-        info.wait_for(Pending::Step(request), "Removing…");
-        let room_id = info.room_id.clone();
-        self.manage(ManageCmd::Kick {
-            request,
-            room_id,
-            user_id,
-            reason: None,
-        });
-    }
-
-    /// Del on a member row unbans a banned user or removes a joined/invited member.
+    /// Del on a member: lets a banned one back in, or removes them.
     fn remove_or_unban_member(&mut self) {
         let banned = matches!(
             &self.modal,
             Some(Modal::RoomInfo(info))
-                if info.selected_member().is_some_and(|m| m.banned)
+                if info.selected_member().is_some_and(|member| member.banned)
         );
-        if banned {
-            self.unban_member();
-        } else {
-            self.remove_member();
-        }
-    }
-
-    fn accept_knock(&mut self) {
-        if self.permissions_awaited(|_| false, true) {
-            return;
-        }
-        let connected = self.worker_live();
-        let request = self.next_request();
-        let offline_reason = self.offline_or_demo_reason();
-        let Some(Modal::RoomInfo(info)) = &mut self.modal else {
-            return;
-        };
-        if info.busy.is_some() || info.editing.is_some() {
-            return;
-        }
-        info.error = None;
-        info.clear_subprompts();
-        let Some(req) = info.selected_knock_request().cloned() else {
-            return;
-        };
-        if !req.acceptable {
-            return self.refuse("You are not allowed to accept this request.");
-        }
-        if !connected {
-            return self.refuse(offline_reason);
-        }
-        info.wait_for(Pending::Accept(request), "Accepting…");
-        let room_id = info.room_id.clone();
-        self.manage(ManageCmd::AcceptKnock {
-            request,
-            room_id,
-            user_id: req.user_id,
-            share: true,
-            despite: None,
+        self.person_pressed(match banned {
+            true => PersonStep::Unban,
+            false => PersonStep::Remove,
         });
     }
 
-    /// Del on an incoming knock request: asks first, declines on the second press.
-    fn decline_knock(&mut self) {
-        if self.permissions_awaited(|_| false, true) {
-            return;
-        }
-        let connected = self.worker_live();
-        let offline_reason = self.offline_or_demo_reason();
-        let request = self.next_request();
-        let Some(Modal::RoomInfo(info)) = &mut self.modal else {
-            return;
-        };
-        if info.busy.is_some() || info.editing.is_some() {
-            return;
-        }
-        info.error = None;
-        info.clear_subprompts();
-        let Some(req) = info.selected_knock_request().cloned() else {
-            return;
-        };
-        if !req.declinable {
-            return self.refuse("You are not allowed to decline this request.");
-        }
-        let user_id = req.user_id;
-        if !self.row_pressed(Confirm::DeclineKnock(user_id.clone())) {
-            return;
-        }
-        if !connected {
-            return self.refuse(offline_reason);
-        }
-        let Some(Modal::RoomInfo(info)) = &mut self.modal else {
-            return;
-        };
-        info.wait_for(Pending::Step(request), "Declining…");
-        let room_id = info.room_id.clone();
-        self.manage(ManageCmd::DeclineKnock {
-            request,
-            room_id,
-            user_id,
-        });
-    }
-
-    fn open_ban_prompt(&mut self) {
-        if self.permissions_awaited(|member| !member.own && !member.banned, true) {
-            return;
-        }
-        let Some(Modal::RoomInfo(info)) = &mut self.modal else {
-            return;
-        };
-        if info.busy.is_some() || info.editing.is_some() {
-            return;
-        }
-        info.error = None;
-        info.role_chooser = None;
-        if let Some(member) = info.selected_member().cloned() {
-            if !member.bannable {
-                return self.refuse(if member.own {
-                    "You cannot ban yourself."
-                } else if member.banned {
-                    "This user is already banned."
-                } else {
-                    "You are not allowed to ban this member."
-                });
-            }
-            let name = display_user_label(&member.name, &member.user_id);
-            info.ban_prompt = Some(BanPrompt::new(member.user_id, name));
-        } else if let Some(req) = info.selected_knock_request().cloned() {
-            if !req.bannable {
-                return self.refuse("You are not allowed to ban this user.");
-            }
-            let name = display_user_label(&req.name, &req.user_id);
-            info.ban_prompt = Some(BanPrompt::for_knock(req.user_id, name));
-        }
-    }
-
-    fn submit_ban_prompt(&mut self) {
-        let connected = self.worker_live();
-        let offline_reason = self.offline_or_demo_reason();
-        let request = self.next_request();
-        let Some(Modal::RoomInfo(info)) = &mut self.modal else {
-            return;
-        };
-        let Some(prompt) = info.ban_prompt.take() else {
-            return;
-        };
-        if !connected {
-            info.error = Some(offline_reason.to_owned());
-            return;
-        }
-        let reason = {
-            let trimmed = sanitize_line(prompt.reason.as_str()).trim().to_owned();
-            (!trimmed.is_empty()).then_some(trimmed)
-        };
-        info.error = None;
-        let room_id = info.room_id.clone();
-        let user_id = prompt.user_id;
-        let cmd = if prompt.knock {
-            ManageCmd::BanKnock {
-                request,
-                room_id,
-                user_id,
-                reason,
-            }
-        } else {
-            ManageCmd::Ban {
-                request,
-                room_id,
-                user_id,
-                reason,
-            }
-        };
-        info.wait_for(Pending::Step(request), "Banning…");
-        self.manage(cmd);
-    }
-
-    fn unban_member(&mut self) {
-        if self.permissions_awaited(|member| !member.own, false) {
-            return;
-        }
-        let connected = self.worker_live();
-        let offline_reason = self.offline_or_demo_reason();
-        let request = self.next_request();
-        let Some(Modal::RoomInfo(info)) = &mut self.modal else {
-            return;
-        };
-        if info.busy.is_some() || info.editing.is_some() {
-            return;
-        }
-        info.error = None;
-        info.clear_subprompts();
-        let Some(member) = info.selected_member().cloned() else {
-            return;
-        };
-        if !member.unbannable {
-            return self.refuse("You are not allowed to unban this user.");
-        }
-        let user_id = member.user_id;
-        if !self.row_pressed(Confirm::Unban(user_id.clone())) {
-            return;
-        }
-        if !connected {
-            return self.refuse(offline_reason);
-        }
-        let Some(Modal::RoomInfo(info)) = &mut self.modal else {
-            return;
-        };
-        info.wait_for(Pending::Step(request), "Unbanning…");
-        let room_id = info.room_id.clone();
-        self.manage(ManageCmd::Unban {
-            request,
-            room_id,
-            user_id,
-            reason: None,
-        });
-    }
-
-    fn open_role_chooser(&mut self) {
-        if self.permissions_awaited(|_| true, false) {
-            return;
-        }
-        let Some(Modal::RoomInfo(info)) = &mut self.modal else {
-            return;
-        };
-        if info.busy.is_some() || info.editing.is_some() {
-            return;
-        }
-        info.error = None;
-        info.ban_prompt = None;
-        let Some(member) = info.selected_member().cloned() else {
-            return;
-        };
-        if !member.role_editable {
-            return self.refuse("You are not allowed to change this member's role.");
-        }
-        let Some(details) = info.details.as_ref() else {
-            return;
-        };
-        let chooser = RoleChooser::new(
-            &member,
-            details.own_is_creator,
-            details.own_power_level,
-            details.admin_count,
+    /// Alt-B on a member, or on a request to join.
+    fn ban_or_decline_for_good(&mut self) {
+        let asks = matches!(
+            &self.modal,
+            Some(Modal::RoomInfo(info)) if info.selected_knock_request().is_some()
         );
-        if chooser.options.is_empty() {
-            return self.refuse("No roles can be assigned with your power level.");
-        }
-        info.role_chooser = Some(chooser);
-    }
-
-    fn pick_role_option(&mut self, index: usize) {
-        if let Some(Modal::RoomInfo(info)) = &mut self.modal
-            && let Some(chooser) = &mut info.role_chooser
-        {
-            if !chooser.select(index) {
-                return;
-            }
-        } else {
-            return;
-        }
-        self.submit_role_chooser();
-    }
-
-    fn submit_role_chooser(&mut self) {
-        let connected = self.worker_live();
-        let offline_reason = self.offline_or_demo_reason();
-        let request = self.next_request();
-        let Some(Modal::RoomInfo(info)) = &mut self.modal else {
-            return;
-        };
-        let Some(_details) = info.details.as_ref() else {
-            return;
-        };
-        let Some(chooser) = info.role_chooser.as_mut() else {
-            return;
-        };
-        let Some((level, _)) = chooser.chosen() else {
-            return;
-        };
-        if level == chooser.current_level {
-            info.role_chooser = None;
-            return;
-        }
-        let (user_id, asks) = (
-            chooser.user_id.clone(),
-            chooser.needs_last_admin_confirm(level),
-        );
-        if asks && !self.last_admin_pressed(&user_id, level) {
-            return;
-        }
-        let Some(Modal::RoomInfo(info)) = &mut self.modal else {
-            return;
-        };
-        info.role_chooser = None;
-        if !connected {
-            info.error = Some(offline_reason.to_owned());
-            return;
-        }
-        info.error = None;
-        info.wait_for(Pending::Step(request), "Updating role…");
-        let room_id = info.room_id.clone();
-        self.manage(ManageCmd::SetRole {
-            request,
-            room_id,
-            user_id,
-            level,
+        self.person_pressed(match asks {
+            true => PersonStep::BanKnock,
+            false => PersonStep::Ban,
         });
     }
 
     fn toggle_ignore_member(&mut self) {
-        let connected = self.worker_live();
-        let offline_reason = self.offline_or_demo_reason();
-        let already = {
-            let Some(Modal::RoomInfo(info)) = &self.modal else {
-                return;
-            };
-            info.selected_member()
+        let ignored = matches!(
+            &self.modal,
+            Some(Modal::RoomInfo(info)) if info
+                .selected_member()
                 .is_some_and(|member| self.ignored_users.contains(&member.user_id))
-        };
-        let Some(Modal::RoomInfo(info)) = &mut self.modal else {
-            return;
-        };
-        if info.busy.is_some() || info.editing.is_some() {
-            return;
-        }
-        info.error = None;
-        let Some(member) = info.selected_member().cloned() else {
-            return;
-        };
-        if member.own {
-            return self.refuse("You cannot ignore your own account.");
-        }
-        let user_id = member.user_id;
-        let question = if already {
-            Confirm::Unignore(user_id.clone())
-        } else {
-            Confirm::Ignore(user_id.clone())
-        };
-        if !self.row_pressed(question) {
-            return;
-        }
-        if !connected {
-            return self.refuse(offline_reason);
-        }
-        self.send_ignore_user(user_id, !already);
+        );
+        self.person_pressed(match ignored {
+            true => PersonStep::Unignore,
+            false => PersonStep::Ignore,
+        });
     }
 
     /// Enter while the name or topic is being typed.
@@ -4702,14 +4337,6 @@ fn demo_details(room: &crate::model::Room) -> RoomDetails {
         can_invite: false,
         members,
         ..RoomDetails::default()
-    }
-}
-
-fn display_user_label(name: &str, user_id: &str) -> String {
-    if name.is_empty() {
-        user_id.to_owned()
-    } else {
-        sanitize_line(name)
     }
 }
 

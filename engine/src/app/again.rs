@@ -33,6 +33,7 @@ use crate::menu::Anchor;
 use crate::modal::{Modal, Setting, SettingsMenu};
 use crate::model::{ItemRef, MsgKind, PollAnswer, PollInfo, Room, RoomKind, RoomPower, SendState};
 use crate::people::{UserAction, UserInfoRow};
+use crate::person::{Own, Person};
 use crate::platform::Platform;
 use crate::time::given::GivenClock;
 use crate::ui;
@@ -1707,7 +1708,14 @@ fn a_second_tap_on_the_same_role_gives_up_the_last_admins() {
                 own: true,
                 ..RoomMember::default()
             };
-            info.role_chooser = Some(RoleChooser::new(&me, true, 100, 1));
+            info.role_chooser = Some(RoleChooser::new(
+                &Person::from_member(&me, true),
+                Own {
+                    creator: true,
+                    level: 100,
+                    admins: 1,
+                },
+            ));
         });
         for _ in 0..2 {
             screen.key(KeyCode::Down);
@@ -2428,15 +2436,22 @@ fn a_key_that_is_held_down_on_a_row_asks_and_does_not_answer() {
 fn asking_about_people() -> Vec<(&'static str, Screen, KeyEvent)> {
     const SIZE: (u16, u16) = (80, 24);
     let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    let me = || RoomMember {
+        user_id: "@alice:example.org".into(),
+        name: "Alice".into(),
+        power_level: 100,
+        own: true,
+        ..RoomMember::default()
+    };
     let gives_it_up = || {
-        let me = RoomMember {
-            user_id: "@alice:example.org".into(),
-            name: "Alice".into(),
-            power_level: 100,
-            own: true,
-            ..RoomMember::default()
-        };
-        let mut chooser = RoleChooser::new(&me, true, 100, 1);
+        let mut chooser = RoleChooser::new(
+            &Person::from_member(&me(), true),
+            Own {
+                creator: true,
+                level: 100,
+                admins: 1,
+            },
+        );
         assert!(chooser.select(1));
         Some(chooser)
     };
@@ -2459,6 +2474,8 @@ fn asking_about_people() -> Vec<(&'static str, Screen, KeyEvent)> {
             let is_it = |row: &UserInfoRow| *row == UserInfoRow::Action(action);
             let at = popup.rows(&ctx).iter().position(is_it);
             popup.select(at.unwrap(), &ctx);
+            // (It is in the window of whoever gives it up, a member of the room.)
+            popup.initial_member = chooser.is_some().then(me);
             popup.role_chooser = chooser;
             popup.reveal = true;
         })

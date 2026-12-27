@@ -9,6 +9,7 @@ use crate::matrix::{
     Membership, OwnProfile, OwnProfileAction, RoomMember, UserProfile, UserSharedRoom,
     UserVerifyStatus, fallback_localpart,
 };
+use crate::person::{Own, Person, PersonStep};
 use crate::scroll::Drawn;
 use crate::text::is_blank;
 
@@ -232,6 +233,34 @@ impl UserInfoPopup {
         fallback_localpart(&self.user_id)
     }
 
+    /// Whom `step` would be about: them, unless it is one for whoever is in the room, and they
+    /// are not. `own`: the window is about us.
+    pub fn person(&self, step: PersonStep, own: bool) -> Option<Person> {
+        let member = self
+            .effective_member()
+            .map(|member| Person::from_member(member, !self.permissions_pending()));
+        match step {
+            PersonStep::Ignore | PersonStep::Unignore => {
+                Some(Person::outside(&self.user_id, self.display_name(), own))
+            }
+            PersonStep::Remove | PersonStep::Ban | PersonStep::Unban | PersonStep::Role => {
+                let name = self.display_name();
+                member.map(|person| Person { name, ..person })
+            }
+            // (These are for a request to join, which only Room info shows.)
+            PersonStep::Accept | PersonStep::Decline | PersonStep::BanKnock => None,
+        }
+    }
+
+    /// What we are in the room ourselves.
+    pub fn own_rank(&self) -> Own {
+        Own {
+            creator: self.own_is_creator,
+            level: self.own_power_level,
+            admins: self.admin_count,
+        }
+    }
+
     pub fn avatar_url(&self) -> Option<&str> {
         self.profile.as_ref()?.avatar.as_deref()
     }
@@ -432,34 +461,6 @@ impl UserInfoPopup {
             self.scroll = 0;
             self.reveal = false;
         }
-    }
-
-    pub fn open_ban_prompt(&mut self) {
-        let name = self.display_name();
-        self.clear_subprompts();
-        self.notice = None;
-        self.error = None;
-        self.ban_prompt = Some(BanPrompt::new(self.user_id.clone(), name));
-    }
-
-    pub fn open_role_chooser(&mut self) {
-        let Some(member) = self.effective_member().cloned() else {
-            return;
-        };
-        let chooser = RoleChooser::new(
-            &member,
-            self.own_is_creator,
-            self.own_power_level,
-            self.admin_count,
-        );
-        self.clear_subprompts();
-        self.notice = None;
-        if chooser.options.is_empty() {
-            self.error = Some("Your role does not allow changing this member's role.".to_owned());
-            return;
-        }
-        self.error = None;
-        self.role_chooser = Some(chooser);
     }
 
     /// What `question` says, where it is one of this window's. `touch`: see [`enter_or_tap`].

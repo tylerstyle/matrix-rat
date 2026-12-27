@@ -343,7 +343,7 @@ impl App {
     }
 
     /// A question stands alone: what was open at the row to be chosen or typed closes.
-    fn clear_subprompts(&mut self) {
+    pub(super) fn clear_subprompts(&mut self) {
         match &mut self.modal {
             Some(Modal::RoomInfo(info)) => info.clear_subprompts(),
             Some(Modal::UserInfo(popup)) => popup.clear_subprompts(),
@@ -537,6 +537,7 @@ mod tests {
     use crate::modal::SettingsMenu;
     use crate::model::ItemRef;
     use crate::people::{UserAction, UserInfoRow};
+    use crate::person::{Own, Person};
     use crate::platform::Platform;
     use crate::time::given::GivenClock;
     use crate::ui::hit::HitId;
@@ -856,7 +857,14 @@ mod tests {
             user_id: "@alice:example.org".into(),
             ..RoomMember::default()
         };
-        let mut chooser = RoleChooser::new(&member, true, 100, 1);
+        let mut chooser = RoleChooser::new(
+            &Person::from_member(&member, true),
+            Own {
+                creator: true,
+                level: 100,
+                admins: 1,
+            },
+        );
         assert!(chooser.select(1));
         let level = chooser.chosen().unwrap().0;
         let list = fixtures()

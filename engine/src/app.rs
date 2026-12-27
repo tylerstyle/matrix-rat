@@ -45,7 +45,6 @@ mod once;
 mod palette;
 mod paste_picture;
 mod people;
-#[cfg(test)]
 mod person;
 mod picked;
 #[cfg(test)]
@@ -9715,10 +9714,8 @@ impl App {
                     Some(HitId::Sender(index)) => self.open_user_info_from_sender(index),
                     Some(HitId::UserInfoRow(index)) => self.click_user_info_row(index),
                     Some(HitId::UserInfoCopy) => self.copy_user_info_id(),
-                    Some(HitId::UserInfoBanSubmit) => self.submit_user_info_ban(),
-                    Some(HitId::UserInfoRoleOption(index)) => {
-                        self.pick_user_info_role_option(index)
-                    }
+                    Some(HitId::UserInfoBanSubmit) => self.person_reason_given(),
+                    Some(HitId::UserInfoRoleOption(index)) => self.person_role_picked(index),
                     Some(HitId::OwnProfileSlot(slot)) => self.click_own_profile_slot(slot),
                     Some(HitId::PinnedRow(index)) => self.activate_pinned_at(index),
                     Some(HitId::PinnedUnpin(index)) => self.unpin_pinned_at(index),

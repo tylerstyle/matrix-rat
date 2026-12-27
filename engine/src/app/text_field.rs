@@ -1953,6 +1953,7 @@ mod tests {
     use crate::model::{Message, PollAnswer, PollInfo, RoomKind, ThreadInfo};
     use crate::palette::{Category, ForwardTarget, Palette, Pick as RoomPick, PickItem};
     use crate::people::UserInfoPopup;
+    use crate::person::{Own, Person};
     use crate::saved::SavedPopup;
     use crate::verify::VerifyPopup;
 
@@ -3434,10 +3435,12 @@ mod tests {
         };
         let mut role_chooser = InfoPopup::new("!room:example.org", "Room", RoomKind::Room);
         role_chooser.role_chooser = Some(RoleChooser::new(
-            &crate::matrix::RoomMember::default(),
-            true,
-            100,
-            1,
+            &Person::from_member(&crate::matrix::RoomMember::default(), true),
+            Own {
+                creator: true,
+                level: 100,
+                admins: 1,
+            },
         ));
         let mut addresses = InfoPopup::new("!room:example.org", "Room", RoomKind::Room);
         addresses.setting_view = Some(SettingSubview::Addresses {

@@ -19,6 +19,7 @@ use crate::people::{
     OwnProfilePopup, PROFILE_NAME_MAX, UserAction, UserInfoCtx, UserInfoPopup, UserInfoRow,
     UserPending,
 };
+use crate::person::PersonStep;
 use crate::text::{is_blank, sanitize_line};
 
 /// The display name to set from what was typed (`None` clears it), after the checks
@@ -436,7 +437,7 @@ impl App {
         };
         if let Some(prompt) = &mut popup.ban_prompt {
             if code == KeyCode::Enter && plain {
-                self.submit_user_info_ban();
+                self.person_reason_given();
             } else {
                 prompt.reason.handle_key(code, mods, EditKeys::FULL);
             }
@@ -444,7 +445,7 @@ impl App {
         }
         if popup.role_chooser.is_some() {
             if code == KeyCode::Enter && plain {
-                self.submit_user_info_role();
+                self.person_role_chosen();
             }
             return;
         }
@@ -495,102 +496,6 @@ impl App {
             row
         };
         self.activate_user_info_row(row);
-    }
-
-    pub(super) fn pick_user_info_role_option(&mut self, index: usize) {
-        let Some(Modal::UserInfo(popup)) = &mut self.modal else {
-            return;
-        };
-        let Some(chooser) = &mut popup.role_chooser else {
-            return;
-        };
-        if index >= chooser.options.len() {
-            return;
-        }
-        if chooser.selected != index {
-            chooser.select(index);
-        }
-        self.submit_user_info_role();
-    }
-
-    pub(super) fn submit_user_info_ban(&mut self) {
-        let connected = self.worker_live();
-        let offline_reason = self.offline_or_demo_reason();
-        let request = self.next_request();
-        let Some(Modal::UserInfo(popup)) = &mut self.modal else {
-            return;
-        };
-        let Some(prompt) = popup.ban_prompt.take() else {
-            return;
-        };
-        if !connected {
-            popup.error = Some(offline_reason.to_owned());
-            return;
-        }
-        let Some(room_id) = popup.room_id.clone() else {
-            popup.error = Some("No room context is active.".to_owned());
-            return;
-        };
-        let reason = {
-            let trimmed = sanitize_line(prompt.reason.as_str()).trim().to_owned();
-            (!trimmed.is_empty()).then_some(trimmed)
-        };
-        popup.error = None;
-        popup.notice = None;
-        popup.wait_for(UserPending::Step(request), "Banning…");
-        self.manage(ManageCmd::Ban {
-            request,
-            room_id,
-            user_id: prompt.user_id,
-            reason,
-        });
-    }
-
-    fn submit_user_info_role(&mut self) {
-        let connected = self.worker_live();
-        let offline_reason = self.offline_or_demo_reason();
-        let request = self.next_request();
-        let Some(Modal::UserInfo(popup)) = &mut self.modal else {
-            return;
-        };
-        let Some(chooser) = popup.role_chooser.as_mut() else {
-            return;
-        };
-        let Some((level, _)) = chooser.chosen() else {
-            return;
-        };
-        if level == chooser.current_level {
-            popup.role_chooser = None;
-            return;
-        }
-        let (user_id, asks) = (
-            chooser.user_id.clone(),
-            chooser.needs_last_admin_confirm(level),
-        );
-        if asks && !self.last_admin_pressed(&user_id, level) {
-            return;
-        }
-        let Some(Modal::UserInfo(popup)) = &mut self.modal else {
-            return;
-        };
-        popup.role_chooser = None;
-        if !connected {
-            popup.error = Some(offline_reason.to_owned());
-            return;
-        }
-        let Some(room_id) = popup.room_id.clone() else {
-            popup.error = Some("No room context is active.".to_owned());
-            return;
-        };
-        popup.error = None;
-        popup.notice = None;
-        popup.wait_for(UserPending::Step(request), "Updating role…");
-        self.manage(ManageCmd::SetRole {
-            request,
-            room_id,
-            user_id,
-            level,
-        });
     }
 
     pub(super) fn activate_user_info_row(&mut self, row: UserInfoRow) {
@@ -747,126 +652,14 @@ impl App {
                             user_id,
                         }));
                     }
-                    UserAction::IgnoreToggle => {
-                        let ignore_target = !ctx.ignored;
-                        let question = if ignore_target {
-                            Confirm::Ignore(ctx_uid.clone())
-                        } else {
-                            Confirm::Unignore(ctx_uid.clone())
-                        };
-                        if let Some(Modal::UserInfo(popup)) = &mut self.modal {
-                            popup.error = None;
-                            popup.notice = None;
-                        }
-                        if !self.row_pressed(question) {
-                            return;
-                        }
-                        if let Some(reason) = offline {
-                            return self.refuse(reason);
-                        }
-                        if let Some(Modal::UserInfo(popup)) = &mut self.modal {
-                            popup.wait_for(
-                                UserPending::Ignore(ignore_target),
-                                if ignore_target {
-                                    "Ignoring…"
-                                } else {
-                                    "Unignoring…"
-                                },
-                            );
-                        }
-                        self.send_ignore_user(ctx_uid, ignore_target);
+                    UserAction::IgnoreToggle if ctx.ignored => {
+                        self.person_pressed(PersonStep::Unignore)
                     }
-                    UserAction::Role => {
-                        if let Some(Modal::UserInfo(popup)) = &mut self.modal {
-                            popup.open_role_chooser();
-                        }
-                    }
-                    UserAction::Kick => {
-                        let cmd = {
-                            let Some(Modal::UserInfo(popup)) = &mut self.modal else {
-                                return;
-                            };
-                            popup.error = None;
-                            popup.notice = None;
-                            let Some(member) = popup.effective_member() else {
-                                return;
-                            };
-                            if !member.removable {
-                                return self.refuse("You are not allowed to remove this member.");
-                            }
-                            if !self.row_pressed(Confirm::Remove(ctx_uid)) {
-                                return;
-                            }
-                            if let Some(reason) = offline {
-                                return self.refuse(reason);
-                            }
-                            let Some(Modal::UserInfo(popup)) = &mut self.modal else {
-                                return;
-                            };
-                            let Some(room_id) = popup.room_id.clone() else {
-                                popup.error = Some("No room context is active.".to_owned());
-                                return;
-                            };
-                            let user_id = popup.user_id.clone();
-                            popup.wait_for(UserPending::Step(request), "Removing…");
-                            ManageCmd::Kick {
-                                request,
-                                room_id,
-                                user_id,
-                                reason: None,
-                            }
-                        };
-                        self.manage(cmd);
-                    }
-                    UserAction::Ban => {
-                        if let Some(Modal::UserInfo(popup)) = &mut self.modal {
-                            let can_ban = popup
-                                .effective_member()
-                                .is_some_and(|member| member.bannable);
-                            if !can_ban {
-                                popup.clear_subprompts();
-                                return self.refuse("You are not allowed to ban this member.");
-                            }
-                            popup.open_ban_prompt();
-                        }
-                    }
-                    UserAction::Unban => {
-                        let cmd = {
-                            let Some(Modal::UserInfo(popup)) = &mut self.modal else {
-                                return;
-                            };
-                            popup.error = None;
-                            popup.notice = None;
-                            let can_unban = popup
-                                .effective_member()
-                                .is_some_and(|member| member.unbannable);
-                            if !can_unban {
-                                return self.refuse("You are not allowed to unban this user.");
-                            }
-                            if !self.row_pressed(Confirm::Unban(ctx_uid)) {
-                                return;
-                            }
-                            if let Some(reason) = offline {
-                                return self.refuse(reason);
-                            }
-                            let Some(Modal::UserInfo(popup)) = &mut self.modal else {
-                                return;
-                            };
-                            let Some(room_id) = popup.room_id.clone() else {
-                                popup.error = Some("No room context is active.".to_owned());
-                                return;
-                            };
-                            let user_id = popup.user_id.clone();
-                            popup.wait_for(UserPending::Step(request), "Unbanning…");
-                            ManageCmd::Unban {
-                                request,
-                                room_id,
-                                user_id,
-                                reason: None,
-                            }
-                        };
-                        self.manage(cmd);
-                    }
+                    UserAction::IgnoreToggle => self.person_pressed(PersonStep::Ignore),
+                    UserAction::Role => self.person_pressed(PersonStep::Role),
+                    UserAction::Kick => self.person_pressed(PersonStep::Remove),
+                    UserAction::Ban => self.person_pressed(PersonStep::Ban),
+                    UserAction::Unban => self.person_pressed(PersonStep::Unban),
                 }
             }
         }

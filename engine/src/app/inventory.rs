@@ -63,6 +63,7 @@ use crate::model::{
 };
 use crate::palette::{Category, ForwardTarget, Palette, Pick as RoomPick, PickItem, Target};
 use crate::people::{OwnProfilePopup, UserInfoPopup};
+use crate::person::{Own, Person};
 use crate::platform::{BROWSER_HIDDEN_ACTIONS, Platform};
 use crate::saved::{RemindForm, SavedPopup};
 use crate::ui;
@@ -884,7 +885,14 @@ pub(super) fn fixtures() -> Vec<Fixture> {
             name: "room info role chooser",
             setup: |app| {
                 let mut info = room_info_base();
-                info.role_chooser = Some(RoleChooser::new(&RoomMember::default(), true, 100, 1));
+                info.role_chooser = Some(RoleChooser::new(
+                    &Person::from_member(&RoomMember::default(), true),
+                    Own {
+                        creator: true,
+                        level: 100,
+                        admins: 1,
+                    },
+                ));
                 app.modal = Some(Modal::RoomInfo(Box::new(info)));
             },
             has_esc_footer: true,
@@ -997,7 +1005,14 @@ pub(super) fn fixtures() -> Vec<Fixture> {
             name: "user info role chooser",
             setup: |app| {
                 let mut popup = user_info_base();
-                popup.role_chooser = Some(RoleChooser::new(&RoomMember::default(), true, 100, 1));
+                popup.role_chooser = Some(RoleChooser::new(
+                    &Person::from_member(&RoomMember::default(), true),
+                    Own {
+                        creator: true,
+                        level: 100,
+                        admins: 1,
+                    },
+                ));
                 app.modal = Some(Modal::UserInfo(Box::new(popup)));
             },
             has_esc_footer: true,
