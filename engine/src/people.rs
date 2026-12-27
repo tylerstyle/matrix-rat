@@ -107,6 +107,8 @@ pub struct UserInfoPopup {
     pub admin_count: usize,
     pub loading: bool,
     pub request: u64,
+    /// They were looked up once more, because the room's permissions overtook the answer.
+    pub overtaken: bool,
     pub profile: Option<UserProfile>,
     pub error: Option<String>,
     pub notice: Option<String>,
@@ -160,6 +162,7 @@ impl UserInfoPopup {
             admin_count,
             loading,
             request,
+            overtaken: false,
             profile: None,
             error: None,
             notice: None,

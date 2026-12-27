@@ -721,6 +721,29 @@ fn what_user_info_no_longer_offers_is_no_longer_open_there() {
     }
 }
 
+/// The permissions came while the person was still being looked up without them: they are
+/// looked up again, once.
+#[test]
+fn user_info_looks_again_if_the_permissions_overtook_its_answer() {
+    let mut seat = Seat::new((80, 24));
+    let power = |levels_known| MatrixEvent::RoomPower {
+        room_id: ROOM.into(),
+        power: RoomPower {
+            levels_known,
+            ..RoomPower::default()
+        },
+    };
+    seat.app.on_matrix(power(false));
+    seat.open_user_info(BOB);
+    seat.app.on_matrix(power(true));
+    let member = || Membership::Member(untouchable());
+    seat.looked_up_with(&bob(0), member(), true);
+    // The answer to the second question, which says so again.
+    seat.looked_up_with(&bob(0), member(), true);
+    let sent = seat.sent();
+    assert!(sent.is_empty(), "{sent:?}");
+}
+
 /// User info says why nothing is offered, and looks again when the permissions are here.
 #[test]
 fn user_info_waits_for_the_permissions_and_looks_again() {
@@ -745,6 +768,7 @@ fn user_info_waits_for_the_permissions_and_looks_again() {
         let mut details = details(bob(0));
         details.permissions_pending = true;
         let mut seat = Seat::at(Place::RoomInfo, size, &bob(0));
+        seat.app.on_matrix(power(ROOM, false));
         seat.app.on_matrix(MatrixEvent::Manage(ManageEvent::Info {
             room_id: ROOM.into(),
             result: Ok(Box::new(details)),

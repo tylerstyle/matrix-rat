@@ -245,6 +245,16 @@ impl App {
                 popup.error = Some(err);
             }
         }
+        // The permissions may have come while the answer was on its way: it does not know of
+        // them, and they do not come again. Once, whatever the next answer says.
+        let known = self.rooms.iter().any(|room| {
+            Some(room.id.as_str()) == popup.room_id.as_deref() && room.power.levels_known
+        });
+        if known && popup.permissions_pending() && !popup.overtaken {
+            popup.overtaken = true;
+            let (user_id, room_id) = (popup.user_id.clone(), popup.room_id.clone());
+            self.ask_user_info_again(user_id, room_id);
+        }
     }
 
     pub(super) fn on_user_info_ignore_done(
