@@ -2962,6 +2962,7 @@ fn pinned(frame: &mut Frame, app: &mut App, area: Rect, popup_state: &mut Pinned
         } else {
             theme.style(Role::Text)
         };
+        let on_row = |role| theme.on_row(selected, role);
         frame.buffer_mut().set_style(row_area, bg_style);
         app.hits.add(row_area, HitId::PinnedRow(index));
 
@@ -2989,15 +2990,10 @@ fn pinned(frame: &mut Frame, app: &mut App, area: Rect, popup_state: &mut Pinned
         let sender_shown = crate::model::fit_name(&sender, sender_w);
         let mut head_spans = vec![Span::styled(
             sender_shown,
-            bg_style
-                .patch(theme.style(Role::TitleFocused))
-                .add_modifier(Modifier::BOLD),
+            on_row(Role::TitleFocused).add_modifier(Modifier::BOLD),
         )];
         if !date.is_empty() {
-            head_spans.push(Span::styled(
-                format!(" · {date}"),
-                bg_style.patch(theme.style(Role::Muted)),
-            ));
+            head_spans.push(Span::styled(format!(" · {date}"), on_row(Role::Muted)));
         }
         crate::ui::draw_line(
             frame.buffer_mut(),
@@ -3009,7 +3005,7 @@ fn pinned(frame: &mut Frame, app: &mut App, area: Rect, popup_state: &mut Pinned
             let ux = inner.right() - unpin_w;
             let urect = Rect::new(ux, y, unpin_w, 1);
             frame.render_widget(
-                Line::from(Span::styled(unpin_label, theme.style(Role::Error))),
+                Line::from(Span::styled(unpin_label, on_row(Role::Error))),
                 urect,
             );
             app.hits.add(urect, HitId::PinnedUnpin(index));
@@ -3023,11 +3019,9 @@ fn pinned(frame: &mut Frame, app: &mut App, area: Rect, popup_state: &mut Pinned
             };
             let snippet = truncate(&snippet_raw, inner.width.saturating_sub(2) as usize);
             let sstyle = if item.redacted {
-                bg_style
-                    .patch(theme.style(Role::Muted))
-                    .add_modifier(Modifier::ITALIC)
+                on_row(Role::Muted).add_modifier(Modifier::ITALIC)
             } else {
-                bg_style.patch(theme.style(Role::Text))
+                on_row(Role::Text)
             };
             crate::ui::draw_line(
                 frame.buffer_mut(),

@@ -104,6 +104,7 @@ fn draw_entry(
     } else {
         theme.style(Role::Text)
     };
+    let on_row = |role| theme.on_row(selected, role);
     frame.buffer_mut().set_style(at, base);
     app.hits.add(at, HitId::SavedRow(index));
     let details = state.details_of(&item.room_id, &item.event_id);
@@ -141,10 +142,9 @@ fn draw_entry(
         &Line::from(vec![
             Span::styled(
                 crate::model::fit_name(&who, head_w - width(&saved)),
-                base.patch(theme.style(Role::TitleFocused))
-                    .add_modifier(Modifier::BOLD),
+                on_row(Role::TitleFocused).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(saved, base.patch(theme.style(Role::Muted))),
+            Span::styled(saved, on_row(Role::Muted)),
         ]),
     );
     if marks {
@@ -156,7 +156,7 @@ fn draw_entry(
             (remind, REMIND, HitId::SavedRemind(index), Role::StatusKey),
             (remove, REMOVE, HitId::SavedRemove(index), Role::Error),
         ] {
-            frame.render_widget(Line::from(Span::styled(label, theme.style(role))), rect);
+            frame.render_widget(Line::from(Span::styled(label, on_row(role))), rect);
             app.hits.add(rect, hit);
         }
     }
@@ -192,14 +192,13 @@ fn draw_entry(
     if let Some((label, role)) = reminder {
         let label = truncate(&label, room_left);
         room_left = room_left.saturating_sub(width(&label) + 3);
-        spans.push(Span::styled(label, base.patch(theme.style(role))));
-        spans.push(Span::styled(" · ", base.patch(theme.style(Role::Muted))));
+        spans.push(Span::styled(label, on_row(role)));
+        spans.push(Span::styled(" · ", on_row(Role::Muted)));
     }
     let style = if plain {
-        base.patch(theme.style(Role::Text))
+        on_row(Role::Text)
     } else {
-        base.patch(theme.style(Role::Muted))
-            .add_modifier(Modifier::ITALIC)
+        on_row(Role::Muted).add_modifier(Modifier::ITALIC)
     };
     spans.push(Span::styled(truncate(&text, room_left), style));
     crate::ui::draw_line(
