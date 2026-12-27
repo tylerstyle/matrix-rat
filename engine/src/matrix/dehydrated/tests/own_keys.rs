@@ -198,9 +198,10 @@ async fn looks(house: &House, phone: &Phone, may_write: usize, waits: Waits<'_>)
     let fenced = || asked.fetch_add(1, Ordering::SeqCst) >= may_write;
     look(&phone.client, &phone.crypto, &fenced, &found, waits).await;
     let account = phone.store.load_account().await.unwrap().unwrap();
+    let sent = house.state().sent_keys.len() - before;
     Looked {
         found: found.get(),
-        sent: house.state().sent_keys.len() - before,
+        sent,
         one_time_keys: account.uploaded_key_count(),
         hurried: rt::timeout(Duration::ZERO, hurry.notified()).await.is_ok(),
     }
