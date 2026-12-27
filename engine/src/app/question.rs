@@ -18,6 +18,9 @@ use crate::modal::{Modal, Setting};
 use crate::time::Instant;
 use crate::verify::GUARD;
 
+/// Why nothing comes of a press on what asks first, where its window cannot ask.
+const NO_ROOM: &str = "No room to ask here: make the window larger";
+
 /// What is asked about, by what it is, not by where it stands.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum About {
@@ -204,14 +207,17 @@ impl Asking {
     }
 
     /// A frame was drawn. A question that is not in it is over: whoever presses there again
-    /// presses for the first time, as far as they can tell.
-    pub(super) fn frame_done(&mut self) {
+    /// presses for the first time, as far as they can tell. Returns whether it is over unseen:
+    /// no frame has had room for what it says.
+    #[must_use]
+    pub(super) fn frame_done(&mut self) -> bool {
         if !std::mem::take(&mut self.in_frame) {
-            self.open = None;
+            return self.open.take().is_some_and(|open| open.shown.is_none());
         }
         if let Some(open) = &mut self.open {
             open.shown.get_or_insert_with(Instant::now);
         }
+        false
     }
 
     /// Whether the window that is open came with a question, just now: a press there was still
@@ -279,7 +285,10 @@ impl App {
 
     /// A frame was drawn, with everything in it.
     pub(crate) fn question_frame_done(&mut self) {
-        self.asking.frame_done();
+        if self.asking.frame_done() {
+            self.show_toast(NO_ROOM);
+            self.dirty = true;
+        }
     }
 
     /// For the tests: the user sees what the app shows now, before the next press.
@@ -422,7 +431,7 @@ mod tests {
     /// A frame with the question in it, in full.
     fn shows(asking: &mut Asking) {
         asking.is_shown();
-        asking.frame_done();
+        assert!(!asking.frame_done());
     }
 
     fn row(user_id: &str) -> About {
@@ -467,13 +476,22 @@ mod tests {
     #[test]
     fn a_question_that_a_frame_does_not_show_is_over() {
         let [window, _] = windows();
-        for shown_before in [false, true] {
+        for (shown_before, news, unseen) in [
+            (false, false, true),
+            (true, false, false),
+            // It says something else since then.
+            (true, true, true),
+        ] {
             let mut asking = Asking::default();
             asking.ask(About::Logout, window, By::Press);
             if shown_before {
                 shows(&mut asking);
             }
-            asking.frame_done();
+            if news {
+                asking.loses(Some("your keys".into()));
+            }
+            assert_eq!(asking.frame_done(), unseen);
+            assert!(!asking.frame_done(), "told once");
             assert_eq!(asking.about(), None);
             // There is room for it again: that does not bring it back.
             shows(&mut asking);
@@ -490,7 +508,7 @@ mod tests {
         for room in [true, false] {
             let mut asking = Asking::default();
             let mut asked = 0;
-            for _ in 0..75 {
+            for repeat in 0..75 {
                 match asking.press(About::Logout, window) {
                     Pressed::Asks => asked += 1,
                     Pressed::Waits => {}
@@ -500,7 +518,8 @@ mod tests {
                 if room {
                     asking.is_shown();
                 }
-                asking.frame_done();
+                // (Nor is it told again and again that there is none.)
+                assert_eq!(asking.frame_done(), !room && repeat == 0);
                 clock.pass(REPEATS);
             }
             assert_eq!(asked, 1);
@@ -911,6 +930,26 @@ mod tests {
                 enter(&mut app);
                 assert!(!done(&mut commands), "{words}");
                 assert!(on_screen(&mut app, SIZE).contains(words), "{words}");
+            }
+        }
+    }
+
+    /// Nothing else would tell why nothing comes of pressing there.
+    #[test]
+    fn a_window_that_has_no_room_to_ask_says_so() {
+        for (words, mut app, mut commands) in asking_windows() {
+            let small = (if words.contains("delete") { 18 } else { 60 }, 5);
+            for _ in 0..2 {
+                on_screen(&mut app, small);
+                app.toast = None;
+                app.take_dirty();
+                enter(&mut app);
+                assert!(app.take_dirty(), "{words}");
+                assert!(!on_screen(&mut app, small).contains("gain"), "{words}");
+                // The next frame is due, and has the notice.
+                assert!(app.take_dirty(), "{words}");
+                assert_eq!(app.toast.as_ref().unwrap().0, NO_ROOM);
+                assert!(!done(&mut commands), "{words}");
             }
         }
     }
