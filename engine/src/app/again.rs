@@ -2673,6 +2673,17 @@ fn a_question_about_a_member_closes_what_was_begun_at_their_row() {
     }
 }
 
+/// While it asks, Enter counts for more than elsewhere in these windows: one that may still be
+/// down from before is no answer.
+#[test]
+fn enter_settles_something_while_people_are_asked_about() {
+    for (what, mut screen, key) in asking_about_people() {
+        assert!(!screen.app.enter_settles(), "{what}");
+        press_and_see(&mut screen, key);
+        assert!(screen.app.enter_settles(), "{what}");
+    }
+}
+
 /// Something else is pressed at the row or the address that asks, and the window stays: it is
 /// no answer, and the question is over.
 #[test]
@@ -2726,6 +2737,8 @@ fn a_question_about_people_goes_when_something_else_is_pressed_there() {
         }
         press_and_see(&mut screen, key);
         assert!(ui::question_words(&screen.app).is_some(), "{what}");
+        // (Also where nothing can be sent: else the window waits for the answer.)
+        screen.app.session_restarting = true;
         let window = screen.app.window_open();
         way(&mut screen);
         assert!(screen.app.window_open() == window, "{what}, {other}");
@@ -2824,7 +2837,8 @@ fn the_row_that_asks_stays_where_it_is_when_a_line_comes_above_it() {
     // (In a window that shows not all of it, so that there is something to scroll.)
     for (window, row, key) in [
         ("user info idle", "Ignore user", KeyCode::Enter),
-        ("extra: room info member selected", "Bob", KeyCode::Delete),
+        // (The question names him, too.)
+        ("extra: room info member selected", "› Bob", KeyCode::Delete),
     ] {
         let mut screen = Screen::open((60, 14), window, |app| {
             let ctx = app.user_info_ctx("@bob:example.org");
