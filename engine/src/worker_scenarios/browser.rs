@@ -386,7 +386,8 @@ async fn draft(app: &mut App, id: &str) -> Result<String, String> {
 }
 
 /// Ann writes two messages without a connection, and her session is signed out meanwhile, from
-/// another device of hers. (The page is loaded anew after each of the four parts.)
+/// another device of hers, which ends it for good (on Tuwunel, too: see `/refresh` in
+/// web/check/scenarios.mjs). The page is loaded anew after each of the four parts.
 async fn ends_as_two_wait(cast: &Cast, app: &mut App) -> Result<String, String> {
     let elsewhere = log_in_elsewhere(cast, &cast.ann).await?;
     // (The driver has one, too, with which it gives the account back in the end.)

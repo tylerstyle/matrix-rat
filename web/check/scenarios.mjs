@@ -154,6 +154,14 @@ function handOn(ask, answer) {
     said.on("data", (piece) => all.push(piece));
     said.on("end", () => noteIds(Buffer.concat(all).toString()));
     said.on("error", () => answer.destroy());
+    // The refresh of a device that was signed out. Tuwunel says "forbidden", which does not tell
+    // that the device is gone, and with which the app asks to log in on it again and keeps its
+    // store. Told as the specification has it, the session has ended for good on every server.
+    if (said.statusCode === 403 && ask.url.split("?")[0].endsWith("/refresh")) {
+      said.resume();
+      answer.writeHead(401, { "Content-Type": "application/json" });
+      return answer.end(JSON.stringify({ errcode: "M_UNKNOWN_TOKEN", error: "no such token" }));
+    }
     answer.writeHead(said.statusCode, said.headers);
     said.pipe(answer);
   });
