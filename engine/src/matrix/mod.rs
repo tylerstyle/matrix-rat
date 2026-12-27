@@ -8748,6 +8748,12 @@ mod tests {
         assert_eq!(format!("{event:?}"), "Waited");
         assert_eq!(event.describe(), "Waited");
         assert_eq!(format!("{:?}", MatrixCmd::WaitedTold), "WaitedTold");
+        let place = ("!room:example.org".into(), Some("$root".into()));
+        for places in [None, Some(vec![place])] {
+            let event = MatrixEvent::DraftsCameBack(places);
+            assert_eq!(format!("{event:?}"), "DraftsCameBack");
+            assert_eq!(event.describe(), "DraftsCameBack");
+        }
         let bridges_ev = MatrixEvent::RoomBridges {
             room_id: "!room:example.org".into(),
             networks: vec!["Signal".into()],

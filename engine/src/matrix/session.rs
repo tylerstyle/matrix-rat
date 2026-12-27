@@ -1308,8 +1308,9 @@ fn move_aside_store(
             let _ = std::fs::remove_dir(aside);
             return Err(err).context("could not keep the passphrase of the old stores");
         }
-        // (Without a date its number tells how old it is.)
-        if date_aside(disk, paths, aside).is_err() {
+        // (Without a date it counts as older than all that have one. One without a session file
+        // cannot be opened: how old it is makes no difference.)
+        if aside.join("session.json").exists() && date_aside(disk, paths, aside).is_err() {
             tracing::warn!("could not date a store set aside");
         }
         sync_dir(disk, aside);
@@ -3524,6 +3525,25 @@ mod tests {
             None,
         )
         .unwrap()
+    }
+
+    /// There is no date for a store without a session file, and nothing is wrong with that.
+    #[test]
+    fn a_store_without_a_session_file_is_set_aside_without_a_warning() {
+        let paths = temp_paths("aside-no-session");
+        let session = paths.session_file();
+        for (n, with_session) in [(1, false), (2, true)] {
+            std::fs::create_dir_all(paths.store_dir()).unwrap();
+            if with_session {
+                // (One that cannot be read has no place for a date either: that is said.)
+                std::fs::write(&session, "damaged").unwrap();
+            }
+            let log = crate::logging::logged("warn", || assert!(set_aside_now(&paths)));
+            assert_eq!(log.contains("could not date"), with_session, "{log}");
+            let kept = aside_dir(&paths, n).join("session.json");
+            assert_eq!(kept.exists(), with_session);
+        }
+        let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
     }
 
     /// The stores set aside stand in the order in which that was done, whatever numbers they
