@@ -10142,7 +10142,7 @@ impl App {
         self.older_retry_tick(crate::time::Instant::now());
         self.verify_tick();
         self.tell_later_tick();
-        self.tell_waited();
+        self.waited_tick();
         self.made_chat_tick();
         // Also after a window closed by itself (`on_event` sees the others close).
         self.gallery_back();
@@ -18051,13 +18051,13 @@ mod tests {
         app.queue_big_upload(&scope, &film, None, None, None);
         app.pump_big_uploads();
         app.show_big_uploads();
-        app.waited = waited::ToTell(Some((
+        app.waited.waits = Some((
             crate::matrix::Waited {
                 rooms: vec![("!hidden-room:private.example".into(), 1)],
                 ..Default::default()
             },
             Instant::now(),
-        )));
+        ));
         app.on_big_upload(crate::matrix::BigUploadUpdate {
             upload: 2,
             attempt: 1,

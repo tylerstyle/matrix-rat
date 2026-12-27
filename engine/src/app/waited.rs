@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use super::App;
 use crate::matrix::{MatrixCmd, UNNAMED_ROOM, Unsent, Waited};
+use crate::modal::Modal;
 use crate::model::Room;
 use crate::time::Instant;
 
@@ -17,13 +18,34 @@ const NAME: usize = 40;
 /// by bit.
 const LISTED: Duration = Duration::from_secs(10);
 
-/// What was not told yet, and when it came.
+/// What was not told yet, and when it came; then what was said, until it was on the screen.
 #[derive(Debug, Default, PartialEq)]
-pub(crate) struct ToTell(pub(super) Option<(Waited, Instant)>);
+pub(crate) struct ToTell {
+    pub(super) waits: Option<(Waited, Instant)>,
+    said: Option<Said>,
+}
+
+#[derive(PartialEq)]
+struct Said {
+    text: String,
+    /// In a window that stays, which may have to wait for its turn ([`App::tell_until_read`]).
+    until_read: bool,
+    drawn: bool,
+}
+
+/// Hand-written: it names rooms.
+impl std::fmt::Debug for Said {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Said")
+            .field("until_read", &self.until_read)
+            .field("drawn", &self.drawn)
+            .finish_non_exhaustive()
+    }
+}
 
 impl App {
     pub(super) fn on_waited(&mut self, waited: Waited) {
-        self.waited.0 = Some((waited, Instant::now()));
+        self.waited.waits = Some((waited, Instant::now()));
         self.tell_waited();
     }
 
@@ -36,18 +58,62 @@ impl App {
             let mut named = waited.rooms.iter().take(NAMED);
             named.all(|(id, _)| listed(id)) || since.elapsed() >= LISTED
         };
-        let Some((waited, _)) = self.waited.0.take_if(ready) else {
+        let Some((waited, _)) = self.waited.waits.take_if(ready) else {
             return;
         };
         let words = words(&waited, |id| {
             let room = self.rooms.iter().find(|room| room.id == id)?;
-            Some(crate::text::truncate(&room.name, NAME))
+            // (Else what is not shown counts for its width.)
+            let name = crate::text::sanitize_line(&room.name);
+            Some(crate::text::truncate(&name, NAME))
         });
-        match waited.unsent.is_empty() {
-            true => self.show_toast(words),
-            false => self.tell_until_read(&words),
+        // (As it will be shown.)
+        let text = crate::text::sanitize_line(&words);
+        let until_read = !waited.unsent.is_empty();
+        match until_read {
+            false => self.show_toast(text.as_str()),
+            true => self.tell_until_read(&text),
         }
-        self.send_matrix(MatrixCmd::WaitedTold);
+        self.waited.said = Some(Said {
+            text,
+            until_read,
+            drawn: false,
+        });
+    }
+
+    /// A frame is drawn, with whatever notice there is.
+    pub(crate) fn notice_is_drawn(&mut self) {
+        let Some(said) = &mut self.waited.said else {
+            return;
+        };
+        let there = match (&self.modal, &self.toast) {
+            (Some(Modal::Toast(popup)), _) if said.until_read => popup.text == said.text,
+            (_, Some((toast, _))) if !said.until_read => *toast == said.text,
+            _ => false,
+        };
+        said.drawn |= there;
+    }
+
+    /// Every tick. Once the user could see it, no start says it again. (Is it not shown in this
+    /// run, for the app ends before its turn has come, the next one says it.)
+    pub(super) fn waited_tick(&mut self) {
+        self.tell_waited();
+        let Some(said) = &self.waited.said else {
+            return;
+        };
+        if said.drawn {
+            self.waited.said = None;
+            self.send_matrix(MatrixCmd::WaitedTold);
+        } else if !said.until_read
+            && self
+                .toast
+                .as_ref()
+                .is_none_or(|(toast, _)| *toast != said.text)
+        {
+            // Another one came before a frame was drawn.
+            let text = said.text.clone();
+            self.show_toast(text);
+        }
     }
 }
 
@@ -141,8 +207,8 @@ fn unsent(unsent: &Unsent) -> String {
         (stickers, "sticker", "stickers"),
         (
             texts,
-            "message too long for the draft",
-            "messages too long for the draft",
+            "message there was no room for (the old store still has it)",
+            "messages there was no room for (the old store still has them)",
         ),
         (others, "other thing", "other things"),
     ]
@@ -155,11 +221,12 @@ fn unsent(unsent: &Unsent) -> String {
 
 #[cfg(test)]
 mod tests {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
     use tokio::sync::mpsc::UnboundedReceiver;
 
     use super::*;
     use crate::matrix::{MatrixEvent, MatrixHandle, RoomSummary};
-    use crate::modal::Modal;
 
     fn app() -> (App, UnboundedReceiver<MatrixCmd>) {
         let (handle, commands) = MatrixHandle::for_test();
@@ -183,6 +250,13 @@ mod tests {
             name: name.to_owned(),
             ..crate::app::drafts::late::listed(id)
         }
+    }
+
+    /// A frame, and the tick after it.
+    fn frame(app: &mut App) {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+        app.on_tick();
     }
 
     fn toast(app: &App) -> &str {
@@ -226,9 +300,16 @@ mod tests {
              Ann and The club."
         );
         assert!(app.modal.is_none());
+        // Something else is said before a frame was drawn: so nobody has seen it.
+        app.show_toast("Copied");
+        app.on_tick();
+        assert!(toast(&app).starts_with("3 messages"));
+        assert_eq!(told(&mut commands), 0);
+        frame(&mut app);
         assert_eq!(told(&mut commands), 1);
         app.toast = None;
         app.on_matrix(MatrixEvent::Rooms(rooms()));
+        frame(&mut app);
         assert_eq!((toast(&app), told(&mut commands)), ("", 0));
     }
 
@@ -238,7 +319,7 @@ mod tests {
         let (mut app, mut commands) = app();
         app.on_matrix(MatrixEvent::Waited(in_rooms(&[("!a", 1), ("!b", 2)])));
         app.on_matrix(MatrixEvent::Rooms(vec![room("!a", "Ann")]));
-        let Some((_, since)) = &mut app.waited.0 else {
+        let Some((_, since)) = &mut app.waited.waits else {
             panic!("it waits");
         };
         *since = since.checked_sub(LISTED).unwrap();
@@ -248,6 +329,7 @@ mod tests {
             "3 messages were still waiting when the session ended: they are back as drafts in 2 \
              rooms."
         );
+        frame(&mut app);
         assert_eq!(told(&mut commands), 1);
     }
 
@@ -260,10 +342,20 @@ mod tests {
             changes: 2,
             ..Unsent::default()
         };
-        app.on_matrix(MatrixEvent::Waited(Waited {
+        let waited = Waited {
             unsent,
             ..Waited::default()
-        }));
+        };
+        // Another window is open, whose place it does not take. Until it has its own, nobody has
+        // read it: should the app end before, the next start says it.
+        app.help_open = true;
+        app.on_matrix(MatrixEvent::Waited(waited.clone()));
+        frame(&mut app);
+        frame(&mut app);
+        assert!(app.modal.is_none());
+        assert_eq!(told(&mut commands), 0);
+        app.help_open = false;
+        app.on_tick();
         let Some(Modal::Toast(popup)) = &app.modal else {
             panic!("a window");
         };
@@ -271,7 +363,48 @@ mod tests {
             popup.text,
             "Still waiting when the session ended, and not sent: 1 file, 2 changes."
         );
+        assert_eq!(told(&mut commands), 0);
+        frame(&mut app);
         assert_eq!(told(&mut commands), 1);
+        frame(&mut app);
+        assert_eq!(told(&mut commands), 0);
+
+        // The session ends before its turn: nothing is claimed.
+        app.modal = None;
+        app.help_open = true;
+        app.on_matrix(MatrixEvent::Waited(waited));
+        app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+        app.help_open = false;
+        frame(&mut app);
+        assert_eq!(told(&mut commands), 0);
+    }
+
+    /// What a name has in it that is not shown takes nothing of the room for the name.
+    #[test]
+    fn a_name_is_cut_by_what_is_shown_of_it() {
+        let (mut app, _commands) = app();
+        let hidden = "\u{202e}\u{7}".repeat(NAME);
+        app.on_matrix(MatrixEvent::Rooms(vec![room(
+            "!a",
+            &format!("{hidden}Ann"),
+        )]));
+        app.on_matrix(MatrixEvent::Waited(in_rooms(&[("!a", 1)])));
+        assert!(
+            toast(&app).ends_with("it is back as a draft in Ann."),
+            "{}",
+            toast(&app)
+        );
+    }
+
+    /// It names rooms, and nothing prints them.
+    #[test]
+    fn the_debug_output_of_what_is_to_be_told_names_no_room() {
+        let (mut app, _commands) = app();
+        app.on_matrix(MatrixEvent::Rooms(vec![room("!a", "Ann's secret")]));
+        app.on_matrix(MatrixEvent::Waited(in_rooms(&[("!a", 1)])));
+        assert!(app.waited.said.is_some());
+        let printed = format!("{:?}", app.waited);
+        assert!(!printed.contains("secret"), "{printed}");
     }
 
     #[test]
@@ -340,7 +473,8 @@ mod tests {
                     ..some(&[("!a", 1)], 0)
                 },
                 "A message was still waiting when an earlier session ended: it is back as a draft \
-                 in a. Not sent: 2 files, 1 deletion, 1 vote, 1 message too long for the draft.",
+                 in a. Not sent: 2 files, 1 deletion, 1 vote, 1 message there was no room for (the \
+                 old store still has it).",
             ),
         ] {
             assert_eq!(words(&waited, name), text);
