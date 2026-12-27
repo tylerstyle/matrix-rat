@@ -1262,5 +1262,32 @@ fn stop(id: u32) -> String {
     format!("\x1b_Ga=a,q=2,i={id},s=1\x1b\\")
 }
 
+#[cfg(all(test, not(target_family = "wasm")))]
+crate::app::fresh::fields!(Playing {
+    mode,
+    browser,
+    reduced_motion,
+    browser_max_bytes,
+    motions,
+    known,
+    moving,
+    still,
+    too_large,
+    full_anim_requested,
+    anim_ids,
+    anim_keys,
+    next_anim_id,
+    browser_anim_ready,
+    browser_anim_in_decode,
+    browser_anim_no_room,
+    browser_anim_unplayable,
+    browser_anim_retry,
+    started,
+    requests,
+    browser_requests,
+    rest,
+    most_bytes,
+});
+
 #[cfg(test)]
 mod tests;

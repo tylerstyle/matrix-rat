@@ -755,6 +755,13 @@ impl App {
     }
 }
 
+#[cfg(all(test, not(target_family = "wasm")))]
+crate::app::fresh::fields!(VideoState {
+    browser,
+    next_id,
+    current,
+});
+
 #[cfg(test)]
 mod tests {
     use matrix_sdk::ruma::events::room::MediaSource;
@@ -1482,6 +1489,44 @@ mod tests {
         assert!(app.video_open());
         app.reset_session();
         assert!(!app.video_open());
+    }
+
+    /// The page may not have had its turn since it was last asked for something: it closes the
+    /// session's video, and begins or saves none.
+    #[test]
+    fn a_session_that_ends_leaves_no_video_to_play() {
+        type Asked = fn(&mut App);
+        fn come(app: &mut App) {
+            app.take_os_requests();
+            app.on_matrix(MatrixEvent::VideoFetched {
+                id: 1,
+                result: Ok(b"\0\0\0\x18ftypisom\0\0\x02\0".to_vec().into()),
+            });
+        }
+        let clicked: Asked = |_| {};
+        let saved: Asked = |app| {
+            come(app);
+            app.take_os_requests();
+            app.on_video(Update {
+                id: 1,
+                event: Event::Ready,
+            });
+            app.save_video_original();
+        };
+        for (asked, then) in [
+            (clicked, OsRequest::ReleaseVideo),
+            (come, OsRequest::CloseVideo),
+            (saved, OsRequest::CloseVideo),
+        ] {
+            let message = video_msg("v1", "clip.mp4", Some(4096), Some("video/mp4"));
+            let (mut app, _commands) = browser_app(vec![message], false);
+            app.click_image(0);
+            asked(&mut app);
+            app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+            let mut told = app.take_os_requests();
+            told.retain(|it| *it != OsRequest::ClearNoticeIcons);
+            assert_eq!(told, [then]);
+        }
     }
 
     /// A click on a notification shows what it is about: a video of the timeline

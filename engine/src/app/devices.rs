@@ -2802,6 +2802,28 @@ pub(super) mod tests {
         find(&screen(&mut app, &mut terminal), "Downloaded as");
     }
 
+    /// Whoever saves the recovery key needs its file most where the session ends just then,
+    /// before the browser had its turn.
+    #[test]
+    fn a_recovery_key_being_saved_as_the_session_ends_is_saved() {
+        let (mut app, mut terminal, mut commands) = without_recovery();
+        app.set_platform(crate::platform::Platform::Browser);
+        app.perform(Action::Devices(Click::SetUpRecovery));
+        app.on_event(key(KeyCode::Enter));
+        let (request, _) = sent_recovery(&mut commands).expect("set up asked for");
+        app.on_matrix(recovery(request, done(false)));
+        app.take_os_requests();
+        let text = screen(&mut app, &mut terminal);
+        let (col, row) = find(&text, " Save as .txt… ");
+        app.on_event(click(col + 1, row));
+        app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+        let saves = app.take_os_requests().into_iter().any(|asked| {
+            matches!(asked, crate::app::OsRequest::DownloadSecret { text, .. }
+                if text.contains(RECOVERY_KEY))
+        });
+        assert!(saves);
+    }
+
     #[test]
     fn setting_up_and_a_new_key_are_greyed_with_the_reason() {
         let (mut app, mut terminal, mut commands) = without_recovery();

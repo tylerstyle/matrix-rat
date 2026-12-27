@@ -666,6 +666,36 @@ fn nothing_the_user_had_begun_is_left_when_the_session_has_ended() {
     assert!(left.is_empty(), "left: {left:?}");
 }
 
+/// Sets by hand what the app itself keeps of a chat, in one that has two rooms.
+pub(super) fn keep_of_a_chat(app: &mut App) {
+    let now = crate::time::Instant::now();
+    let a = || "!a".to_owned();
+    app.active = 1;
+    app.active_from = Some(a());
+    app.mention_from = Some(a());
+    app.compose_mode = ComposeMode::Reply(0);
+    app.edit_stash = Some("half written".into());
+    app.typing_sent = Some(now);
+    let thread = (a(), "$event".to_owned());
+    app.threads.drafts.insert(thread, "half written".into());
+    app.space = Some("!space".into());
+    app.space_at = Some(0);
+    app.space_rooms.insert(a());
+    app.tell_later.push_back("Could not leave Alpha".into());
+    app.counted_notices.insert(a(), now);
+    app.shown_notices.push((now, Some(a())));
+    app.saving.insert("file".into());
+    app.saved.insert("file".into(), "/tmp/plans.txt".into());
+    app.confirm_large = Some("file".into());
+    app.previews.request("https://example.org/plans");
+    let target = app.current_paste_target().unwrap();
+    app.pending_pastes.push_back((1, target));
+    app.pending_date_jump = Some((1, a()));
+    app.toast_room = Some((a(), now));
+    app.manage.pending_space = Some(("!space".into(), now));
+    app.session_unsaved = true;
+}
+
 /// What the app itself keeps of a chat goes, too. Set by hand here, as nothing in [`late`]
 /// leaves it.
 #[test]
@@ -707,33 +737,8 @@ fn nothing_the_app_kept_of_a_chat_is_left_when_the_session_has_ended() {
             ("that it could not be stored", app.session_unsaved),
         ]
     }
-    let now = crate::time::Instant::now();
-    let a = || "!a".to_owned();
     let (mut app, _terminal, _commands) = session();
-    app.active = 1;
-    app.active_from = Some(a());
-    app.mention_from = Some(a());
-    app.compose_mode = ComposeMode::Reply(0);
-    app.edit_stash = Some("half written".into());
-    app.typing_sent = Some(now);
-    let thread = (a(), "$event".to_owned());
-    app.threads.drafts.insert(thread, "half written".into());
-    app.space = Some("!space".into());
-    app.space_at = Some(0);
-    app.space_rooms.insert(a());
-    app.tell_later.push_back("Could not leave Alpha".into());
-    app.counted_notices.insert(a(), now);
-    app.shown_notices.push((now, Some(a())));
-    app.saving.insert("file".into());
-    app.saved.insert("file".into(), "/tmp/plans.txt".into());
-    app.confirm_large = Some("file".into());
-    app.previews.request("https://example.org/plans");
-    let target = app.current_paste_target().unwrap();
-    app.pending_pastes.push_back((1, target));
-    app.pending_date_jump = Some((1, a()));
-    app.toast_room = Some((a(), now));
-    app.manage.pending_space = Some(("!space".into(), now));
-    app.session_unsaved = true;
+    keep_of_a_chat(&mut app);
     let names = |app: &App, is: bool| -> Vec<&'static str> {
         let some = kept(app).into_iter().filter(|(_, left)| *left == is);
         some.map(|(name, _)| name).collect()

@@ -4767,6 +4767,15 @@ fn display_user_label(name: &str, user_id: &str) -> String {
     }
 }
 
+#[cfg(all(test, not(target_family = "wasm")))]
+crate::app::fresh::fields!(ManageState {
+    pending_open,
+    requests,
+    pending_space,
+    demo_suggested,
+    leaving,
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;
