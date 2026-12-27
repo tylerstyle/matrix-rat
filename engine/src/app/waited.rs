@@ -5,6 +5,7 @@
 use std::time::Duration;
 
 use super::App;
+use super::rooms::TELL_LATER_MAX;
 use crate::matrix::{MatrixCmd, UNNAMED_ROOM, Unsent, Waited};
 use crate::modal::Modal;
 use crate::model::Room;
@@ -108,15 +109,21 @@ impl App {
                 self.waited.said = None;
                 self.send_matrix(MatrixCmd::WaitedTold);
             }
-        } else if !said.until_read
-            && self
-                .toast
-                .as_ref()
-                .is_none_or(|(toast, _)| *toast != said.text)
-        {
-            // Another one came before a frame was drawn.
-            let text = said.text.clone();
-            self.show_toast(text);
+            return;
+        }
+        // Something else may have come in its place before a frame was drawn.
+        let text = said.text.clone();
+        if !said.until_read {
+            if self.toast.as_ref().is_none_or(|(toast, _)| *toast != text) {
+                self.show_toast(text);
+            }
+            return;
+        }
+        let there = matches!(&self.modal, Some(Modal::Toast(popup)) if popup.text == text)
+            || self.tell_later.contains(&text);
+        // (With so many others waiting it would push one of them out.)
+        if !there && self.tell_later.len() < TELL_LATER_MAX {
+            self.tell_until_read(&text);
         }
     }
 }
@@ -430,6 +437,66 @@ mod tests {
         app.help_open = false;
         frame(&mut app);
         assert_eq!(told(&mut commands), 0);
+    }
+
+    /// Something else may come in its place before a frame was drawn: nobody has seen it then,
+    /// and it comes again. It pushes out nothing else that is to be read.
+    #[test]
+    fn what_did_not_come_back_comes_again_if_nobody_could_see_it() {
+        const TEXT: &str = "Still waiting when the session ended, and not sent: 1 file.";
+        let unsent = Unsent {
+            files: 1,
+            ..Unsent::default()
+        };
+        let waited = Waited {
+            unsent,
+            ..Waited::default()
+        };
+        let note = |app: &App| match &app.modal {
+            Some(Modal::Toast(popup)) => popup.text.clone(),
+            _ => String::new(),
+        };
+
+        // Another window takes the place of its own.
+        let (mut app, mut commands) = app();
+        app.on_matrix(MatrixEvent::Waited(waited.clone()));
+        assert_eq!(note(&app), TEXT);
+        app.modal = None;
+        app.tell_until_read("another");
+        assert_eq!(note(&app), "another");
+        frame(&mut app);
+        frame(&mut app);
+        assert_eq!((note(&app).as_str(), told(&mut commands)), ("another", 0));
+        app.modal = None;
+        app.on_tick();
+        assert_eq!(note(&app), TEXT);
+        frame(&mut app);
+        assert_eq!(told(&mut commands), 1);
+        app.modal = None;
+        frame(&mut app);
+        assert_eq!((note(&app).as_str(), told(&mut commands)), ("", 0));
+
+        // So many others wait that it is pushed out.
+        app.help_open = true;
+        app.on_matrix(MatrixEvent::Waited(waited));
+        let others: Vec<String> = (0..TELL_LATER_MAX).map(|n| format!("other {n}")).collect();
+        for other in &others {
+            app.tell_until_read(other);
+        }
+        assert!(!app.tell_later.iter().any(|text| text == TEXT));
+        frame(&mut app);
+        app.help_open = false;
+        let mut read = Vec::new();
+        for _ in 0..TELL_LATER_MAX + 1 {
+            assert_eq!(told(&mut commands), 0, "{read:?}");
+            app.on_tick();
+            read.push(note(&app));
+            frame(&mut app);
+            app.modal = None;
+        }
+        assert_eq!(read[..TELL_LATER_MAX], others);
+        assert_eq!(read[TELL_LATER_MAX], TEXT);
+        assert_eq!(told(&mut commands), 1);
     }
 
     /// What a name has in it that is not shown takes nothing of the room for the name.
