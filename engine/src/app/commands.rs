@@ -1073,6 +1073,11 @@ mod tests {
                 toast(&app),
                 "You are not allowed to ban Bob (@bob:example.org) here"
             );
+            run(&mut app, "/unban bob");
+            assert_eq!(
+                toast(&app),
+                "You are not allowed to unban Bob (@bob:example.org) here"
+            );
             run(&mut app, "/topic New topic");
             assert_eq!(toast(&app), "You are not allowed to change the topic here");
             run(&mut app, "/roomname Rodents");
