@@ -2670,6 +2670,54 @@ fn a_drafts_file_that_is_left_alone_is_not_changed_for_the_account_before() {
     assert!(run.app.take_pending_drafts_at_close().is_none());
 }
 
+/// The drafts file is looked for, and the session ends for good; another account logs in before
+/// the answer comes. That there is none for the first says nothing of the file of the second:
+/// it is still to be read, and what was stored as its session began is known until then.
+#[test]
+fn that_one_account_has_no_drafts_file_says_nothing_of_the_next() {
+    const BOB: &str = "@bob:x";
+    let mut run = Run::new(false);
+    assert_eq!(run.app.take_pending_drafts_load_user().as_deref(), Some(ME));
+    run.app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+    run.app.modal = None;
+    run.app.on_matrix(MatrixEvent::LoggedIn {
+        user_id: BOB.to_owned(),
+    });
+    run.app
+        .on_matrix(MatrixEvent::Rooms(vec![listed("!a:x"), listed("!b:x")]));
+    run.app.perform(Action::OpenRoom(0));
+    run.answer();
+    run.pause();
+    run.type_text("!");
+    run.pause();
+
+    run.app.no_pending_drafts_file(ME);
+    assert!(!run.app.offline_drafts.file_is_settled());
+    let to_read = run.app.pending_drafts_to_read_before_quit();
+    assert_eq!(to_read.as_deref(), Some(BOB));
+    // An earlier run was killed after it had stored this, before it could remove the file.
+    let draft = PendingDraft {
+        room_id: run.scope.0.clone(),
+        thread: None,
+        text: OLD.to_owned(),
+        below_stored: false,
+    };
+    assert!(
+        run.app
+            .restore_and_flush_pending_drafts(BOB, vec![draft.clone()])
+    );
+    run.pause();
+    assert_eq!(run.composer(), format!("{OLD}!"));
+    assert_eq!(run.held(), format!("{OLD}!"));
+
+    // His own answer settles it.
+    let mut run = Run::new(false);
+    assert!(!run.app.offline_drafts.file_is_settled());
+    run.app.no_pending_drafts_file(ME);
+    assert!(run.app.offline_drafts.file_is_settled());
+    assert!(run.app.pending_drafts_to_read_before_quit().is_none());
+}
+
 /// The session ends for good, and its store goes with it: the drafts the app was told of are
 /// all there is of them. They are there after a new login, and in the file of a quit before
 /// that; what was deleted in the last moment is not.

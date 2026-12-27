@@ -878,7 +878,7 @@ impl World {
                 self.app.restore_and_flush_pending_drafts(&user, drafts);
                 self.drain();
             }
-            Some(_) => self.app.no_pending_drafts_file(),
+            Some((user, _)) => self.app.no_pending_drafts_file(&user),
             None => {}
         }
     }

@@ -246,7 +246,7 @@ mod tests {
         app.on_matrix(MatrixEvent::LoggedIn {
             user_id: "@alice:x".into(),
         });
-        app.no_pending_drafts_file();
+        app.no_pending_drafts_file("@alice:x");
         app.toast = None;
         (app, commands)
     }
@@ -337,7 +337,7 @@ mod tests {
             frame(&mut app);
             assert_eq!(told(&mut commands), 0, "{in_file:?}: it is not read");
             match in_file {
-                None => app.no_pending_drafts_file(),
+                None => app.no_pending_drafts_file("@alice:x"),
                 Some(below_stored) => {
                     let draft = PendingDraft {
                         room_id: "!a".to_owned(),
