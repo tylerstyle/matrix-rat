@@ -180,6 +180,8 @@ impl App {
             can_redact_other,
             can_pin,
             can_ban_sender,
+            permissions_pending: !message.is_system_or_marker()
+                && room.is_some_and(|r| !r.is_pending() && !r.power.levels_known),
             audio: self.audio_caps(),
             notes: self.note_caps(),
             can_keep: self.saved_key(index).is_some(),

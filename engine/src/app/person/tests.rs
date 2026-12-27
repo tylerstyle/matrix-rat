@@ -20,7 +20,7 @@ use crate::matrix::{
     RoomCategory, RoomDetails, RoomKnockRequest, RoomMember, RoomSummary, UserProfile,
 };
 use crate::modal::Modal;
-use crate::model::{RoomKind, RoomPower};
+use crate::model::{ItemRef, Message, RoomKind, RoomPower};
 use crate::people::{UserAction, UserInfoCtx, UserInfoPopup, UserInfoRow};
 use crate::person::Own;
 use crate::ui;
@@ -758,6 +758,56 @@ fn whom_it_is_about_is_told_by_the_id_where_two_have_one_name() {
         "{}",
         seat.text()
     );
+}
+
+/// What the menu of a message leaves out until the room's permissions are here, it says: once,
+/// also where the message is our own, whole on a phone, and only until then.
+#[test]
+fn the_menu_of_a_message_says_that_the_permissions_are_missing() {
+    const WORDS: &str = "Permissions not here yet";
+    for size in [(80, 24), (36, 23)] {
+        for own in [false, true] {
+            for levels_known in [false, true] {
+                let mut seat = Seat::new(size);
+                seat.app.on_matrix(MatrixEvent::RoomPower {
+                    room_id: ROOM.into(),
+                    power: RoomPower {
+                        levels_known,
+                        ..RoomPower::default()
+                    },
+                });
+                let message = Message {
+                    id: "e1".into(),
+                    item: Some(ItemRef::Event("$e1:example.org".into())),
+                    sender: "Bob".into(),
+                    sender_id: Some(if own { ME } else { BOB }.into()),
+                    body: "hello".into(),
+                    own,
+                    ..Message::default()
+                };
+                seat.app.on_matrix(MatrixEvent::Timeline {
+                    room_id: ROOM.into(),
+                    generation: seat.app.generation,
+                    messages: vec![message],
+                    reached_start: true,
+                    detached: None,
+                });
+                seat.sent();
+                seat.app.perform(Action::SelectOlder);
+                seat.app.perform(Action::ContextMenu);
+                seat.draw();
+                let text = seat.text();
+                let said = text.matches(WORDS).count();
+                assert_eq!(said, usize::from(!levels_known), "{size:?} {own}\n{text}");
+                if !levels_known {
+                    // It only says so.
+                    seat.tap(WORDS);
+                    let sent = seat.sent();
+                    assert!(sent.is_empty(), "{sent:?}");
+                }
+            }
+        }
+    }
 }
 
 /// Room info hands over what it knows of a member. It stands until they are looked up, and

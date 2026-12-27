@@ -178,6 +178,16 @@ impl Item {
         )
     }
 
+    /// A line that only says something.
+    fn only_says(label: String) -> Self {
+        Self {
+            label,
+            hint: String::new(),
+            run: None,
+            confirm: None,
+        }
+    }
+
     fn asking(self) -> Self {
         self.asking_label("Again to delete")
     }
@@ -449,6 +459,8 @@ pub struct MessageFacts {
     pub can_pin: bool,
     /// Whether the current user can ban the message's sender.
     pub can_ban_sender: bool,
+    /// Whether the room's permissions have not arrived yet: what needs one is left out.
+    pub permissions_pending: bool,
     /// Whether the message plays in here, or plays now (see `AudioCaps`).
     pub audio: crate::palette::AudioCaps,
     /// What transcribing and translating would do with the message (see `NoteCaps`).
@@ -606,12 +618,7 @@ pub fn message_items(message: &Message, facts: MessageFacts, keys: &Keymap) -> V
         };
         items.push(Item::action(keys, label, Timeline, Action::PlayAudio));
         if let Some(why) = facts.audio.speed_refused {
-            items.push(Item {
-                label: format!("Playback speed ({why})"),
-                hint: String::new(),
-                run: None,
-                confirm: None,
-            });
+            items.push(Item::only_says(format!("Playback speed ({why})")));
         } else {
             let label = format!("Playback speed ({})", facts.audio.speed.label());
             items.push(Item::action(keys, &label, Timeline, Action::PlaybackSpeed));
@@ -793,6 +800,9 @@ pub fn message_items(message: &Message, facts: MessageFacts, keys: &Keymap) -> V
             items.push(Item::new("Ban user…", "", Run::BanUser));
         }
     }
+    if facts.connected && facts.permissions_pending && sent && addressable && !deleted {
+        items.push(Item::only_says("Permissions not here yet".to_owned()));
+    }
     items
 }
 
@@ -810,12 +820,7 @@ pub fn read_by_items(read_by: &ReadBy) -> Vec<Item> {
         .collect();
     let more = (read_by.total as usize).saturating_sub(items.len());
     if more > 0 {
-        items.push(Item {
-            label: format!("and {more} more"),
-            hint: String::new(),
-            run: None,
-            confirm: None,
-        });
+        items.push(Item::only_says(format!("and {more} more")));
     }
     items
 }
@@ -1143,6 +1148,7 @@ mod tests {
         can_redact_other: false,
         can_pin: false,
         can_ban_sender: false,
+        permissions_pending: false,
         audio: crate::palette::AudioCaps::NONE,
         notes: crate::palette::NoteCaps {
             transcribe: crate::palette::NoteOffer::NotThis,
