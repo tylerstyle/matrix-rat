@@ -58,6 +58,20 @@ in Firefox, and `web/check/scenarios.sh` the worker on the browser's own storage
 Screens are compared with stored snapshots (`insta`). After a change of the looks, read every changed
 `.snap` file before you accept it.
 
+## Look into a crash
+
+The crash note holds the version and build, the system, the time and the place in the code, and no more.
+The panic's own message and the backtrace are not shown, even with `RUST_BACKTRACE=1`. To see them on your
+own machine, set both:
+
+```sh
+MATRIX_RAT_RAW_PANIC=1 RUST_BACKTRACE=1 matrix-rat
+```
+
+**What this prints is private:** the raw message can hold message text, ids and paths. It goes to the
+terminal's error output, not into the crash note. Leave the variable unset in normal use, and read the
+output before you pass it on.
+
 ## Where things are
 
 The workspace has three packages: `matrix-rat` (`src/main.rs`, the command line), `matrix-rat-engine`
