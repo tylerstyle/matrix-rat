@@ -417,7 +417,8 @@ impl UserInfoPopup {
     /// now, and the window says so.
     pub fn follow_them(&mut self) {
         let mut on_top = std::mem::take(&mut self.on_top);
-        let who = |step, _: &str| self.person(step, false);
+        let own = self.profile.as_ref().is_some_and(|profile| profile.own);
+        let who = |step, _: &str| self.person(step, own);
         if let Some(why) = person::follow(&mut on_top, self.own_rank(), who) {
             self.error = Some(why);
         }

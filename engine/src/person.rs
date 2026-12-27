@@ -322,17 +322,18 @@ pub fn first(step: PersonStep, who: &Person, own: Own, leave: &str) -> Result<Fi
 
 /// Closes the reason that is typed for somebody, or the list of roles that is open for them,
 /// where that is for nothing now: they are gone, it may not be done any more, or whether it may
-/// is not known. Gives what to say of it. `who`: somebody as they are now, `None` if they are
-/// gone; `own`: what we are now.
+/// is not known. The list closes also where it is not the one that would open now: see
+/// [`RoleChooser::follow`]. Gives what to say of it. `who`: somebody as they are now, `None` if
+/// they are gone; `own`: what we are now.
 pub fn follow(
     on_top: &mut OnTop,
     own: Own,
     who: impl Fn(PersonStep, &str) -> Option<Person>,
 ) -> Option<String> {
-    let for_nothing = |step, user_id: &str, what: &str| match who(step, user_id) {
-        Some(who) if !who.levels_known => Some(PERMISSIONS_NOT_YET.to_owned()),
-        Some(who) if refusal(step, &who, "").is_none() => None,
-        _ => Some(format!("You are no longer allowed to {what}.")),
+    let still = |step, user_id: &str, what: &str| match who(step, user_id) {
+        Some(who) if !who.levels_known => Err(PERMISSIONS_NOT_YET.to_owned()),
+        Some(who) if refusal(step, &who, "").is_none() => Ok(who),
+        _ => Err(format!("You are no longer allowed to {what}.")),
     };
     let why = match on_top {
         OnTop::Reason(prompt) => {
@@ -340,11 +341,13 @@ pub fn follow(
                 true => (PersonStep::BanKnock, "ban this user"),
                 false => (PersonStep::Ban, "ban this member"),
             };
-            for_nothing(step, &prompt.user_id, what)
+            still(step, &prompt.user_id, what).err()
         }
         OnTop::Roles(chooser) => {
-            chooser.own = own;
-            for_nothing(PersonStep::Role, &chooser.user_id, "change this role")
+            match still(PersonStep::Role, &chooser.user_id, "change this role") {
+                Ok(who) => chooser.follow(&who, own),
+                Err(why) => Some(why),
+            }
         }
         OnTop::Nothing | OnTop::Field(..) | OnTop::Page(_) => None,
     };

@@ -5,7 +5,7 @@
 
 use super::App;
 use super::question::{About, Pressed};
-use crate::manage::{OnTop, Pending, RoleChooser};
+use crate::manage::{OTHER_ROLES, OnTop, Pending, RoleChooser};
 use crate::modal::Modal;
 use crate::people::UserPending;
 use crate::person::{self, Doing, First, Own, Person, PersonStep};
@@ -145,6 +145,12 @@ impl App {
         let Some(seat) = self.still(PersonStep::Role, &user_id) else {
             return;
         };
+        // (The list follows what changes. Nobody is asked, and nothing is sent, for more than
+        // can be given all the same.)
+        if !RoleChooser::new(&seat.person, seat.own).offers(level) {
+            self.clear_subprompts();
+            return self.refuse(OTHER_ROLES);
+        }
         if let Some(about) = asks
             && self.pressed(about) != Pressed::Yes
         {

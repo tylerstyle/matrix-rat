@@ -237,7 +237,9 @@ impl App {
             return;
         };
         if let Some(chooser) = popup.on_top.roles_mut() {
-            chooser.step(to.rows(chooser.options.len()));
+            if popup.busy.is_none() {
+                chooser.step(to.rows(chooser.options.len()));
+            }
             return;
         }
         let user_id = popup.user_id.clone();
@@ -350,14 +352,16 @@ fn room_info_keys(info: &InfoPopup) -> Option<Keys> {
     match info.on_top {
         // Typing anywhere filters the members.
         OnTop::Nothing => Some(Keys::TAKEN.and_tab()),
-        OnTop::Roles(_) => Some(Keys::FREE),
+        OnTop::Roles(_) => info.busy.is_none().then_some(Keys::FREE),
         OnTop::Field(..) | OnTop::Reason(_) | OnTop::Page(_) => None,
     }
 }
 
 fn move_in_room_info(info: &mut InfoPopup, to: Move) {
     if let Some(chooser) = info.on_top.roles_mut() {
-        chooser.step(to.rows(chooser.options.len()));
+        if info.busy.is_none() {
+            chooser.step(to.rows(chooser.options.len()));
+        }
         return;
     }
     let addresses = info

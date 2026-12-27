@@ -3821,6 +3821,11 @@ fn a_role_is_not_chosen_while_something_is_under_way() {
             };
             let before = chosen(&screen);
             assert!(before.is_some(), "{what}");
+            // Nor does the highlight move meanwhile.
+            for arrow in [KeyCode::Down, KeyCode::Up] {
+                press_and_see(&mut screen, KeyEvent::new(arrow, KeyModifiers::NONE));
+                assert_eq!(chosen(&screen), before, "{what}: {arrow:?}");
+            }
             // (The first one is the role they have.)
             for clicked in [None, None, Some(1), Some(1), Some(2), Some(0)] {
                 match clicked {

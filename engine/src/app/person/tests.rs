@@ -29,6 +29,7 @@ use crate::ui;
 use crate::ui::hit::HitId;
 
 mod on_top;
+mod roles;
 
 const ROOM: &str = "!rats:example.org";
 const ME: &str = "@alice:example.org";
@@ -230,7 +231,8 @@ impl Seat {
                 })),
             }),
             Some(Modal::UserInfo(_)) => {
-                self.app.ask_user_info_again(BOB.into(), Some(ROOM.into()));
+                let user_id = member.user_id.clone();
+                self.app.ask_user_info_again(user_id, Some(ROOM.into()));
                 let request = match self.sent().pop() {
                     Some(MatrixCmd::FetchUserProfile { request, .. }) => request,
                     other => panic!("nothing was asked about them: {other:?}"),
@@ -245,6 +247,7 @@ impl Seat {
                         own_is_creator: own.creator,
                         own_power_level: own.level,
                         admin_count: own.admins,
+                        own: member.own,
                         ..UserProfile::default()
                     })),
                 }

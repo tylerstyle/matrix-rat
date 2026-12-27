@@ -2063,6 +2063,9 @@ impl OnTop {
     }
 }
 
+/// Said where a list of roles does not offer what can be given now.
+pub const OTHER_ROLES: &str = "The roles that you can give have changed.";
+
 impl RoleChooser {
     pub fn new(who: &Person, own: Own) -> Self {
         let roles = [(100, "Admin"), (50, "Moderator"), (0, "Default")];
@@ -2095,6 +2098,30 @@ impl RoleChooser {
             selected,
             scroll: 0,
         }
+    }
+
+    /// Whether `level` is one of the roles in the list.
+    pub fn offers(&self, level: i64) -> bool {
+        self.options.iter().any(|(offered, _)| *offered == level)
+    }
+
+    /// Takes what they are now, `who`, and what we are, `own`. Gives what to say where the list
+    /// is to close instead: other roles can be given than those it shows, and a highlight or a
+    /// tap would end on another one than the one meant; or nothing was chosen yet, and Enter
+    /// would no longer leave them what they are.
+    pub fn follow(&mut self, who: &Person, own: Own) -> Option<String> {
+        let now = Self::new(who, own);
+        let changed = now.current_level != self.current_level;
+        let untouched = self.chosen().map(|(level, _)| level) == Some(self.current_level);
+        if now.options != self.options || (changed && untouched) {
+            return Some(match (changed, self.is_self) {
+                (true, true) => "Your role has changed.".to_owned(),
+                (true, false) => "Their role has changed.".to_owned(),
+                (false, _) => OTHER_ROLES.to_owned(),
+            });
+        }
+        (self.current_level, self.own) = (now.current_level, own);
+        None
     }
 
     pub fn step(&mut self, delta: isize) {
