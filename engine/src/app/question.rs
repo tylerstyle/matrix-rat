@@ -79,7 +79,7 @@ pub(super) enum By {
         expect(dead_code, reason = "Room info keeps its own question yet")
     )]
     Outside,
-    /// By nobody's press: the server answered, or the question has come to say something else.
+    /// By nobody's press: the server answered, or a yes has come to lose something else.
     Itself,
 }
 
@@ -100,9 +100,12 @@ struct Question {
     by: By,
     /// Since when it is on the screen, in full. `None`: no frame was drawn since it was asked.
     shown: Option<Instant>,
+    /// What it says is lost, as the user may have read it.
+    losses: Option<String>,
 }
 
-/// Hand-written, for the window: only what is asked, how it came and whether it can be read.
+/// Hand-written, for the window and the texts: only what is asked, how it came and whether it
+/// can be read.
 impl std::fmt::Debug for Question {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Question")
@@ -170,6 +173,7 @@ impl Asking {
                 window,
                 by,
                 shown: None,
+                losses: None,
             });
         }
     }
@@ -178,13 +182,16 @@ impl Asking {
         self.open = None;
     }
 
-    /// The open question says more than it did: nobody has read that yet.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no question changes its words yet")
-    )]
-    pub(super) fn says_more(&mut self) {
-        if let Some(open) = &mut self.open {
+    /// What the open question says is lost by a yes. Where that has become something else,
+    /// nobody has read it yet; where nothing is lost any more, there is nothing to read.
+    fn loses(&mut self, losses: Option<String>) {
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        if open.shown.is_none() {
+            open.losses = losses;
+        } else if losses.is_some() && losses != open.losses {
+            open.losses = losses;
             open.by = By::Itself;
             open.shown = None;
         }
@@ -219,7 +226,7 @@ impl Asking {
 
     /// The question is over where `window` is another one, or another page of it, than it was
     /// asked in, or where what it is about does not `stand` there any more.
-    pub(super) fn check(&mut self, window: Option<Window>, stands: impl FnOnce(&About) -> bool) {
+    fn check(&mut self, window: Option<Window>, stands: impl FnOnce(&About) -> bool) {
         self.open = self
             .open
             .take()
@@ -249,15 +256,19 @@ impl App {
         self.asking.press(about, window)
     }
 
-    /// Drops the question where it does not belong to what is open now. This runs before the
-    /// question counts for anything (an input, a press, a frame), and after whatever may
-    /// change a window or its list.
+    /// Drops the question where it does not belong to what is open now, and has it read again
+    /// where it says something else. This runs before the question counts for anything (an
+    /// input, a press, a frame), and after whatever may change a window or its list.
     pub(crate) fn check_question(&mut self) {
         let window = self.window_open();
         let modal = self.modal.as_ref();
         self.asking.check(window, |about| {
             modal.is_some_and(|modal| about.stands_in(modal))
         });
+        if self.question() == Some(&About::Logout) {
+            let losses = self.logout_losses();
+            self.asking.loses(losses);
+        }
     }
 
     /// For what draws the question: see [`Asking::is_shown`].
@@ -293,15 +304,6 @@ mod kept_by_windows {
     use crate::manage::{RoleChooser, SettingSubview};
     use crate::modal::{Modal, Setting};
 
-    impl super::Asking {
-        /// The user has pressed there once, and seen what it asks.
-        fn asks_and_is_read(&mut self, about: About, window: Window) {
-            self.ask(about, window, super::By::Press);
-            self.is_shown();
-            self.frame_done();
-        }
-    }
-
     impl App {
         /// What the open window asks. (It is an error to ask this where none is open: there a
         /// question has gone with its window.)
@@ -334,6 +336,14 @@ mod kept_by_windows {
             }
         }
 
+        /// The user has pressed there once, and seen what it asks.
+        fn asks_and_is_read(&mut self, about: About, window: Window) {
+            self.asking.ask(about, window, super::By::Press);
+            self.check_question();
+            self.question_is_shown();
+            self.question_frame_done();
+        }
+
         /// The open window asks this, where it stands, or nothing any more, whatever asked it
         /// or answered.
         pub(crate) fn set_window_asks(&mut self, about: Option<About>) {
@@ -344,12 +354,12 @@ mod kept_by_windows {
                 (Modal::Menu(menu), Some(about @ About::Entry(run))) => {
                     let at = menu.items.iter().position(|item| item.run == Some(run));
                     menu.select(at.expect("it has that entry"));
-                    self.asking.asks_and_is_read(about, window);
+                    self.asks_and_is_read(about, window);
                 }
                 (Modal::Settings(menu), Some(about @ About::Logout)) => {
                     let at = Setting::ALL.iter().position(|it| *it == Setting::Logout);
                     menu.selected = at.expect("it has that setting");
-                    self.asking.asks_and_is_read(about, window);
+                    self.asks_and_is_read(about, window);
                 }
                 (Modal::Login(form), None) => form.logout_offered = false,
                 (Modal::Login(form), Some(About::LogoutAtLogin)) => form.logout_offered = true,
@@ -383,7 +393,7 @@ mod tests {
     use crate::action::Action;
     use crate::app::App;
     use crate::input::{InputEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-    use crate::matrix::{DevicesCmd, MatrixCmd, MatrixHandle};
+    use crate::matrix::{DevicesCmd, DevicesEvent, MatrixCmd, MatrixEvent, MatrixHandle};
     use crate::menu::{Anchor, Item, Menu, Target};
     use crate::modal::SettingsMenu;
     use crate::model::ItemRef;
@@ -544,12 +554,20 @@ mod tests {
         let clock = GivenClock::start();
         let [window, _] = windows();
         let mut asking = Asking::default();
-        // (Nothing is asked: there is nothing to say more.)
-        asking.says_more();
+        let losses = |losses: &str| Some(losses.to_owned());
+        // (Nothing is asked.)
+        asking.loses(losses("a store"));
         assert_eq!(asking.press(About::Logout, window), Pressed::Asks);
+        // It has not been read yet, whatever it says.
+        asking.loses(losses("a store"));
+        asking.loses(losses("two stores"));
         shows(&mut asking);
-        clock.pass(GUARD);
-        asking.says_more();
+        // Not where it says the same, or less.
+        asking.loses(losses("two stores"));
+        asking.loses(None);
+        asking.loses(losses("two stores"));
+        assert!(asking.open.as_ref().unwrap().has_rested());
+        asking.loses(losses("a store and messages"));
         assert_eq!(asking.press(About::Logout, window), Pressed::Waits);
         shows(&mut asking);
         assert_eq!(asking.press(About::Logout, window), Pressed::Waits);
@@ -749,6 +767,54 @@ mod tests {
                 assert!(done(&mut commands), "{what}");
             }
         }
+    }
+
+    #[test]
+    fn a_logout_that_comes_to_lose_more_has_to_be_read_again() {
+        let clock = GivenClock::start();
+        let [_, (words, mut app, mut commands)] = asking_windows();
+        enter(&mut app);
+        assert!(on_screen(&mut app, SIZE).contains(words));
+        clock.pass(GUARD);
+        for (stores, says) in [(1, "deletes the store kept"), (2, "deletes the 2 stores")] {
+            app.on_matrix(MatrixEvent::EarlierStores(stores));
+            // Nobody has seen that yet, and then nobody has read it yet.
+            enter(&mut app);
+            let screen = on_screen(&mut app, SIZE);
+            assert!(screen.contains(words) && screen.contains(says), "{screen}");
+            enter(&mut app);
+            clock.pass(GUARD / 2);
+            enter(&mut app);
+            on_screen(&mut app, SIZE);
+            enter(&mut app);
+            assert!(!done(&mut commands), "{says}");
+        }
+        clock.pass(GUARD / 2);
+        enter(&mut app);
+        assert!(done(&mut commands));
+    }
+
+    #[test]
+    fn a_logout_that_loses_less_or_nothing_new_is_answered_at_once() {
+        let _clock = GivenClock::start();
+        let [_, (words, mut app, mut commands)] = asking_windows();
+        app.on_matrix(MatrixEvent::EarlierStores(2));
+        enter(&mut app);
+        assert!(on_screen(&mut app, SIZE).contains(words));
+        let request = match commands.try_recv() {
+            Ok(MatrixCmd::Devices(DevicesCmd::CatchesAfterLogout { request })) => request,
+            other => panic!("{other:?}"),
+        };
+        // What comes from the worker is good news, or none.
+        let caught = true;
+        let answer = DevicesEvent::CatchesAfterLogout { request, caught };
+        app.on_matrix(MatrixEvent::Devices(answer));
+        app.on_matrix(MatrixEvent::EarlierStores(2));
+        assert!(on_screen(&mut app, SIZE).contains("are caught"));
+        app.on_matrix(MatrixEvent::EarlierStores(0));
+        on_screen(&mut app, SIZE);
+        enter(&mut app);
+        assert!(done(&mut commands));
     }
 
     #[test]
