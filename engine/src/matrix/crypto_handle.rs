@@ -16,28 +16,43 @@
 //! nothing here may keep them open past it. [`CryptoHandle::open`] therefore borrows the
 //! client for as long as the store is used.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::marker::PhantomData;
 use std::ops::Deref;
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 
+use futures::StreamExt as _;
+use futures::stream::FuturesUnordered;
 use matrix_sdk::config::StoreConfig;
 use matrix_sdk::encryption::verification::VerificationRequest;
+use matrix_sdk::ruma::api::client::keys::get_keys;
 use matrix_sdk::ruma::api::client::sync::sync_events::DeviceLists;
 use matrix_sdk::ruma::events::key::verification::done::ToDeviceKeyVerificationDoneEvent;
 use matrix_sdk::ruma::events::room::encrypted::OriginalSyncRoomEncryptedEvent;
 use matrix_sdk::ruma::events::secret::request::SecretName;
 use matrix_sdk::ruma::events::{AnyMessageLikeEvent, AnyTimelineEvent, AnyToDeviceEvent};
 use matrix_sdk::ruma::serde::Raw;
-use matrix_sdk::ruma::{MilliSecondsSinceUnixEpoch, RoomId, TransactionId, UserId};
+use matrix_sdk::ruma::{
+    MilliSecondsSinceUnixEpoch, OwnedUserId, RoomId, TransactionId, UserId, assign,
+};
 use matrix_sdk::{Client, ClientBuildError, ClientBuilder};
 use matrix_sdk_base::cross_process_lock::CrossProcessLockConfig;
 use matrix_sdk_base::crypto::store::types::{Changes, DEHYDRATION_KEY_SECRET_NAME};
 use matrix_sdk_base::crypto::store::{DynCryptoStore, IntoCryptoStore};
 use matrix_sdk_base::crypto::{
-    EncryptionSyncChanges, GossipRequest, RoomEventDecryptionResult, SecretInfo,
+    EncryptionSyncChanges, GossipRequest, OlmMachine, RoomEventDecryptionResult, SecretInfo,
 };
 use matrix_sdk_base::{BaseClient, DmRoomDefinition};
+
+use crate::time::Instant;
+use crate::{logsafe, rt};
+
+/// How many people one request asks for the devices of, as the SDK does.
+pub(super) const PEOPLE_AT_ONCE: usize = 250;
+/// How long the server is to wait for the servers of others there, so that one that is gone
+/// does not cost the answer of all.
+const OTHER_SERVERS: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Default)]
 pub struct CryptoHandle {
@@ -321,6 +336,59 @@ impl CryptoHandle {
             }
         }
         queued
+    }
+
+    /// The SDK's keeper of the keys. (A copy: whoever closes it is not to wait for what is done
+    /// with it.)
+    async fn machine(&self) -> Option<OlmMachine> {
+        let inner = self.inner.as_ref().and_then(Weak::upgrade)?;
+        inner.olm_machine().await.clone()
+    }
+
+    /// Those whose devices the SDK follows.
+    pub(super) async fn followed(&self) -> HashSet<OwnedUserId> {
+        match self.machine().await {
+            Some(machine) => machine.tracked_users().await.unwrap_or_default(),
+            None => HashSet::new(),
+        }
+    }
+
+    /// Asks the server for the devices of `people`, in requests that are all on their way at
+    /// once, and saves each answer that comes by then, unless `fenced`. `Err`: why one is
+    /// missing.
+    pub(super) async fn ask_for_devices(
+        &self,
+        client: &Client,
+        people: &[OwnedUserId],
+        until: Instant,
+        fenced: impl Fn() -> bool,
+    ) -> Result<(), logsafe::Why> {
+        let Some(machine) = self.machine().await else {
+            return Ok(());
+        };
+        let questions = people.chunks(PEOPLE_AT_ONCE).map(|people| {
+            let (id, query) = machine.query_keys_for_users(people.iter().map(|person| &**person));
+            let request = assign!(get_keys::v3::Request::new(), {
+                device_keys: query.device_keys,
+                timeout: Some(OTHER_SERVERS),
+            });
+            async move { (id, client.send(request).await) }
+        });
+        let mut answers: FuturesUnordered<_> = questions.collect();
+        let mut missing = Ok(());
+        while !fenced() {
+            match rt::timeout_at(until, answers.next()).await {
+                Ok(Some((id, Ok(answer)))) if !fenced() => {
+                    if let Err(err) = machine.mark_request_as_sent(&id, &answer).await {
+                        missing = Err(logsafe::kind(&err));
+                    }
+                }
+                Ok(Some((_, Err(err)))) => missing = Err(logsafe::kind(&err)),
+                Ok(_) => break,
+                Err(_) => return Err(logsafe::TIMED_OUT),
+            }
+        }
+        missing
     }
 
     /// Whether anything still holds the store.
