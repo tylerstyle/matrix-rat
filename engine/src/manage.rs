@@ -1985,15 +1985,18 @@ impl RoleChooser {
         // The level they have is always one of them, and highlighted: whoever opens the list
         // and presses Enter changes nothing.
         let current = member.power_level;
-        if !options.is_empty() && options.iter().all(|(lvl, _)| *lvl != current) {
-            let name = roles.iter().find(|(lvl, _)| *lvl == current);
-            let above = options.iter().filter(|(lvl, _)| *lvl > current).count();
-            options.insert(above, (current, name.map_or("Custom", |(_, name)| *name)));
-        }
-        let selected = options
-            .iter()
-            .position(|(lvl, _)| *lvl == member.power_level)
-            .unwrap_or(0);
+        let selected = match options.iter().position(|(lvl, _)| *lvl == current) {
+            Some(at) => at,
+            None => {
+                let above = options.iter().filter(|(lvl, _)| *lvl > current).count();
+                let name = roles.iter().find(|(lvl, _)| *lvl == current);
+                // Without a role to give there is no list.
+                if !options.is_empty() {
+                    options.insert(above, (current, name.map_or("Custom", |(_, name)| *name)));
+                }
+                above
+            }
+        };
         Self {
             user_id: member.user_id.clone(),
             name: member.name.clone(),
