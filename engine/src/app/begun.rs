@@ -5,6 +5,7 @@
 use zeroize::Zeroizing;
 
 use super::App;
+use super::question::{About, Pressed};
 use super::typed::Input;
 use crate::manage::{NewPopup, Stage};
 use crate::modal::Modal;
@@ -49,27 +50,28 @@ impl App {
         matches!(&self.modal, Some(Modal::New(popup)) if popup.message_written())
     }
 
-    /// The window asks whether that message goes ([`NewPopup::drop_asked`]).
+    /// The window asks whether that message goes, in its last line. Only leaving again drops it.
     pub(super) fn asks_to_drop(&self) -> bool {
-        matches!(&self.modal, Some(Modal::New(popup)) if popup.drop_asked)
+        self.question() == Some(&About::Message)
     }
 
     /// The user wants to leave the "New chat" window. With a message written the first time
     /// only asks, and the window stays (true); the second time the message goes.
     pub(super) fn message_holds_window(&mut self) -> bool {
-        let Some(popup) = self.window_written_in() else {
-            return false;
-        };
-        if std::mem::replace(&mut popup.drop_asked, true) {
-            popup.drop_asked = false;
-            popup.message.clear();
+        if !self.message_written() {
             return false;
         }
-        true
+        if self.pressed(About::Message) != Pressed::Yes {
+            return true;
+        }
+        if let Some(popup) = self.window_written_in() {
+            popup.message.clear();
+        }
+        false
     }
 
     /// After the user's `input`; `asked`: the window asked before it whether the message goes.
-    /// If it still does, the answer was something else than leaving again.
+    /// Whatever else is done than leaving again takes that back.
     pub(super) fn message_used(&mut self, input: Input, asked: bool) {
         if input == Input::Other {
             return;
@@ -77,8 +79,8 @@ impl App {
         if input != Input::Click {
             self.manage.leaving.anyway = false;
         }
-        if asked && let Some(Modal::New(popup)) = &mut self.modal {
-            popup.drop_asked = false;
+        if asked && self.asks_to_drop() && !self.asking.was_pressed {
+            self.asking.withdraw();
         }
     }
 

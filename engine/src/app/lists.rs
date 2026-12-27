@@ -201,7 +201,6 @@ impl App {
         }
         match &mut self.modal {
             Some(Modal::Threads(_)) => self.maybe_load_more_threads(false),
-            Some(Modal::Keywords(popup)) => popup.moved(),
             Some(Modal::Saved(popup)) => {
                 if let SavedStage::Remind(form) = &mut popup.stage {
                     form.step(to.rows(form.rows()));

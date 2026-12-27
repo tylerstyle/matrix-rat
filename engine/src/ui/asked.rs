@@ -26,8 +26,10 @@ pub(crate) fn question_words(app: &App) -> Option<String> {
             // (What it says in the narrowest window, and in every other one.)
             Some(modal::logout_again(touch, 0).to_owned())
         }
-        Modal::Keywords(popup) => {
-            let keyword = popup.confirm.as_ref()?;
+        Modal::Keywords(_) => {
+            let About::Keyword(keyword) = app.question()? else {
+                return None;
+            };
             Some(keys(keywords::confirm_prompt(keyword, touch)))
         }
         modal @ (Modal::UserInfo(_) | Modal::RoomInfo(_)) => match (app.question()?, modal) {
@@ -41,12 +43,13 @@ pub(crate) fn question_words(app: &App) -> Option<String> {
             (About::LastAdmin { .. }, _) => Some(roominfo::last_admin(touch).to_owned()),
             _ => None,
         },
-        Modal::New(form) => form.drop_asked.then(|| {
+        Modal::New(_) => {
+            app.question()?;
             // As many columns as the words have where they stand.
             let at = app.hits.rect_of(HitId::PopupEscape);
             let room = at.map_or(0, |at| usize::from(at.width).saturating_sub(2));
-            roominfo::drop_words(touch, room).to_owned()
-        }),
+            Some(roominfo::drop_words(touch, room).to_owned())
+        }
         _ => None,
     }
 }

@@ -84,6 +84,8 @@ impl About {
             (Self::LastAdmin { user_id, level }, Some(Modal::UserInfo(popup))) => {
                 role(&popup.role_chooser, user_id, *level)
             }
+            (Self::Keyword(word), Some(Modal::Keywords(popup))) => popup.question_stands(word),
+            (Self::Message, Some(Modal::New(_))) => app.message_written(),
             // The other windows keep their questions themselves.
             _ => false,
         }
@@ -160,6 +162,8 @@ pub(super) struct Asking {
     in_frame: bool,
     /// The input that the app is at is of a key that is held down.
     pub(super) by_held_key: bool,
+    /// The input that the app is at was a press on what asks, whatever came of it.
+    pub(super) was_pressed: bool,
 }
 
 impl Asking {
@@ -172,6 +176,7 @@ impl Asking {
     /// and by nobody else.
     #[must_use]
     pub(super) fn press(&mut self, about: About, here: Here) -> Pressed {
+        self.was_pressed = true;
         if self.by_held_key {
             return Pressed::Waits;
         }
@@ -267,12 +272,16 @@ impl App {
     }
 
     pub(super) fn here(&self) -> Option<Here> {
-        let typed = match &self.modal {
-            Some(Modal::RoomInfo(info)) => info.typed(),
-            _ => "",
-        };
         let mut number = DefaultHasher::new();
-        typed.hash(&mut number);
+        match &self.modal {
+            Some(Modal::RoomInfo(info)) => info.typed().hash(&mut number),
+            Some(Modal::Keywords(popup)) => popup.input.as_str().hash(&mut number),
+            // (Once no chat is being made any more, it is typed there for another try.)
+            Some(Modal::New(popup)) => {
+                (popup.message.as_str(), popup.takes_message()).hash(&mut number);
+            }
+            _ => {}
+        }
         Some(Here {
             window: self.window_open()?,
             typed: number.finish(),
@@ -359,10 +368,13 @@ impl App {
         }
     }
 
-    /// Esc where a row or an address asks: that is taken back, and nothing else. (The list of
-    /// roles closes with what it asks.)
+    /// Esc where a row, an address or a keyword asks: that is taken back, and nothing else.
+    /// (The list of roles closes with what it asks.)
     pub(super) fn escapes_question(&mut self) -> bool {
-        let asks = matches!(self.question(), Some(About::Row(_) | About::Address(_)));
+        let asks = matches!(
+            self.question(),
+            Some(About::Row(_) | About::Address(_) | About::Keyword(_))
+        );
         if asks {
             self.asking.withdraw();
         }
@@ -424,12 +436,13 @@ mod kept_by_windows {
         /// question has gone with its window.)
         pub(crate) fn window_asks(&self) -> Option<About> {
             match self.modal.as_ref().expect("a window is open") {
-                Modal::Menu(_) | Modal::Settings(_) | Modal::RoomInfo(_) | Modal::UserInfo(_) => {
-                    self.question().cloned()
-                }
+                Modal::Menu(_)
+                | Modal::Settings(_)
+                | Modal::RoomInfo(_)
+                | Modal::UserInfo(_)
+                | Modal::Keywords(_)
+                | Modal::New(_) => self.question().cloned(),
                 Modal::Login(form) => form.logout_offered.then_some(About::LogoutAtLogin),
-                Modal::Keywords(popup) => popup.confirm.clone().map(About::Keyword),
-                Modal::New(form) => form.drop_asked.then_some(About::Message),
                 other => panic!("{other:?} asks nothing"),
             }
         }
@@ -453,9 +466,13 @@ mod kept_by_windows {
             };
             let modal = self.modal.as_mut().expect("a window is open");
             match (modal, about) {
-                (Modal::Settings(_) | Modal::RoomInfo(_) | Modal::UserInfo(_), None) => {
-                    self.asking.withdraw();
-                }
+                (
+                    Modal::Settings(_)
+                    | Modal::RoomInfo(_)
+                    | Modal::UserInfo(_)
+                    | Modal::Keywords(_),
+                    None,
+                ) => self.asking.withdraw(),
                 (Modal::Menu(menu), Some(about @ About::Entry(run))) => {
                     let at = menu.items.iter().position(|item| item.run == Some(run));
                     menu.select(at.expect("it has that entry"));
@@ -468,8 +485,12 @@ mod kept_by_windows {
                 }
                 (Modal::Login(form), None) => form.logout_offered = false,
                 (Modal::Login(form), Some(About::LogoutAtLogin)) => form.logout_offered = true,
-                (Modal::Keywords(popup), Some(About::Keyword(word))) => popup.confirm = Some(word),
-                (Modal::New(form), Some(About::Message)) => form.drop_asked = true,
+                (Modal::Keywords(popup), Some(About::Keyword(word))) => {
+                    let at = popup.keywords().iter().position(|known| *known == word);
+                    popup.select(at.expect("it has that keyword"));
+                    self.asks_and_is_read(About::Keyword(word));
+                }
+                (Modal::New(_), Some(About::Message)) => self.asks_and_is_read(About::Message),
                 (Modal::UserInfo(popup), Some(About::Row(question))) => {
                     let ctx = ctx.expect("it has a context");
                     let rows = popup.rows(&ctx).len();

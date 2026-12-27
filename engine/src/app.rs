@@ -8641,6 +8641,7 @@ impl App {
         self.first_room_used(&event);
         self.asking.by_held_key =
             matches!(&event, InputEvent::Key(key) if key.kind == KeyEventKind::Repeat);
+        self.asking.was_pressed = false;
         match event {
             _ if along == typed::Along::NewLine => {
                 self.perform(Action::Newline);

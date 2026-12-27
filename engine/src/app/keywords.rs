@@ -2,6 +2,7 @@
 //! and the worker's answers. The demo has no server and works on a list of its own.
 
 use super::App;
+use super::question::{About, Pressed};
 use crate::input::{KeyCode, KeyModifiers};
 use crate::keywords::{KeywordsPopup, Pending, check_keyword};
 use crate::lineedit::EditKeys;
@@ -68,7 +69,6 @@ impl App {
                 };
                 if popup.input.handle_key(code, mods, keys).changed() {
                     popup.error = None;
-                    popup.confirm = None;
                 }
             }
         }
@@ -79,7 +79,6 @@ impl App {
             && popup.input.paste(first_line).changed()
         {
             popup.error = None;
-            popup.confirm = None;
         }
     }
 
@@ -99,9 +98,7 @@ impl App {
 
     /// Esc, or a click beside the popup: steps back from the question, else closes.
     pub(super) fn keywords_escape(&mut self) {
-        if let Some(Modal::Keywords(popup)) = &mut self.modal
-            && popup.confirm.take().is_none()
-        {
+        if !self.escapes_question() {
             self.modal = None;
         }
     }
@@ -118,7 +115,7 @@ impl App {
         if popup.pending.is_some() {
             return;
         }
-        popup.confirm = None;
+        self.asking.withdraw();
         // "Loading…" says why nothing happens.
         let Some(list) = &popup.list else {
             return;
@@ -164,12 +161,17 @@ impl App {
         let Some(keyword) = popup.selected_keyword().map(str::to_owned) else {
             return;
         };
-        popup.error = None;
-        if popup.confirm.as_deref() != Some(keyword.as_str()) {
-            popup.confirm = Some(keyword);
+        let pressed = self.pressed(About::Keyword(keyword.clone()));
+        let Some(Modal::Keywords(popup)) = &mut self.modal else {
+            return;
+        };
+        if pressed == Pressed::Waits {
             return;
         }
-        popup.confirm = None;
+        popup.error = None;
+        if pressed == Pressed::Asks {
+            return;
+        }
         if demo {
             popup.removed(&keyword);
             self.keywords.demo.retain(|known| *known != keyword);

@@ -47,15 +47,16 @@ impl App {
     /// The question that is open now in a window, for the same to be pressed again.
     pub(super) fn asks_again(&self) -> Option<Question> {
         let about = match self.modal.as_ref()? {
-            Modal::Menu(_) | Modal::Settings(_) | Modal::RoomInfo(_) | Modal::UserInfo(_) => {
-                self.question().cloned()
-            }
-            Modal::Keywords(popup) => popup.confirm.clone().map(About::Keyword),
+            Modal::Menu(_)
+            | Modal::Settings(_)
+            | Modal::RoomInfo(_)
+            | Modal::UserInfo(_)
+            | Modal::Keywords(_)
+            | Modal::New(_) => self.question().cloned(),
             Modal::Saved(_) => {
                 let ((room, event), _) = self.bookmarks.confirm.clone()?;
                 return Some(Question::Saved(room, event));
             }
-            Modal::New(form) => form.drop_asked.then_some(About::Message),
             // (Where Esc showed the offer, the focus is elsewhere, and Esc takes it back. What
             // it says moves the button away.)
             Modal::Login(form) => {
