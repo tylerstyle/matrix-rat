@@ -60,53 +60,20 @@ impl Clicks {
 }
 
 impl App {
-    /// The question that is open now in a window, for the same to be pressed again.
+    /// The question that is open now in a window, for the same to be pressed again. (What has a
+    /// window or a page of its own is none: see [`super::held`].)
     pub(super) fn asks_again(&self) -> Option<Question> {
-        let about = match self.modal.as_ref()? {
-            Modal::Menu(_) | Modal::Settings(_) | Modal::RoomInfo(_) | Modal::UserInfo(_) => {
-                self.question().cloned()
-            }
-            Modal::Keywords(popup) => popup.confirm.clone().map(About::Keyword),
-            Modal::Saved(_) => {
-                let ((room, event), _) = self.bookmarks.confirm.clone()?;
-                return Some(Question::Saved(room, event));
-            }
-            Modal::New(form) => form.drop_asked.then_some(About::Message),
-            // (Where Esc showed the offer, the focus is elsewhere, and Esc takes it back. What
-            // it says moves the button away.)
-            Modal::Login(form) => {
-                let asked = form.logout_offered && form.focus == LoginForm::LOGOUT_BUTTON;
-                asked.then_some(About::LogoutAtLogin)
-            }
-            // What these ask has a window or a page of its own (see [`super::held`]).
-            Modal::Recovery(_)
-            | Modal::Emoji(_)
-            | Modal::QuickReact(_)
-            | Modal::Verify(_)
-            | Modal::Search(_)
-            | Modal::Palette(_)
-            | Modal::GlobalSearch(_)
-            | Modal::OwnProfile(_)
-            | Modal::Keybinds(_)
-            | Modal::IgnoredUsers(_)
-            | Modal::Report(_)
-            | Modal::Pinned(_)
-            | Modal::ReasonConfirm(_)
-            | Modal::Sessions(_)
-            | Modal::Keys(_)
-            | Modal::PollForm(_)
-            | Modal::PollVote(_)
-            | Modal::Stickers(_)
-            | Modal::Details(_)
-            | Modal::Threads(_)
-            | Modal::Identities(_)
-            | Modal::Doctor(_)
-            | Modal::CrashNote(_)
-            | Modal::Collect(_)
-            | Modal::Gallery(_)
-            | Modal::Toast(_) => None,
-        };
-        about.map(Question::Row)
+        if matches!(self.modal, Some(Modal::Saved(_))) {
+            let ((room, event), _) = self.bookmarks.confirm.clone()?;
+            return Some(Question::Saved(room, event));
+        }
+        // (Where Esc asked at the login, the focus is elsewhere, and Esc takes it back. What it
+        // says moves the button away.)
+        let elsewhere = |form: &LoginForm| form.focus != LoginForm::LOGOUT_BUTTON;
+        if matches!(&self.modal, Some(Modal::Login(form)) if elsewhere(form)) {
+            return None;
+        }
+        self.question().cloned().map(Question::Row)
     }
 
     /// A notice asks to do the same once more, which a click may have done.
@@ -201,9 +168,9 @@ mod tests {
     #[test]
     fn what_the_last_click_was_asked_goes_with_the_session() {
         let mut app = App::demo();
-        let mut popup = KeywordsPopup::new(Some((vec!["lunch".into()], 1)));
-        popup.confirm = Some("lunch".into());
+        let popup = KeywordsPopup::new(Some((vec!["lunch".into()], 1)));
         app.modal = Some(Modal::Keywords(popup));
+        app.set_window_asks(Some(About::Keyword("lunch".into())));
         app.take_mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: 0,

@@ -648,9 +648,6 @@ pub struct NewPopup {
     /// The first message to that person, typed while the chat is being made
     /// ([`Self::takes_message`]): it goes along into the chat's message box, unsent.
     pub message: LineEdit,
-    /// Esc was pressed with that message written: the window asks, in its last line, and only
-    /// the next Esc drops it. Whatever else is done takes the question back.
-    pub drop_asked: bool,
     pub name: LineEdit,
     pub topic: LineEdit,
     pub public: bool,
@@ -780,7 +777,6 @@ impl NewPopup {
             single: stage != Stage::Choose,
             user: LineEdit::new().with_max_bytes(FIELD_MAX),
             message: LineEdit::message().with_max_bytes(MESSAGE_MAX),
-            drop_asked: false,
             name: LineEdit::new().with_max_bytes(NAME_MAX),
             topic: LineEdit::new().with_max_bytes(FIELD_MAX),
             public: false,
@@ -852,13 +848,11 @@ impl NewPopup {
     }
 
     /// Nothing is waited for any more, and nothing came of it: the form is as it was before,
-    /// and what was typed meanwhile stays for the next try (blanks are nothing to keep). An
-    /// Esc from before says nothing about the form that is there now.
+    /// and what was typed meanwhile stays for the next try (blanks are nothing to keep).
     pub fn stop_waiting(&mut self) {
         self.busy = None;
         self.request = None;
         self.made = None;
-        self.drop_asked = false;
         if !self.message_written() {
             self.message.clear();
         }
@@ -3124,12 +3118,10 @@ impl InfoPopup {
         self.reveal = true;
     }
 
-    /// The room list's view of the room changed (an invitation was accepted, say). Returns
-    /// whether leaving it is something else now: "Decline", "Withdraw request" or "Leave".
-    pub fn set_kind(&mut self, kind: RoomKind) -> bool {
+    /// The room list's view of the room changed (an invitation was accepted, say).
+    pub fn set_kind(&mut self, kind: RoomKind) {
         let was_pending = self.pending();
         let before = self.rows();
-        let another = self.kind != kind;
         self.kind = kind;
         if was_pending != self.pending() {
             self.editing = None;
@@ -3142,7 +3134,6 @@ impl InfoPopup {
             self.rows_changed(&before);
             self.reveal = true;
         }
-        another && (was_pending || self.pending())
     }
 
     /// Whether the viewer can edit `setting` given cached details and power levels.
@@ -3992,13 +3983,7 @@ mod tests {
     #[test]
     fn an_accepted_invitation_becomes_a_room() {
         let mut popup = InfoPopup::new("!r:example.org", "Rats", RoomKind::Invite);
-        assert!(!popup.set_kind(RoomKind::Invite));
-        // ("Withdraw request" is something else than "Decline".)
-        assert!(popup.set_kind(RoomKind::Knock));
-        assert!(!popup.set_kind(RoomKind::Knock));
-        assert!(popup.set_kind(RoomKind::Room));
-        // One room or another, it is left in the same way.
-        assert!(!popup.set_kind(RoomKind::Favourite));
+        popup.set_kind(RoomKind::Favourite);
         assert_eq!(
             popup.rows(),
             [
@@ -4643,7 +4628,7 @@ mod tests {
         assert_eq!(popup.rows_build_count(), before_details + 1);
 
         // Switching kind to pending invalidates and drops joined-only action rows.
-        assert!(popup.set_kind(RoomKind::Invite));
+        popup.set_kind(RoomKind::Invite);
         assert_eq!(
             popup.rows(),
             [

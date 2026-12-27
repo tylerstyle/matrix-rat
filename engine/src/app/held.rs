@@ -183,9 +183,7 @@ fn enter_in(modal: &Modal, asks: bool) -> Enter {
         Modal::UserInfo(user) => asks || user.ban_prompt.is_some(),
         // (Of what it runs at once only "Try sending again" and "Cancel upload" can come first,
         // in the menu of a message that did not go out: that is what it was opened for.)
-        Modal::Menu(_) | Modal::Settings(_) => asks,
-        Modal::Keywords(popup) => popup.confirm.is_some(),
-        Modal::Login(form) => form.logout_offered,
+        Modal::Menu(_) | Modal::Settings(_) | Modal::Keywords(_) | Modal::Login(_) => asks,
         Modal::New(form) => matches!(form.stage, Stage::Preview | Stage::Invite),
         Modal::Collect(popup) => popup.asks(),
         Modal::Sessions(popup) => match popup.stage {
@@ -340,7 +338,7 @@ impl App {
         let delete = key.code == KeyCode::Delete;
         let typed = matches!(key.code, KeyCode::Char(_));
         match &self.modal {
-            Some(Modal::Keywords(popup)) if delete || typed => popup.confirm.is_some(),
+            Some(Modal::Keywords(_)) if delete || typed => self.question().is_some(),
             Some(Modal::Saved(popup)) if delete => {
                 matches!(popup.stage, SavedStage::List) && self.bookmarks.confirm.is_some()
             }

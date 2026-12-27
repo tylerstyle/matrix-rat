@@ -38,8 +38,7 @@ impl App {
             return;
         }
         if !connected {
-            form.set_attempt_error(offline_reason.to_owned());
-            return;
+            return self.refuse(offline_reason);
         }
         let homeserver = form.homeserver.trim().to_owned();
         if homeserver.is_empty() {

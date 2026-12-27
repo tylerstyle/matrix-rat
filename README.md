@@ -364,7 +364,8 @@ before a large file is saved is another press only after a moment, too. Where th
 terminal tells a held key from one that is pressed again, no question at all is answered by the key
 that asked it, be it `Enter`, `Del` or another, and a key does what it does once, however long it is
 held: it opens a window and does nothing more in that, opens a call, or saves a file. Only what
-moves, scrolls, or writes and deletes text goes on until you let go. An `Enter` that closed a window, began a reply or
+moves, scrolls, or writes and deletes text goes on until you let go. Where a window is too small to
+show its question, nothing is done, and the status line says so. An `Enter` that closed a window, began a reply or
 opened a room does not send what stands in the message box, nor run a command there, while it is
 still down; the next one does, in the same way. So it is in the terminal with the `Enter` that
 started the app, brought it back with `fg` or ended the editor, and with the one that ran
