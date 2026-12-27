@@ -250,6 +250,25 @@ impl Proxy {
         self.state.lock().unwrap().poll_cap = Some(cap);
     }
 
+    /// From here on no sync gets an answer. No news from before is under way then: the room
+    /// list asks again once it has taken an answer in, and it is that question which hangs.
+    pub(super) async fn hold_sync(&self) {
+        let asked = || {
+            let seen = self.seen("/sync").into_iter();
+            seen.filter(|sync| String::from_utf8_lossy(&sync.body).contains("\"room-list\""))
+                .count()
+        };
+        self.add(Rule::on("/sync", Fault::Stall { after_head: false }).method("POST"));
+        let before = asked();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while asked() == before {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the room list asked again");
+    }
+
     pub(super) fn clear(&self) {
         self.state.lock().unwrap().rules.clear();
     }

@@ -11,8 +11,9 @@ use matrix_sdk::ruma::{EventId, MatrixToUri, MatrixUri, RoomAliasId, RoomId, Ser
 use crate::lineedit::{EditOutcome, LineEdit};
 use crate::lists::{Move, Place};
 use crate::matrix::{
-    AllowLock, Doubt, MemberRole, NotifyLevel, RoomAllow, RoomDetails, RoomGuestAccess,
-    RoomImagePackInfo, RoomJoinRule, RoomKnockRequest, RoomMember, RoomPermissions, SpaceChild,
+    AllowLock, Doubt, MemberRole, NotifyLevel, PermissionsEdit, RoomAllow, RoomDetails,
+    RoomGuestAccess, RoomImagePackInfo, RoomJoinRule, RoomKnockRequest, RoomMember,
+    RoomPermissions, SpaceChild,
 };
 use crate::model::RoomKind;
 use crate::rowguard::RowGuard;
@@ -1762,14 +1763,14 @@ impl PermAction {
 /// Checks power-level cap and non-creator self-lockout before sending permission updates.
 pub fn validate_permissions_draft(
     details: &RoomDetails,
-    draft: &RoomPermissions,
+    draft: &PermissionsEdit,
 ) -> Result<(), String> {
     if !details.settings_power.can_permissions {
         return Err("You do not have permission to edit room permissions.".to_owned());
     }
     for action in PermAction::ALL {
-        let value = action.get(draft);
-        if value != action.get(&details.permissions)
+        let value = action.get(&draft.next);
+        if value != action.get(&draft.shown)
             && !details.own_is_creator
             && value > details.own_power_level
         {
@@ -1781,8 +1782,11 @@ pub fn validate_permissions_draft(
     }
     let effective_pl_req = if details.permissions.explicit_power_levels_rule {
         details.permissions.power_levels_event_level
+    } else if draft.next.change_settings == draft.shown.change_settings {
+        // Left alone, it stays what it is by now.
+        details.permissions.change_settings
     } else {
-        draft.change_settings
+        draft.next.change_settings
     };
     if !details.own_is_creator && effective_pl_req > details.own_power_level {
         return Err("That change would lock you out of editing room permissions.".to_owned());
@@ -1840,7 +1844,7 @@ pub enum SettingSubview {
         notice: Option<String>,
     },
     Permissions {
-        draft: RoomPermissions,
+        draft: PermissionsEdit,
         selected: usize,
         error: Option<String>,
     },
@@ -3039,7 +3043,7 @@ impl InfoPopup {
             Some(SettingSubview::Permissions { draft, .. })
                 if !details.settings_power.can_permissions =>
             {
-                *draft = details.permissions;
+                *draft = PermissionsEdit::of(details.permissions);
             }
             _ => {}
         }
@@ -4215,20 +4219,33 @@ mod tests {
             explicit_power_levels_rule: false,
             ..RoomPermissions::default()
         };
-        let mut too_high = perm_details.permissions;
-        too_high.ban = 100;
+        let mut too_high = PermissionsEdit::of(perm_details.permissions);
+        too_high.next.ban = 100;
         assert!(validate_permissions_draft(&perm_details, &too_high).is_err());
 
         // Without permission, validation refuses.
         perm_details.settings_power.can_permissions = false;
-        assert!(validate_permissions_draft(&perm_details, &perm_details.permissions).is_err());
+        let unchanged = PermissionsEdit::of(perm_details.permissions);
+        assert!(validate_permissions_draft(&perm_details, &unchanged).is_err());
 
         // Self-lockout when raising `change_settings` above own level even with lower PL cap check.
         perm_details.settings_power.can_permissions = true;
         perm_details.own_power_level = 75;
-        let mut ok_mod = perm_details.permissions;
-        ok_mod.ban = 50;
+        let mut ok_mod = PermissionsEdit::of(perm_details.permissions);
+        ok_mod.next.ban = 50;
         assert!(validate_permissions_draft(&perm_details, &ok_mod).is_ok());
+
+        // Another admin lowered one while the window was open: it was not raised here.
+        let mut left_alone = PermissionsEdit::of(RoomPermissions {
+            ban: 100,
+            change_settings: 100,
+            ..perm_details.permissions
+        });
+        left_alone.next.invite = 50;
+        assert_eq!(
+            validate_permissions_draft(&perm_details, &left_alone),
+            Ok(())
+        );
 
         // Creator bypasses numeric limits.
         perm_details.own_is_creator = true;
@@ -4502,7 +4519,7 @@ mod tests {
                 notice: Some("SECRET_NOTE".into()),
             },
             SettingSubview::Permissions {
-                draft: RoomPermissions::default(),
+                draft: PermissionsEdit::default(),
                 selected: 0,
                 error: Some("SECRET_ERR".into()),
             },
