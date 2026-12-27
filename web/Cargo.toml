@@ -20,6 +20,14 @@ crate-type = ["cdylib", "rlib"]
 bench-pictures = ["matrix-rat-engine/bench-pictures"]
 # Opt-in headless smoke hook to trigger a real Rust panic inside wasm (disabled in normal builds).
 test-crash-hook = []
+# The worker's scenarios for a real browser (the example below; check/scenarios.sh).
+worker-scenarios = ["matrix-rat-engine/worker-scenarios"]
+
+# A module of its own beside the page's, which has none of it: trunk builds the library.
+[[example]]
+name = "worker_scenarios"
+crate-type = ["cdylib"]
+required-features = ["worker-scenarios"]
 
 [dependencies]
 # The app, its drawing and its input types; for wasm32 with the browser's dependencies.

@@ -117,6 +117,7 @@ FORBIDDEN_DEBUG_SYMBOLS = (
     b"bench_decode_raw",
     b"bench_pictures",
     b"test_crash_hook",
+    b"worker_scenario",
 )
 
 STATIC_FORBIDDEN_PATH_PREFIXES = (

@@ -38,6 +38,8 @@ MATRIX_RAT_TEST_USER=alice MATRIX_RAT_TEST_PASSWORD=alicepass \
 ```
 **The browser app in Firefox before each release**: `web/check/firefox.sh` against the test homeserver, all parts (see `web/AGENTS.md`).
 
+**The worker in a real browser before each release**: `web/check/scenarios.sh` against both test homeservers (see `web/AGENTS.md`).
+
 **Fuzzing before each release** (`fuzz/`, its own workspace and `Cargo.lock`, outside the gate; see `fuzz/README.md`):
 every target runs 30 minutes on the build machine with `nix-shell fuzz/shell.nix --run 'fuzz/run.sh all 1800 --keep-going'`.
 New findings land in `fuzz/regressions/<target>/`, which `cargo test` replays (`engine/src/fuzz_regressions.rs`) and

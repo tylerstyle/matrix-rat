@@ -25,6 +25,11 @@ cargo clippy --workspace --all-targets -- -D warnings  # clippy.toml: no blockin
 # Its clippy.toml (scripts/wasm32/) adds the ban on std's clocks, which panic there.
 CLIPPY_CONF_DIR="$PWD/scripts/wasm32" \
   cargo clippy --target wasm32-unknown-unknown -p matrix-rat-engine -p matrix-rat-web --lib -- -D warnings
+# The worker's scenarios for a real browser (web/check/scenarios.sh), which are in no build of
+# the app: so that a change of the worker's does not stop them from compiling unseen.
+CLIPPY_CONF_DIR="$PWD/scripts/wasm32" \
+  cargo clippy --target wasm32-unknown-unknown -p matrix-rat-engine -p matrix-rat-web \
+  --features worker-scenarios --lib --example worker_scenarios -- -D warnings
 cargo test --workspace  # server-backed tests are extra — run against BOTH Continuwuity (`scripts/dev-homeserver.sh`) and Tuwunel (`scripts/dev-homeserver.sh tuwunel`) before each release: cargo test matrix:: -- --ignored --test-threads=1 --skip measure_
 # Patched crates live outside `[workspace.members]`, so `--workspace` skips their own tests.
 cargo test -p ruma-html
