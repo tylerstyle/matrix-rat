@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use super::tests::{DISK, TestKeyring, end, logged_in, temp_paths};
 use super::{
     RestoreOutcome, SecretStoreMode, commit_fresh_session, left_queues, mark_ended,
-    mark_queue_taken, open_queue_with, read_saved, restore_with, write_queue_mark,
+    mark_queue_taken, open_queue_with, read_saved, restore_with, write_field,
 };
 use crate::action::Action;
 use crate::app::App;
@@ -229,6 +229,9 @@ impl Person {
     async fn told(&mut self) -> String {
         self.until("the notice", |app| said(app).contains("waiting"))
             .await;
+        // It counts as told once it was on the screen, which the next tick notices.
+        self.screen();
+        self.app.on_tick();
         said(&self.app).to_owned()
     }
 
@@ -646,7 +649,13 @@ async fn the_mark_goes_when_the_session_of_an_old_store_runs_again() {
     let client = logged_in("DEV1").await;
     let active = commit_fresh_session(&paths, client, &options, &keyring).await;
     end(&paths, active.unwrap()).await;
-    write_queue_mark(&DISK, &paths.session_file(), Some(true)).unwrap();
+    write_field(
+        &DISK,
+        &paths.session_file(),
+        "queue_taken",
+        Some(true.into()),
+    )
+    .unwrap();
     let RestoreOutcome::Restored(active) = restore_with(&paths, &options, &keyring).await else {
         panic!("the session does not open");
     };

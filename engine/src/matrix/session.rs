@@ -79,6 +79,10 @@ struct Saved {
     /// ended it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     queue_taken: Option<bool>,
+    /// When it was set aside, in milliseconds since 1970: later than any other here
+    /// ([`date_aside`]). None if an older build did it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    set_aside_at: Option<u64>,
 }
 
 /// The keyring entry of the passphrase `saved` names (where it is not in the file).
@@ -1244,6 +1248,23 @@ fn keep_carried(disk: &OnDisk, file: &Path, carried: &Carried) -> Result<()> {
     write_saved(disk, file, &saved)
 }
 
+/// Notes when `aside` was set aside. A number that is free again is given to the next one, so
+/// it does not tell which is older; the date does, also if the clock was set back.
+fn date_aside(disk: &OnDisk, paths: &Paths, aside: &Path) -> Result<()> {
+    let others = set_aside_paths(disk, paths).into_iter();
+    let others = others.filter_map(|files| read_saved(disk, &files)?.set_aside_at);
+    let now = u64::try_from(jiff::Timestamp::now().as_millisecond()).unwrap_or_default();
+    let at = others
+        .max()
+        .map_or(now, |last| now.max(last.saturating_add(1)));
+    write_field(
+        disk,
+        &aside.join("session.json"),
+        "set_aside_at",
+        Some(at.into()),
+    )
+}
+
 /// A new login is a new device, so it starts from empty stores. The previous stores hold
 /// encryption keys that may exist nowhere else, so they are set aside in `aside` (from
 /// [`aside_for`]), not deleted, and with them the session file that opens them (its
@@ -1286,6 +1307,10 @@ fn move_aside_store(
             let _ = std::fs::rename(aside.join("store"), &store);
             let _ = std::fs::remove_dir(aside);
             return Err(err).context("could not keep the passphrase of the old stores");
+        }
+        // (Without a date its number tells how old it is.)
+        if date_aside(disk, paths, aside).is_err() {
+            tracing::warn!("could not date a store set aside");
         }
         sync_dir(disk, aside);
         true
@@ -1342,15 +1367,19 @@ pub(super) struct LeftQueue {
     files: Paths,
 }
 
-/// Those of the account `user_id`, the oldest first.
+/// Those of the account `user_id`, the oldest first: the ones without a date, which an older
+/// build has set aside, by their numbers, then the others by theirs.
 pub(super) async fn left_queues(paths: &Paths, user_id: &str) -> Vec<LeftQueue> {
     let paths = paths.clone();
     let user = user_id.to_owned();
     on_disk(move |disk| {
         let asides = own_set_asides(disk, &paths, &user).into_iter();
+        let asides = asides.filter_map(|files| Some((read_saved(disk, &files)?, files)));
+        let mut asides: Vec<_> = asides.collect();
+        asides.sort_by_key(|(saved, _)| saved.set_aside_at);
         asides
-            .filter_map(|files| {
-                let saved = read_saved(disk, &files)?;
+            .into_iter()
+            .filter_map(|(saved, files)| {
                 if saved.queue_taken == Some(true) {
                     return None;
                 }
@@ -1412,15 +1441,21 @@ async fn open_queue_with<K: KeyringBackend>(
 /// Whether it was written.
 pub(super) async fn mark_queue_taken(left: &LeftQueue) -> bool {
     let file = left.files.session_file();
-    on_disk(move |disk| write_queue_mark(disk, &file, Some(true)).is_ok()).await
+    on_disk(move |disk| write_field(disk, &file, "queue_taken", Some(true.into())).is_ok()).await
 }
 
-fn write_queue_mark(disk: &OnDisk, file: &Path, taken: Option<bool>) -> Result<()> {
+/// Writes one field of a session file, or takes it out.
+fn write_field(
+    disk: &OnDisk,
+    file: &Path,
+    field: &str,
+    to: Option<serde_json::Value>,
+) -> Result<()> {
     let mut fields: serde_json::Map<String, serde_json::Value> =
         serde_json::from_slice(&std::fs::read(file)?)?;
-    match taken {
-        Some(taken) => fields.insert("queue_taken".to_owned(), taken.into()),
-        None => fields.remove("queue_taken"),
+    match to {
+        Some(to) => fields.insert(field.to_owned(), to),
+        None => fields.remove(field),
     };
     write_private(disk, file, &serde_json::to_vec_pretty(&fields)?)
 }
@@ -1463,6 +1498,7 @@ fn mark_ended(disk: &OnDisk, paths: &Paths, target: Option<ReauthTarget>) {
         auth: SavedAuth::Ended { target },
         keyring_profile: saved.keyring_profile,
         queue_taken: Some(false),
+        set_aside_at: None,
     };
     if write_saved(disk, &path, &ended).is_err() {
         tracing::warn!("could not mark the session ended");
@@ -1652,6 +1688,7 @@ pub async fn save_tokens(
         auth,
         keyring_profile: keyring_profile.filter(|_| in_keyring).map(str::to_owned),
         queue_taken: None,
+        set_aside_at: None,
     };
     let path = paths.session_file();
     on_disk(move |disk| {
@@ -1731,6 +1768,7 @@ pub async fn mark_soft_logout(paths: &Paths, active: &ActiveSession) -> Result<(
         },
         keyring_profile: active.keyring_profile.clone().filter(|_| active.in_keyring),
         queue_taken: None,
+        set_aside_at: None,
     };
     let path = paths.session_file();
     on_disk(move |disk| write_saved(disk, &path, &saved)).await
@@ -1845,7 +1883,7 @@ async fn restore_with_slot<K: KeyringBackend>(
     // taken by nobody.
     if saved.queue_taken == Some(true) {
         let file = path.clone();
-        if on_disk(move |disk| write_queue_mark(disk, &file, None).is_err()).await {
+        if on_disk(move |disk| write_field(disk, &file, "queue_taken", None).is_err()).await {
             tracing::warn!("could not take the mark of a store set aside off a session");
         }
     }
@@ -2328,6 +2366,7 @@ impl<'a, K: KeyringBackend> Place<'a, K> {
                 auth: login.auth,
                 keyring_profile: None,
                 queue_taken: None,
+                set_aside_at: None,
             };
             let files = self.paths.clone();
             on_disk(move |disk| -> Result<()> {
@@ -2426,6 +2465,7 @@ async fn commit_preserved_reauth<K: KeyringBackend>(
             auth,
             keyring_profile: kept_profile.clone().filter(|_| in_keyring),
             queue_taken: None,
+            set_aside_at: None,
         };
         let files = paths.clone();
         on_disk(move |disk| -> Result<()> {
@@ -3198,6 +3238,7 @@ mod tests {
             auth: legacy_auth,
             keyring_profile: None,
             queue_taken: None,
+            set_aside_at: None,
         };
         // Legacy files on disk had no `soft_logout` key at all: verify deserialization without it.
         let mut legacy_val = serde_json::to_value(&legacy_full).unwrap();
@@ -3221,6 +3262,7 @@ mod tests {
             auth: SavedAuth::Reauth { target },
             keyring_profile: None,
             queue_taken: None,
+            set_aside_at: None,
         };
         let encoded = serde_json::to_string(&soft).unwrap();
         assert!(!encoded.contains("passphrase"));
@@ -3256,6 +3298,7 @@ mod tests {
             },
             keyring_profile: None,
             queue_taken: None,
+            set_aside_at: None,
         };
         write_saved(&DISK, &paths.session_file(), &saved).unwrap();
 
@@ -3481,6 +3524,54 @@ mod tests {
             None,
         )
         .unwrap()
+    }
+
+    /// The stores set aside stand in the order in which that was done, whatever numbers they
+    /// have: a number that is free again is given to the next one. Those an older build left
+    /// have no date, and stand first, by their numbers.
+    #[tokio::test]
+    async fn old_queues_stand_in_the_order_they_were_set_aside_in() {
+        let paths = temp_paths("aside-order");
+        let begin = |device: &str| {
+            std::fs::create_dir_all(paths.store_dir()).unwrap();
+            let session = serde_json::json!({
+                "homeserver": OFFLINE,
+                "auth": { "kind": "ended", "target": {
+                    "homeserver": OFFLINE, "user_id": "@alice:localhost",
+                    "device_id": device, "kind": "password",
+                }},
+            });
+            std::fs::write(paths.session_file(), session.to_string()).unwrap();
+        };
+        let order = async || {
+            let left = left_queues(&paths, "@alice:localhost").await;
+            let devices = left.iter().map(|one| one.name.split('/').next().unwrap());
+            devices.map(str::to_owned).collect::<Vec<_>>()
+        };
+        for device in ["A", "B", "C"] {
+            begin(device);
+            assert!(set_aside_now(&paths));
+        }
+        assert_eq!(order().await, ["A", "B", "C"]);
+        std::fs::remove_dir_all(aside_dir(&paths, 1)).unwrap();
+        begin("D");
+        assert!(set_aside_now(&paths));
+        assert!(aside_dir(&paths, 1).is_dir(), "the number is given again");
+        assert_eq!(order().await, ["B", "C", "D"]);
+
+        // As an older build wrote it.
+        let file = aside_dir(&paths, 3).join("session.json");
+        write_field(&DISK, &file, "set_aside_at", None).unwrap();
+        assert_eq!(order().await, ["C", "B", "D"]);
+
+        // The clock was set back since: the next one is the last all the same.
+        let file = aside_dir(&paths, 1).join("session.json");
+        let later = Some(9_000_000_000_000_u64.into());
+        write_field(&DISK, &file, "set_aside_at", later).unwrap();
+        begin("E");
+        assert!(set_aside_now(&paths));
+        assert_eq!(order().await, ["C", "B", "D", "E"]);
+        let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
     }
 
     /// The identity key of the device whose store is in `paths`, opened with what its
@@ -3915,6 +4006,7 @@ mod tests {
             auth: SavedAuth::Reauth { target: old_target },
             keyring_profile: None,
             queue_taken: None,
+            set_aside_at: None,
         };
         write_saved(&DISK, &paths.session_file(), &old).unwrap();
         assert!(!paths.store_dir().exists());
