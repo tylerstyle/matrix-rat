@@ -710,9 +710,12 @@ async fn what_is_written_right_after_we_joined_is_told_and_counted_once_on_a_ser
 #[ignore = "needs a local homeserver"]
 async fn what_was_written_before_we_joined_is_not_told_on_a_server() {
     use matrix_sdk::ruma::api::client::room::create_room::v3::{Request as CreateRoom, RoomPreset};
+    use matrix_sdk::ruma::api::client::state::get_state_event_for_key::v3::Request as StateOf;
+    use matrix_sdk::ruma::events::StateEventType;
     use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
 
     const AFTER: [&str; 3] = ["after 0", "after 1", "after 2"];
+    const AT_MOST: Duration = Duration::from_secs(40);
     let (ann, password) = new_account("livelyann").await;
     let (bob, bobs) = new_account("livelybob").await;
     let bob = another_login(&bob, &bobs).await;
@@ -730,7 +733,9 @@ async fn what_was_written_before_we_joined_is_not_told_on_a_server() {
         password: password.into(),
     });
     let said = |event: Option<MatrixEvent>| event.expect("the worker stopped");
-    while !matches!(said(events.recv().await), MatrixEvent::CaughtUp) {}
+    let caught_up = async { while !matches!(said(events.recv().await), MatrixEvent::CaughtUp) {} };
+    let ended = tokio::time::timeout(AT_MOST, caught_up).await;
+    ended.expect("the app has caught up");
     for round in 0..4 {
         let mut create = CreateRoom::new();
         create.name = Some(format!("Lively {round}"));
@@ -748,18 +753,27 @@ async fn what_was_written_before_we_joined_is_not_told_on_a_server() {
             _ => None,
         };
         let invited = |room: crate::matrix::RoomSummary| room.category == RoomCategory::Invite;
-        while !summary(said(events.recv().await)).is_some_and(invited) {}
+        let listed = async { while !summary(said(events.recv().await)).is_some_and(invited) {} };
+        let ended = tokio::time::timeout(AT_MOST, listed).await;
+        ended.expect("the invitation is there");
         worker.send(MatrixCmd::Join {
             room_id: id.clone(),
         });
-        // Bob goes on as soon as she is in.
+        // Bob goes on as soon as she is in, as the server has it. (His client would ask it once
+        // only.)
         let is_in = async || {
-            let members = room.members(matrix_sdk::RoomMemberships::JOIN).await;
-            members.is_ok_and(|members| members.iter().any(|member| *member.user_id() == *me))
+            let member = StateEventType::RoomMember;
+            let her = StateOf::new(room.room_id().to_owned(), member, me.to_string());
+            let answer = bob.send(her).await;
+            answer.is_ok_and(|her| her.event_or_content.get().contains(r#""join""#))
         };
-        while !is_in().await {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        let joined = async {
+            while !is_in().await {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let ended = tokio::time::timeout(AT_MOST, joined).await;
+        ended.expect("ann is in");
         for body in AFTER {
             let content = RoomMessageEventContent::text_plain(body);
             room.send(content).await.expect("bob writes");
