@@ -199,7 +199,7 @@ fn unreadable(name: &str, err: &std::io::Error) -> String {
 }
 
 /// Why the browser does not take a file of `size` bytes under `limit` (100 MB for
-/// archives and phone downloads; 250 MB for desktop downloads, docs/WEB-PHASE-2.md §4).
+/// archives and phone downloads; 250 MB for desktop downloads, docs/developers/WEB-PHASE-2.md §4).
 /// What it sends has its own: [`too_large_to_send`]. In these refusals the size is
 /// rounded up and the limit down, so that the one never reads as the other.
 pub fn too_large_for_limit(name: &str, size: u64, limit: u64) -> Option<String> {
@@ -2700,8 +2700,9 @@ pub(crate) mod tests {
     }
 
     /// What a camera wrote into a photo goes out with it, from the app and from an
-    /// agent; the small version made here has none of it. (Said in the README and in
-    /// docs/AUTOMATION.md: to be changed there too, should this change.)
+    /// agent; the small version made here has none of it. (Said in docs/SETTINGS.md,
+    /// "Picture metadata", and in docs/AUTOMATION.md: to be changed there too, should this
+    /// change.)
     #[test]
     fn a_photo_is_sent_with_what_its_camera_wrote_into_it() {
         let photo = turned(&jpeg_of(1200, 700));

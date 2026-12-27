@@ -8043,7 +8043,7 @@ if (part("desktop-typing")) {
   }
 }
 
-// --- 2f. The doctor's caches (docs/WEB-PHASE-3.md, B4) ---------------------------------
+// --- 2f. The doctor's caches (docs/developers/WEB-PHASE-3.md, B4) ----------------------
 
 if (part("doctor")) {
   // In ?demo: the doctor opens, the site's storage estimate resolves, nothing is missing.

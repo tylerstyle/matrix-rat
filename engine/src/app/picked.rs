@@ -1,4 +1,4 @@
-//! Files a shell hands over (docs/WEB-PHASE-2.md §4): what the browser's file picker
+//! Files a shell hands over (docs/developers/WEB-PHASE-2.md §4): what the browser's file picker
 //! gives ([`OsRequest::PickFiles`] asks for it), and files pasted or dropped on the page.
 //! They become chips in the composer, as files dropped on a terminal do, or the picture
 //! an avatar field waits with. The terminal takes paths, and never comes here.

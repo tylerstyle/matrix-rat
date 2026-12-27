@@ -68,7 +68,8 @@ html {
    focused text cells and the key bar draws inside the grid). Fixed to the visual viewport
    (--vv-width, --vv-height, --vv-top, --vv-left) at normal scale so opening a phone's soft
    keyboard shrinks the grid and keeps the composer and key bar in sight; while pinch-zoomed
-   the properties are dropped and body keeps its full layout size (docs/WEB-PHASE-2.md §3). */
+   the properties are dropped and body keeps its full layout size
+   (docs/developers/WEB-PHASE-2.md §3). */
 body {
   position: fixed;
   left: var(--vv-left, 0px);

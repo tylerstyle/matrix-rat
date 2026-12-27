@@ -2,7 +2,7 @@
 //! of the terminal and the machine and hands it what happens there, and entering and
 //! leaving the terminal's TUI state, in one place.
 //!
-//! Startup order matters (see docs/PLAN.md §4): terminal queries that read replies from
+//! Startup order matters: terminal queries that read replies from
 //! stdin (image protocol, background colour) must run after raw mode is on, before mouse
 //! and focus reports are switched on (they would arrive among the replies) and before
 //! the crossterm event stream exists. `TerminalGuard::enter` turns on raw mode;

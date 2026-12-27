@@ -83,7 +83,7 @@ use crate::images::BlurHash;
 use crate::text::sanitize_line;
 
 /// Asked about once before a download this large starts natively. Also the most the
-/// browser takes for archives and phone downloads (docs/WEB-PHASE-2.md §4).
+/// browser takes for archives and phone downloads (docs/developers/WEB-PHASE-2.md §4).
 pub const LARGE_FILE: u64 = 100 * 1000 * 1000;
 
 /// The most a file saved into a folder may have: it goes to the disk piece by piece, so
@@ -128,10 +128,10 @@ pub const BROWSER_SEND_LIMIT: u64 = 100 * 1024 * 1024;
 
 /// Files larger than this (and any additional files in a browser batch that would push
 /// cumulative in-memory attachments past this 20 MB threshold) go the browser's own way
-/// (PLAN §6.1 item 10): read slice by slice, encrypted as they come, gathered outside the
-/// app's memory and uploaded around the SDK's send queue one at a time in pick order
-/// ([`PickedFile`], `matrix::big_upload`). Smaller in-memory files that fit within the
-/// 20 MB cumulative batch budget go through the send queue, which takes some five times
+/// (`docs/developers/WEB-PHASE-2.md` §4): read slice by slice, encrypted as they come,
+/// gathered outside the app's memory and uploaded around the SDK's send queue one at a
+/// time in pick order ([`PickedFile`], `matrix::big_upload`). Smaller in-memory files that
+/// fit within the 20 MB cumulative batch budget go through the send queue, which takes some five times
 /// a file's size at once (1.4.3 lost a 50 MB video's send on an iPhone; in the browser
 /// check a 50 MB file took the app's memory to 273 MB). 20 MB since 1.6.1, once a 79 MB
 /// file had gone out this way from an iPhone: it costs some 2 MB of memory, whatever the
@@ -189,7 +189,7 @@ impl std::fmt::Debug for VideoMeta {
 
 /// Where a file to send comes from: a path on this machine's disk (the terminal: typed,
 /// dropped, pasted, recorded), or its bytes in memory (the browser: its file picker, a
-/// paste or a drop, docs/WEB-PHASE-2.md §4), or a big file the browser holds for us
+/// paste or a drop, docs/developers/WEB-PHASE-2.md §4), or a big file the browser holds for us
 /// ([`PickedFile`]). Each goes wherever a file is sent: the composer's chips,
 /// [`crate::matrix::OutgoingFile`] and the two avatar commands (which refuse a big one).
 #[derive(Clone, PartialEq, Eq)]
@@ -520,7 +520,7 @@ impl std::fmt::Debug for Picked {
 }
 
 /// Where a saved attachment or archive goes: into a folder on this machine's disk (the
-/// terminal), or back to the app for a browser download (docs/WEB-PHASE-2.md §4).
+/// terminal), or back to the app for a browser download (docs/developers/WEB-PHASE-2.md §4).
 #[derive(Clone, PartialEq, Eq)]
 pub enum SaveTo {
     /// A new file in this folder on disk.
@@ -540,7 +540,7 @@ impl std::fmt::Debug for SaveTo {
 }
 
 /// What a save or archive produced: a file written on disk, or one for the browser to
-/// download (docs/WEB-PHASE-2.md §4).
+/// download (docs/developers/WEB-PHASE-2.md §4).
 #[derive(Clone, PartialEq, Eq)]
 pub enum Saved {
     /// Written to this path on disk.

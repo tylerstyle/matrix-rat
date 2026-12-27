@@ -1,4 +1,4 @@
-//! Browser notifications while the app is open (docs/WEB-PHASE-2.md §2), apart from
+//! Browser notifications while the app is open (docs/developers/WEB-PHASE-2.md §2), apart from
 //! the DOM so the formatting, opaque tags, click-message parsing and fallback once-guard
 //! are tested natively.
 //!
