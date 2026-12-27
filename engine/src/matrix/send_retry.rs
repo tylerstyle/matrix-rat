@@ -28,7 +28,9 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 
+use super::late_devices::LateDevices;
 use super::late_members::{self, LateMembers};
+use crate::crash::catch_unwind_future;
 use crate::rt;
 use crate::time::Instant;
 
@@ -270,7 +272,8 @@ fn hand_over(client: &Client, due: &Asks, mut rooms: Vec<OwnedRoomId>) -> bool {
 
 /// Starts send queues, once the room list is up to date and the members of the rooms are
 /// looked at: who came while there was no connection is told in the list's answers, and is to
-/// read what waited for it too.
+/// read what waited for it too. So is a device that is new since then (`late_devices`). Those
+/// are asked for first, which takes a while at times: what is written meanwhile is looked at.
 ///
 /// Its work runs beside the session loop, one piece after the other, and the loop ends it at a
 /// pause or a fence. Each piece waits until a moment set when it was made: with one before it
@@ -280,6 +283,7 @@ pub(super) struct Starter {
     client: Client,
     list: Arc<RoomListService>,
     late_members: LateMembers,
+    late_devices: LateDevices,
     /// How long the list is waited for.
     patience: Duration,
 }
@@ -289,12 +293,14 @@ impl Starter {
         client: Client,
         list: Arc<RoomListService>,
         late_members: LateMembers,
+        late_devices: LateDevices,
         patience: Duration,
     ) -> Self {
         Self {
             client,
             list,
             late_members,
+            late_devices,
             patience,
         }
     }
@@ -323,9 +329,15 @@ impl Starter {
 
     async fn every_queue_by(self, until: Instant) {
         late_members::list_is_up_to_date(&self.list, left(until)).await;
-        self.late_members
-            .look_where_something_waits(&self.client)
-            .await;
+        let waiting = self.client.state_store().load_rooms_with_unsent_requests();
+        let waiting = waiting.await.unwrap_or_default();
+        self.late_devices.ask(&self.client, &waiting).await;
+        // (The queues start as well if that panics: whatever waits would wait for good.)
+        let looks = self.late_members.look_where_something_waits(&self.client);
+        let _panicked = catch_unwind_future(looks).await;
+        if self.is_fenced() {
+            return;
+        }
         let queues = self.client.send_queue();
         let _ = rt::timeout(super::SYNC_START_TIMEOUT, queues.set_enabled(true)).await;
     }
@@ -338,13 +350,26 @@ impl Starter {
         let until = Instant::now() + self.patience;
         async move {
             late_members::list_is_up_to_date(&self.list, left(until)).await;
-            for room_id in &rooms {
-                if let Some(room) = self.client.get_room(room_id) {
-                    self.late_members.look(&room).await;
+            self.late_devices.ask(&self.client, &rooms).await;
+            let looks = async {
+                for room_id in &rooms {
+                    if let Some(room) = self.client.get_room(room_id) {
+                        self.late_members.look(&room).await;
+                    }
                 }
+            };
+            let _panicked = catch_unwind_future(Box::pin(looks)).await;
+            if !self.is_fenced() {
+                restart(&self.client, rooms);
             }
-            restart(&self.client, rooms);
         }
+    }
+
+    /// Nothing starts behind the fence, also if the session loop has not seen it yet. Whoever
+    /// lifts it and goes on sends `ResumeSync` next, and that starts every queue, whether the
+    /// loop had paused or not.
+    fn is_fenced(&self) -> bool {
+        self.late_devices.is_fenced()
     }
 }
 
@@ -637,6 +662,7 @@ mod tests {
         let starter = super::Starter::new(
             client.clone(),
             Arc::new(list.await.unwrap()),
+            Default::default(),
             Default::default(),
             PATIENCE,
         );
