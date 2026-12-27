@@ -451,8 +451,10 @@ send queue from an earlier run go out once the app has caught up, without openin
 room. If the session ends for good while they wait (you signed it out from another device,
 say), they are not sent: after the next login of the same account each text is a draft in its
 room or thread again, the oldest on top and above a draft you have there. Send it, change it
-or delete it. You are told once how many there were and in which rooms, and how many files,
-changes, deletions, reactions and votes also waited, which cannot be drafts. Another account
+or delete it. You are told once how many there were and in which rooms, and what else waited,
+which cannot be a draft: how many files, changes, deletions, reactions, votes, polls, stickers
+and other things, and how many messages there was no room for in the drafts (64 KB from one
+session for a room or thread, 256 KB in one draft, 500 rooms and threads). Another account
 that logs in before learns nothing of it. After a login again of the same session (it had only
 expired; with a Tuwunel server also if you signed it out) they go out as usual. Others see
 that you are typing only while you type: not for text that comes back into the composer (a

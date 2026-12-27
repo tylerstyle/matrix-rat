@@ -126,9 +126,11 @@ const CSP = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-s
 // Everybody but the app asks the homeserver under this path, which is never cut.
 const ELSEWHERE = "/elsewhere";
 
-// What the app asked for and has no whole answer to, and whether its way is cut.
+// What the app asked for and has no whole answer to, and whether its way is cut. The scenario
+// that is played.
 const underway = new Set();
 let cut = false;
+let played = "";
 // What a scenario can ask for (`stage` in worker_scenarios.rs).
 const STAGE = {
   "/stage/cut": () => {
@@ -141,7 +143,19 @@ const STAGE = {
   "/stage/look": async () => looks.push(await look()),
 };
 
-function handOn(ask, answer) {
+// The refresh of a device that was signed out. Tuwunel says "forbidden", which does not tell
+// that the device is gone, and with which the app asks to log in on it again and keeps its
+// store. Told as the specification has it, the session has ended for good on every server: that
+// is what this one scenario is about, and nothing else is told so.
+const REFRESH = /^\/_matrix\/client\/[^/]+\/refresh$/;
+const isGone = (ask, said) =>
+  played === "waits-as-the-session-ends" &&
+  said.statusCode === 403 &&
+  ask.method === "POST" &&
+  REFRESH.test(ask.url.split("?")[0]);
+
+// `ofTheApp`: not what somebody else asks (`ELSEWHERE`).
+function handOn(ask, answer, ofTheApp) {
   const token = /^Bearer (.+)$/.exec(ask.headers.authorization ?? "")?.[1];
   if (token) secrets.add(token);
   noteIds(ask.url.replace(/%[0-9a-f]{2}/gi, (one) => String.fromCharCode(parseInt(one.slice(1), 16))));
@@ -154,10 +168,7 @@ function handOn(ask, answer) {
     said.on("data", (piece) => all.push(piece));
     said.on("end", () => noteIds(Buffer.concat(all).toString()));
     said.on("error", () => answer.destroy());
-    // The refresh of a device that was signed out. Tuwunel says "forbidden", which does not tell
-    // that the device is gone, and with which the app asks to log in on it again and keeps its
-    // store. Told as the specification has it, the session has ended for good on every server.
-    if (said.statusCode === 403 && ask.url.split("?")[0].endsWith("/refresh")) {
+    if (ofTheApp && isGone(ask, said)) {
       said.resume();
       answer.writeHead(401, { "Content-Type": "application/json" });
       return answer.end(JSON.stringify({ errcode: "M_UNKNOWN_TOKEN", error: "no such token" }));
@@ -172,14 +183,14 @@ function handOn(ask, answer) {
 const site = http.createServer((ask, answer) => {
   if (ask.url.startsWith(`${ELSEWHERE}/`)) {
     ask.url = ask.url.slice(ELSEWHERE.length);
-    return handOn(ask, answer);
+    return handOn(ask, answer, false);
   }
   const path = ask.url.split("?")[0];
   if (path.startsWith("/_matrix/") || path.startsWith("/.well-known/")) {
     if (cut) return answer.destroy();
     underway.add(answer);
     answer.on("close", () => underway.delete(answer));
-    return handOn(ask, answer);
+    return handOn(ask, answer, true);
   }
   if (Object.hasOwn(STAGE, path)) {
     const done = (status) => () => answer.writeHead(status).end();
@@ -243,7 +254,7 @@ function stillThere(first, later, who) {
 // What was seen in the end; it throws if that is not as it should be.
 async function play(name, cast) {
   const { parts, forgets } = SCENARIOS[name];
-  [cut, looks] = [false, []];
+  [cut, looks, played] = [false, [], name];
   let seen;
   for (const part of parts) {
     await browser.open(`${origin}/`);

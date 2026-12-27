@@ -427,8 +427,13 @@ async fn another_in_between(cast: &Cast, app: &mut App) -> Result<String, String
         return Err("bob was told what waits".to_owned());
     }
     app.worker.send(MatrixCmd::Logout);
-    let is_out = |event| matches!(event, MatrixEvent::LoggedOut).then_some(());
-    app.until("the logout", is_out).await?;
+    let is_out = |event| match event {
+        MatrixEvent::LoggedOut => Some(Ok(())),
+        // (It can come late: the server may have to be asked.)
+        MatrixEvent::Waited(_) => Some(Err("bob was told what waits".to_owned())),
+        _ => None,
+    };
+    app.until("the logout", is_out).await??;
     Ok("bob was here".to_owned())
 }
 
@@ -480,6 +485,12 @@ async fn starts_once_more(cast: &Cast, app: &mut App) -> Result<String, String> 
     });
     if went_out {
         return Err("a message went out by itself".to_owned());
+    }
+    // (It could have come late: the server was asked twice since.)
+    while let Ok(event) = app.events.try_recv() {
+        if matches!(event, MatrixEvent::Waited(_)) {
+            return Err("it was said again".to_owned());
+        }
     }
     Ok(format!("{WAITED:?} are one draft"))
 }
