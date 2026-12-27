@@ -260,17 +260,12 @@ impl App {
             return;
         };
         if !info.can_edit_children() {
-            info.confirm = None;
-            info.error = Some(NOT_ALLOWED.to_owned());
-            return;
+            return self.refuse(NOT_ALLOWED);
         }
-        let question = Confirm::RemoveChild(child.room_id.clone());
-        if info.confirm.as_ref() != Some(&question) {
-            info.ask(question);
-            return;
-        }
-        info.confirm = None;
         let space_id = info.room_id.clone();
+        if !self.row_pressed(Confirm::RemoveChild(child.room_id.clone())) {
+            return;
+        }
         self.edit_space(space_id, child.room_id, SpaceEdit::Remove);
     }
 
@@ -285,10 +280,9 @@ impl App {
         }
         info.error = None;
         info.notice = None;
-        info.confirm = None;
+        self.asking.withdraw();
         if !info.can_edit_children() {
-            info.error = Some(NOT_ALLOWED.to_owned());
-            return;
+            return self.refuse(NOT_ALLOWED);
         }
         let Some(InfoRow::Child(index)) = info.current() else {
             return;
@@ -1188,6 +1182,7 @@ mod tests {
         app.on_event(key(KeyCode::Esc));
         assert_eq!(app.window_asks(), None);
         app.on_event(key(KeyCode::Delete));
+        app.is_seen();
         app.on_event(key(KeyCode::Delete));
         let request = last_request(&app);
         assert_eq!(
@@ -1605,9 +1600,10 @@ mod tests {
         app.on_event(key(KeyCode::Enter));
         assert_eq!(
             app.window_asks(),
-            Some(About::Row(Confirm::RemoveFromSpace))
+            Some(About::Row(Confirm::RemoveFromSpace(SPACE.into())))
         );
         assert!(sent(&mut commands).is_empty());
+        app.is_seen();
         app.on_event(key(KeyCode::Enter));
         let request = last_request(&app);
         assert_eq!(
@@ -1845,6 +1841,7 @@ mod tests {
         // Taken out, on the second Del: the list narrowed to the space follows.
         select(&mut app, InfoRow::Child(2));
         app.on_event(key(KeyCode::Delete));
+        app.is_seen();
         app.on_event(key(KeyCode::Delete));
         assert_eq!(
             info(&app).notice.as_deref(),

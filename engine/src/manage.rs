@@ -1836,7 +1836,6 @@ pub enum SettingSubview {
         input: LineEdit,
         focus: usize,
         selected: usize,
-        confirm_delete: Option<String>,
         error: Option<String>,
         notice: Option<String>,
     },
@@ -1888,8 +1887,8 @@ pub enum Confirm {
     Unignore(String),
     /// There is no direct chat with this user yet: create one and invite them.
     NewChat(String),
-    /// Take this room out of the space the room list is narrowed to.
-    RemoveFromSpace,
+    /// Take this room out of the space with this id, the one the room list is narrowed to.
+    RemoveFromSpace(String),
     /// Take the room with this id out of this space.
     RemoveChild(String),
 }
@@ -1905,7 +1904,7 @@ impl std::fmt::Debug for Confirm {
             Self::Ignore(_) => "Confirm::Ignore",
             Self::Unignore(_) => "Confirm::Unignore",
             Self::NewChat(_) => "Confirm::NewChat",
-            Self::RemoveFromSpace => "Confirm::RemoveFromSpace",
+            Self::RemoveFromSpace(_) => "Confirm::RemoveFromSpace",
             Self::RemoveChild(_) => "Confirm::RemoveChild",
         })
     }
@@ -1956,15 +1955,14 @@ pub struct RoleChooser {
     pub selected: usize,
     /// First line of the options shown, where not all of them fit (as of the last draw).
     pub scroll: usize,
-    pub confirm_last_admin: bool,
 }
 
 impl std::fmt::Debug for RoleChooser {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "RoleChooser(current: {}, self: {}, admins: {}, confirm_last: {})",
-            self.current_level, self.is_self, self.admin_count, self.confirm_last_admin
+            "RoleChooser(current: {}, self: {}, admins: {})",
+            self.current_level, self.is_self, self.admin_count
         )
     }
 }
@@ -1993,7 +1991,6 @@ impl RoleChooser {
             options,
             selected,
             scroll: 0,
-            confirm_last_admin: false,
         }
     }
 
@@ -2003,20 +2000,14 @@ impl RoleChooser {
         }
         let max = (self.options.len() - 1) as isize;
         self.selected = (self.selected as isize + delta).clamp(0, max) as usize;
-        self.confirm_last_admin = false;
     }
 
     pub fn chosen(&self) -> Option<(i64, &'static str)> {
         self.options.get(self.selected).copied()
     }
 
-    /// Chooses an option. The one that asks to be chosen again still asks: this may be the
-    /// second time.
     pub fn select(&mut self, index: usize) -> bool {
         if index < self.options.len() {
-            if index != self.selected {
-                self.confirm_last_admin = false;
-            }
             self.selected = index;
             true
         } else {
@@ -2297,10 +2288,6 @@ pub struct InfoPopup {
     pub ban_prompt: Option<BanPrompt>,
     /// Inline role chooser on a member row.
     pub role_chooser: Option<RoleChooser>,
-    pub confirm: Option<Confirm>,
-    /// Since when it asks, where a button outside of the window asked (see
-    /// [`Self::just_asked`]).
-    asked_at: Option<Instant>,
     /// A change is on its way to the server.
     pub busy: Option<&'static str>,
     /// Which answer ends `busy`.
@@ -2352,8 +2339,6 @@ impl InfoPopup {
             editing: None,
             ban_prompt: None,
             role_chooser: None,
-            confirm: None,
-            asked_at: None,
             busy: None,
             pending: None,
             wanted: None,
@@ -2370,21 +2355,13 @@ impl InfoPopup {
         }
     }
 
-    /// What the room list says about this room and the spaces. A question about a
-    /// space the room is no longer in, or that we may no longer change, is withdrawn;
-    /// the selection stays on its row, and nothing is selected where the row is gone.
+    /// What the room list says about this room and the spaces. The selection stays on its
+    /// row, and nothing is selected where the row is gone.
     pub fn set_space_context(&mut self, in_space: Option<SpaceRef>, can_add: bool) {
         if self.in_space == in_space && self.can_add_to_space == can_add {
             return;
         }
         let before = self.rows();
-        let still_asked = matches!(
-            (&in_space, &self.in_space),
-            (Some(new), Some(old)) if new.id == old.id && new.can_edit
-        );
-        if !still_asked && self.confirm == Some(Confirm::RemoveFromSpace) {
-            self.confirm = None;
-        }
         self.in_space = in_space;
         self.can_add_to_space = can_add;
         self.rows_changed(&before);
@@ -2405,30 +2382,68 @@ impl InfoPopup {
         self.pending = Some(pending);
     }
 
-    /// Asks `question` about the selected row. It stands alone: what was open to be chosen
-    /// or typed there closes.
-    pub fn ask(&mut self, question: Confirm) {
-        self.ban_prompt = None;
-        self.role_chooser = None;
-        self.confirm = Some(question);
-        self.asked_at = None;
+    /// Whether `question` is about the row that is highlighted, and what it asks can be done
+    /// there: a yes would be meant for it.
+    pub fn question_stands(&self, question: &Confirm) -> bool {
+        let Some(row) = self.current().filter(|_| self.busy.is_none()) else {
+            return false;
+        };
+        let member = |user_id: &String| self.member(row).filter(|it| it.user_id == *user_id);
+        match question {
+            Confirm::Leave => row == InfoRow::Leave,
+            Confirm::Remove(user_id) => member(user_id).is_some_and(|it| it.removable),
+            Confirm::Unban(user_id) => member(user_id).is_some_and(|it| it.unbannable),
+            Confirm::Ignore(user_id) | Confirm::Unignore(user_id) | Confirm::NewChat(user_id) => {
+                member(user_id).is_some()
+            }
+            Confirm::DeclineKnock(user_id) => self
+                .knock_request(row)
+                .is_some_and(|it| it.user_id == *user_id && it.declinable),
+            Confirm::RemoveFromSpace(space_id) => {
+                let this = |space: &SpaceRef| space.id == *space_id && space.can_edit;
+                row == InfoRow::RemoveFromSpace && self.in_space.as_ref().is_some_and(this)
+            }
+            Confirm::RemoveChild(room_id) => {
+                self.can_edit_children() && self.child(row).is_some_and(|it| it.room_id == *room_id)
+            }
+        }
+    }
+
+    /// Whether `address` is the one that is highlighted among the room's, and can be deleted.
+    pub fn may_delete(&self, address: &str) -> bool {
+        let Some(SettingSubview::Addresses { selected, .. }) = &self.setting_view else {
+            return false;
+        };
+        let entries = self.details.as_ref().map(address_entries);
+        let entry = self
+            .address_guard
+            .highlighted(*selected)
+            .and_then(|at| entries?.into_iter().nth(at));
+        self.busy.is_none()
+            && self.setting_editable(RoomSetting::Addresses)
+            && entry.is_some_and(|entry| entry.is_local && entry.alias == address)
+    }
+
+    /// The highlighted row asks something now: it comes into view, with room for the words.
+    pub fn show_question(&mut self) {
         self.reveal = true;
         if let Some(drawn) = &mut self.drawn {
             drawn.asked = None;
         }
     }
 
-    /// The same for a button outside of the window, which opens with its question.
-    pub fn ask_from_outside(&mut self, question: Confirm) {
-        self.ask(question);
-        self.asked_at = Some(Instant::now());
+    /// What is chosen or typed at the highlighted row closes.
+    pub fn clear_subprompts(&mut self) {
+        self.ban_prompt = None;
+        self.role_chooser = None;
     }
 
-    /// Such a question has not been on the screen for a moment yet ([`GUARD`]): the second
-    /// press of a double click, or a key held down, was meant for the button that asked. It
-    /// neither answers nor closes the window.
-    pub fn just_asked(&self) -> bool {
-        self.confirm.is_some() && self.asked_at.is_some_and(|at| at.elapsed() < GUARD)
+    /// What is typed where typing goes while a row or an address may ask something.
+    pub fn typed(&self) -> &str {
+        match &self.setting_view {
+            Some(SettingSubview::Addresses { input, .. }) => input.as_str(),
+            _ => self.filter.as_str(),
+        }
     }
 
     /// Ends the wait if `answer` is the one waited for.
@@ -2782,9 +2797,7 @@ impl InfoPopup {
     pub fn select(&mut self, row: InfoRow) {
         if let Some(at) = self.rows().iter().position(|r| *r == row) {
             if at != self.selected {
-                self.confirm = None;
-                self.ban_prompt = None;
-                self.role_chooser = None;
+                self.clear_subprompts();
             }
             self.point_at(at);
             self.reveal = true;
@@ -2801,10 +2814,8 @@ impl InfoPopup {
     }
 
     pub fn step(&mut self, delta: isize) {
-        self.confirm = None;
         self.notice = None;
-        self.ban_prompt = None;
-        self.role_chooser = None;
+        self.clear_subprompts();
         // The user has chosen for themselves.
         self.wanted = None;
         let was_blind = std::mem::take(&mut self.blind);
@@ -2846,9 +2857,7 @@ impl InfoPopup {
     }
 
     fn after_filter_change(&mut self, before: Option<InfoRow>) {
-        self.confirm = None;
-        self.ban_prompt = None;
-        self.role_chooser = None;
+        self.clear_subprompts();
         let rows = self.rows();
         let wanted = if self.filter.is_empty() {
             // Emptied: the selection stays where it was.
@@ -2889,39 +2898,11 @@ impl InfoPopup {
         self.name.clone_from(&details.name);
         let details_before = self.details.replace(details);
         self.details_rev = self.details_rev.wrapping_add(1);
-        // A question about someone who is gone, or whom we may no longer remove, is
-        // withdrawn; so is an edit we no longer have the right to make.
+        // What we no longer have the right to do is withdrawn. (A question has a rule of its
+        // own: [`Self::question_stands`].)
         let Some(details) = self.details.as_ref() else {
             return;
         };
-        let still = |user_id: &String, removable: bool| {
-            details
-                .members
-                .iter()
-                .any(|m| m.user_id == *user_id && (m.removable || !removable))
-        };
-        let keep = match &self.confirm {
-            Some(Confirm::Remove(user_id)) => still(user_id, true),
-            Some(Confirm::DeclineKnock(user_id)) => details
-                .knock_requests
-                .iter()
-                .any(|k| k.user_id == *user_id && k.declinable),
-            Some(Confirm::Unban(user_id)) => details
-                .members
-                .iter()
-                .any(|m| m.user_id == *user_id && m.unbannable),
-            Some(
-                Confirm::Ignore(user_id) | Confirm::Unignore(user_id) | Confirm::NewChat(user_id),
-            ) => still(user_id, false),
-            // Only while it is in the space and we may still take it out.
-            Some(Confirm::RemoveChild(room_id)) => details.space.as_ref().is_some_and(|space| {
-                space.can_edit && space.children.iter().any(|c| c.room_id == *room_id)
-            }),
-            Some(Confirm::Leave | Confirm::RemoveFromSpace) | None => true,
-        };
-        if !keep {
-            self.confirm = None;
-        }
         if let Some(prompt) = &self.ban_prompt {
             let is_knock = prompt.knock;
             let valid = if is_knock {
@@ -3018,11 +2999,7 @@ impl InfoPopup {
                 self.error =
                     Some("You are no longer allowed to change the room picture.".to_owned());
             }
-            Some(SettingSubview::Addresses {
-                selected,
-                confirm_delete,
-                ..
-            }) => {
+            Some(SettingSubview::Addresses { selected, .. }) => {
                 let entries = address_entries(details);
                 let before = details_before.as_ref().map(address_entries);
                 let names = |entries: &[AddressEntry]| -> Vec<String> {
@@ -3031,11 +3008,6 @@ impl InfoPopup {
                 let before = names(&before.unwrap_or_default());
                 let now = names(&entries);
                 *selected = self.address_guard.changed(&before, &now, *selected);
-                if let Some(target) = confirm_delete.as_ref()
-                    && !entries.iter().any(|e| e.alias == *target && e.is_local)
-                {
-                    *confirm_delete = None;
-                }
             }
             Some(SettingSubview::Permissions { draft, .. })
                 if !details.settings_power.can_permissions =>
@@ -3126,10 +3098,8 @@ impl InfoPopup {
         let before = self.rows();
         self.kind = kind;
         if was_pending != self.pending() {
-            self.confirm = None;
             self.editing = None;
-            self.ban_prompt = None;
-            self.role_chooser = None;
+            self.clear_subprompts();
             self.setting_view = None;
             self.settings_open = false;
             self.listed = Asked::default();
@@ -3792,17 +3762,19 @@ mod tests {
         assert_eq!(popup.leave_label(), "Leave space");
         popup.set_details(space_details(&["!a", "!b"], true));
         popup.select(InfoRow::Child(1));
-        popup.confirm = Some(Confirm::RemoveChild("!b".into()));
+        let question = Confirm::RemoveChild("!b".into());
+        assert!(popup.question_stands(&question));
         // A room added in front: the selection and the question stay with "!b".
         popup.set_details(space_details(&["!new", "!a", "!b"], true));
         assert_eq!(popup.selected_child().unwrap().room_id, "!b");
-        assert_eq!(popup.confirm, Some(Confirm::RemoveChild("!b".into())));
+        assert!(popup.question_stands(&question));
         // The right is gone: so is the question.
         popup.set_details(space_details(&["!new", "!a", "!b"], false));
-        assert!(popup.confirm.is_none());
-        popup.confirm = Some(Confirm::RemoveChild("!b".into()));
+        assert!(!popup.question_stands(&question));
+        popup.set_details(space_details(&["!new", "!a", "!b"], true));
+        assert!(popup.question_stands(&question));
         popup.set_details(space_details(&["!new", "!a"], true));
-        assert!(popup.confirm.is_none());
+        assert!(!popup.question_stands(&question));
 
         // A room's info: the question about its space goes when the space does.
         let mut room = InfoPopup::new("!r:example.org", "Rats", RoomKind::Room);
@@ -3813,9 +3785,17 @@ mod tests {
         };
         room.set_space_context(Some(work.clone()), true);
         room.select(InfoRow::RemoveFromSpace);
-        room.confirm = Some(Confirm::RemoveFromSpace);
+        let question = Confirm::RemoveFromSpace(work.id.clone());
         room.set_space_context(Some(work.clone()), false);
-        assert_eq!(room.confirm, Some(Confirm::RemoveFromSpace));
+        assert!(room.question_stands(&question));
+        assert_eq!(room.current(), Some(InfoRow::RemoveFromSpace));
+        // Another space is not the one it was asked about.
+        let other = SpaceRef {
+            id: "!other:example.org".into(),
+            ..work.clone()
+        };
+        room.set_space_context(Some(other), false);
+        assert!(!room.question_stands(&question));
         assert_eq!(room.current(), Some(InfoRow::RemoveFromSpace));
         // Nor while we may no longer change the space.
         let read_only = SpaceRef {
@@ -3823,11 +3803,10 @@ mod tests {
             ..work
         };
         room.set_space_context(Some(read_only), false);
-        assert!(room.confirm.is_none());
+        assert!(!room.question_stands(&question));
         assert_eq!(room.current(), Some(InfoRow::RemoveFromSpace));
-        room.confirm = Some(Confirm::RemoveFromSpace);
         room.set_space_context(None, false);
-        assert!(room.confirm.is_none());
+        assert!(!room.question_stands(&question));
         // Its row is gone, and none is highlighted: not Leave, which has come to its place.
         assert_eq!(room.current(), None);
         assert!(
@@ -3898,25 +3877,28 @@ mod tests {
         list.members[1].removable = true;
         let mut popup = InfoPopup::new("!r:example.org", "Rats", RoomKind::Room);
         popup.set_details(list.clone());
+        popup.select(InfoRow::Member(1));
         // The member is still there and still removable: the question stands.
-        popup.confirm = Some(Confirm::Remove("@bob:example.org".into()));
+        let remove = Confirm::Remove("@bob:example.org".into());
         popup.set_details(list.clone());
-        assert!(popup.confirm.is_some());
+        assert!(popup.question_stands(&remove));
         // No longer removable, or gone.
         let mut demoted = list.clone();
         demoted.members[1].removable = false;
         popup.set_details(demoted);
-        assert_eq!(popup.confirm, None);
-        popup.confirm = Some(Confirm::NewChat("@bob:example.org".into()));
+        assert!(!popup.question_stands(&remove));
+        let chat = Confirm::NewChat("@bob:example.org".into());
+        assert!(popup.question_stands(&chat));
         popup.set_details(details(&[("alice", false)]));
-        assert_eq!(popup.confirm, None);
-        // Selecting something else withdraws a question; selecting the same does not.
-        popup.confirm = Some(Confirm::Leave);
-        popup.select(popup.current().unwrap());
-        assert!(popup.confirm.is_some());
+        assert!(!popup.question_stands(&chat));
+        // It is about the row that is selected, and only while nothing is under way.
         popup.select(InfoRow::Leave);
+        assert!(popup.question_stands(&Confirm::Leave));
+        popup.wait_for(Pending::Leave, "Leaving…");
+        assert!(!popup.question_stands(&Confirm::Leave));
+        assert!(popup.answered(Pending::Leave));
         popup.select(InfoRow::Favourite);
-        assert_eq!(popup.confirm, None);
+        assert!(!popup.question_stands(&Confirm::Leave));
         // An edit we lost the right to make is over, and says why.
         popup.editing = Some((InfoRow::Topic, "new".into()));
         let mut plain = details(&[("alice", false)]);
@@ -3928,11 +3910,8 @@ mod tests {
     #[test]
     fn an_accepted_invitation_becomes_a_room() {
         let mut popup = InfoPopup::new("!r:example.org", "Rats", RoomKind::Invite);
-        popup.confirm = Some(Confirm::Leave);
         assert!(!popup.set_kind(RoomKind::Invite));
-        assert!(popup.confirm.is_some());
         assert!(popup.set_kind(RoomKind::Room));
-        assert_eq!(popup.confirm, None);
         assert_eq!(
             popup.rows(),
             [
@@ -4097,16 +4076,13 @@ mod tests {
             popup.selected_knock_request().map(|k| k.user_id.as_str()),
             Some("@bob:example.org")
         );
-        popup.confirm = Some(Confirm::DeclineKnock("@bob:example.org".into()));
+        let question = Confirm::DeclineKnock("@bob:example.org".into());
+        assert!(popup.question_stands(&question));
         popup.ban_prompt = Some(BanPrompt::for_knock(
             "@bob:example.org".into(),
             "Bob".into(),
         ));
-        let dbg = format!(
-            "{:?} {:?}",
-            popup.confirm.as_ref().unwrap(),
-            popup.ban_prompt.as_ref().unwrap()
-        );
+        let dbg = format!("{:?} {:?}", question, popup.ban_prompt.as_ref().unwrap());
         assert!(!dbg.contains("bob") && !dbg.contains("Bob"), "{dbg}");
 
         let mut d2 = details(&[("mod", false)]);
@@ -4116,7 +4092,7 @@ mod tests {
         d2.knock_requests = vec![bob_no_ban];
         popup.set_details(d2);
         assert_eq!(popup.current(), Some(InfoRow::KnockRequest(0)));
-        assert_eq!(popup.confirm, None);
+        assert!(!popup.question_stands(&question));
         assert!(popup.ban_prompt.is_none());
         assert!(
             popup
@@ -4446,7 +4422,6 @@ mod tests {
                 input: LineEdit::with_text("#secret-typed:example.org"),
                 focus: 0,
                 selected: 0,
-                confirm_delete: Some("#secret-del:example.org".into()),
                 error: Some("SECRET_ERR".into()),
                 notice: Some("SECRET_NOTE".into()),
             },
@@ -4469,7 +4444,6 @@ mod tests {
             "secret-pic",
             "SECRET_BYTES",
             "secret-typed",
-            "secret-del",
             "secret-space",
             "SECRET_SPACE",
         ] {

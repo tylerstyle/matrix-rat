@@ -10,9 +10,11 @@
 //! What a notice asks ("Again removes it and its reminder", quitting, a large file) is none of
 //! these: it has no row or button, and may be asked where no window is open.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
+
 use super::App;
 use super::held::Window;
-use crate::manage::Confirm;
+use crate::manage::{Confirm, RoleChooser};
 use crate::menu::Run;
 use crate::modal::{Modal, Setting};
 use crate::time::Instant;
@@ -56,16 +58,42 @@ impl std::fmt::Debug for About {
 }
 
 impl About {
-    /// Whether that is what the window has highlighted: a question about anything else is not
-    /// one that the next press there would be meant for.
-    fn stands_in(&self, modal: &Modal) -> bool {
-        match (self, modal) {
-            (Self::Entry(run), Modal::Menu(menu)) => menu.run_at(menu.selected) == Some(*run),
-            (Self::Logout, Modal::Settings(menu)) => menu.current() == Setting::Logout,
+    /// Whether that is what the open window has highlighted: a question about anything else is
+    /// not one that the next press there would be meant for.
+    fn stands_in(&self, app: &App) -> bool {
+        let role = |chooser: &Option<RoleChooser>, user_id: &str, level: i64| {
+            let chosen = |it: &RoleChooser| it.chosen().is_some_and(|(it, _)| it == level);
+            chooser
+                .as_ref()
+                .is_some_and(|it| it.user_id == user_id && chosen(it))
+        };
+        match (self, app.modal.as_ref()) {
+            (Self::Entry(run), Some(Modal::Menu(menu))) => menu.run_at(menu.selected) == Some(*run),
+            (Self::Logout, Some(Modal::Settings(menu))) => menu.current() == Setting::Logout,
+            (Self::Row(question), Some(Modal::RoomInfo(info))) => info.question_stands(question),
+            (Self::Row(question), Some(Modal::UserInfo(popup))) => {
+                popup.question_stands(question, &app.user_info_ctx(&popup.user_id))
+            }
+            (Self::Address(address), Some(Modal::RoomInfo(info))) => info.may_delete(address),
+            (Self::LastAdmin { user_id, level }, Some(Modal::RoomInfo(info))) => {
+                role(&info.role_chooser, user_id, *level)
+            }
+            (Self::LastAdmin { user_id, level }, Some(Modal::UserInfo(popup))) => {
+                role(&popup.role_chooser, user_id, *level)
+            }
             // The other windows keep their questions themselves.
             _ => false,
         }
     }
+}
+
+/// Where something is asked: the window, and what is typed there. Whoever types on has turned
+/// to something else than the question, by a key, the clipboard or the field of the page.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Here {
+    window: Window,
+    /// A number for it, so that no text is kept.
+    typed: u64,
 }
 
 /// How a question came to be asked.
@@ -74,10 +102,6 @@ pub(super) enum By {
     /// By a press on what asks, in the window.
     Press,
     /// By a press elsewhere, which opened the window with its question.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "Room info keeps its own question yet")
-    )]
     Outside,
     /// By nobody's press: the server answered, or a yes has come to lose something else.
     Itself,
@@ -96,7 +120,7 @@ pub(super) enum Pressed {
 
 struct Question {
     about: About,
-    window: Window,
+    here: Here,
     by: By,
     /// Since when it is on the screen, in full. `None`: no frame was drawn since it was asked.
     shown: Option<Instant>,
@@ -104,7 +128,7 @@ struct Question {
     losses: Option<String>,
 }
 
-/// Hand-written, for the window and the texts: only what is asked, how it came and whether it
+/// Hand-written, for the place and the texts: only what is asked, how it came and whether it
 /// can be read.
 impl std::fmt::Debug for Question {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -140,16 +164,16 @@ impl Asking {
         self.open.as_ref().map(|question| &question.about)
     }
 
-    /// `about` was pressed in `window`. A key that is held down neither asks nor answers. A
+    /// `about` was pressed `here`. A key that is held down neither asks nor answers. A
     /// press that is no answer leaves the question as it is: it is asked no later than it was,
     /// and by nobody else.
     #[must_use]
-    pub(super) fn press(&mut self, about: About, window: Window) -> Pressed {
+    pub(super) fn press(&mut self, about: About, here: Here) -> Pressed {
         if self.by_held_key {
             return Pressed::Waits;
         }
         match &self.open {
-            Some(open) if open.about == about && open.window == window => {
+            Some(open) if open.about == about && open.here == here => {
                 if !open.has_rested() {
                     return Pressed::Waits;
                 }
@@ -157,7 +181,7 @@ impl Asking {
                 Pressed::Yes
             }
             _ => {
-                self.ask(about, window, By::Press);
+                self.ask(about, here, By::Press);
                 Pressed::Asks
             }
         }
@@ -165,12 +189,12 @@ impl Asking {
 
     /// Opens a question, in place of any other. One about the same that is open already stays
     /// as it is.
-    pub(super) fn ask(&mut self, about: About, window: Window, by: By) {
-        let same = |open: &Question| open.about == about && open.window == window;
+    pub(super) fn ask(&mut self, about: About, here: Here, by: By) {
+        let same = |open: &Question| open.about == about && open.here == here;
         if !self.open.as_ref().is_some_and(same) {
             self.open = Some(Question {
                 about,
-                window,
+                here,
                 by,
                 shown: None,
                 losses: None,
@@ -215,22 +239,16 @@ impl Asking {
 
     /// Whether the window that is open came with a question, just now: a press there was still
     /// meant for what opened it.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "Room info keeps its own question yet")
-    )]
     pub(super) fn opened_the_window(&self) -> bool {
         let just = |open: &Question| open.by == By::Outside && !open.has_rested();
         self.open.as_ref().is_some_and(just)
     }
 
-    /// The question is over where `window` is another one, or another page of it, than it was
-    /// asked in, or where what it is about does not `stand` there any more.
-    fn check(&mut self, window: Option<Window>, stands: impl FnOnce(&About) -> bool) {
-        self.open = self
-            .open
-            .take()
-            .filter(|open| Some(open.window) == window && stands(&open.about));
+    /// The question is over where another window is open than it was asked in, another page of
+    /// it, or something else is typed there; and where what it is about does not `stand` there
+    /// any more.
+    fn check(&mut self, here: Option<Here>, stands: bool) {
+        self.open = (self.open.take()).filter(|open| Some(open.here) == here && stands);
     }
 }
 
@@ -241,30 +259,119 @@ impl App {
         self.asking.about()
     }
 
+    pub(super) fn here(&self) -> Option<Here> {
+        let typed = match &self.modal {
+            Some(Modal::RoomInfo(info)) => info.typed(),
+            _ => "",
+        };
+        let mut number = DefaultHasher::new();
+        typed.hash(&mut number);
+        Some(Here {
+            window: self.window_open()?,
+            typed: number.finish(),
+        })
+    }
+
     /// `about`, which asks first, was pressed in the open window, where it is highlighted.
     #[must_use]
     pub(super) fn pressed(&mut self, about: About) -> Pressed {
         self.check_question();
-        let Some(window) = self.window_open() else {
+        let Some(here) = self.here() else {
             return Pressed::Waits;
         };
-        debug_assert!(
-            self.modal.as_ref().is_some_and(|it| about.stands_in(it)),
-            "what was pressed is not highlighted"
-        );
+        debug_assert!(about.stands_in(self), "what was pressed is not highlighted");
         self.dirty = true;
-        self.asking.press(about, window)
+        self.asking.press(about, here)
+    }
+
+    /// The highlighted row of Room info or user info was pressed for something that asks
+    /// first. Whether that was the answer.
+    #[must_use]
+    pub(super) fn row_pressed(&mut self, question: Confirm) -> bool {
+        self.clear_subprompts();
+        match self.pressed(About::Row(question)) {
+            Pressed::Yes => true,
+            Pressed::Asks => {
+                self.show_question();
+                false
+            }
+            Pressed::Waits => false,
+        }
+    }
+
+    /// The highlighted row of Room info or user info asks, and it was not pressed there.
+    pub(super) fn row_asks(&mut self, question: Confirm, by: By) {
+        self.clear_subprompts();
+        if let Some(here) = self.here() {
+            self.asking.ask(About::Row(question), here, by);
+            self.show_question();
+        }
+    }
+
+    /// What the highlighted row of Room info or user info asks.
+    pub(super) fn row_question(&self) -> Option<&Confirm> {
+        let Some(About::Row(question)) = self.question() else {
+            return None;
+        };
+        Some(question)
+    }
+
+    /// The last admin of a room has chosen `level` for themselves. Whether they were asked and
+    /// that was the answer.
+    #[must_use]
+    pub(super) fn last_admin_pressed(&mut self, user_id: &str, level: i64) -> bool {
+        let user_id = user_id.to_owned();
+        self.pressed(About::LastAdmin { user_id, level }) == Pressed::Yes
+    }
+
+    /// What was pressed at the highlighted row of Room info or user info cannot be done: the
+    /// window says why, and asks nothing any more.
+    pub(super) fn refuse(&mut self, why: impl Into<String>) {
+        self.asking.withdraw();
+        let error = match &mut self.modal {
+            Some(Modal::RoomInfo(info)) => &mut info.error,
+            Some(Modal::UserInfo(popup)) => &mut popup.error,
+            _ => return,
+        };
+        *error = Some(why.into());
+    }
+
+    /// A question stands alone: what was open at the row to be chosen or typed closes.
+    fn clear_subprompts(&mut self) {
+        match &mut self.modal {
+            Some(Modal::RoomInfo(info)) => info.clear_subprompts(),
+            Some(Modal::UserInfo(popup)) => popup.clear_subprompts(),
+            _ => {}
+        }
+    }
+
+    fn show_question(&mut self) {
+        match &mut self.modal {
+            Some(Modal::RoomInfo(info)) => info.show_question(),
+            Some(Modal::UserInfo(popup)) => popup.show_question(),
+            _ => {}
+        }
+    }
+
+    /// Esc where a row or an address asks: that is taken back, and nothing else. (The list of
+    /// roles closes with what it asks.)
+    pub(super) fn escapes_question(&mut self) -> bool {
+        let asks = matches!(self.question(), Some(About::Row(_) | About::Address(_)));
+        if asks {
+            self.asking.withdraw();
+        }
+        asks
     }
 
     /// Drops the question where it does not belong to what is open now, and has it read again
     /// where it says something else. This runs before the question counts for anything (an
     /// input, a press, a frame), and after whatever may change a window or its list.
     pub(crate) fn check_question(&mut self) {
-        let window = self.window_open();
-        let modal = self.modal.as_ref();
-        self.asking.check(window, |about| {
-            modal.is_some_and(|modal| about.stands_in(modal))
-        });
+        let Some(about) = self.question() else {
+            return;
+        };
+        let (here, stands) = (self.here(), about.stands_in(self));
+        self.asking.check(here, stands);
         if self.question() == Some(&About::Logout) {
             let losses = self.logout_losses();
             self.asking.loses(losses);
@@ -300,45 +407,29 @@ impl App {
 mod kept_by_windows {
     use super::About;
     use crate::app::App;
-    use crate::app::held::Window;
-    use crate::manage::{RoleChooser, SettingSubview};
+    use crate::manage::{InfoRow, SettingSubview, address_entries};
     use crate::modal::{Modal, Setting};
 
     impl App {
         /// What the open window asks. (It is an error to ask this where none is open: there a
         /// question has gone with its window.)
         pub(crate) fn window_asks(&self) -> Option<About> {
-            let last_admin = |chooser: &Option<RoleChooser>| {
-                let chooser = chooser.as_ref().filter(|it| it.confirm_last_admin)?;
-                let (level, _) = chooser.chosen()?;
-                let user_id = chooser.user_id.clone();
-                Some(About::LastAdmin { user_id, level })
-            };
             match self.modal.as_ref().expect("a window is open") {
-                Modal::Menu(_) | Modal::Settings(_) => self.question().cloned(),
+                Modal::Menu(_) | Modal::Settings(_) | Modal::RoomInfo(_) | Modal::UserInfo(_) => {
+                    self.question().cloned()
+                }
                 Modal::Login(form) => form.logout_offered.then_some(About::LogoutAtLogin),
                 Modal::Keywords(popup) => popup.confirm.clone().map(About::Keyword),
                 Modal::New(form) => form.drop_asked.then_some(About::Message),
-                Modal::UserInfo(popup) => {
-                    let row = popup.confirm.clone().map(About::Row);
-                    row.or_else(|| last_admin(&popup.role_chooser))
-                }
-                Modal::RoomInfo(info) => {
-                    if let Some(SettingSubview::Addresses { confirm_delete, .. }) =
-                        &info.setting_view
-                    {
-                        return confirm_delete.clone().map(About::Address);
-                    }
-                    let row = info.confirm.clone().map(About::Row);
-                    row.or_else(|| last_admin(&info.role_chooser))
-                }
                 other => panic!("{other:?} asks nothing"),
             }
         }
 
         /// The user has pressed there once, and seen what it asks.
-        fn asks_and_is_read(&mut self, about: About, window: Window) {
-            self.asking.ask(about, window, super::By::Press);
+        fn asks_and_is_read(&mut self, about: About) {
+            assert!(about.stands_in(self), "{about:?} is not highlighted");
+            let here = self.here().expect("a window is open");
+            self.asking.ask(about, here, super::By::Press);
             self.check_question();
             self.question_is_shown();
             self.question_frame_done();
@@ -347,33 +438,59 @@ mod kept_by_windows {
         /// The open window asks this, where it stands, or nothing any more, whatever asked it
         /// or answered.
         pub(crate) fn set_window_asks(&mut self, about: Option<About>) {
-            let window = self.window_open().expect("a window is open");
+            let ctx = match &self.modal {
+                Some(Modal::UserInfo(popup)) => Some(self.user_info_ctx(&popup.user_id)),
+                _ => None,
+            };
             let modal = self.modal.as_mut().expect("a window is open");
             match (modal, about) {
-                (Modal::Settings(_), None) => self.asking.withdraw(),
+                (Modal::Settings(_) | Modal::RoomInfo(_) | Modal::UserInfo(_), None) => {
+                    self.asking.withdraw();
+                }
                 (Modal::Menu(menu), Some(about @ About::Entry(run))) => {
                     let at = menu.items.iter().position(|item| item.run == Some(run));
                     menu.select(at.expect("it has that entry"));
-                    self.asks_and_is_read(about, window);
+                    self.asks_and_is_read(about);
                 }
                 (Modal::Settings(menu), Some(about @ About::Logout)) => {
                     let at = Setting::ALL.iter().position(|it| *it == Setting::Logout);
                     menu.selected = at.expect("it has that setting");
-                    self.asks_and_is_read(about, window);
+                    self.asks_and_is_read(about);
                 }
                 (Modal::Login(form), None) => form.logout_offered = false,
                 (Modal::Login(form), Some(About::LogoutAtLogin)) => form.logout_offered = true,
                 (Modal::Keywords(popup), Some(About::Keyword(word))) => popup.confirm = Some(word),
                 (Modal::New(form), Some(About::Message)) => form.drop_asked = true,
-                (Modal::UserInfo(popup), Some(About::Row(row))) => popup.confirm = Some(row),
-                (Modal::RoomInfo(info), Some(About::Row(row))) => info.confirm = Some(row),
+                (Modal::UserInfo(popup), Some(About::Row(question))) => {
+                    let ctx = ctx.expect("it has a context");
+                    let rows = popup.rows(&ctx).len();
+                    let stands = |at: &usize| {
+                        popup.select(*at, &ctx);
+                        popup.question_stands(&question, &ctx)
+                    };
+                    (0..rows).find(stands).expect("it has a row for that");
+                    self.asks_and_is_read(About::Row(question));
+                }
+                (Modal::RoomInfo(info), Some(About::Row(question))) => {
+                    let rows = info.rows();
+                    let mut stands = |row: &InfoRow| {
+                        info.select(*row);
+                        info.question_stands(&question)
+                    };
+                    rows.iter()
+                        .find(|row| stands(row))
+                        .expect("it has a row for that");
+                    self.asks_and_is_read(About::Row(question));
+                }
                 (Modal::RoomInfo(info), Some(About::Address(address))) => {
-                    let Some(SettingSubview::Addresses { confirm_delete, .. }) =
-                        &mut info.setting_view
+                    let entries = address_entries(info.details.as_ref().expect("its details"));
+                    let Some(SettingSubview::Addresses { selected, .. }) = &mut info.setting_view
                     else {
                         panic!("no addresses are shown");
                     };
-                    *confirm_delete = Some(address);
+                    let at = entries.iter().position(|entry| entry.alias == address);
+                    *selected = at.expect("it has that address");
+                    self.asks_and_is_read(About::Address(address));
                 }
                 (modal, about) => panic!("{modal:?} does not ask {about:?}"),
             }
@@ -406,11 +523,11 @@ mod tests {
     use crate::ui::hit::HitId;
 
     /// The settings opened twice: two windows, however alike they are.
-    fn windows() -> [Window; 2] {
+    fn windows() -> [Here; 2] {
         let mut app = App::demo();
         [(); 2].map(|()| {
             app.open_modal(Modal::Settings(settings(Setting::Logout)));
-            app.window_open().unwrap()
+            app.here().unwrap()
         })
     }
 
@@ -455,7 +572,7 @@ mod tests {
             clock.pass(GUARD);
             assert_eq!(asking.press(About::Logout, window), Pressed::Waits);
             // It waits for its frame, whatever else happens meanwhile.
-            asking.check(Some(window), |_| true);
+            asking.check(Some(window), true);
             assert_eq!(asking.about(), Some(&About::Logout));
         }
         shows(&mut asking);
@@ -599,15 +716,23 @@ mod tests {
     fn a_question_is_over_with_its_window_and_with_what_it_is_about() {
         let [window, other] = windows();
         assert!(window != other);
-        let gone: [(Option<Window>, bool); 3] =
-            [(None, true), (Some(other), true), (Some(window), false)];
+        let typed = Here {
+            typed: window.typed + 1,
+            ..window
+        };
+        let gone = [
+            (None, true),
+            (Some(other), true),
+            (Some(typed), true),
+            (Some(window), false),
+        ];
         for (open, stands) in gone {
             let mut asking = Asking::default();
             asking.ask(About::Logout, window, By::Press);
             shows(&mut asking);
-            asking.check(Some(window), |about| *about == About::Logout);
+            asking.check(Some(window), true);
             assert_eq!(asking.about(), Some(&About::Logout));
-            asking.check(open, |_| stands);
+            asking.check(open, stands);
             assert_eq!(asking.about(), None);
         }
         // Also where nothing looked in between.
@@ -681,16 +806,17 @@ mod tests {
             kind: crate::model::RoomKind::Room,
         };
         let mut menu = Menu::new(target, "", items, Anchor::at(0, 0)).unwrap();
+        let mut app = App::demo();
         for (selected, stands) in [(0, false), (1, true)] {
             menu.selected = selected;
-            let menu = Modal::Menu(menu.clone());
-            assert_eq!(About::Entry(delete).stands_in(&menu), stands);
-            assert!(!About::Logout.stands_in(&menu));
+            app.modal = Some(Modal::Menu(menu.clone()));
+            assert_eq!(About::Entry(delete).stands_in(&app), stands);
+            assert!(!About::Logout.stands_in(&app));
         }
         for (at, stands) in [(Setting::Logout, true), (Setting::Theme, false)] {
-            let settings = Modal::Settings(settings(at));
-            assert_eq!(About::Logout.stands_in(&settings), stands);
-            assert!(!About::Entry(delete).stands_in(&settings));
+            app.modal = Some(Modal::Settings(settings(at)));
+            assert_eq!(About::Logout.stands_in(&app), stands);
+            assert!(!About::Entry(delete).stands_in(&app));
         }
     }
 

@@ -869,7 +869,7 @@ fn a_question_about_an_address_goes_when_something_else_is_pressed() {
         |_| (),
     );
     assert!(ui::question_words(&screen.app).is_some());
-    let other = HitId::Do(Action::Manage(Click::AddressUnpublish(0)));
+    let other = HitId::Do(Action::Manage(Click::AddressPublishAlt(3)));
     let rect = screen.app.hits.rect_of(other);
     let Some(rect) = rect else {
         panic!("{}", screen.text());
@@ -2213,7 +2213,7 @@ fn del_that_is_held_down_in_the_address_field_deletes_on() {
         };
         input.set("cats");
         *focus = 0;
-        app.set_window_asks(Some(About::Address("#cats:example.org".into())));
+        app.set_window_asks(Some(About::Address("#local:example.org".into())));
     });
     screen.key(KeyCode::Home);
     let del = KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE);

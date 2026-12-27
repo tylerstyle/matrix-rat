@@ -9417,7 +9417,7 @@ impl App {
                                 Some(Modal::OwnProfile(p)) if p.busy.is_some()
                             ) || matches!(
                                 &self.modal,
-                                Some(Modal::RoomInfo(p)) if p.just_asked()
+                                Some(Modal::RoomInfo(_)) if self.asking.opened_the_window()
                             ) || self.grant_running();
                             if !stray_ignored {
                                 self.close_modal();
@@ -9875,7 +9875,7 @@ impl App {
                     && popup.editing.is_none()
                 {
                     popup.filter.place_at(rel_col, false);
-                    popup.confirm = None;
+                    self.asking.withdraw();
                     // Keep the Members filter header in view if the viewport shrinks
                     // (e.g. a phone soft keyboard opening after tapping the filter).
                     // Use `select` so any open confirmation/chooser on another row is cleared.
@@ -18255,11 +18255,11 @@ mod tests {
         );
         app.modal = Some(Modal::New(Box::new(invitation)));
         // (And a question about somebody, whichever window asks it.)
-        let window = app.window_open().unwrap();
+        let here = app.here().unwrap();
         let about = About::Row(crate::manage::Confirm::Remove(
             "@bob:private.example".into(),
         ));
-        app.asking.ask(about, window, question::By::Press);
+        app.asking.ask(about, here, question::By::Press);
         let asks = format!("{app:?} {:?}", app.text_focus());
         assert!(asks.contains("About::Row"), "{asks}");
         shown.push(asks);

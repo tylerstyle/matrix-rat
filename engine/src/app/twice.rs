@@ -6,7 +6,6 @@ use super::App;
 use super::held::Window;
 use super::question::About;
 use crate::input::{MouseButton, MouseEvent, MouseEventKind};
-use crate::manage::{RoleChooser, SettingSubview};
 use crate::modal::{LoginForm, Modal};
 use crate::time::Instant;
 use crate::ui::hit::HitId;
@@ -47,33 +46,14 @@ pub(super) struct Clicks {
 impl App {
     /// The question that is open now in a window, for the same to be pressed again.
     pub(super) fn asks_again(&self) -> Option<Question> {
-        let last_admin = |chooser: &Option<RoleChooser>| {
-            let chooser = chooser.as_ref().filter(|it| it.confirm_last_admin)?;
-            let (level, _) = chooser.chosen()?;
-            let user_id = chooser.user_id.clone();
-            Some(About::LastAdmin { user_id, level })
-        };
         let about = match self.modal.as_ref()? {
-            Modal::Menu(_) | Modal::Settings(_) => self.question().cloned(),
+            Modal::Menu(_) | Modal::Settings(_) | Modal::RoomInfo(_) | Modal::UserInfo(_) => {
+                self.question().cloned()
+            }
             Modal::Keywords(popup) => popup.confirm.clone().map(About::Keyword),
             Modal::Saved(_) => {
                 let ((room, event), _) = self.bookmarks.confirm.clone()?;
                 return Some(Question::Saved(room, event));
-            }
-            Modal::UserInfo(popup) => {
-                let button = popup.confirm.clone().map(About::Row);
-                button.or_else(|| last_admin(&popup.role_chooser))
-            }
-            Modal::RoomInfo(popup) => {
-                if let Some(SettingSubview::Addresses {
-                    confirm_delete: Some(address),
-                    ..
-                }) = &popup.setting_view
-                {
-                    return Some(Question::Row(About::Address(address.clone())));
-                }
-                let button = popup.confirm.clone().map(About::Row);
-                button.or_else(|| last_admin(&popup.role_chooser))
             }
             Modal::New(form) => form.drop_asked.then_some(About::Message),
             // (Where Esc showed the offer, the focus is elsewhere, and Esc takes it back. What

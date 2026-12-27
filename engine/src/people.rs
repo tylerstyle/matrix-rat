@@ -117,7 +117,6 @@ pub struct UserInfoPopup {
     pub line: Option<usize>,
     /// How it was drawn last: a row that asks stays where it was.
     pub drawn: Option<Drawn>,
-    pub confirm: Option<Confirm>,
     pub ban_prompt: Option<BanPrompt>,
     pub role_chooser: Option<RoleChooser>,
     pub busy: Option<&'static str>,
@@ -168,7 +167,6 @@ impl UserInfoPopup {
             reveal: true,
             line: None,
             drawn: None,
-            confirm: None,
             ban_prompt: None,
             role_chooser: None,
             busy: None,
@@ -337,19 +335,38 @@ impl UserInfoPopup {
             .copied()
     }
 
-    /// Asks `question` about the selected row. It stands alone: what was open to be chosen
-    /// or typed there closes.
-    pub fn ask(&mut self, question: Confirm) {
-        self.clear_subprompts();
-        self.confirm = Some(question);
+    /// Whether `question` is about the row that is highlighted, and what it asks can be done
+    /// there: a yes would be meant for it.
+    pub fn question_stands(&self, question: &Confirm, ctx: &UserInfoCtx) -> bool {
+        let Some(UserInfoRow::Action(row)) = self.current(ctx).filter(|_| self.busy.is_none())
+        else {
+            return false;
+        };
+        // (There is a row only for what can be done.)
+        match question {
+            Confirm::NewChat(user_id) => (row, user_id) == (UserAction::DirectChat, &self.user_id),
+            Confirm::Ignore(user_id) | Confirm::Unignore(user_id) => {
+                (row, user_id) == (UserAction::IgnoreToggle, &self.user_id)
+            }
+            Confirm::Remove(user_id) => (row, user_id) == (UserAction::Kick, &self.user_id),
+            Confirm::Unban(user_id) => (row, user_id) == (UserAction::Unban, &self.user_id),
+            Confirm::DeclineKnock(_)
+            | Confirm::Leave
+            | Confirm::RemoveFromSpace(_)
+            | Confirm::RemoveChild(_) => false,
+        }
+    }
+
+    /// The highlighted row asks something now: it comes into view, with room for the words.
+    pub fn show_question(&mut self) {
         self.reveal = true;
         if let Some(drawn) = &mut self.drawn {
             drawn.asked = None;
         }
     }
 
+    /// What is chosen or typed at the highlighted row closes.
     pub fn clear_subprompts(&mut self) {
-        self.confirm = None;
         self.ban_prompt = None;
         self.role_chooser = None;
     }
@@ -418,11 +435,11 @@ impl UserInfoPopup {
         self.role_chooser = Some(chooser);
     }
 
-    /// The question that is open, if any. `touch`: see [`enter_or_tap`].
-    pub fn confirm_prompt(&self, touch: bool) -> Option<String> {
+    /// What `question` says, where it is one of this window's. `touch`: see [`enter_or_tap`].
+    pub fn confirm_prompt(&self, question: &Confirm, touch: bool) -> Option<String> {
         let name = self.display_name();
         let key = enter_or_tap(touch);
-        Some(match self.confirm.as_ref()? {
+        Some(match question {
             Confirm::NewChat(_) => format!(
                 "{key} again to start one, Esc to stay · no chat with {name} yet; they get an invitation"
             ),
@@ -440,7 +457,7 @@ impl UserInfoPopup {
             ),
             Confirm::DeclineKnock(_)
             | Confirm::Leave
-            | Confirm::RemoveFromSpace
+            | Confirm::RemoveFromSpace(_)
             | Confirm::RemoveChild(_) => return None,
         })
     }
@@ -600,13 +617,12 @@ mod tests {
             Confirm::Ignore(bob()),
             Confirm::Unignore(bob()),
         ] {
-            let mut popup =
+            let popup =
                 UserInfoPopup::new(bob(), None, Some("Bob".into()), None, false, 0, 1, 1, false);
-            popup.confirm = Some(confirm);
-            let tap = popup.confirm_prompt(true).unwrap();
+            let tap = popup.confirm_prompt(&confirm, true).unwrap();
             assert!(tap.starts_with("Tap again to "), "{tap}");
             assert!(!tap.contains("Enter"), "{tap}");
-            let key = popup.confirm_prompt(false).unwrap();
+            let key = popup.confirm_prompt(&confirm, false).unwrap();
             assert_eq!(key.replacen("Enter", "Tap", 1), tap);
         }
     }
