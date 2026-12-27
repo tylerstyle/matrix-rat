@@ -39,8 +39,8 @@ use futures::{Stream, StreamExt};
 use jiff::ZonedDateTime;
 use matrix_sdk::Room;
 use matrix_sdk::deserialized_responses::{
-    EncryptionInfo, TimelineEvent, TimelineEventKind, UnsignedDecryptionResult,
-    UnsignedEventLocation,
+    EncryptionInfo, TimelineEvent, TimelineEventKind, UnableToDecryptInfo,
+    UnsignedDecryptionResult, UnsignedEventLocation,
 };
 use matrix_sdk::room::MessagesOptions;
 use matrix_sdk::ruma::events::poll::start::PollKind;
@@ -49,7 +49,9 @@ use matrix_sdk::ruma::events::poll::unstable_start::{
     UnstablePollStartContentBlock, UnstablePollStartEventContent,
 };
 use matrix_sdk::ruma::events::poll::{PollResponseData, compile_unstable_poll_results};
-use matrix_sdk::ruma::events::room::encrypted::OriginalSyncRoomEncryptedEvent;
+use matrix_sdk::ruma::events::room::encrypted::{
+    EncryptedEventScheme, OriginalSyncRoomEncryptedEvent,
+};
 use matrix_sdk::ruma::events::room::member::{
     MembershipChange as RumaMembershipChange, MembershipState,
 };
@@ -60,7 +62,8 @@ use matrix_sdk::ruma::events::room::message::{
 use matrix_sdk::ruma::events::sticker::StickerEventContent;
 use matrix_sdk::ruma::events::{
     AnyMessageLikeEventContent, AnySyncMessageLikeEvent, AnySyncStateEvent, AnySyncTimelineEvent,
-    BundledMessageLikeRelations, MessageLikeEventType, SyncStateEvent,
+    BundledMessageLikeRelations, Mentions, MessageLikeEventType, StateEventType,
+    SyncMessageLikeEvent, SyncStateEvent,
 };
 use matrix_sdk::ruma::html::{HtmlSanitizerMode, RemoveReplyFallback};
 use matrix_sdk::ruma::room_version_rules::RoomVersionRules;
@@ -69,10 +72,11 @@ use matrix_sdk::ruma::{
     MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedUserId, RoomId, UInt, UserId,
 };
 use matrix_sdk_base::crypto::store::types::RoomKeyInfo;
+use matrix_sdk_base::crypto::types::events::{CryptoContextInfo, UtdCause};
 use matrix_sdk_ui::timeline::{MembershipChange, Profile, TimelineDetails, default_event_filter};
 use tokio::sync::watch;
 
-use super::super::convert;
+use super::super::convert::{self, Because, Deleter, Says};
 use super::super::safety::IgnoredSet;
 use super::super::source;
 use super::{
@@ -82,11 +86,9 @@ use super::{
 use crate::archive::Stamp;
 use crate::collect::{Cut, Span};
 use crate::logsafe;
-use crate::model::{
-    DeletedBy, Deletion, ItemRef, MediaKind, Message, MsgKind, Reaction, SendState, ThreadSummary,
-};
+use crate::model::{ItemRef, Message, ThreadSummary};
 use crate::rt;
-use crate::text::{sanitize, sanitize_line, truncate};
+use crate::text::{sanitize_line, truncate};
 
 /// Events requested per `/messages` call.
 pub(super) const PAGE_LIMIT: u32 = 100;
@@ -99,6 +101,9 @@ pub(super) const MAX_EMPTY_PAGES: usize = 20;
 const BACKUP_RETRY_BUDGET: Duration = Duration::from_secs(5);
 /// Stop waiting early if no needed room key arrives within this idle window.
 const BACKUP_IDLE_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long an agent's messages wait at most for what tells why one cannot be read.
+#[cfg(not(target_family = "wasm"))]
+const DEVICE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Elapsed wall time between browser event-loop yields on `wasm32`.
 #[cfg(target_family = "wasm")]
 const YIELD_INTERVAL: Duration = Duration::from_millis(30);
@@ -374,92 +379,98 @@ async fn archive_with_name_at(
     let stop = Arc::new(AtomicBool::new(false));
     let _guard = StopOnDrop(stop.clone());
 
+    // One writer for both. In the browser it gives the page its turns; natively it has nobody
+    // to wait for, and works through on a thread where writing to the disk may take its time.
     #[cfg(not(target_family = "wasm"))]
-    let (saved, count, cut) = {
+    let written = {
         let stop = stop.clone();
-        tokio::task::spawn_blocking(
-            move || -> std::io::Result<(crate::files::Saved, usize, Option<Cut>)> {
-                match target {
-                    ArchiveTarget::File(file) => {
-                        let (path, count) = super::write_slice(
-                            file, messages, &members, since, cut, &room_name, &now, &stop,
-                        )?;
-                        Ok((crate::files::Saved::Path(path), count, cut))
-                    }
-                    ArchiveTarget::Bytes { name } => {
-                        let cap = usize::try_from(crate::files::LARGE_FILE).unwrap_or(usize::MAX);
-                        let (data, count, cut) = super::write_bytes_slice(
-                            cap, messages, &members, since, cut, &room_name, &now, &stop,
-                        )?;
-                        Ok((
-                            crate::files::Saved::Bytes {
-                                name,
-                                mime: "text/markdown".to_owned(),
-                                data: data.into(),
-                            },
-                            count,
-                            cut,
-                        ))
-                    }
-                }
-            },
-        )
+        tokio::task::spawn_blocking(move || {
+            at_once(write(
+                target,
+                messages,
+                &members,
+                since,
+                cut,
+                &room_name,
+                &now,
+                &stop,
+                &mut Yielder::new(),
+            ))
+        })
         .await
         .map_err(|_| anyhow!("writing the file failed"))?
-        .map_err(|err| anyhow!("could not write the file: {err}"))?
     };
-
     #[cfg(target_family = "wasm")]
-    let (saved, count, cut) = {
-        let written: std::io::Result<(crate::files::Saved, usize, Option<Cut>)> = match target {
-            ArchiveTarget::File(file) => {
-                let (path, count) = super::write_slice_async(
-                    file,
-                    messages,
-                    &members,
-                    since,
-                    cut,
-                    &room_name,
-                    &now,
-                    &stop,
-                    &mut yielder,
-                )
-                .await?;
-                Ok((crate::files::Saved::Path(path), count, cut))
-            }
-            ArchiveTarget::Bytes { name } => {
-                let cap = usize::try_from(crate::files::LARGE_FILE).unwrap_or(usize::MAX);
-                let (data, count, cut) = super::write_bytes_slice_async(
-                    cap,
-                    messages,
-                    &members,
-                    since,
-                    cut,
-                    &room_name,
-                    &now,
-                    &stop,
-                    &mut yielder,
-                )
-                .await?;
-                Ok((
-                    crate::files::Saved::Bytes {
-                        name,
-                        mime: "text/markdown".to_owned(),
-                        data: data.into(),
-                    },
-                    count,
-                    cut,
-                ))
-            }
-        };
-        written.map_err(|err| anyhow!("could not write the file: {err}"))?
-    };
+    let written = write(
+        target,
+        messages,
+        &members,
+        since,
+        cut,
+        &room_name,
+        &now,
+        &stop,
+        &mut yielder,
+    )
+    .await;
+    let (saved, count, cut) = written.map_err(|err| anyhow!("could not write the file: {err}"))?;
 
     Ok(Archived {
         saved,
         messages: count,
         cut,
     })
+}
+
+/// Writes the archive of `messages` to where it goes: what came of it, how many messages it
+/// holds, and what it lacks.
+#[allow(clippy::too_many_arguments)]
+async fn write(
+    target: ArchiveTarget,
+    messages: Vec<Message>,
+    members: &[(String, String)],
+    since: Option<u64>,
+    cut: Option<Cut>,
+    room_name: &str,
+    now: &Stamp,
+    stop: &AtomicBool,
+    yielder: &mut Yielder,
+) -> std::io::Result<(crate::files::Saved, usize, Option<Cut>)> {
+    match target {
+        ArchiveTarget::File(file) => {
+            let (path, count) = super::write_slice(
+                file, messages, members, since, cut, room_name, now, stop, yielder,
+            )
+            .await?;
+            Ok((crate::files::Saved::Path(path), count, cut))
+        }
+        ArchiveTarget::Bytes { name } => {
+            let cap = usize::try_from(crate::files::LARGE_FILE).unwrap_or(usize::MAX);
+            let (data, count, cut) = super::write_bytes_slice(
+                cap, messages, members, since, cut, room_name, now, stop, yielder,
+            )
+            .await?;
+            let saved = crate::files::Saved::Bytes {
+                name,
+                mime: "text/markdown".to_owned(),
+                data: data.into(),
+            };
+            Ok((saved, count, cut))
+        }
+    }
+}
+
+/// What the writer `work` comes to, on this thread and in one go: natively nothing in it ever
+/// waits ([`Yielder`]). One that waits all the same is given up and is an error, so that
+/// neither a thread stands still for it nor half an archive is taken for a whole one.
+#[cfg(not(target_family = "wasm"))]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "nothing of the SDK is polled here, only the writer, which keeps no waker"
+)]
+pub(super) fn at_once<T>(work: impl Future<Output = std::io::Result<T>>) -> std::io::Result<T> {
+    futures::FutureExt::now_or_never(work)
+        .unwrap_or_else(|| Err(std::io::Error::other("the writer had to wait")))
 }
 
 /// If the very first `/messages` page failed (offline, 5xx, 429), falls back to the room's
@@ -1301,7 +1312,7 @@ async fn load_profiles_into(
             yielder.maybe_yield().await;
         }
         wanted(&item.sender, &mut unique);
-        if let Some(by) = &item.redacted_by {
+        if let Some(by) = &item.because.by {
             wanted(by, &mut unique);
         }
         if let Some(latest) = item
@@ -1498,11 +1509,14 @@ impl AggPoll {
 enum AggKind {
     Message {
         msgtype: MessageType,
+        mentions: Option<Mentions>,
     },
     Sticker(Box<StickerEventContent>),
     Poll(Box<AggPoll>),
     Redacted,
-    UnableToDecrypt,
+    /// With what was found on trying; `None` for one that is not encrypted the way messages
+    /// in rooms are.
+    UnableToDecrypt(Option<Box<UnableToDecryptInfo>>),
     MembershipChange {
         user_id: OwnedUserId,
         display_name: Option<String>,
@@ -1510,10 +1524,27 @@ enum AggKind {
         is_invite: bool,
     },
     ProfileChange,
-    OtherState(String),
+    OtherState {
+        what: StateEventType,
+        /// See [`convert::leads_back`].
+        continues: bool,
+    },
     Call,
     UnsupportedMessage,
     UnreadableEvent,
+}
+
+impl AggKind {
+    /// What is left of a change of `user_id`'s membership or profile once it is deleted: that
+    /// there was one.
+    fn deleted_change(user_id: OwnedUserId) -> Self {
+        Self::MembershipChange {
+            user_id,
+            display_name: None,
+            change: None,
+            is_invite: false,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1596,9 +1627,9 @@ struct AggItem {
     edit_info: Option<Option<Arc<EncryptionInfo>>>,
     /// Active reactions in `IndexMap::swap_remove` key order with O(1) updates.
     reactions: ReactionOrder,
-    /// User who deleted this event (from `unsigned.redacted_because.sender` or a live
-    /// `m.room.redaction` event), so namesake disambiguation learns their ID as before.
-    redacted_by: Option<OwnedUserId>,
+    /// Who deleted this event and why (from `unsigned.redacted_because` or a live
+    /// `m.room.redaction` event).
+    because: Because,
     /// Thread summary on a thread root, so namesake disambiguation learns the latest
     /// thread replier's ID as before.
     thread_summary: Option<AggThreadSummary>,
@@ -1625,16 +1656,15 @@ impl AggItem {
             edited: false,
             edit_info: None,
             reactions: ReactionOrder::default(),
-            redacted_by: None,
+            because: Because::default(),
             thread_summary: None,
         }
     }
 
-    /// Text quoted when another message replies to this item, matching
-    /// `EmbeddedEvent::content.as_message().map(|m| m.body())`.
-    fn reply_quote_body(&self) -> Option<String> {
-        if let AggKind::Message { msgtype } = &self.kind {
-            Some(msgtype.body().to_owned())
+    /// What it says, if it is a message with words: what a reply to it quotes.
+    fn said(&self) -> Option<&MessageType> {
+        if let AggKind::Message { msgtype, .. } = &self.kind {
+            Some(msgtype)
         } else {
             None
         }
@@ -1647,7 +1677,7 @@ impl AggItem {
                 | AggKind::Sticker(_)
                 | AggKind::Poll(_)
                 | AggKind::Redacted
-                | AggKind::UnableToDecrypt
+                | AggKind::UnableToDecrypt(_)
                 | AggKind::UnsupportedMessage
         )
     }
@@ -1680,12 +1710,12 @@ impl AggItem {
         self.reactions.remove(key, sender);
     }
 
-    fn redact(&mut self, by: Option<OwnedUserId>) {
+    fn redact(&mut self, because: Because) {
         match &mut self.kind {
             AggKind::Message { .. }
             | AggKind::Sticker(_)
             | AggKind::Poll(_)
-            | AggKind::UnableToDecrypt
+            | AggKind::UnableToDecrypt(_)
             | AggKind::Call
             | AggKind::UnsupportedMessage => {
                 self.kind = AggKind::Redacted;
@@ -1694,17 +1724,21 @@ impl AggItem {
                 self.edited = false;
                 self.edit_info = None;
                 self.reactions.clear();
-                self.redacted_by = by;
+                self.because = because;
             }
-            AggKind::MembershipChange { display_name, .. } => {
-                *display_name = None;
+            AggKind::MembershipChange { user_id, .. } => {
+                let user_id = user_id.clone();
+                self.kind = AggKind::deleted_change(user_id);
             }
+            // A profile is changed by whose it is.
+            AggKind::ProfileChange => self.kind = AggKind::deleted_change(self.sender.clone()),
+            AggKind::OtherState { continues, .. } => *continues = false,
             AggKind::Redacted => {
-                if self.redacted_by.is_none() {
-                    self.redacted_by = by;
+                if self.because.by.is_none() {
+                    self.because = because;
                 }
             }
-            AggKind::ProfileChange | AggKind::OtherState(_) | AggKind::UnreadableEvent => {}
+            AggKind::UnreadableEvent => {}
         }
     }
 }
@@ -1712,11 +1746,75 @@ impl AggItem {
 struct Aggregated {
     items: Vec<AggItem>,
     index_by_id: HashMap<OwnedEventId, usize>,
+    /// What there is to know of this device to say why a message cannot be read. Unless an
+    /// [`InRoom`] told it, a device about which nothing is known: then only what the event
+    /// itself says counts.
+    device: CryptoContextInfo,
     /// Total per-target lookup/scan steps counted inside the indexed maps (`TargetIndex`,
     /// `ValidEdits`, `ReactionOrder`) during aggregation. Stays O(N) for indexed lookups and
     /// would explode to O(N^2) if any per-target `Vec::retain` / `Vec::position` scan returned.
     #[cfg(test)]
     lookup_steps: usize,
+}
+
+/// The room that [`vouched`] messages are in: it knows who their senders are and, if asked,
+/// what the chat goes by, too, when it says why a message cannot be read: whether that is
+/// older than this device, and what could still bring its key.
+#[cfg(not(target_family = "wasm"))]
+pub(in crate::matrix) struct InRoom<'a> {
+    room: &'a Room,
+    /// Until when the server may be asked whether the account has a key backup. `None` where
+    /// nobody is shown the reason, and once it was asked, whatever came of it.
+    ask_until: Option<crate::time::Instant>,
+    device: CryptoContextInfo,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl<'a> InRoom<'a> {
+    pub fn new(room: &'a Room) -> Self {
+        Self {
+            room,
+            ask_until: None,
+            device: unknown_device(),
+        }
+    }
+
+    /// For messages whose reader is told why one of them cannot be read. The server is asked
+    /// for that once, however many they are, and not waited for after `until`.
+    pub fn saying_why(self, until: crate::time::Instant) -> Self {
+        Self {
+            ask_until: Some(until),
+            ..self
+        }
+    }
+
+    pub fn room(&self) -> &'a Room {
+        self.room
+    }
+
+    /// What is known of this device, after asking if it has a part in what is said of `items`.
+    async fn device(&mut self, items: &[AggItem]) -> CryptoContextInfo {
+        let locked = |item: &AggItem| matches!(item.kind, AggKind::UnableToDecrypt(Some(_)));
+        if items.iter().any(locked)
+            && let Some(until) = self.ask_until.take()
+        {
+            let until = until.min(crate::time::Instant::now() + DEVICE_TIMEOUT);
+            if let Ok(device) = rt::timeout_at(until, self.room.crypto_context_info()).await {
+                self.device = device;
+            }
+        }
+        self.device
+    }
+}
+
+/// A device about which nothing is known: no message counts as older than it is.
+fn unknown_device() -> CryptoContextInfo {
+    CryptoContextInfo {
+        device_creation_ts: MilliSecondsSinceUnixEpoch(UInt::from(0u32)),
+        this_device_is_verified: true,
+        backup_exists_on_server: true,
+        is_backup_configured: true,
+    }
 }
 
 /// Deduplicates `raw_events` by `event_id` keeping the first copy's position and preferring
@@ -1807,7 +1905,7 @@ async fn aggregate_events_with(
     let mut reaction_counts: HashMap<(OwnedEventId, String, OwnedUserId), usize> = HashMap::new();
     let mut agg_target: HashMap<OwnedEventId, (OwnedEventId, AggRefKind)> = HashMap::new();
     let mut redacted_ids: HashSet<OwnedEventId> = HashSet::new();
-    let mut redacted_by: HashMap<OwnedEventId, OwnedUserId> = HashMap::new();
+    let mut redacted_because: HashMap<OwnedEventId, Because> = HashMap::new();
     let mut pending_poll_responses: HashMap<OwnedEventId, TargetIndex<StoredPollResponse>> =
         HashMap::new();
     let mut pending_poll_ends: HashMap<OwnedEventId, MilliSecondsSinceUnixEpoch> = HashMap::new();
@@ -1821,7 +1919,10 @@ async fn aggregate_events_with(
             yielder.maybe_yield().await;
         }
 
-        let is_utd = ev.kind.is_utd();
+        let utd = match &ev.kind {
+            TimelineEventKind::UnableToDecrypt { utd_info, .. } => Some(utd_info.clone()),
+            TimelineEventKind::Decrypted(_) | TimelineEventKind::PlainText { .. } => None,
+        };
         let encryption_info = ev.kind.encryption_info().cloned();
         let unsigned_enc = match &ev.kind {
             TimelineEventKind::Decrypted(d) => d.unsigned_encryption_info.clone(),
@@ -1860,7 +1961,7 @@ async fn aggregate_events_with(
         let sender = parsed.sender().to_owned();
         let timestamp = parsed.origin_server_ts();
 
-        if is_utd {
+        if let Some(info) = utd {
             // Matching matrix-sdk-ui: UTD items keep `in_reply_to: None` even if cleartext
             // `m.relates_to` is present on the outer encrypted envelope.
             let idx = items.len();
@@ -1871,10 +1972,10 @@ async fn aggregate_events_with(
                 timestamp,
                 raw,
                 encryption_info,
-                AggKind::UnableToDecrypt,
+                AggKind::UnableToDecrypt(in_a_rooms_way(&parsed).then(|| Box::new(info))),
             );
             if redacted_ids.contains(&event_id) {
-                item.redact(redacted_by.get(&event_id).cloned());
+                item.redact(redacted_because.get(&event_id).cloned().unwrap_or_default());
             } else if let Some(rxns) = reactions_by_target.get(&event_id) {
                 let mut ordered: Vec<&StoredReaction> = rxns.values().collect();
                 ordered.sort_unstable_by_key(|r| r.seq);
@@ -1889,10 +1990,14 @@ async fn aggregate_events_with(
         match parsed {
             AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomRedaction(red)) => {
                 if let Some(target_id) = red.redacts(&rules.redaction).map(ToOwned::to_owned) {
+                    let because = Because {
+                        by: Some(sender),
+                        reason: red.as_original().and_then(|red| red.content.reason.clone()),
+                    };
                     redacted_ids.insert(target_id.clone());
-                    redacted_by
+                    redacted_because
                         .entry(target_id.clone())
-                        .or_insert_with(|| sender.clone());
+                        .or_insert_with(|| because.clone());
                     if let Some((parent_id, ref_kind)) = agg_target.remove(&target_id) {
                         match ref_kind {
                             AggRefKind::Reaction => {
@@ -1962,11 +2067,11 @@ async fn aggregate_events_with(
                             }
                         }
                     } else if let Some(&idx) = index_by_id.get(&target_id) {
-                        items[idx].redact(Some(sender));
+                        items[idx].redact(because);
                     }
                 } else {
                     // Redacted redaction event: shown as redacted, matching default_event_filter.
-                    let deleter = extract_redacted_by(&raw);
+                    let because = convert::redacted_because(&raw);
                     let idx = items.len();
                     index_by_id.insert(event_id.clone(), idx);
                     let mut item = AggItem::new(
@@ -1977,7 +2082,7 @@ async fn aggregate_events_with(
                         encryption_info,
                         AggKind::Redacted,
                     );
-                    item.redacted_by = deleter;
+                    item.because = because;
                     items.push(item);
                 }
             }
@@ -1988,7 +2093,7 @@ async fn aggregate_events_with(
                 let Some(content) = msg_ev.original_content() else {
                     // Already redacted on the server: hide redacted reactions, show everything else.
                     if event_type != MessageLikeEventType::Reaction {
-                        let deleter = extract_redacted_by(&raw);
+                        let because = convert::redacted_because(&raw);
                         let idx = items.len();
                         index_by_id.insert(event_id.clone(), idx);
                         let mut item = AggItem::new(
@@ -1999,7 +2104,7 @@ async fn aggregate_events_with(
                             encryption_info,
                             AggKind::Redacted,
                         );
-                        item.redacted_by = deleter;
+                        item.because = because;
                         items.push(item);
                     }
                     continue;
@@ -2216,6 +2321,7 @@ async fn aggregate_events_with(
                             encryption_info,
                             AggKind::Message {
                                 msgtype: msg.msgtype,
+                                mentions: msg.mentions,
                             },
                         );
                         item.in_reply_to = in_reply_to;
@@ -2225,7 +2331,7 @@ async fn aggregate_events_with(
                             &event_id,
                             bundled,
                             &redacted_ids,
-                            &redacted_by,
+                            &redacted_because,
                             &reactions_by_target,
                             &mut pending_edits,
                             &mut valid_edits,
@@ -2273,7 +2379,7 @@ async fn aggregate_events_with(
                             &event_id,
                             None,
                             &redacted_ids,
-                            &redacted_by,
+                            &redacted_because,
                             &reactions_by_target,
                             &mut pending_edits,
                             &mut valid_edits,
@@ -2330,7 +2436,7 @@ async fn aggregate_events_with(
                             &event_id,
                             bundled,
                             &redacted_ids,
-                            &redacted_by,
+                            &redacted_because,
                             &reactions_by_target,
                             &mut pending_edits,
                             &mut valid_edits,
@@ -2359,7 +2465,9 @@ async fn aggregate_events_with(
                             AggKind::Call,
                         );
                         if redacted_ids.contains(&event_id) {
-                            item.redact(redacted_by.get(&event_id).cloned());
+                            item.redact(
+                                redacted_because.get(&event_id).cloned().unwrap_or_default(),
+                            );
                         }
                         items.push(item);
                     }
@@ -2380,7 +2488,7 @@ async fn aggregate_events_with(
                             &event_id,
                             None,
                             &redacted_ids,
-                            &redacted_by,
+                            &redacted_because,
                             &reactions_by_target,
                             &mut pending_edits,
                             &mut valid_edits,
@@ -2429,12 +2537,7 @@ async fn aggregate_events_with(
                                     }
                                 }
                             }
-                            SyncStateEvent::Redacted(ev) => AggKind::MembershipChange {
-                                user_id: ev.state_key,
-                                display_name: None,
-                                change: None,
-                                is_invite: false,
-                            },
+                            SyncStateEvent::Redacted(ev) => AggKind::deleted_change(ev.state_key),
                         };
                         let idx = items.len();
                         index_by_id.insert(event_id.clone(), idx);
@@ -2447,15 +2550,17 @@ async fn aggregate_events_with(
                             kind,
                         );
                         if redacted_ids.contains(&event_id) {
-                            item.redact(redacted_by.get(&event_id).cloned());
+                            item.redact(
+                                redacted_because.get(&event_id).cloned().unwrap_or_default(),
+                            );
                         }
                         items.push(item);
                     }
 
                     AnySyncStateEvent::BeaconInfo(beacon_ev) => {
-                        let deleter = match &beacon_ev {
-                            SyncStateEvent::Redacted(_) => extract_redacted_by(&raw),
-                            SyncStateEvent::Original(_) => None,
+                        let because = match &beacon_ev {
+                            SyncStateEvent::Redacted(_) => convert::redacted_because(&raw),
+                            SyncStateEvent::Original(_) => Because::default(),
                         };
                         let kind = match beacon_ev {
                             SyncStateEvent::Original(ev) if ev.content.live => {
@@ -2474,33 +2579,46 @@ async fn aggregate_events_with(
                             encryption_info,
                             kind,
                         );
-                        item.redacted_by = deleter;
+                        item.because = because;
                         if redacted_ids.contains(&event_id) {
-                            item.redact(redacted_by.get(&event_id).cloned());
+                            item.redact(
+                                redacted_because.get(&event_id).cloned().unwrap_or_default(),
+                            );
                         }
                         items.push(item);
                     }
 
                     other => {
-                        let et = other.event_type().to_string();
+                        let what = other.event_type();
                         if matches!(
-                            et.as_str(),
-                            "m.room.name"
-                                | "m.room.topic"
-                                | "m.room.avatar"
-                                | "m.room.encryption"
-                                | "m.room.create"
+                            what,
+                            StateEventType::RoomName
+                                | StateEventType::RoomTopic
+                                | StateEventType::RoomAvatar
+                                | StateEventType::RoomEncryption
+                                | StateEventType::RoomCreate
                         ) {
+                            let continues = matches!(
+                                &other,
+                                AnySyncStateEvent::RoomCreate(SyncStateEvent::Original(created))
+                                    if convert::leads_back(&created.content)
+                            );
                             let idx = items.len();
                             index_by_id.insert(event_id.clone(), idx);
-                            items.push(AggItem::new(
-                                event_id,
+                            let mut item = AggItem::new(
+                                event_id.clone(),
                                 sender,
                                 timestamp,
                                 raw,
                                 encryption_info,
-                                AggKind::OtherState(et),
-                            ));
+                                AggKind::OtherState { what, continues },
+                            );
+                            if redacted_ids.contains(&event_id) {
+                                item.redact(
+                                    redacted_because.get(&event_id).cloned().unwrap_or_default(),
+                                );
+                            }
+                            items.push(item);
                         }
                     }
                 }
@@ -2538,6 +2656,7 @@ async fn aggregate_events_with(
     Aggregated {
         items,
         index_by_id,
+        device: unknown_device(),
         #[cfg(test)]
         lookup_steps,
     }
@@ -2549,7 +2668,7 @@ async fn apply_pending_on_insert(
     event_id: &OwnedEventId,
     bundled: Option<StoredEdit>,
     redacted_ids: &HashSet<OwnedEventId>,
-    redacted_by: &HashMap<OwnedEventId, OwnedUserId>,
+    redacted_because: &HashMap<OwnedEventId, Because>,
     reactions_by_target: &HashMap<OwnedEventId, TargetIndex<StoredReaction>>,
     pending_edits: &mut HashMap<OwnedEventId, TargetIndex<(usize, StoredEdit)>>,
     valid_edits: &mut HashMap<OwnedEventId, ValidEdits>,
@@ -2573,7 +2692,7 @@ async fn apply_pending_on_insert(
             }
             let _ = pending;
         }
-        item.redact(redacted_by.get(event_id).cloned());
+        item.redact(redacted_because.get(event_id).cloned().unwrap_or_default());
         return;
     }
     if let Some(rxns) = reactions_by_target.get(event_id) {
@@ -2667,11 +2786,12 @@ fn apply_winning_edit(
 
     let orig_snapshot = item.kind.clone();
     let applied = match (&edit.kind, &mut item.kind) {
-        (EditKind::RoomMessage(new_content), AggKind::Message { msgtype }) => {
+        (EditKind::RoomMessage(new_content), AggKind::Message { msgtype, mentions }) => {
             let mut next = new_content.msgtype.clone();
             // Edits never carry reply fallback (matches `matrix-sdk-ui` `Message::apply_edit`).
             next.sanitize(HtmlSanitizerMode::Compat, RemoveReplyFallback::No);
             *msgtype = next;
+            mentions.clone_from(&new_content.mentions);
             item.edited = true;
             true
         }
@@ -2702,19 +2822,15 @@ fn extract_thread_root(relates_to: Option<&RelationWithoutReplacement>) -> Optio
     }
 }
 
-fn extract_redacted_by(raw: &Raw<AnySyncTimelineEvent>) -> Option<OwnedUserId> {
-    #[derive(serde::Deserialize)]
-    struct Unsigned {
-        redacted_because: Option<Because>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Because {
-        sender: Option<OwnedUserId>,
-    }
-    raw.get_field::<Unsigned>("unsigned")
-        .ok()
-        .flatten()
-        .and_then(|u| u.redacted_because?.sender)
+/// Whether `event` is encrypted the way messages in rooms are: only then the reason why it
+/// cannot be read says anything.
+fn in_a_rooms_way(event: &AnySyncTimelineEvent) -> bool {
+    matches!(
+        event,
+        AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomEncrypted(
+            SyncMessageLikeEvent::Original(event),
+        )) if matches!(event.content.scheme, EncryptedEventScheme::MegolmV1AesSha2(_))
+    )
 }
 
 fn extract_bundled_thread_summary(raw: &Raw<AnySyncTimelineEvent>) -> Option<AggThreadSummary> {
@@ -2904,15 +3020,16 @@ pub(in crate::matrix) struct Vouched {
 pub(in crate::matrix) async fn vouched(
     raw: Vec<TimelineEvent>,
     rules: &RoomVersionRules,
-    room: Option<&Room>,
+    room: Option<&mut InRoom<'_>>,
     own: &UserId,
     ignored: &HashSet<OwnedUserId>,
 ) -> Vec<Vouched> {
     let mut yielder = Yielder::new();
-    let aggregated = aggregate_events(raw, rules, &mut yielder).await;
+    let mut aggregated = aggregate_events(raw, rules, &mut yielder).await;
     let mut profiles = Profiles::default();
     if let Some(room) = room {
-        load_profiles_into(room, &aggregated.items, &mut profiles, &mut yielder).await;
+        load_profiles_into(room.room, &aggregated.items, &mut profiles, &mut yielder).await;
+        aggregated.device = room.device(&aggregated.items).await;
     }
     let now = crate::time::Zone::Local.now();
     aggregated
@@ -2920,15 +3037,15 @@ pub(in crate::matrix) async fn vouched(
         .iter()
         .filter_map(|item| {
             let said = match &item.kind {
-                AggKind::Message { msgtype } => Said::Message(Box::new(msgtype.clone())),
+                AggKind::Message { msgtype, .. } => Said::Message(Box::new(msgtype.clone())),
                 AggKind::Sticker(_) => Said::Sticker,
                 AggKind::Poll(_) => Said::Poll,
                 AggKind::Redacted => Said::Redacted,
-                AggKind::UnableToDecrypt => Said::Undecryptable,
+                AggKind::UnableToDecrypt(_) => Said::Undecryptable,
                 AggKind::UnsupportedMessage => Said::Unknown,
                 AggKind::MembershipChange { .. }
                 | AggKind::ProfileChange
-                | AggKind::OtherState(_)
+                | AggKind::OtherState { .. }
                 | AggKind::Call
                 | AggKind::UnreadableEvent => return None,
             };
@@ -2942,7 +3059,7 @@ pub(in crate::matrix) async fn vouched(
         .collect()
 }
 
-// ----- Converting aggregated items to `Message` (matching `convert::event_message`) -----
+// ----- Aggregated items as `Message`s: what they say goes through `convert::say` -----
 
 async fn build_messages(
     aggregated: &Aggregated,
@@ -2987,32 +3104,13 @@ fn convert_agg_item(
         return None;
     }
 
-    let sender_profile = profile_details(profiles, &item.sender);
-    let sender = convert::display_name(&sender_profile, &item.sender);
-    let sender_ambiguous = convert::ambiguous(&sender_profile);
-    let shown = convert::shown_name(&sender_profile, &item.sender);
-    let when = convert::local_time(item.timestamp);
-
+    let profile = profile_details(profiles, &item.sender);
     let mut message = Message {
         id: item.event_id.to_string(),
         item: Some(ItemRef::Event(item.event_id.to_string())),
-        state: SendState::Sent,
-        time: when
-            .as_ref()
-            .map(|t| t.strftime("%H:%M").to_string())
-            .unwrap_or_default(),
-        day: when
-            .as_ref()
-            .map(|t| convert::day_label(t, now))
-            .unwrap_or_default(),
-        date: when.map(|t| t.date()),
-        sent_at: Some(u64::from(item.timestamp.get())),
-        encrypted: item.encryption_info.is_some() || matches!(item.kind, AggKind::UnableToDecrypt),
-        own: is_own,
-        sender,
-        sender_id: Some(item.sender.to_string()),
-        sender_ambiguous,
-        ..Message::default()
+        encrypted: item.encryption_info.is_some()
+            || matches!(item.kind, AggKind::UnableToDecrypt(_)),
+        ..convert::begun(&item.sender, &profile, item.timestamp, is_own, now)
     };
 
     if item.is_msg_like() {
@@ -3020,43 +3118,19 @@ fn convert_agg_item(
             .reactions
             .entries
             .iter()
-            .filter_map(|(key, senders)| {
-                let count = senders.iter().filter(|u| !ignored.contains(*u)).count() as u32;
-                let ours = senders.contains(own);
-                (count > 0).then(|| Reaction {
-                    key: key.clone(),
-                    count,
-                    own: ours,
-                    failed: false,
-                })
-            })
+            .filter_map(|(key, senders)| convert::reaction(key, senders, own, ignored))
             .collect();
 
         if let Some(reply_id) = &item.in_reply_to {
-            message.reply_event = Some(reply_id.to_string());
-            match aggregated
+            let original = aggregated
                 .index_by_id
                 .get(reply_id)
-                .map(|&idx| &aggregated.items[idx])
-            {
-                Some(original) if ignored.contains(&original.sender) => {
-                    message.reply_to =
-                        Some((String::new(), "message from ignored user".to_owned()));
-                }
-                Some(original) => {
-                    let orig_profile = profile_details(profiles, &original.sender);
-                    message.reply_to = Some((
-                        convert::shown_name(&orig_profile, &original.sender),
-                        original
-                            .reply_quote_body()
-                            .unwrap_or_else(|| "a message".to_owned()),
-                    ));
-                    message.reply_sender = Some(original.sender.to_string());
-                }
-                None => {
-                    message.reply_to = Some((String::new(), "an earlier message".to_owned()));
-                }
-            }
+                .map(|&idx| &aggregated.items[idx]);
+            let by = original.map(|original| profile_details(profiles, &original.sender));
+            let original = original
+                .zip(by.as_ref())
+                .map(|(original, by)| (&*original.sender, by, original.said()));
+            convert::answers(&mut message, reply_id, original, ignored);
         }
 
         if let Some(summary) = &item.thread_summary
@@ -3091,226 +3165,83 @@ fn convert_agg_item(
         }
     }
 
-    match &item.kind {
-        AggKind::Message { msgtype } => {
-            message.edited = item.edited;
-            #[expect(clippy::wildcard_enum_match_arm, reason = "foreign ruma MessageType")]
-            {
-                message.body = match msgtype {
-                    MessageType::Emote(c) => {
-                        message.kind = MsgKind::Emote;
-                        message.html = convert::bounded_html(c.formatted.as_ref());
-                        c.body.clone()
-                    }
-                    MessageType::Text(c) => {
-                        message.html = convert::bounded_html(c.formatted.as_ref());
-                        c.body.clone()
-                    }
-                    MessageType::Notice(c) => {
-                        message.kind = MsgKind::Notice;
-                        message.html = convert::bounded_html(c.formatted.as_ref());
-                        c.body.clone()
-                    }
-                    MessageType::ServerNotice(c) => {
-                        message.kind = MsgKind::Notice;
-                        c.body.clone()
-                    }
-                    MessageType::Image(c) => {
-                        let image = convert::image_info(
-                            c.source.clone(),
-                            c.filename(),
-                            c.caption(),
-                            c.info.as_deref(),
-                        );
-                        let text = convert::image_fallback(&image);
-                        message.image = Some(image);
-                        text
-                    }
-                    MessageType::File(c) => {
-                        let size = c.info.as_ref().and_then(|info| info.size);
-                        convert::attach_media(
-                            &mut message,
-                            MediaKind::File,
-                            "📎",
-                            &c.source,
-                            c.filename(),
-                            c.caption(),
-                            size,
-                            None,
-                            None,
-                        )
-                    }
-                    MessageType::Video(c) => {
-                        convert::attach_video(&mut message, c, Some(&item.raw))
-                    }
-                    MessageType::Audio(c) => {
-                        let is_voice = c.voice.is_some();
-                        let (kind, icon) = if is_voice {
-                            (MediaKind::Voice, "🎤")
-                        } else {
-                            (MediaKind::Audio, "🔊")
-                        };
-                        let meta = convert::audio_meta(c);
-                        let duration = meta.duration;
-                        let waveform = convert::waveform_bars(&meta.waveform);
-                        let size = c.info.as_ref().and_then(|info| info.size);
-                        let summary = convert::attach_media(
-                            &mut message,
-                            kind,
-                            icon,
-                            &c.source,
-                            c.filename(),
-                            c.caption(),
-                            size,
-                            duration,
-                            waveform.as_deref(),
-                        );
-                        if let Some(file) = &mut message.file {
-                            file.audio = Some(Arc::new(meta));
-                        }
-                        summary
-                    }
-                    MessageType::Location(c) => convert::format_location(c),
-                    other => other.body().to_owned(),
-                };
-            }
-        }
-
-        AggKind::Sticker(sticker) => {
-            let (image, body) = convert::sticker_parts(sticker);
-            message.body = body;
-            message.image = Some(image);
-        }
-
-        AggKind::Poll(poll) => {
-            let mut ordered: Vec<&StoredPollResponse> = poll.responses.values().collect();
-            ordered.sort_unstable_by_key(|r| r.seq);
-            let compiled = compile_unstable_poll_results(
-                &poll.poll_start,
-                ordered.into_iter().map(|r| PollResponseData {
-                    sender: &r.sender,
-                    origin_server_ts: r.timestamp,
-                    selections: &r.answers,
-                }),
-                poll.end_time,
-            );
-            let votes: HashMap<String, Vec<OwnedUserId>> = compiled
-                .into_iter()
-                .map(|(id, users)| {
-                    (
-                        id.to_owned(),
-                        users.into_iter().map(ToOwned::to_owned).collect(),
-                    )
-                })
-                .collect();
-            let disclosed = matches!(poll.poll_start.kind, PollKind::Disclosed);
-            let answers: Vec<(String, String)> = poll
-                .poll_start
-                .answers
-                .iter()
-                .map(|a| (a.id.clone(), a.text.clone()))
-                .collect();
-            convert::convert_poll_parts(
-                &mut message,
-                &poll.poll_start.question.text,
-                disclosed,
-                poll.poll_start.max_selections.into(),
-                answers,
-                &votes,
-                poll.end_time.is_some(),
-                poll.has_been_edited,
-                false,
-                own,
-                ignored,
-            );
-        }
-
-        AggKind::Redacted => {
-            message.kind = MsgKind::Redacted;
-            message.body = "Message deleted".to_owned();
-            message.deleted = Some(Deletion {
-                reason: None,
-                by: match item.redacted_by.as_ref() {
-                    Some(user) if user == &item.sender => DeletedBy::Sender,
-                    Some(user) if user == own => DeletedBy::Us,
-                    Some(user) => DeletedBy::Other {
-                        user_id: user.to_string(),
-                        name: sanitize_line(user.as_str()),
-                    },
-                    None => DeletedBy::Sender,
-                },
-            });
-        }
-
-        AggKind::UnableToDecrypt => {
-            message.kind = MsgKind::Undecryptable;
-            message.body.clear();
-        }
-
+    let says = match &item.kind {
+        AggKind::Message { msgtype, mentions } => Says::Message {
+            content: msgtype,
+            mentions: mentions.as_ref(),
+            edited: item.edited,
+            sent: Some(&item.raw),
+        },
+        AggKind::Sticker(sticker) => Says::Sticker(sticker),
+        AggKind::Poll(poll) => Says::Poll(poll_with_votes(poll)),
+        AggKind::Redacted => Says::Deleted {
+            by: Deleter::of(item.because.by.as_deref(), &item.sender, own),
+            reason: item.because.reason.as_deref(),
+        },
+        AggKind::UnableToDecrypt(info) => Says::Locked(convert::utd_why(
+            info.as_deref()
+                .map(|info| UtdCause::determine(&item.raw, aggregated.device, info)),
+        )),
         AggKind::MembershipChange {
             user_id,
             display_name,
             change,
             is_invite,
-        } => {
-            let (name, who) = if user_id == &item.sender {
-                (message.sender.clone(), shown.clone())
-            } else {
-                let name = display_name
-                    .as_deref()
-                    .map(sanitize_line)
-                    .filter(|name| !crate::text::is_blank(name))
-                    .unwrap_or_else(|| sanitize_line(user_id.localpart()));
-                (name.clone(), name)
-            };
-            message.subject = Some((name, user_id.to_string()));
-            let what = convert::membership_change_text(*change, *is_invite, &shown);
-            message.kind = MsgKind::System;
-            message.body = format!("{who} {what}");
-        }
+        } => Says::Membership {
+            user: user_id,
+            name: display_name.clone(),
+            change: *change,
+            invites: *is_invite,
+        },
+        AggKind::ProfileChange => Says::Profile,
+        AggKind::OtherState { what, continues } => Says::State {
+            what: what.clone(),
+            continues: *continues,
+        },
+        AggKind::Call => Says::Call,
+        AggKind::UnsupportedMessage => Says::Unsupported,
+        AggKind::UnreadableEvent => Says::Unreadable,
+    };
+    convert::say(message, says, &item.sender, &profile, own, ignored)
+}
 
-        AggKind::ProfileChange => {
-            message.subject = Some((message.sender.clone(), item.sender.to_string()));
-            message.kind = MsgKind::System;
-            message.body = format!("{shown} updated their profile");
-        }
-
-        AggKind::OtherState(event_type) => {
-            let what = match event_type.as_str() {
-                "m.room.name" => "the room name",
-                "m.room.topic" => "the topic",
-                "m.room.avatar" => "the room picture",
-                "m.room.encryption" => "encryption (now on)",
-                "m.room.create" => {
-                    message.subject = Some((message.sender.clone(), item.sender.to_string()));
-                    message.kind = MsgKind::System;
-                    message.body = format!("{shown} created the room");
-                    return Some(sanitize_final(message));
-                }
-                _ => return None,
-            };
-            message.subject = Some((message.sender.clone(), item.sender.to_string()));
-            message.kind = MsgKind::System;
-            message.body = format!("{shown} changed {what}");
-        }
-
-        AggKind::Call => {
-            message.subject = Some((message.sender.clone(), item.sender.to_string()));
-            message.kind = MsgKind::System;
-            message.body = format!("{shown} started a call");
-        }
-
-        AggKind::UnsupportedMessage => {
-            message.body = "[unsupported message]".to_owned();
-        }
-
-        AggKind::UnreadableEvent => {
-            message.kind = MsgKind::System;
-            message.body = "An event this app cannot read".to_owned();
-        }
+/// `poll` with the votes that count.
+fn poll_with_votes(poll: &AggPoll) -> convert::Poll {
+    let mut ordered: Vec<&StoredPollResponse> = poll.responses.values().collect();
+    ordered.sort_unstable_by_key(|r| r.seq);
+    let compiled = compile_unstable_poll_results(
+        &poll.poll_start,
+        ordered.into_iter().map(|r| PollResponseData {
+            sender: &r.sender,
+            origin_server_ts: r.timestamp,
+            selections: &r.answers,
+        }),
+        poll.end_time,
+    );
+    let votes = compiled
+        .into_iter()
+        .map(|(id, users)| {
+            (
+                id.to_owned(),
+                users.into_iter().map(ToOwned::to_owned).collect(),
+            )
+        })
+        .collect();
+    convert::Poll {
+        question: poll.poll_start.question.text.clone(),
+        disclosed: matches!(poll.poll_start.kind, PollKind::Disclosed),
+        max_selections: poll.poll_start.max_selections.into(),
+        answers: poll
+            .poll_start
+            .answers
+            .iter()
+            .map(|a| (a.id.clone(), a.text.clone()))
+            .collect(),
+        votes,
+        ended: poll.end_time.is_some(),
+        edited: poll.has_been_edited,
+        editable: false,
     }
-
-    Some(sanitize_final(message))
 }
 
 fn map_membership_change(change: &RumaMembershipChange<'_>) -> MembershipChange {
@@ -3339,27 +3270,15 @@ fn map_membership_change(change: &RumaMembershipChange<'_>) -> MembershipChange 
     }
 }
 
-fn sanitize_final(mut message: Message) -> Message {
-    message.sender = sanitize_line(&message.sender);
-    message.body = sanitize(&message.body);
-    if let Some((sender, quoted)) = &mut message.reply_to {
-        *sender = sanitize_line(sender);
-        *quoted = sanitize_line(quoted);
-    }
-    for reaction in &mut message.reactions {
-        reaction.key = sanitize_line(&reaction.key);
-    }
-    message
-}
-
 #[cfg(test)]
 mod tests {
-    use matrix_sdk::deserialized_responses::{UnableToDecryptInfo, UnableToDecryptReason};
+    use matrix_sdk::deserialized_responses::UnableToDecryptReason;
     use matrix_sdk::ruma::{RoomVersionId, user_id};
     use serde_json::{Value, json};
 
     use super::*;
     use crate::collect::tests::AT;
+    use crate::model::{DeletedBy, Deletion, MsgKind};
     use crate::time::Zone;
 
     fn rules() -> RoomVersionRules {
@@ -3419,9 +3338,9 @@ mod tests {
     ) -> (String, usize) {
         let now = crate::collect::tests::written_at();
         let stop = AtomicBool::new(false);
-        let (buf, count) = super::super::write_to_slice(
+        let (buf, count) = super::super::tests::write_to(
             Vec::new(),
-            messages,
+            || messages.iter().cloned(),
             members,
             since,
             cut,
@@ -3431,6 +3350,234 @@ mod tests {
         )
         .unwrap();
         (String::from_utf8(buf).unwrap(), count)
+    }
+
+    /// The messages of `events` (oldest first) as `@alice:example.org` has them.
+    async fn made_of(events: Vec<TimelineEvent>) -> Vec<Message> {
+        messages_from(
+            events,
+            &rules(),
+            None,
+            user_id!("@alice:example.org"),
+            &HashSet::new(),
+            &Zone::Local.now(),
+            &mut Profiles::default(),
+            &mut Yielder::new(),
+        )
+        .await
+    }
+
+    const BOB: &str = "@bob:example.org";
+
+    /// The deletion of the event `id` by `sender`, as the server tells it.
+    fn redaction(id: &str, sender: &str, reason: Option<&str>) -> Value {
+        let mut content = json!({ "redacts": id });
+        if let Some(reason) = reason {
+            content["reason"] = json!(reason);
+        }
+        json!({
+            "type": "m.room.redaction", "event_id": format!("{id}-gone"), "sender": sender,
+            "origin_server_ts": AT + 60_000, "redacts": id, "content": content,
+        })
+    }
+
+    /// A request to verify stands in an archive in the words the chat has for it, and a
+    /// reply to it quotes ours, too: the text it brings is for apps that do not know what
+    /// it is, and says so.
+    #[tokio::test]
+    async fn a_request_to_verify_and_a_reply_to_it_are_in_the_chats_words() {
+        let mut request = msg_json("$request", BOB, AT, "Your client does not support this");
+        request["content"] = json!({
+            "msgtype": "m.key.verification.request", "body": request["content"]["body"],
+            "from_device": "BOB", "methods": ["m.sas.v1"], "to": "@alice:example.org",
+        });
+        let mut reply = msg_json("$reply", "@alice:example.org", AT + 1, "on my way");
+        reply["content"]["m.relates_to"] = json!({ "m.in_reply_to": { "event_id": "$request" } });
+        let messages = made_of(vec![plain_ev(request), plain_ev(reply)]).await;
+        assert_eq!(messages[0].body, "Asked to verify");
+        assert_eq!(messages[0].kind, MsgKind::Notice);
+        assert_eq!(
+            messages[1].reply_to,
+            Some(("bob".to_owned(), "asked to verify".to_owned()))
+        );
+        let (file, _) = render_messages(messages, &[], None, None);
+        assert!(file.contains("Asked to verify"), "{file}");
+        assert!(file.contains("bob: asked to verify"), "{file}");
+        assert!(!file.contains("does not support"), "{file}");
+    }
+
+    /// The first line of a room that was made by an upgrade says so, as in the chat, and
+    /// leads back. Nothing is left to lead anywhere once it is deleted.
+    #[tokio::test]
+    async fn the_archive_of_a_room_made_by_an_upgrade_says_so() {
+        let created = |old: Value| {
+            plain_ev(json!({
+                "type": "m.room.create", "event_id": "$create", "sender": BOB,
+                "origin_server_ts": AT, "state_key": "",
+                "content": { "room_version": "11", "predecessor": old },
+            }))
+        };
+        let old = || json!({ "room_id": "!old:example.org", "event_id": "$last" });
+        let messages = made_of(vec![created(old())]).await;
+        assert!(messages[0].continues);
+        let (file, _) = render_messages(messages, &[], None, None);
+        assert!(
+            file.contains("bob created this room to continue an older one"),
+            "{file}"
+        );
+
+        let nowhere = json!({ "room_id": "!old\u{202e}:example.org", "event_id": "$last" });
+        let gone = plain_ev(redaction("$create", BOB, None));
+        for events in [
+            vec![created(Value::Null)],
+            vec![created(nowhere)],
+            vec![created(old()), gone],
+        ] {
+            let messages = made_of(events).await;
+            assert!(!messages[0].continues);
+            assert_eq!(messages[0].body, "bob created the room");
+        }
+    }
+
+    /// A deleted message says why it was deleted, as in the chat: whether the server tells
+    /// it with the message or its deletion comes after it. The file says only that it was.
+    #[tokio::test]
+    async fn a_deleted_message_keeps_who_deleted_it_and_why() {
+        const MODERATOR: &str = "@mod:example.org";
+        let why = |message: &Message| {
+            let deleted = message.deleted.clone().expect("it is deleted");
+            let by = match deleted.by {
+                DeletedBy::Sender => "its sender".to_owned(),
+                DeletedBy::Us => "us".to_owned(),
+                DeletedBy::Other { user_id, .. } => user_id,
+            };
+            (by, deleted.reason)
+        };
+        for (reason, shown) in [
+            (Some("off  topic\n\u{202e}"), Some("off topic")),
+            (Some(" \u{1b}\u{202e}"), None),
+            (None, None),
+        ] {
+            let because = redaction("$1", MODERATOR, reason);
+            let mut emptied = msg_json("$1", BOB, AT, "");
+            emptied["content"] = json!({});
+            emptied["unsigned"] = json!({ "redacted_because": because });
+            let long_ago = vec![plain_ev(emptied)];
+            let later = vec![
+                plain_ev(msg_json("$1", BOB, AT, "a word too many")),
+                plain_ev(because.clone()),
+            ];
+            let first = vec![
+                plain_ev(because),
+                plain_ev(msg_json("$1", BOB, AT, "a word too many")),
+            ];
+            for events in [long_ago, later, first] {
+                let messages = made_of(events).await;
+                assert_eq!(
+                    why(&messages[0]),
+                    (MODERATOR.to_owned(), shown.map(str::to_owned))
+                );
+                let (file, _) = render_messages(messages, &[], None, None);
+                assert!(file.contains("*(message deleted)*"), "{file}");
+                assert!(!file.contains("topic"), "{file}");
+            }
+        }
+    }
+
+    /// A message that cannot be read says why, as far as its event tells. The file says
+    /// only that it could not be decrypted.
+    #[tokio::test]
+    async fn a_message_that_cannot_be_read_says_why() {
+        use matrix_sdk::deserialized_responses::WithheldCode;
+
+        use crate::model::UtdWhy;
+
+        let locked = |change: &dyn Fn(&mut Value), withheld_code: Option<WithheldCode>| {
+            let mut event: Value =
+                serde_json::from_str(utd_ev("$1", BOB, AT).raw().json().get()).unwrap();
+            change(&mut event);
+            TimelineEvent::from_utd(
+                serde_json::from_value(event).unwrap(),
+                UnableToDecryptInfo {
+                    session_id: Some("sess".to_owned()),
+                    reason: UnableToDecryptReason::MissingMegolmSession { withheld_code },
+                },
+            )
+        };
+        let as_it_is = |_: &mut Value| {};
+        let before = |event: &mut Value| event["unsigned"] = json!({ "membership": "leave" });
+        // As one device writes to another, not into a room.
+        let strange = |event: &mut Value| {
+            event["content"] = json!({
+                "algorithm": "m.olm.v1.curve25519-aes-sha2", "sender_key": "key", "ciphertext": {},
+            });
+        };
+        for (event, why) in [
+            (locked(&as_it_is, None), UtdWhy::NoKey),
+            (locked(&before, None), UtdWhy::SentBeforeJoin),
+            (locked(&strange, None), UtdWhy::Unsupported),
+            (
+                locked(&as_it_is, Some(WithheldCode::Unverified)),
+                UtdWhy::WithheldUnverified,
+            ),
+            (
+                locked(&as_it_is, Some(WithheldCode::Blacklisted)),
+                UtdWhy::Withheld,
+            ),
+        ] {
+            let messages = made_of(vec![event]).await;
+            assert_eq!(messages[0].kind, MsgKind::Undecryptable);
+            assert_eq!(messages[0].utd, Some(why));
+            assert_eq!(messages[0].body, why.text());
+            let (file, _) = render_messages(messages, &[], None, None);
+            assert!(file.contains("*(could not be decrypted)*"), "{file}");
+            assert!(!file.contains(why.text()), "{file}");
+        }
+    }
+
+    /// Whom a message mentions goes with it; after an edit, whom the edit does.
+    #[tokio::test]
+    async fn a_message_keeps_whom_it_mentions() {
+        let mut said = msg_json("$1", BOB, AT, "look");
+        said["content"]["m.mentions"] = json!({ "user_ids": ["@alice:example.org"] });
+        let mut edit = msg_json("$2", BOB, AT + 1, "* look here");
+        edit["content"]["m.new_content"] =
+            json!({ "msgtype": "m.text", "body": "look here", "m.mentions": { "room": true } });
+        edit["content"]["m.relates_to"] = json!({ "rel_type": "m.replace", "event_id": "$1" });
+
+        let messages = made_of(vec![plain_ev(said.clone())]).await;
+        let mentions = messages[0].mentions.as_ref().expect("somebody");
+        assert!(mentions.user_ids.contains(user_id!("@alice:example.org")));
+        assert!(!mentions.room);
+
+        let edited = vec![plain_ev(said.clone()), plain_ev(edit.clone())];
+        let messages = made_of(edited).await;
+        let mentions = messages[0].mentions.as_ref().expect("everybody");
+        assert!(mentions.user_ids.is_empty());
+        assert!(mentions.room);
+
+        // The edit is gone: whom the message named at first.
+        let gone = plain_ev(redaction("$2", BOB, None));
+        let messages = made_of(vec![plain_ev(said), plain_ev(edit), gone]).await;
+        let mentions = messages[0].mentions.as_ref().expect("somebody again");
+        assert!(mentions.user_ids.contains(user_id!("@alice:example.org")));
+    }
+
+    /// Nothing is told any more of what a deleted invitation held: not that it was the
+    /// second one.
+    #[tokio::test]
+    async fn a_repeated_invitation_that_was_deleted_is_only_a_change() {
+        let carol = json!({ "membership": "invite", "displayname": "Carol" });
+        let again = plain_ev(json!({
+            "type": "m.room.member", "event_id": "$again", "sender": BOB,
+            "origin_server_ts": AT, "state_key": "@carol:example.org", "content": carol,
+            "unsigned": { "prev_content": carol },
+        }));
+        let messages = made_of(vec![again.clone()]).await;
+        assert_eq!(messages[0].body, "Carol was invited again by bob");
+        let gone = plain_ev(redaction("$again", BOB, None));
+        let messages = made_of(vec![again, gone]).await;
+        assert_eq!(messages[0].body, "carol changed membership");
     }
 
     #[tokio::test]
