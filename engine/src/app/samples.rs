@@ -1059,6 +1059,7 @@ samples! {
         change: Change::Invite,
         result: Err(InviteFailed {
             text: text("Not allowed"),
+            look: false,
             sharing: false,
             doubt: None,
             to_be_read: false,
