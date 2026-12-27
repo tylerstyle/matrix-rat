@@ -62,8 +62,15 @@ impl App {
             true => Context::Timeline,
             false => self.focus_context(),
         };
-        let action = self.keymap.lookup(context, key);
-        action.is_some_and(|it| opened_by.contains(&it) && it.available_on(self.platform))
+        // The find bar opens the palette and the settings by the key that does so everywhere,
+        // also where the pane below has another use for it.
+        [
+            self.keymap.lookup(context, key),
+            self.keymap.lookup_from_find_bar(code, mods),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|it| opened_by.contains(&it) && it.available_on(self.platform))
     }
 
     /// Closes the window whose key was pressed again, and not only the page it shows.

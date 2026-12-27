@@ -332,7 +332,7 @@ fn settings_hint(app: &App, menu: &SettingsMenu) -> std::borrow::Cow<'static, st
         return why.into();
     }
     if setting != Setting::Notifications || !app.platform.is_browser() {
-        return setting.hint_for(app.platform).into();
+        return setting.hint_with(app.platform, &app.keymap);
     }
     let hint = match app.notification_permission {
         NotificationPermission::Default => setting.hint_for(app.platform),
