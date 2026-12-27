@@ -706,6 +706,7 @@ async fn what_is_written_right_after_we_joined_is_told_and_counted_once_on_a_ser
 
 /// At a real server: bob writes in a room, one message after the other, and ann joins it in the
 /// app meanwhile, on his invitation. She is told of what he writes from then on, and counts that.
+/// (What he wrote since the invitation comes with the join.)
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a local homeserver"]
 async fn what_was_written_before_we_joined_is_not_told_on_a_server() {
@@ -742,10 +743,6 @@ async fn what_was_written_before_we_joined_is_not_told_on_a_server() {
         // (Who comes later sees what was written before.)
         create.preset = Some(RoomPreset::PrivateChat);
         let room = bob.create_room(create).await.expect("a room");
-        for n in 0..12 {
-            let content = RoomMessageEventContent::text_plain(format!("before {n}"));
-            room.send(content).await.expect("bob writes");
-        }
         room.invite_user_by_id(&me).await.expect("bob invites ann");
         let id = room.room_id().to_string();
         let summary = |event: MatrixEvent| match event {
@@ -756,6 +753,10 @@ async fn what_was_written_before_we_joined_is_not_told_on_a_server() {
         let listed = async { while !summary(said(events.recv().await)).is_some_and(invited) {} };
         let ended = tokio::time::timeout(AT_MOST, listed).await;
         ended.expect("the invitation is there");
+        for n in 0..12 {
+            let content = RoomMessageEventContent::text_plain(format!("before {n}"));
+            room.send(content).await.expect("bob writes");
+        }
         worker.send(MatrixCmd::Join {
             room_id: id.clone(),
         });
