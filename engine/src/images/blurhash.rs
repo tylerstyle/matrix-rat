@@ -305,7 +305,7 @@ impl Previews {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 impl crate::app::fresh::Holds for Previews {
     fn count(&self) -> usize {
         self.0.len()

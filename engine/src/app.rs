@@ -20,7 +20,7 @@ mod emotes;
 mod external_editor;
 mod files;
 mod first_room;
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 pub(crate) mod fresh;
 mod fs_query;
 mod gallery;
@@ -62,7 +62,7 @@ mod rooms;
 mod rooms_bar;
 mod rowguard;
 mod safety;
-#[cfg(any(test, feature = "fuzzing"))]
+#[cfg(all(any(test, feature = "fuzzing"), not(target_family = "wasm")))]
 mod samples;
 mod saved;
 pub mod search;

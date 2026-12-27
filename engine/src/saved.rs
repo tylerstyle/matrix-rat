@@ -1062,7 +1062,7 @@ impl std::fmt::Debug for SavedState {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 crate::app::fresh::fields!(SavedStore {
     items,
     stored,

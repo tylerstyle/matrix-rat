@@ -1811,7 +1811,7 @@ fn same_picked_attachment(a: &Chosen, b: &Chosen) -> bool {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 crate::app::fresh::fields!(AttachState {
     pending,
     stash,

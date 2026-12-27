@@ -446,7 +446,7 @@ impl IdentitiesPopup {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 crate::app::fresh::fields!(Identities {
     watch,
     next_watch,

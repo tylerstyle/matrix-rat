@@ -206,7 +206,7 @@ fn is_click(mouse: &MouseEvent) -> bool {
     mouse.kind == MouseEventKind::Down(MouseButton::Left)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 crate::app::fresh::fields!(Clicks { last, once_more });
 
 #[cfg(test)]

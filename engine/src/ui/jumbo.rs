@@ -476,7 +476,7 @@ fn draw_small(frame: &mut Frame, app: &mut App, area: Rect, block: &Block) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 crate::app::fresh::fields!(Jumbo {
     pending,
     standing,

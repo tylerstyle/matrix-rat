@@ -1016,7 +1016,7 @@ impl App {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 crate::app::fresh::fields!(NotesState {
     notes,
     transcribe_command,

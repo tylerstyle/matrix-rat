@@ -1553,7 +1553,7 @@ enum FsFailureKind {
     StillReading,
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 crate::app::fresh::fields!(FsQueryState {
     async_mode,
     next_id,

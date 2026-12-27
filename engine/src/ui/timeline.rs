@@ -2808,7 +2808,7 @@ fn corner_pills(
     pills
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 crate::app::fresh::fields!(RowCache {
     key,
     rows,
@@ -2818,7 +2818,7 @@ crate::app::fresh::fields!(RowCache {
     anchor,
 });
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 crate::app::fresh::fields!(RowKey {
     room,
     messages,

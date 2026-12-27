@@ -2915,7 +2915,7 @@ mod late;
 #[cfg(test)]
 mod orders;
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 crate::app::fresh::fields!(Drafts {
     stored,
     seen,
@@ -2937,7 +2937,7 @@ crate::app::fresh::fields!(Drafts {
     sent_by_us,
 });
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 crate::app::fresh::fields!(OfflineDrafts {
     active_owner,
     by_owner,

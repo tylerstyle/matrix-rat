@@ -584,7 +584,7 @@ impl App {
 /// While switching: the row waits for the browser or the server.
 const CHECKING_SWITCH: &str = "Waiting for the browser and your server.";
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 crate::app::fresh::fields!(PushState {
     wanted,
     support,

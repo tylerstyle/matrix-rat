@@ -3820,7 +3820,7 @@ pub fn reconcile_oriented_size(original: (u32, u32), bitmap_size: (u32, u32)) ->
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 crate::app::fresh::fields!(ImageStore {
     graphics,
     entries,

@@ -700,7 +700,7 @@ impl TranslateFound {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 crate::app::fresh::fields!(Notes {
     map,
     next_seq,

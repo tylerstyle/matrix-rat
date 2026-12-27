@@ -391,7 +391,7 @@ mod kept_by_windows {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 crate::app::fresh::fields!(Asking {
     open,
     in_frame,

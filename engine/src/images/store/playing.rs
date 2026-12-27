@@ -1262,7 +1262,7 @@ fn stop(id: u32) -> String {
     format!("\x1b_Ga=a,q=2,i={id},s=1\x1b\\")
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 crate::app::fresh::fields!(Playing {
     mode,
     browser,
