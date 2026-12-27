@@ -365,6 +365,10 @@ at all is answered by the key that asked it, be it `Enter`, `Del` or another. An
 a window, began a reply or opened a room does not send what stands in the message box, nor run a
 command there, while it is still down; the next one does, in the same way.
 
+A double click, or a tap that lands twice, answers no question either: another click at the same
+place, or on the same button, counts 0.7 seconds after the one that asked. Elsewhere it counts at
+once.
+
 | Command | Does |
 |---|---|
 | `/join <room>` | opens a room you are in, or shows the preview of one you are not in, to join from; `<room>` is `#name:server`, a room ID or a link |

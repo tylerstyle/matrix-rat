@@ -167,7 +167,8 @@ impl Screen {
     }
 
     /// Taps `words` twice on the same cell: after the first tap, and `between` for what else
-    /// happens then, the screen holds `question`; what the second tap sent is returned.
+    /// happens then, the screen holds `question`, also after a tap right after the first; what
+    /// the second one sent is returned.
     /// `None` where the words are out of sight.
     fn tap_twice(
         &mut self,
@@ -193,6 +194,13 @@ impl Screen {
         assert!(self.find(question).is_some(), "{}", self.text());
         assert_eq!(self.app.hits.at(at.0, at.1), target, "{}", self.text());
         self.sent();
+        // A finger that bounces, or a double click: nobody has read the question yet.
+        self.app.click_right_after();
+        self.tap(at);
+        let sent = self.sent();
+        assert!(sent.is_empty(), "{sent:?}");
+        assert!(self.find(question).is_some(), "{}", self.text());
+        self.app.clicks_apart();
         self.tap(at);
         self.sent()
     }
@@ -787,6 +795,7 @@ fn log_out_does_not_ask_where_it_cannot_be_read() {
     for _ in 0..3 {
         screen.tap(at);
         assert_eq!(ui::question_words(&screen.app), None, "{}", screen.text());
+        screen.app.clicks_apart();
     }
     let sent = screen.sent();
     assert!(!sent.iter().any(|cmd| matches!(cmd, MatrixCmd::Logout)));
@@ -958,6 +967,161 @@ fn a_second_tap_on_the_same_role_gives_up_the_last_admins() {
     }
 }
 
+/// A window that asks, opened with a click on an entry of a menu: the second one of a double
+/// click neither answers it nor puts it away, wherever its buttons are.
+#[test]
+fn the_second_tap_of_a_double_one_settles_nothing_in_the_window_it_opened() {
+    const ENTRY: &str = "Delete with a reason";
+    for size in SIZES {
+        let mut screen = Screen::new(size);
+        let room = screen.app.active;
+        let messages = &mut screen.app.rooms[room].messages;
+        let own = messages.iter().rposition(|message| message.own).unwrap();
+        messages[own].item = Some(ItemRef::Event("$own".into()));
+        screen.app.timeline.selected = Some(own);
+        screen.app.set_focus(super::Pane::Timeline);
+        screen.draw();
+        screen.app.open_menu_by_key();
+        screen.draw();
+        screen.key(KeyCode::End);
+        while screen.find(ENTRY).is_none() {
+            screen.key(KeyCode::Up);
+            assert_ne!(open_at(&screen), 0, "{size:?}\n{}", screen.text());
+        }
+        let at = screen.find(ENTRY).unwrap();
+        screen.tap(at);
+        let asks = |screen: &Screen| matches!(screen.app.modal, Some(Modal::ReasonConfirm(_)));
+        assert!(asks(&screen), "{size:?}\n{}", screen.text());
+        screen.sent();
+        for (column, row) in [at, (at.0 + 1, at.1), (at.0, at.1.saturating_sub(1))] {
+            screen.app.click_right_after();
+            screen.tap((column, row));
+            let sent = screen.sent();
+            assert!(sent.is_empty(), "{size:?}: {sent:?}");
+            assert!(asks(&screen), "{size:?}\n{}", screen.text());
+        }
+    }
+}
+
+/// It is the second one of a double click only where the first one was: whoever goes on
+/// elsewhere means that, however quickly. And a question that is long there has another click
+/// answer it, also after one that was too quick.
+#[test]
+fn a_quick_tap_elsewhere_counts_and_a_later_one_answers() {
+    let clock = GivenClock::start();
+    let opened = || {
+        Screen::open((80, 24), "extra: room info populated", |app| {
+            let Some(Modal::RoomInfo(info)) = &mut app.modal else {
+                panic!("room info");
+            };
+            info.select(InfoRow::Leave);
+            info.reveal = true;
+        })
+    };
+    let leaves = |sent: &[MatrixCmd]| {
+        let leaves = |sent: &MatrixCmd| matches!(sent, MatrixCmd::Manage(ManageCmd::Leave { .. }));
+        sent.iter().any(leaves)
+    };
+    let asks = |screen: &Screen| screen.app.asks_again().is_some();
+
+    let mut screen = opened();
+    let at = screen.find("Leave room").unwrap();
+    screen.tap(at);
+    assert!(asks(&screen), "{}", screen.text());
+    let esc = screen.app.hits.rect_of(HitId::PopupEscape).unwrap();
+    screen.tap((esc.x, esc.y));
+    assert!(!asks(&screen), "{}", screen.text());
+
+    let mut screen = opened();
+    let at = screen.find("Leave room").unwrap();
+    screen.tap(at);
+    let quick = GUARD / 4;
+    for _ in 0..3 {
+        clock.pass(quick);
+        screen.tap(at);
+        let sent = screen.sent();
+        assert!(!leaves(&sent), "{sent:?}");
+        assert!(asks(&screen), "{}", screen.text());
+    }
+    // (Counted from the one that asked, not from the last.)
+    clock.pass(quick);
+    screen.tap(at);
+    let sent = screen.sent();
+    assert!(leaves(&sent), "{sent:?}\n{}", screen.text());
+}
+
+/// "Log out" on the form of an account that has to sign in again: what is kept here goes with
+/// it, and the second one of a double tap does not do that.
+#[test]
+fn a_second_tap_on_log_out_at_the_login_logs_out_but_not_right_after_the_first() {
+    let mut seen = 0;
+    for size in SIZES {
+        let mut screen = Screen::open(size, "extra: login reauth password", |app| {
+            let Some(Modal::Login(form)) = &mut app.modal else {
+                panic!("login");
+            };
+            form.logout_offered = false;
+        });
+        // (What is said there moves the button: it is looked for anew.)
+        let button = |screen: &Screen| {
+            let at = screen.app.hits.rect_of(HitId::Do(Action::LoginLogout))?;
+            Some((at.x, at.y))
+        };
+        let Some(at) = button(&screen) else { continue };
+        screen.tap(at);
+        let Some(at) = button(&screen) else { continue };
+        seen += 1;
+        let out = |screen: &mut Screen| {
+            let sent = screen.sent();
+            sent.iter().any(|sent| matches!(sent, MatrixCmd::Logout))
+        };
+        assert!(screen.app.asks_again().is_some(), "{}", screen.text());
+        screen.app.click_right_after();
+        screen.tap(at);
+        assert!(!out(&mut screen), "{size:?}");
+        assert!(screen.app.asks_again().is_some(), "{}", screen.text());
+        screen.app.clicks_apart();
+        screen.tap(at);
+        assert!(out(&mut screen), "{size:?}\n{}", screen.text());
+    }
+    assert!(seen > SIZES.len() / 2, "{seen}");
+}
+
+/// On the key bar the key beside is another key, which counts at once, also after one that
+/// asked something. The same key right after that answers nothing.
+#[test]
+fn the_key_beside_the_one_that_asked_counts_at_once() {
+    use crate::keybar::BarKey;
+
+    let mut screen = Screen::open((41, 23), "extra: room info populated", |app| {
+        let Some(Modal::RoomInfo(info)) = &mut app.modal else {
+            panic!("room info");
+        };
+        info.select(InfoRow::Leave);
+        info.reveal = true;
+    });
+    let key = |screen: &Screen, key: BarKey| {
+        let at = screen.app.hits.rect_of(HitId::KeyBar(key));
+        let at = at.unwrap_or_else(|| panic!("{key:?}\n{}", screen.text()));
+        (at.x, at.y)
+    };
+    let asks = |screen: &Screen| screen.app.asks_again().is_some();
+    let enter = key(&screen, BarKey::Enter);
+    screen.tap(enter);
+    assert!(asks(&screen), "{}", screen.text());
+    screen.sent();
+    screen.app.click_right_after();
+    screen.tap(enter);
+    let sent = screen.sent();
+    assert!(sent.is_empty(), "{sent:?}");
+    assert!(asks(&screen), "{}", screen.text());
+    screen.app.click_right_after();
+    let beside = key(&screen, BarKey::Left);
+    assert!(beside.0.abs_diff(enter.0) <= 4, "{beside:?} {enter:?}");
+    screen.tap(key(&screen, BarKey::Up));
+    assert!(!asks(&screen), "{}", screen.text());
+}
+
 /// A new size keeps the question and brings its row into view: on a phone the first tap may
 /// put the keyboard away.
 #[test]
@@ -982,6 +1146,7 @@ fn a_question_stays_open_in_a_window_of_another_size() {
     }
     let at = screen.find("Leave room").unwrap();
     screen.sent();
+    screen.app.clicks_apart();
     screen.tap(at);
     assert_eq!(screen.sent().len(), 1);
 }

@@ -217,6 +217,7 @@ impl App {
             self.bookmarks.confirm =
                 Some(((room_id.to_owned(), event_id.to_owned()), Instant::now()));
             self.show_toast("This message has a reminder set: once more removes both");
+            self.notice_asks_again();
             return false;
         }
         true

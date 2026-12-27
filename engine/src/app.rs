@@ -67,6 +67,7 @@ mod thread;
 mod thread_list;
 mod title;
 mod transcode;
+mod twice;
 mod typed;
 mod unread;
 mod verify;
@@ -846,6 +847,8 @@ pub struct App {
     enter_moved: Option<Instant>,
     /// What the last key or click asked, for the same to answer (see `held`).
     asked: Option<held::Asked>,
+    /// What the user's clicks asked (see `twice`).
+    clicks: twice::Clicks,
     /// Bounded queue of `(request_id, active text target)` pairs recorded when async
     /// `OsRequest::ReadClipboard { id }` calls were issued, so late or out-of-order
     /// clipboard reads are matched by ID, never mis-paired after a dropped/hung read,
@@ -1530,6 +1533,7 @@ impl App {
             modal_gen: 0,
             enter_moved: None,
             asked: None,
+            clicks: twice::Clicks::default(),
             pending_pastes: std::collections::VecDeque::new(),
             next_paste_id: 1,
             rooms,
@@ -2091,6 +2095,7 @@ impl App {
             || self.message_holds_leaving(crate::recovery::Leave::Reload)
             || self.files_hold_reload()
         {
+            self.notice_asks_again();
             return;
         }
         match self.banner() {
@@ -4604,6 +4609,7 @@ impl App {
             help_lines: _,
             enter_moved: _,
             asked: _,
+            clicks: _,
             key_bar_latch: _,
             dragging_splitter: _,
             typing_from: _,
@@ -8564,6 +8570,11 @@ impl App {
     // ----- input ---------------------------------------------------------------------
 
     pub fn on_event(&mut self, event: InputEvent) {
+        if let InputEvent::Mouse(mouse) = &event
+            && self.is_second_click(mouse)
+        {
+            return;
+        }
         let input = self.input_kind(&event);
         if self.drops_typed(input) {
             return self.wipe_typed(event);
@@ -8591,12 +8602,13 @@ impl App {
                 self.note_draft();
             }
             InputEvent::Key(key) if key.kind != KeyEventKind::Release => {
+                self.key_between_clicks();
                 self.on_key(key);
                 self.update_typing();
                 self.note_draft();
             }
             InputEvent::Mouse(mouse) => {
-                self.on_mouse(mouse);
+                self.take_mouse(mouse);
                 self.update_typing();
                 self.note_draft();
             }

@@ -546,6 +546,7 @@ mod tests {
         );
         app.on_event(click(col + 1, row));
         find(&screen(&mut app, &mut terminal), "“beta” will no longer");
+        app.clicks_apart();
         app.on_event(click(col + 1, row));
         let asked = sent(&mut commands);
         let [KeywordsCmd::Remove { keyword, .. }] = &asked[..] else {
