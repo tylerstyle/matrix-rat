@@ -697,6 +697,14 @@ fn the_selected_setting_stays_in_sight_when_a_row_above_it_takes_more_lines() {
     }
 }
 
+/// The first line of the settings on the screen.
+fn scrolled_to(seat: &Seat) -> usize {
+    let Some(Modal::Settings(menu)) = &seat.app.modal else {
+        panic!("no settings");
+    };
+    menu.scroll
+}
+
 /// The first or the last line of the settings that is a setting's, and which.
 fn setting_line(seat: &Seat, last: bool) -> Option<((u16, u16), usize)> {
     let window = seat.app.hits.last_rect_of(HitId::Overlay)?;
@@ -769,11 +777,13 @@ fn a_click_on_a_setting_cut_off_at_the_top_moves_no_row() {
             if seat.line(at.1).contains(label) || !setting_in_sight(&seat) {
                 continue;
             }
+            let first = scrolled_to(&seat);
             seat.click(at);
             if !matches!(&seat.app.modal, Some(Modal::Settings(_))) {
                 continue;
             }
             clicked += 1;
+            assert_eq!(scrolled_to(&seat), first, "{label}");
             let now = seat.app.hits.at(at.0, at.1);
             assert!(
                 matches!(now, Some(HitId::Setting(same, _)) if same == index),
