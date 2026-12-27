@@ -1749,7 +1749,6 @@ const STAYS: &[Stays] = &[
             "offline_drafts.active_owner",
             "offline_drafts.by_owner",
             "offline_drafts.file_due",
-            "offline_drafts.first_told",
             "offline_drafts.kept_chats",
             "storage: saved",
             "storage: saved.other-account",
@@ -1870,8 +1869,9 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "the same in a new app: whoever logs in at a login screen gets a new store",
-        &["offline_drafts.store_is_new"],
+        "the same, of the store that a run began with: each session here begins at a login \
+         screen, with a store of its own",
+        &["offline_drafts.first_told"],
     ),
     (
         "for the shell, as its fellow of the recorder is in `STAYS`: the word to stop is in it",

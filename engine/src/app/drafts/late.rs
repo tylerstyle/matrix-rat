@@ -3145,6 +3145,152 @@ fn a_quit_puts_the_text_of_the_drafts_file_where_merging_it_does() {
 
 const WAITED: &str = "it waited to be sent";
 
+/// The store of a new session has messages that waited, of which the user has written the last
+/// one again before they heard of that: they had missed it. None of them is given for what the
+/// session before was told, whose text the drafts file replaces.
+#[test]
+fn what_waited_stays_though_the_user_has_written_the_last_of_it_again() {
+    for waited in ["first\n\nsecond", "second"] {
+        for quits in [false, true] {
+            let case = format!("{waited:?} {quits}");
+            let mut run = Run::on(Store::default(), ("!a:x".to_owned(), None));
+            run.new_device_with(waited);
+            run.type_text("second");
+            run.pause();
+            assert_eq!(run.held(), waited, "{case}");
+            run.answer();
+            assert_eq!(run.composer(), waited, "{case}");
+            if quits {
+                run.must_log_in_again();
+                let left = run.quit_before_the_file_is_read(&[("of the file", false)]);
+                let [(text, below_stored)] = &left[..] else {
+                    panic!("one draft: {left:?}");
+                };
+                // (Below what the store has, which is not lost with that.)
+                let there = super::holds(text, waited) || *below_stored;
+                assert!(there && super::holds(text, "of the file"), "{left:?}");
+            } else {
+                run.read_file("of the file", false);
+                run.pause();
+                // (Below what is not known to be the user's, above what is.)
+                let all = match waited {
+                    "second" => "of the file\n\nsecond",
+                    _ => "first\n\nof the file\n\nsecond",
+                };
+                assert_eq!(run.composer(), all, "{case}");
+                assert_eq!(run.held(), run.composer(), "{case}");
+            }
+        }
+    }
+}
+
+/// A session that ends for good as well hands on what came back and is still there. It is the
+/// same text, and is there once, also with something else that waited above it.
+#[test]
+fn what_waited_is_there_once_after_a_second_end() {
+    for second in [WAITED.to_owned(), format!("and so did this\n\n{WAITED}")] {
+        for quits in [false, true] {
+            let mut run = Run::on(Store::default(), ("!a:x".to_owned(), None));
+            run.new_device_with(WAITED);
+            run.answer();
+            assert_eq!(run.composer(), WAITED);
+            // Sent, and that waits as well.
+            run.clear();
+            run.new_device_with(&second);
+            run.answer();
+            assert_eq!(run.composer(), second);
+            let all = format!("{second}\n\n{KEPT}");
+            if quits {
+                run.must_log_in_again();
+                let left = run.quit_before_the_file_is_read(&[(KEPT, false)]);
+                assert_eq!(left, [(all, false)]);
+            } else {
+                run.read_file(KEPT, false);
+                run.pause();
+                assert_eq!((run.composer(), run.held()), (&*all, &*all));
+            }
+        }
+    }
+}
+
+/// The store of a session that goes on gets drafts, too, when an old one opens only at a later
+/// start of the worker. The app has read its draft by then, and changes it: that takes the
+/// place of nothing the user has not seen.
+#[test]
+fn what_comes_back_at_a_later_start_of_the_worker_is_not_written_over() {
+    let above = |text: &str| format!("{WAITED}\n\n{text}");
+    for (asked_again, more) in [
+        (false, ""),
+        (false, ", longer"),
+        (true, ""),
+        (true, ", longer"),
+    ] {
+        let case = format!("{asked_again} {more:?}");
+        let mut run = Run::new(false);
+        run.answer();
+        run.pause();
+        if asked_again {
+            run.must_log_in_again();
+        } else {
+            run.crash();
+            run.type_text(more);
+        }
+        run.store.first.clear();
+        run.store.held.insert(run.scope.clone(), above(OLD));
+        run.app
+            .on_matrix(MatrixEvent::DraftsCameBack(vec![run.scope.clone()]));
+        if asked_again {
+            run.log_in();
+        } else {
+            run.worker_is_back();
+        }
+        run.answer();
+        if asked_again {
+            run.type_text(more);
+        }
+        run.pause();
+        assert!(
+            run.composer().starts_with(WAITED),
+            "{case}: {}",
+            run.composer()
+        );
+        assert!(run.composer().ends_with(&format!("{OLD}{more}")), "{case}");
+        assert_eq!(run.held(), run.composer(), "{case}");
+    }
+}
+
+/// So it is with the drafts file, which an earlier run has written with the stored draft in
+/// view, but without what came back since.
+#[test]
+fn a_drafts_file_from_before_drafts_came_back_replaces_nothing() {
+    for answered_first in [false, true] {
+        let store = Store {
+            held: [(("!a:x".to_owned(), None), WAITED.to_owned())].into(),
+            ..Store::default()
+        };
+        let mut run = Run::on(store, ("!a:x".to_owned(), None));
+        run.must_log_in_again();
+        run.app
+            .on_matrix(MatrixEvent::DraftsCameBack(vec![run.scope.clone()]));
+        run.log_in();
+        if answered_first {
+            run.answer();
+        }
+        run.read_file(KEPT, false);
+        run.work();
+        if !answered_first {
+            run.answer();
+        }
+        run.pause();
+        let both = format!("{WAITED}\n\n{KEPT}");
+        assert_eq!(
+            (run.composer(), run.held()),
+            (&*both, &*both),
+            "{answered_first}"
+        );
+    }
+}
+
 /// The app keeps the draft of a conversation over the end of a session, and what waited there
 /// to be sent is a draft in the new store by then. The user has not seen it there, whatever
 /// they saw of the store before: theirs goes below it, also if the session was first to be

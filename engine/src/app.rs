@@ -7667,6 +7667,8 @@ impl App {
                 // The logout is done; what one from the form for a login again deletes.
                 | MatrixEvent::LoggedOut
                 | MatrixEvent::EarlierStores(_)
+                // What the store of the login that comes has.
+                | MatrixEvent::DraftsCameBack(_)
                 // The worker's own state. (`Error`: a login went well, and its session does
                 // not start.)
                 | MatrixEvent::SessionRestarting
@@ -7768,6 +7770,7 @@ impl App {
                 }
             }
             MatrixEvent::EarlierStores(count) => self.earlier_stores = count,
+            MatrixEvent::DraftsCameBack(places) => self.on_drafts_came_back(places),
             MatrixEvent::SessionSaved(saved) => {
                 if !saved && !self.session_unsaved {
                     self.show_toast(SESSION_UNSAVED_LONG);

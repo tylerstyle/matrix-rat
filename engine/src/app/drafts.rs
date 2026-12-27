@@ -204,10 +204,11 @@ pub struct OfflineDrafts {
     file_changed: bool,
     /// The account whose file may still be read in this run.
     file_due: Option<String>,
-    /// While that is so: what the store held for the conversations the user was shown its
-    /// draft of. A text of the file that is in there was stored by an earlier run, which
-    /// ended before it could remove the file. Empty where only this run is known to have
-    /// written.
+    /// While that is so: what the store this run began with held for the conversations the user
+    /// was shown its draft of. A text of the file that is in there was stored by an earlier
+    /// run, which ended before it could remove the file. Empty where only this run is known to
+    /// have written. What a new store tells is not in it ([`Self::new_stores`]): the file knows
+    /// nothing of that, and takes the place of none of it.
     first_told: HashMap<Scope, String>,
     /// The app was quit without a session, and the file is written: what an earlier one
     /// still says of its store changes nothing in it.
@@ -215,6 +216,8 @@ pub struct OfflineDrafts {
     /// A session has ended for good in this run, so the store of the next one is a new one:
     /// see [`Self::a_new_store_comes`].
     store_is_new: bool,
+    /// Where the store there was has got drafts since: see [`Self::drafts_came_back`].
+    came_back: HashSet<Scope>,
     /// What the new stores of each account had of their own.
     new_stores: HashMap<String, NewStore>,
     /// True when the on-disk file belongs to a newer version, could not be read within
@@ -253,6 +256,7 @@ impl std::fmt::Debug for OfflineDrafts {
             .field("first_told", &self.first_told.len())
             .field("file_is_last", &self.file_is_last)
             .field("store_is_new", &self.store_is_new)
+            .field("came_back", &self.came_back.len())
             .field("new_stores", &self.new_stores.len())
             .field("file_locked", &self.file_locked)
             .field(
@@ -272,6 +276,8 @@ impl OfflineDrafts {
         self.file_waits.clear();
         self.file_changed = false;
         self.file_is_last = false;
+        self.store_is_new = false;
+        self.came_back.clear();
         self.new_stores.clear();
         self.no_file_due();
         self.file_locked = false;
@@ -293,7 +299,9 @@ impl OfflineDrafts {
     fn written_before_the_file<'a>(&mut self, scopes: impl Iterator<Item = &'a Scope>) {
         if self.file_due.is_some() {
             for scope in scopes {
-                self.first_told.entry(scope.clone()).or_default();
+                if !self.is_new(scope) {
+                    self.first_told.entry(scope.clone()).or_default();
+                }
             }
         }
     }
@@ -304,14 +312,12 @@ impl OfflineDrafts {
         self.first_told = HashMap::new();
     }
 
-    /// Whether `text` of the file was in the store before this run began: the user was shown
-    /// it, and whatever they did with it since stays so.
-    fn was_stored_before(&self, scope: &Scope, text: &str) -> bool {
+    /// Whether `text` of the file was in the store as it told its draft: the user was shown it,
+    /// and whatever they did with it since stays so.
+    fn was_stored_before(&self, owner: &str, scope: &Scope, text: &str) -> bool {
+        let first = self.first_told.get(scope).map_or("", String::as_str);
         !text.trim().is_empty()
-            && self
-                .first_told
-                .get(scope)
-                .is_some_and(|first| holds(first, text))
+            && (holds(first, text) || holds(self.held_by_new_stores(owner, scope), text))
     }
 
     /// `draft` of `scope` goes to the store, or is kept until there is a worker. True if the
@@ -420,6 +426,12 @@ impl OfflineDrafts {
         }
     }
 
+    /// Whether the store may have something for `scope` that nobody has seen: it is not the one
+    /// this run began with, or has got a draft there since.
+    fn is_new(&self, scope: &Scope) -> bool {
+        self.store_is_new || self.came_back.contains(scope)
+    }
+
     /// The next login, of whichever account, has a new store. What it holds then nobody has
     /// seen: the texts that waited to be sent when the old session ended (`matrix::waited`). So
     /// every draft that is kept goes below what the new one has, and takes the place of
@@ -427,15 +439,32 @@ impl OfflineDrafts {
     /// ([`Self::with_file`]).
     pub(super) fn a_new_store_comes(&mut self) {
         self.store_is_new = true;
+        self.came_back.clear();
         for store in self.new_stores.values_mut() {
             store.told.clear();
         }
+        self.goes_below(|_| true);
+    }
+
+    /// The store there is has got a draft for each of `places`, by the same way: so it is there
+    /// as with a new one.
+    fn drafts_came_back(&mut self, places: Vec<Scope>) {
+        for store in self.new_stores.values_mut() {
+            store.told.retain(|scope| !places.contains(scope));
+        }
+        self.goes_below(|scope| places.contains(scope));
+        self.came_back.extend(places);
+    }
+
+    /// What is kept for the conversations `of` goes below what the store has for them.
+    fn goes_below(&mut self, of: impl Fn(&Scope) -> bool) {
         // (A run that is killed leaves the file as it is, and the next one goes by it.)
-        self.file_changed |= self.file_waits.values().any(|draft| !draft.below_stored);
+        let outdated = |(scope, draft): (&Scope, &OfflineDraft)| of(scope) && !draft.below_stored;
+        self.file_changed |= self.file_waits.iter().any(outdated);
         let kept = self.by_owner.values_mut();
         let kept = kept.flat_map(|bucket| [&mut bucket.dirty, &mut bucket.resend_only]);
         for drafts in kept.chain([&mut self.file_waits]) {
-            for draft in drafts.values_mut() {
+            for (_, draft) in drafts.iter_mut().filter(|(scope, _)| of(scope)) {
                 draft.below_stored = true;
             }
         }
@@ -444,7 +473,7 @@ impl OfflineDrafts {
     /// The new store of `owner` told `text` for `scope`, which this run has not written there
     /// since it was told the last time.
     fn told_by_new_store(&mut self, owner: Option<&str>, scope: &Scope, text: &str) {
-        let Some(owner) = owner.filter(|_| self.store_is_new) else {
+        let Some(owner) = owner.filter(|_| self.is_new(scope)) else {
             return;
         };
         let store = self.new_stores.entry(owner.to_owned()).or_default();
@@ -454,8 +483,14 @@ impl OfflineDrafts {
         // (After its session was confirmed again it tells with it what this run put below.)
         let kept = self.first_told.get(scope).filter(|kept| !kept.is_empty());
         let without = kept.and_then(|kept| text.strip_suffix(kept.as_str())?.strip_suffix("\n\n"));
+        let part = without.unwrap_or(text);
         let held = store.held.entry(scope.clone()).or_default();
-        *held = above(without.unwrap_or(text), held);
+        // (What an older one held goes on to the next, if it was still there.)
+        if holds(part, held) {
+            part.clone_into(held);
+        } else if !holds(held, part) {
+            *held = above(part, held);
+        }
     }
 
     /// What the new stores of `owner` held of their own for `scope`, as far as they told it.
@@ -499,8 +534,13 @@ impl OfflineDrafts {
         below_stored: bool,
     ) -> String {
         let held = self.held_by_new_stores(owner, scope);
+        // (The same words can have waited to be sent.)
+        let joined = |stays: &str| match holds(stays, &text) {
+            true => stays.to_owned(),
+            false => above(stays, &text),
+        };
         if below_stored {
-            return above(untouched, &text);
+            return joined(untouched);
         }
         if held.is_empty() {
             return text;
@@ -514,7 +554,7 @@ impl OfflineDrafts {
             }
             _ => untouched,
         };
-        above(stays, &text)
+        joined(stays)
     }
 
     /// Whether `text` cannot take the place of what the store has for `scope`: it is a new one,
@@ -522,7 +562,7 @@ impl OfflineDrafts {
     fn stays_below(&self, owner: &str, scope: &Scope, text: &str) -> bool {
         let told = |store: &NewStore| store.told.contains(scope);
         let held = self.held_by_new_stores(owner, scope);
-        self.store_is_new
+        self.is_new(scope)
             && (!self.new_stores.get(owner).is_some_and(told)
                 || !held.is_empty() && !holds(text, held))
     }
@@ -2255,8 +2295,10 @@ impl App {
         let in_file = drafts.len();
         // It speaks of a store that is gone: a run that is killed before the new one has these
         // must not leave it so to the next.
-        let outdated =
-            self.offline_drafts.store_is_new && drafts.iter().any(|draft| !draft.below_stored);
+        let outdated = drafts.iter().any(|draft| {
+            let scope = (draft.room_id.clone(), draft.thread.clone());
+            !draft.below_stored && self.offline_drafts.is_new(&scope)
+        });
         for draft in drafts {
             if !draft.room_id.is_empty() {
                 let scope = (draft.room_id, draft.thread);
@@ -2281,7 +2323,7 @@ impl App {
     /// user made of that. (`draft.below_stored`: they had not seen it, and both stay.)
     fn merge_file_draft(&mut self, owner: &str, scope: Scope, draft: OfflineDraft) {
         let OfflineDraft { text, below_stored } = draft;
-        if self.offline_drafts.was_stored_before(&scope, &text) {
+        if self.offline_drafts.was_stored_before(owner, &scope, &text) {
             return;
         }
         let open = self.draft_scope().as_ref() == Some(&scope);
@@ -2564,7 +2606,9 @@ impl App {
                     below_stored,
                 } = draft;
                 let scope = (room_id, thread);
-                if scope.0.is_empty() || self.offline_drafts.was_stored_before(&scope, &text) {
+                if scope.0.is_empty()
+                    || self.offline_drafts.was_stored_before(&owner, &scope, &text)
+                {
                     continue;
                 }
                 // Nobody has touched it (see `take_untouched`), be it that this run has put it
@@ -2713,6 +2757,18 @@ impl App {
         }
     }
 
+    /// The store has got drafts for `places` that nobody knows of, before the session that begins
+    /// with it says anything ([`MatrixEvent::DraftsCameBack`]). What it told before is not all it
+    /// has there any more: it tells again, and until then whatever is written goes below it.
+    ///
+    /// [`MatrixEvent::DraftsCameBack`]: crate::matrix::MatrixEvent::DraftsCameBack
+    pub(super) fn on_drafts_came_back(&mut self, places: Vec<Scope>) {
+        for scope in &places {
+            self.drafts.told.remove(scope);
+        }
+        self.offline_drafts.drafts_came_back(places);
+    }
+
     /// The worker tells the stored draft of `scope`. While the user types there in the shell's
     /// own field it waits for a pause ([`TYPING_PAUSE`]). For the app it is on its way until
     /// then: what is stored meanwhile goes below it, as whenever it comes late.
@@ -2771,7 +2827,7 @@ impl App {
         }
         // (A tick, which may bring it, draws nothing by itself.)
         self.dirty = true;
-        if self.offline_drafts.file_due.is_some() {
+        if self.offline_drafts.file_due.is_some() && !self.offline_drafts.is_new(&scope) {
             self.offline_drafts
                 .first_told
                 .entry(scope.clone())
@@ -3070,6 +3126,7 @@ crate::app::fresh::fields!(OfflineDrafts {
     first_told,
     file_is_last,
     store_is_new,
+    came_back,
     new_stores,
     file_locked,
     unmerged_file,

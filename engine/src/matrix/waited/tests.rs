@@ -213,7 +213,93 @@ async fn session_in(joined: &[&'static str]) -> Client {
 }
 
 async fn takes(client: &Client, folder: &Folder) -> Option<Untold> {
-    take(client, &folder.paths, ME, &|| false).await
+    take(client, &folder.paths, ME, &|| false).await.untold
+}
+
+/// Puts `text` above the draft that is there, as a start does.
+async fn puts(store: &DynStateStore, (room, thread): &Place, text: &str) {
+    let place = (room.clone(), thread.clone());
+    let there = super::draft(store, &place).await.unwrap();
+    let draft = ComposerDraft {
+        plain_text: with_above(&there, text).expect("it is short"),
+        html_text: None,
+        draft_type: ComposerDraftType::NewMessage,
+        attachments: Vec::new(),
+    };
+    let (room, root) = ids(&place).unwrap();
+    let key = StateStoreDataKey::ComposerDraft(&room, root.as_deref());
+    let value = StateStoreDataValue::ComposerDraft(draft);
+    store.set_kv_data(key, value).await.unwrap();
+}
+
+type Gives = fn() -> Look;
+
+/// The stores of a start in which something fails.
+struct Failing<'a> {
+    all: OfSession<'a>,
+    /// The store cannot take the note.
+    note: bool,
+    /// Nor the draft of this room.
+    draft: Option<&'static str>,
+    /// What the look into the store set aside as number so and so gives.
+    looks: Vec<(usize, Gives)>,
+}
+
+fn failing<'a>(client: &'a Client, folder: &'a Folder) -> Failing<'a> {
+    Failing {
+        all: OfSession {
+            client,
+            paths: &folder.paths,
+            user_id: ME,
+            fenced: &|| false,
+            began: crate::time::Instant::now(),
+        },
+        note: false,
+        draft: None,
+        looks: Vec::new(),
+    }
+}
+
+impl Stores for Failing<'_> {
+    type Aside = session::LeftQueue;
+
+    async fn asides(&self) -> Vec<session::LeftQueue> {
+        self.all.asides().await
+    }
+    fn name<'a>(&self, aside: &'a session::LeftQueue) -> &'a str {
+        self.all.name(aside)
+    }
+    async fn look_into(&self, aside: &session::LeftQueue) -> Look {
+        let number = |n: usize| aside.name.ends_with(&format!(".{n}"));
+        match self.looks.iter().find(|(n, _)| number(*n)) {
+            Some((_, look)) => look(),
+            None => self.all.look_into(aside).await,
+        }
+    }
+    async fn mark(&self, aside: &session::LeftQueue) {
+        self.all.mark(aside).await;
+    }
+    async fn note(&self) -> Result<Note> {
+        self.all.note().await
+    }
+    async fn write_note(&self, note: &Note) -> Result<()> {
+        match self.note {
+            true => Err(anyhow!("the disk is full")),
+            false => self.all.write_note(note).await,
+        }
+    }
+    async fn draft(&self, place: &Place) -> Result<String> {
+        self.all.draft(place).await
+    }
+    async fn write_draft(&self, place: &Place, text: String) -> Result<()> {
+        match self.draft == Some(place.0.as_str()) {
+            true => Err(anyhow!("the disk is full")),
+            false => self.all.write_draft(place, text).await,
+        }
+    }
+    fn fenced(&self) -> bool {
+        false
+    }
 }
 
 fn place(room: &str, thread: Option<&str>) -> Place {
@@ -445,8 +531,7 @@ async fn a_start_that_ended_after_the_first_of_two_rooms_is_made_good_by_the_nex
         if !since.is_empty() {
             keeps_draft(&client, ROOM, since).await;
         }
-        let store = client.state_store();
-        put(store, &place(ROOM, None), "one\n\ntwo").await.unwrap();
+        puts(client.state_store(), &place(ROOM, None), "one\n\ntwo").await;
         let there = draft(&client, ROOM, None).await;
         assert!(there.starts_with("one\n\ntwo") && there.ends_with(since));
 
@@ -509,6 +594,101 @@ async fn a_store_that_does_not_open_stays_and_stops_nothing() {
     assert_eq!(folder.session(3)["queue_taken"], true);
 }
 
+/// The session's store has the drafts and cannot take the note of them: the old store counts as
+/// not looked into then, for should this session end for good, nothing else knows where they
+/// are. Nor is anything said of it. The next start finds them there already.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_the_note_the_old_store_is_not_marked() {
+    let folder = Folder::new("note");
+    folder.old(1, ME).await.text(ROOM, "first").await;
+    folder.old(2, ME).await.text(ROOM, "second").await;
+    let client = session_in(&[ROOM]).await;
+    let mut stores = failing(&client, &folder);
+    stores.note = true;
+    let taken = bring_back(&stores).await;
+    assert!(taken.untold.is_none());
+    let there = [place(ROOM, None)];
+    assert_eq!(taken.came_back, there, "the app hears of it all the same");
+    assert_eq!(folder.session(2).get("queue_taken"), None);
+    assert_eq!(folder.session(1).get("queue_taken"), None);
+    assert_eq!(
+        draft(&client, ROOM, None).await,
+        "second",
+        "the next one waits"
+    );
+
+    let taken = takes(&client, &folder).await;
+    assert_eq!(draft(&client, ROOM, None).await, "first\n\nsecond");
+    let said = news(&client, taken).await;
+    assert_eq!(said.rooms, [(ROOM.to_owned(), 2)]);
+    for n in [1, 2] {
+        assert_eq!(folder.session(n)["queue_taken"], true);
+    }
+}
+
+/// One of the drafts cannot be stored: the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_one_of_the_drafts_the_old_store_is_not_marked() {
+    let folder = Folder::new("refused");
+    let mut old = folder.old(1, ME).await;
+    old.text(ROOM, "one").await;
+    old.text(OTHER, "two").await;
+    let client = session_in(&[ROOM, OTHER]).await;
+    let mut stores = failing(&client, &folder);
+    stores.draft = Some(ROOM);
+    assert!(bring_back(&stores).await.untold.is_none());
+    assert_eq!(folder.session(1).get("queue_taken"), None);
+
+    let said = news(&client, takes(&client, &folder).await).await;
+    assert_eq!(said.rooms, [(OTHER.to_owned(), 1), (ROOM.to_owned(), 1)]);
+    assert_eq!(draft(&client, ROOM, None).await, "one");
+    assert_eq!(draft(&client, OTHER, None).await, "two");
+}
+
+/// A store that took too long may open the next time, so the older ones wait with it, whose
+/// texts belong above its own. One that cannot be read at all keeps none of them back.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_older_stores_wait_for_one_that_took_too_long_and_for_no_other() {
+    let looks: [(Gives, &str); 3] = [
+        (|| Look::TookTooLong, ""),
+        (|| Look::Unreadable, "first"),
+        (|| Look::Gone, "first"),
+    ];
+    for (look, at_once) in looks {
+        let folder = Folder::new("wait");
+        folder.old(1, ME).await.text(ROOM, "first").await;
+        folder.old(2, ME).await.text(ROOM, "second").await;
+        let client = session_in(&[ROOM]).await;
+        let mut stores = failing(&client, &folder);
+        stores.looks = vec![(2, look)];
+        let taken = bring_back(&stores).await;
+        assert_eq!(draft(&client, ROOM, None).await, at_once);
+        assert_eq!(taken.came_back.is_empty(), at_once.is_empty());
+        assert_eq!(folder.session(2).get("queue_taken"), None);
+        if at_once.is_empty() {
+            takes(&client, &folder).await;
+            assert_eq!(draft(&client, ROOM, None).await, "first\n\nsecond");
+        }
+    }
+}
+
+/// The app is told where there are drafts it knows nothing of, as long as nobody was told what
+/// waited, and not any more after that.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_app_hears_where_drafts_came_back() {
+    let folder = Folder::new("came");
+    let client = session_in(&[ROOM, OTHER]).await;
+    keeps_draft(&client, OTHER, "nothing waited here").await;
+    let start = || async { take(&client, &folder.paths, ME, &|| false).await.came_back };
+    assert_eq!(start().await, [], "there are none");
+    folder.old(1, ME).await.text(ROOM, "hello").await;
+    let there = [place(ROOM, None)];
+    assert_eq!(start().await, there);
+    assert_eq!(start().await, there);
+    told(&client, &AtomicBool::new(false)).await;
+    assert_eq!(start().await, []);
+}
+
 /// Another account's texts are neither shown nor counted, and stay.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_waits_of_another_account_stays_its_own() {
@@ -547,6 +727,97 @@ async fn many_texts_come_back_and_too_long_ones_are_counted() {
     assert_eq!(said.unsent.texts, 3);
 }
 
+/// The drafts of many sessions for one room do not grow into one without an end: what has no
+/// room is counted, and its store has it still.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_many_sessions_leave_for_one_room_is_bounded() {
+    let folder = Folder::new("sessions");
+    let long = |n: usize| format!("{n}{}", "x".repeat(MAX_DRAFT - 100));
+    for n in 1..=6 {
+        folder.old(n, ME).await.text(ROOM, &long(n)).await;
+    }
+    let client = session_in(&[ROOM]).await;
+    let taken = takes(&client, &folder).await;
+    let there = draft(&client, ROOM, None).await;
+    assert!(there.len() <= MAX_WHOLE);
+    assert_eq!(there, (3..=6).map(long).collect::<Vec<_>>().join("\n\n"));
+    let said = news(&client, taken).await;
+    assert_eq!(
+        (&said.rooms[..], said.unsent.texts),
+        (&[(ROOM.to_owned(), 4)][..], 2)
+    );
+    // Nothing of it changes at the next start.
+    assert_eq!(folder.session(1)["queue_taken"], true);
+    let again = news(&client, takes(&client, &folder).await).await;
+    assert!(again == said);
+    assert_eq!(draft(&client, ROOM, None).await, there);
+}
+
+/// Nor do the rooms, of all sessions together. A room whose draft was sent since makes place for
+/// another one.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_more_rooms_than_so_many_get_a_draft_and_the_rest_is_counted() {
+    let folder = Folder::new("rooms");
+    let room = |n: usize| format!("!room{n}:localhost");
+    let half = MAX_PLACES / 2 + 10;
+    for (at, rooms) in [(1, half..2 * half), (2, 0..half)] {
+        let mut old = folder.old(at, ME).await;
+        for n in rooms {
+            old.text(&room(n), "hello").await;
+        }
+    }
+    let client = session_in(&[]).await;
+    let untold = takes(&client, &folder).await.expect("it is told");
+    assert_eq!((untold.texts.len(), untold.unsent.texts), (MAX_PLACES, 20));
+    let places = read_note(client.state_store()).await.unwrap().places;
+    assert_eq!(places.len(), MAX_PLACES);
+
+    told(&client, &AtomicBool::new(false)).await;
+    sends_draft(&client, &room(0)).await;
+    folder.old(3, ME).await.text(ROOM, "one more").await;
+    let untold = takes(&client, &folder).await.expect("it is told");
+    assert_eq!((untold.texts.len(), untold.unsent.texts), (1, 0));
+    assert_eq!(draft(&client, ROOM, None).await, "one more");
+    let places = read_note(client.state_store()).await.unwrap().places;
+    assert!(!places.contains(&place(&room(0), None)) && places.contains(&place(ROOM, None)));
+}
+
+/// The longest note there can be is one that is read again: ids are 255 bytes at most, each of
+/// which may be one that JSON writes as six.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_longest_note_is_read_again() {
+    let client = session_in(&[]).await;
+    let id = |n: usize| format!("{n:03}{}", "\u{1}".repeat(252));
+    let places: Vec<Place> = (0..MAX_PLACES).map(|n| (id(n), Some(id(n)))).collect();
+    let mut note = Note::default();
+    let mut untold = Untold::default();
+    for place in &places {
+        untold.count(place.clone(), 1);
+    }
+    // Whatever was not told adds up, over many sessions.
+    untold.count(("!one more".to_owned(), None), 2);
+    assert_eq!(
+        (untold.texts.len(), untold.texts[MAX_PLACES - 1].1),
+        (MAX_PLACES, 3)
+    );
+    note.untold = Some(untold);
+    note.places = places;
+    // (A name is the device's, and the number of its folder.)
+    note.takes((0..MAX_TAKEN * 2).map(id));
+    note.takes((0..3).map(id));
+    assert_eq!(note.taken.len(), MAX_TAKEN);
+    assert_eq!(note.taken[..3], [id(0), id(1), id(2)]);
+
+    let store = client.state_store();
+    write_note(store, &note).await.unwrap();
+    assert_eq!(read_note(store).await.unwrap().places.len(), MAX_PLACES);
+
+    // One that could not be read is not written: the one before stays.
+    note.taken = vec!["x".repeat(MAX_NOTE_BYTES)];
+    assert!(write_note(store, &note).await.is_err());
+    assert_eq!(read_note(store).await.unwrap().taken.len(), MAX_TAKEN);
+}
+
 /// A session that took texts ends for good itself: those still unsent go on to the next, those
 /// that were sent do not come again.
 #[tokio::test(flavor = "multi_thread")]
@@ -563,7 +834,7 @@ async fn drafts_that_came_back_go_on_to_the_session_after_the_next() {
         untold: None,
     };
     write_note(&second.store, &note).await.unwrap();
-    put(&second.store, &note.places[0], "to one").await.unwrap();
+    puts(&second.store, &note.places[0], "to one").await;
     second.text(ROOM, "written later").await;
     // (The oldest could not be marked then.)
     let client = session_in(&[ROOM, OTHER]).await;
@@ -621,8 +892,11 @@ async fn wherever_a_start_ends_the_next_one_leaves_the_same() {
 
         let asked = AtomicUsize::new(0);
         let ended = || asked.fetch_add(1, Ordering::SeqCst) >= writes;
-        take(&client, &folder.paths, ME, &ended).await;
+        let taken = take(&client, &folder.paths, ME, &ended).await;
         let all = asked.load(Ordering::SeqCst) <= writes;
+        // (Another page has the session: that one says it.)
+        assert_eq!(taken.untold.is_some(), all, "after {writes}");
+        assert_eq!(taken.came_back.len(), writes.min(2), "after {writes}");
 
         let untold = takes(&client, &folder).await;
         assert_eq!(
@@ -643,8 +917,8 @@ async fn wherever_a_start_ends_the_next_one_leaves_the_same() {
         }
         writes += 1;
     }
-    // Two drafts, the note and the mark of each store.
-    assert_eq!(writes, 8);
+    // Two drafts, the note and the mark of each store, and the word to the user.
+    assert_eq!(writes, 9);
 }
 
 /// The older of two stores could not be read at first (its keyring was locked, say): its texts

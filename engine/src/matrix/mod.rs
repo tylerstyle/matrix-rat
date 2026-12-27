@@ -84,7 +84,7 @@ mod threads;
 mod unwedge;
 mod upload;
 mod verify;
-mod waited;
+pub(crate) mod waited;
 use stores::measure_stores;
 
 #[cfg(test)]
@@ -1323,6 +1323,11 @@ pub enum MatrixEvent {
     LoggedIn {
         user_id: String,
     },
+    /// Before `LoggedIn`: the store has got drafts for these rooms and threads, of texts that
+    /// waited when an earlier session ended ([`Waited`]). Whatever is kept for them, here or in
+    /// the drafts file, was written before anybody knew of that: it goes below, and takes the
+    /// place of nothing there.
+    DraftsCameBack(Vec<(String, Option<String>)>),
     /// After `LoggedIn`: how many stores set aside at earlier logins of the same account
     /// are kept here. A logout deletes them with the session, so its confirmation says
     /// so; those of other accounts stay.
@@ -2031,6 +2036,7 @@ impl MatrixEvent {
             ),
             // Neither the rooms nor how much it was.
             Self::Waited(_) => ("Waited", vec![]),
+            Self::DraftsCameBack(_) => ("DraftsCameBack", vec![]),
             // Member display names and user ids are omitted from the log.
             Self::RoomMembers {
                 room_id,
@@ -3800,7 +3806,11 @@ impl Worker {
         let mut waited = None;
         if self.options.take_waited {
             let fenced = || waited::fenced(&self.fenced);
-            waited = Box::pin(waited::take(client, &self.paths, &user_id, &fenced)).await;
+            let taken = Box::pin(waited::take(client, &self.paths, &user_id, &fenced)).await;
+            if !taken.came_back.is_empty() {
+                self.emit(MatrixEvent::DraftsCameBack(taken.came_back));
+            }
+            waited = taken.untold;
         }
 
         // Emit `LoggedIn` only after `SyncService::build()` and `all_rooms()` both
