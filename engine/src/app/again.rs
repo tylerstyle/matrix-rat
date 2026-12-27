@@ -3136,7 +3136,7 @@ fn a_role_is_not_chosen_while_something_is_under_way() {
         for admins in [1, 2] {
             let asking = asking_about_people().into_iter();
             let (_, mut screen, key) = asking.into_iter().find(|it| it.0 == what).unwrap();
-            let mut has = |screen: &mut Screen, busy| match &mut screen.app.modal {
+            let has = |screen: &mut Screen, busy| match &mut screen.app.modal {
                 Some(Modal::RoomInfo(info)) => {
                     info.busy = busy;
                     info.role_chooser.as_mut().unwrap().admin_count = admins;
