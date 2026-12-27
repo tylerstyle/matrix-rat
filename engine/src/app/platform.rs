@@ -11,6 +11,7 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::layout::Rect;
 
+use super::question::About;
 use super::{App, OsRequest};
 use crate::action::{Action, Dir, Pane};
 use crate::audio;
@@ -1534,6 +1535,7 @@ fn the_reauth_form_offers_to_log_out() {
                 Some(Modal::Login(form)) => form.clone(),
                 _ => panic!("the form is gone"),
             };
+            let asks = |app: &App| app.question() == Some(&About::LogoutAtLogin);
             let start = form(&app).focus;
             assert_ne!(start, LoginForm::LOGOUT_BUTTON);
 
@@ -1541,14 +1543,14 @@ fn the_reauth_form_offers_to_log_out() {
             // it back.
             key(&mut app, KeyCode::Esc);
             assert_eq!(form(&app).focus, start);
-            assert!(form(&app).logout_offered);
+            assert!(asks(&app));
             let (_, screen) = render(&mut app, 100, 30);
             assert!(screen.contains("Log out here?"), "{screen}");
             assert!(screen.contains("backed up"), "{screen}");
             assert!(screen.contains("Esc back"), "{screen}");
             assert!(screen.contains("Enter continue"), "{screen}");
             key(&mut app, KeyCode::Esc);
-            assert!(!form(&app).logout_offered);
+            assert!(!asks(&app));
             assert_eq!(form(&app).focus, start);
             assert!(commands.try_recv().is_err());
 
@@ -1572,15 +1574,16 @@ fn the_reauth_form_offers_to_log_out() {
                 key(&mut app, KeyCode::Tab);
                 assert!(commands.try_recv().is_err());
             }
-            assert!(form(&app).logout_offered);
+            assert!(asks(&app));
             let (_, screen) = render(&mut app, 100, 30);
             assert!(screen.contains("Log out here?"), "{screen}");
             assert!(screen.contains("Enter log out"), "{screen}");
             // Off the button the offer goes, and back on it, it shows again.
             key(&mut app, KeyCode::Tab);
-            assert!(!form(&app).logout_offered);
+            assert!(!asks(&app));
             key(&mut app, KeyCode::BackTab);
-            assert!(form(&app).logout_offered);
+            assert!(asks(&app));
+            app.is_seen();
             key(&mut app, KeyCode::Enter);
             assert!(matches!(commands.try_recv(), Ok(MatrixCmd::Logout)));
             assert_eq!(form(&app).busy.as_deref(), Some("Logging out…"));
@@ -1589,12 +1592,14 @@ fn the_reauth_form_offers_to_log_out() {
             ask(&mut app);
             app.perform(Action::LoginLogout);
             assert!(commands.try_recv().is_err());
-            assert!(form(&app).logout_offered);
+            assert!(asks(&app));
+            app.is_seen();
             app.perform(Action::LoginLogout);
             assert!(matches!(commands.try_recv(), Ok(MatrixCmd::Logout)));
             // After Esc showed the offer, a tap on the button is the confirmation.
             ask(&mut app);
             key(&mut app, KeyCode::Esc);
+            app.is_seen();
             app.perform(Action::LoginLogout);
             assert!(matches!(commands.try_recv(), Ok(MatrixCmd::Logout)));
             // The worker then says so, and asks for a login.
@@ -1618,7 +1623,8 @@ fn the_reauth_form_offers_to_log_out() {
         let Some(Modal::Login(form)) = &app.modal else {
             panic!("the login screen is gone");
         };
-        assert!(!form.logout_offered && form.busy.is_none());
+        assert!(form.busy.is_none());
+        assert_eq!(app.question(), None);
         assert!(commands.try_recv().is_err());
         for _ in 0..8 {
             key(&mut app, KeyCode::Tab);

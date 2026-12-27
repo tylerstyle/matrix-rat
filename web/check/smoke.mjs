@@ -27107,6 +27107,9 @@ if (sessionUrl && part("phone-live")) {
       let movedPx = 999;
       let deleted = false;
       if (aliasListed && del1) {
+        // (The address has just come into the list: until it could be seen there, the app
+        // takes no tap on its rows and their buttons.)
+        await sleep(WINDOW_READ);
         await aPage.tap(del1[0], del1[1], touchId());
         confirmWhole = await aPage.waitText("Tap again to confirm.", 6000);
         // (A tap right after the one that asked is the second one of a double tap, and no answer.)
@@ -28090,6 +28093,16 @@ if (sessionUrl && part("new-chat")) {
       await page.key("Escape", "Escape", 27);
       closed.escAsks = await asksAgain();
       closed.keptByEsc = await there();
+      // A tap on the page's own field, at the end of the line, where the caret is.
+      const over = await page.eval(`(() => { const el = document.getElementById("field-text");
+        const r = el.getBoundingClientRect();
+        const x = r.right - 8, y = r.top + r.height / 2;
+        return { x, y, itself: document.elementFromPoint(x, y) === el }; })()`);
+      if (over.itself) await page.tap(over.x, over.y, touchId++);
+      closed.tapGoesOn = over.itself && (await page.waitFor((t) => t.includes("not for") && !t.includes("your message"),
+        "a tap on the field takes the question back", 5000));
+      await page.key("Escape", "Escape", 27);
+      closed.escAsksAnew = await asksAgain();
       await insert(" anybody");
       closed.goesOn = await page.waitFor((t) => t.includes("not for anybody") && !t.includes("your message"),
         "typing on takes the question back", 5000);

@@ -192,9 +192,15 @@ impl App {
         if let Some((place, len, guard)) = self.open_place() {
             place.go(to, len, guard);
         }
+        if matches!(
+            self.modal,
+            Some(Modal::Settings(_) | Modal::RoomInfo(_) | Modal::UserInfo(_))
+        ) {
+            // (Also where there is nothing further that way.)
+            self.asking.withdraw();
+        }
         match &mut self.modal {
             Some(Modal::Threads(_)) => self.maybe_load_more_threads(false),
-            Some(Modal::Keywords(popup)) => popup.moved(),
             Some(Modal::Saved(popup)) => {
                 if let SavedStage::Remind(form) = &mut popup.stage {
                     form.step(to.rows(form.rows()));
@@ -203,11 +209,7 @@ impl App {
             }
             Some(Modal::Sessions(popup)) => popup.moved(self.devices.sessions()),
             Some(Modal::Emoji(picker)) => picker.step_rows(to.rows(picker.rows)),
-            Some(Modal::Settings(menu)) => {
-                menu.go(to);
-                // (Also where there is nothing further that way.)
-                self.asking.withdraw();
-            }
+            Some(Modal::Settings(menu)) => menu.go(to),
             Some(Modal::Keybinds(editor)) => editor.go(to),
             Some(Modal::Menu(menu)) => menu.go(to),
             Some(Modal::PollVote(popup)) => popup.step(to.rows(popup.answers.len())),
@@ -388,17 +390,12 @@ fn move_in_room_info(info: &mut InfoPopup, to: Move) {
             *selected = to.row_from(*selected, SHORT_PAGE, rows.len());
             *focus = 0;
         }
-        Some(SettingSubview::Addresses {
-            selected,
-            confirm_delete,
-            ..
-        }) => {
+        Some(SettingSubview::Addresses { selected, .. }) => {
             if to.is_page() {
                 info.address_guard.paging();
             }
             let by = to.rows(SHORT_PAGE);
             *selected = info.address_guard.step(*selected, by, addresses);
-            *confirm_delete = None;
         }
         Some(SettingSubview::Permissions { selected, .. }) => {
             // Its two buttons are rows, too.

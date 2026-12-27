@@ -1753,14 +1753,12 @@ impl App {
                 Some(Modal::RoomInfo(info)) => match &mut info.setting_view {
                     Some(SettingSubview::Addresses {
                         input,
-                        confirm_delete,
                         error,
                         notice,
                         ..
                     }) => {
                         let outcome = set(input);
                         if outcome.changed() {
-                            *confirm_delete = None;
                             *error = None;
                             *notice = None;
                         }
@@ -1815,7 +1813,6 @@ impl App {
                     let outcome = set(&mut popup.input);
                     if outcome.changed() {
                         popup.error = None;
-                        popup.confirm = None;
                     }
                     outcome
                 }
@@ -3016,13 +3013,13 @@ mod tests {
                             can_aliases: true,
                             ..RoomSettingsPower::default()
                         },
+                        local_aliases: vec!["#old:example.org".into()],
                         ..RoomDetails::default()
                     });
                     info.setting_view = Some(SettingSubview::Addresses {
                         input: LineEdit::new(),
                         focus: 0,
                         selected: 0,
-                        confirm_delete: None,
                         error: Some("taken".into()),
                         notice: Some("created".into()),
                     });
@@ -3446,7 +3443,6 @@ mod tests {
             input: LineEdit::new(),
             focus: 0,
             selected: 0,
-            confirm_delete: None,
             error: None,
             notice: None,
         });

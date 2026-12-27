@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use super::begun::CHAT_BEGUN;
+use super::question::{About, By, Pressed};
 use super::selected::breaks_line_of_begun;
 use super::{
     App, bump_search_gen, search_debounce_deadline, take_due_search_debounce,
@@ -1202,8 +1203,8 @@ impl App {
     /// or a command outside of that window.
     pub(super) fn ask_to_leave(&mut self, index: Option<usize>) {
         self.open_info(index, Some(InfoRow::Leave));
-        if let Some(Modal::RoomInfo(info)) = &mut self.modal {
-            info.ask_from_outside(Confirm::Leave);
+        if matches!(self.modal, Some(Modal::RoomInfo(_))) {
+            self.row_asks(Confirm::Leave, By::Outside);
         }
     }
 
@@ -1225,7 +1226,7 @@ impl App {
 
     /// Esc: one step back. A message that was written goes only when asked twice.
     pub(super) fn manage_escape(&mut self) {
-        if self.message_holds_window() {
+        if self.message_holds_window() || self.escapes_question() {
             return;
         }
         if let Some(Modal::RoomInfo(info)) = &mut self.modal
@@ -1267,12 +1268,6 @@ impl App {
                 }
             }
             Some(Modal::RoomInfo(info)) => {
-                if let Some(SettingSubview::Addresses { confirm_delete, .. }) =
-                    &mut info.setting_view
-                    && confirm_delete.take().is_some()
-                {
-                    return;
-                }
                 // The spaces were opened from the join rules: back to those.
                 if let Some(SettingSubview::JoinSpaces { rule, .. }) = &info.setting_view {
                     info.error = None;
@@ -1284,13 +1279,12 @@ impl App {
                     || info.role_chooser.take().is_some()
                     || info.editing.take().is_some()
                     || info.setting_view.take().is_some()
-                    || info.confirm.take().is_some()
                 {
                     if left_subview && info.setting_view.is_none() {
                         self.bump_modal_gen();
                         self.fs_queries.clear_avatar_and_drops();
                     }
-                    // Stepped back from typing, choosing a role, room setting, or the question.
+                    // Stepped back from typing, choosing a role, or a room setting.
                 } else if !info.filter.is_empty() {
                     info.set_filter(String::new());
                 } else {
@@ -1379,13 +1373,11 @@ impl App {
                         SettingSubview::Addresses {
                             input,
                             focus,
-                            confirm_delete,
                             error,
                             notice,
                             ..
                         } => {
                             if *focus == 0 && input.paste(first_line).changed() {
-                                *confirm_delete = None;
                                 *error = None;
                                 *notice = None;
                             }
@@ -1673,9 +1665,6 @@ impl App {
                 let Some(Modal::RoomInfo(info)) = &mut self.modal else {
                     return;
                 };
-                if info.guard.highlighted(info.selected) != Some(index) {
-                    info.confirm = None;
-                }
                 info.point_at(index);
                 let step = if let Click::Step(_, step) = click {
                     step
@@ -1723,7 +1712,6 @@ impl App {
                     && info.busy.is_none()
                     && let Some(SettingSubview::Addresses {
                         selected,
-                        confirm_delete,
                         error,
                         notice,
                         ..
@@ -1731,9 +1719,9 @@ impl App {
                 {
                     *selected = idx;
                     info.address_guard.chosen(idx);
-                    *confirm_delete = None;
                     *error = None;
                     *notice = None;
+                    self.asking.withdraw();
                 }
             }
             Click::AddressMakeMain(idx) => {
@@ -1751,8 +1739,11 @@ impl App {
                     self.unpublish_alias_at(idx);
                 }
             }
-            // Asks first, by the address.
-            Click::AddressDeleteLocal(idx) => self.delete_local_alias_at(idx),
+            Click::AddressDeleteLocal(idx) => {
+                if self.row_click_counts(Some(idx)) {
+                    self.delete_local_alias_at(idx);
+                }
+            }
             Click::AddToSpace => self.add_target_room_to_space(),
             // Asked in the room's info, as leaving is.
             Click::RemoveFromSpace => {
@@ -1822,18 +1813,18 @@ impl App {
     /// Does what the row is for. `step` is the direction for rows with a value to
     /// change; 0 for Enter or a click.
     fn info_activate(&mut self, row: InfoRow, step: i8) {
+        self.check_question();
         let connected = self.worker_live();
         let offline_reason = self.offline_or_demo_reason();
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
             return;
         };
-        if info.busy.is_some() || info.just_asked() {
+        if info.busy.is_some() {
             return;
         }
         info.error = None;
         info.notice = None;
         let room_id = info.room_id.clone();
-        let confirmed = std::mem::take(&mut info.confirm);
         // Nothing is changed, shown as changed or asked about where there is no
         // account to do it with.
         let sends = !matches!(
@@ -1853,8 +1844,7 @@ impl App {
                 | InfoRow::Child(_)
         ) && !matches!(row, InfoRow::Setting(s) if s != RoomSetting::Direct);
         if sends && !connected {
-            info.error = Some(offline_reason.to_owned());
-            return;
+            return self.refuse(offline_reason);
         }
         let (command, pending, busy) = match row {
             InfoRow::Favourite | InfoRow::LowPriority => {
@@ -1958,8 +1948,7 @@ impl App {
             InfoRow::Gallery => return self.open_gallery_of(&room_id),
             InfoRow::Invite => return self.open_new(Stage::Invite),
             InfoRow::Leave => {
-                if confirmed != Some(Confirm::Leave) {
-                    info.ask(Confirm::Leave);
+                if !self.row_pressed(Confirm::Leave) {
                     return;
                 }
                 (ManageCmd::Leave { room_id }, Pending::Leave, "Leaving…")
@@ -1967,22 +1956,18 @@ impl App {
             InfoRow::KnockRequest(_) => return self.accept_knock(),
             InfoRow::AddToSpace => return self.add_to_space_from_info(),
             InfoRow::RemoveFromSpace => {
-                match &info.in_space {
-                    None => return,
-                    Some(space) if !space.can_edit => {
-                        info.error = Some(format!(
-                            "You are not allowed to take rooms out of {}.",
-                            space.name
-                        ));
-                        return;
-                    }
-                    Some(_) => {}
-                }
-                if confirmed != Some(Confirm::RemoveFromSpace) {
-                    info.ask(Confirm::RemoveFromSpace);
+                let Some(space) = &info.in_space else {
                     return;
+                };
+                if !space.can_edit {
+                    let why = format!("You are not allowed to take rooms out of {}.", space.name);
+                    return self.refuse(why);
                 }
-                return self.remove_from_selected_space();
+                let question = Confirm::RemoveFromSpace(space.id.clone());
+                if self.row_pressed(question) {
+                    self.remove_from_selected_space();
+                }
+                return;
             }
             InfoRow::AddChild => return self.add_child_from_info(),
             InfoRow::Child(_) => return self.open_child(row),
@@ -2031,7 +2016,9 @@ impl App {
                 return self.open_user_info_from_room_member(row);
             }
         };
-        info.wait_for(pending, busy);
+        if let Some(Modal::RoomInfo(info)) = &mut self.modal {
+            info.wait_for(pending, busy);
+        }
         self.manage(command);
     }
 
@@ -2049,21 +2036,25 @@ impl App {
         }
         info.error = None;
         if !connected {
-            info.error = Some(offline_reason.to_owned());
-            return;
+            return self.refuse(offline_reason);
         }
         let Some(member) = info.member(row) else {
             return;
         };
         if member.own || own.as_deref() == Some(&member.user_id) {
-            info.error = Some("That is you.".to_owned());
-            return;
+            return self.refuse("That is you.");
         }
         let user_id = member.user_id.clone();
-        let confirmed = std::mem::take(&mut info.confirm);
-        if confirmed == Some(Confirm::NewChat(user_id.clone())) {
-            return self.start_chat_with(&user_id);
+        let question = Confirm::NewChat(user_id.clone());
+        if self.row_question() == Some(&question) {
+            if self.row_pressed(question) {
+                self.start_chat_with(&user_id);
+            }
+            return;
         }
+        let Some(Modal::RoomInfo(info)) = &mut self.modal else {
+            return;
+        };
         info.wait_for(Pending::Chat(request), "Opening the chat…");
         self.manage(ManageCmd::DirectChat {
             request,
@@ -2092,10 +2083,8 @@ impl App {
         if !pending || !step || info.busy.is_some() || info.editing.is_some() {
             return false;
         }
-        info.confirm = None;
-        info.ban_prompt = None;
-        info.role_chooser = None;
-        info.error = Some(crate::manage::PERMISSIONS_NOT_YET.to_owned());
+        info.clear_subprompts();
+        self.refuse(crate::manage::PERMISSIONS_NOT_YET);
         true
     }
 
@@ -2118,24 +2107,22 @@ impl App {
             return;
         };
         if !member.removable {
-            info.confirm = None;
-            info.error = Some(if member.own {
-                "To go yourself, use “Leave”.".to_owned()
+            return self.refuse(if member.own {
+                "To go yourself, use “Leave”."
             } else {
-                "You are not allowed to remove this member.".to_owned()
+                "You are not allowed to remove this member."
             });
-            return;
         }
         let user_id = member.user_id;
-        if info.confirm != Some(Confirm::Remove(user_id.clone())) {
-            info.ask(Confirm::Remove(user_id));
+        if !self.row_pressed(Confirm::Remove(user_id.clone())) {
             return;
         }
-        info.confirm = None;
         if !connected {
-            info.error = Some(offline_reason.to_owned());
-            return;
+            return self.refuse(offline_reason);
         }
+        let Some(Modal::RoomInfo(info)) = &mut self.modal else {
+            return;
+        };
         info.wait_for(Pending::Step(request), "Removing…");
         let room_id = info.room_id.clone();
         self.manage(ManageCmd::Kick {
@@ -2174,19 +2161,15 @@ impl App {
             return;
         }
         info.error = None;
-        info.confirm = None;
-        info.ban_prompt = None;
-        info.role_chooser = None;
+        info.clear_subprompts();
         let Some(req) = info.selected_knock_request().cloned() else {
             return;
         };
         if !req.acceptable {
-            info.error = Some("You are not allowed to accept this request.".to_owned());
-            return;
+            return self.refuse("You are not allowed to accept this request.");
         }
         if !connected {
-            info.error = Some(offline_reason.to_owned());
-            return;
+            return self.refuse(offline_reason);
         }
         info.wait_for(Pending::Accept(request), "Accepting…");
         let room_id = info.room_id.clone();
@@ -2214,26 +2197,23 @@ impl App {
             return;
         }
         info.error = None;
-        info.ban_prompt = None;
-        info.role_chooser = None;
+        info.clear_subprompts();
         let Some(req) = info.selected_knock_request().cloned() else {
             return;
         };
         if !req.declinable {
-            info.confirm = None;
-            info.error = Some("You are not allowed to decline this request.".to_owned());
-            return;
+            return self.refuse("You are not allowed to decline this request.");
         }
         let user_id = req.user_id;
-        if info.confirm != Some(Confirm::DeclineKnock(user_id.clone())) {
-            info.ask(Confirm::DeclineKnock(user_id));
+        if !self.row_pressed(Confirm::DeclineKnock(user_id.clone())) {
             return;
         }
-        info.confirm = None;
         if !connected {
-            info.error = Some(offline_reason.to_owned());
-            return;
+            return self.refuse(offline_reason);
         }
+        let Some(Modal::RoomInfo(info)) = &mut self.modal else {
+            return;
+        };
         info.wait_for(Pending::Step(request), "Declining…");
         let room_id = info.room_id.clone();
         self.manage(ManageCmd::DeclineKnock {
@@ -2254,25 +2234,22 @@ impl App {
             return;
         }
         info.error = None;
-        info.confirm = None;
         info.role_chooser = None;
         if let Some(member) = info.selected_member().cloned() {
             if !member.bannable {
-                info.error = Some(if member.own {
-                    "You cannot ban yourself.".to_owned()
+                return self.refuse(if member.own {
+                    "You cannot ban yourself."
                 } else if member.banned {
-                    "This user is already banned.".to_owned()
+                    "This user is already banned."
                 } else {
-                    "You are not allowed to ban this member.".to_owned()
+                    "You are not allowed to ban this member."
                 });
-                return;
             }
             let name = display_user_label(&member.name, &member.user_id);
             info.ban_prompt = Some(BanPrompt::new(member.user_id, name));
         } else if let Some(req) = info.selected_knock_request().cloned() {
             if !req.bannable {
-                info.error = Some("You are not allowed to ban this user.".to_owned());
-                return;
+                return self.refuse("You are not allowed to ban this user.");
             }
             let name = display_user_label(&req.name, &req.user_id);
             info.ban_prompt = Some(BanPrompt::for_knock(req.user_id, name));
@@ -2333,26 +2310,23 @@ impl App {
             return;
         }
         info.error = None;
-        info.ban_prompt = None;
-        info.role_chooser = None;
+        info.clear_subprompts();
         let Some(member) = info.selected_member().cloned() else {
             return;
         };
         if !member.unbannable {
-            info.confirm = None;
-            info.error = Some("You are not allowed to unban this user.".to_owned());
-            return;
+            return self.refuse("You are not allowed to unban this user.");
         }
         let user_id = member.user_id;
-        if info.confirm != Some(Confirm::Unban(user_id.clone())) {
-            info.ask(Confirm::Unban(user_id));
+        if !self.row_pressed(Confirm::Unban(user_id.clone())) {
             return;
         }
-        info.confirm = None;
         if !connected {
-            info.error = Some(offline_reason.to_owned());
-            return;
+            return self.refuse(offline_reason);
         }
+        let Some(Modal::RoomInfo(info)) = &mut self.modal else {
+            return;
+        };
         info.wait_for(Pending::Step(request), "Unbanning…");
         let room_id = info.room_id.clone();
         self.manage(ManageCmd::Unban {
@@ -2374,14 +2348,12 @@ impl App {
             return;
         }
         info.error = None;
-        info.confirm = None;
         info.ban_prompt = None;
         let Some(member) = info.selected_member().cloned() else {
             return;
         };
         if !member.role_editable {
-            info.error = Some("You are not allowed to change this member's role.".to_owned());
-            return;
+            return self.refuse("You are not allowed to change this member's role.");
         }
         let Some(details) = info.details.as_ref() else {
             return;
@@ -2393,8 +2365,7 @@ impl App {
             details.admin_count,
         );
         if chooser.options.is_empty() {
-            info.error = Some("No roles can be assigned with your power level.".to_owned());
-            return;
+            return self.refuse("No roles can be assigned with your power level.");
         }
         info.role_chooser = Some(chooser);
     }
@@ -2419,9 +2390,9 @@ impl App {
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
             return;
         };
-        let Some(_details) = info.details.as_ref() else {
+        if info.details.is_none() || info.busy.is_some() {
             return;
-        };
+        }
         let Some(chooser) = info.role_chooser.as_mut() else {
             return;
         };
@@ -2432,11 +2403,16 @@ impl App {
             info.role_chooser = None;
             return;
         }
-        if chooser.needs_last_admin_confirm(level) && !chooser.confirm_last_admin {
-            chooser.confirm_last_admin = true;
+        let (user_id, asks) = (
+            chooser.user_id.clone(),
+            chooser.needs_last_admin_confirm(level),
+        );
+        if asks && !self.last_admin_pressed(&user_id, level) {
             return;
         }
-        let user_id = chooser.user_id.clone();
+        let Some(Modal::RoomInfo(info)) = &mut self.modal else {
+            return;
+        };
         info.role_chooser = None;
         if !connected {
             info.error = Some(offline_reason.to_owned());
@@ -2474,24 +2450,19 @@ impl App {
             return;
         };
         if member.own {
-            info.confirm = None;
-            info.error = Some("You cannot ignore your own account.".to_owned());
-            return;
+            return self.refuse("You cannot ignore your own account.");
         }
         let user_id = member.user_id;
-        let expected = if already {
+        let question = if already {
             Confirm::Unignore(user_id.clone())
         } else {
             Confirm::Ignore(user_id.clone())
         };
-        if info.confirm.as_ref() != Some(&expected) {
-            info.ask(expected);
+        if !self.row_pressed(question) {
             return;
         }
-        info.confirm = None;
         if !connected {
-            info.error = Some(offline_reason.to_owned());
-            return;
+            return self.refuse(offline_reason);
         }
         self.send_ignore_user(user_id, !already);
     }
@@ -2689,7 +2660,7 @@ impl App {
                     );
                     if let Some(row) = row {
                         info.select(row);
-                        info.ask(Confirm::NewChat(user_id));
+                        self.row_asks(Confirm::NewChat(user_id), By::Itself);
                     }
                 }
             }
@@ -3063,7 +3034,6 @@ impl App {
                             | Change::DeleteLocalAlias => {
                                 if let Some(SettingSubview::Addresses {
                                     input,
-                                    confirm_delete,
                                     error,
                                     notice,
                                     ..
@@ -3072,7 +3042,6 @@ impl App {
                                     if change != Change::DeleteLocalAlias {
                                         input.clear();
                                     }
-                                    *confirm_delete = None;
                                     *error = None;
                                     *notice = (!done.is_empty()).then(|| done.to_owned());
                                 }
@@ -3280,15 +3249,13 @@ impl App {
             info.error = None;
             info.notice = None;
             info.wait_for(Pending::Change(change), busy);
-            // Whatever is changed now, a question about an address was not answered by it.
-            if let Some(SettingSubview::Addresses { confirm_delete, .. }) = &mut info.setting_view {
-                *confirm_delete = None;
-            }
         }
         self.manage(cmd)
     }
 
     pub(super) fn setting_view_error(&mut self, message: impl Into<String>) {
+        // (A question about an address.)
+        self.asking.withdraw();
         let message = message.into();
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
             return;
@@ -3299,15 +3266,9 @@ impl App {
                 *error = Some(message);
                 *notice = None;
             }
-            Some(SettingSubview::Addresses {
-                confirm_delete,
-                error,
-                notice,
-                ..
-            }) => {
+            Some(SettingSubview::Addresses { error, notice, .. }) => {
                 *error = Some(message);
                 *notice = None;
-                *confirm_delete = None;
             }
             Some(SettingSubview::Permissions { error, .. }) => *error = Some(message),
             Some(SettingSubview::UpgradeConfirm { error, .. }) => *error = Some(message),
@@ -3542,7 +3503,6 @@ impl App {
                     input: LineEdit::new().with_max_bytes(FIELD_MAX),
                     focus: 0,
                     selected: 0,
-                    confirm_delete: None,
                     error: None,
                     notice: None,
                 });
@@ -3757,7 +3717,6 @@ impl App {
                 input,
                 focus,
                 selected,
-                confirm_delete,
                 error,
                 notice,
             }) => {
@@ -3809,7 +3768,6 @@ impl App {
                         }
                     }
                     _ if *focus == 0 && input.handle_key(code, mods, EditKeys::FULL).changed() => {
-                        *confirm_delete = None;
                         *error = None;
                         *notice = None;
                     }
@@ -4582,21 +4540,16 @@ impl App {
             return;
         }
         let alias = entry.alias.clone();
-        if let Some(SettingSubview::Addresses {
-            confirm_delete,
-            error,
-            notice,
-            ..
-        }) = &mut info.setting_view
-        {
-            if confirm_delete.as_deref() != Some(alias.as_str()) {
-                *confirm_delete = Some(alias);
-                *error = None;
-                *notice = None;
-                return;
-            }
-            *confirm_delete = None;
-        } else {
+        // (Asked is about the one that is highlighted.)
+        if !info.may_delete(&alias) {
+            return;
+        }
+        let Some(SettingSubview::Addresses { error, notice, .. }) = &mut info.setting_view else {
+            return;
+        };
+        *error = None;
+        *notice = None;
+        if self.pressed(About::Address(alias.clone())) != Pressed::Yes {
             return;
         }
         self.send_room_setting(
@@ -4781,7 +4734,9 @@ mod tests {
     use crate::input::{InputEvent, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
     use crate::manage::ACCEPTED_READ_PAST;
     use crate::matrix::{Doubt, IdentityKey, MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
+    use crate::time::given::GivenClock;
     use crate::ui;
+    use crate::verify::GUARD;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use tokio::sync::mpsc::UnboundedReceiver;
@@ -6830,6 +6785,7 @@ mod tests {
         assert_eq!(app.window_asks(), None);
         assert!(sent(&mut commands).is_empty());
         app.on_event(key(KeyCode::Enter));
+        app.is_seen();
         app.on_event(key(KeyCode::Enter));
         assert!(matches!(
             sent(&mut commands).as_slice(),
@@ -6845,6 +6801,7 @@ mod tests {
         );
         find(&screen(&mut app, &mut terminal), "could not be reached");
         app.on_event(key(KeyCode::Enter));
+        app.is_seen();
         app.on_event(key(KeyCode::Enter));
         assert_eq!(sent(&mut commands).len(), 1);
         answer(
@@ -6930,6 +6887,7 @@ mod tests {
         assert_eq!(app.window_asks(), None);
         assert_eq!(info(&app).filter, "bo");
         app.on_event(key(KeyCode::Delete));
+        app.is_seen();
         app.on_event(key(KeyCode::Delete));
         assert!(matches!(
             sent(&mut commands).as_slice(),
@@ -6951,6 +6909,7 @@ mod tests {
         app.on_event(ctrl('u'));
         type_text(&mut app, "@me");
         app.on_event(key(KeyCode::Delete));
+        app.is_seen();
         app.on_event(key(KeyCode::Delete));
         assert!(info(&app).error.is_some());
         assert!(sent(&mut commands).is_empty());
@@ -7179,6 +7138,7 @@ mod tests {
         }
         type_text(&mut app, "bob");
         app.on_event(key(KeyCode::Delete));
+        app.is_seen();
         app.on_event(key(KeyCode::Delete));
         assert!(sent(&mut commands).is_empty());
     }
@@ -7379,6 +7339,7 @@ mod tests {
 
     #[test]
     fn a_new_chat_from_a_member_row_asks_first() {
+        let clock = GivenClock::start();
         let (mut app, mut terminal, mut commands) = connected();
         with_info(&mut app, &mut commands);
         type_text(&mut app, "carol");
@@ -7438,7 +7399,9 @@ mod tests {
                 user_id: user.clone(),
             },
         );
-        // The second Enter makes the chat.
+        // The second Enter makes the chat, once the question was there for a moment.
+        app.is_seen();
+        clock.pass(GUARD);
         app.on_event(key(KeyCode::Enter));
         let (_, made_for, create) = chat_request(&sent(&mut commands)[0]);
         assert!(create && made_for == user);
@@ -7456,6 +7419,7 @@ mod tests {
 
     #[test]
     fn the_chat_button_asks_first_too_and_the_question_finds_its_row() {
+        let clock = GivenClock::start();
         let (mut app, mut terminal, mut commands) = connected();
         with_info(&mut app, &mut commands);
         wheel_down(&mut app, &mut terminal);
@@ -7473,6 +7437,8 @@ mod tests {
             },
         );
         assert_eq!(info(&app).selected_member().unwrap().user_id, user);
+        app.is_seen();
+        clock.pass(GUARD);
         click_on(&mut app, &mut terminal, " chat ");
         // (The room's window went, and with it what the worker watched for it.)
         assert!(chat_request(sent(&mut commands).last().unwrap()).2);
@@ -7490,6 +7456,7 @@ mod tests {
         assert!(new_popup(&app).single, "Esc closes the window");
         app.on_event(key(KeyCode::Esc));
         assert_eq!(&*new_popup(&app).message, "hello", "it asks first");
+        app.is_seen();
         app.on_event(key(KeyCode::Esc));
         assert!(app.modal.is_none());
         // An answer about someone who is no longer listed asks nothing.
@@ -7522,6 +7489,7 @@ mod tests {
         with_info(&mut app, &mut commands);
         type_text(&mut app, "bob");
         app.on_event(key(KeyCode::Delete));
+        app.is_seen();
         app.on_event(key(KeyCode::Delete));
         assert_eq!(info(&app).busy, Some("Removing…"));
         // The join comes through: nothing closes, nothing jumps, the wait goes on.
@@ -7753,6 +7721,7 @@ mod tests {
         app.perform(Action::OpenRoom(0));
         app.perform(Action::LeaveRoom);
         app.on_event(key(KeyCode::Enter));
+        app.is_seen();
         app.on_event(key(KeyCode::Enter));
         let leaving = info(&app).room_id.clone();
         let name = info(&app).name.clone();
@@ -7904,6 +7873,7 @@ mod tests {
         app.on_event(key(KeyCode::Down));
         app.on_event(key(KeyCode::Down));
         app.on_event(key(KeyCode::Enter));
+        app.is_seen();
         app.on_event(key(KeyCode::Enter));
         assert!(info(&app).details.as_ref() == Some(&before));
         assert!(info(&app).busy.is_none() && app.window_asks().is_none());
@@ -10877,11 +10847,9 @@ mod tests {
         app.on_event(key(KeyCode::Esc));
         assert!(matches!(
             info(&app).setting_view,
-            Some(SettingSubview::Addresses {
-                confirm_delete: None,
-                ..
-            })
+            Some(SettingSubview::Addresses { .. })
         ));
+        assert_eq!(app.window_asks(), None);
         let text = screen(&mut app, &mut terminal);
         let del = find(&text, "[Delete local]");
         app.on_event(click(del.0 + 1, del.1));

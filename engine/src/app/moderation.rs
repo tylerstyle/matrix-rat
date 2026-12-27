@@ -1245,6 +1245,7 @@ mod tests {
         find(&text, "unban");
         app.on_event(key(KeyCode::Delete));
         assert!(drain_cmds(&mut commands).is_empty());
+        app.is_seen();
         app.on_event(key(KeyCode::Delete));
         let sent = drain_cmds(&mut commands);
         assert!(matches!(

@@ -46,7 +46,7 @@ use super::inventory::{
     Fixture, extra_sweep_fixtures, fixtures, is_bordered_popup, modal_variant, popup_hits_slice,
     popup_state,
 };
-use super::question::About;
+use super::question::{About, NO_ROOM};
 use super::samples::{self, Asked as AskedOfWorker};
 use super::twice::Question;
 use crate::action::Action;
@@ -877,15 +877,36 @@ impl<'a> Run<'a> {
         Ok(())
     }
 
-    /// `Esc` until the main view is there.
+    /// `Esc` until the main view is there. A message that is begun does not go from a window
+    /// that has no room to ask, and says so: it waits for a larger one.
     fn home(&mut self) -> Result<(), Broken> {
+        if self.escapes()? {
+            return Ok(());
+        }
+        let told = self.app.toast.as_ref().map(|(words, _)| words.as_str());
+        if self.app.message_written() && told == Some(NO_ROOM) {
+            self.resize((80, 24));
+            self.after()?;
+            if self.escapes()? {
+                return Ok(());
+            }
+        }
+        self.broken(
+            Rule::EscLeadsHome,
+            format!("{ESCAPES} times Esc"),
+            String::new(),
+        )
+    }
+
+    /// `Esc` a few times: whether the main view is there then.
+    fn escapes(&mut self) -> Result<bool, Broken> {
         self.say(format_args!("home by Esc"));
         // Keys from here on: what the event before left out of sight comes back.
         self.asked = None;
         self.scrolled = false;
         for _ in 0..ESCAPES {
             if self.at_home() || stays_open(&self.app) {
-                return Ok(());
+                return Ok(true);
             }
             self.clock.pass(Duration::from_secs(1));
             self.app.on_event(InputEvent::Key(KeyEvent::new(
@@ -895,17 +916,10 @@ impl<'a> Run<'a> {
             self.app.on_tick();
             self.after()?;
             if self.over {
-                return Ok(());
+                return Ok(true);
             }
         }
-        if self.at_home() || stays_open(&self.app) {
-            return Ok(());
-        }
-        self.broken(
-            Rule::EscLeadsHome,
-            format!("{ESCAPES} times Esc"),
-            String::new(),
-        )
+        Ok(self.at_home() || stays_open(&self.app))
     }
 
     /// The rules for the frame just drawn.

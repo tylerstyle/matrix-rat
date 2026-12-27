@@ -3049,6 +3049,19 @@ mod tests {
         app.on_event(key(KeyCode::Enter));
         assert!(sent(&mut commands).is_empty());
         assert_eq!(toast(&app), "Press Enter again to send the files");
+        // Another key sends.
+        let composer = crate::keymap::Context::Composer;
+        app.keymap
+            .apply_rebind(composer, Action::Send, KeyCode::F(5), KeyModifiers::NONE);
+        app.on_event(key(KeyCode::F(5)));
+        assert!(sent(&mut commands).is_empty());
+        assert_eq!(toast(&app), "Press F5 again to send the files");
+        app.keymap.unbind_action(composer, Action::Send).unwrap();
+        app.perform(Action::Send);
+        assert!(sent(&mut commands).is_empty());
+        assert_eq!(toast(&app), "Once more to send the files");
+        app.keymap
+            .apply_rebind(composer, Action::Send, KeyCode::Enter, KeyModifiers::NONE);
         app.set_key_bar(true);
         app.on_event(key(KeyCode::Enter));
         assert!(sent(&mut commands).is_empty());

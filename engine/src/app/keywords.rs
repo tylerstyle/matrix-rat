@@ -2,6 +2,7 @@
 //! and the worker's answers. The demo has no server and works on a list of its own.
 
 use super::App;
+use super::question::{About, Pressed};
 use crate::input::{KeyCode, KeyModifiers};
 use crate::keywords::{KeywordsPopup, Pending, check_keyword};
 use crate::lineedit::EditKeys;
@@ -68,7 +69,6 @@ impl App {
                 };
                 if popup.input.handle_key(code, mods, keys).changed() {
                     popup.error = None;
-                    popup.confirm = None;
                 }
             }
         }
@@ -79,7 +79,6 @@ impl App {
             && popup.input.paste(first_line).changed()
         {
             popup.error = None;
-            popup.confirm = None;
         }
     }
 
@@ -99,9 +98,7 @@ impl App {
 
     /// Esc, or a click beside the popup: steps back from the question, else closes.
     pub(super) fn keywords_escape(&mut self) {
-        if let Some(Modal::Keywords(popup)) = &mut self.modal
-            && popup.confirm.take().is_none()
-        {
+        if !self.escapes_question() {
             self.modal = None;
         }
     }
@@ -118,17 +115,13 @@ impl App {
         if popup.pending.is_some() {
             return;
         }
-        popup.confirm = None;
         // "Loading…" says why nothing happens.
         let Some(list) = &popup.list else {
             return;
         };
         let keyword = match check_keyword(popup.input.as_str(), list, popup.total) {
             Ok(keyword) => keyword,
-            Err(error) => {
-                popup.error = Some(error);
-                return;
-            }
+            Err(error) => return self.refuse(error),
         };
         popup.error = None;
         if demo {
@@ -138,8 +131,7 @@ impl App {
             return;
         }
         if !worker_live {
-            popup.error = Some("Not connected; try again once reconnected.".to_owned());
-            return;
+            return self.refuse("Not connected; try again once reconnected.");
         }
         popup.pending = Some((request, Pending::Add(keyword.clone())));
         self.keywords.next_request = request;
@@ -164,20 +156,24 @@ impl App {
         let Some(keyword) = popup.selected_keyword().map(str::to_owned) else {
             return;
         };
-        popup.error = None;
-        if popup.confirm.as_deref() != Some(keyword.as_str()) {
-            popup.confirm = Some(keyword);
+        let pressed = self.pressed(About::Keyword(keyword.clone()));
+        let Some(Modal::Keywords(popup)) = &mut self.modal else {
+            return;
+        };
+        if pressed == Pressed::Waits {
             return;
         }
-        popup.confirm = None;
+        popup.error = None;
+        if pressed == Pressed::Asks {
+            return;
+        }
         if demo {
             popup.removed(&keyword);
             self.keywords.demo.retain(|known| *known != keyword);
             return;
         }
         if !worker_live {
-            popup.error = Some("Not connected; try again once reconnected.".to_owned());
-            return;
+            return self.refuse("Not connected; try again once reconnected.");
         }
         popup.pending = Some((request, Pending::Remove(keyword.clone())));
         self.keywords.next_request = request;
@@ -209,7 +205,7 @@ impl App {
                     if popup.list.is_none() {
                         popup.set_list(Vec::new(), 0);
                     }
-                    popup.error = Some(reason);
+                    self.refuse(reason);
                     self.dirty = true;
                 }
             }
@@ -518,9 +514,11 @@ mod tests {
         // Moving on drops the question too.
         app.on_event(key(KeyCode::Delete));
         app.on_event(key(KeyCode::Down));
+        assert_eq!(app.window_asks(), None);
         app.on_event(key(KeyCode::Delete));
         assert_eq!(app.window_asks(), Some(About::Keyword("gamma".into())));
         assert!(sent(&mut commands).is_empty());
+        app.is_seen();
         app.on_event(key(KeyCode::Delete));
         let asked = sent(&mut commands);
         let [KeywordsCmd::Remove { request, keyword }] = &asked[..] else {
@@ -558,6 +556,54 @@ mod tests {
         let (col, row) = find(&screen(&mut app, &mut terminal), "alpha");
         app.on_event(click(col, row));
         assert_eq!(popup(&app).selected_keyword(), Some("alpha"));
+    }
+
+    /// The list cannot be followed any more: that is said, and the question is over.
+    #[test]
+    fn what_ends_the_list_is_said_in_place_of_the_question_of_a_keyword() {
+        let (mut app, mut terminal, _commands) = with_list(&["alpha"]);
+        app.on_event(key(KeyCode::Delete));
+        let asks = "“alpha” will no longer notify you";
+        find(&screen(&mut app, &mut terminal), asks);
+        app.on_matrix(MatrixEvent::Keywords(KeywordsEvent::WatchEnded {
+            watch: app.keywords.watch.unwrap(),
+            reason: "The list stopped.".into(),
+        }));
+        assert_eq!(app.window_asks(), None);
+        let text = screen(&mut app, &mut terminal);
+        find(&text, "The list stopped.");
+        assert!(!text.contains(asks), "{text}");
+        assert_eq!(keywords(&app), ["alpha"]);
+    }
+
+    /// Enter adds what is typed: why it cannot is said in place of the question.
+    #[test]
+    fn enter_ends_the_question_of_a_keyword_whether_it_adds_one_or_says_why_not() {
+        let (mut app, mut terminal, mut commands) = with_list(&["alpha"]);
+        let asks = "“alpha” will no longer notify you";
+        app.on_event(key(KeyCode::Delete));
+        find(&screen(&mut app, &mut terminal), asks);
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(app.window_asks(), None);
+        let text = screen(&mut app, &mut terminal);
+        find(&text, "Type a word to add.");
+        assert!(!text.contains(asks), "{text}");
+        assert!(sent(&mut commands).is_empty());
+
+        type_text(&mut app, "beta");
+        app.on_event(key(KeyCode::Delete));
+        let text = screen(&mut app, &mut terminal);
+        find(&text, asks);
+        assert!(!text.contains("Type a word to add."), "{text}");
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(app.window_asks(), None);
+        let asked = sent(&mut commands);
+        assert!(
+            matches!(&asked[..], [KeywordsCmd::Add { keyword, .. }] if keyword == "beta"),
+            "{} commands",
+            asked.len()
+        );
+        find(&screen(&mut app, &mut terminal), "Adding…");
     }
 
     #[test]
@@ -634,6 +680,7 @@ mod tests {
         assert_eq!(keywords(&app), ["lunch", "Release", "sliding sync"]);
         app.on_event(key(KeyCode::Up));
         app.on_event(key(KeyCode::Delete));
+        app.is_seen();
         app.on_event(key(KeyCode::Delete));
         assert_eq!(keywords(&app), ["Release", "sliding sync"]);
         // It is still so when opened again.

@@ -2382,7 +2382,10 @@ mod tests {
         assert!(rendered_pw.contains("Password"));
         assert!(rendered_pw.contains("Log in"));
         assert!(!rendered_pw.contains("Log in with browser"));
-        // Esc shows the offer to log out, which says what it loses; the focus stays.
+        // Esc shows the offer to log out, which says what it loses; the focus stays. (The demo
+        // itself has nothing to log out of.)
+        let (handle, _commands) = crate::matrix::MatrixHandle::for_test();
+        app.connect_for_test(handle);
         app.on_event(key(KeyCode::Esc));
         insta::assert_snapshot!("reauth_form_offers_logout", render(&mut app, 100, 30));
 
@@ -3394,7 +3397,6 @@ mod tests {
             input: LineEdit::new(),
             focus: 0,
             selected: 0,
-            confirm_delete: None,
             error: None,
             notice: None,
         });
@@ -4995,7 +4997,14 @@ mod tests {
 
         // Login with LOGOUT_OFFER grows to show the full warning on 36x25.
         let mut login_warn = make_phone();
-        login_warn.modal = Some(Modal::Login(LoginForm::new(None)));
+        let target = crate::matrix::ReauthTarget {
+            homeserver: "https://example.org".into(),
+            user_id: "@me:example.org".into(),
+            device_id: "DEVICE".into(),
+            kind: crate::matrix::ReauthKind::Password,
+            client_id: None,
+        };
+        login_warn.modal = Some(Modal::Login(LoginForm::reauth(target, String::new())));
         login_warn.set_window_asks(Some(About::LogoutAtLogin));
         let login_v = render(&mut login_warn, 36, 25);
         assert!(
@@ -6184,7 +6193,6 @@ mod tests {
                 ],
                 selected: 0,
                 scroll: 0,
-                confirm_last_admin: false,
             });
             app.modal = Some(Modal::RoomInfo(Box::new(info)));
             let v = render(&mut app, 36, 24);

@@ -56,9 +56,6 @@ pub struct LoginForm {
     pub code: Option<Box<QrLogin>>,
     /// There is no login by a QR code here (the browser app).
     pub no_code: bool,
-    /// The re-authenticate form shows the offer to log out (what it loses): while the
-    /// focus is on "Log out", or after Esc. Pressing the button then logs out.
-    pub logout_offered: bool,
     /// Why there is no login by the browser here (the browser's, on a page on plain
     /// http elsewhere than this machine); None where there is one.
     pub no_browser: Option<&'static str>,
@@ -84,7 +81,6 @@ impl Default for LoginForm {
             browser_url: None,
             code: None,
             no_code: false,
-            logout_offered: false,
             no_browser: None,
             reauth: None,
             blocked: None,
@@ -111,10 +107,12 @@ impl LoginForm {
     pub const NEWER_NOTE: &str = "Start a matrix-rat that is at least as new as the one \
          that last used this profile. This one changes nothing here.";
 
-    /// What the form says while "Log out" is offered: what it loses.
+    /// What the form says while it asks whether to log out: what that loses.
     pub const LOGOUT_OFFER: &str = "Log out here? It deletes this device's keys and the \
          messages kept here; messages you cannot decrypt elsewhere stay unreadable unless \
          your keys are backed up. The device stays listed on your account.";
+    /// The same in few words, for where these have no room. More that is lost may follow.
+    pub const LOGOUT_OFFER_SHORT: &str = "Log out here? Lost: messages here, keys not backed up";
 
     pub fn new(error: Option<String>) -> Self {
         Self {
@@ -185,7 +183,6 @@ impl LoginForm {
         self.code = None;
         self.browser_url = None;
         self.clear_error();
-        self.logout_offered = false;
         self.busy = Some(Self::TOO_LATE.to_owned());
     }
 
@@ -231,7 +228,6 @@ impl LoginForm {
             browser_url: None,
             code: None,
             no_code: false,
-            logout_offered: false,
             no_browser: None,
             reauth: Some(ReauthInfo {
                 user_id: target.user_id,
@@ -281,7 +277,6 @@ impl LoginForm {
     pub fn show_code(&mut self, login: QrLogin) {
         self.clear_error();
         self.browser_url = None;
-        self.logout_offered = false;
         self.busy = Some(Self::BY_CODE.to_owned());
         self.code = Some(Box::new(login));
     }
@@ -339,38 +334,8 @@ impl LoginForm {
     }
 
     pub fn focus_slot(&mut self, slot: usize) {
-        if self.can_focus(slot) && slot != self.focus {
-            self.move_focus(slot);
-        }
-    }
-
-    /// The focus on `slot`: the offer to log out shows while it is on "Log out", and
-    /// goes when it leaves.
-    fn move_focus(&mut self, slot: usize) {
-        self.focus = slot;
-        self.logout_offered = slot == Self::LOGOUT_BUTTON;
-    }
-
-    /// "Log out" pressed on the re-authenticate form (Enter on it, or a tap or a click):
-    /// with its offer shown (the focus moved onto it, or Esc showed it), that is the
-    /// confirmation; otherwise the offer shows first, with the focus on the button.
-    pub fn ask_logout(&mut self) -> bool {
-        if !self.is_reauth() {
-            return false;
-        }
-        if self.logout_offered {
-            return true;
-        }
-        self.move_focus(Self::LOGOUT_BUTTON);
-        false
-    }
-
-    /// Esc on an idle re-authenticate form: shows the offer to log out (what it loses),
-    /// or takes it back. The focus stays: confirming is an act of its own (Tab to "Log
-    /// out" and Enter, or a tap on it), never Enter right after Esc.
-    pub fn escape(&mut self) {
-        if self.is_reauth() {
-            self.logout_offered = !self.logout_offered;
+        if self.can_focus(slot) {
+            self.focus = slot;
         }
     }
 
@@ -419,7 +384,7 @@ impl LoginForm {
                 break;
             }
         }
-        self.move_focus(slot);
+        self.focus = slot;
     }
 
     pub fn previous(&mut self) {
@@ -430,7 +395,7 @@ impl LoginForm {
                 break;
             }
         }
-        self.move_focus(slot);
+        self.focus = slot;
     }
 }
 
