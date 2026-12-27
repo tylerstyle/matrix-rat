@@ -39,6 +39,11 @@ the room list in a window of any size.
 notifications, the newest first, and the small numbers say how many. Click one, or press `Alt-N`. **Rooms
 bar** in the settings turns the line off.
 
+<div align="center">
+<img src="screenshots/narrow-rooms.svg" alt="A narrow window showing only the room list, with unread counts" width="400">
+<img src="screenshots/narrow-chat.svg" alt="The same window after opening a room: the chat fills it, and the rooms bar above it shows the other rooms with new messages" width="400">
+</div>
+
 ## Logging in
 
 You need a Matrix account that exists already.
