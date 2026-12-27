@@ -60,6 +60,15 @@ struct Screen {
     commands: UnboundedReceiver<MatrixCmd>,
 }
 
+fn click((column, row): (u16, u16)) -> MouseEvent {
+    MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    }
+}
+
 impl Screen {
     fn new(size: (u16, u16)) -> Self {
         Self::on(Platform::Browser, size)
@@ -146,13 +155,8 @@ impl Screen {
         None
     }
 
-    fn tap(&mut self, (column, row): (u16, u16)) {
-        self.app.on_event(InputEvent::Mouse(MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column,
-            row,
-            modifiers: KeyModifiers::NONE,
-        }));
+    fn tap(&mut self, at: (u16, u16)) {
+        self.app.on_event(InputEvent::Mouse(click(at)));
         self.draw();
     }
 
@@ -967,28 +971,44 @@ fn a_second_tap_on_the_same_role_gives_up_the_last_admins() {
     }
 }
 
+/// An entry of a message's menu that opens a window with a question.
+const ASKS_IN_A_WINDOW: &str = "Delete with a reason";
+
+/// The menu of an own message, with [`ASKS_IN_A_WINDOW`] selected.
+fn with_a_menu(size: (u16, u16)) -> Screen {
+    let mut screen = Screen::new(size);
+    let room = screen.app.active;
+    let messages = &mut screen.app.rooms[room].messages;
+    let own = messages.iter().rposition(|message| message.own).unwrap();
+    messages[own].item = Some(ItemRef::Event("$own".into()));
+    screen.app.timeline.selected = Some(own);
+    screen.app.set_focus(super::Pane::Timeline);
+    screen.draw();
+    screen.app.open_menu_by_key();
+    screen.draw();
+    screen.key(KeyCode::End);
+    loop {
+        let Some(Modal::Menu(menu)) = &screen.app.modal else {
+            panic!("{size:?}\n{}", screen.text());
+        };
+        if menu.items[menu.selected]
+            .label
+            .starts_with(ASKS_IN_A_WINDOW)
+        {
+            return screen;
+        }
+        assert_ne!(menu.selected, 0, "{size:?}\n{}", screen.text());
+        screen.key(KeyCode::Up);
+    }
+}
+
 /// A window that asks, opened with a click on an entry of a menu: the second one of a double
 /// click neither answers it nor puts it away, wherever its buttons are.
 #[test]
 fn the_second_tap_of_a_double_one_settles_nothing_in_the_window_it_opened() {
-    const ENTRY: &str = "Delete with a reason";
     for size in SIZES {
-        let mut screen = Screen::new(size);
-        let room = screen.app.active;
-        let messages = &mut screen.app.rooms[room].messages;
-        let own = messages.iter().rposition(|message| message.own).unwrap();
-        messages[own].item = Some(ItemRef::Event("$own".into()));
-        screen.app.timeline.selected = Some(own);
-        screen.app.set_focus(super::Pane::Timeline);
-        screen.draw();
-        screen.app.open_menu_by_key();
-        screen.draw();
-        screen.key(KeyCode::End);
-        while screen.find(ENTRY).is_none() {
-            screen.key(KeyCode::Up);
-            assert_ne!(open_at(&screen), 0, "{size:?}\n{}", screen.text());
-        }
-        let at = screen.find(ENTRY).unwrap();
+        let mut screen = with_a_menu(size);
+        let at = screen.find(ASKS_IN_A_WINDOW).unwrap();
         screen.tap(at);
         let asks = |screen: &Screen| matches!(screen.app.modal, Some(Modal::ReasonConfirm(_)));
         assert!(asks(&screen), "{size:?}\n{}", screen.text());
@@ -1088,9 +1108,69 @@ fn a_second_tap_on_log_out_at_the_login_logs_out_but_not_right_after_the_first()
 }
 
 /// On the key bar the key beside is another key, which counts at once, also after one that
-/// asked something. The same key right after that answers nothing.
+/// opened a window with a question. The same key right after that answers nothing.
 #[test]
 fn the_key_beside_the_one_that_asked_counts_at_once() {
+    use crate::keybar::{BarKey, LatchState};
+
+    let mut screen = with_a_menu((41, 23));
+    let bar = |screen: &Screen, key: BarKey| {
+        let at = screen.app.hits.rect_of(HitId::KeyBar(key));
+        let at = at.unwrap_or_else(|| panic!("{key:?}\n{}", screen.text()));
+        (at.x, at.y)
+    };
+    let asks = |screen: &Screen| matches!(screen.app.modal, Some(Modal::ReasonConfirm(_)));
+    screen.tap(bar(&screen, BarKey::Enter));
+    assert!(asks(&screen), "{}", screen.text());
+    screen.sent();
+    screen.app.click_right_after();
+    let enter = bar(&screen, BarKey::Enter);
+    screen.tap(enter);
+    let sent = screen.sent();
+    assert!(sent.is_empty(), "{sent:?}");
+    assert!(asks(&screen), "{}", screen.text());
+    let beside = bar(&screen, BarKey::Alt);
+    assert!(beside.0.abs_diff(enter.0) <= 4, "{beside:?} {enter:?}");
+    assert_eq!(screen.app.key_bar_latch.alt, LatchState::Off);
+    screen.app.click_right_after();
+    screen.tap(beside);
+    assert_eq!(screen.app.key_bar_latch.alt, LatchState::Latched);
+    assert!(asks(&screen), "{}", screen.text());
+}
+
+/// Nor is a key of the bar right under the entry that opened the window the second one of a
+/// double click, though the entry's own neighbours are.
+#[test]
+fn a_key_under_the_entry_that_asked_counts_at_once() {
+    let mut seen = 0;
+    for size in (41..=60)
+        .step_by(4)
+        .flat_map(|width| (8..=24).map(move |height| (width, height)))
+    {
+        let mut screen = with_a_menu(size);
+        let Some(at) = screen.find(ASKS_IN_A_WINDOW) else {
+            continue;
+        };
+        let under = (at.0, at.1 + 1);
+        let on_the_bar = |screen: &Screen| {
+            let on = screen.app.hits.at(under.0, under.1);
+            matches!(on, Some(HitId::KeyBar(_)))
+        };
+        screen.tap(at);
+        let asks = matches!(screen.app.modal, Some(Modal::ReasonConfirm(_)));
+        assert!(asks, "{size:?}\n{}", screen.text());
+        screen.app.click_right_after();
+        assert!(screen.app.is_second_click(&click(at)), "{size:?}");
+        let bar = on_the_bar(&screen);
+        assert_ne!(screen.app.is_second_click(&click(under)), bar, "{size:?}");
+        seen += usize::from(bar);
+    }
+    assert!(seen > 0);
+}
+
+/// The same for a question in the window that was open already.
+#[test]
+fn the_key_that_asked_answers_nothing_right_after() {
     use crate::keybar::BarKey;
 
     let mut screen = Screen::open((41, 23), "extra: room info populated", |app| {
@@ -1116,8 +1196,6 @@ fn the_key_beside_the_one_that_asked_counts_at_once() {
     assert!(sent.is_empty(), "{sent:?}");
     assert!(asks(&screen), "{}", screen.text());
     screen.app.click_right_after();
-    let beside = key(&screen, BarKey::Left);
-    assert!(beside.0.abs_diff(enter.0) <= 4, "{beside:?} {enter:?}");
     screen.tap(key(&screen, BarKey::Up));
     assert!(!asks(&screen), "{}", screen.text());
 }

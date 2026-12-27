@@ -144,8 +144,9 @@ impl App {
         // now. Where another window has opened nothing is as it was, and the finger may have
         // moved a little. (But for the key bar, which stays: the key beside is another key.)
         let on = self.hits.at(mouse.column, mouse.row);
-        let on_the_bar = matches!(last.on, Some(HitId::KeyBar(_)));
-        let (columns, rows) = match elsewhere && !on_the_bar {
+        let on_the_bar = |id: &Option<HitId>| matches!(id, Some(HitId::KeyBar(_)));
+        let moved = elsewhere && !on_the_bar(&last.on) && !on_the_bar(&on);
+        let (columns, rows) = match moved {
             true => BESIDE,
             false => (0, 0),
         };
