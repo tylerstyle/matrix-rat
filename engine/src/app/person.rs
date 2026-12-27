@@ -14,8 +14,8 @@ use crate::input::{
 };
 use crate::manage::{InfoRow, RoleChooser};
 use crate::matrix::{
-    ManageCmd, ManageEvent, MatrixCmd, MatrixEvent, MatrixHandle, MemberRole, RoomCategory,
-    RoomDetails, RoomMember, RoomSummary, UserProfile,
+    Change, ManageCmd, ManageEvent, MatrixCmd, MatrixEvent, MatrixHandle, MemberRole, RoomCategory,
+    RoomDetails, RoomKnockRequest, RoomMember, RoomSummary, UserProfile,
 };
 use crate::modal::Modal;
 use crate::people::{UserAction, UserInfoRow};
@@ -124,15 +124,19 @@ impl Seat {
     /// `member` highlighted in Room info, or in a window of their own that a message led to.
     fn at(place: Place, size: (u16, u16), member: &RoomMember) -> Self {
         let mut seat = Self::new(size);
+        seat.open(place, member);
+        seat
+    }
+
+    fn open(&mut self, place: Place, member: &RoomMember) {
         match place {
-            Place::RoomInfo => seat.open_room_info(member),
+            Place::RoomInfo => self.open_room_info(member),
             Place::UserInfo => {
-                seat.open_user_info(&member.user_id);
-                seat.profile(member);
+                self.open_user_info(&member.user_id);
+                self.profile(member);
             }
         }
-        seat.sent();
-        seat
+        self.sent();
     }
 
     fn open_room_info(&mut self, member: &RoomMember) {
@@ -337,5 +341,202 @@ fn the_last_admin_is_asked_only_before_there_is_none() {
                 assert_eq!(seat.sent().len(), 1, "{place:?} {level} -> {chosen}");
             }
         }
+    }
+}
+
+impl Place {
+    /// The steps on a person that are offered here.
+    fn steps(self) -> &'static [Change] {
+        match self {
+            Self::RoomInfo => &[
+                Change::Kick,
+                Change::Ban,
+                Change::Unban,
+                Change::SetRole,
+                Change::DeclineKnock,
+                Change::BanKnock,
+            ],
+            Self::UserInfo => &[Change::Kick, Change::Ban, Change::Unban, Change::SetRole],
+        }
+    }
+}
+
+impl Seat {
+    /// The window waits for the answer to `change`, done to Bob with its keys. With the number
+    /// of the request.
+    fn waiting(place: Place, change: Change) -> (Self, u64) {
+        let mut member = bob(0);
+        if change == Change::Unban {
+            member.banned = true;
+            member.unbannable = true;
+            (member.removable, member.bannable) = (false, false);
+        }
+        let mut seat = Self::at(place, (80, 24), &member);
+        if matches!(change, Change::DeclineKnock | Change::BanKnock) {
+            let mut details = details(member);
+            details.members.pop();
+            details.knock_requests = vec![RoomKnockRequest {
+                user_id: BOB.into(),
+                name: "Bob".into(),
+                acceptable: true,
+                declinable: true,
+                bannable: true,
+                ..RoomKnockRequest::default()
+            }];
+            seat.app.on_matrix(MatrixEvent::Manage(ManageEvent::Info {
+                room_id: ROOM.into(),
+                result: Ok(Box::new(details)),
+            }));
+            if let Some(Modal::RoomInfo(info)) = &mut seat.app.modal {
+                info.select(InfoRow::KnockRequest(0));
+            }
+            seat.draw();
+        }
+        match (place, change) {
+            (_, Change::SetRole) => {
+                seat.open_roles();
+                seat.key(KeyCode::Up);
+                seat.key(KeyCode::Enter);
+            }
+            (Place::RoomInfo, Change::Ban | Change::BanKnock) => {
+                seat.press(KeyCode::Char('b'), KeyModifiers::ALT);
+                seat.key(KeyCode::Enter);
+            }
+            (Place::RoomInfo, _) | (Place::UserInfo, Change::Kick) => seat.remove(place),
+            (Place::UserInfo, Change::Ban) => {
+                seat.choose(UserAction::Ban);
+                seat.key(KeyCode::Enter);
+            }
+            (Place::UserInfo, Change::Unban) => {
+                seat.choose(UserAction::Unban);
+                seat.key(KeyCode::Enter);
+            }
+            (Place::UserInfo, _) => unreachable!("not offered there"),
+        }
+        assert!(seat.busy(), "{place:?} {change:?}\n{}", seat.text());
+        let request = seat.request();
+        (seat, request)
+    }
+
+    /// The number of the step on Bob that was just sent.
+    fn request(&mut self) -> u64 {
+        match self.sent().as_slice() {
+            [
+                MatrixCmd::Manage(
+                    ManageCmd::Kick {
+                        request, user_id, ..
+                    }
+                    | ManageCmd::Ban {
+                        request, user_id, ..
+                    }
+                    | ManageCmd::Unban {
+                        request, user_id, ..
+                    }
+                    | ManageCmd::SetRole {
+                        request, user_id, ..
+                    }
+                    | ManageCmd::DeclineKnock {
+                        request, user_id, ..
+                    }
+                    | ManageCmd::BanKnock {
+                        request, user_id, ..
+                    },
+                ),
+            ] if user_id == BOB => *request,
+            other => panic!("not one step on Bob: {other:?}"),
+        }
+    }
+
+    /// Chooses a row of user info with Enter.
+    fn choose(&mut self, action: UserAction) {
+        let ctx = self.app.user_info_ctx(BOB);
+        let Some(Modal::UserInfo(popup)) = &mut self.app.modal else {
+            panic!("user info");
+        };
+        let row = popup
+            .rows(&ctx)
+            .iter()
+            .position(|row| *row == UserInfoRow::Action(action))
+            .expect("the step is offered");
+        popup.select(row, &ctx);
+        self.draw();
+        self.key(KeyCode::Enter);
+    }
+
+    /// Removes Bob, or declines his request to join: asked, and answered yes.
+    fn remove(&mut self, place: Place) {
+        match place {
+            Place::RoomInfo => {
+                self.key(KeyCode::Delete);
+                self.key(KeyCode::Delete);
+            }
+            Place::UserInfo => {
+                self.choose(UserAction::Kick);
+                self.key(KeyCode::Enter);
+            }
+        }
+    }
+
+    fn busy(&self) -> bool {
+        match &self.app.modal {
+            Some(Modal::RoomInfo(info)) => info.busy.is_some(),
+            Some(Modal::UserInfo(popup)) => popup.busy.is_some(),
+            other => panic!("no window about a person: {other:?}"),
+        }
+    }
+
+    fn done(&mut self, request: u64, change: Change, result: Result<(), String>) {
+        self.app
+            .on_matrix(MatrixEvent::Manage(ManageEvent::StepDone {
+                request,
+                room_id: ROOM.into(),
+                change,
+                result,
+            }));
+        self.draw();
+    }
+}
+
+/// `/kick` in the chat and Remove in a window can both be under way in one room: the window
+/// takes the answer to its own step, and the other one is told in passing.
+#[test]
+fn a_window_waits_for_the_answer_to_its_own_step() {
+    for place in PLACES {
+        for &change in place.steps() {
+            for result in [Ok(()), Err("Could not do it: not allowed".to_owned())] {
+                let what = format!("{place:?} {change:?} {result:?}");
+                let (mut seat, request) = Seat::waiting(place, change);
+                seat.app.toast = None;
+                seat.done(request + 1, change, result.clone());
+                assert!(seat.busy(), "{what}");
+                assert_eq!(seat.error(), None, "{what}");
+                assert!(seat.app.toast.is_some(), "{what}");
+                assert!(seat.sent().is_empty(), "{what}");
+                seat.done(request, change, result.clone());
+                assert!(!seat.busy(), "{what}");
+                let error = result.err();
+                assert_eq!(seat.error(), error.as_deref(), "{what}");
+            }
+        }
+    }
+}
+
+/// The window was closed and opened again while the first step was still under way: its answer
+/// says nothing about the second one, also where both are the same step on the same person.
+#[test]
+fn the_answer_to_a_step_before_does_not_end_the_wait_for_the_same_step() {
+    for place in PLACES {
+        let (mut seat, first) = Seat::waiting(place, Change::Kick);
+        seat.key(KeyCode::Esc);
+        assert!(seat.app.modal.is_none(), "{place:?}");
+        seat.open(place, &bob(0));
+        seat.remove(place);
+        let second = seat.request();
+        assert_ne!(first, second, "{place:?}");
+        seat.done(first, Change::Kick, Err("Too late.".to_owned()));
+        assert!(seat.busy(), "{place:?}");
+        assert_eq!(seat.error(), None, "{place:?}");
+        seat.done(second, Change::Kick, Ok(()));
+        assert!(!seat.busy(), "{place:?}");
     }
 }

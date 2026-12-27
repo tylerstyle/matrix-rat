@@ -189,7 +189,9 @@ impl App {
                     self.show_toast("Not connected; cannot ban user right now");
                     return;
                 }
+                let request = self.next_request();
                 self.send_matrix(MatrixCmd::Manage(ManageCmd::Ban {
+                    request,
                     room_id,
                     user_id,
                     reason,
@@ -206,7 +208,9 @@ impl App {
                     self.show_toast("Not connected; cannot kick user right now");
                     return;
                 }
+                let request = self.next_request();
                 self.send_matrix(MatrixCmd::Manage(ManageCmd::Kick {
+                    request,
                     room_id,
                     user_id,
                     reason,
@@ -223,7 +227,9 @@ impl App {
                     self.show_toast("Not connected; cannot unban user right now");
                     return;
                 }
+                let request = self.next_request();
                 self.send_matrix(MatrixCmd::Manage(ManageCmd::Unban {
+                    request,
                     room_id,
                     user_id,
                     reason,
@@ -1091,6 +1097,7 @@ mod tests {
                 room_id,
                 user_id,
                 reason: Some(r),
+                ..
             })] if room_id == ROOM_A && user_id == BOB && r == "harassment"
         ));
 
@@ -1181,10 +1188,11 @@ mod tests {
         let sent = drain_cmds(&mut commands);
         assert!(matches!(
             sent.as_slice(),
-            [MatrixCmd::Manage(ManageCmd::Ban { room_id, user_id, reason: Some(r) })]
+            [MatrixCmd::Manage(ManageCmd::Ban { room_id, user_id, reason: Some(r), .. })]
                 if room_id == ROOM_A && user_id == BOB && r == "flooding"
         ));
-        app.on_matrix(MatrixEvent::Manage(ManageEvent::Done {
+        app.on_matrix(MatrixEvent::Manage(ManageEvent::StepDone {
+            request: app.manage.requests_for_test(),
             room_id: ROOM_A.into(),
             change: Change::Ban,
             result: Ok(()),
@@ -1207,10 +1215,11 @@ mod tests {
         let sent = drain_cmds(&mut commands);
         assert!(matches!(
             sent.as_slice(),
-            [MatrixCmd::Manage(ManageCmd::SetRole { room_id, user_id, level: 50 })]
+            [MatrixCmd::Manage(ManageCmd::SetRole { room_id, user_id, level: 50, .. })]
                 if room_id == ROOM_A && user_id == ALICE
         ));
-        app.on_matrix(MatrixEvent::Manage(ManageEvent::Done {
+        app.on_matrix(MatrixEvent::Manage(ManageEvent::StepDone {
+            request: app.manage.requests_for_test(),
             room_id: ROOM_A.into(),
             change: Change::SetRole,
             result: Ok(()),
@@ -1229,7 +1238,7 @@ mod tests {
         let sent = drain_cmds(&mut commands);
         assert!(matches!(
             sent.as_slice(),
-            [MatrixCmd::Manage(ManageCmd::Unban { room_id, user_id, reason: None })]
+            [MatrixCmd::Manage(ManageCmd::Unban { room_id, user_id, reason: None, .. })]
                 if room_id == ROOM_A && user_id == "@eve:example.org"
         ));
     }

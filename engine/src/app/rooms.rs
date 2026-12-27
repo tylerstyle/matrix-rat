@@ -2058,6 +2058,7 @@ impl App {
     fn remove_member(&mut self) {
         let connected = self.worker_live();
         let offline_reason = self.offline_or_demo_reason();
+        let request = self.next_request();
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
             return;
         };
@@ -2087,9 +2088,10 @@ impl App {
             info.error = Some(offline_reason.to_owned());
             return;
         }
-        info.wait_for(Pending::Change(Change::Kick), "Removing…");
+        info.wait_for(Pending::Step(request), "Removing…");
         let room_id = info.room_id.clone();
         self.manage(ManageCmd::Kick {
+            request,
             room_id,
             user_id,
             reason: None,
@@ -2150,6 +2152,7 @@ impl App {
     fn decline_knock(&mut self) {
         let connected = self.worker_live();
         let offline_reason = self.offline_or_demo_reason();
+        let request = self.next_request();
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
             return;
         };
@@ -2177,9 +2180,13 @@ impl App {
             info.error = Some(offline_reason.to_owned());
             return;
         }
-        info.wait_for(Pending::Change(Change::DeclineKnock), "Declining…");
+        info.wait_for(Pending::Step(request), "Declining…");
         let room_id = info.room_id.clone();
-        self.manage(ManageCmd::DeclineKnock { room_id, user_id });
+        self.manage(ManageCmd::DeclineKnock {
+            request,
+            room_id,
+            user_id,
+        });
     }
 
     fn open_ban_prompt(&mut self) {
@@ -2218,6 +2225,7 @@ impl App {
     fn submit_ban_prompt(&mut self) {
         let connected = self.worker_live();
         let offline_reason = self.offline_or_demo_reason();
+        let request = self.next_request();
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
             return;
         };
@@ -2234,32 +2242,30 @@ impl App {
         };
         info.error = None;
         let room_id = info.room_id.clone();
-        let (change, cmd) = if prompt.knock {
-            (
-                Change::BanKnock,
-                ManageCmd::BanKnock {
-                    room_id,
-                    user_id: prompt.user_id,
-                    reason,
-                },
-            )
+        let user_id = prompt.user_id;
+        let cmd = if prompt.knock {
+            ManageCmd::BanKnock {
+                request,
+                room_id,
+                user_id,
+                reason,
+            }
         } else {
-            (
-                Change::Ban,
-                ManageCmd::Ban {
-                    room_id,
-                    user_id: prompt.user_id,
-                    reason,
-                },
-            )
+            ManageCmd::Ban {
+                request,
+                room_id,
+                user_id,
+                reason,
+            }
         };
-        info.wait_for(Pending::Change(change), "Banning…");
+        info.wait_for(Pending::Step(request), "Banning…");
         self.manage(cmd);
     }
 
     fn unban_member(&mut self) {
         let connected = self.worker_live();
         let offline_reason = self.offline_or_demo_reason();
+        let request = self.next_request();
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
             return;
         };
@@ -2287,9 +2293,10 @@ impl App {
             info.error = Some(offline_reason.to_owned());
             return;
         }
-        info.wait_for(Pending::Change(Change::Unban), "Unbanning…");
+        info.wait_for(Pending::Step(request), "Unbanning…");
         let room_id = info.room_id.clone();
         self.manage(ManageCmd::Unban {
+            request,
             room_id,
             user_id,
             reason: None,
@@ -2345,6 +2352,7 @@ impl App {
     fn submit_role_chooser(&mut self) {
         let connected = self.worker_live();
         let offline_reason = self.offline_or_demo_reason();
+        let request = self.next_request();
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
             return;
         };
@@ -2372,9 +2380,10 @@ impl App {
             return;
         }
         info.error = None;
-        info.wait_for(Pending::Change(Change::SetRole), "Updating role…");
+        info.wait_for(Pending::Step(request), "Updating role…");
         let room_id = info.room_id.clone();
         self.manage(ManageCmd::SetRole {
+            request,
             room_id,
             user_id,
             level,
@@ -2658,7 +2667,13 @@ impl App {
                 room_id,
                 change,
                 result,
-            } => self.on_change_done(&room_id, change, result),
+            } => self.on_change_done(&room_id, change, Pending::Change(change), result),
+            ManageEvent::StepDone {
+                request,
+                room_id,
+                change,
+                result,
+            } => self.on_change_done(&room_id, change, Pending::Step(request), result),
             ManageEvent::SpaceCreated { request, result } => {
                 self.on_space_created(request, result);
             }
@@ -2902,10 +2917,12 @@ impl App {
         }
     }
 
+    /// `answer` ends the wait for it, in the window that has one.
     pub(super) fn on_change_done(
         &mut self,
         room_id: &str,
         change: Change,
+        answer: Pending,
         result: Result<(), String>,
     ) {
         let done = match change {
@@ -2941,7 +2958,7 @@ impl App {
             Change::Direct(false) => "Unmarked as a direct chat",
             Change::Permissions => "Permissions updated",
         };
-        self.change_done(room_id, change, done, result);
+        self.change_done(room_id, change, answer, done, result);
     }
 
     /// The answer to a change, with `done` to say when it was made.
@@ -2949,18 +2966,19 @@ impl App {
         &mut self,
         room_id: &str,
         change: Change,
+        answer: Pending,
         done: &'static str,
         result: Result<(), String>,
     ) {
-        if self.on_user_info_manage_done(room_id, change, done, &result) {
+        if self.on_user_info_step_done(answer, done, &result) {
             return;
         }
         match &mut self.modal {
             // The change this view is waiting for; any other answer is not its own.
             Some(Modal::RoomInfo(info))
-                if info.room_id == room_id && info.pending == Some(Pending::Change(change)) =>
+                if info.room_id == room_id && info.pending == Some(answer) =>
             {
-                info.answered(Pending::Change(change));
+                info.answered(answer);
                 match result {
                     Ok(()) => {
                         // No sync tells of these: the server's yes is the news.
@@ -6797,12 +6815,14 @@ mod tests {
         app.on_event(key(KeyCode::Delete));
         assert!(matches!(
             sent(&mut commands).as_slice(),
-            [ManageCmd::Kick { room_id, user_id, reason: None }]
+            [ManageCmd::Kick { room_id, user_id, reason: None, .. }]
                 if room_id == ROOM && user_id == "@bob:example.org"
         ));
+        let request = app.manage.requests;
         answer(
             &mut app,
-            ManageEvent::Done {
+            ManageEvent::StepDone {
+                request,
                 room_id: ROOM.into(),
                 change: Change::Kick,
                 result: Ok(()),
@@ -6844,9 +6864,11 @@ mod tests {
         assert!(sent(&mut commands).is_empty());
         click_on(&mut app, &mut terminal, " remove ");
         assert_eq!(sent(&mut commands).len(), 1);
+        let request = app.manage.requests;
         answer(
             &mut app,
-            ManageEvent::Done {
+            ManageEvent::StepDone {
+                request,
                 room_id: ROOM.into(),
                 change: Change::Kick,
                 result: Err("Could not remove: not allowed".into()),
@@ -7401,7 +7423,7 @@ mod tests {
         assert!(info(&app).error.is_none() && info(&app).busy.is_some());
         assert_eq!(app.toast.as_ref().unwrap().0, "Could not join: not allowed");
         // Answers about other changes or other rooms are not the one awaited.
-        for (room_id, change) in [(ROOM, Change::Name), (CHAT, Change::Kick)] {
+        for (room_id, change) in [(ROOM, Change::Name), (CHAT, Change::Name)] {
             answer(
                 &mut app,
                 ManageEvent::Done {
@@ -7420,9 +7442,11 @@ mod tests {
             },
         );
         assert_eq!(info(&app).busy, Some("Removing…"));
+        let request = app.manage.requests;
         answer(
             &mut app,
-            ManageEvent::Done {
+            ManageEvent::StepDone {
+                request,
                 room_id: ROOM.into(),
                 change: Change::Kick,
                 result: Ok(()),
@@ -9159,10 +9183,11 @@ mod tests {
         app.on_event(key(KeyCode::Delete));
         assert!(matches!(
             sent(&mut commands).as_slice(),
-            [ManageCmd::DeclineKnock { room_id, user_id }]
+            [ManageCmd::DeclineKnock { room_id, user_id, .. }]
                 if room_id == ROOM && user_id == carol
         ));
-        app.on_matrix(MatrixEvent::Manage(ManageEvent::Done {
+        app.on_matrix(MatrixEvent::Manage(ManageEvent::StepDone {
+            request: app.manage.requests,
             room_id: ROOM.into(),
             change: Change::DeclineKnock,
             result: Ok(()),
@@ -9179,10 +9204,11 @@ mod tests {
         app.on_event(key(KeyCode::Enter));
         assert!(matches!(
             sent(&mut commands).as_slice(),
-            [ManageCmd::BanKnock { room_id, user_id, reason: Some(r) }]
+            [ManageCmd::BanKnock { room_id, user_id, reason: Some(r), .. }]
                 if room_id == ROOM && user_id == carol && r == "spam"
         ));
-        app.on_matrix(MatrixEvent::Manage(ManageEvent::Done {
+        app.on_matrix(MatrixEvent::Manage(ManageEvent::StepDone {
+            request: app.manage.requests,
             room_id: ROOM.into(),
             change: Change::BanKnock,
             result: Ok(()),

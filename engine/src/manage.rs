@@ -2045,6 +2045,8 @@ pub enum Pending {
     /// A direct chat to open, by the number of the request.
     Chat(u64),
     Change(crate::matrix::Change),
+    /// A step on a person, by the number of the request.
+    Step(u64),
     /// Someone who asked to join to be let in, by the number of the request: the next one
     /// can be accepted while this answer is still to come.
     Accept(u64),
@@ -3974,13 +3976,14 @@ mod tests {
     fn only_the_awaited_answer_ends_the_wait() {
         use crate::matrix::Change;
         let mut popup = InfoPopup::new("!r:example.org", "Rats", RoomKind::Room);
-        popup.wait_for(Pending::Change(Change::Kick), "Removing…");
+        popup.wait_for(Pending::Step(2), "Removing…");
         assert!(!popup.answered(Pending::Change(Change::Name)));
+        assert!(!popup.answered(Pending::Step(1)));
         assert!(!popup.answered(Pending::Chat(1)));
         assert!(popup.busy.is_some());
-        assert!(popup.answered(Pending::Change(Change::Kick)));
+        assert!(popup.answered(Pending::Step(2)));
         assert!(popup.busy.is_none() && popup.pending.is_none());
-        assert!(!popup.answered(Pending::Change(Change::Kick)));
+        assert!(!popup.answered(Pending::Step(2)));
     }
 
     #[test]

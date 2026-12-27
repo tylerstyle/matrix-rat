@@ -6,8 +6,8 @@ use crate::lineedit::LineEdit;
 use crate::lists::Move;
 use crate::manage::{BanPrompt, Confirm, RoleChooser, enter_or_tap};
 use crate::matrix::{
-    Change, OwnProfile, OwnProfileAction, RoomMember, UserProfile, UserSharedRoom,
-    UserVerifyStatus, fallback_localpart,
+    OwnProfile, OwnProfileAction, RoomMember, UserProfile, UserSharedRoom, UserVerifyStatus,
+    fallback_localpart,
 };
 use crate::scroll::Drawn;
 use crate::text::is_blank;
@@ -90,7 +90,8 @@ pub enum UserPending {
     Chat(u64),
     /// Accepting a new identity or withdrawing a verification: the request.
     Identity(u64),
-    Manage(Change),
+    /// A step on them in the room, by the number of the request.
+    Step(u64),
     Ignore(bool),
 }
 

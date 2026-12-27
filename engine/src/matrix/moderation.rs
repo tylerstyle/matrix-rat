@@ -1858,9 +1858,10 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 match events.recv().await.expect("worker stopped") {
-                    MatrixEvent::Manage(ManageEvent::Done { change, result, .. })
-                        if change == expected =>
-                    {
+                    MatrixEvent::Manage(
+                        ManageEvent::Done { change, result, .. }
+                        | ManageEvent::StepDone { change, result, .. },
+                    ) if change == expected => {
                         return result;
                     }
                     MatrixEvent::Manage(ManageEvent::Invited { change, result, .. })
@@ -2232,6 +2233,7 @@ mod tests {
 
             // Trying to ban Alice fails cleanly.
             h_b.send(MatrixCmd::Manage(ManageCmd::Ban {
+                request: 1,
                 room_id: room_id.clone(),
                 user_id: alice_id,
                 reason: None,
@@ -2313,6 +2315,7 @@ mod tests {
 
             // Promote Bob to Moderator (50), then reset to Default (0).
             h_a.send(MatrixCmd::Manage(ManageCmd::SetRole {
+                request: 1,
                 room_id: room_id.clone(),
                 user_id: bob_id.clone(),
                 level: 50,
@@ -2333,6 +2336,7 @@ mod tests {
 
             // Ban Bob with a reason.
             h_a.send(MatrixCmd::Manage(ManageCmd::Ban {
+                request: 1,
                 room_id: room_id.clone(),
                 user_id: bob_id.clone(),
                 reason: Some("server integration test".into()),
@@ -2351,6 +2355,7 @@ mod tests {
 
             // Unban Bob -> no longer listed among banned or joined members.
             h_a.send(MatrixCmd::Manage(ManageCmd::Unban {
+                request: 1,
                 room_id: room_id.clone(),
                 user_id: bob_id.clone(),
                 reason: None,

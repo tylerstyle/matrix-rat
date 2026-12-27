@@ -167,26 +167,31 @@ pub enum ManageCmd {
         despite: Option<Doubt>,
     },
     /// Remove someone from the room, with an optional reason. Answered with
-    /// [`ManageEvent::Done`], like the rest but for the few that say otherwise.
+    /// [`ManageEvent::StepDone`], like every step on a person. The rest is answered with
+    /// [`ManageEvent::Done`], but for the few that say otherwise.
     Kick {
+        request: u64,
         room_id: String,
         user_id: String,
         reason: Option<String>,
     },
     /// Ban someone from the room, with an optional reason.
     Ban {
+        request: u64,
         room_id: String,
         user_id: String,
         reason: Option<String>,
     },
     /// Unban a previously banned member from the room, with an optional reason.
     Unban {
+        request: u64,
         room_id: String,
         user_id: String,
         reason: Option<String>,
     },
     /// Change a member's power level in the room (`0`, `50`, `100`).
     SetRole {
+        request: u64,
         room_id: String,
         user_id: String,
         level: i64,
@@ -240,11 +245,13 @@ pub enum ManageCmd {
     },
     /// Decline an incoming knock request.
     DeclineKnock {
+        request: u64,
         room_id: String,
         user_id: String,
     },
     /// Decline an incoming knock request and ban the user, with an optional reason.
     BanKnock {
+        request: u64,
         room_id: String,
         user_id: String,
         reason: Option<String>,
@@ -539,7 +546,7 @@ impl ManageCmd {
     }
 }
 
-/// Which change a [`ManageEvent::Done`] is about.
+/// Which change a [`ManageEvent::Done`] or [`ManageEvent::StepDone`] is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Change {
     Invite,
@@ -585,6 +592,14 @@ pub enum ManageEvent {
         result: Result<(), String>,
     },
     Done {
+        room_id: String,
+        change: Change,
+        result: Result<(), String>,
+    },
+    /// What became of a step on a person. Several can be under way in one room, also on the
+    /// same person: the number tells whose answer it is.
+    StepDone {
+        request: u64,
         room_id: String,
         change: Change,
         result: Result<(), String>,
@@ -651,6 +666,17 @@ impl std::fmt::Debug for ManageEvent {
             Self::Done { change, result, .. } => {
                 write!(f, "Done({change:?}, ok: {})", result.is_ok())
             }
+            // Whom it was done to is not even in it.
+            Self::StepDone {
+                request,
+                change,
+                result,
+                ..
+            } => write!(
+                f,
+                "StepDone(request {request}, {change:?}, ok: {})",
+                result.is_ok()
+            ),
             Self::PastMessages { request, past } => {
                 write!(f, "PastMessages(request {request}, {past:?})")
             }
@@ -1578,46 +1604,46 @@ impl Manager {
                 despite,
             } => self.spawn_invitation(request, Change::Invite, room_id, user_id, share, despite),
             ManageCmd::Kick {
+                request,
                 room_id,
                 user_id,
                 reason,
             } => {
                 let clean = clean_reason(reason.as_deref());
                 self.spawn_member_action(
-                    room_id,
+                    PersonStep::new(request, room_id, Change::Kick),
                     user_id,
                     "remove",
-                    Change::Kick,
                     Limit::changes(STEP, "they were removed"),
                     move |r, u| async move { r.kick_user(&u, clean.as_deref()).await },
                 );
             }
             ManageCmd::Ban {
+                request,
                 room_id,
                 user_id,
                 reason,
             } => {
                 let clean = clean_reason(reason.as_deref());
                 self.spawn_member_action(
-                    room_id,
+                    PersonStep::new(request, room_id, Change::Ban),
                     user_id,
                     "ban",
-                    Change::Ban,
                     Limit::changes(STEP, "they were banned"),
                     move |r, u| async move { r.ban_user(&u, clean.as_deref()).await },
                 );
             }
             ManageCmd::Unban {
+                request,
                 room_id,
                 user_id,
                 reason,
             } => {
                 let clean = clean_reason(reason.as_deref());
                 self.spawn_member_action(
-                    room_id,
+                    PersonStep::new(request, room_id, Change::Unban),
                     user_id,
                     "unban",
-                    Change::Unban,
                     Limit::changes(STEP, "they were unbanned"),
                     move |r, u| async move { r.unban_user(&u, clean.as_deref()).await },
                 );
@@ -1639,39 +1665,46 @@ impl Manager {
                 share,
                 despite,
             ),
-            ManageCmd::DeclineKnock { room_id, user_id } => {
+            ManageCmd::DeclineKnock {
+                request,
+                room_id,
+                user_id,
+            } => {
                 self.spawn_member_action(
-                    room_id,
+                    PersonStep::new(request, room_id, Change::DeclineKnock),
                     user_id,
                     "decline that join request",
-                    Change::DeclineKnock,
                     Limit::changes(STEP, "the request to join was declined"),
                     |r, u| async move { r.kick_user(&u, None).await },
                 );
             }
             ManageCmd::BanKnock {
+                request,
                 room_id,
                 user_id,
                 reason,
             } => {
                 let clean = clean_reason(reason.as_deref());
                 self.spawn_member_action(
-                    room_id,
+                    PersonStep::new(request, room_id, Change::BanKnock),
                     user_id,
                     "ban that user",
-                    Change::BanKnock,
                     Limit::changes(STEP, "they were banned"),
                     move |r, u| async move { r.ban_user(&u, clean.as_deref()).await },
                 );
             }
             ManageCmd::SetRole {
+                request,
                 room_id,
                 user_id,
                 level,
             } => {
                 let refresh = self.refresh.clone();
                 let events_tx = self.events.clone();
-                let room_fail = room_id.clone();
+                let step = PersonStep::new(request, room_id, Change::SetRole);
+                let failed = step
+                    .clone()
+                    .answer(Err("Could not change that member's role.".to_owned()));
                 let limit = Limit::changes(STEP, "the role was changed");
                 self.spawn_guarded_task(
                     "manage::set_role",
@@ -1682,10 +1715,10 @@ impl Manager {
                                 Err("Could not change role: power level out of range.".to_owned())
                             }
                             Some(lvl) => {
-                                let ok_room = room(&client, &room_id);
+                                let ok_room = room(&client, &step.room_id);
                                 let res = with_member(
                                     &client,
-                                    &room_id,
+                                    &step.room_id,
                                     &user_id,
                                     "change that member's role",
                                     async |room, user| {
@@ -1699,22 +1732,14 @@ impl Manager {
                                     && let Ok(r) = ok_room
                                 {
                                     emit_room_power(&events_tx, &r).await;
-                                    bump_refresh(&refresh, &room_id);
+                                    bump_refresh(&refresh, &step.room_id);
                                 }
                                 res.map_err(|err| limit.told(err))
                             }
                         };
-                        emit(ManageEvent::Done {
-                            room_id,
-                            change: Change::SetRole,
-                            result,
-                        });
+                        emit(step.answer(result));
                     },
-                    ManageEvent::Done {
-                        room_id: room_fail,
-                        change: Change::SetRole,
-                        result: Err("Could not change that member's role.".to_owned()),
-                    },
+                    failed,
                 );
             }
             ManageCmd::SetName { room_id, name } => {
@@ -2268,10 +2293,9 @@ impl Manager {
 
     fn spawn_member_action<F, Fut>(
         &mut self,
-        room_id: String,
+        step: PersonStep,
         user_id: String,
         what: &'static str,
-        change: Change,
         limit: Limit,
         work: F,
     ) where
@@ -2281,30 +2305,53 @@ impl Manager {
         let client = self.client.clone();
         let events = self.events.clone();
         let refresh = self.refresh.clone();
-        let room_fail = room_id.clone();
+        let failed = step
+            .clone()
+            .answer(Err("Could not complete that member action.".to_owned()));
         self.spawn_guarded_task(
             "manage::member_action",
             limit,
             async move {
-                let result = with_member(&client, &room_id, &user_id, what, async |room, user| {
+                let room_id = &step.room_id;
+                let result = with_member(&client, room_id, &user_id, what, async |room, user| {
                     work(room.clone(), user.to_owned()).await
                 })
                 .await;
                 if result.is_ok() {
-                    bump_refresh(&refresh, &room_id);
+                    bump_refresh(&refresh, room_id);
                 }
-                let _ = events.send(MatrixEvent::Manage(ManageEvent::Done {
-                    room_id,
-                    change,
-                    result: result.map_err(|err| limit.told(err)),
-                }));
+                let answer = step.answer(result.map_err(|err| limit.told(err)));
+                let _ = events.send(MatrixEvent::Manage(answer));
             },
-            ManageEvent::Done {
-                room_id: room_fail,
-                change,
-                result: Err("Could not complete that member action.".to_owned()),
-            },
+            failed,
         );
+    }
+}
+
+/// A step on a person that is under way, as its answer names it.
+#[derive(Clone)]
+struct PersonStep {
+    request: u64,
+    room_id: String,
+    change: Change,
+}
+
+impl PersonStep {
+    fn new(request: u64, room_id: String, change: Change) -> Self {
+        Self {
+            request,
+            room_id,
+            change,
+        }
+    }
+
+    fn answer(self, result: Result<(), String>) -> ManageEvent {
+        ManageEvent::StepDone {
+            request: self.request,
+            room_id: self.room_id,
+            change: self.change,
+            result,
+        }
     }
 }
 
@@ -2655,6 +2702,7 @@ fn too_slow(mut fallback: ManageEvent, done: Option<&'static str>) -> ManageEven
         | ManageEvent::SpaceCreated { result, .. } => result.as_mut().err(),
         ManageEvent::Left { result, .. }
         | ManageEvent::Done { result, .. }
+        | ManageEvent::StepDone { result, .. }
         | ManageEvent::SpaceEdited { result, .. } => result.as_mut().err(),
         ManageEvent::Info { result, .. } => result.as_mut().err(),
         ManageEvent::Preview { result, .. } => result.as_mut().err(),
@@ -4347,6 +4395,7 @@ pub(super) mod tests {
         matches!(
             event,
             ManageEvent::Done { .. }
+                | ManageEvent::StepDone { .. }
                 | ManageEvent::Info { .. }
                 | ManageEvent::SpaceEdited { .. }
                 | ManageEvent::Left { .. }
@@ -4360,6 +4409,7 @@ pub(super) mod tests {
     fn told(event: ManageEvent) -> String {
         match event {
             ManageEvent::Done { result, .. }
+            | ManageEvent::StepDone { result, .. }
             | ManageEvent::SpaceEdited { result, .. }
             | ManageEvent::Left { result, .. } => result.unwrap_err(),
             ManageEvent::Opened { result, .. }
@@ -4483,6 +4533,7 @@ pub(super) mod tests {
             ),
             (
                 ManageCmd::Kick {
+                    request: 1,
                     room_id: room_id(),
                     user_id: user_id(),
                     reason: None,
@@ -4492,6 +4543,7 @@ pub(super) mod tests {
             ),
             (
                 ManageCmd::Ban {
+                    request: 1,
                     room_id: room_id(),
                     user_id: user_id(),
                     reason: None,
@@ -4501,6 +4553,7 @@ pub(super) mod tests {
             ),
             (
                 ManageCmd::Unban {
+                    request: 1,
                     room_id: room_id(),
                     user_id: user_id(),
                     reason: None,
@@ -4510,6 +4563,7 @@ pub(super) mod tests {
             ),
             (
                 ManageCmd::DeclineKnock {
+                    request: 1,
                     room_id: room_id(),
                     user_id: user_id(),
                 },
@@ -4518,6 +4572,7 @@ pub(super) mod tests {
             ),
             (
                 ManageCmd::BanKnock {
+                    request: 1,
                     room_id: room_id(),
                     user_id: user_id(),
                     reason: None,
@@ -4527,6 +4582,7 @@ pub(super) mod tests {
             ),
             (
                 ManageCmd::SetRole {
+                    request: 1,
                     room_id: room_id(),
                     user_id: user_id(),
                     level: 50,
@@ -5789,11 +5845,13 @@ pub(super) mod tests {
             "AcceptKnock(share: true, despite: Changed(IdentityKey))"
         );
         let command = ManageCmd::DeclineKnock {
+            request: 1,
             room_id: "!r:example.org".into(),
             user_id: "@bob:example.org".into(),
         };
         assert!(!format!("{command:?}").contains("bob"));
         let command = ManageCmd::BanKnock {
+            request: 1,
             room_id: "!r:example.org".into(),
             user_id: "@bob:example.org".into(),
             reason: Some("secret reason".into()),
@@ -5904,7 +5962,10 @@ pub(super) mod tests {
     async fn done(events: &mut crate::matrix::MatrixEventRx, wanted: Change) {
         loop {
             match next_manage(events).await {
-                ManageEvent::Done { change, result, .. } if change == wanted => {
+                ManageEvent::Done { change, result, .. }
+                | ManageEvent::StepDone { change, result, .. }
+                    if change == wanted =>
+                {
                     return result.unwrap();
                 }
                 ManageEvent::Invited { change, result, .. } if change == wanted => {
@@ -6250,6 +6311,7 @@ pub(super) mod tests {
             room_id: room_id.clone(),
         });
         manage(ManageCmd::Kick {
+            request: 1,
             room_id: room_id.clone(),
             user_id: bob_id.clone(),
             reason: None,

@@ -1084,7 +1084,7 @@ mod tests {
             app.on_event(key(KeyCode::Enter));
             assert!(matches!(
                 sent(&mut commands).as_slice(),
-                [MatrixCmd::Manage(ManageCmd::Kick { room_id, user_id, reason: Some(reason) })]
+                [MatrixCmd::Manage(ManageCmd::Kick { room_id, user_id, reason: Some(reason), .. })]
                     if room_id == ROOM && user_id == BOB && reason == "being rude"
             ));
 
