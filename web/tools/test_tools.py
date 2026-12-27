@@ -1790,6 +1790,41 @@ fs.writeFileSync(`${record}/processes`, `${process.pid} ${helper.pid}`);
 if (how === "hangs") process.on("SIGTERM", () => {});
 
 let [page, loaded] = ["", false];
+// What the browser keeps of two logins, one after the other, and of the first after its logout.
+const [hers, his] = ["0a", "1b"].map((byte) => `mr-${byte.repeat(12)}`);
+const login = (store, user) => ({
+  databases: [store, `${store}::crypto`],
+  entries: [["mr.homeserver", page], ["mr.session", JSON.stringify({ store, user, homeserver: page })], ["mr.passphrase", store.repeat(2)]],
+});
+let kept = { databases: how === "keeps nothing" ? [] : ["one"], entries: [] };
+const PARTS = {
+  "logs-out": async ({ ann }) => {
+    kept = login(hers, ann.id);
+    if (how !== "does not look") await fetch(`${page}stage/look`);
+    const { databases, entries } = kept;
+    kept = { databases: [], entries: entries.slice(0, 1) };
+    if (how === "leaves a database") kept.databases = databases.slice(1);
+    if (how === "leaves an entry") kept.entries.push(entries[2]);
+    return "out";
+  },
+  "logs-in-after": async ({ bob }) => {
+    await fetch(`${page}stage/look`);
+    const { databases, entries } = login(his, bob.id);
+    kept = { databases: [...kept.databases, ...databases], entries };
+    return "in again";
+  },
+  "written-while-offline": async ({ homeserver, elsewhere }) => {
+    const asks = (way, what) => fetch(`${way}/_matrix/client/v3/${what}`, { method: "POST", body: "{}" }).then(({ ok }) => ok, () => false);
+    const held = asks(homeserver, "held");
+    const both = async () => [await asks(homeserver, "login"), await asks(elsewhere, "login")].join("/");
+    const seen = [await both()];
+    await fetch(`${page}stage/cut`);
+    seen.push(`held ${await held}`, await both());
+    await fetch(`${page}stage/mend`);
+    seen.push(await both());
+    return seen.join(", ");
+  },
+};
 async function answer({ id, method, params }) {
   if (method === "Target.createTarget") return say({ id, result: { targetId: "T" } });
   if (method === "Target.attachToTarget") return say({ id, result: { sessionId: "S" } });
@@ -1806,10 +1841,7 @@ async function answer({ id, method, params }) {
     }, 100);
   }
   if (method !== "Runtime.evaluate") return say({ id, result: {} });
-  if (!params.expression.startsWith("ready")) {
-    const databases = how === "keeps nothing" ? [] : ["one"];
-    return say({ id, result: { result: { value: { databases } } } });
-  }
+  if (!params.expression.startsWith("ready")) return say({ id, result: { result: { value: kept } } });
   const threw = (value) => say({ id, result: { result: {}, exceptionDetails: { exception: { value } } } });
   if (!loaded) return threw("ready is not defined");
   fs.writeFileSync(`${record}/plays`, "");
@@ -1820,10 +1852,12 @@ async function answer({ id, method, params }) {
     return process.exit(0);
   }
   if (how === "is red") return threw("told nothing");
-  const [, cast] = JSON.parse(`[${/play\((.*)\)\)$/.exec(params.expression)[1]}]`);
-  const { ann } = JSON.parse(cast);
-  const login = await fetch(`${page}_matrix/client/v3/login`, { method: "POST", body: "{}" });
-  const room = (await login.json()).room;
+  const [part, given] = JSON.parse(`[${/play\((.*)\)\)$/.exec(params.expression)[1]}]`);
+  const cast = JSON.parse(given);
+  if (PARTS[part]) return say({ id, result: { result: { value: await PARTS[part](cast) } } });
+  const { ann } = cast;
+  const asked = await fetch(`${page}_matrix/client/v3/login`, { method: "POST", body: "{}" });
+  const room = (await asked.json()).room;
   if (how === "tells the room") consoleSays(`in ${room}`);
   if (how === "tells the name") consoleSays(`for ${ann.id.slice(1).split(":")[0]}`);
   // (In two pieces, as a long answer comes.)
@@ -1851,7 +1885,7 @@ class StandInHomeserver(ThreadingHTTPServer):
         self.made: list[str] = []
         self.gone: list[str] = []
         super().__init__(("127.0.0.1", 0), StandInHomeserverAnswer)
-        threading.Thread(target=self.serve_forever, daemon=True).start()
+        threading.Thread(target=self.serve_forever, args=(0.02,), daemon=True).start()
 
 
 class StandInHomeserverAnswer(BaseHTTPRequestHandler):
@@ -1862,6 +1896,11 @@ class StandInHomeserverAnswer(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         asked = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))) or b"{}")
+        if self.path.endswith("/held"):
+            # No answer, for as long as somebody waits for it.
+            self.close_connection = True
+            self.rfile.read(1)
+            return
         self._answer(*self._said(self.path.rsplit("/", 1)[-1], asked))
 
     def _said(self, what: str, asked: dict) -> tuple[int, dict]:
@@ -1895,6 +1934,7 @@ class ScenarioDriverTests(unittest.TestCase):
         self,
         how: str,
         *args: str,
+        scenario: str = "joins-a-lively-room",
         refuses: dict[str, str] | None = None,
         built: bool = True,
         port: int = 0,
@@ -1925,7 +1965,7 @@ class ScenarioDriverTests(unittest.TestCase):
                     free.bind(("127.0.0.1", 0))
                     port = free.getsockname()[1]
             driver = [node, str(REPO_ROOT / "web" / "check" / "scenarios.mjs"), str(td / "built")]
-            driver += [str(homeserver.server_port), "--only", "joins-a-lively-room", "--port", str(port), *args]
+            driver += [str(homeserver.server_port), "--only", scenario, "--port", str(port), *args]
             with subprocess.Popen(
                 driver, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
             ) as playing:
@@ -2000,6 +2040,24 @@ class ScenarioDriverTests(unittest.TestCase):
                 played = self._play(how)
                 self._assert_failed(played, "FAILED the console says")
                 self.assertNotIn(word, played[1])
+
+    def test_the_app_s_way_to_the_homeserver_is_cut_and_no_other(self) -> None:
+        code, said, _ = self._play("goes well", scenario="written-while-offline")
+        self.assertEqual(code, 0, said)
+        self.assertIn(": true/true, held false, false/true, true/true, 1 databases", said)
+
+    def test_what_a_logout_leaves_behind_fails_the_round(self) -> None:
+        scenario = "another-account-after-a-logout"
+        code, said, _ = self._play("goes well", scenario=scenario)
+        self.assertEqual(code, 0, said)
+        self.assertIn("nothing left of ann's 2 databases and 3 entries", said)
+        for how, what in (
+            ("leaves a database", "after the logout: the database …::crypto; after the next login: the database …::crypto"),
+            ("leaves an entry", "after the logout: the entry mr.passphrase; after the next login: nothing"),
+            ("does not look", "ann was not looked at"),
+        ):
+            with self.subTest(how=how):
+                self._assert_failed(self._play(how, scenario=scenario), what)
 
     def test_an_account_is_given_back_whatever_becomes_of_the_other(self) -> None:
         code, said, homeserver = self._play("goes well", refuses={"register": "scene-bob"})

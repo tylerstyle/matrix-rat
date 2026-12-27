@@ -11,9 +11,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Browser } from "./piped-browser.mjs";
 
-// Each with its parts, between which the page is loaded anew.
+// Each with its parts, between which the page is loaded anew. `forgets`: the first part ends
+// with a logout, of which the browser keeps nothing.
 const SCENARIOS = {
-  "joins-a-lively-room": ["joins-a-lively-room"],
+  "joins-a-lively-room": { parts: ["joins-a-lively-room"] },
+  "written-while-offline": { parts: ["written-while-offline"] },
+  "another-account-after-a-logout": { parts: ["logs-out", "logs-in-after"], forgets: true },
 };
 
 const stopWith = (why) => {
@@ -117,6 +120,23 @@ const FILES = {
 // As the app's page has it, but for the homeserver, which is at the page's own address here.
 const origin = `http://127.0.0.1:${sitePort}`;
 const CSP = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'";
+// Everybody but the app asks the homeserver under this path, which is never cut.
+const ELSEWHERE = "/elsewhere";
+
+// What the app asked for and has no whole answer to, and whether its way is cut.
+const underway = new Set();
+let cut = false;
+// What a scenario can ask for (`stage` in worker_scenarios.rs).
+const STAGE = {
+  "/stage/cut": () => {
+    cut = true;
+    for (const answer of underway) answer.destroy();
+  },
+  "/stage/mend": () => {
+    cut = false;
+  },
+  "/stage/look": async () => looks.push(await look()),
+};
 
 function handOn(ask, answer) {
   const token = /^Bearer (.+)$/.exec(ask.headers.authorization ?? "")?.[1];
@@ -139,8 +159,21 @@ function handOn(ask, answer) {
   ask.pipe(on);
 }
 const site = http.createServer((ask, answer) => {
+  if (ask.url.startsWith(`${ELSEWHERE}/`)) {
+    ask.url = ask.url.slice(ELSEWHERE.length);
+    return handOn(ask, answer);
+  }
   const path = ask.url.split("?")[0];
-  if (path.startsWith("/_matrix/") || path.startsWith("/.well-known/")) return handOn(ask, answer);
+  if (path.startsWith("/_matrix/") || path.startsWith("/.well-known/")) {
+    if (cut) return answer.destroy();
+    underway.add(answer);
+    answer.on("close", () => underway.delete(answer));
+    return handOn(ask, answer);
+  }
+  if (Object.hasOwn(STAGE, path)) {
+    const done = (status) => () => answer.writeHead(status).end();
+    return Promise.resolve(STAGE[path]()).then(done(204), done(500));
+  }
   const [type, body] = FILES[path] ?? [];
   if (!body) return answer.writeHead(404).end();
   const headers = { "Content-Type": type, "Content-Security-Policy": CSP, "Cache-Control": "no-store" };
@@ -151,14 +184,6 @@ const site = http.createServer((ask, answer) => {
 
 // The browser makes a socket in its profile's folder, whose whole path has 107 characters at most.
 const temp = tmpdir().length > 40 ? "/tmp" : tmpdir();
-// What the page's browser keeps.
-const KEPT = "indexedDB.databases().then((all) => ({ databases: all.map(({ name }) => name) }))";
-async function look(browser) {
-  const { ok, value } = await browser.evaluate(KEPT);
-  if (!ok) throw new Error("the browser does not say what it keeps");
-  return value;
-}
-
 // The browser of the round that is played, and whether this was told to stop.
 let browser = null;
 let stopped = false;
@@ -166,21 +191,72 @@ const goOn = () => {
   if (stopped) throw new Error("told to stop");
 };
 
+// What the round's browser keeps, at each moment that was looked at.
+let looks = [];
+const KEPT = `indexedDB.databases().then((all) => ({
+  databases: all.map(({ name }) => name),
+  entries: [...Object.entries(localStorage), ...Object.entries(sessionStorage)],
+}))`;
+async function look() {
+  const { ok, value } = await browser.evaluate(KEPT);
+  if (!ok) throw new Error("the browser does not say what it keeps");
+  return value;
+}
+// Kept over a logout, on purpose: the server's address, and the form of what is kept.
+const STAY = ["mr.homeserver", "mr.format"];
+// The texts in an entry: it is one, or JSON.
+function textsOf(entry) {
+  const texts = (value) => {
+    if (value && typeof value === "object") return Object.values(value).flatMap(texts);
+    return typeof value === "string" ? [value] : [];
+  };
+  try {
+    return [entry, ...texts(JSON.parse(entry))];
+  } catch {
+    return [entry];
+  }
+}
+// What `later` still has of the login that `first` saw: databases by their kind, and entries by
+// their name.
+function stillThere(first, later, who) {
+  const databases = later.databases.filter((name) => first.databases.includes(name));
+  const kinds = databases.map((name) => `the database ${name.replace(/^mr-[0-9a-f]{24}/, "…")}`);
+  const texts = first.entries.filter(([name]) => !STAY.includes(name)).flatMap(([, value]) => textsOf(value));
+  // (Not a word like "password", nor the homeserver, which is that of both.)
+  const hers = texts.filter((text) => text.length > 9 && !text.startsWith(origin));
+  hers.push(who.id.slice(1).split(":")[0], ...first.databases.map((name) => name.split("::")[0]));
+  const entries = later.entries.filter((entry) => hers.some((text) => entry.join(" ").includes(text)));
+  return [...kinds, ...entries.map(([name]) => `the entry ${name}`)];
+}
+
 // What was seen in the end; it throws if that is not as it should be.
 async function play(name, cast) {
+  const { parts, forgets } = SCENARIOS[name];
+  [cut, looks] = [false, []];
   let seen;
-  for (const part of SCENARIOS[name]) {
+  for (const part of parts) {
     await browser.open(`${origin}/`);
-    const given = [part, cast].map((one) => JSON.stringify(one)).join(", ");
+    const given = [part, JSON.stringify(cast)].map((one) => JSON.stringify(one)).join(", ");
     const { ok, value } = await browser.evaluate(`ready.then((play) => play(${given}))`);
     if (!ok) throw new Error(String(value));
     seen = value;
   }
-  // (Everybody is still logged in at the end. Without its databases the worker was not on the
-  // stores that this is about.)
-  const { databases } = await look(browser);
-  if (!databases.length) throw new Error(`${seen}, and the browser keeps no database`);
-  return `${seen}, ${databases.length} databases`;
+  // (Somebody is logged in at the end. Without its databases the worker was not on the stores
+  // that this is about.)
+  const end = await look();
+  if (!end.databases.length) throw new Error(`${seen}, and the browser keeps no database`);
+  seen += `, ${end.databases.length} databases`;
+  if (!forgets) return seen;
+  // While ann was logged in, and at the login screen after her logout.
+  const [first, ...later] = looks;
+  if (later.length !== 1 || !first.databases.length) throw new Error("ann was not looked at");
+  const left = [...later, end].map((one) => stillThere(first, one, cast.ann));
+  if (left.some((one) => one.length)) {
+    const [out, after] = left.map((one) => one.join(", ") || "nothing");
+    throw new Error(`${seen}. Left of ann after the logout: ${out}; after the next login: ${after}`);
+  }
+  if (later[0].databases.length) throw new Error("there is a database with nobody logged in");
+  return `${seen}, nothing left of ann's ${first.databases.length} databases and ${first.entries.length} entries`;
 }
 async function round(name) {
   // What there is to clean up, the last first.
@@ -188,7 +264,7 @@ async function round(name) {
   let said;
   let lines = [];
   try {
-    const cast = { homeserver: origin };
+    const cast = { homeserver: origin, elsewhere: `${origin}${ELSEWHERE}` };
     for (const who of ["ann", "bob"]) {
       goOn();
       const made = await account(who);
@@ -204,7 +280,7 @@ async function round(name) {
     ({ lines } = browser);
     const late = setTimeout(() => browser.fail("it took too long"), longest * 1000);
     try {
-      said = { ok: true, seen: await play(name, JSON.stringify(cast)) };
+      said = { ok: true, seen: await play(name, cast) };
     } finally {
       clearTimeout(late);
       await browser.end();

@@ -1,0 +1,277 @@
+//! The scenarios in a real page, whose driver (`web/check/scenarios.mjs`) has the browser and the
+//! way to the homeserver in its hands.
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+use matrix_sdk::ruma::events::InitialStateEvent;
+use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
+use matrix_sdk::ruma::{OwnedUserId, RoomId};
+use wasm_bindgen::JsCast;
+use wasm_bindgen_futures::JsFuture;
+
+use super::*;
+use crate::matrix::{SecretStoreMode, WorkerOptions, spawn_with};
+use crate::paths::Paths;
+
+/// Whom a scenario is played with: two accounts of the test homeserver, made for this run.
+#[derive(serde::Deserialize)]
+struct Cast {
+    /// The homeserver's address for the app: the driver can cut this way (see [`stage`]).
+    homeserver: String,
+    /// Its address for everybody else.
+    elsewhere: String,
+    /// The user of the app.
+    ann: Account,
+    /// Somebody else.
+    bob: Account,
+}
+
+#[derive(serde::Deserialize)]
+struct Account {
+    id: OwnedUserId,
+    password: String,
+}
+
+/// Plays the scenario `name` with `cast` (a [`Cast`] in JSON). `Ok` if it went as it should; both
+/// say what was seen, in words of the scenario's own.
+pub async fn play(name: &str, cast: &str) -> Result<String, String> {
+    let cast: Cast = serde_json::from_str(cast).map_err(|_| "the cast cannot be read")?;
+    let mut app = start();
+    let went = match name {
+        "joins-a-lively-room" => lively_room(&cast, &mut app).await,
+        "written-while-offline" => written_while_offline(&cast, &mut app).await,
+        "logs-out" => logs_out(&cast, &mut app).await,
+        "logs-in-after" => logs_in_after(&cast, &mut app).await,
+        _ => Err("there is no scenario of this name".to_owned()),
+    };
+    // Also when it went wrong: what the worker still did would stand in the console, too.
+    app.end().await;
+    went
+}
+
+/// Asks the driver for what the page cannot do: to `cut` the app's way to the homeserver, to
+/// `mend` it, or to `look` at what the browser keeps.
+async fn stage(what: &str) -> Result<(), String> {
+    let window = web_sys::window().ok_or("there is no window")?;
+    let said = JsFuture::from(window.fetch_with_str(&format!("/stage/{what}"))).await;
+    let said = said.ok().and_then(|said| said.dyn_into().ok());
+    let done = said.is_some_and(|said: web_sys::Response| said.ok());
+    done.then_some(())
+        .ok_or_else(|| format!("the driver did not {what}"))
+}
+
+/// The worker as the page's shell starts it.
+fn start() -> App {
+    let paths = Paths {
+        config_dir: PathBuf::new(),
+        data_dir: PathBuf::new(),
+        log_dir: PathBuf::new(),
+        runtime_dir: PathBuf::new(),
+        profile: "browser".to_owned(),
+    };
+    let options = WorkerOptions::app(SecretStoreMode::default(), false);
+    let (worker, events) = spawn_with(paths, options);
+    App { worker, events }
+}
+
+async fn log_in(app: &mut App, cast: &Cast, account: &Account) -> Result<(), String> {
+    let name = account.id.localpart();
+    app.log_in(&cast.homeserver, name, &account.password).await
+}
+
+/// The account on one more device, with a plain client of the SDK's that has synced once.
+async fn log_in_elsewhere(cast: &Cast, account: &Account) -> Result<Client, String> {
+    let client = Client::builder().homeserver_url(&cast.elsewhere).build();
+    let client = client.await;
+    let client = client.map_err(|err| format!("a client: {}", kind(&err)))?;
+    let auth = client.matrix_auth();
+    let login = auth.login_username(&account.id, &account.password);
+    let login = login.send().await;
+    login.map_err(|err| format!("a login elsewhere: {}", kind(&err)))?;
+    let synced = client.sync_once(Default::default()).await;
+    synced.map_err(|err| format!("a sync elsewhere: {}", kind(&err)))?;
+    Ok(client)
+}
+
+/// Opens a room that the app is in.
+async fn open(app: &mut App, id: &str) -> Result<(), String> {
+    app.worker.send(MatrixCmd::OpenRoom {
+        room_id: id.to_owned(),
+        generation: 1,
+    });
+    let is_open = |event| matches!(event, MatrixEvent::Timeline { .. }).then_some(());
+    app.until("the open room", is_open).await
+}
+
+/// Writes in a room, until the app has the message on its way.
+async fn write(app: &mut App, id: &str, text: &str) -> Result<(), String> {
+    app.worker.send(MatrixCmd::Send {
+        send: 1,
+        room_id: id.to_owned(),
+        message: crate::format::parse_with_mentions(text, &[], false),
+        reply_to: None,
+    });
+    let queued = app.until("the message on its way", |event| match event {
+        MatrixEvent::TextQueued(_) => Some(Ok(())),
+        MatrixEvent::TextNotSent { .. } => Some(Err("the message was refused".to_owned())),
+        _ => None,
+    });
+    queued.await?
+}
+
+/// Whether `client` can read the message that comes next in a room, which has to be `text`.
+async fn reads(client: &Client, room: &RoomId, text: &str) -> Result<bool, String> {
+    let next = async {
+        loop {
+            let came = client.sync_once(Default::default()).await;
+            let came = came.map_err(|err| format!("a sync elsewhere: {}", kind(&err)))?;
+            let Some(update) = came.rooms.joined.get(room) else {
+                continue;
+            };
+            for event in &update.timeline.events {
+                let event = serde_json::from_str(event.raw().json().get());
+                let event: serde_json::Value = event.unwrap_or_default();
+                match event["type"].as_str() {
+                    Some("m.room.message") => return Ok(event["content"]["body"] == text),
+                    Some("m.room.encrypted") => return Ok(false),
+                    _ => {}
+                }
+            }
+        }
+    };
+    let ended = rt::timeout(AT_MOST, next).await;
+    ended.unwrap_or_else(|_| Err("waited too long for a message elsewhere".to_owned()))
+}
+
+async fn lively_room(cast: &Cast, app: &mut App) -> Result<String, String> {
+    let bob = log_in_elsewhere(cast, &cast.bob).await?;
+    log_in(app, cast, &cast.ann).await?;
+    joins_a_lively_room(app, &cast.ann.id, &bob).await
+}
+
+/// Ann writes without a connection in an encrypted room, and bob logs in on one more device
+/// meanwhile. With the connection back the message goes out, and that device can read it: where
+/// the app notices by itself, and where the page was asleep.
+///
+/// Natively there is a test of its own, with more rounds:
+/// `a_device_that_is_new_since_an_outage_can_read_what_waited_in_it`.
+async fn written_while_offline(cast: &Cast, app: &mut App) -> Result<String, String> {
+    let bob = log_in_elsewhere(cast, &cast.bob).await?;
+    log_in(app, cast, &cast.ann).await?;
+    let mut create = CreateRoom::new();
+    create.preset = Some(RoomPreset::PrivateChat);
+    let encrypted = RoomEncryptionEventContent::with_recommended_defaults();
+    create.initial_state = vec![InitialStateEvent::with_empty_state_key(encrypted).to_raw_any()];
+    let room = make_room(&bob, create).await?;
+    let id = room.room_id().to_string();
+    invite(&room, &cast.ann.id, app).await?;
+    app.worker.send(MatrixCmd::Join {
+        room_id: id.clone(),
+    });
+    let is_joined = |event| {
+        let room = listed(event, &id)?;
+        (room.category != RoomCategory::Invite).then_some(())
+    };
+    app.until("the join", is_joined).await?;
+    open(app, &id).await?;
+    write(app, &id, "before").await?;
+    if !reads(&bob, room.room_id(), "before").await? {
+        return Err("what is written with a connection cannot be read".to_owned());
+    }
+
+    let (mut seen, mut all) = (Vec::new(), true);
+    for asleep in [false, true] {
+        let how = if asleep { "after a sleep" } else { "by itself" };
+        stage("cut").await?;
+        write(app, &id, how).await?;
+        // (The SDK encrypts it once, and tries to send it three times, over two seconds. With the
+        // connection back in the middle of that it goes as it is.)
+        let has_failed = |event| match event {
+            MatrixEvent::Timeline { messages, .. } => {
+                let mut ours = messages.iter().filter(|message| message.body == how);
+                ours.any(|message| message.send_error.is_some())
+                    .then_some(())
+            }
+            _ => None,
+        };
+        app.until("the tries to be over", has_failed).await?;
+        if asleep {
+            app.worker.send(MatrixCmd::PauseSync);
+        }
+        let device = log_in_elsewhere(cast, &cast.bob).await?;
+        stage("mend").await?;
+        if asleep {
+            app.worker.send(MatrixCmd::ResumeSync);
+        }
+        let can = reads(&device, room.room_id(), how).await?;
+        all &= can;
+        seen.push(format!("{how}: {}", if can { "read" } else { "NOT read" }));
+    }
+    let seen = seen.join(", ");
+    if all { Ok(seen) } else { Err(seen) }
+}
+
+/// Ann, who has a room with a message in it, logs out. (The page is loaded anew then, and
+/// [`logs_in_after`] goes on.)
+async fn logs_out(cast: &Cast, app: &mut App) -> Result<String, String> {
+    let elsewhere = log_in_elsewhere(cast, &cast.ann).await?;
+    log_in(app, cast, &cast.ann).await?;
+    let room = make_room(&elsewhere, CreateRoom::new()).await?;
+    let id = room.room_id().to_string();
+    app.until("ann's room", |event| listed(event, &id)).await?;
+    open(app, &id).await?;
+    write(app, &id, "hers").await?;
+    if !reads(&elsewhere, room.room_id(), "hers").await? {
+        return Err("ann's message did not come".to_owned());
+    }
+    stage("look").await?;
+    app.worker.send(MatrixCmd::Logout);
+    let is_out = |event| matches!(event, MatrixEvent::LoggedOut).then_some(());
+    app.until("the logout", is_out).await?;
+    Ok("logged out".to_owned())
+}
+
+/// The page starts after a logout, and somebody else logs in: no room of ann's is in the list at
+/// any time. What the browser keeps is the driver's to compare, which looks before the login and
+/// at the end.
+async fn logs_in_after(cast: &Cast, app: &mut App) -> Result<String, String> {
+    let mut rooms = BTreeSet::new();
+    let mut note = |event| {
+        if let MatrixEvent::Rooms(listed) = event {
+            rooms.extend(listed.into_iter().map(|room| room.id));
+        }
+    };
+    let asks = app.until("the login screen", |event| match event {
+        MatrixEvent::NeedLogin { reason } => Some(reason.is_none()),
+        event => {
+            note(event);
+            None
+        }
+    });
+    if !asks.await? {
+        return Err("the login screen has a reason to give".to_owned());
+    }
+    stage("look").await?;
+    let bob = log_in_elsewhere(cast, &cast.bob).await?;
+    let room = make_room(&bob, CreateRoom::new()).await?;
+    let id = room.room_id().as_str();
+    app.worker.send(MatrixCmd::LoginPassword {
+        homeserver: cast.homeserver.clone(),
+        username: cast.bob.id.localpart().to_owned(),
+        password: cast.bob.password.clone().into(),
+    });
+    let (mut caught_up, mut has_his) = (false, false);
+    let is_there = |event: MatrixEvent| {
+        caught_up |= matches!(event, MatrixEvent::CaughtUp);
+        if let MatrixEvent::Rooms(listed) = &event {
+            has_his |= listed.iter().any(|room| room.id == id);
+        }
+        note(event);
+        (caught_up && has_his).then_some(())
+    };
+    app.until("bob's room", is_there).await?;
+    let others = rooms.iter().filter(|room| *room != id).count();
+    let seen = format!("{others} rooms that are not his");
+    if others == 0 { Ok(seen) } else { Err(seen) }
+}

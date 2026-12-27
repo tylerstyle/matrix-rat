@@ -34,4 +34,6 @@ if [ -z "${SCENARIOS_BUILT:-}" ]; then
   trap 'rm -rf "$SCENARIOS_BUILT"' EXIT
   build "$SCENARIOS_BUILT"
 fi
+# (Told to stop, node cleans up, and this waits for it.)
+trap : INT TERM HUP
 node check/scenarios.mjs "$SCENARIOS_BUILT" "$@"

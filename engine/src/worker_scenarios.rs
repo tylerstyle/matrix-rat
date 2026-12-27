@@ -1,91 +1,60 @@
-//! Scenarios of the Matrix worker in a real page: driven by its commands and events, as the app
-//! drives it, on the browser's own stores, against a test homeserver. The server tests drive the
-//! same worker natively, on SQLite, which keeps and drops other things than IndexedDB does.
+//! Scenarios of the Matrix worker, driven by its commands and events, as the app drives it,
+//! against a test homeserver. What a server test plays, too, is here; [`browser`] has what is for
+//! a real page alone, and plays all of them there, on the browser's own stores: IndexedDB keeps
+//! and drops other things than SQLite does.
 //!
 //! `web/check/scenarios.sh` builds and runs them. The feature `worker-scenarios` is for that
 //! alone: no build of the app has this module.
-#![expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "a scenario looks at the few events that it is about"
+#![cfg_attr(
+    not(test),
+    expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "a scenario looks at the few events that it is about"
+    )
 )]
 
-use std::path::PathBuf;
 use std::time::Duration;
 
-use matrix_sdk::Client;
+use matrix_sdk::ruma::UserId;
 use matrix_sdk::ruma::api::client::room::create_room::v3::{Request as CreateRoom, RoomPreset};
 use matrix_sdk::ruma::api::client::state::get_state_event_for_key::v3::Request as StateOf;
 use matrix_sdk::ruma::events::StateEventType;
 use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
-use matrix_sdk::ruma::{OwnedUserId, UserId};
+use matrix_sdk::{Client, Room};
 
 use crate::logsafe::kind;
 use crate::matrix::{
     MatrixCmd, MatrixEvent, MatrixEventRx, MatrixHandle, RoomCategory, RoomSummary,
-    SecretStoreMode, WorkerOptions, spawn_with,
 };
-use crate::paths::Paths;
 use crate::rt;
 use crate::time::Instant;
+
+#[cfg(target_family = "wasm")]
+mod browser;
+#[cfg(target_family = "wasm")]
+pub use browser::play;
 
 /// How long a scenario waits for one step at most.
 const AT_MOST: Duration = Duration::from_secs(40);
 
-/// Whom a scenario is played with: two accounts of the test homeserver, made for this run.
-#[derive(serde::Deserialize)]
-struct Cast {
-    homeserver: String,
-    /// The user of the app.
-    ann: Account,
-    /// Somebody else, with a plain client of the SDK's.
-    bob: Account,
-}
-
-#[derive(serde::Deserialize)]
-struct Account {
-    id: OwnedUserId,
-    password: String,
-}
-
-/// Plays the scenario `name` with `cast` (a [`Cast`] in JSON). `Ok` if it went as it should; both
-/// say what was seen, in words of the scenario's own.
-pub async fn play(name: &str, cast: &str) -> Result<String, String> {
-    let cast: Cast = serde_json::from_str(cast).map_err(|_| "the cast cannot be read")?;
-    let mut app = App::start();
-    let went = match name {
-        "joins-a-lively-room" => joins_a_lively_room(&cast, &mut app).await,
-        _ => Err("there is no scenario of this name".to_owned()),
-    };
-    // Also when it went wrong: what the worker still did would stand in the console, too.
-    app.end().await;
-    went
-}
-
-/// The worker as the page's shell starts it.
-struct App {
-    worker: MatrixHandle,
-    events: MatrixEventRx,
+/// The worker, as the app has it.
+pub(crate) struct App {
+    pub(crate) worker: MatrixHandle,
+    pub(crate) events: MatrixEventRx,
 }
 
 impl App {
-    fn start() -> Self {
-        let paths = Paths {
-            config_dir: PathBuf::new(),
-            data_dir: PathBuf::new(),
-            log_dir: PathBuf::new(),
-            runtime_dir: PathBuf::new(),
-            profile: "browser".to_owned(),
-        };
-        let options = WorkerOptions::app(SecretStoreMode::default(), false);
-        let (worker, events) = spawn_with(paths, options);
-        Self { worker, events }
-    }
-
-    async fn log_in(&mut self, homeserver: &str, account: &Account) -> Result<(), String> {
+    /// Logs in with a password, until the app has caught up.
+    pub(crate) async fn log_in(
+        &mut self,
+        homeserver: &str,
+        name: &str,
+        password: &str,
+    ) -> Result<(), String> {
         self.worker.send(MatrixCmd::LoginPassword {
             homeserver: homeserver.to_owned(),
-            username: account.id.localpart().to_owned(),
-            password: account.password.clone().into(),
+            username: name.to_owned(),
+            password: password.to_owned().into(),
         });
         let caught_up = self.until("the app to catch up", |event| match event {
             MatrixEvent::CaughtUp => Some(Ok(())),
@@ -113,22 +82,10 @@ impl App {
         ended.unwrap_or_else(|_| Err(format!("waited too long for {what}")))
     }
 
-    async fn end(self) {
+    pub(crate) async fn end(self) {
         self.worker.shut_down();
         let _ = rt::timeout(AT_MOST, self.worker.stopped()).await;
     }
-}
-
-async fn log_in_elsewhere(homeserver: &str, account: &Account) -> Result<Client, String> {
-    let client = Client::builder().homeserver_url(homeserver).build().await;
-    let client = client.map_err(|err| format!("a client: {}", kind(&err)))?;
-    let auth = client.matrix_auth();
-    let login = auth.login_username(&account.id, &account.password);
-    let login = login.send().await;
-    login.map_err(|err| format!("a login elsewhere: {}", kind(&err)))?;
-    let synced = client.sync_once(Default::default()).await;
-    synced.map_err(|err| format!("a sync elsewhere: {}", kind(&err)))?;
-    Ok(client)
 }
 
 /// The room `id` in the room list that `event` brings.
@@ -139,8 +96,24 @@ fn listed(event: MatrixEvent, id: &str) -> Option<RoomSummary> {
     }
 }
 
+async fn make_room(client: &Client, request: CreateRoom) -> Result<Room, String> {
+    let room = client.create_room(request).await;
+    room.map_err(|err| format!("a room: {}", kind(&err)))
+}
+
+/// Invites ann, until her app has the invitation.
+async fn invite(room: &Room, ann: &UserId, app: &mut App) -> Result<(), String> {
+    let invited = room.invite_user_by_id(ann).await;
+    invited.map_err(|err| format!("the invitation: {}", kind(&err)))?;
+    let is_invitation = |event| {
+        let room = listed(event, room.room_id().as_str())?;
+        (room.category == RoomCategory::Invite).then_some(())
+    };
+    app.until("the invitation", is_invitation).await
+}
+
 /// Whether `who` is in the room, as the server has it.
-async fn is_in(client: &Client, room: &matrix_sdk::Room, who: &UserId) -> bool {
+async fn is_in(client: &Client, room: &Room, who: &UserId) -> bool {
     let member = StateEventType::RoomMember;
     let member = StateOf::new(room.room_id().to_owned(), member, who.to_string());
     let Ok(answer) = client.send(member).await else {
@@ -154,44 +127,39 @@ async fn is_in(client: &Client, room: &matrix_sdk::Room, who: &UserId) -> bool {
     })
 }
 
-/// Bob writes in a room, one message after the other, and ann joins it meanwhile, on his
-/// invitation. The first she is told of is the first one he wrote after that, and nothing of what
-/// he wrote since the invitation, which comes with the join.
+/// Bob writes in a new room, one message after the other, and ann, who has the app, joins it
+/// meanwhile, on his invitation. She is told of what he writes from then on, and counts that.
+/// (What he wrote since the invitation comes with the join.)
 ///
-/// (Natively: `what_was_written_before_we_joined_is_not_told_on_a_server`.)
-async fn joins_a_lively_room(cast: &Cast, app: &mut App) -> Result<String, String> {
+/// Played natively, too: `what_was_written_before_we_joined_is_not_told_on_a_server`.
+pub(crate) async fn joins_a_lively_room(
+    app: &mut App,
+    ann: &UserId,
+    bob: &Client,
+) -> Result<String, String> {
     const BEFORE: usize = 12;
     const AFTER: [&str; 3] = ["after 0", "after 1", "after 2"];
-    let bob = log_in_elsewhere(&cast.homeserver, &cast.bob).await?;
-    app.log_in(&cast.homeserver, &cast.ann).await?;
-
     let mut create = CreateRoom::new();
     create.name = Some("Lively".to_owned());
     // (Who comes later sees what was written before.)
     create.preset = Some(RoomPreset::PrivateChat);
-    let room = bob.create_room(create).await;
-    let room = room.map_err(|err| format!("a room: {}", kind(&err)))?;
+    let room = make_room(bob, create).await?;
     let id = room.room_id().to_string();
     let say = async |body: String| {
         let sent = room.send(RoomMessageEventContent::text_plain(body)).await;
         sent.map(drop)
             .map_err(|err| format!("a message: {}", kind(&err)))
     };
-    let invited = room.invite_user_by_id(&cast.ann.id).await;
-    invited.map_err(|err| format!("the invitation: {}", kind(&err)))?;
-    let is_invitation = |event| {
-        let room = listed(event, &id)?;
-        (room.category == RoomCategory::Invite).then_some(())
-    };
-    app.until("the invitation", is_invitation).await?;
+    invite(&room, ann, app).await?;
     for n in 0..BEFORE {
         say(format!("before {n}")).await?;
     }
     app.worker.send(MatrixCmd::Join {
         room_id: id.clone(),
     });
+    // Bob goes on as soon as she is in, as the server has it. (His client would ask it once only.)
     let joined = async {
-        while !is_in(&bob, &room, &cast.ann.id).await {
+        while !is_in(bob, &room, ann).await {
             rt::sleep(Duration::from_millis(50)).await;
         }
     };
