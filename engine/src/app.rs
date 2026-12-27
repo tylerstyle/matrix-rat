@@ -4115,6 +4115,7 @@ impl App {
         self.is_demo = false;
         self.matrix = Some(handle);
         self.session_restarting = false;
+        self.worker_crashing = false;
         self.worker_state = WorkerState::Restarting;
         self.worker_restart_requested = false;
         self.sync = Some(SyncStatus::Connecting);
@@ -4521,6 +4522,7 @@ impl App {
             gallery_behind,
             timeline_viewer,
             ringing_call,
+            clicks,
             os_requests,
             audio,
             video,
@@ -4607,13 +4609,13 @@ impl App {
 
             // Where the user's hands are: the login form, too, must know that somebody was
             // just typing. (`field_place` and `keys_went` may hold the ids of a room and of
-            // its open thread, until the next input.)
+            // its open thread, until the next input. They are the only ones that do: `asked`
+            // is a key, for 0.7 s.)
             focus: _,
             help_open: _,
             help_lines: _,
             enter_moved: _,
             asked: _,
-            clicks: _,
             key_bar_latch: _,
             dragging_splitter: _,
             typing_from: _,
@@ -4641,8 +4643,8 @@ impl App {
             #[cfg(not(target_family = "wasm"))]
                 pending_drafts_remove_requested: _,
 
-            // Set by a logout and by the worker's end, and taken back by the next login or
-            // worker.
+            // Set by a logout and by the worker's end, and taken back by the next login
+            // (`explicit_logout`) or by the next worker ([`Self::attach_worker`]).
             explicit_logout: _,
             worker_crashing: _,
             worker_restart_requested: _,
@@ -4751,6 +4753,7 @@ impl App {
         *recent_emoji = Default::default();
         *emotes = Default::default();
         *ringing_call = None;
+        clicks.reset_session();
         if let Some(Modal::New(popup)) = modal {
             popup.clear_user_search();
             popup.clear_dir_search();

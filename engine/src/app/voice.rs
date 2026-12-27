@@ -945,8 +945,11 @@ mod tests {
     use crate::input::{
         InputEvent, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     };
+    use crate::matrix::MatrixEvent;
     use crate::modal::Modal;
+    use crate::time::given::GivenClock;
     use crate::ui::hit::HitId;
+    use crate::verify::GUARD;
 
     /// Whether a recording was begun; it is given up again.
     fn began(app: &mut App) -> bool {
@@ -1485,6 +1488,63 @@ mod tests {
             let _request = recording(&mut app);
             app
         });
+    }
+
+    /// The session ends right after Ctrl-Q asked for another one: held down, it is still the
+    /// press that asked, on the login form too. Pressed again there, it quits.
+    #[test]
+    fn ctrl_q_that_is_held_down_as_the_session_ends_does_not_quit_at_the_login() {
+        let clock = GivenClock::start();
+        let mut app = offered();
+        app.set_focus(Pane::Composer);
+        app.perform(Action::RecordVoice);
+        let _request = recording(&mut app);
+        let quit = InputEvent::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL));
+        app.on_event(quit.clone());
+        assert!(toast(&app).starts_with("A voice message is being recorded. Quit again"));
+        app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+        clock.pass(GUARD / 2);
+        app.on_event(quit.clone());
+        assert!(!app.should_quit(), "nobody pressed it again");
+        clock.pass(GUARD * 2);
+        app.on_event(quit);
+        assert!(app.should_quit(), "nothing is lost any more");
+    }
+
+    /// The same for the second one of a double click, whose first one asked in a notice: it
+    /// does nothing on the login form that opened meanwhile. The next click does.
+    #[test]
+    fn a_double_click_as_the_session_ends_does_nothing_at_the_login() {
+        let clock = GivenClock::start();
+        let focus = |app: &App| match &app.modal {
+            Some(Modal::Login(form)) => form.focus,
+            _ => panic!("no login form"),
+        };
+        let mut login = offered();
+        login.on_matrix(MatrixEvent::NeedLogin { reason: None });
+        screen(&mut login, 80);
+        let field = login.hits.rect_of(HitId::Field(2)).unwrap();
+        assert_ne!(focus(&login), 2);
+
+        let mut app = offered();
+        app.set_focus(Pane::Composer);
+        app.perform(Action::RecordVoice);
+        let _request = recording(&mut app);
+        screen(&mut app, 80);
+        let click = mouse(MouseEventKind::Down(MouseButton::Left), field.x, field.y);
+        app.on_event(click.clone());
+        app.perform(Action::Quit);
+        assert!(toast(&app).starts_with("A voice message is being recorded. Quit again"));
+        app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+        screen(&mut app, 80);
+        assert_eq!(app.hits.rect_of(HitId::Field(2)), Some(field));
+        let before = focus(&app);
+        clock.pass(GUARD / 2);
+        app.on_event(click.clone());
+        assert_eq!(focus(&app), before);
+        clock.pass(GUARD);
+        app.on_event(click);
+        assert_eq!(focus(&app), 2);
     }
 
     /// "Quit again" was asked about the recording of the session that ended: for the next
