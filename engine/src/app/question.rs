@@ -128,6 +128,8 @@ pub(super) struct Asking {
     open: Option<Question>,
     /// The frame that is being drawn has it on the screen, in full.
     in_frame: bool,
+    /// The input that the app is at is of a key that is held down.
+    pub(super) by_held_key: bool,
 }
 
 impl Asking {
@@ -135,12 +137,12 @@ impl Asking {
         self.open.as_ref().map(|question| &question.about)
     }
 
-    /// `about` was pressed in `window`; `held`: by a key that is held down, which neither asks
-    /// nor answers. A press that is no answer leaves the question as it is: it is asked no
-    /// later than it was, and by nobody else.
+    /// `about` was pressed in `window`. A key that is held down neither asks nor answers. A
+    /// press that is no answer leaves the question as it is: it is asked no later than it was,
+    /// and by nobody else.
     #[must_use]
-    pub(super) fn press(&mut self, about: About, window: Window, held: bool) -> Pressed {
-        if held {
+    pub(super) fn press(&mut self, about: About, window: Window) -> Pressed {
+        if self.by_held_key {
             return Pressed::Waits;
         }
         match &self.open {
@@ -244,7 +246,7 @@ impl App {
             "what was pressed is not highlighted"
         );
         self.dirty = true;
-        self.asking.press(about, window, false)
+        self.asking.press(about, window)
     }
 
     /// Drops the question where it does not belong to what is open now. This runs before the
@@ -380,7 +382,7 @@ mod tests {
     use super::*;
     use crate::action::Action;
     use crate::app::App;
-    use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
+    use crate::input::{InputEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
     use crate::matrix::{DevicesCmd, MatrixCmd, MatrixHandle};
     use crate::menu::{Anchor, Item, Menu, Target};
     use crate::modal::SettingsMenu;
@@ -411,23 +413,20 @@ mod tests {
         About::Row(Confirm::Remove(user_id.into()))
     }
 
-    const HELD: bool = true;
-    const PRESSED: bool = false;
-
     #[test]
     fn a_press_asks_and_the_next_one_is_the_answer() {
         let _clock = GivenClock::start();
         let [window, _] = windows();
         let mut asking = Asking::default();
         assert_eq!(asking.about(), None);
-        assert_eq!(asking.press(About::Logout, window, PRESSED), Pressed::Asks);
+        assert_eq!(asking.press(About::Logout, window), Pressed::Asks);
         assert_eq!(asking.about(), Some(&About::Logout));
         shows(&mut asking);
         // No time has to pass: whoever pressed here knows what they are asked.
-        assert_eq!(asking.press(About::Logout, window, PRESSED), Pressed::Yes);
+        assert_eq!(asking.press(About::Logout, window), Pressed::Yes);
         // It was answered once.
         assert_eq!(asking.about(), None);
-        assert_eq!(asking.press(About::Logout, window, PRESSED), Pressed::Asks);
+        assert_eq!(asking.press(About::Logout, window), Pressed::Asks);
     }
 
     /// Two presses that come before anything is drawn, as from the queue of a slow terminal.
@@ -436,16 +435,16 @@ mod tests {
         let clock = GivenClock::start();
         let [window, _] = windows();
         let mut asking = Asking::default();
-        assert_eq!(asking.press(About::Logout, window, PRESSED), Pressed::Asks);
+        assert_eq!(asking.press(About::Logout, window), Pressed::Asks);
         for _ in 0..3 {
             clock.pass(GUARD);
-            assert_eq!(asking.press(About::Logout, window, PRESSED), Pressed::Waits);
+            assert_eq!(asking.press(About::Logout, window), Pressed::Waits);
             // It waits for its frame, whatever else happens meanwhile.
             asking.check(Some(window), |_| true);
             assert_eq!(asking.about(), Some(&About::Logout));
         }
         shows(&mut asking);
-        assert_eq!(asking.press(About::Logout, window, PRESSED), Pressed::Yes);
+        assert_eq!(asking.press(About::Logout, window), Pressed::Yes);
     }
 
     /// Its window became too small, or something else is drawn over it.
@@ -462,7 +461,7 @@ mod tests {
             assert_eq!(asking.about(), None);
             // There is room for it again: that does not bring it back.
             shows(&mut asking);
-            assert_eq!(asking.press(About::Logout, window, PRESSED), Pressed::Asks);
+            assert_eq!(asking.press(About::Logout, window), Pressed::Asks);
         }
     }
 
@@ -475,14 +474,13 @@ mod tests {
         for room in [true, false] {
             let mut asking = Asking::default();
             let mut asked = 0;
-            let mut held = PRESSED;
             for _ in 0..75 {
-                match asking.press(About::Logout, window, held) {
+                match asking.press(About::Logout, window) {
                     Pressed::Asks => asked += 1,
                     Pressed::Waits => {}
                     Pressed::Yes => panic!("a held key answered"),
                 }
-                held = HELD;
+                asking.by_held_key = true;
                 if room {
                     asking.is_shown();
                 }
@@ -491,8 +489,9 @@ mod tests {
             }
             assert_eq!(asked, 1);
             // Let go of, and pressed again.
+            asking.by_held_key = false;
             let then = if room { Pressed::Yes } else { Pressed::Asks };
-            assert_eq!(asking.press(About::Logout, window, PRESSED), then);
+            assert_eq!(asking.press(About::Logout, window), then);
         }
     }
 
@@ -510,7 +509,7 @@ mod tests {
             assert_eq!(asking.opened_the_window(), by == By::Outside);
             shows(&mut asking);
             for _ in 0..7 {
-                let pressed = asking.press(row("@bob:example.org"), window, PRESSED);
+                let pressed = asking.press(row("@bob:example.org"), window);
                 assert_eq!(pressed, Pressed::Waits, "{by:?}");
                 assert_eq!(asking.opened_the_window(), by == By::Outside);
                 clock.pass(GUARD / 7);
@@ -518,7 +517,7 @@ mod tests {
             }
             clock.pass(Duration::from_millis(1));
             assert!(!asking.opened_the_window());
-            let pressed = asking.press(row("@bob:example.org"), window, PRESSED);
+            let pressed = asking.press(row("@bob:example.org"), window);
             assert_eq!(pressed, Pressed::Yes, "{by:?}");
         }
     }
@@ -535,7 +534,7 @@ mod tests {
             clock.pass(GUARD);
             asking.ask(About::Logout, window, By::Outside);
             assert!(!asking.opened_the_window());
-            let pressed = asking.press(About::Logout, window, PRESSED);
+            let pressed = asking.press(About::Logout, window);
             assert_eq!(pressed, Pressed::Yes, "{first:?}");
         }
     }
@@ -547,15 +546,15 @@ mod tests {
         let mut asking = Asking::default();
         // (Nothing is asked: there is nothing to say more.)
         asking.says_more();
-        assert_eq!(asking.press(About::Logout, window, PRESSED), Pressed::Asks);
+        assert_eq!(asking.press(About::Logout, window), Pressed::Asks);
         shows(&mut asking);
         clock.pass(GUARD);
         asking.says_more();
-        assert_eq!(asking.press(About::Logout, window, PRESSED), Pressed::Waits);
+        assert_eq!(asking.press(About::Logout, window), Pressed::Waits);
         shows(&mut asking);
-        assert_eq!(asking.press(About::Logout, window, PRESSED), Pressed::Waits);
+        assert_eq!(asking.press(About::Logout, window), Pressed::Waits);
         clock.pass(GUARD);
-        assert_eq!(asking.press(About::Logout, window, PRESSED), Pressed::Yes);
+        assert_eq!(asking.press(About::Logout, window), Pressed::Yes);
     }
 
     #[test]
@@ -563,12 +562,12 @@ mod tests {
         let [window, _] = windows();
         let mut asking = Asking::default();
         for user_id in ["@bob:example.org", "@carol:example.org"] {
-            assert_eq!(asking.press(row(user_id), window, PRESSED), Pressed::Asks);
+            assert_eq!(asking.press(row(user_id), window), Pressed::Asks);
             assert_eq!(asking.about(), Some(&row(user_id)));
             shows(&mut asking);
         }
         let ignore = About::Row(Confirm::Ignore("@carol:example.org".into()));
-        assert_eq!(asking.press(ignore, window, PRESSED), Pressed::Asks);
+        assert_eq!(asking.press(ignore, window), Pressed::Asks);
         asking.withdraw();
         assert_eq!(asking.about(), None);
     }
@@ -592,7 +591,7 @@ mod tests {
         let mut asking = Asking::default();
         asking.ask(About::Logout, window, By::Press);
         shows(&mut asking);
-        assert_eq!(asking.press(About::Logout, other, PRESSED), Pressed::Asks);
+        assert_eq!(asking.press(About::Logout, other), Pressed::Asks);
     }
 
     #[test]
@@ -720,6 +719,36 @@ mod tests {
             ),
             "{sent:?}"
         );
+    }
+
+    /// Space asks and answers there as well as Enter.
+    #[test]
+    fn a_key_that_is_held_down_in_a_window_asks_once_and_never_answers() {
+        let clock = GivenClock::start();
+        for code in [KeyCode::Enter, KeyCode::Char(' ')] {
+            for (words, mut app, mut commands) in asking_windows() {
+                let what = format!("{words}: {code:?}");
+                clock.pass(GUARD);
+                press(&mut app, code);
+                clock.pass(Duration::from_millis(500));
+                let held = KeyEvent {
+                    kind: KeyEventKind::Repeat,
+                    ..KeyEvent::new(code, KeyModifiers::NONE)
+                };
+                for _ in 0..75 {
+                    assert!(on_screen(&mut app, SIZE).contains(words), "{what}");
+                    app.on_event(InputEvent::Key(held));
+                    clock.pass(Duration::from_millis(40));
+                }
+                let sent: Vec<_> = std::iter::from_fn(|| commands.try_recv().ok()).collect();
+                // (For a logout the worker is asked something, once.)
+                let asked = usize::from(matches!(app.modal, Some(Modal::Settings(_))));
+                assert_eq!(sent.len(), asked, "{what}: {sent:?}");
+                // Let go of, and pressed again.
+                press(&mut app, code);
+                assert!(done(&mut commands), "{what}");
+            }
+        }
     }
 
     #[test]

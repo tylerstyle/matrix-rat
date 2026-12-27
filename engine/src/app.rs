@@ -8605,6 +8605,8 @@ impl App {
         self.show_open_field(&event);
         self.typing_from = Some(self.composer_mark());
         self.first_room_used(&event);
+        self.asking.by_held_key =
+            matches!(&event, InputEvent::Key(key) if key.kind == KeyEventKind::Repeat);
         match event {
             _ if along == typed::Along::NewLine => {
                 self.perform(Action::Newline);
@@ -8714,6 +8716,7 @@ impl App {
             // A key coming up: only presses (and their repeats) count.
             InputEvent::Key(_) => {}
         }
+        self.asking.by_held_key = false;
         // A window or the help that was over the gallery's viewer or video, gone
         // meanwhile, closed: the gallery shows again.
         self.gallery_back();
