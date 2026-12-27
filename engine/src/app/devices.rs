@@ -3436,6 +3436,7 @@ pub(super) mod tests {
             .rect_of(HitId::UpdateReload)
             .expect("the Reload pill");
         app.take_os_requests();
+        app.clicks_apart();
         app.on_event(click(pill.x, pill.y));
         app.take_os_requests()
     }
@@ -3494,6 +3495,14 @@ pub(super) mod tests {
                 ..Default::default()
             }
         );
+        // The second one of a double click is no answer.
+        app.toast = None;
+        screen(&mut app, &mut terminal);
+        let pill = app.hits.rect_of(HitId::UpdateReload).unwrap();
+        app.click_right_after();
+        app.on_event(click(pill.x, pill.y));
+        let asked = app.take_os_requests();
+        assert!(!asked.contains(&OsRequest::ApplyUpdate), "{asked:?}");
         // The second: the page loads again, and the browser does not ask a third time.
         assert_eq!(
             click_reload(&mut app, &mut terminal),

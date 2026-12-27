@@ -28160,24 +28160,38 @@ if (sessionUrl && part("first-room")) {
         return { label: !!label, focused };
       },
     };
-    for (const [way, putAway] of Object.entries(ways)) {
-      await its.inPage("first-room", async (page) => {
+    // A room that is open for 15 s stays (`FIRST_ROOM_MOST` in the app, whose clock may have
+    // begun some ticks before ours). Where the answer took longer, on a busy machine, the room
+    // says nothing about the way: once more, then.
+    const STAYS = 14000;
+    const goes = async (way, putAway, triesLeft) => {
+      const again = await its.inPage("first-room", async (page) => {
         await page.cmd("Emulation.setCPUThrottlingRate", { rate: 9 });
         await its.loginOnPhone(page, a);
         const asked = await page.waitText("Unlock encrypted history", 90000);
+        // (The time does not run while the window is there.)
+        const since = Date.now();
         const did = await putAway(page);
         const gone = await page.waitGone("Unlock encrypted history", 10000);
         // The page remembers the room once it is settled which one it is.
         const opened = () => page.eval("sessionStorage.getItem('mr.open_room')");
         const early = (await opened()) !== null;
         await until(opened, 60000);
+        const waited = Date.now() - since;
         const at = ids.indexOf(await opened());
         await page.cmd("Emulation.setCPUThrottlingRate", { rate: 1 });
-        ok(`first-room: ${way}: the topmost room opens`,
-          asked && Object.values(did).every(Boolean) && gone && at === ids.length - 1,
-          JSON.stringify({ asked, ...did, gone, early, room: at, of: ids.length }));
+        const seen = JSON.stringify({ asked, ...did, gone, early, waited, room: at, of: ids.length });
+        const done = asked && Object.values(did).every(Boolean) && gone;
+        if (done && at >= 0 && at < ids.length - 1 && waited >= STAYS && triesLeft > 0) {
+          info(`first-room: ${way}: the answer took too long, once more  (${seen})`);
+          return true;
+        }
+        ok(`first-room: ${way}: the topmost room opens`, done && at === ids.length - 1, seen);
+        return false;
       });
-    }
+      if (again) await goes(way, putAway, triesLeft - 1);
+    };
+    for (const [way, putAway] of Object.entries(ways)) await goes(way, putAway, 2);
   } catch (error) {
     ok("first-room: the check came to its end", false, error.message);
   } finally {

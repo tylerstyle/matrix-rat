@@ -363,6 +363,17 @@ impl Theme {
         self.styles[role as usize]
     }
 
+    /// What a text of this role looks like on a row of a list. The highlighted one is filled
+    /// ([`Role::Pill`]), and all that stands on it has the colour that can be read there: many
+    /// a role has the very colour it is filled with.
+    pub(crate) fn on_row(&self, highlighted: bool, role: Role) -> Style {
+        if highlighted {
+            self.style(Role::Pill)
+        } else {
+            self.style(Role::Text).patch(self.style(role))
+        }
+    }
+
     /// Palette colours resolved to sRGB for a browser shell's HTML chrome around the grid.
     pub fn page_colors(&self) -> PageColors {
         if self.no_color {

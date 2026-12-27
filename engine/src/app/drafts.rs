@@ -1307,6 +1307,7 @@ impl App {
             false => "Press Enter".to_owned(),
         };
         self.show_toast(format!("{press} again to send {what}"));
+        self.notice_asks_again();
     }
 
     /// Enter: a stored draft that came into the composer while the user typed goes out only

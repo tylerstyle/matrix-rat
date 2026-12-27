@@ -5253,6 +5253,7 @@ mod tests {
     fn click_on(app: &mut App, terminal: &mut Terminal<TestBackend>, needle: &str) {
         let text = screen(app, terminal);
         let (column, row) = find(&text, needle);
+        app.clicks_apart();
         app.on_event(click(column, row));
     }
 
@@ -10740,6 +10741,7 @@ mod tests {
         app.on_event(click(del.0 + 1, del.1));
         let text = screen(&mut app, &mut terminal);
         let del2 = find(&text, "[Delete local]");
+        app.clicks_apart();
         app.on_event(click(del2.0 + 1, del2.1));
         assert!(matches!(
             sent(&mut commands).as_slice(),

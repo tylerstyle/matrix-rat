@@ -207,6 +207,7 @@ mod tests {
     fn click(app: &mut App, on: HitId) {
         drawn(app);
         let at = app.hits.rect_of(on).expect("on the screen");
+        app.clicks_apart();
         app.on_event(InputEvent::Mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: at.x,
