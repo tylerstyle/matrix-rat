@@ -34,6 +34,17 @@ if [ -z "${SCENARIOS_BUILT:-}" ]; then
   trap 'rm -rf "$SCENARIOS_BUILT"' EXIT
   build "$SCENARIOS_BUILT"
 fi
-# (Told to stop, node cleans up, and this waits for it.)
-trap : INT TERM HUP
-node check/scenarios.mjs "$SCENARIOS_BUILT" "$@"
+# Told to stop, this tells node, which cleans up, and waits for it.
+told=
+playing=
+tell() {
+  told=1
+  [ -z "$playing" ] || kill -TERM "$playing" 2>/dev/null || true
+}
+trap tell INT TERM HUP
+node check/scenarios.mjs "$SCENARIOS_BUILT" "$@" &
+playing=$!
+[ -z "$told" ] || tell
+# (A signal ends `wait`, too.)
+while kill -0 "$playing" 2>/dev/null; do wait "$playing" || true; done
+wait "$playing"

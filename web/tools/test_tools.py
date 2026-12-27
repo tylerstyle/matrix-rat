@@ -4,6 +4,7 @@ check/smoke.sh and check/scenarios.mjs."""
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
@@ -1805,12 +1806,14 @@ const PARTS = {
     kept = { databases: [], entries: entries.slice(0, 1) };
     if (how === "leaves a database") kept.databases = databases.slice(1);
     if (how === "leaves an entry") kept.entries.push(entries[2]);
+    if (how === "leaves a short entry") kept.entries.push(["mr.count", "1"]);
     return "out";
   },
   "logs-in-after": async ({ bob }) => {
     await fetch(`${page}stage/look`);
     const { databases, entries } = login(his, bob.id);
     kept = { databases: [...kept.databases, ...databases], entries };
+    if (how === "has her secret again") entries.push(["mr.old", login(hers, "").entries[2][1]]);
     return "in again";
   },
   "written-while-offline": async ({ homeserver, elsewhere }) => {
@@ -1939,6 +1942,7 @@ class ScenarioDriverTests(unittest.TestCase):
         built: bool = True,
         port: int = 0,
         signal_to_send: signal.Signals | None = None,
+        by_its_script: bool = False,
     ) -> tuple[int, str, StandInHomeserver]:
         node = shutil.which("node")
         self.assertIsNotNone(node, "node must be on PATH")
@@ -1964,19 +1968,28 @@ class ScenarioDriverTests(unittest.TestCase):
                 with socket.socket() as free:
                     free.bind(("127.0.0.1", 0))
                     port = free.getsockname()[1]
-            driver = [node, str(REPO_ROOT / "web" / "check" / "scenarios.mjs"), str(td / "built")]
+            check = REPO_ROOT / "web" / "check"
+            driver = [node, str(check / "scenarios.mjs"), str(td / "built")]
+            if by_its_script:
+                driver = ["bash", str(check / "scenarios.sh")]
+                env["SCENARIOS_BUILT"] = str(td / "built")
             driver += [str(homeserver.server_port), "--only", scenario, "--port", str(port), *args]
+            files, processes = td / "record" / "files", td / "record" / "processes"
             with subprocess.Popen(
-                driver, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+                driver, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True
             ) as playing:
                 try:
                     if signal_to_send is not None:
                         self._until((td / "record" / "plays").exists, "the round to begin")
                         playing.send_signal(signal_to_send)
                     said, _ = playing.communicate(timeout=60)
-                finally:
-                    playing.kill()
-            files, processes = td / "record" / "files", td / "record" / "processes"
+                except BaseException:
+                    # The browser is a process group of its own.
+                    browser = processes.read_text(encoding="utf-8").split()[:1] if processes.exists() else []
+                    for group in (playing.pid, *map(int, browser)):
+                        with contextlib.suppress(ProcessLookupError):
+                            os.killpg(group, signal.SIGKILL)
+                    raise
             if processes.exists():
                 left = [path for path in files.read_text(encoding="utf-8").splitlines() if Path(path).exists()]
                 self.assertEqual(left, [], said)
@@ -2027,6 +2040,14 @@ class ScenarioDriverTests(unittest.TestCase):
                 played = self._play("hangs", "--rounds", "3", signal_to_send=told)
                 self._assert_failed(played, "told to stop")
 
+    def test_a_signal_for_its_script_alone_stops_it_too(self) -> None:
+        for told in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            with self.subTest(told=told):
+                played = self._play("hangs", "--rounds", "3", signal_to_send=told, by_its_script=True)
+                self._assert_failed(played, "told to stop")
+        code, said, _ = self._play("goes well", by_its_script=True)
+        self.assertEqual(code, 0, said)
+
     def test_what_cannot_be_read_and_an_early_end_fail_the_round(self) -> None:
         self._assert_failed(self._play("says nonsense"), "what cannot be read")
         self._assert_failed(self._play("ends"), "the browser ")
@@ -2054,6 +2075,8 @@ class ScenarioDriverTests(unittest.TestCase):
         for how, what in (
             ("leaves a database", "after the logout: the database …::crypto; after the next login: the database …::crypto"),
             ("leaves an entry", "after the logout: the entry mr.passphrase; after the next login: nothing"),
+            ("leaves a short entry", "after the logout: the entry mr.count; after the next login: nothing"),
+            ("has her secret again", "after the logout: nothing; after the next login: the entry mr.old"),
             ("does not look", "ann was not looked at"),
         ):
             with self.subTest(how=how):

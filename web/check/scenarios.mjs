@@ -248,14 +248,17 @@ async function play(name, cast) {
   seen += `, ${end.databases.length} databases`;
   if (!forgets) return seen;
   // While ann was logged in, and at the login screen after her logout.
-  const [first, ...later] = looks;
-  if (later.length !== 1 || !first.databases.length) throw new Error("ann was not looked at");
-  const left = [...later, end].map((one) => stillThere(first, one, cast.ann));
+  const [first, atLogin, ...more] = looks;
+  if (!atLogin || more.length || !first.databases.length) throw new Error("ann was not looked at");
+  // (With nobody logged in there is no other entry, whatever it says and since when.)
+  const others = atLogin.entries.filter(([name]) => !STAY.includes(name)).map(([name]) => `the entry ${name}`);
+  const out = new Set([...stillThere(first, atLogin, cast.ann), ...others]);
+  const left = [[...out], stillThere(first, end, cast.ann)];
   if (left.some((one) => one.length)) {
-    const [out, after] = left.map((one) => one.join(", ") || "nothing");
-    throw new Error(`${seen}. Left of ann after the logout: ${out}; after the next login: ${after}`);
+    const [before, after] = left.map((one) => one.join(", ") || "nothing");
+    throw new Error(`${seen}. Left of ann after the logout: ${before}; after the next login: ${after}`);
   }
-  if (later[0].databases.length) throw new Error("there is a database with nobody logged in");
+  if (atLogin.databases.length) throw new Error("there is a database with nobody logged in");
   return `${seen}, nothing left of ann's ${first.databases.length} databases and ${first.entries.length} entries`;
 }
 async function round(name) {
