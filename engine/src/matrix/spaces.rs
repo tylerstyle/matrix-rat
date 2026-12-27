@@ -1374,9 +1374,13 @@ pub(super) mod fake {
     use std::time::Duration;
 
     use matrix_sdk::Client;
-    use matrix_sdk::config::{RequestConfig, SyncSettings};
+    use matrix_sdk::config::{RequestConfig, StoreConfig, SyncSettings};
+    use matrix_sdk_base::cross_process_lock::CrossProcessLockConfig;
+    use matrix_sdk_base::crypto::store::MemoryStore;
     use serde_json::{Value, json};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use crate::matrix::crypto_handle::CryptoHandle;
 
     /// Who the client is signed in as.
     pub const ME: &str = "@alice:localhost";
@@ -1669,6 +1673,23 @@ pub(super) mod fake {
         signed_in(server, Client::builder().request_config(requests)).await
     }
 
+    /// [`client`] built as the app builds its own, with the way to what is inside it. Its
+    /// requests are given up after `patience`, as those of [`impatient_client`]; without one
+    /// they end as those of [`waiting_client`].
+    pub async fn own_client(server: &Server, patience: Option<Duration>) -> (Client, CryptoHandle) {
+        let (store, handle) = CryptoHandle::share(MemoryStore::new());
+        let stores = StoreConfig::new(CrossProcessLockConfig::SingleProcess).crypto_store(store);
+        let requests = match patience {
+            Some(patience) => RequestConfig::new().timeout(patience).disable_retry(),
+            None => RequestConfig::new().timeout(None::<Duration>),
+        };
+        let builder = Client::builder()
+            .homeserver_url(&server.url)
+            .request_config(requests);
+        let (client, handle) = handle.build(builder, stores).await.unwrap();
+        (synced(client).await, handle)
+    }
+
     /// [`client`] with what it keeps in databases in the folder `stores`, which it has to
     /// wait for, and not in memory.
     pub async fn client_with_databases(server: &Server, stores: &std::path::Path) -> Client {
@@ -1676,9 +1697,14 @@ pub(super) mod fake {
     }
 
     async fn signed_in(server: &Server, builder: matrix_sdk::ClientBuilder) -> Client {
+        let client = builder.homeserver_url(&server.url).build().await;
+        synced(client.unwrap()).await
+    }
+
+    /// Signs `client` in, and has it sync once.
+    async fn synced(client: Client) -> Client {
         use matrix_sdk::authentication::SessionTokens;
         use matrix_sdk::authentication::matrix::MatrixSession;
-        let client = builder.homeserver_url(&server.url).build().await.unwrap();
         let session = matrix_sdk::AuthSession::Matrix(MatrixSession {
             meta: matrix_sdk::SessionMeta {
                 user_id: ME.try_into().unwrap(),

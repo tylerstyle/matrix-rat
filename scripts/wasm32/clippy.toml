@@ -39,6 +39,9 @@ disallowed-methods = [
     # Nor this: `Room::display_name` reads info, awaits the store, and writes back to
     # `cached_display_name`, racing sync's `update_for_rooms` and overwriting `Named` with `Empty`.
     { path = "matrix_sdk_base::Room::display_name", reason = "races sync display-name updates and can overwrite Named with Empty; use `matrix::room_display_name`" },
+    # Nor this: which older rooms go along with one that is left is decided in one place, by
+    # what both rooms say, and each is left by itself.
+    { path = "matrix_sdk::Room::leave", reason = "`matrix::manage::leaving` decides which rooms go, and leaves each by itself" },
     # Nor these: a JPEG's decoder is told no limit for what it keeps besides the pixels (over
     # 1 GiB for a file of 50 KB); `images::decode_pixels` checks that before it decodes.
     { path = "image::DynamicImage::from_decoder", reason = "decodes a JPEG without a limit for its memory; use `images::decode_pixels`" },
