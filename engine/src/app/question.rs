@@ -507,6 +507,13 @@ mod kept_by_windows {
     }
 }
 
+#[cfg(all(test, not(target_family = "wasm")))]
+crate::app::fresh::fields!(Asking {
+    open,
+    in_frame,
+    by_held_key,
+});
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;

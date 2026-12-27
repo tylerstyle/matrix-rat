@@ -1553,6 +1553,24 @@ enum FsFailureKind {
     StillReading,
 }
 
+#[cfg(all(test, not(target_family = "wasm")))]
+crate::app::fresh::fields!(FsQueryState {
+    async_mode,
+    next_id,
+    outbox,
+    upload_complete,
+    upload_command,
+    pending_send,
+    default_export,
+    export_stat,
+    import_stat,
+    path_complete,
+    avatar_prepare,
+    drop_single_file,
+    paste_paths,
+    saved_file,
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;

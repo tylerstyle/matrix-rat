@@ -43,6 +43,22 @@ pub(super) struct Clicks {
     once_more: bool,
 }
 
+impl Clicks {
+    /// The session ended. What was asked then may name a room, a message or a keyword, and
+    /// goes. The click itself stays: the second one of a double click still goes nowhere,
+    /// on the login form too.
+    pub(super) fn reset_session(&mut self) {
+        let Self {
+            last,
+            // It names nothing.
+            once_more: _,
+        } = self;
+        if let Some(click) = last {
+            click.question = None;
+        }
+    }
+}
+
 impl App {
     /// The question that is open now in a window, for the same to be pressed again.
     pub(super) fn asks_again(&self) -> Option<Question> {
@@ -168,4 +184,38 @@ impl App {
 
 fn is_click(mouse: &MouseEvent) -> bool {
     mouse.kind == MouseEventKind::Down(MouseButton::Left)
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+crate::app::fresh::fields!(Clicks { last, once_more });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input::KeyModifiers;
+    use crate::keywords::KeywordsPopup;
+    use crate::matrix::MatrixEvent;
+
+    /// What the last click was asked may name a room, a message or a keyword of the account:
+    /// that goes with the session. That there was a click is known on the login form, too.
+    #[test]
+    fn what_the_last_click_was_asked_goes_with_the_session() {
+        let mut app = App::demo();
+        let mut popup = KeywordsPopup::new(Some((vec!["lunch".into()], 1)));
+        popup.confirm = Some("lunch".into());
+        app.modal = Some(Modal::Keywords(popup));
+        app.take_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        });
+        let asked = |app: &App| {
+            let click = app.clicks.last.as_ref()?;
+            Some(click.question == Some(Question::Row(About::Keyword("lunch".into()))))
+        };
+        assert_eq!(asked(&app), Some(true));
+        app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+        assert_eq!(asked(&app), Some(false));
+    }
 }
