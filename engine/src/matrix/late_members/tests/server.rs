@@ -185,9 +185,23 @@ impl Stage {
 
     /// Bob writes `text`. With `heard` until ann's app has it: then it knows of all before.
     async fn bob_writes(&mut self, room: &Room, text: &str, heard: bool) {
-        room.send(RoomMessageEventContent::text_plain(text))
-            .await
-            .expect("bob writes");
+        // Bob syncs beside all this. An answer that the server put together before he joined
+        // can come after he did, and the room looks like an invitation to his client until the
+        // next one. The SDK refuses before it sends anything, so nothing is written twice.
+        // (`bob_joins` does not wait for that: ann would have the time to hear of him.)
+        let patience = tokio::time::Instant::now() + Duration::from_secs(10);
+        let written = loop {
+            let content = RoomMessageEventContent::text_plain(text);
+            match room.send(content).await {
+                Err(matrix_sdk::Error::WrongRoomState(_))
+                    if tokio::time::Instant::now() < patience =>
+                {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                written => break written,
+            }
+        };
+        written.expect("bob writes");
         if heard {
             // (Unread is enough: ann may not have its key yet.)
             wait_for(

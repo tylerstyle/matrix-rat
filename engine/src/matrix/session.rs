@@ -667,11 +667,12 @@ fn random_hex<const N: usize>(_: &OnDisk) -> Result<String> {
 const ASIDE: &str = "store.previous";
 
 /// The crypto store's file in a store folder: it holds the device's keys. The name is
-/// matrix-sdk-sqlite 0.20's own, which it does not export (a test checks it).
+/// matrix-sdk-sqlite 0.21.0's own, which it does not export (a test checks it).
 const CRYPTO_DB: &str = "matrix-sdk-crypto.sqlite3";
 
 /// The store's caches, which the SDK fills again from the server: its event cache and
-/// its media store (matrix-sdk-sqlite 0.20's names, as [`CRYPTO_DB`]).
+/// its media store (matrix-sdk-sqlite 0.21.0's names too, but these it exports: they are
+/// `matrix_sdk`'s `EVENT_CACHE_STORE_DATABASE_NAME` and `MEDIA_STORE_DATABASE_NAME`).
 const CACHE_DBS: [&str; 2] = ["matrix-sdk-event-cache.sqlite3", "matrix-sdk-media.sqlite3"];
 
 /// Said when a restore set the caches aside: the session runs on.

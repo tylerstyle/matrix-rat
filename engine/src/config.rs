@@ -174,79 +174,123 @@ pub struct Config {
 /// are set is shown.
 impl std::fmt::Debug for Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Every setting is named here, so that a new one has to be placed: shown, or
+        // only whether it is set, or not at all (`_`).
+        let Self {
+            theme: _,
+            theme_dark,
+            theme_light,
+            sidebar_width,
+            sidebar_hidden,
+            mouse,
+            esc_closes_chat,
+            rooms_bar,
+            typing_notices,
+            read_receipts,
+            do_not_disturb,
+            window_title,
+            read_markers,
+            remove_picture_metadata,
+            search_history,
+            notifications,
+            notification_icon,
+            notification_preview,
+            notification_click_command,
+            room_previews,
+            link_previews,
+            date_style,
+            skin_tone,
+            big_emoji,
+            animated_images,
+            quick_reactions,
+            phone_enter,
+            text_size,
+            record_voice,
+            push_when_closed,
+            download_dir,
+            audio_player,
+            audio_speed,
+            audio_recorder,
+            transcribe_command,
+            transcribe_model,
+            translate_command,
+            translate_language: _,
+            keep_notes,
+            summary_command,
+            images,
+            secret_store,
+            raw_keys,
+            ignored,
+        } = self;
         f.debug_struct("Config")
-            .field("theme_dark", &self.theme_dark.is_some())
-            .field("theme_light", &self.theme_light.is_some())
-            .field("sidebar_width", &self.sidebar_width)
-            .field("sidebar_hidden", &self.sidebar_hidden)
-            .field("mouse", &self.mouse)
-            .field("esc_closes_chat", &self.esc_closes_chat)
-            .field("rooms_bar", &self.rooms_bar)
-            .field("typing_notices", &self.typing_notices)
-            .field("read_receipts", &self.read_receipts)
-            .field("do_not_disturb", &self.do_not_disturb)
-            .field("window_title", &self.window_title)
-            .field("read_markers", &self.read_markers)
-            .field("remove_picture_metadata", &self.remove_picture_metadata)
-            .field("search_history", &self.search_history)
-            .field("notifications", &self.notifications)
-            .field("notification_icon", &self.notification_icon)
-            .field("notification_preview", &self.notification_preview)
+            .field("theme_dark", &theme_dark.is_some())
+            .field("theme_light", &theme_light.is_some())
+            .field("sidebar_width", sidebar_width)
+            .field("sidebar_hidden", sidebar_hidden)
+            .field("mouse", mouse)
+            .field("esc_closes_chat", esc_closes_chat)
+            .field("rooms_bar", rooms_bar)
+            .field("typing_notices", typing_notices)
+            .field("read_receipts", read_receipts)
+            .field("do_not_disturb", do_not_disturb)
+            .field("window_title", window_title)
+            .field("read_markers", read_markers)
+            .field("remove_picture_metadata", remove_picture_metadata)
+            .field("search_history", search_history)
+            .field("notifications", notifications)
+            .field("notification_icon", notification_icon)
+            .field("notification_preview", notification_preview)
             .field(
                 "notification_click_command",
-                &!self.notification_click_command.is_empty(),
+                &!notification_click_command.is_empty(),
             )
-            .field("room_previews", &self.room_previews)
-            .field("link_previews", &self.link_previews)
-            .field("date_style", &self.date_style)
+            .field("room_previews", room_previews)
+            .field("link_previews", link_previews)
+            .field("date_style", date_style)
             .field(
                 "skin_tone_set",
-                &(self.skin_tone != crate::emoji::SkinTone::Default),
+                &(*skin_tone != crate::emoji::SkinTone::Default),
             )
-            .field("big_emoji", &self.big_emoji)
-            .field("animated_images", &self.animated_images)
-            .field("quick_reactions_custom", &self.quick_reactions.is_some())
-            .field("phone_enter", &self.phone_enter)
-            .field("text_size", &self.text_size)
-            .field("record_voice", &self.record_voice)
-            .field("push_when_closed", &self.push_when_closed)
-            .field("download_dir", &!self.download_dir.is_empty())
-            .field(
-                "audio_player_auto",
-                &crate::audio::is_auto(&self.audio_player),
-            )
-            .field("audio_speed", &self.audio_speed)
+            .field("big_emoji", big_emoji)
+            .field("animated_images", animated_images)
+            .field("quick_reactions_custom", &quick_reactions.is_some())
+            .field("phone_enter", phone_enter)
+            .field("text_size", text_size)
+            .field("record_voice", record_voice)
+            .field("push_when_closed", push_when_closed)
+            .field("download_dir", &!download_dir.is_empty())
+            .field("audio_player_auto", &crate::audio::is_auto(audio_player))
+            .field("audio_speed", audio_speed)
             .field(
                 "audio_recorder_auto",
-                &crate::audio::is_auto(&self.audio_recorder),
+                &crate::audio::is_auto(audio_recorder),
             )
             .field(
                 "transcribe_command_auto",
-                &crate::audio::is_auto(&self.transcribe_command),
+                &crate::audio::is_auto(transcribe_command),
             )
-            .field("transcribe_model", &!self.transcribe_model.is_empty())
-            .field("translate_command", &!self.translate_command.is_empty())
-            .field("keep_notes", &self.keep_notes)
-            .field("summary_command", &!self.summary_command.trim().is_empty())
-            .field("images", &self.images)
-            .field("secret_store", &self.secret_store)
+            .field("transcribe_model", &!transcribe_model.is_empty())
+            .field("translate_command", &!translate_command.is_empty())
+            .field("keep_notes", keep_notes)
+            .field("summary_command", &!summary_command.trim().is_empty())
+            .field("images", images)
+            .field("secret_store", secret_store)
             .field(
                 "preset",
-                &self
-                    .raw_keys
+                &raw_keys
                     .as_ref()
                     .is_some_and(|raw| raw.top_preset.is_some()),
             )
             .field(
                 "keys",
-                &self.raw_keys.as_ref().is_some_and(|raw| {
+                &raw_keys.as_ref().is_some_and(|raw| {
                     raw.keys_preset.is_some()
                         || !raw.root_entries.is_empty()
                         || !raw.sections.is_empty()
                         || !raw.syntax_warnings.is_empty()
                 }),
             )
-            .field("ignored", &self.ignored)
+            .field("ignored", ignored)
             .finish_non_exhaustive()
     }
 }

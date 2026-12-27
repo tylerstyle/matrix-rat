@@ -19416,9 +19416,9 @@ mod tests {
             native.open_room(idx);
             native.rooms[idx].messages = msg(idx);
         }
-        for idx in 0..8 {
+        for (idx, room) in native.rooms.iter().enumerate() {
             assert!(
-                !native.rooms[idx].messages.is_empty(),
+                !room.messages.is_empty(),
                 "terminal should retain cached room {idx}"
             );
         }

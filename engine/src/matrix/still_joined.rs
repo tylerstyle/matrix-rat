@@ -456,7 +456,7 @@ pub(super) async fn follow(
             changed = hold.held.changed() => Turn::Held(changed.is_ok()),
             news = updates.recv() => Turn::News(news),
             joined = answer(&mut question) => Turn::Answer(joined),
-            () = super::until(next) => Turn::Due,
+            () = crate::rt::until(next) => Turn::Due,
         };
         match turn {
             Turn::Held(true) => {

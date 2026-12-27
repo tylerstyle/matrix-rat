@@ -2924,6 +2924,7 @@ fn cacheable(len: usize) -> bool {
 /// AES-256-CTR keystream directly in place (zero second full-file allocation). Flipping
 /// `eof` to `true` makes the final probe return `Ok(0)` so `AttachmentDecryptor` verifies
 /// the SHA-256 digest before any plaintext is handed back to the caller.
+#[derive(Default)]
 struct InPlaceRead {
     eof: Arc<AtomicBool>,
 }
@@ -3092,9 +3093,7 @@ fn decrypt_to_writer<R: Read, W: std::io::Write>(
 #[cfg(not(target_family = "wasm"))]
 async fn decrypt_media(ciphertext: Vec<u8>, info: MediaEncryptionInfo) -> Result<Vec<u8>, Refused> {
     tokio::task::spawn_blocking(move || {
-        let mut source = InPlaceRead {
-            eof: Arc::new(AtomicBool::new(false)),
-        };
+        let mut source = InPlaceRead::default();
         let mut state = DecryptState::new(&mut source, ciphertext, info)?;
         while state.step()? {}
         Ok(state.finish())
@@ -3109,9 +3108,7 @@ async fn decrypt_media(ciphertext: Vec<u8>, info: MediaEncryptionInfo) -> Result
 /// without allocating a second full-file buffer.
 #[cfg(target_family = "wasm")]
 async fn decrypt_media(ciphertext: Vec<u8>, info: MediaEncryptionInfo) -> Result<Vec<u8>, Refused> {
-    let mut source = InPlaceRead {
-        eof: Arc::new(AtomicBool::new(false)),
-    };
+    let mut source = InPlaceRead::default();
     let mut state = DecryptState::new(&mut source, ciphertext, info)?;
     while state.step()? {
         rt::yield_turn().await;

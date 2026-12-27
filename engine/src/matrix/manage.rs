@@ -4068,12 +4068,7 @@ async fn watch(
                 }
                 false
             }
-            () = async {
-                match deadline {
-                    Some(at) => rt::sleep_until(at).await,
-                    None => std::future::pending().await,
-                }
-            } => false,
+            () = rt::until(deadline) => false,
         };
         if burst {
             // Changes come in bursts (a sync brings several); one look afterwards is enough.

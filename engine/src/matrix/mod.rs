@@ -4158,10 +4158,10 @@ impl Worker {
                 let mut recv_cmd: Option<Option<MatrixCmd>> = None;
                 // A room's timeline left unused for long goes (see `rooms::IDLE_TIMELINE`).
                 let timelines_idle = timelines.idle_due();
-                let retry_due = until(retry.next_due());
-                let silence_due = until(retry.silence.next_due());
-                let rooms_now = until(rooms_due.at);
-                let stall_due = until(Some(last_sync_response + self.options.sync_stall));
+                let retry_due = rt::until(retry.next_due());
+                let silence_due = rt::until(retry.silence.next_due());
+                let rooms_now = rt::until(rooms_due.at);
+                let stall_due = rt::until(Some(last_sync_response + self.options.sync_stall));
                 tokio::select! {
                         () = wait_panic_abandon() => {
                             self.fenced.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -4447,11 +4447,10 @@ impl Worker {
                         } else if let State::Error(err) = &state
                             && let Some(soft_logout) = token_rejected(err)
                         {
-                            // Since matrix-sdk-ui 0.20 a token the server no longer takes ends
-                            // the service with an error (it went offline before). The session
-                            // change below says the same and comes first; this ends the
-                            // session the same way should that one be missed, so that it never
-                            // just stops with "sync error".
+                            // A token the server no longer takes ends the service with an
+                            // error, as every failure does. The session change below says the
+                            // same and comes first; this ends the session the same way should
+                            // that one be missed, so that it never just stops with "sync error".
                             tracing::warn!(
                                 soft_logout,
                                 "the server no longer accepts this session"
@@ -5836,10 +5835,6 @@ async fn restart_stalled(sync: std::sync::Arc<SyncService>, started: SyncStarted
 /// How often a failed save of refreshed tokens is tried again.
 const TOKENS_RETRY: Duration = Duration::from_secs(30);
 
-/// Saves the session each time the SDK refreshed its tokens (`save` says whether it
-/// worked). A save that failed is tried again every `retry` until one works, and `tell`
-/// hears when it starts to fail (`false`) and when it works again (`true`), for the app
-/// to say so until then.
 /// What a save of the session's tokens needs.
 #[derive(Clone)]
 struct TokenSave {
@@ -5931,6 +5926,10 @@ async fn save_unless_fenced(
     }
 }
 
+/// Saves the session each time the SDK refreshed its tokens (`save` says whether it
+/// worked). A save that failed is tried again every `retry` until one works, and `tell`
+/// hears when it starts to fail (`false`) and when it works again (`true`), for the app
+/// to say so until then.
 #[cfg(test)]
 async fn keep_tokens_saved<F: Future<Output = TokensSave>>(
     changes: tokio::sync::broadcast::Receiver<SessionChange>,
@@ -6095,7 +6094,7 @@ async fn start_sync(sync: &SyncService, started: &SyncStarted) {
 /// encryption's) have ended: no sync request starts after it. `started` is when the sync
 /// last started ([`start_sync`]).
 ///
-/// `SyncService::stop` alone can miss (matrix-sdk-ui 0.20): the SDK tells each loop to stop
+/// `SyncService::stop` alone can miss (matrix-sdk-ui 0.21.0): the SDK tells each loop to stop
 /// on a channel that keeps the word only for a loop that already listens, and a loop
 /// listens once it has had its first turn. Stopped right after a start, the word is lost,
 /// and `stop` waits for that loop while it syncs on, until the sync fails (a test of
@@ -6106,7 +6105,7 @@ async fn start_sync(sync: &SyncService, started: &SyncStarted) {
 /// - should the room list's loop miss the word all the same, it is told again while the
 ///   stop is under way, with `RoomListService::stop_sync`. The SDK hides that one from its
 ///   documentation ("only for testing") but sends just that itself; the SDK is pinned
-///   (`=0.20.0`), so a change of it shows here first. Once that loop has ended, the SDK
+///   (`=0.21.0`), so a change of it shows here first. Once that loop has ended, the SDK
 ///   stops the encryption's;
 /// - a stop cut short before (by a timeout, or with the task of [`SyncOpRunner`] it ran
 ///   in) has left the SDK's supervisor ending the loops on its own, and `stop` then finds
@@ -6212,14 +6211,6 @@ async fn stop_for_pause(stop: impl std::future::Future<Output = ()>, kind: &'sta
     }
 }
 
-/// Ends at `at`, or never.
-async fn until(at: Option<crate::time::Instant>) {
-    match at {
-        Some(at) => rt::sleep_until(at).await,
-        None => std::future::pending().await,
-    }
-}
-
 /// What made the sync fail, reduced to what may be shown and logged.
 fn sync_why(err: &matrix_sdk_ui::sync_service::Error) -> crate::logsafe::Why {
     use crate::logsafe::Why;
@@ -6242,9 +6233,9 @@ fn sync_why(err: &matrix_sdk_ui::sync_service::Error) -> crate::logsafe::Why {
     }
 }
 
-/// Whether the sync failed in the event cache. matrix-sdk 0.20 puts a room's new events
-/// into its chain in memory before it stores them (`RoomEventCacheStateLock::handle_sync`)
-/// and keeps them there when the store fails; every later sync of that room then fails
+/// Whether the sync failed in the event cache. matrix-sdk 0.21.0 puts a room's new events
+/// into its chain in memory before it stores them (`handle_sync` in its room event cache's
+/// state) and keeps them there when the store fails; every later sync of that room then fails
 /// against the store ("item not found"), until the event cache starts anew. On an iPhone a
 /// reload of the page did that (2026-12-03, agy's Task 211: one aborted IndexedDB
 /// transaction was enough).
@@ -12718,51 +12709,8 @@ mod tests {
     }
 
     /// What this crate logs on this thread while it lives.
-    struct ThreadLog {
-        written: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
-        _logging: tracing::subscriber::DefaultGuard,
-        _second: tracing::Dispatch,
-    }
-
-    impl ThreadLog {
-        fn start() -> Self {
-            #[derive(Clone, Default)]
-            struct Written(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-            impl std::io::Write for Written {
-                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                    self.0.lock().unwrap().extend_from_slice(buf);
-                    Ok(buf.len())
-                }
-                fn flush(&mut self) -> std::io::Result<()> {
-                    Ok(())
-                }
-            }
-            // As in the gateway's test of its log: with a second subscriber registered,
-            // tracing asks this one too at every call site, whatever another test's thread
-            // made of the call site before.
-            let second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
-            let written = Written::default();
-            let writer = written.clone();
-            let subscriber = tracing_subscriber::fmt()
-                .with_writer(move || writer.clone())
-                .with_ansi(false)
-                .without_time()
-                .with_env_filter(tracing_subscriber::EnvFilter::new(
-                    "off,matrix_rat_engine=info",
-                ))
-                .finish();
-            let logging = tracing::subscriber::set_default(subscriber);
-            tracing::callsite::rebuild_interest_cache();
-            Self {
-                written: written.0,
-                _logging: logging,
-                _second: second,
-            }
-        }
-
-        fn text(&self) -> String {
-            String::from_utf8(self.written.lock().unwrap().clone()).unwrap()
-        }
+    fn thread_log() -> crate::logging::ThreadLog {
+        crate::logging::ThreadLog::start("off,matrix_rat_engine=info")
     }
 
     /// The line `stop_sync` logs when it told the room list's loop again.
@@ -12845,7 +12793,7 @@ mod tests {
     /// once per stop. One thread runs the SDK's tasks in turn, so the stop is lost each time.
     #[tokio::test]
     async fn a_stop_lost_on_the_room_lists_loop_is_told_again() {
-        let log = ThreadLog::start();
+        let log = thread_log();
         let (server, sync) = held_sync_service().await;
         stop_right_after_start(&server, &sync, 3, true).await;
         assert_eq!(log.text().matches(TOLD_AGAIN).count(), 3, "{}", log.text());
@@ -12860,7 +12808,7 @@ mod tests {
     async fn the_watchdog_s_restart_stops_the_sync_as_every_stop_does_and_notes_its_start() {
         use std::sync::atomic::Ordering;
 
-        let log = ThreadLog::start();
+        let log = thread_log();
         let (server, sync) = held_sync_service().await;
         let sync = std::sync::Arc::new(sync);
         let started = SyncStarted::now();
@@ -12985,7 +12933,7 @@ mod tests {
     /// worker's, cut down to the two commands; on paused time, so the bound passes at once.
     #[tokio::test(start_paused = true)]
     async fn a_pause_whose_stop_never_ends_still_lets_the_worker_shut_down() {
-        let log = ThreadLog::start();
+        let log = thread_log();
         let (cmd_tx, mut cmd_rx) = unbounded_channel::<MatrixCmd>();
         let begun = tokio::time::Instant::now();
         let worker_loop = tokio::spawn(async move {
@@ -13220,7 +13168,7 @@ mod tests {
 
         let options = |source: &str| {
             let config = Config::parse(source).unwrap();
-            let log = ThreadLog::start();
+            let log = thread_log();
             (worker_options(&config), log.text())
         };
         let (wrong, log) = options("remove_picture_metadata = \"yes\"\nmouse = \"maybe\"");

@@ -477,9 +477,11 @@ fn allow_button_fit(state_w: usize, avail: usize) -> Option<(usize, &'static str
 /// The colour of the value of a row that says how something stands ([`SettingKind::State`]).
 fn state_role(app: &App, setting: Setting, value: &str) -> Role {
     // Red only for what needs doing; in progress or unknown is not that.
-    let warns = (setting == Setting::Encryption && value.starts_with("not"))
+    let security = app.verify.security;
+    let warns = (setting == Setting::Encryption
+        && crate::verify::setting(security).1 == crate::devices::Tone::Warn)
         || (setting == Setting::KeyBackup
-            && crate::devices::backup_setting(app.verify.security).1 == crate::devices::Tone::Warn);
+            && crate::devices::backup_setting(security).1 == crate::devices::Tone::Warn);
     // Who the user is, and that somebody is ignored.
     let named = setting == Setting::Profile
         || (setting == Setting::IgnoredUsers && !value.eq_ignore_ascii_case("none"));

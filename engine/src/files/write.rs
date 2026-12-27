@@ -8,6 +8,7 @@ use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use super::safe_name;
+use crate::paths::private_files::new_file;
 
 /// Process-wide registry of `.matrix-rat-*.part` files currently held open by `write_new`
 /// or `NewFile`, so quit cleanup can unlink any partial file whose blocking thread was
@@ -61,56 +62,14 @@ fn remove_active_partials_matching(
     let _ = rx.recv_timeout(timeout);
 }
 
-struct PartialGuard(PathBuf);
-
-impl Drop for PartialGuard {
-    fn drop(&mut self) {
-        unregister_partial(&self.0);
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
 /// Writes `bytes` into `dir` under `name`, or `name (1)`, `name (2)`… if that exists:
 /// nothing is ever overwritten, no link is followed, and the file appears under its
 /// name only when it is complete. Only the user may read it (mode 0600), like
 /// [`NewFile`], since saved attachments may come from encrypted rooms.
 pub fn write_new(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
-    use std::io::ErrorKind::AlreadyExists;
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::create_dir_all(dir)?;
-    let name = safe_name(name);
-    // The data goes into a new hidden file first (never an existing one).
-    let mut partial = None;
-    for attempt in 0..100u32 {
-        let nanos = crate::time::SystemTime::now()
-            .duration_since(crate::time::UNIX_EPOCH)
-            .map_or(0, |d| d.subsec_nanos());
-        let path = dir.join(format!(
-            "{PARTIAL}{}-{nanos}-{attempt}.part",
-            std::process::id()
-        ));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-        {
-            Ok(file) => {
-                partial = Some((path, file));
-                break;
-            }
-            Err(err) if err.kind() == AlreadyExists => continue,
-            Err(err) => return Err(err),
-        }
-    }
-    let Some((partial, mut file)) = partial else {
-        return Err(std::io::Error::other("could not create a temporary file"));
-    };
-    register_partial(&partial);
-    let guard = PartialGuard(partial);
-    file.write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .and_then(|()| publish(dir, &name, &guard.0))
+    let mut file = NewFile::create(dir, name)?;
+    file.write_all(bytes)?;
+    file.finish()
 }
 
 /// A private file that is written piece by piece: it appears in `dir` under its name
@@ -127,37 +86,16 @@ pub struct NewFile {
 
 impl NewFile {
     pub fn create(dir: &Path, name: &str) -> std::io::Result<Self> {
-        use std::io::ErrorKind::AlreadyExists;
-        use std::os::unix::fs::OpenOptionsExt;
         std::fs::create_dir_all(dir)?;
-        for attempt in 0..100u32 {
-            let nanos = crate::time::SystemTime::now()
-                .duration_since(crate::time::UNIX_EPOCH)
-                .map_or(0, |d| d.subsec_nanos());
-            let partial = dir.join(format!(
-                "{PARTIAL}{}-{nanos}-{attempt}.part",
-                std::process::id()
-            ));
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&partial)
-            {
-                Ok(file) => {
-                    register_partial(&partial);
-                    return Ok(Self {
-                        dir: dir.to_owned(),
-                        name: safe_name(name),
-                        partial,
-                        file: std::io::BufWriter::new(file),
-                    });
-                }
-                Err(err) if err.kind() == AlreadyExists => continue,
-                Err(err) => return Err(err),
-            }
-        }
-        Err(std::io::Error::other("could not create a temporary file"))
+        // The data goes into a new hidden file first (never an existing one).
+        let (partial, file) = new_file(|attempt| dir.join(partial_name(attempt)))?;
+        register_partial(&partial);
+        Ok(Self {
+            dir: dir.to_owned(),
+            name: safe_name(name),
+            partial,
+            file: std::io::BufWriter::new(file),
+        })
     }
 
     /// Everything is written: the file gets its name, which is returned.
@@ -189,9 +127,8 @@ impl Drop for NewFile {
 /// The start of the name of a file being written (`.matrix-rat-<pid>-<nanos>-<attempt>.part`).
 const PARTIAL: &str = ".matrix-rat-";
 
-/// Such a name, for those who write such a file themselves (`agent::keep`):
+/// Such a name, here and for those who write such a file themselves (`agent::keep`):
 /// [`remove_leftovers`] knows it.
-#[cfg(not(target_family = "wasm"))]
 pub(crate) fn partial_name(attempt: u32) -> String {
     let nanos = crate::time::SystemTime::now()
         .duration_since(crate::time::UNIX_EPOCH)

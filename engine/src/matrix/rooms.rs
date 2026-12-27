@@ -396,7 +396,7 @@ impl Timelines {
     /// restart timers) in one `select!`-friendly method so `run_session` holds a single
     /// `&mut Timelines` borrow.
     pub(super) async fn next_background(&mut self) -> TimelineBackground {
-        let restart_due = until_opt(self.forwarder_restart_at);
+        let restart_due = rt::until(self.forwarder_restart_at);
         tokio::pin!(restart_due);
         loop {
             tokio::select! {
@@ -730,7 +730,7 @@ impl Timelines {
         }
         self.spawn_lookup(async move {
             for timeline in timelines {
-                // Which sessions does not matter: matrix-sdk-ui 0.19.1 retries
+                // Which sessions does not matter: matrix-sdk-ui 0.21.0 retries
                 // everything the timeline shows as undecryptable.
                 timeline
                     .retry_decryption(std::iter::empty::<String>())
@@ -897,13 +897,7 @@ impl Timelines {
     /// [`Self::drop_idle`]); never while there is none. Borrows nothing: the session loop
     /// makes it anew each time round.
     pub(super) fn idle_due(&self) -> impl Future<Output = ()> + use<> {
-        let next = self.next_idle();
-        async move {
-            match next {
-                Some(at) => rt::sleep_until(at).await,
-                None => std::future::pending().await,
-            }
-        }
+        rt::until(self.next_idle())
     }
 
     /// Drops the cached timelines that have not been used for [`IDLE_TIMELINE`] at `now`
@@ -2801,7 +2795,7 @@ impl Timelines {
                             bail!(NOTHING_WAITS);
                         }
                         // The SDK stops a room's queue after a failure it takes as
-                        // passing, such as a network error (since 0.20.0 no longer after
+                        // passing, such as a network error (matrix-sdk 0.21.0; not after
                         // the others); nothing would be tried again without this.
                         start_queue(&queues, &timeline);
                         Ok(())
@@ -3035,7 +3029,7 @@ impl Timelines {
 /// again.
 ///
 /// The SDK asks the user's other devices for a missing key by itself, once per
-/// session; matrix-sdk 0.19.1 offers no way to ask them again.
+/// session; matrix-sdk 0.21.0 offers no way to ask them again.
 async fn decrypt_again(timeline: &Timeline, event_id: &str) -> Result<super::Retried> {
     use matrix_sdk_ui::timeline::EncryptedMessage;
 
@@ -4056,7 +4050,7 @@ fn start_loaded(items: &Vector<Arc<TimelineItem>>, thread: Option<&str>) -> bool
 ///
 /// A live timeline shows only the last 20 items of what comes into it while it is empty
 /// (after a clear, or while its first page waits for the server), and a page that ends at
-/// the start shows no more of them (matrix-sdk-ui 0.19.1; its skip count is for live
+/// the start shows no more of them (matrix-sdk-ui 0.21.0; its skip count is for live
 /// timelines only). Asked once more, one that still hides some shows the next of them and
 /// says it is not at the start, so the UI pages on; one that hides none says the start
 /// again, from what the event cache knows, without asking the server. A page of one that
@@ -4166,13 +4160,6 @@ impl TimelineDue {
             std::mem::take(&mut self.saw_clear),
             std::mem::take(&mut self.had_start),
         )
-    }
-}
-
-async fn until_opt(at: Option<Instant>) {
-    match at {
-        Some(at) => rt::sleep_until(at).await,
-        None => std::future::pending().await,
     }
 }
 
@@ -4594,7 +4581,7 @@ where
     S: futures::Stream<Item = Vec<VectorDiff<T>>>,
     PS: futures::Stream<Item = P>,
 {
-    let flush = until_opt(flush_deadline.map(|(at, _)| at));
+    let flush = rt::until(flush_deadline.map(|(at, _)| at));
     let flush_kind = flush_deadline.map(|(_, kind)| kind);
     tokio::pin!(flush);
     loop {

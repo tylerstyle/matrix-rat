@@ -179,7 +179,7 @@ pub enum BigUploadState {
     Failed(String),
     /// The answer to a [`BigUploadCmd::Cancel`]: `sent` when the message had been
     /// handed to the send queue already, and goes out; else nothing was sent. A queued
-    /// message is not taken back: the send queue's `abort` (matrix-sdk 0.20) answers
+    /// message is not taken back: the send queue's `abort` (matrix-sdk 0.21.0) answers
     /// the same whether it was still waiting or already on its way, and one on its way
     /// is sent and then deleted, which the room sees.
     Cancelled { sent: bool },
@@ -1099,7 +1099,7 @@ async fn poster(
 }
 
 /// The message about a big or spilled file of `size` bytes found at `source`, as the SDK
-/// makes one for a file it sends (`make_media_type` in matrix-sdk 0.20, after MSC2530):
+/// makes one for a file it sends (`make_media_type` in matrix-sdk 0.21.0, after MSC2530):
 /// with a caption, the caption is its body and the name its file name; without, the name
 /// is its body. Spilled pictures up to [`crate::files::BIG_FILE`] go out as `m.image`
 /// (with dimensions and thumbnail when parsed, or without dimensions for formats such as

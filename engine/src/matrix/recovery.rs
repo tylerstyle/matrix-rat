@@ -1,6 +1,6 @@
 //! Setting up key backup and recovery for the account, and making a new recovery key.
 //!
-//! matrix-sdk 0.20's `Recovery::enable` creates the key backup and the secret storage
+//! matrix-sdk 0.21.0's `Recovery::enable` creates the key backup and the secret storage
 //! and uploads into it the secrets this device holds; it does not create the account's
 //! cross-signing identity. An account without one gets it here first, as "Set up
 //! encryption" makes it (with the account password where the server wants one).
@@ -628,7 +628,7 @@ pub(super) async fn reset_key(client: &Client) -> RecoveryOutcome {
 }
 
 /// After a new recovery key: each secret recovery keeps ([`Recovery::KNOWN_SECRETS`])
-/// is written again with only its copy for the new key. matrix-sdk 0.20 adds the new
+/// is written again with only its copy for the new key. matrix-sdk 0.21.0 adds the new
 /// copy next to the old ones (`SecretStore::put_secret`), so the old recovery key would
 /// otherwise still open the account's signing keys and backup key.
 ///

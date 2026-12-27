@@ -1,10 +1,10 @@
 # The checks for every change on Forgejo (git.tergelius.de), and once a week for advisories
 # published since: the formatting, the dependencies held to deny.toml (no known
-# vulnerability, only the licences allowed there, nothing from outside crates.io but
-# ratzilla's revision), the core and its browser shell built for the browser with warnings
-# as errors, and the tests of the web build and publish tools. As scripts/check.sh does,
-# minus the native build and the test suite: those run on the build machine before each
-# merge (a small runner would need half an hour and several GB for them).
+# vulnerability, only the licences allowed there, no registry but crates.io and no git
+# source), the core and its browser shell built for the browser with warnings as errors,
+# and the tests of the web build and publish tools. As scripts/check.sh does, minus the
+# native build and the test suite: those run on the build machine before each merge (a
+# small runner would need half an hour and several GB for them).
 #
 # No third-party action: the source is fetched with git (the repository is public, so
 # no credential is needed or kept), and Rust comes from the official rustup-init and

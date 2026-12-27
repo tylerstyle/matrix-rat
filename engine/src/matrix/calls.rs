@@ -22,7 +22,8 @@ use tokio::sync::watch;
 
 use super::MatrixEvent;
 use super::left::LeftRooms;
-use super::safety::{IgnoredSet, is_ignored_in};
+use super::notify::is_ignored;
+use super::safety::IgnoredSet;
 use crate::rt;
 use crate::text::sanitize_line;
 use crate::time::{SystemTime, UNIX_EPOCH};
@@ -253,7 +254,7 @@ impl Calls {
                         if own_user_id == orig.sender {
                             return;
                         }
-                        if is_ignored_in(&ignored, &orig.sender) {
+                        if is_ignored(&client, &ignored, &orig.sender) {
                             return;
                         }
                         let now_ms = u64::try_from(
@@ -1027,6 +1028,73 @@ mod tests {
         alice.cleanup(&cleanup_rooms).await;
         if let Err(panic) = outcome {
             std::panic::resume_unwind(panic);
+        }
+    }
+
+    /// The list of who is ignored comes in the same answer as the call, and the tracker has
+    /// not taken it in.
+    #[tokio::test]
+    async fn a_call_that_comes_with_the_word_that_its_caller_is_ignored_does_not_ring() {
+        use super::super::spaces::fake;
+        use serde_json::json;
+
+        let bob = crate::matrix::left::testing::BOB;
+        for ignores in [false, true] {
+            let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+            let now_ms = u64::try_from(since.as_millis()).unwrap();
+            let mut room = fake::joined(false, vec![]);
+            room["timeline"]["events"] = json!([{
+                "type": "m.rtc.notification",
+                "event_id": "$ring",
+                "sender": bob,
+                "origin_server_ts": now_ms,
+                "content": {
+                    "sender_ts": now_ms,
+                    "lifetime": 30_000,
+                    "notification_type": "ring",
+                    "m.mentions": { "user_ids": [fake::ME] },
+                },
+            }]);
+            let mut news = json!({
+                "next_batch": "s2",
+                "rooms": { "join": { "!r:localhost": room } },
+            });
+            if ignores {
+                let content = json!({ "ignored_users": { bob: {} } });
+                news["account_data"] =
+                    json!({ "events": [{ "type": "m.ignored_user_list", "content": content }] });
+            }
+            let news = news.to_string();
+            let syncs = std::sync::atomic::AtomicUsize::new(0);
+            let server = fake::Server::answering(
+                json!({}),
+                Box::new(move |request| {
+                    let second = request.path.ends_with("/sync")
+                        && syncs.fetch_add(1, Ordering::SeqCst) == 1;
+                    second.then(|| fake::Reply::Json(news.clone()))
+                }),
+            )
+            .await;
+            let client = fake::client(&server).await;
+            let (events, mut said) = crate::matrix::matrix_event_channel();
+            let (_nobody, ignored) = watch::channel(IgnoredSet::default());
+            let calls = Calls::new(
+                client.clone(),
+                events,
+                ignored,
+                LeftRooms::default(),
+                true,
+                client.notification_settings().await,
+            );
+            let _handler = calls.register_handler();
+            client.sync_once(Default::default()).await.unwrap();
+            match said.try_recv() {
+                Ok(MatrixEvent::CallRinging(call)) if !ignores => {
+                    assert_eq!(call.event_id, "$ring");
+                }
+                Err(_) if ignores => {}
+                other => panic!("ignores: {ignores}, {other:?}"),
+            }
         }
     }
 

@@ -270,11 +270,15 @@ async fn notice(
 }
 
 /// Whether `user` is ignored: here, or as the server last said. A new list can come in the same
-/// answer as the message, and this is asked before the tracker has had its turn. The SDK has it
-/// in memory by then: from its store at the start, and from an answer before anybody hears of
-/// the messages in it. (So somebody who is no longer ignored stays quiet until the server has
-/// sent that back.)
-fn is_ignored(client: &Client, ignored: &watch::Receiver<IgnoredSet>, user: &UserId) -> bool {
+/// answer as the message (or the call), and this is asked before the tracker has had its turn.
+/// The SDK has it in memory by then: from its store at the start, and from an answer before
+/// anybody hears of the messages in it. (So somebody who is no longer ignored stays quiet until
+/// the server has sent that back.)
+pub(super) fn is_ignored(
+    client: &Client,
+    ignored: &watch::Receiver<IgnoredSet>,
+    user: &UserId,
+) -> bool {
     let as_told = client.subscribe_to_ignore_user_list_changes();
     is_ignored_in(ignored, user) || as_told.read().iter().any(|id| id == user)
 }

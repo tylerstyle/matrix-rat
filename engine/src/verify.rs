@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use crate::devices::Tone;
 use crate::lineedit::LineEdit;
 use crate::matrix::{
     BackupStatus, DeviceTrust, Identity, RecoveryStatus, SET_UP_ELSEWHERE, Security,
@@ -405,22 +406,33 @@ pub fn still_checking(security: &Security) -> bool {
     }
 }
 
-/// The value the settings menu shows on its encryption row.
-pub fn setting_text(security: Option<Security>) -> &'static str {
+/// What the settings menu shows on its encryption row, and how it is to be read, as
+/// [`crate::devices::backup_setting`] says it of the key backup: a warning for what the user
+/// has to do, plain for what is not known yet.
+pub fn setting(security: Option<Security>) -> (&'static str, Tone) {
     let Some(security) = security else {
-        return "unknown";
+        return ("unknown", Tone::Plain);
     };
     match (security.identity, security.device) {
-        (Identity::Missing, _) => "not set up, Enter to set up",
-        _ if security.replaced => "your identity was replaced, Enter for details",
-        _ if keys_missing(&security) => "verified, but without the signing keys, Enter to fix",
-        (_, DeviceTrust::Verified) => "this device is verified",
+        (Identity::Missing, _) => ("not set up, Enter to set up", Tone::Warn),
+        _ if security.replaced => ("your identity was replaced, Enter for details", Tone::Warn),
+        _ if keys_missing(&security) => (
+            "verified, but without the signing keys, Enter to fix",
+            Tone::Warn,
+        ),
+        (_, DeviceTrust::Verified) => ("this device is verified", Tone::Good),
         (Identity::Present, DeviceTrust::Unverified) if stuck(&security) => {
-            "not verified, Enter for details"
+            ("not verified, Enter for details", Tone::Warn)
         }
-        (Identity::Present, DeviceTrust::Unverified) => "not verified, Enter to verify",
-        _ => "checking…",
+        (Identity::Present, DeviceTrust::Unverified) => {
+            ("not verified, Enter to verify", Tone::Warn)
+        }
+        _ => ("checking…", Tone::Plain),
     }
+}
+
+pub fn setting_text(security: Option<Security>) -> &'static str {
+    setting(security).0
 }
 
 /// The encryption status as label and value rows, for the status popup (and settings).

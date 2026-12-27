@@ -21,20 +21,23 @@ pub fn private_dir(dir: &Path) -> io::Result<()> {
 }
 
 fn private_dir_of(dir: &Path, user: libc::uid_t) -> io::Result<()> {
-    let open = match own_folder(dir, user) {
-        Ok(meta) => meta.mode() & 0o077 != 0,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-            // Looked at again: somebody else may have put something there just before.
-            own_folder(dir, user)?;
-            true
-        }
-        Err(err) => return Err(err),
+    let meta = match own_folder(dir, user) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => make_own_folder(dir, user)?,
+        looked => looked?,
     };
-    if open {
+    if meta.mode() & 0o077 != 0 {
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
+}
+
+/// Makes `dir`, owner-only, and looks at it: somebody else may have put something there just
+/// before, and what is no folder of `user`'s is refused as [`own_folder`] does it.
+fn make_own_folder(dir: &Path, user: libc::uid_t) -> io::Result<Metadata> {
+    match DirBuilder::new().recursive(true).mode(0o700).create(dir) {
+        Err(err) if err.kind() != io::ErrorKind::AlreadyExists => Err(err),
+        _ => own_folder(dir, user),
+    }
 }
 
 /// Whether `dir` is a folder of this user's, and no link to one: what is cleared away in
@@ -119,7 +122,8 @@ pub fn random_hex() -> String {
 /// What an earlier run may have left behind.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Leftover {
-    /// Files (and sockets): a folder of such a name is not ours.
+    /// Files, sockets and links (the link goes, not what it leads to): a folder of such a
+    /// name is not ours.
     Files,
     /// Folders, with all that is in them: a file or a link of such a name is not ours.
     Folders,
@@ -207,6 +211,31 @@ mod tests {
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
         refused(private_dir_of(&dir, this_user().wrapping_add(1)));
         assert_eq!(mode(&dir), 0o755);
+    }
+
+    /// What comes to the folder's place between the look and the making of it.
+    #[test]
+    fn what_takes_the_place_of_a_new_private_folder_is_refused_as_what_was_there_is() {
+        let root = TempDir::new("private-between");
+        let file = root.0.join("file");
+        fs::write(&file, b"x").unwrap();
+        let link = root.0.join("link");
+        symlink(root.0.join("missing"), &link).unwrap();
+        for taken in [&file, &link] {
+            let refused = make_own_folder(taken, this_user()).unwrap_err();
+            assert_eq!(refused.kind(), io::ErrorKind::Other, "{refused}");
+        }
+        // One of this user's own is taken, and one open to others closed.
+        let dir = root.0.join("dir");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let open = make_own_folder(&dir, this_user()).unwrap();
+        assert_eq!(open.mode() & 0o777, 0o755);
+        private_dir(&dir).unwrap();
+        assert_eq!(mode(&dir), 0o700);
+        // What keeps it from being made is told as it is.
+        let under_a_file = make_own_folder(&file.join("dir"), this_user()).unwrap_err();
+        assert_eq!(under_a_file.kind(), io::ErrorKind::NotADirectory);
     }
 
     #[test]

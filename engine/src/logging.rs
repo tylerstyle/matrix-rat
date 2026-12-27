@@ -155,43 +155,66 @@ pub fn init_stderr() -> Result<()> {
         .map_err(|err| anyhow::anyhow!("could not start logging: {err}"))
 }
 
-/// What `run` logs on this thread, with `filter` as `MATRIX_RAT_LOG` would have it, for the
-/// tests of what a line holds.
+/// What this thread logs while it lives, for the tests of what a line holds (without its
+/// time).
 #[cfg(test)]
-pub(crate) fn logged(filter: &str, run: impl FnOnce()) -> String {
-    use std::sync::{Arc, Mutex};
+pub(crate) struct ThreadLog {
+    written: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    _logging: tracing::subscriber::DefaultGuard,
+    _second: tracing::Dispatch,
+}
 
-    #[derive(Clone, Default)]
-    struct Written(Arc<Mutex<Vec<u8>>>);
+#[cfg(test)]
+impl ThreadLog {
+    /// With `filter` as `MATRIX_RAT_LOG` would have it.
+    pub(crate) fn start(filter: &str) -> Self {
+        #[derive(Clone, Default)]
+        struct Written(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 
-    impl io::Write for Written {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.0.lock().expect("not poisoned").extend_from_slice(buf);
-            Ok(buf.len())
+        impl io::Write for Written {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().expect("not poisoned").extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
         }
 
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
+        // With a second subscriber registered, tracing asks this one too at every call
+        // site, whatever another test's thread made of the call site before (as in the
+        // gateway's test of its log).
+        let second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+        let written = Written::default();
+        let writer = written.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .without_time()
+            .with_env_filter(EnvFilter::try_new(filter).expect("the filter parses"))
+            .finish();
+        let logging = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+        Self {
+            written: written.0,
+            _logging: logging,
+            _second: second,
         }
     }
 
-    // With a second subscriber registered, tracing asks this one too at every call site,
-    // whatever another test's thread made of the call site before (as in the gateway's
-    // test of its log).
-    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
-    let written = Written::default();
-    let writer = written.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(move || writer.clone())
-        .with_ansi(false)
-        .with_env_filter(EnvFilter::try_new(filter).expect("the filter parses"))
-        .finish();
-    tracing::subscriber::with_default(subscriber, || {
-        tracing::callsite::rebuild_interest_cache();
-        run();
-    });
-    let log = written.0.lock().expect("not poisoned").clone();
-    String::from_utf8(log).expect("the log is text")
+    pub(crate) fn text(&self) -> String {
+        let log = self.written.lock().expect("not poisoned").clone();
+        String::from_utf8(log).expect("the log is text")
+    }
+}
+
+/// What `run` logs on this thread (see [`ThreadLog`]).
+#[cfg(test)]
+pub(crate) fn logged(filter: &str, run: impl FnOnce()) -> String {
+    let log = ThreadLog::start(filter);
+    run();
+    log.text()
 }
 
 #[cfg(test)]

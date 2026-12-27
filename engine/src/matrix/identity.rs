@@ -4,7 +4,8 @@
 //! matrix-sdk keeps, for everyone it has met, the identity it saw first or the user accepted
 //! ("pinned"), and whether they were ever verified. When the server hands out another, the
 //! SDK tells each room that watches ([`Room::subscribe_to_identity_status_changes`]). Nothing
-//! is held back meanwhile: matrix-sdk 0.20 shares room keys with all of a person's sessions.
+//! is held back meanwhile: matrix-sdk 0.21.0 shares room keys with all of a person's sessions
+//! (`CollectStrategy::AllDevices`, its default).
 //!
 //! The worker owns every SDK object here. The UI sees plain data: for the room it asks
 //! about, the people with a changed identity (the graver changes first, at most
