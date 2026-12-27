@@ -3847,12 +3847,13 @@ impl RoleRows {
 }
 
 /// Whom the window is about to do something to that nobody simply takes back: they get a role,
-/// are removed, or are to be banned.
+/// are removed, are not let in, or are to be banned.
 pub(super) fn at_stake(app: &App, ban: Option<&BanPrompt>) -> Option<String> {
     match app.question() {
-        Some(About::Raise { user_id, .. } | About::Row(Confirm::Remove(user_id))) => {
-            Some(user_id.clone())
-        }
+        Some(
+            About::Raise { user_id, .. }
+            | About::Row(Confirm::Remove(user_id) | Confirm::DeclineKnock(user_id)),
+        ) => Some(user_id.clone()),
         _ => ban.map(|it| it.user_id.clone()),
     }
 }

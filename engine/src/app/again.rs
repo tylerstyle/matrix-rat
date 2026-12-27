@@ -3062,10 +3062,18 @@ fn a_question_is_open_only_where_it_can_be_read() {
         };
         *yes += 1;
         assert!(words.contains(&question), "{question}: {text}");
-        // Nobody gets a role for good, or is removed, without being named.
-        if let Some(About::Raise { .. } | About::Row(Confirm::Remove(_))) = screen.app.question() {
+        // Nobody gets a role for good, is removed or not let in without being named.
+        if let Some(
+            About::Raise { user_id, .. }
+            | About::Row(Confirm::Remove(user_id) | Confirm::DeclineKnock(user_id)),
+        ) = screen.app.question()
+        {
+            let name = match user_id.starts_with("@dave:") {
+                true => "Dave",
+                false => "Bob",
+            };
             let title = title_of_window(screen);
-            assert!(title.contains("Bob"), "{title}: {text}");
+            assert!(title.contains(name), "{title}: {text}");
             named.insert(what);
         }
         let chooser = match &screen.app.modal {
@@ -3099,6 +3107,7 @@ fn a_question_is_open_only_where_it_can_be_read() {
     assert!(asked.values().all(both), "{asked:?}");
     assert!(named.contains("an admin to be"), "{named:?}");
     assert!(named.contains("an admin to be in user info"), "{named:?}");
+    assert!(named.contains("a request with its reason"), "{named:?}");
 }
 
 /// At the login it is asked by Esc, which leaves the focus where it is, by going on to "Log

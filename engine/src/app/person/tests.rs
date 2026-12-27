@@ -540,8 +540,8 @@ fn it_is_asked_before_somebody_becomes_an_admin_or_as_high_as_we_are() {
     }
 }
 
-/// Whoever is to get a role, to be removed or banned is named in the title while that is asked or
-/// the reason is typed, with the beginning of their ID: also where two go by one name, where a
+/// Whoever is to get a role, to be removed, banned or not let in is named in the title while that
+/// is asked or the reason is typed, with the beginning of their ID: also where two go by one name, where a
 /// name is very long, and where the window has room for little else. Then the title is as it was.
 #[test]
 fn whoever_something_is_about_to_be_done_to_is_named_in_the_title() {
@@ -558,9 +558,11 @@ fn whoever_something_is_about_to_be_done_to_is_named_in_the_title() {
         .flat_map(|place| sizes.clone().map(move |size| (place, size)))
     {
         let steps = [
-            (PersonStep::Role, UserAction::Role),
-            (PersonStep::Remove, UserAction::Kick),
-            (PersonStep::Ban, UserAction::Ban),
+            (PersonStep::Role, Some(UserAction::Role)),
+            (PersonStep::Remove, Some(UserAction::Kick)),
+            (PersonStep::Ban, Some(UserAction::Ban)),
+            (PersonStep::Decline, None),
+            (PersonStep::BanKnock, None),
         ];
         for ((name, start), (step, action)) in names
             .into_iter()
@@ -570,17 +572,23 @@ fn whoever_something_is_about_to_be_done_to_is_named_in_the_title() {
             let mut member = bob(0);
             member.name = name.into();
             let mut seat = Seat::at(place, size, &member);
+            if action.is_none() {
+                if place == Place::UserInfo {
+                    continue;
+                }
+                seat.asks_to_join(&member);
+            }
             let quiet = title(&seat);
             assert!(
                 ["Room info", "User info"].contains(&&*quiet),
                 "{what}: {quiet}"
             );
-            match place {
-                Place::RoomInfo => {
+            match (place, action) {
+                (Place::UserInfo, Some(action)) => seat.choose(action),
+                _ => {
                     seat.app.person_pressed(step);
                     seat.draw();
                 }
-                Place::UserInfo => seat.choose(action),
             }
             if step == PersonStep::Role {
                 assert_eq!(title(&seat), quiet, "{what}");
@@ -590,7 +598,7 @@ fn whoever_something_is_about_to_be_done_to_is_named_in_the_title() {
             }
             let asks = ui::question_words(&seat.app).is_some();
             // (The lowest window has no room for the question about a role.)
-            if step != PersonStep::Ban && !asks {
+            if !matches!(step, PersonStep::Ban | PersonStep::BanKnock) && !asks {
                 assert!(size.0 < 36, "{what}\n{}", seat.text());
                 assert!(seat.sent().is_empty(), "{what}");
                 continue;
@@ -791,24 +799,7 @@ impl Seat {
         }
         let mut seat = Self::at(place, (80, 24), &member);
         if matches!(change, Change::DeclineKnock | Change::BanKnock) {
-            let mut details = details(member);
-            details.members.pop();
-            details.knock_requests = vec![RoomKnockRequest {
-                user_id: BOB.into(),
-                name: "Bob".into(),
-                acceptable: true,
-                declinable: true,
-                bannable: true,
-                ..RoomKnockRequest::default()
-            }];
-            seat.app.on_matrix(MatrixEvent::Manage(ManageEvent::Info {
-                room_id: ROOM.into(),
-                result: Ok(Box::new(details)),
-            }));
-            if let Some(Modal::RoomInfo(info)) = &mut seat.app.modal {
-                info.select(InfoRow::KnockRequest(0));
-            }
-            seat.draw();
+            seat.asks_to_join(&member);
         }
         match (place, change) {
             (_, Change::SetRole) => {
@@ -834,6 +825,28 @@ impl Seat {
         assert!(seat.busy(), "{place:?} {change:?}\n{}", seat.text());
         let request = seat.request();
         (seat, request)
+    }
+
+    /// `member` is not in the room but asks to join, which is highlighted in Room info.
+    fn asks_to_join(&mut self, member: &RoomMember) {
+        let mut details = details(member.clone());
+        details.members.pop();
+        details.knock_requests = vec![RoomKnockRequest {
+            user_id: member.user_id.clone(),
+            name: member.name.clone(),
+            acceptable: true,
+            declinable: true,
+            bannable: true,
+            ..RoomKnockRequest::default()
+        }];
+        self.app.on_matrix(MatrixEvent::Manage(ManageEvent::Info {
+            room_id: ROOM.into(),
+            result: Ok(Box::new(details)),
+        }));
+        if let Some(Modal::RoomInfo(info)) = &mut self.app.modal {
+            info.select(InfoRow::KnockRequest(0));
+        }
+        self.draw();
     }
 
     /// The number of the step on Bob that was just sent.
