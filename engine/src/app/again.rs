@@ -2848,6 +2848,12 @@ fn the_row_that_asks_stays_where_it_is_when_a_line_comes_above_it() {
                 popup.select(at.unwrap(), &ctx);
             }
         });
+        if matches!(screen.app.modal, Some(Modal::RoomInfo(_))) {
+            // (Not on the last row, where the list ends either way.)
+            for code in [KeyCode::Down, KeyCode::Down, KeyCode::Up, KeyCode::Up] {
+                screen.key(code);
+            }
+        }
         screen.key(key);
         assert!(ui::question_words(&screen.app).is_some(), "{window}");
         let at = screen.find(row).unwrap();
