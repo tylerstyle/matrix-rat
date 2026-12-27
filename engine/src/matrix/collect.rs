@@ -2522,6 +2522,7 @@ pub(super) mod tests {
 
         // Over the byte cap: the oldest go, as many of the newest as fit stay, and the
         // archive says why it is not complete.
+        // They are of several days, and the server of one of the newest claims another time.
         let many: Vec<Message> = (0..20)
             .map(|i| said("Ann", &format!("entry-{i:02}: {}", "x".repeat(40))))
             .collect();
@@ -2560,13 +2561,14 @@ pub(super) mod tests {
             (exact.as_slice(), exact_count, exact_cut),
             (full.as_slice(), 20, None)
         );
-        // Any smaller limit that has room for the newest message.
-        for cap in newest(1, &many).len()..full.len() {
+        // Any smaller limit that has room for the newest two. (These alone name the days that
+        // all of them do; with one day less to name, one that would just fit may be left out.)
+        for cap in newest(2, &many).len()..full.len() {
             let (capped, capped_count, capped_cut) = bytes_of(cap, &many).unwrap();
             assert!(capped.len() <= cap, "{} over {cap}", capped.len());
             assert!(capped.capacity() <= cap, "{} over {cap}", capped.capacity());
             assert_eq!(capped_cut, Some(Cut::Size));
-            assert!((1..20).contains(&capped_count), "{capped_count}");
+            assert!((2..20).contains(&capped_count), "{capped_count}");
             // The newest that fit, and no fewer: one more would not.
             assert_eq!(capped, newest(capped_count, &many));
             assert!(newest(capped_count + 1, &many).len() > cap, "{cap}");
@@ -4930,6 +4932,14 @@ five
                 },
                 tokens: SessionTokens {
                     access_token: "tok".to_owned(),
+    /// Natively nobody would come back to a writer that waits: it is given up, not taken for
+    /// one that is through.
+    #[test]
+    fn a_writer_that_would_wait_is_an_error() {
+        assert!(archive::at_once(std::future::pending::<std::io::Result<()>>()).is_err());
+        assert!(archive::at_once(std::future::ready(Ok(()))).is_ok());
+    }
+
                     refresh_token: None,
                 },
             }))
