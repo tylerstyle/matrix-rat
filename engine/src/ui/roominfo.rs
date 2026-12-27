@@ -14,9 +14,9 @@ use crate::action::Action;
 use crate::app::App;
 use crate::app::question::About;
 use crate::manage::{
-    BanPrompt, BrowseTarget, Click, Confirm, InfoPopup, InfoRow, NewPopup, PermAction, RoleChooser,
-    RoomSetting, SettingSubview, SpaceChoice, Stage, UNKNOWN_SPACE, address_entries, confirm_keys,
-    enter_or_tap, notify_label, validate_permissions_draft,
+    BanPrompt, BrowseTarget, Click, Confirm, InfoPopup, InfoRow, NewPopup, OnTop, PermAction,
+    RoleChooser, RoomSetting, SettingSubview, SpaceChoice, Stage, UNKNOWN_SPACE, address_entries,
+    confirm_keys, enter_or_tap, notify_label, validate_permissions_draft,
 };
 use crate::matrix::{
     PreviewMembership, RoomAllow, RoomGuestAccess, RoomHistory, RoomJoinRule, RoomKnockRequest,
@@ -1918,7 +1918,7 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
     };
     let rows = info.rows();
     // Under one of the settings nobody sees the rows.
-    let seen = info.setting_view.is_none();
+    let seen = info.on_top.page().is_none();
     if seen {
         info.guard.drawn();
     } else {
@@ -1928,7 +1928,7 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
     let highlighted = info.guard.highlighted(info.selected);
     let current = highlighted.and_then(|at| rows.get(at)).copied();
     let choose = format!("{CHOOSE_ANOTHER} · Esc close");
-    let footer = if info.editing.is_some() {
+    let footer = if info.on_top.field().is_some() {
         "Enter save · Esc cancel"
     } else if highlighted.is_none() {
         &choose
@@ -1954,7 +1954,11 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
     } else {
         "Room info"
     };
-    let inner = popup(frame, app, area, rect, title, footer);
+    let title = match at_stake(app, info.on_top.reason()) {
+        Some(user_id) => title_naming(title, info.name_of(&user_id), &user_id, title_room(rect)),
+        None => title.to_owned(),
+    };
+    let inner = popup(frame, app, area, rect, &title, footer);
     let theme = app.theme.clone();
     if inner.width < 8 || inner.height == 0 {
         return;
@@ -2170,14 +2174,21 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
     // in a low window the list gives way to them, down to one row.
     let has_status = inner.height >= 4;
     let height = inner.height as usize;
-    let prompt_rows: usize = if let Some(chooser) = &info.role_chooser {
-        role_chooser_rows(chooser, room)
-    } else if info.ban_prompt.is_some() {
-        BAN_PROMPT_ROWS
+    let most = height.saturating_sub(usize::from(has_status) + 1);
+    let prompt_rows: usize = if let Some(chooser) = info.on_top.roles() {
+        RoleRows::new(chooser, room, most, None).all()
+    } else if info.on_top.reason().is_some() {
+        BAN_PROMPT_ROWS.min(most)
     } else {
         0
     };
-    let prompt_rows = prompt_rows.min(height.saturating_sub(usize::from(has_status) + 1));
+    // What the list of roles asks has rows of its own, and the list behind it gives way to them.
+    let role_question = RoleQuestion::open(app, room);
+    let role_rows = |hint_rows: usize| {
+        let most = height.saturating_sub(hint_rows + 1);
+        let rows = |it| RoleRows::new(it, room, most, role_question.as_ref());
+        info.on_top.roles().map(rows)
+    };
     // What has to be in view: the selected row, or, while a filter is typed that
     // nobody matches, the line it is typed on. A row chosen since is shown.
     let typing_blind = info.typing_blind();
@@ -2201,7 +2212,7 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
     // The row that asks stays where it was. A question is only open while it can be read:
     // where it cannot, the second press must not count.
     let prompt = match app.question() {
-        Some(About::Row(question)) => Some(confirm_prompt(info, question, app.key_bar)),
+        Some(About::Row(question)) if seen => Some(confirm_prompt(info, question, app.key_bar)),
         _ => None,
     };
     let asked = prompt.as_ref().and_then(|prompt| {
@@ -2227,24 +2238,37 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
         0
     };
     let more_after = |listed_to: usize| more_after(listed_to, entries.len());
+    let mut hint_rows = 0;
     let words = if let Some((stay, words)) = asked {
         info.scroll = stay.first;
         info.page = height.saturating_sub(words.lines.len()).max(1);
         words
     } else {
+        // An open list of roles stays where it is, wherever the list behind it goes on: its
+        // hint has the rows that it needs with the sign at its end.
+        let sign_after = |listed_to| match info.on_top.roles() {
+            Some(_) => MORE,
+            None => more_after(listed_to),
+        };
+        let prompt_rows = |status_rows| role_rows(status_rows).map_or(prompt_rows, RoleRows::all);
         let mut status_rows = if has_status {
             let guess_page = info
                 .page
                 .max(1)
-                .min(height.saturating_sub(1 + prompt_rows).max(1));
-            let guess_more = more_after(info.scroll + guess_page);
+                .min(height.saturating_sub(1 + prompt_rows(1)).max(1));
+            let guess_more = sign_after(info.scroll + guess_page);
             wrap_hint_with_more(&hint_text, room, guess_more, max_status_rows)
                 .len()
                 .max(1)
         } else {
             0
         };
-        let initial_page = height.saturating_sub(status_rows + prompt_rows).max(1);
+        let page_beside = |status_rows| {
+            height
+                .saturating_sub(status_rows + prompt_rows(status_rows))
+                .max(1)
+        };
+        let initial_page = page_beside(status_rows);
         // Decide once before the hint-height loop whether to scroll the selected row into view,
         // so changing `status_rows` between passes cannot flip reveal on/off or leave `info.scroll`
         // stale when the loop finishes its iterations.
@@ -2262,8 +2286,9 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
                     // The first row: show the description above it as well.
                     scroll = 0;
                 } else if line < scroll + 1 {
-                    // With the line above it, which may be the members' heading.
-                    scroll = line.saturating_sub(1);
+                    // With the line above it, which may be the members' heading, where there
+                    // is a row for it.
+                    scroll = line.saturating_sub(usize::from(cur_page > 1));
                 } else if selected_end >= scroll + cur_page {
                     scroll = (selected_end + 1).saturating_sub(cur_page).min(line);
                 }
@@ -2273,13 +2298,13 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
 
         let mut last_scroll = info.scroll;
         for _ in 0..3 {
-            let cur_page = height.saturating_sub(status_rows + prompt_rows).max(1);
+            let cur_page = page_beside(status_rows);
             let scroll = compute_scroll(info.scroll, cur_page);
             last_scroll = scroll;
             if !has_status {
                 break;
             }
-            let pass_more = more_after(scroll + cur_page);
+            let pass_more = sign_after(scroll + cur_page);
             let next_rows = wrap_hint_with_more(&hint_text, room, pass_more, max_status_rows)
                 .len()
                 .max(1);
@@ -2290,7 +2315,7 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
         }
         // Rebuild `page` from the final `status_rows` and always commit the final scroll so
         // the hint can never overlap the last row even when the loop runs all three passes.
-        let page = height.saturating_sub(status_rows + prompt_rows).max(1);
+        let page = page_beside(status_rows);
         let final_scroll = compute_scroll(last_scroll, page);
         let more = more_after(final_scroll + page);
         let lines = if has_status {
@@ -2300,13 +2325,16 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
         };
         info.scroll = final_scroll;
         info.page = page;
+        hint_rows = status_rows;
+        let beside = status_rows + prompt_rows(status_rows);
         Words {
             top: inner.height.saturating_sub(lines.len() as u16),
             lines,
-            listed: page,
+            listed: page.min(height.saturating_sub(beside)),
             more: if has_status { more } else { "" },
         }
     };
+    let role_rows = role_rows(hint_rows);
     info.reveal = false;
     info.line = selected_line.map(|line| (line, selected_end));
     let mut drawn = Drawn {
@@ -2392,7 +2420,8 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
                 } else {
                     let view = info.filter.view(max_cols, false);
                     let shown_w = width(&view.text);
-                    if info.editing.is_none() {
+                    // (What is open on top has the keys, and the cursor.)
+                    if !info.on_top.is_open() {
                         let x = (rect.x + 11 + view.cursor_col as u16)
                             .min(rect.right().saturating_sub(1));
                         cursor = Some(Position::new(x, rect.y));
@@ -2406,7 +2435,7 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
                 };
                 spans.push(Span::styled(note, theme.style(Role::Muted)));
                 crate::ui::draw_line(frame.buffer_mut(), rect, &Line::from(spans));
-                if !busy && info.editing.is_none() {
+                if !busy && info.on_top.leaves_the_rows() {
                     app.hits.add(
                         Rect::new(rect.x, rect.y, 11.min(rect.width), 1),
                         HitId::InputLabel(InputTarget::InfoFilter),
@@ -2430,7 +2459,7 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
         height: inner.height - words.lines.len() as u16,
         ..inner
     };
-    if let Some(prompt) = &mut info.ban_prompt {
+    if let Some(prompt) = info.on_top.reason_mut() {
         let at = draw_ban_prompt(
             frame,
             app,
@@ -2442,20 +2471,19 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
             hit(Click::Submit),
         );
         cursor = at.or(cursor);
-    } else if let Some(chooser) = &mut info.role_chooser {
-        draw_role_chooser(
-            frame,
-            app,
-            &theme,
-            prompt_area,
-            prompt_rows,
-            chooser,
-            |idx| hit(Click::RoleOption(idx)),
-        );
+    } else if let Some(rows) = role_rows
+        && let Some(chooser) = info.on_top.roles_mut()
+    {
+        let area = Rect {
+            height: inner.height - hint_rows as u16,
+            ..inner
+        };
+        let option = |idx| hit(Click::RoleOption(idx));
+        draw_role_chooser(frame, app, &theme, area, rows, chooser, option);
     }
 
     draw_words(frame, &theme, inner, &words, hint_role);
-    if info.setting_view.is_some() {
+    if info.on_top.page().is_some() {
         draw_setting_subview(frame, app, area, info);
     } else if let Some(cursor) = cursor {
         frame.set_cursor_position(cursor);
@@ -2511,21 +2539,7 @@ fn wrap_hint_with_more(text: &str, room: usize, more: &str, max_rows: usize) -> 
 /// What `question` says. The keys come first, up to the `·`: a narrow window may cut the
 /// explanation, never them (see `confirm_keys`).
 pub(super) fn confirm_prompt(info: &InfoPopup, question: &Confirm, touch: bool) -> String {
-    let name = |user_id: &String| {
-        info.details
-            .iter()
-            .flat_map(|details| &details.members)
-            .find(|member| member.user_id == *user_id)
-            .map(|member| member.name.clone())
-            .or_else(|| {
-                info.details
-                    .iter()
-                    .flat_map(|details| &details.knock_requests)
-                    .find(|req| req.user_id == *user_id)
-                    .map(|req| req.name.clone())
-            })
-            .unwrap_or_else(|| user_id.clone())
-    };
+    let name = |user_id: &String| info.label(user_id);
     let key = if touch { "Tap" } else { "Del" };
     let enter = enter_or_tap(touch);
     let click = if touch { "Tap" } else { "Click" };
@@ -2598,13 +2612,13 @@ fn status_text(
     if let (Some(error), Some(InfoRow::Member(_))) = (members_error, current) {
         return (crate::text::sanitize_line(error), Role::Error);
     }
-    if info.editing.is_some() {
+    if info.on_top.field().is_some() {
         return ("Enter to save, Esc to cancel".to_owned(), Role::Muted);
     }
-    if info.ban_prompt.is_some() {
+    if info.on_top.reason().is_some() {
         return ("Enter to ban, Esc to cancel".to_owned(), Role::Muted);
     }
-    if info.role_chooser.is_some() {
+    if info.on_top.roles().is_some() {
         return (
             "↑↓ choose · Enter apply · Esc cancel".to_owned(),
             Role::Muted,
@@ -2948,8 +2962,8 @@ fn info_row(
     }
 
     // Name or topic while it is typed: the whole row is the input.
-    if let Some((editing, text)) = &mut info.editing
-        && *editing == row
+    if let Some((typed_in, text)) = info.on_top.field_mut()
+        && typed_in == row
     {
         let label = row.edit_label();
         let value_x = rect.x + 2 + ACTION_LABEL as u16;
@@ -3772,10 +3786,166 @@ fn role_lines(chooser: &RoleChooser, room: usize) -> Vec<(usize, String)> {
     lines
 }
 
-/// Total rows needed for [`draw_role_chooser`] at `room` columns: a line, a heading, the
-/// options.
-pub(super) fn role_chooser_rows(chooser: &RoleChooser, room: usize) -> usize {
-    2 + role_lines(chooser, room).len()
+/// The rows of [`draw_role_chooser`], from the last one up.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct RoleRows {
+    /// Lines of the options.
+    options: usize,
+    /// Lines of what is asked.
+    asked: usize,
+    heading: bool,
+    /// The line above them all.
+    rule: bool,
+}
+
+impl RoleRows {
+    /// The rows at `room` columns, `most` at most, which leaves one for the list behind them. In
+    /// a low window the line above them goes first; then the options scroll, and the heading goes
+    /// where the chosen one needs its row. `question` moves no option: whoever presses again finds
+    /// each where it was. Its words stand above them, all of them, if need be in the row of the
+    /// list, too; where there is no room for that, it is not there.
+    pub(super) fn new(
+        chooser: &RoleChooser,
+        room: usize,
+        most: usize,
+        question: Option<&RoleQuestion>,
+    ) -> Self {
+        let lines = role_lines(chooser, room);
+        let chosen = lines.iter().filter(|it| it.0 == chooser.selected).count();
+        let all = 2 + lines.len();
+        let rows = most.min(all);
+        let rule = rows == all;
+        let heading = rule || rows > chosen;
+        let options = rows - usize::from(rule) - usize::from(heading);
+        let quiet = Self {
+            options,
+            asked: 0,
+            heading,
+            rule,
+        };
+        let Some(question) = question else {
+            return quiet;
+        };
+        let asked = question.lines.len();
+        let with_the_list = most + usize::from(!question.is_heading);
+        if options < chosen || options + asked > with_the_list {
+            return quiet;
+        }
+        let left = most.saturating_sub(options + asked);
+        let heading = left > 0 && !question.is_heading;
+        Self {
+            options,
+            asked,
+            heading,
+            rule: left > usize::from(heading),
+        }
+    }
+
+    pub(super) fn all(self) -> usize {
+        self.options + self.asked + usize::from(self.heading) + usize::from(self.rule)
+    }
+}
+
+/// Whom the window is about to do something to that nobody simply takes back: they get a role,
+/// are removed, are not let in, or are to be banned.
+pub(super) fn at_stake(app: &App, ban: Option<&BanPrompt>) -> Option<String> {
+    match app.question() {
+        Some(
+            About::Raise { user_id, .. }
+            | About::Row(Confirm::Remove(user_id) | Confirm::DeclineKnock(user_id)),
+        ) => Some(user_id.clone()),
+        _ => ban.map(|it| it.user_id.clone()),
+    }
+}
+
+/// The columns that the title has in the frame of a window.
+pub(super) fn title_room(rect: Rect) -> usize {
+    // (The corners, and a space on either side.)
+    usize::from(rect.width).saturating_sub(4)
+}
+
+/// The title of the window `what` while something is at stake for somebody: whom it is about
+/// can be read there however few rows the window has. Two people can go by one name, so the
+/// beginning of the ID stands beside it, but in the narrowest windows.
+pub(super) fn title_naming(what: &str, name: &str, user_id: &str, room: usize) -> String {
+    /// So much of a name and of an ID is left at least.
+    const START: usize = 12;
+    let (name, id) = (sanitize_line(name), sanitize_line(user_id));
+    if crate::text::is_blank(&name) || name == id {
+        let whole = format!("{what} · {id}");
+        return if width(&whole) <= room {
+            whole
+        } else {
+            truncate(&id, room)
+        };
+    }
+    let id_start = width(&id).min(START);
+    // (Three for the space and the brackets around the ID.)
+    let name_start = width(&name).min(START);
+    let left = room.checked_sub(id_start + 3);
+    let Some(for_name) = left.filter(|left| *left >= name_start) else {
+        return truncate(&name, room);
+    };
+    let name = truncate(&name, for_name);
+    let whole = format!("{what} · {name}");
+    let front = if width(&whole) <= for_name {
+        whole
+    } else {
+        name
+    };
+    let id = truncate(&id, room - width(&front) - 3);
+    format!("{front} ({id})")
+}
+
+/// What is asked in the list of roles before the chosen one is given.
+pub(super) struct RoleQuestion {
+    lines: Vec<String>,
+    /// It takes the place of the heading.
+    is_heading: bool,
+}
+
+impl RoleQuestion {
+    /// The question that is open, at `room` columns. `None` where its keys have no room.
+    pub(super) fn open(app: &App, room: usize) -> Option<Self> {
+        match app.question() {
+            Some(About::LastAdmin { .. }) => {
+                // (The end of the line may be cut.)
+                let keys = last_admin(app.key_bar);
+                let line = fit(&format!("{keys} to demote yourself."), room);
+                line.starts_with(keys).then(|| Self {
+                    lines: vec![line],
+                    is_heading: true,
+                })
+            }
+            Some(About::Raise {
+                level, for_good, ..
+            }) => {
+                let words = raise_words(*level, *for_good, app.key_bar);
+                Some(Self {
+                    lines: wrap_words(&words, room),
+                    is_heading: false,
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// What is asked before somebody else gets a role that makes them an admin, or that we cannot
+/// take back; it says so only where that is so.
+pub(super) fn raise_words(level: i64, for_good: bool, touch: bool) -> String {
+    let again = if touch { "Tap" } else { "Press Enter" };
+    let what = match level {
+        100.. => "make them an admin",
+        50 => "make them a moderator",
+        _ => "give them this role",
+    };
+    let for_good = if for_good {
+        " You cannot take this back."
+    } else {
+        ""
+    };
+    format!("{again} again to {what}.{for_good}")
 }
 
 /// What is asked before the last admin gives it up; the end of the line may be cut.
@@ -3787,53 +3957,45 @@ pub(super) fn last_admin(touch: bool) -> &'static str {
     }
 }
 
-/// Inline role picker drawn on the last `rows` rows of `area` in Room Info and User Info.
-/// In a low window the line above it goes first; then the options scroll, and the heading
-/// goes where the chosen one needs its row. What is asked about the last admin takes the
-/// heading's row, so that the option to choose again stays where it is. Without that row it is
-/// not asked: whoever answers sees what they choose.
+/// Inline role picker drawn on the last rows of `area` in Room Info and User Info, with what is
+/// asked above the options. Without the rows for it it is not asked: whoever answers has read
+/// it, and sees what they choose.
 pub(super) fn draw_role_chooser(
     frame: &mut Frame,
     app: &mut App,
     theme: &Theme,
     area: Rect,
-    rows: usize,
+    rows: RoleRows,
     chooser: &mut RoleChooser,
     option_hit: impl Fn(usize) -> HitId,
 ) {
     let room = area.width as usize;
     let lines = role_lines(chooser, room);
-    let rows = rows.min(area.height as usize);
-    let whole = rows >= 2 + lines.len();
+    let shown = rows.options;
     let chosen = lines
         .iter()
         .filter(|(index, _)| *index == chooser.selected)
         .count();
-    let heading = whole || rows > chosen;
-    // Asked only where the words have room, but for the end of the line.
-    let question = format!("{} to demote yourself.", last_admin(app.key_bar));
-    let question = fit(&question, room);
-    let asks = matches!(app.question(), Some(About::LastAdmin { .. }))
-        && question.starts_with(last_admin(app.key_bar));
-    let shown = rows.saturating_sub(usize::from(whole) + usize::from(heading));
-    if whole {
-        prompt_rule(frame, theme, area, rows as u16);
+    if rows.rule {
+        prompt_rule(frame, theme, area, rows.all() as u16);
+    }
+    let mut above = Vec::new();
+    if rows.heading {
+        let head = format!("Change role for {}", sanitize_line(&chooser.name));
+        above.push((fit(&head, room), Role::TitleFocused));
+    }
+    if rows.asked > 0
+        && let Some(question) = RoleQuestion::open(app, room)
+    {
+        app.question_is_shown();
+        above.extend(question.lines.into_iter().map(|line| (line, Role::Error)));
     }
     let top = area.bottom() - shown as u16;
-    if heading && top > area.y {
-        let (head, role) = if asks {
-            app.question_is_shown();
-            (question, Role::Error)
-        } else {
-            let head = format!("Change role for {}", sanitize_line(&chooser.name));
-            (fit(&head, room), Role::TitleFocused)
-        };
+    for ((words, role), y) in above.iter().rev().zip((area.y..top).rev()) {
+        let style = theme.style(*role).add_modifier(Modifier::BOLD);
         frame.render_widget(
-            Line::from(Span::styled(
-                head,
-                theme.style(role).add_modifier(Modifier::BOLD),
-            )),
-            Rect::new(area.x, top - 1, area.width, 1),
+            Line::from(Span::styled(words.as_str(), style)),
+            Rect::new(area.x, y, area.width, 1),
         );
     }
     let first = lines
@@ -3891,7 +4053,11 @@ fn other_conditions(others: usize) -> String {
 }
 
 fn draw_setting_subview(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPopup) {
-    let Some(mut subview) = info.setting_view.take() else {
+    if info.on_top.page().is_none() {
+        return;
+    }
+    // (Out of the window while it is drawn, and back at the end.)
+    let OnTop::Page(mut subview) = std::mem::take(&mut info.on_top) else {
         return;
     };
     let theme = app.theme.clone();
@@ -4067,7 +4233,7 @@ fn draw_setting_subview(frame: &mut Frame, app: &mut App, area: Rect, info: &mut
             );
         }
     }
-    info.setting_view = Some(subview);
+    info.on_top = OnTop::Page(subview);
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -5689,6 +5855,7 @@ mod tests {
     use crate::app::question::About;
     use crate::matrix::{RoomDetails, RoomMember};
     use crate::modal::Modal;
+    use crate::person::{Own, Person};
 
     /// However few rows the list of roles has: whoever is asked whether to give up the last
     /// admin reads the whole of the role they choose.
@@ -5702,7 +5869,12 @@ mod tests {
             own: true,
             ..RoomMember::default()
         };
-        let mut chooser = RoleChooser::new(&me, true, 100, 1);
+        let own = Own {
+            creator: true,
+            level: 100,
+            admins: 1,
+        };
+        let mut chooser = RoleChooser::new(&Person::from_member(&me, true), own);
         for (label, chosen) in [("Guard", 1), ("Guard of the house and all its rooms", 2)] {
             chooser.options = vec![(100, "Admin"), (50, label), (0, "Member")];
             chooser.selected = 1;
@@ -5718,7 +5890,7 @@ mod tests {
                 let mut app = App::demo();
                 let mut info =
                     InfoPopup::new("!room:example.org", "Room", crate::model::RoomKind::Room);
-                info.role_chooser = Some(chooser.clone());
+                info.on_top = OnTop::Roles(chooser.clone());
                 app.modal = Some(Modal::RoomInfo(Box::new(info)));
                 app.set_window_asks(Some(About::LastAdmin {
                     user_id: me.user_id.clone(),
@@ -5731,6 +5903,8 @@ mod tests {
                 terminal
                     .draw(|frame| {
                         let area = frame.area();
+                        let question = RoleQuestion::open(&app, WIDTH.into());
+                        let rows = RoleRows::new(&list, WIDTH.into(), rows, question.as_ref());
                         draw_role_chooser(frame, &mut app, &theme, area, rows, &mut list, hit);
                     })
                     .unwrap();
@@ -5747,6 +5921,99 @@ mod tests {
             }
             assert_eq!(asked, (chosen + 1..=8).collect::<Vec<_>>(), "{label}");
         }
+    }
+
+    /// The name comes first, then the beginning of the ID, then which window it is: each as far as
+    /// the columns go, and never more of them than there are.
+    #[test]
+    fn a_title_names_somebody_in_any_number_of_columns() {
+        let title =
+            |name: &str, room: usize| title_naming("Room info", name, "@bob:example.org", room);
+        for (name, room, expected) in [
+            ("Bob", 80, "Room info · Bob (@bob:example.org)"),
+            ("Bob", 34, "Room info · Bob (@bob:example.org)"),
+            ("Bob", 33, "Room info · Bob (@bob:example.o…)"),
+            ("Bob", 30, "Room info · Bob (@bob:exampl…)"),
+            ("Bob", 29, "Bob (@bob:example.org)"),
+            ("Bob", 18, "Bob (@bob:exampl…)"),
+            ("Bob", 17, "Bob"),
+            ("Bob", 2, "B…"),
+            (
+                "Bob of the seven rivers",
+                30,
+                "Bob of the sev… (@bob:exampl…)",
+            ),
+            ("Bob of the seven rivers", 20, "Bob of the seven ri…"),
+            ("", 30, "Room info · @bob:example.org"),
+            ("", 20, "@bob:example.org"),
+            ("@bob:example.org", 80, "Room info · @bob:example.org"),
+        ] {
+            assert_eq!(title(name, room), expected, "{name:?} {room}");
+        }
+        for name in [
+            "Bob",
+            "",
+            "日本語のとても長い名前です",
+            "B\u{202e}ob\tof\nthe rats",
+        ] {
+            for room in 0..90 {
+                let title = title(name, room);
+                assert!(width(&title) <= room, "{name:?} {room}: {title}");
+                assert!(!title.contains(['\u{202e}', '\n', '\t']), "{room}");
+            }
+        }
+    }
+
+    /// However many rows there are, and however long a role is: the question moves no role, and
+    /// it is there with all of its words beside the whole of the chosen one, or not at all.
+    #[test]
+    fn what_a_role_asks_moves_none_and_is_whole_or_not_there() {
+        let who = RoomMember {
+            user_id: "@bob:example.org".into(),
+            name: "Bob".into(),
+            ..RoomMember::default()
+        };
+        let own = Own {
+            creator: false,
+            level: 100,
+            admins: 1,
+        };
+        let mut chooser = RoleChooser::new(&Person::from_member(&who, false), own);
+        let mut seen = [0; 2];
+        for label in [
+            "Moderator",
+            "Moderator of the house and all of its many rooms",
+        ] {
+            chooser.options = vec![(100, "Admin"), (50, label), (0, "Default")];
+            for (selected, room, for_good) in (0..3)
+                .flat_map(|it| (12..=80).map(move |room| (it, room)))
+                .flat_map(|(it, room)| [false, true].map(|for_good| (it, room, for_good)))
+            {
+                chooser.selected = selected;
+                let lines = role_lines(&chooser, room);
+                let chosen = lines.iter().filter(|it| it.0 == selected).count();
+                let question = RoleQuestion {
+                    lines: wrap_words(&raise_words(100, for_good, false), room),
+                    is_heading: false,
+                };
+                let words = question.lines.len();
+                for most in 0..=12 {
+                    let at = format!("{label} {selected}, {room} columns, {most} rows, {words}");
+                    let quiet = RoleRows::new(&chooser, room, most, None);
+                    let asks = RoleRows::new(&chooser, room, most, Some(&question));
+                    assert!(quiet.all() <= most, "{at}: {quiet:?}");
+                    assert!(asks.all() <= most + 1, "{at}: {asks:?}");
+                    assert_eq!(asks.options, quiet.options, "{at}");
+                    let has_room = quiet.options >= chosen && quiet.options + words <= most + 1;
+                    assert_eq!(asks.asked, if has_room { words } else { 0 }, "{at}");
+                    if !has_room {
+                        assert_eq!(asks, quiet, "{at}");
+                    }
+                    seen[usize::from(has_room)] += 1;
+                }
+            }
+        }
+        assert!(seen.iter().all(|it| *it > 100), "{seen:?}");
     }
 
     /// A newline or a tab in a hint ends a word as a space does, and no blank line and no
@@ -6349,7 +6616,7 @@ mod tests {
         let room = app.rooms[app.active].clone();
         let mut info = InfoPopup::new(&room.id, &room.name, room.kind);
         info.details = Some(details);
-        info.setting_view = Some(subview);
+        info.on_top = OnTop::Page(subview);
         info.error = info_error.map(str::to_owned);
         app.modal = Some(Modal::RoomInfo(Box::new(info)));
         if let Some(address) = asks_to_delete {
@@ -6474,7 +6741,7 @@ mod tests {
             let Some(Modal::RoomInfo(info)) = &app.modal else {
                 panic!("room info is not open");
             };
-            match info.setting_view.as_ref().expect("a setting is open") {
+            match info.on_top.page().expect("a setting is open") {
                 SettingSubview::EncryptConfirm { focus, .. }
                 | SettingSubview::JoinSpaces { focus, .. }
                 | SettingSubview::ListConfirm { focus, .. }
@@ -7421,7 +7688,7 @@ mod tests {
             let mut info =
                 InfoPopup::new("!room:example.org", "rust", crate::model::RoomKind::Room);
             info.details = Some(details);
-            info.setting_view = Some(SettingSubview::Addresses {
+            info.on_top = OnTop::Page(SettingSubview::Addresses {
                 input: LineEdit::default(),
                 focus: 0,
                 selected: target_idx,
@@ -7591,7 +7858,7 @@ mod tests {
             let room = app.rooms[app.active].clone();
             let mut info = InfoPopup::new(&room.id, &room.name, room.kind);
             info.details = Some(with_long_alias());
-            info.setting_view = Some(SettingSubview::Addresses {
+            info.on_top = OnTop::Page(SettingSubview::Addresses {
                 input: LineEdit::default(),
                 focus: 0,
                 selected: 3,
@@ -7631,7 +7898,7 @@ mod tests {
             let room = app.rooms[app.active].clone();
             let mut info = InfoPopup::new(&room.id, &room.name, room.kind);
             info.details = Some(with_long_alias());
-            info.setting_view = Some(SettingSubview::Addresses {
+            info.on_top = OnTop::Page(SettingSubview::Addresses {
                 input: LineEdit::default(),
                 focus: 0,
                 selected: 3,
@@ -7685,7 +7952,7 @@ mod tests {
             let room = app.rooms[app.active].clone();
             let mut info = InfoPopup::new(&room.id, &room.name, room.kind);
             info.details = Some(with_long_alias());
-            info.setting_view = Some(SettingSubview::Addresses {
+            info.on_top = OnTop::Page(SettingSubview::Addresses {
                 input: LineEdit::default(),
                 focus: 0,
                 selected: 3,
@@ -7721,7 +7988,7 @@ mod tests {
             let room = app.rooms[app.active].clone();
             let mut info = InfoPopup::new(&room.id, &room.name, room.kind);
             info.details = Some(full_settings_details());
-            info.setting_view = Some(SettingSubview::EncryptConfirm {
+            info.on_top = OnTop::Page(SettingSubview::EncryptConfirm {
                 confirm: LineEdit::default(),
                 focus: 0,
                 error: None,
@@ -7848,7 +8115,7 @@ mod tests {
             let mut app = App::demo();
             let mut info =
                 InfoPopup::new("!room:example.org", "Room", crate::model::RoomKind::Room);
-            info.setting_view = Some(subview);
+            info.on_top = OnTop::Page(subview);
             app.modal = Some(Modal::RoomInfo(Box::new(info)));
             let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
             terminal
@@ -8468,7 +8735,7 @@ mod tests {
             let mut info =
                 InfoPopup::new("!room:example.org", "Room", crate::model::RoomKind::Room);
             info.details = Some(full_settings_details());
-            info.setting_view = Some(SettingSubview::Addresses {
+            info.on_top = OnTop::Page(SettingSubview::Addresses {
                 input: LineEdit::default(),
                 focus: 0,
                 selected: 3,

@@ -1306,7 +1306,7 @@ impl App {
             PathFieldTarget::RoomPicture => {
                 if let Some(Modal::RoomInfo(info)) = &mut self.modal
                     && let Some(SettingSubview::Picture { error, notice, .. }) =
-                        &mut info.setting_view
+                        info.on_top.page_mut()
                 {
                     *notice = None;
                     *error = Some(message.to_owned());
@@ -1339,7 +1339,7 @@ impl App {
                 {
                     info.busy = None;
                     if let Some(SettingSubview::Picture { error, notice, .. }) =
-                        &mut info.setting_view
+                        info.on_top.page_mut()
                     {
                         *notice = None;
                         *error = Some(message.to_owned());
@@ -1363,7 +1363,7 @@ impl App {
             DropFileTarget::RoomPicture => {
                 if let Some(Modal::RoomInfo(info)) = &mut self.modal
                     && let Some(SettingSubview::Picture { error, notice, .. }) =
-                        &mut info.setting_view
+                        info.on_top.page_mut()
                 {
                     *notice = None;
                     *error = Some(message.to_owned());
@@ -1578,7 +1578,7 @@ mod tests {
     use crate::config::Config;
     use crate::devices::KeysStage;
     use crate::input::{KeyCode, KeyModifiers};
-    use crate::manage::SettingSubview;
+    use crate::manage::{OnTop, SettingSubview};
     use crate::matrix::{
         DevicesCmd, ManageCmd, MatrixCmd, MatrixEvent, MatrixHandle, RoomCategory, RoomSummary,
     };
@@ -2026,7 +2026,7 @@ mod tests {
             },
             ..crate::matrix::RoomDetails::default()
         });
-        info.setting_view = Some(SettingSubview::Picture {
+        info.on_top = OnTop::Page(SettingSubview::Picture {
             path: crate::lineedit::LineEdit::from(prefix.clone()),
             focus: 0,
             error: None,
@@ -2039,7 +2039,7 @@ mod tests {
         let r = tokio::task::spawn_blocking(move || q.run()).await.unwrap();
         app.on_fs_reply(r);
         if let Some(Modal::RoomInfo(info)) = &app.modal
-            && let Some(SettingSubview::Picture { path, .. }) = &info.setting_view
+            && let Some(SettingSubview::Picture { path, .. }) = info.on_top.page()
         {
             assert!(path.as_str().ends_with("face.png"));
         } else {

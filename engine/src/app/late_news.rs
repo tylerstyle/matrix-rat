@@ -360,6 +360,7 @@ fn late(generation: u64) -> Vec<MatrixEvent> {
         },
         MatrixEvent::IgnoredUsers(vec!["@spam:example.org".into()]),
         MatrixEvent::IgnoreResult {
+            request: 1,
             user_id: "@spam:example.org".into(),
             ignored: true,
             result: Ok(()),

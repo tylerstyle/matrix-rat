@@ -51,6 +51,12 @@ pub(crate) fn question_words(app: &App) -> Option<String> {
             }
             (About::Address(_), _) => Some(roominfo::short_confirm(touch).to_owned()),
             (About::LastAdmin { .. }, _) => Some(roominfo::last_admin(touch).to_owned()),
+            (
+                About::Raise {
+                    level, for_good, ..
+                },
+                _,
+            ) => Some(roominfo::raise_words(*level, *for_good, touch)),
             _ => None,
         },
         Modal::New(_) => {

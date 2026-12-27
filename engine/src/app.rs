@@ -45,7 +45,6 @@ mod once;
 mod palette;
 mod paste_picture;
 mod people;
-#[cfg(test)]
 mod person;
 mod picked;
 #[cfg(test)]
@@ -8316,10 +8315,11 @@ impl App {
                 generation,
             } => self.on_threads_failed(&room_id, generation),
             MatrixEvent::IgnoreResult {
+                request,
                 user_id,
                 ignored,
                 result,
-            } => self.on_ignore_result(user_id, ignored, result),
+            } => self.on_ignore_result(request, user_id, ignored, result),
             MatrixEvent::ReportResult(result) => self.on_report_result(result),
             MatrixEvent::UserSearchResults {
                 generation,
@@ -9776,10 +9776,8 @@ impl App {
                     Some(HitId::Sender(index)) => self.open_user_info_from_sender(index),
                     Some(HitId::UserInfoRow(index)) => self.click_user_info_row(index),
                     Some(HitId::UserInfoCopy) => self.copy_user_info_id(),
-                    Some(HitId::UserInfoBanSubmit) => self.submit_user_info_ban(),
-                    Some(HitId::UserInfoRoleOption(index)) => {
-                        self.pick_user_info_role_option(index)
-                    }
+                    Some(HitId::UserInfoBanSubmit) => self.person_reason_given(),
+                    Some(HitId::UserInfoRoleOption(index)) => self.person_role_picked(index),
                     Some(HitId::OwnProfileSlot(slot)) => self.click_own_profile_slot(slot),
                     Some(HitId::PinnedRow(index)) => self.activate_pinned_at(index),
                     Some(HitId::PinnedUnpin(index)) => self.unpin_pinned_at(index),
@@ -10029,8 +10027,8 @@ impl App {
             InputTarget::InfoEdit(row) => {
                 if let Some(Modal::RoomInfo(popup)) = &mut self.modal
                     && popup.busy.is_none()
-                    && let Some((editing_row, text)) = &mut popup.editing
-                    && *editing_row == row
+                    && let Some((typed_in, text)) = popup.on_top.field_mut()
+                    && typed_in == row
                 {
                     text.place_at(rel_col, false);
                 }
@@ -10038,13 +10036,13 @@ impl App {
             InputTarget::InfoFilter => {
                 if let Some(Modal::RoomInfo(popup)) = &mut self.modal
                     && popup.busy.is_none()
-                    && popup.editing.is_none()
+                    && popup.on_top.leaves_the_rows()
                 {
                     popup.filter.place_at(rel_col, false);
+                    popup.clear_subprompts();
                     self.asking.withdraw();
                     // Keep the Members filter header in view if the viewport shrinks
                     // (e.g. a phone soft keyboard opening after tapping the filter).
-                    // Use `select` so any open confirmation/chooser on another row is cleared.
                     if !matches!(popup.current(), Some(crate::manage::InfoRow::Member(_)))
                         && let Some(first) = popup
                             .rows()
@@ -10057,12 +10055,12 @@ impl App {
             }
             InputTarget::BanReason => match &mut self.modal {
                 Some(Modal::RoomInfo(popup)) => {
-                    if let Some(prompt) = &mut popup.ban_prompt {
+                    if let Some(prompt) = popup.on_top.reason_mut() {
                         prompt.reason.place_at(rel_col, false);
                     }
                 }
                 Some(Modal::UserInfo(popup)) => {
-                    if let Some(prompt) = &mut popup.ban_prompt {
+                    if let Some(prompt) = popup.on_top.reason_mut() {
                         prompt.reason.place_at(rel_col, false);
                     }
                 }
@@ -10142,7 +10140,7 @@ impl App {
                         confirm,
                         focus,
                         ..
-                    }) = &mut info.setting_view
+                    }) = info.on_top.page_mut()
                 {
                     *focus = 0;
                     confirm.place_at(rel_col, false);
@@ -10152,7 +10150,7 @@ impl App {
                 if let Some(Modal::RoomInfo(info)) = &mut self.modal
                     && info.busy.is_none()
                     && let Some(crate::manage::SettingSubview::Picture { path, focus, .. }) =
-                        &mut info.setting_view
+                        info.on_top.page_mut()
                 {
                     *focus = 0;
                     path.place_at(rel_col, false);
@@ -10166,7 +10164,7 @@ impl App {
                 if let Some(Modal::RoomInfo(info)) = &mut self.modal
                     && info.busy.is_none()
                     && let Some(crate::manage::SettingSubview::Addresses { input, focus, .. }) =
-                        &mut info.setting_view
+                        info.on_top.page_mut()
                 {
                     *focus = 0;
                     input.place_at(rel_col, false);
@@ -18389,7 +18387,7 @@ mod tests {
         info.listed.set(Err("refused by private.example".into()));
         info.guests
             .set(Err("refused by private.example, too".into()));
-        info.setting_view = Some(crate::manage::SettingSubview::JoinSpaces {
+        info.on_top = crate::manage::OnTop::Page(crate::manage::SettingSubview::JoinSpaces {
             rule: crate::matrix::RoomJoinRule::Restricted,
             rows: crate::manage::space_choices(&allow, []),
             selected: 0,
@@ -18401,7 +18399,7 @@ mod tests {
         let Some(Modal::RoomInfo(info)) = &app.modal else {
             panic!("the info is gone")
         };
-        let view = format!("{:?} {:?}", info.setting_view, info.details);
+        let view = format!("{:?} {:?}", info.on_top.page(), info.details);
         assert!(view.contains("JoinSpaces"), "{view}");
         assert!(view.contains("2 spaces, 1 others"), "{view}");
         shown.push(view);
@@ -18428,6 +18426,15 @@ mod tests {
         app.asking.ask(about, here, question::By::Press);
         let asks = format!("{app:?} {:?}", app.text_focus());
         assert!(asks.contains("About::Row"), "{asks}");
+        shown.push(asks);
+        let about = About::Raise {
+            user_id: "@bob:private.example".into(),
+            level: 100,
+            for_good: true,
+        };
+        app.asking.ask(about, here, question::By::Press);
+        let asks = format!("{app:?}");
+        assert!(asks.contains("About::Raise"), "{asks}");
         shown.push(asks);
         // The first message to somebody, while the chat is made and after that failed.
         let mut chat = crate::manage::NewPopup::new(crate::manage::Stage::Direct);
