@@ -1,78 +1,72 @@
-# Notifications in matrix-rat
+# Notifications
 
-How notifications work across the terminal app, an open browser tab, and a closed browser tab (Web Push), plus keywords and Do not disturb.
+How matrix-rat tells you about new messages: in the terminal, in the browser, and while the browser app is closed.
 
-| Where you run matrix-rat | How to enable | What it shows | When you click or tap it |
-|---|---|---|---|
-| **Terminal (Linux desktop)** | On by default (`notifications = "auto"`) | Sender, room picture, and message preview (unless `notification_preview = false`) | Opens that room; focuses the terminal on niri or via `notification_click_command` |
-| **Terminal (over SSH / no D-Bus)** | Automatic fallback (`"auto"` or `"terminal"`) | Plain notification through the terminal | — |
-| **Browser (tab open)** | **Settings → Notifications → Allow** | Sender, room, and message preview (unless hidden); app badge syncs unread count | Brings the tab running your session to the front in that room |
-| **Browser (tab closed, Web Push)** | **Settings → Notifications when closed** (per device; requires your server's push gateway) | Room name (or sender) and `"New message from <sender>"` — **never the message text**; updates app badge | Opens the app in that room (the URL carries only a keyed opaque tag, stripped on load) |
+**Which messages notify you** is decided by the notification settings of your account, which all your Matrix apps share: mentions, direct
+chats, keywords, and what you chose for a room. There is never a notification for the room you are reading.
 
----
+| Where | How to switch it on | What it shows |
+|---|---|---|
+| Terminal on a Linux desktop | on from the start | sender, room picture and the text |
+| Terminal over SSH | on from the start | a plain notification through your terminal |
+| Browser, page open | **Settings → Notifications**, then **Allow** | sender, room and the text |
+| Browser, page closed | **Settings → Notifications when closed** | who wrote in which room, **never the text** |
+
+## Keywords, and some quiet
+
+- **Keywords** notify you like a mention, for example your nickname or a project. Open **Settings → Notification keywords**. `Enter` adds
+  one, `Del` twice removes it. They are kept on your homeserver, which can read them, and Element and other apps use the same list.
+- **Do not disturb** silences matrix-rat on this device until you switch it off. It is in the settings and the command palette (`Ctrl-P`,
+  type `dnd`), and the status line shows it. It does not stop the notifications for the closed browser app.
 
 ## In the terminal
 
-On a Linux desktop, matrix-rat sends desktop notifications over D-Bus with the chat's picture. Notifications are never shown for the room you are currently reading. Over SSH (or where D-Bus notifications are unavailable), matrix-rat falls back to terminal notifications.
+**Clicking a notification** opens its room, if your desktop supports that. On [niri](https://github.com/YaLTeR/niri) the terminal window
+comes to the front, too. On other desktops you name a command for that in `~/.config/matrix-rat/config.toml`:
 
-- **Clicking a desktop notification** opens its room in the matrix-rat window that showed it (where your desktop's notification daemon supports actions). On [niri](https://github.com/YaLTeR/niri) the terminal window is raised automatically; on other compositors or window managers, set `notification_click_command` in `~/.config/matrix-rat/config.toml`, for example:
-  - Hyprland: `notification_click_command = "hyprctl dispatch focuswindow class:kitty"`
-  - sway: `notification_click_command = "swaymsg '[app_id=\"kitty\"] focus'"`
-- **A notification service that hangs** costs a notification, not matrix-rat: each one (and connecting to the bus) is given 5 seconds; one that does not answer in time, or a desktop that has none, is left alone for a minute (no picture is made for a notification not sent), and in a burst it cannot keep up with, only the newest 32 notifications wait.
-- **Icons (`notification_icon`, config file only):** `"color"` (default), `"outline"` (single-colour line drawing), or `"generic"` (the desktop's own new-message icon). matrix-rat's icons are used when installed (the Nix package installs them; see [`assets/`](../assets/README.md)), otherwise the desktop's own icon is used.
-- **Hide message content (`notification_preview = false`, config file only):** Hides message text, names, and pictures in notifications.
-- **Mode (`notifications`):** `"auto"` (default), `"desktop"`, `"terminal"`, or `"off"`.
-- **Unread count in the window title (`window_title`, on by default):** Sets the terminal title to `matrix-rat (3)` while unread notifications wait (excluding muted rooms, invitations, and rooms only marked unread) and restores the previous title on exit.
+```toml
+# Hyprland:
+notification_click_command = "hyprctl dispatch focuswindow class:kitty"
+# sway:
+notification_click_command = "swaymsg '[app_id=\"kitty\"] focus'"
+```
 
----
+**To hide what is written,** set `notification_preview = false` in the same file. Notifications then show no text, no names and no
+pictures.
 
-## In the browser (while the page is open)
+**The unread count** is in the window's title, as `matrix-rat (3)`. Muted rooms and invitations do not count.
 
-1. Open **Settings → Notifications** (`F2`) and choose **Allow**.
-2. Clicking or tapping a notification brings the tab owning your session to the front and opens that room.
-3. Installed browser apps also sync their unread count to the app icon via the Badging API (and clear it when you log out).
-4. Logging out closes the notifications that are still showing, reminders too.
+How notifications are sent, which icon they have, and how to switch the title off is in [Settings](SETTINGS.md#notifications).
 
-Without Web Push enabled, a closed tab receives no notifications, and Android may pause a background tab for a while before delivering them.
+## In the browser, while the page is open
 
----
+Open **Settings → Notifications** (`F2`) and choose **Allow**, here and when the browser asks. A click on a notification opens its room. If
+you installed it as an app, its icon shows the unread count.
+
+A phone may put the page to sleep in the background. Notifications then come late, or not at all. For that there is the next setting.
 
 ## In the browser when closed (Web Push)
 
-**Settings → Notifications when closed** (also in the command palette `Ctrl-P`: type `push`) lets your browser wake up and show a notification even when matrix-rat is closed. It is **off by default** and stored per device.
+**Settings → Notifications when closed** wakes your browser for a notification although matrix-rat is closed. It is off by default, and
+holds for this device only.
 
-### Requirements
+**What it needs:**
 
-- **Your account's homeserver must offer a push gateway for this app.** At each browser login, matrix-rat checks your account's own server at `https://<your-server>/.well-known/matrix/client` for a `de.tergelius.matrix_rat.push` entry.
-  - If your server does not announce one, the setting is greyed out (`"Your server offers no push for this app."`), and nothing leaves your browser for push — people on other servers get no push, and any gateway never sees anything of them.
-  - If you run your own homeserver, see [A push gateway for your server](PUSH-GATEWAY.md) to set up `matrix-rat push-gateway`.
-- **iPhone and iPad:** Requires **iOS / iPadOS 16.4 or later** and the app added to your Home Screen (**Safari → Share → Add to Home Screen**). Regular Safari tabs cannot receive Web Push; the setting explains this when opened in a Safari tab.
-- **Android and desktop:** Works in browsers with the Push API (Chrome, Edge, Firefox, Safari).
+- **Your homeserver has to offer it.** If it does not, the setting is grey and says "Your server offers no push for this app.", and nothing
+  is sent anywhere. If the server is yours, you can [set it up](PUSH-GATEWAY.md).
+- **iPhone and iPad:** iOS 16.4 or later, and matrix-rat [on your Home Screen](BROWSER.md#install-it-as-an-app). It does not work in a
+  Safari tab.
+- **Android and computers:** Chrome, Edge, Firefox or Safari.
 
-### Turning it on and off
+**Who learns what:**
 
-- **Switching on:** One tap asks the browser for notification permission (if not already granted), subscribes with your browser's push service (Apple, Google, Mozilla, or Microsoft) using your server's VAPID public key, and sends that subscription's endpoint URL and encryption keys to your homeserver, which stores them as this device's pusher.
-- **Switching off:** Turning off **Settings → Notifications when closed**, logging out, or revoking the site's notification permission in your browser removes the push subscription, clears the service worker's tag key, and tells your homeserver to delete this device's pusher.
+- **On your screen:** the name of the room or the sender, and "New message from …". There is one notification for each room; a new one
+  takes the place of the old one.
+- **Your browser's maker** (Apple, Google, Mozilla or Microsoft) passes the notification on. It sees when one comes and how big it is, not
+  what is in it.
+- **Your homeserver** stores the address at which your browser can be reached, as long as this is on.
+- **Your server's push gateway** sees who wrote in which room. The homeserver hands it the message as well, which stays encrypted if the
+  room is. The gateway drops it unread and passes no text on.
 
-### Privacy
-
-- **Never the message text:** The push gateway never receives or decrypts your message body. A push notification shows only **the room's name (or the sender's) and `"New message from <sender>"`**.
-- **Encrypted to your browser:** The gateway encrypts that small payload for your browser alone (RFC 8291), so the browser's push service sees only timing and size.
-- **One notification per room:** Each new push replaces the earlier one for the same room, and opening the room closes it.
-- **No room ID in the URL:** Tapping a push notification when the app is closed opens the app with only a per-session keyed opaque tag in the fragment (`#notice=<tag>`), which the page reads and removes from the address bar immediately.
-- **App badge:** Where supported, incoming pushes update the app icon's unread badge; an open tab puts its own live count back.
-
-### What gets pushed
-
-Your **homeserver's push rules** decide which messages trigger a push (mentions, direct chats, notification keywords, room mute settings). matrix-rat's own **Notifications** and **Do not disturb** switches apply to the open page only.
-
----
-
-## Notification keywords and Do not disturb
-
-- **Notification keywords** (**Settings → Notification keywords**, or `Ctrl-P` → `keywords`): Words that notify you like a mention and highlight the room badge. They are stored as push rules on your homeserver, so Element and your other Matrix clients share the same list automatically. Press `Enter` to add a keyword, `Del` twice to remove the selected one.
-- **Do not disturb** (**Settings → Do not disturb**, `do_not_disturb = true`, or `Ctrl-P` → `dnd`): Silences matrix-rat's own notifications (desktop, terminal, and the open browser tab) until turned off (the status line shows when it is active). Does not suppress server-side Web Push notifications while the browser tab is closed.
-
----
-
-See also: [A push gateway for your server](PUSH-GATEWAY.md) · [Browser and phone guide](BROWSER.md) · [README](../README.md)
+**To end it,** switch the setting off, log out, or take back the permission in your browser. Your homeserver is then told to forget this
+device.
