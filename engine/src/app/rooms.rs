@@ -77,6 +77,22 @@ impl std::fmt::Debug for ManageState {
 }
 
 impl ManageState {
+    /// A session ended, and what was waited for in it with it.
+    pub(super) fn reset_session(&mut self) {
+        let Self {
+            pending_open,
+            // Counts on: a late answer is not the next session's.
+            requests: _,
+            pending_space,
+            demo_suggested,
+            leaving,
+        } = self;
+        *pending_open = None;
+        *pending_space = None;
+        demo_suggested.clear();
+        *leaving = Default::default();
+    }
+
     pub(super) fn record_pending_open(&mut self, room_id: String) {
         self.pending_open = Some((room_id, Instant::now()));
     }

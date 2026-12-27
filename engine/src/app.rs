@@ -4726,7 +4726,7 @@ impl App {
         offline_drafts.clear_owner_if_empty();
         *unread = Default::default();
         *complete = Default::default();
-        *manage = Default::default();
+        manage.reset_session();
         *own_profile = None;
         pending_pastes.clear();
         *pending_jump = None;

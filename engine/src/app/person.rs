@@ -785,6 +785,20 @@ fn user_info_looks_again_if_the_permissions_overtook_its_answer() {
     assert!(sent.is_empty(), "{sent:?}");
 }
 
+/// The answer to a step of the last session is not taken for the answer to the next one's.
+#[test]
+fn a_step_of_the_last_session_answers_none_of_the_next() {
+    let mut seat = Seat::at(Place::RoomInfo, (80, 24), &bob(0));
+    seat.remove(Place::RoomInfo);
+    let first = seat.request();
+    seat.app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+    sign_in(&mut seat.app);
+    seat.open(Place::RoomInfo, &bob(0));
+    seat.remove(Place::RoomInfo);
+    assert!(seat.busy(), "{}", seat.text());
+    assert_ne!(seat.request(), first);
+}
+
 /// User info says why nothing is offered, and looks again when the permissions are here.
 #[test]
 fn user_info_waits_for_the_permissions_and_looks_again() {
