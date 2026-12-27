@@ -1,5 +1,5 @@
 //! Pure rules for the native HTML text field and Send button (docs/developers/WEB-PHASE-2.md §3,
-//! "The Send button and the native text field").
+//! "The Send button and the native text field" and "The composer as a native text field").
 //!
 //! Built and tested natively in `cargo test --workspace`:
 //! - Visibility setting (`mr.text_field` = `"auto"` | `"always"` | `"never"`).
