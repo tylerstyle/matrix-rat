@@ -483,8 +483,8 @@ impl OfflineDrafts {
     }
 
     /// The new store of `owner` told `text` for `scope`, which this run has not written there
-    /// since it was told the last time.
-    fn told_by_new_store(&mut self, owner: Option<&str>, scope: &Scope, text: &str) {
+    /// since it was told the last time. `here`: the draft of `scope` without that.
+    fn told_by_new_store(&mut self, owner: Option<&str>, scope: &Scope, text: &str, here: &str) {
         let Some(owner) = owner.filter(|_| self.is_new(scope)) else {
             return;
         };
@@ -497,11 +497,12 @@ impl OfflineDrafts {
         let without = kept.and_then(|kept| text.strip_suffix(kept.as_str())?.strip_suffix("\n\n"));
         let part = without.unwrap_or(text);
         let held = store.held.entry(scope.clone()).or_default();
-        // (What an older one held goes on to the next, if it was still there.)
-        if holds(part, held) {
-            part.clone_into(held);
-        } else if !holds(held, part) {
-            *held = above(part, held);
+        // What an older one held is the draft's as long as the user has it. Then this run has put
+        // it into this one, and `part` is without it. What they have sent, deleted or changed
+        // since is no draft any more.
+        match holds(here, held) {
+            true => *held = above(part, held),
+            false => part.clone_into(held),
         }
     }
 
@@ -2862,12 +2863,17 @@ impl App {
             Some(above) if !written.is_empty() => above.strip_suffix("\n\n").unwrap_or(&text),
             _ => &text,
         };
+        let open = self.draft_scope().as_ref() == Some(&scope);
+        let here = match open {
+            true => self.draft_text(&scope),
+            false => self.waiting_draft(&scope).unwrap_or_default(),
+        };
         let owner = self.user_id.as_deref();
-        self.offline_drafts.told_by_new_store(owner, &scope, unseen);
+        self.offline_drafts
+            .told_by_new_store(owner, &scope, unseen, &here);
         self.drafts
             .stored
             .insert(scope.clone(), below_stored(&text, &written));
-        let open = self.draft_scope().as_ref() == Some(&scope);
         if open {
             self.merge_saved_draft(&scope, unseen, false);
             if let Some(came) = &mut self.drafts.unseen

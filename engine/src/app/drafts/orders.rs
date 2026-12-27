@@ -100,10 +100,12 @@ struct Aside {
 }
 
 impl Aside {
-    /// The drafts it has of what it had taken over itself.
+    /// The drafts it has of what it had taken over itself, as far as there still is something.
     fn drafts(&self) -> impl Iterator<Item = (Scope, String)> {
         let places = self.note.places.iter();
-        places.filter_map(|place| Some((place.clone(), self.store.get(place)?.clone())))
+        let drafts = places.filter_map(|place| Some((place.clone(), self.store.get(place)?)));
+        let drafts = drafts.filter(|(_, draft)| !draft.trim().is_empty());
+        drafts.map(|(place, draft)| (place, draft.clone()))
     }
 
     /// Everything that comes back from it.
@@ -1472,6 +1474,15 @@ impl World {
         }
     }
 
+    fn ctrl_c(&mut self) {
+        let control = KeyModifiers::CONTROL;
+        let edit = self.editing();
+        let taken = self.taken_by(|world| world.key(KeyCode::Char('c'), control));
+        if !edit {
+            self.given_up(&taken, Fate::Deleted);
+        }
+    }
+
     fn given_up(&mut self, words: &[String], fate: Fate) {
         for word in words {
             if !self.in_view.contains(word) {
@@ -1712,14 +1723,7 @@ impl World {
                     self.type_word();
                 }
             }
-            17 => {
-                let control = KeyModifiers::CONTROL;
-                let edit = self.editing();
-                let taken = self.taken_by(|world| world.key(KeyCode::Char('c'), control));
-                if !edit {
-                    self.given_up(&taken, Fate::Deleted);
-                }
-            }
+            17 => self.ctrl_c(),
             18 => {
                 let command = is_slash_command(self.app.composer.text()) && !self.editing();
                 let taken = self.taken_by(|world| world.key(KeyCode::Esc, KeyModifiers::NONE));
@@ -1779,7 +1783,8 @@ impl World {
 
     /// The session ends for good, and the user logs in again. They miss what waited, and write
     /// it once more before the store has told it; or they see it there. Then they may send it,
-    /// so that it waits once more should this session end as well.
+    /// so that it waits once more should this session end as well, or take it away, which the
+    /// store does not hear of then.
     fn miss_what_waited(&mut self) {
         self.steps
             .push("log in again, and miss what waited".to_owned());
@@ -1801,6 +1806,14 @@ impl World {
         if self.waiting_rolls(2) {
             self.steps.push("Enter".to_owned());
             self.enter();
+            self.changed_since(before);
+        } else if self.waiting_rolls(2) {
+            self.steps.push("Ctrl-C, a while later".to_owned());
+            self.app.after_a_pause();
+            // (A key that changes nothing: from here on the draft was seen.)
+            self.key(KeyCode::Left, KeyModifiers::NONE);
+            self.see();
+            self.ctrl_c();
             self.changed_since(before);
         }
     }

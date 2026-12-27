@@ -3185,32 +3185,44 @@ fn what_waited_stays_though_the_user_has_written_the_last_of_it_again() {
 }
 
 /// A session that ends for good as well hands on what came back and is still there. It is the
-/// same text, and is there once, also with something else that waited above it.
+/// same text, and is there once, also with something else that waited above it. What the user
+/// has taken away, and does not wait any more, is not there.
 #[test]
 fn what_waited_is_there_once_after_a_second_end() {
-    for second in [WAITED.to_owned(), format!("and so did this\n\n{WAITED}")] {
+    let more = "and so did this";
+    let again = format!("{more}\n\n{WAITED}");
+    for (second, taken_away) in [
+        (WAITED, true),
+        (&*again, true),
+        (more, true),
+        (WAITED, false),
+        (&*again, false),
+    ] {
         for quits in [false, true] {
+            let case = format!("{second:?} {taken_away} {quits}");
             let mut run = Run::on(Store::default(), ("!a:x".to_owned(), None));
             run.new_device_with(WAITED);
             run.answer();
             assert_eq!(run.composer(), WAITED);
-            // The user has seen it and takes it away, which the store does not hear any more.
             run.pause();
-            run.key(KeyCode::Left);
-            run.clear();
-            assert_eq!(run.composer(), "");
-            run.new_device_with(&second);
+            if taken_away {
+                // The user has seen it, and the store does not hear of this any more.
+                run.key(KeyCode::Left);
+                run.clear();
+                assert_eq!(run.composer(), "");
+            }
+            run.new_device_with(second);
             run.answer();
-            assert_eq!(run.composer(), second);
+            assert_eq!(run.composer(), second, "{case}");
             let all = format!("{second}\n\n{KEPT}");
             if quits {
                 run.must_log_in_again();
                 let left = run.quit_before_the_file_is_read(&[(KEPT, false)]);
-                assert_eq!(left, [(all, false)]);
+                assert_eq!(left, [(all, false)], "{case}");
             } else {
                 run.read_file(KEPT, false);
                 run.pause();
-                assert_eq!((run.composer(), run.held()), (&*all, &*all));
+                assert_eq!((run.composer(), run.held()), (&*all, &*all), "{case}");
             }
         }
     }
