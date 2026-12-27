@@ -401,6 +401,9 @@ impl App {
                 // Inviting needs a room to invite into; said here, so the draft stays.
                 if typed.command == RoomCommand::Invite {
                     self.open_room_or_say()?;
+                    if self.room().is_some_and(|room| room.power.may_not_invite()) {
+                        return Err(super::rooms::NO_INVITING.into());
+                    }
                 }
                 let (person, _) = self.named(typed)?;
                 let stage = if typed.command == RoomCommand::Invite {
@@ -991,6 +994,7 @@ mod tests {
                 can_ban: moderator,
                 can_unban: moderator,
                 can_kick: moderator,
+                can_invite: moderator,
                 can_rename: moderator,
                 can_set_topic: moderator,
                 ..RoomPower::default()
@@ -1126,8 +1130,10 @@ mod tests {
             assert_eq!(toast(&app), "You are not allowed to change the topic here");
             run(&mut app, "/roomname Rodents");
             assert_eq!(toast(&app), "You are not allowed to rename this room");
+            run(&mut app, "/invite bob");
+            assert_eq!(toast(&app), "You are not allowed to invite people here");
             assert!(app.modal.is_none());
-            assert_eq!(app.composer.text(), "/roomname Rodents");
+            assert_eq!(app.composer.text(), "/invite bob");
             assert!(sent(&mut commands).is_empty());
         }
 
@@ -1236,7 +1242,7 @@ mod tests {
 
         #[test]
         fn invite_and_direct_chats_go_through_their_forms() {
-            let (mut app, mut commands) = connected(false);
+            let (mut app, mut commands) = connected(true);
             run(&mut app, "/invite @dave:example.org");
             // Filled in, and not sent before the form has said what of the past goes along
             // and Enter was pressed on that.

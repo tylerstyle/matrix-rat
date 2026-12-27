@@ -454,6 +454,8 @@ pub struct PaletteContext {
     /// Why catching up is not on offer (no summary command, or one that is not
     /// found), in a few words; `None` when it is.
     pub no_summary: Option<&'static str>,
+    /// It is known that the user may not invite anybody to `target`.
+    pub may_not_invite: bool,
     /// A voice message recording is running (or saving) right now.
     pub recording: bool,
     /// A recorded voice message waits in the composer and can be played here.
@@ -553,6 +555,7 @@ impl std::fmt::Debug for PaletteContext {
             .field("playing_voice_note", &self.playing_voice_note)
             .field("audio", &self.audio)
             .field("no_summary", &self.no_summary)
+            .field("may_not_invite", &self.may_not_invite)
             .field("connection", &self.connection)
             .field("recovery_set_up_refused", &self.recovery_set_up_refused)
             .field("recovery_reset_refused", &self.recovery_reset_refused)
@@ -1687,10 +1690,12 @@ fn action_enabled(action: Action, ctx: &PaletteContext) -> bool {
         Action::SaveForLater | Action::RemindMe => sel.can_keep,
         Action::OpenPinned => ctx.has_room && !in_pending,
         // About the room that room info would show, as in the room's menu.
-        Action::OpenThreads | Action::OpenGallery | Action::InviteUser => ctx
-            .target
-            .as_ref()
-            .is_some_and(|(_, kind)| !kind.is_pending()),
+        Action::OpenThreads | Action::OpenGallery | Action::InviteUser => {
+            ctx.target
+                .as_ref()
+                .is_some_and(|(_, kind)| !kind.is_pending())
+                && !(action == Action::InviteUser && ctx.may_not_invite)
+        }
         // About the room that room info would show; a summary needs its command too.
         Action::ArchiveRoom | Action::CatchUp => {
             ctx.target
@@ -2433,7 +2438,10 @@ fn collect_room_management(ctx: &PaletteContext, out: &mut Vec<Entry>) {
         None => ("this room".to_owned(), None),
     };
     let in_room = kind.is_some_and(|k| !k.is_pending());
-    let invite_title = format!("Invite someone to {name}…");
+    let invite_title = match ctx.may_not_invite {
+        true => format!("Invite someone to {name}… (not allowed)"),
+        false => format!("Invite someone to {name}…"),
+    };
     let favourite_title = format!("Favourite on/off for {name}");
     let low_priority_title = format!("Low priority on/off for {name}");
     let leave_title = match kind {
@@ -2472,7 +2480,7 @@ fn collect_room_management(ctx: &PaletteContext, out: &mut Vec<Entry>) {
             Action::InviteUser,
             &invite_title,
             &["add a person", "invite user", "invite to this room"],
-            in_room,
+            action_enabled(Action::InviteUser, ctx),
         ),
         (
             Action::Manage(Click::Favourite),
@@ -3085,6 +3093,7 @@ mod tests {
             push_when_closed: "not available",
             push_switchable: false,
             no_summary: Some("set summary_command first"),
+            may_not_invite: false,
             recording: false,
             can_play_voice_note: false,
             playing_voice_note: false,
@@ -3866,6 +3875,20 @@ mod tests {
         assert!(action_enabled(Action::LeaveRoom, &ctx));
         assert!(action_enabled(Action::InviteUser, &ctx));
         assert!(!action_enabled(Action::CancelCompose, &ctx));
+
+        // Where nobody but moderators may invite, it says so.
+        let mut refused = ctx.clone();
+        refused.may_not_invite = true;
+        let p = Palette::open(refused.clone());
+        assert_eq!(
+            entries_of(&p, Action::InviteUser),
+            vec![(
+                "Invite someone to rust… (not allowed)".to_owned(),
+                Some("F9".to_owned()),
+                false
+            )]
+        );
+        assert!(!action_enabled(Action::InviteUser, &refused));
 
         // Pending invite + replying: Invite is disabled, Leave stays enabled (decline),
         // CancelCompose appears once as "Cancel reply".

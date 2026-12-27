@@ -868,6 +868,7 @@ mod tests {
             can_kick: ban,
             can_pin: pin,
             can_change_roles: roles,
+            can_invite: true,
             can_rename: roles,
             can_set_topic: roles,
             users_default: 0,

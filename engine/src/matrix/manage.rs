@@ -3075,6 +3075,7 @@ fn room_power(pl: &RoomPowerLevels, own: &UserId) -> RoomPower {
         can_kick: pl.user_can_kick(own),
         can_pin: pl.user_can_send_state(own, StateEventType::RoomPinnedEvents),
         can_change_roles: pl.user_can_send_state(own, StateEventType::RoomPowerLevels),
+        can_invite: pl.user_can_invite(own),
         can_rename: pl.user_can_send_state(own, StateEventType::RoomName),
         can_set_topic: pl.user_can_send_state(own, StateEventType::RoomTopic),
         users_default: i64::from(pl.users_default),

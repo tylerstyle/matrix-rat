@@ -8,6 +8,7 @@ use ratatui::backend::TestBackend;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::App;
+use crate::action::Action;
 use crate::config::Config;
 use crate::input::{
     InputEvent, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -731,4 +732,33 @@ fn a_room_that_we_are_not_in_has_no_permissions_on_their_way() {
     room.kind = RoomKind::Room;
     room.power.levels_known = true;
     assert_eq!(room.refusal("Not allowed."), "Not allowed.");
+}
+
+/// Where only moderators may invite, that is said before the form opens. Of a room whose
+/// permissions are not known it is not, and the form opens.
+#[test]
+fn who_may_not_invite_is_told_before_the_form_opens() {
+    for (levels_known, can_invite, opens) in [
+        (true, false, false),
+        (true, true, true),
+        (false, false, true),
+    ] {
+        let mut seat = Seat::new((80, 24));
+        seat.app.on_matrix(MatrixEvent::RoomPower {
+            room_id: ROOM.into(),
+            power: RoomPower {
+                levels_known,
+                can_invite,
+                ..RoomPower::default()
+            },
+        });
+        seat.app.toast = None;
+        seat.app.perform(Action::InviteUser);
+        assert_eq!(matches!(seat.app.modal, Some(Modal::New(_))), opens);
+        let told = seat.app.toast.as_ref().map(|toast| toast.0.as_str());
+        let why = "You are not allowed to invite people here";
+        assert_eq!(told, (!opens).then_some(why));
+        seat.app.modal = None;
+        assert_eq!(seat.app.palette_context().may_not_invite, !opens);
+    }
 }

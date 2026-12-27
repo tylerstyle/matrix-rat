@@ -1300,6 +1300,7 @@ fn moderated_on(platform: Platform, size: (u16, u16)) -> Screen {
             can_ban: true,
             can_unban: true,
             can_kick: true,
+            can_invite: true,
             can_set_topic: true,
             ..RoomPower::default()
         },

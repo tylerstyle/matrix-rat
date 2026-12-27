@@ -555,7 +555,9 @@ what they will be able to read of the past. In an encrypted room whose history i
 members there is a switch, **Share past messages**, on by default: with it on, the keys to what
 was written before go out with the invitation, and the person reads it as soon as they join; with
 it off (`Tab`, then `Space`, or a click) they read only what is written from then on. Keys once
-sent cannot be taken back. Where there is nothing to choose, a line says what holds in that room:
+sent cannot be taken back. In a room where you are not allowed to invite anybody, that is said
+before the popup opens (for a room that you have not opened yet, the server says it).
+Where there is nothing to choose, a line says what holds in that room:
 its **Who can read history** setting shows newcomers only what comes after them, the room is not
 encrypted and they can read it all, or this device or account cannot share yet (verify it, or set
 up recovery). Accepting a join request shares in the same way: a line above the requests says so

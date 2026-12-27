@@ -1505,6 +1505,7 @@ pub struct RoomPower {
     pub can_kick: bool,
     pub can_pin: bool,
     pub can_change_roles: bool,
+    pub can_invite: bool,
     /// May change the room's name (`m.room.name`).
     pub can_rename: bool,
     /// May change the room's topic (`m.room.topic`).
@@ -1515,6 +1516,14 @@ pub struct RoomPower {
 }
 
 impl RoomPower {
+    /// Whether an invitation is refused before its form opens: only where it is known that the
+    /// user may not invite anybody. A room's permissions come when it is opened or when they
+    /// change, so for one that was not opened yet "try again in a moment" could stand for
+    /// good: there the form opens, and the server decides.
+    pub fn may_not_invite(&self) -> bool {
+        self.levels_known && !self.can_invite
+    }
+
     pub fn is_creator(&self, user_id: &str) -> bool {
         self.creators.iter().any(|c| c == user_id)
     }
@@ -1566,6 +1575,7 @@ impl fmt::Debug for RoomPower {
             .field("can_kick", &self.can_kick)
             .field("can_pin", &self.can_pin)
             .field("can_change_roles", &self.can_change_roles)
+            .field("can_invite", &self.can_invite)
             .field("can_rename", &self.can_rename)
             .field("can_set_topic", &self.can_set_topic)
             .field("users_default", &self.users_default)
@@ -1738,6 +1748,7 @@ fn room(name: &str, kind: RoomKind, unread: u32, messages: Vec<Message>) -> Room
         encrypted: true,
         power: RoomPower {
             levels_known: true,
+            can_invite: true,
             ..RoomPower::default()
         },
         pinned_ids: Vec::new(),

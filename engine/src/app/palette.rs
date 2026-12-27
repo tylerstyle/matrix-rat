@@ -105,6 +105,10 @@ impl App {
             push_when_closed: self.push_shown().short,
             push_switchable: self.push_shown().enabled,
             no_summary: self.summary_command().err().map(|why| why.short()),
+            may_not_invite: self
+                .target_room()
+                .and_then(|index| self.rooms.get(index))
+                .is_some_and(|room| room.power.may_not_invite()),
             recording: self.recording().is_some(),
             can_play_voice_note: self.can_play_voice_note(),
             playing_voice_note: self.playing_voice_note_here(),

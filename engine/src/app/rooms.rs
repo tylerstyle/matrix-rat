@@ -40,6 +40,8 @@ const CHAT_NOT_LISTED: &str =
 /// Said when the window was closed before the chat it had asked for could open.
 const CHAT_MADE: &str = "Done: the room is in your room list";
 pub(super) const NO_ACCOUNT: &str = "The demo has no account to do this with.";
+/// Said where it is known that the user may not invite anybody to the room.
+pub(super) const NO_INVITING: &str = "You are not allowed to invite people here";
 /// How many windows wait at most to tell what became of an invitation: more than anybody
 /// has on its way at once.
 const TELL_LATER_MAX: usize = 16;
@@ -239,6 +241,10 @@ impl App {
             };
             if room.is_pending() {
                 self.show_toast(room.kind.pending_hint());
+                return;
+            }
+            if room.power.may_not_invite() {
+                self.show_toast(NO_INVITING);
                 return;
             }
             popup.room = Some((room.id.clone(), room.name.clone()));
