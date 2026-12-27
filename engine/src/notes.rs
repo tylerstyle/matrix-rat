@@ -235,6 +235,11 @@ impl Notes {
         self.rev += 1;
     }
 
+    /// The file is removed: there is none any more that was not to be written over.
+    pub fn file_is_gone(&mut self) {
+        self.locked = false;
+    }
+
     pub fn remove(&mut self, event: &str, kind: NoteKind) {
         if self.map.remove(&(event.to_owned(), kind)).is_some() {
             self.rev += 1;

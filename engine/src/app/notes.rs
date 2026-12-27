@@ -991,7 +991,13 @@ impl App {
         self.save_setting("keep_notes", self.notes.keep);
         let done = match (self.notes.stored, self.notes.keep) {
             (true, true) => self.notes.save(self.storage.as_ref()),
-            (true, false) => self.storage.remove(&Key::Notes, Removal::Value),
+            (true, false) => {
+                let removed = self.storage.remove(&Key::Notes, Removal::Value);
+                if removed.is_ok() {
+                    self.notes.notes.file_is_gone();
+                }
+                removed
+            }
             (false, _) => Ok(()),
         };
         if let Err(err) = done {
@@ -2038,6 +2044,52 @@ mod tests {
         app.toggle_keep_notes();
         let kept = std::fs::read_to_string(&file).unwrap_or_default();
         assert!(kept.contains("two") && kept.contains("@bob"), "{kept}");
+    }
+
+    /// The notes of `alice`, wanted kept, whose file a newer matrix-rat wrote.
+    fn with_a_newer_file(dir: &Dir) -> (App, PathBuf) {
+        let file = dir.0.join("notes.json");
+        std::fs::write(&file, NEWER).unwrap();
+        let (mut app, _commands) = app_with(Vec::new(), dir, true);
+        app.notes.keep = true;
+        app.set_note_paths(dir.0.clone(), file.clone());
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:example.org".into(),
+        });
+        assert_eq!(toast(&app), crate::notes::NOTES_NEWER);
+        let done = NoteState::Done("two".into());
+        app.notes.notes.set("$u", NoteKind::Translation, done);
+        (app, file)
+    }
+
+    const NEWER: &str = r#"{"version":2,"owner":"@alice:example.org","notes":[]}"#;
+
+    /// Without "keep notes" the file goes, and with it what was not to be written over.
+    #[test]
+    fn notes_wanted_kept_again_are_kept_where_the_file_was_not_to_be_touched() {
+        let dir = Dir::new("notes-again");
+        let (mut app, file) = with_a_newer_file(&dir);
+        app.toggle_keep_notes();
+        assert!(!file.exists());
+        app.toggle_keep_notes();
+        let kept = std::fs::read_to_string(&file).unwrap_or_default();
+        assert!(kept.contains("two") && kept.contains("@alice"), "{kept}");
+    }
+
+    #[test]
+    fn a_file_of_notes_that_cannot_be_removed_is_still_not_written_over() {
+        let dir = Dir::new("notes-stuck");
+        let (mut app, file) = with_a_newer_file(&dir);
+        // A folder in its place cannot be removed as a file.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        app.toggle_keep_notes();
+        let told = "The file of notes could not be written or removed";
+        assert_eq!(toast(&app), told);
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::write(&file, NEWER).unwrap();
+        app.toggle_keep_notes();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), NEWER);
     }
 
     #[test]
