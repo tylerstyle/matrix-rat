@@ -3662,6 +3662,41 @@ impl App {
     /// set aside at earlier logins of the account. None when it loses only what the
     /// setting's hint says.
     pub(crate) fn logout_losses(&self) -> Option<String> {
+        let lost = match self.lost_by_logout() {
+            (false, false) => None,
+            (true, false) => Some(LOGOUT_UNSENT),
+            (false, true) => Some(LOGOUT_NO_BACKUP),
+            (true, true) => Some(LOGOUT_UNSENT_NO_BACKUP),
+        };
+        match (lost, self.earlier_stores_lost()) {
+            (None, None) => None,
+            (Some(lost), None) => Some(lost.to_owned()),
+            (None, Some(earlier)) => Some(earlier),
+            (Some(lost), Some(earlier)) => Some(format!("{lost} {earlier}")),
+        }
+    }
+
+    /// The same losses as [`App::logout_losses`] names, in few words, for where its
+    /// sentences have no room.
+    pub(crate) fn logout_losses_in_short(&self) -> Option<String> {
+        let (unsent, no_backup) = self.lost_by_logout();
+        let stores = match self.earlier_stores {
+            0 => None,
+            1 => Some("1 old store".to_owned()),
+            count => Some(format!("{count} old stores")),
+        };
+        let lost = [
+            unsent.then(|| "unsent messages".to_owned()),
+            no_backup.then(|| "keys (no backup)".to_owned()),
+            stores,
+        ];
+        let lost: Vec<String> = lost.into_iter().flatten().collect();
+        (!lost.is_empty()).then(|| format!("Lost: {}", lost.join(", ")))
+    }
+
+    /// Whether a logout loses messages not sent yet, and whether it loses the keys, since
+    /// key backup is known not to be on.
+    fn lost_by_logout(&self) -> (bool, bool) {
         let waiting = |messages: &[crate::model::Message]| {
             messages
                 .iter()
@@ -3681,18 +3716,7 @@ impl App {
                 crate::matrix::BackupStatus::Enabled | crate::matrix::BackupStatus::Downloading
             )
         });
-        let lost = match (unsent, no_backup) {
-            (false, false) => None,
-            (true, false) => Some(LOGOUT_UNSENT),
-            (false, true) => Some(LOGOUT_NO_BACKUP),
-            (true, true) => Some(LOGOUT_UNSENT_NO_BACKUP),
-        };
-        match (lost, self.earlier_stores_lost()) {
-            (None, None) => None,
-            (Some(lost), None) => Some(lost.to_owned()),
-            (None, Some(earlier)) => Some(earlier),
-            (Some(lost), Some(earlier)) => Some(format!("{lost} {earlier}")),
-        }
+        (unsent, no_backup)
     }
 
     /// The user logs out: what the account kept in the storage goes, with everything
