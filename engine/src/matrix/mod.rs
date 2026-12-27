@@ -57,6 +57,8 @@ mod push;
 mod qr_login;
 mod receipts;
 mod recovery;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod relogin;
 mod requests;
 mod rooms;
 mod safety;
