@@ -237,7 +237,7 @@ async fn notice(
             if is_ignored(client, ignored, event.sender()) {
                 return NoticeOutcome::Suppressed(room.room_id().to_string());
             }
-            if already_read(room, event.event_id(), thread.as_deref()).await {
+            if is_behind_us(room, event.event_id(), thread.as_deref()).await {
                 return NoticeOutcome::Ignore;
             }
             let sender = super::search::member_name(room, event.sender()).await;
@@ -321,24 +321,69 @@ fn at_or_before_receipt_in_stream(
     false
 }
 
-/// Whether our own stored read receipt in `room` already covers `event_id` (in
-/// `thread`, if it belongs to one).
+/// Whether the message `event_id` stands before the event with which we came into the room, as
+/// `events` (oldest first) has them: with a join the server sends the last messages from before
+/// it as well. (By that order, not by clocks: see [`at_or_before_receipt_in_stream`]. If the
+/// join is not among them, they are all from after it.)
+fn before_we_joined(events: &[TimelineEvent], own: &UserId, event_id: &EventId) -> bool {
+    let mut joined = false;
+    for event in events.iter().rev() {
+        joined = joined || is_our_join(event, own);
+        if event.event_id().is_some_and(|id| id == event_id) {
+            return joined;
+        }
+    }
+    false
+}
+
+/// Whether we came into the room with `event`. (A new name or picture of ours looks the same but
+/// for what was there before.)
+fn is_our_join(event: &TimelineEvent, own: &UserId) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Member {
+        #[serde(rename = "type")]
+        kind: String,
+        content: Membership,
+        #[serde(default)]
+        unsigned: Before,
+    }
+    #[derive(serde::Deserialize)]
+    struct Membership {
+        membership: Option<String>,
+    }
+    #[derive(Default, serde::Deserialize)]
+    struct Before {
+        prev_content: Option<Membership>,
+    }
+    let joined = |content: &Membership| content.membership.as_deref() == Some("join");
+    // (Most are messages: they have no state key.)
+    let whose = event.raw().get_field::<String>("state_key").ok().flatten();
+    whose.as_deref() == Some(own.as_str())
+        && serde_json::from_str::<Member>(event.raw().json().get()).is_ok_and(|member| {
+            member.kind == "m.room.member"
+                && joined(&member.content)
+                && !member.unsigned.prev_content.as_ref().is_some_and(joined)
+        })
+}
+
+/// Whether the message `event_id` of `room` (in `thread`, if it belongs to one) is none of the
+/// news there: it was read, or written before we joined.
 ///
 /// Store and event-cache reads only (no network). Checks both public (`m.read`) and
 /// private (`m.read.private`) receipts for `Unthreaded` and either `Thread(root)`
 /// (for an event in a thread — the room's `"main"` receipt says nothing about
 /// threads) or `Main` (for a main-timeline event).
 ///
-/// An event is treated as already read only when:
-/// - one of those receipts points directly at `event_id`, or
-/// - `event_id` sits at or before one of those receipt events in the room's cached
-///   stream (`RoomEventCache::events`, which the SDK updates from the sync response
-///   before running notification handlers).
+/// So it is only when:
+/// - one of our own receipts points directly at `event_id`, or
+/// - `event_id` sits at or before one of those receipt events, or before our own join, in
+///   the room's cached stream (`RoomEventCache::events`, which the SDK updates from the sync
+///   response before running notification handlers).
 ///
-/// When no matching receipt is known locally, or stream ordering between `event_id`
-/// and the receipt cannot be established from the cache, returns `false` so the
-/// message is still announced rather than risking a missed notice.
-async fn already_read(room: &Room, event_id: &EventId, thread: Option<&str>) -> bool {
+/// When stream ordering between `event_id` and the receipt or the join cannot be established
+/// from the cache, returns `false` so the message is still announced rather than risking a
+/// missed notice.
+async fn is_behind_us(room: &Room, event_id: &EventId, thread: Option<&str>) -> bool {
     let own = room.own_user_id();
     let scoped = match thread {
         Some(root) => OwnedEventId::try_from(root).ok().map(ReceiptThread::Thread),
@@ -367,18 +412,18 @@ async fn already_read(room: &Room, event_id: &EventId, thread: Option<&str>) -> 
             }
         }
     }
-    if receipts.is_empty() {
-        return false;
-    }
     let Some((cache, _handles)) = super::cache::room(room).await else {
         return false;
     };
     match cache.events().await {
-        Ok(events) => at_or_before_receipt_in_stream(&events, event_id, &receipts),
+        Ok(events) => {
+            at_or_before_receipt_in_stream(&events, event_id, &receipts)
+                || before_we_joined(&events, own, event_id)
+        }
         Err(err) => {
             tracing::debug!(
                 why = %crate::logsafe::event_cache(&err),
-                "could not read event cache for notice receipt order"
+                "could not read event cache for the order of a notice"
             );
             false
         }
@@ -2236,6 +2281,52 @@ mod tests {
             reqs_before,
             "store/cache reads only"
         );
+    }
+
+    /// With a join the last messages from before it come too, fresh ones among them: no news.
+    /// What is written after it is, and so is what came before we changed our name.
+    #[tokio::test]
+    async fn what_was_written_before_we_joined_is_not_announced() {
+        use super::super::spaces::fake::ME;
+
+        let message = |id: &str| timeline_message_json(id, now_ms(), id, None);
+        let joins = |before: Option<&str>| {
+            let join = serde_json::json!({ "membership": "join" });
+            let mut event = super::super::spaces::fake::state("m.room.member", ME, join);
+            event["sender"] = serde_json::json!(ME);
+            event["origin_server_ts"] = serde_json::json!(now_ms());
+            if let Some(before) = before {
+                let before = serde_json::json!({ "membership": before });
+                event["unsigned"] = serde_json::json!({ "prev_content": before });
+            }
+            event
+        };
+        let (_, ignored) = watch::channel(IgnoredSet::default());
+        let left = LeftRooms::default();
+        for (name, before, first_told) in [
+            ("open to all", None, 2),
+            ("invited", Some("invite"), 2),
+            ("again", Some("leave"), 2),
+            ("a new name", Some("join"), 0),
+        ] {
+            let messages = ["$1", "$2", "$3"].map(message);
+            let [first, second, third] = messages.clone();
+            let stream = vec![first, second, joins(before), third];
+            let (server, client, room) =
+                fake_room_with_stream("!lively:localhost", stream, None).await;
+            let requests = server.requests().len();
+            let mut told = Vec::new();
+            for message in &messages {
+                let notification = notification_for(message);
+                let outcome = notice(notification, &room, &client, &ignored, &left).await;
+                if let NoticeOutcome::Show(notice) = outcome {
+                    told.push(notice.body);
+                }
+            }
+            assert_eq!(told, ["$1", "$2", "$3"][first_told..], "{name}");
+            let asked = server.requests().len() - requests;
+            assert_eq!(asked, 0, "store/cache reads only");
+        }
     }
 
     #[tokio::test]
