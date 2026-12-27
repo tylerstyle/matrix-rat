@@ -509,17 +509,28 @@ impl App {
         }
     }
 
-    /// The user moved the keys with something that is no input here: a pick in what the page
-    /// draws itself.
-    pub(super) fn keys_moved_by_user(&mut self) {
+    /// `input` of the user was done with, `before` was where the keys went until then: what
+    /// follows from it, whatever it was. All that counts as something the user did comes by
+    /// here: from the end of [`App::on_event`], or from [`Self::done_by_user`].
+    pub(super) fn input_done(&mut self, input: Input, before: &Place) {
+        self.message_used(input);
+        self.question_used(input);
+        self.note_keys_went(input, before);
+        self.check_question();
+    }
+
+    /// The user did something that no [`InputEvent`] says: they tapped the page's own field,
+    /// picked something in what the page draws itself, or clicked a notification. It is done
+    /// with, and the keys go where it has put them.
+    pub(super) fn done_by_user(&mut self, input: Input) {
         let before = self.keys_place();
-        self.note_keys_went(Input::Click, &before);
+        self.input_done(input, &before);
     }
 
     /// The text field that a shell has of its own was tapped: the user looked at it.
     pub fn field_tapped(&mut self) {
         self.first_room_touched();
-        self.keys_moved_by_user();
+        self.done_by_user(Input::Click);
     }
 
     /// Whether a shell with a text field of its own is to write it anew, asked each time it
@@ -1268,6 +1279,7 @@ mod tests {
             }
             press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
             assert_eq!(begun(&app), "hello", "the first one asks");
+            app.is_seen();
             press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
             assert!(app.modal.is_none());
             if !made {
@@ -1290,6 +1302,7 @@ mod tests {
         let older = app.manage.requests_for_test();
         type_in(&mut app, "for bob");
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        app.is_seen();
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         chat_asked_for(&mut app, &mut commands);
         type_in(&mut app, "for cat");
@@ -1435,6 +1448,7 @@ mod tests {
         for upgrade in [false, true] {
             let (mut app, mut commands) = next_room_and_chat(upgrade, false);
             press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+            app.is_seen();
             press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
             assert!(app.modal.is_none(), "{:?}", app.modal);
             lists(&mut app, true, true);
@@ -1693,7 +1707,7 @@ mod tests {
         }));
         assert!(app.modal.is_none() && app.key_bar_rests());
         app.perform(Action::OpenPalette);
-        app.keys_moved_by_user();
+        app.done_by_user(Input::Click);
         field_holds(&mut app, "se");
         assert_eq!(
             app.text_focus()

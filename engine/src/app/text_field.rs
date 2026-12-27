@@ -1813,7 +1813,6 @@ impl App {
                     let outcome = set(&mut popup.input);
                     if outcome.changed() {
                         popup.error = None;
-                        popup.confirm = None;
                     }
                     outcome
                 }

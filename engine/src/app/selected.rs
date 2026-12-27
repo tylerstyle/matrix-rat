@@ -12,6 +12,7 @@
 
 use super::App;
 use super::text_field::{LineTarget, Target};
+use super::typed::Input;
 use crate::action::Action;
 use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers, ShellCommand};
 use crate::keymap::{self, Context, Keymap};
@@ -125,7 +126,12 @@ impl App {
         };
         match step {
             Step::Leave => self.on_event(event),
-            Step::Go { to_end } => self.on_event(selected.cursor_at(to_end)),
+            Step::Go { to_end } => {
+                self.on_event(selected.cursor_at(to_end));
+                // (A caret that is elsewhere is no input: a page says so by itself, too. This
+                // one was moved by a key.)
+                self.done_by_user(Input::Key);
+            }
             Step::GoOn { to_end } => {
                 self.on_event(selected.cursor_at(to_end));
                 self.on_event(event);

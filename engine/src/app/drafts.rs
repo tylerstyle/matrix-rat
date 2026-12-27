@@ -21,7 +21,8 @@ use serde::{Deserialize, Serialize};
 use super::attach::Scope;
 use super::typed::Input;
 use super::{App, ComposeMode};
-use crate::action::Pane;
+use crate::action::{Action, Pane};
+use crate::keymap::Context;
 use crate::matrix::{MatrixCmd, below_stored, holds};
 use crate::model::ItemRef;
 #[cfg(test)]
@@ -1465,13 +1466,16 @@ impl App {
     }
 
     /// Nothing went out, as the user may not have seen all of it: once more, please. On a
-    /// phone it is the button beside the message box that sends (Enter there may begin a line).
+    /// phone it is the button beside the message box that sends (Enter there may begin a line),
+    /// else the key that is bound to it, where one is.
     pub(super) fn ask_to_send_again(&mut self, what: &str) {
-        let press = match self.key_bar {
-            true => format!("Tap {}", crate::ui::composer::SEND_GLYPH),
-            false => "Press Enter".to_owned(),
+        let key = self.keymap.label_in(Context::Composer, Action::Send);
+        let press = match (self.key_bar, key) {
+            (true, _) => format!("Tap {} again", crate::ui::composer::SEND_GLYPH),
+            (false, Some(key)) => format!("Press {key} again"),
+            (false, None) => "Once more".to_owned(),
         };
-        self.show_toast(format!("{press} again to send {what}"));
+        self.show_toast(format!("{press} to send {what}"));
         self.notice_asks_again();
     }
 
@@ -3166,7 +3170,6 @@ mod tests {
     use tokio::sync::mpsc::UnboundedReceiver;
 
     use super::*;
-    use crate::action::{Action, Pane};
     use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
     use crate::matrix::{MatrixEvent, MatrixHandle};
     use crate::model::{ItemRef, Message, Room};
