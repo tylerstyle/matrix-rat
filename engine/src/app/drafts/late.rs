@@ -3194,8 +3194,11 @@ fn what_waited_is_there_once_after_a_second_end() {
             run.new_device_with(WAITED);
             run.answer();
             assert_eq!(run.composer(), WAITED);
-            // Sent, and that waits as well.
+            // The user has seen it and takes it away, which the store does not hear any more.
+            run.pause();
+            run.key(KeyCode::Left);
             run.clear();
+            assert_eq!(run.composer(), "");
             run.new_device_with(&second);
             run.answer();
             assert_eq!(run.composer(), second);

@@ -208,6 +208,9 @@ struct World {
     /// the next one, by `matrix::waited` itself, as soon as that finds nothing in its way. With
     /// dice of their own.
     waiting: Option<Dice>,
+    /// The user misses what waited, sessions end for good more often, and the drafts file is
+    /// read late.
+    misses: bool,
     /// The stores of the sessions that ended for good, the oldest first.
     asides: Vec<Aside>,
     /// What the store says of what it has from those.
@@ -315,6 +318,7 @@ impl World {
             quick: dice.one_in(2),
             field,
             waiting: waiting.then_some(Dice(!seed)),
+            misses: false,
             asides: Vec::new(),
             note: Note::default(),
             sent: Vec::new(),
@@ -357,6 +361,7 @@ impl World {
         if world.waiting_rolls(3) {
             world.set_aside(HashMap::new());
         }
+        world.misses = world.waiting_rolls(4);
         world.log_in(false);
         world
     }
@@ -1747,10 +1752,7 @@ impl World {
         }
         // (Looking and going elsewhere change nothing, but let in what comes by itself.)
         if !(6..9).contains(&step) && !(11..14).contains(&step) {
-            let after = self.drafts();
-            let changed = before.into_iter().zip(after).zip(Self::scopes());
-            let changed = changed.filter(|((before, after), _)| before != after);
-            self.changed.extend(changed.map(|(_, scope)| scope));
+            self.changed_since(before);
         }
         let now = self.app.attach_scope();
         if now != place {
@@ -1767,6 +1769,42 @@ impl World {
         }
     }
 
+    /// The user has changed the drafts, which were `before`.
+    fn changed_since(&mut self, before: [Option<String>; 3]) {
+        let after = self.drafts();
+        let changed = before.into_iter().zip(after).zip(Self::scopes());
+        let changed = changed.filter(|((before, after), _)| before != after);
+        self.changed.extend(changed.map(|(_, scope)| scope));
+    }
+
+    /// The session ends for good, and the user logs in again. They miss what waited, and write
+    /// it once more before the store has told it; or they see it there. Then they may send it,
+    /// so that it waits once more should this session end as well.
+    fn miss_what_waited(&mut self) {
+        self.steps
+            .push("log in again, and miss what waited".to_owned());
+        self.must_log_in_again(End::ForGood);
+        self.log_in(false);
+        while self.hear_next() {}
+        let at = self.dice.below(3);
+        if !self.open(&Self::scopes()[at]) {
+            return;
+        }
+        let before = self.drafts();
+        if self.waiting_rolls(2) {
+            self.write_again();
+            self.changed_since(before);
+        }
+        while self.work() | self.hear_next() | self.hear_of_a_draft() {}
+        self.see();
+        let before = self.drafts();
+        if self.waiting_rolls(2) {
+            self.steps.push("Enter".to_owned());
+            self.enter();
+            self.changed_since(before);
+        }
+    }
+
     /// The drafts of all conversations, as they would be stored.
     fn drafts(&self) -> [Option<String>; 3] {
         let open = self.app.attach_scope();
@@ -1780,7 +1818,9 @@ impl World {
 
     fn step(&mut self) {
         // While the login form is open the keys are its own.
-        if self.session && self.dice.one_in(2) {
+        if self.session && self.misses && self.waiting_rolls(6) {
+            self.miss_what_waited();
+        } else if self.session && self.dice.one_in(2) {
             self.user();
         } else {
             let file_first = self.from_both && (self.reading.is_some() || self.read.is_some());
@@ -1819,6 +1859,7 @@ impl World {
                 24..28 => {
                     self.hear_of_a_draft();
                 }
+                28..32 if self.misses && !self.waiting_rolls(6) => {}
                 28..30 => self.read_file(),
                 30..32 => self.file_is_read(),
                 32 => self.change_file(),
@@ -2030,6 +2071,10 @@ impl World {
 
     /// Each word is in the draft of its own conversation, once.
     fn all_is_there(&mut self) {
+        if self.misses && self.session && self.waiting_rolls(2) {
+            self.steps.push("log in again".to_owned());
+            self.must_log_in_again(End::Password);
+        }
         let found = self.found_at_a_calm_start();
         self.steps.push(format!("found: {}", listing(&found)));
         for (word, (home, fate)) in self.words.clone() {
