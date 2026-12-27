@@ -256,7 +256,7 @@ for (const name of names) {
     if (!ok || !clean) failures++;
     console.log(`${ok ? "ok" : "FAILED"} ${name} ${n}/${rounds}: ${hide(seen)} [${took} s, ${databases ?? "?"} databases]`);
     if (!clean) console.log("FAILED the console says who plays, or what the page logs in with");
-    for (const line of lines) console.log(`   console: ${hide(line).slice(0, 300)}`);
+    if (!ok || !clean) for (const line of lines) console.log(`   console: ${hide(line).slice(0, 300)}`);
   }
 }
 const played = names.length * rounds;
