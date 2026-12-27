@@ -83,6 +83,9 @@ pub struct Trouble {
     pub unsure_of_device_keys: bool,
     /// Asked for the account's keys, it answers nothing at all.
     pub silent_keys: bool,
+    /// Asked for them, it answers that it could not reach the account's server, and names no
+    /// keys.
+    pub unreached_keys: bool,
     /// It does not say which keys the account has.
     pub no_keys: bool,
     /// It takes no identity.
@@ -310,6 +313,9 @@ impl State {
             }
             if self.trouble.no_keys {
                 return Some(refused());
+            }
+            if self.trouble.unreached_keys {
+                return json(json!({ "device_keys": {}, "failures": { "localhost": {} } }));
             }
             if let Some(before) = &self.before
                 && self.trouble.old_keys > 0

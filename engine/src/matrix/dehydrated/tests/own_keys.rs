@@ -215,12 +215,16 @@ async fn a_page_that_has_lost_the_device_sends_and_stores_nothing() {
     assert_eq!(house.state().devices["FIRST"], had);
 }
 
-/// It says no, or nothing at all, when it is asked: that is no sign of anything, also where the
-/// keys are gone. The next start asks again.
+/// It says no, or that it could not ask, or nothing at all, when it is asked: that is no sign
+/// of anything, also where the keys are gone. The next start asks again.
 #[tokio::test(flavor = "multi_thread")]
 async fn without_an_answer_nothing_is_said_and_nothing_is_sent() {
     let refuses = Trouble {
         no_keys: true,
+        ..Trouble::default()
+    };
+    let unreached = Trouble {
+        unreached_keys: true,
         ..Trouble::default()
     };
     let silent = Trouble {
@@ -230,7 +234,7 @@ async fn without_an_answer_nothing_is_said_and_nothing_is_sent() {
     let house = House::open().await;
     let (app, _) = closed(&house, "keys-unanswered").await;
     house.state().devices.remove(APP);
-    for trouble in [refuses, silent] {
+    for trouble in [refuses, unreached, silent] {
         house.trouble(trouble);
         let asked = house.asked_about_keys().1;
         let (handle, mut events) = app.starts();
