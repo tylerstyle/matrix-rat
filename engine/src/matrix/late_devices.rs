@@ -68,7 +68,8 @@ impl LateDevices {
     }
 
     /// Asks for those whose devices the SDK follows (it asks for others by itself), from the
-    /// smallest room on: where few are, each counts. For nobody where nobody else is.
+    /// smallest room on: where few are, each counts. Where we are alone it asks for us, who may
+    /// have a new device, too.
     async fn ask_in(&self, client: &Client, rooms: &[Room]) {
         let until = Instant::now() + self.answer;
         let (followed, store) = (self.crypto.followed().await, client.state_store());
@@ -77,7 +78,7 @@ impl LateDevices {
             let members = store.get_user_ids(room.room_id(), RoomMemberships::ACTIVE);
             let mut members = members.await.unwrap_or_default();
             members.retain(|person| followed.contains(person));
-            if members.iter().any(|person| person != room.own_user_id()) {
+            if !members.is_empty() {
                 people.push(members);
             }
         }
@@ -281,7 +282,8 @@ mod tests {
         wanted.insert(0, fake::ME.to_owned());
         wanted.sort();
         assert_eq!(ask(&all).await, [wanted]);
-        assert_eq!(ask(&["runs", "plain", "alone"]).await.len(), 0);
+        assert_eq!(ask(&["runs", "plain"]).await.len(), 0);
+        assert_eq!(ask(&["alone"]).await, [[fake::ME]]);
         stage.fence.store(true, Ordering::SeqCst);
         assert_eq!(ask(&all).await.len(), 0, "behind the fence");
     }
