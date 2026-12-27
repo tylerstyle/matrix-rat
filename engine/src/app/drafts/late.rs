@@ -2787,17 +2787,23 @@ fn an_untouched_draft_is_replaced_by_the_drafts_file_also_after_a_new_login() {
     // (The next login has a new store, of which the file knows nothing.)
     assert_eq!(left, [(KEPT.to_owned(), true)]);
 
-    // The new store has it since a while, and the session has ended once more.
+    // The new store has it since a while, and the session has ended once more. (Unless it told
+    // what it had before, that may be anything.)
     for file in [KEPT, "another draft", ""] {
-        let mut run = ended();
-        run.log_in();
-        run.work();
-        assert_eq!(run.held(), OLD);
-        run.app
-            .age_sent_draft_for_test("!a:x", Duration::from_secs(60));
-        run.must_log_in_again();
-        let left = run.quit_before_the_file_is_read(&[(file, false)]);
-        assert_eq!(left, [(file.to_owned(), true)]);
+        for told in [false, true] {
+            let mut run = ended();
+            run.log_in();
+            run.work();
+            assert_eq!(run.held(), OLD);
+            if told {
+                run.answer();
+            }
+            run.app
+                .age_sent_draft_for_test("!a:x", Duration::from_secs(60));
+            run.must_log_in_again();
+            let left = run.quit_before_the_file_is_read(&[(file, false)]);
+            assert_eq!(left, [(file.to_owned(), !told)]);
+        }
     }
 
     for refused in [false, true] {
@@ -3231,13 +3237,46 @@ fn a_drafts_file_from_before_the_end_replaces_nothing_in_the_new_store() {
     run.answer();
     run.must_log_in_again();
     let left = run.quit_before_the_file_is_read(&[(KEPT, false)]);
-    assert_eq!(left, [(KEPT.to_owned(), true)]);
+    assert_eq!(left, [(both.clone(), false)]);
+
+    // What this run kept from the old store, and the file has a newer version of, is there in
+    // that version only.
+    for quits in [false, true] {
+        let mut run = Run::new(false);
+        run.answer();
+        run.pause();
+        run.new_device_with(WAITED);
+        run.answer();
+        assert_eq!(run.composer(), format!("{WAITED}\n\n{OLD}"));
+        if quits {
+            run.must_log_in_again();
+            let left = run.quit_before_the_file_is_read(&[(KEPT, false)]);
+            assert_eq!(left, [(both.clone(), false)]);
+        } else {
+            run.read_file(KEPT, false);
+            run.pause();
+            assert_eq!((run.composer(), run.held()), (&*both, &*both));
+        }
+    }
 
     // Nor as that session has ended for good, too: what waited is only in this run then.
     for again in [false, true] {
         let mut run = Run::new(false);
         run.new_device_with(WAITED);
         run.answer();
+        // (Something else waited in that one.)
+        if again {
+            run.new_device_with("and so did this");
+            run.answer();
+            run.read_file(KEPT, false);
+            run.pause();
+            let all = format!("and so did this\n\n{both}");
+            assert_eq!((run.composer(), run.held()), (&*all, &*all));
+
+            run = Run::new(false);
+            run.new_device_with(WAITED);
+            run.answer();
+        }
         match again {
             true => {
                 run.new_device();
