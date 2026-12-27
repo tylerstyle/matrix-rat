@@ -79,7 +79,8 @@ tapped, and the same keys move in every window with a list.
   end the app at every start, in the browser and in the terminal.
 - **Small windows and phones:** a narrow poll shows every answer when you vote, the window of a room's picture shows its
   **Back** button, and the status line keeps "do not disturb", due reminders and **Restart** in sight.
-- **In the pinned and the saved messages** the name on the highlighted row can be read in every theme.
+- **In the pinned and the saved messages** the name on the highlighted row can be read in every theme, and on a phone
+  the question before a saved message goes together with its reminder is no longer cut off.
 - **Custom emoji and stickers** may have names of up to 100 bytes, as Matrix allows.
 
 ### Logging out
