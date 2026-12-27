@@ -1034,6 +1034,30 @@ samples! {
         change: Change::Topic,
         result: Ok(()),
     }];
+    StepDone => |asked| {
+        let (request, change) = asked
+            .last(|command| match command {
+                MatrixCmd::Manage(command) => match command {
+                    ManageCmd::Kick { request, .. } => Some((*request, Change::Kick)),
+                    ManageCmd::Ban { request, .. } => Some((*request, Change::Ban)),
+                    ManageCmd::Unban { request, .. } => Some((*request, Change::Unban)),
+                    ManageCmd::DeclineKnock { request, .. } => {
+                        Some((*request, Change::DeclineKnock))
+                    }
+                    ManageCmd::BanKnock { request, .. } => Some((*request, Change::BanKnock)),
+                    ManageCmd::SetRole { request, .. } => Some((*request, Change::SetRole)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .unwrap_or((1, Change::Kick));
+        vec![ManageEvent::StepDone {
+            request,
+            room_id: asked.room(),
+            change,
+            result: Ok(()),
+        }]
+    };
     PastMessages => |asked| vec![ManageEvent::PastMessages {
         request: manage(asked, |command| match command {
             ManageCmd::PastMessages { request, .. } => Some(*request),

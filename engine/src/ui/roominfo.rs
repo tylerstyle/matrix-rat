@@ -8149,7 +8149,7 @@ mod tests {
         while let Ok(cmd) = rx.try_recv() {
             if matches!(
                 cmd,
-                MatrixCmd::Manage(ManageCmd::DeclineKnock { room_id, user_id })
+                MatrixCmd::Manage(ManageCmd::DeclineKnock { room_id, user_id, .. })
                     if room_id == "!room:example.org" && user_id == "@carol:example.org"
             ) {
                 declined = true;

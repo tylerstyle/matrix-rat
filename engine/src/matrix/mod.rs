@@ -154,7 +154,8 @@ pub(crate) use big_upload::noted_name;
 pub use big_upload::{BigUploadCmd, BigUploadState, BigUploadUpdate, Interrupted, WaitingFile};
 pub(crate) use paging::PageError;
 pub use people::{
-    OwnProfile, OwnProfileAction, UserProfile, UserSharedRoom, UserVerifyStatus, fallback_localpart,
+    Membership, OwnProfile, OwnProfileAction, UserProfile, UserSharedRoom, UserVerifyStatus,
+    fallback_localpart,
 };
 pub use saved::{MAX_FETCH as SAVED_MAX_FETCH, SavedCmd, SavedEvent};
 #[cfg(target_family = "wasm")]
@@ -8729,6 +8730,16 @@ mod tests {
         assert_eq!(
             format!("{event:?}"),
             "Manage(Access(request 6, listed ok: false, guests ok: true))"
+        );
+        let event = MatrixEvent::Manage(ManageEvent::StepDone {
+            request: 7,
+            room_id: "!room:example.org".into(),
+            change: Change::Ban,
+            result: Err("refused by example.org".into()),
+        });
+        assert_eq!(
+            format!("{event:?}"),
+            "Manage(StepDone(request 7, Ban, ok: false))"
         );
         // Push while the browser app is closed: no key, no address, no server's words.
         let command = MatrixCmd::Push(PushCmd::Unregister {

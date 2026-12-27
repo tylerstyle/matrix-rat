@@ -1494,6 +1494,9 @@ impl fmt::Debug for Room {
 /// Effective moderation and state permissions derived from the room's power levels.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct RoomPower {
+    /// The room's power levels are here. Until then (just joined, or not opened yet) the rest
+    /// says nothing, least of all that something is not allowed: see [`Room::refusal`].
+    pub levels_known: bool,
     pub own_level: i64,
     pub own_is_creator: bool,
     pub can_redact_other: bool,
@@ -1502,6 +1505,7 @@ pub struct RoomPower {
     pub can_kick: bool,
     pub can_pin: bool,
     pub can_change_roles: bool,
+    pub can_invite: bool,
     /// May change the room's name (`m.room.name`).
     pub can_rename: bool,
     /// May change the room's topic (`m.room.topic`).
@@ -1512,6 +1516,14 @@ pub struct RoomPower {
 }
 
 impl RoomPower {
+    /// Whether an invitation is refused before its form opens: only where it is known that the
+    /// user may not invite anybody. A room's permissions come when it is opened or when they
+    /// change, so for one that was not opened yet "try again in a moment" could stand for
+    /// good: there the form opens, and the server decides.
+    pub fn may_not_invite(&self) -> bool {
+        self.levels_known && !self.can_invite
+    }
+
     pub fn is_creator(&self, user_id: &str) -> bool {
         self.creators.iter().any(|c| c == user_id)
     }
@@ -1554,6 +1566,7 @@ impl RoomPower {
 impl fmt::Debug for RoomPower {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RoomPower")
+            .field("levels_known", &self.levels_known)
             .field("own_level", &self.own_level)
             .field("own_is_creator", &self.own_is_creator)
             .field("can_redact_other", &self.can_redact_other)
@@ -1562,6 +1575,7 @@ impl fmt::Debug for RoomPower {
             .field("can_kick", &self.can_kick)
             .field("can_pin", &self.can_pin)
             .field("can_change_roles", &self.can_change_roles)
+            .field("can_invite", &self.can_invite)
             .field("can_rename", &self.can_rename)
             .field("can_set_topic", &self.can_set_topic)
             .field("users_default", &self.users_default)
@@ -1662,6 +1676,16 @@ impl Room {
         self.kind.is_pending()
     }
 
+    /// Why something that takes a right in the room is refused: `not_allowed`, unless we are
+    /// in the room and its permissions have not arrived yet.
+    pub fn refusal(&self, not_allowed: impl Into<String>) -> String {
+        if self.power.levels_known || self.is_pending() {
+            not_allowed.into()
+        } else {
+            crate::manage::PERMISSIONS_NOT_YET.to_owned()
+        }
+    }
+
     /// Whether the room has news that notifies: a number on its badge that counts.
     /// The window title adds these numbers up and the rooms bar shows these rooms.
     ///
@@ -1722,7 +1746,11 @@ fn room(name: &str, kind: RoomKind, unread: u32, messages: Vec<Message>) -> Room
         direct: kind == RoomKind::Person,
         muted: false,
         encrypted: true,
-        power: RoomPower::default(),
+        power: RoomPower {
+            levels_known: true,
+            can_invite: true,
+            ..RoomPower::default()
+        },
         pinned_ids: Vec::new(),
         bridges: Vec::new(),
         call_participants: 0,

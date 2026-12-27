@@ -401,6 +401,9 @@ impl App {
                 // Inviting needs a room to invite into; said here, so the draft stays.
                 if typed.command == RoomCommand::Invite {
                     self.open_room_or_say()?;
+                    if self.room().is_some_and(|room| room.power.may_not_invite()) {
+                        return Err(super::rooms::NO_INVITING.into());
+                    }
                 }
                 let (person, _) = self.named(typed)?;
                 let stage = if typed.command == RoomCommand::Invite {
@@ -596,7 +599,8 @@ impl App {
             }
             .into());
         }
-        let power = &self.room().ok_or("No room is open")?.power;
+        let room = self.room().ok_or("No room is open")?;
+        let power = &room.power;
         let label = person.label();
         let (allowed, popup): (bool, fn(String, String, String) -> ReasonConfirmPopup) =
             match typed.command {
@@ -649,7 +653,7 @@ impl App {
                 | RoomCommand::CatchUp
                 | RoomCommand::Help => "unban",
             };
-            return Err(format!("You are not allowed to {what} {label} here"));
+            return Err(room.refusal(format!("You are not allowed to {what} {label} here")));
         }
         let popup = popup(room_id, person.user_id.clone(), person.label_with_id());
         self.open_modal(Modal::ReasonConfirm(popup.with_reason(reason)));
@@ -666,13 +670,13 @@ impl App {
         if !self.worker_live() {
             return Err("Not connected; try again once reconnected".into());
         }
-        let power = &self.room().ok_or("No room is open")?.power;
+        let room = self.room().ok_or("No room is open")?;
         let row = match typed.command {
-            RoomCommand::Topic if !power.can_set_topic => {
-                return Err("You are not allowed to change the topic here".into());
+            RoomCommand::Topic if !room.power.can_set_topic => {
+                return Err(room.refusal("You are not allowed to change the topic here"));
             }
-            RoomCommand::RoomName if !power.can_rename => {
-                return Err("You are not allowed to rename this room".into());
+            RoomCommand::RoomName if !room.power.can_rename => {
+                return Err(room.refusal("You are not allowed to rename this room"));
             }
             RoomCommand::Topic => InfoRow::Topic,
             RoomCommand::RoomName => InfoRow::Name,
@@ -986,10 +990,12 @@ mod tests {
 
         fn power(moderator: bool) -> RoomPower {
             let mut power = RoomPower {
+                levels_known: true,
                 own_level: if moderator { 50 } else { 0 },
                 can_ban: moderator,
                 can_unban: moderator,
                 can_kick: moderator,
+                can_invite: moderator,
                 can_rename: moderator,
                 can_set_topic: moderator,
                 ..RoomPower::default()
@@ -1085,7 +1091,7 @@ mod tests {
             app.on_event(key(KeyCode::Enter));
             assert!(matches!(
                 sent(&mut commands).as_slice(),
-                [MatrixCmd::Manage(ManageCmd::Kick { room_id, user_id, reason: Some(reason) })]
+                [MatrixCmd::Manage(ManageCmd::Kick { room_id, user_id, reason: Some(reason), .. })]
                     if room_id == ROOM && user_id == BOB && reason == "being rude"
             ));
 
@@ -1125,9 +1131,38 @@ mod tests {
             assert_eq!(toast(&app), "You are not allowed to change the topic here");
             run(&mut app, "/roomname Rodents");
             assert_eq!(toast(&app), "You are not allowed to rename this room");
+            run(&mut app, "/invite bob");
+            assert_eq!(toast(&app), "You are not allowed to invite people here");
             assert!(app.modal.is_none());
-            assert_eq!(app.composer.text(), "/roomname Rodents");
+            assert_eq!(app.composer.text(), "/invite bob");
             assert!(sent(&mut commands).is_empty());
+        }
+
+        /// Just joined, the room's permissions may not be here yet: nobody says then that
+        /// something is not allowed.
+        #[test]
+        fn until_the_permissions_arrive_nothing_is_said_to_be_forbidden() {
+            let (mut app, mut commands) = connected(false);
+            app.on_matrix(MatrixEvent::RoomPower {
+                room_id: ROOM.into(),
+                power: RoomPower::default(),
+            });
+            for command in [
+                "/kick bob",
+                "/ban bob",
+                "/unban @dave:example.org",
+                "/topic New topic",
+                "/roomname Rodents",
+            ] {
+                run(&mut app, command);
+                assert_eq!(toast(&app), crate::manage::PERMISSIONS_NOT_YET, "{command}");
+                assert_eq!(app.composer.text(), command);
+            }
+            assert!(app.modal.is_none());
+            assert!(sent(&mut commands).is_empty());
+            // Whom we ignore is about us, not about the room.
+            run(&mut app, "/ignore bob");
+            assert!(matches!(app.modal, Some(Modal::UserInfo(_))));
         }
 
         #[test]
@@ -1208,7 +1243,7 @@ mod tests {
 
         #[test]
         fn invite_and_direct_chats_go_through_their_forms() {
-            let (mut app, mut commands) = connected(false);
+            let (mut app, mut commands) = connected(true);
             run(&mut app, "/invite @dave:example.org");
             // Filled in, and not sent before the form has said what of the past goes along
             // and Enter was pressed on that.

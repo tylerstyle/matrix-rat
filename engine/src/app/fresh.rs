@@ -1571,6 +1571,7 @@ const STAYS: &[Stays] = &[
             "images.spinner",
             "images.viewer_seq",
             "keywords.next_watch",
+            "manage.requests",
             "modal_gen",
             "next_gen",
             "next_paste_id",

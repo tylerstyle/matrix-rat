@@ -45,6 +45,8 @@ mod once;
 mod palette;
 mod paste_picture;
 mod people;
+#[cfg(test)]
+mod person;
 mod picked;
 #[cfg(test)]
 mod platform;
@@ -4850,7 +4852,7 @@ impl App {
         offline_drafts.clear_owner_if_empty();
         *unread = Default::default();
         *complete = Default::default();
-        *manage = Default::default();
+        manage.reset_session();
         *own_profile = None;
         pending_pastes.clear();
         *pending_jump = None;
@@ -8273,8 +8275,12 @@ impl App {
             MatrixEvent::Source { request, result } => self.on_event_source(request, result),
             MatrixEvent::EditHistory { request, result } => self.on_edit_history(request, result),
             MatrixEvent::RoomPower { room_id, power } => {
+                let known = power.levels_known;
                 if let Some(room) = self.rooms.iter_mut().find(|r| r.id == room_id) {
                     room.power = power;
+                }
+                if known {
+                    self.on_permissions_arrived(&room_id);
                 }
             }
             MatrixEvent::RoomBridges { room_id, networks } => {
