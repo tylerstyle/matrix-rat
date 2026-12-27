@@ -968,13 +968,13 @@ pub(super) fn say(
                 StateEventType::RoomAvatar => "changed the room picture",
                 StateEventType::RoomEncryption => "changed encryption (now on)",
                 StateEventType::RoomCreate if continues => {
+                    message.continues = true;
                     "created this room to continue an older one"
                 }
                 StateEventType::RoomCreate => "created the room",
                 // Power levels, join rules and the like: noise in a chat view.
                 _ => return None,
             };
-            message.continues = continues;
             message.subject = subject(&message);
             system(&mut message, format!("{} {did}", shown()));
         }
@@ -1693,6 +1693,26 @@ mod tests {
             content,
             prev_content: None,
         })
+    }
+
+    /// Only the creation of a room leads back to an older one, whatever is said of another
+    /// event.
+    #[test]
+    fn nothing_but_the_creation_of_a_room_continues_an_older_one() {
+        let nobody = HashSet::new();
+        let ann = matrix_sdk::ruma::user_id!("@ann:example.org");
+        let continues = |what: StateEventType| {
+            let says = Says::State {
+                what,
+                continues: true,
+            };
+            let profile = TimelineDetails::Unavailable;
+            say(Message::default(), says, ann, &profile, ann, &nobody).map(|m| m.continues)
+        };
+        assert_eq!(continues(StateEventType::RoomCreate), Some(true));
+        assert_eq!(continues(StateEventType::RoomName), Some(false));
+        assert_eq!(continues(StateEventType::RoomEncryption), Some(false));
+        assert_eq!(continues(StateEventType::RoomJoinRules), None);
     }
 
     /// A room made by an upgrade leads back to the old room; one made from nothing does
