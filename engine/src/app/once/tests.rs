@@ -213,6 +213,43 @@ fn a_held_key_does_once_what_a_window_has_it_for() {
     none(&wrong);
 }
 
+/// What moves in a window, and what is typed there, goes as far as if the key were pressed as
+/// often.
+#[test]
+fn a_held_key_goes_on_through_a_window_and_in_its_field() {
+    let mut wrong = Vec::new();
+    for window in fixtures().into_iter().chain(extra_sweep_fixtures()) {
+        let start = || {
+            let mut browser = Browser::new();
+            (window.setup)(&mut browser.app);
+            browser.shown();
+            browser
+        };
+        // (There the first press is the key that was asked for.)
+        if start().app.is_keybinds_capturing() {
+            continue;
+        }
+        for name in ["down", "up", "pagedown", "pageup", "x", "backspace"] {
+            let key = named(name);
+            let field = start().app.target_text().is_some_and(|it| !it.1.is_empty());
+            if matches!(name, "x" | "backspace") && !field {
+                continue;
+            }
+            let mut held = start();
+            held.hold(key, TIMES);
+            let mut pressed = start();
+            for _ in 0..=TIMES {
+                pressed.hold(key, 0);
+                pressed.shown();
+            }
+            if held.outcome() != pressed.outcome() {
+                wrong.push(format!("{}: {name}", window.name));
+            }
+        }
+    }
+    none(&wrong);
+}
+
 #[test]
 fn a_held_space_or_arrow_turns_a_switch_once_and_an_arrow_goes_on_through_a_choice() {
     let at = |setting| {
