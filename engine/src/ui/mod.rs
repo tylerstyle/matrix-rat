@@ -3394,7 +3394,6 @@ mod tests {
             input: LineEdit::new(),
             focus: 0,
             selected: 0,
-            confirm_delete: None,
             error: None,
             notice: None,
         });
@@ -6184,7 +6183,6 @@ mod tests {
                 ],
                 selected: 0,
                 scroll: 0,
-                confirm_last_admin: false,
             });
             app.modal = Some(Modal::RoomInfo(Box::new(info)));
             let v = render(&mut app, 36, 24);

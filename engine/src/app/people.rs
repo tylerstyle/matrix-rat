@@ -1,6 +1,7 @@
 //! UI handlers and worker integration for User Info and Own Profile popups.
 
 use super::App;
+use super::question::By;
 use crate::action::Pane;
 use crate::complete::MentionMark;
 use crate::files::Source;
@@ -220,6 +221,9 @@ impl App {
                     popup.own_is_creator = profile.own_is_creator;
                     popup.own_power_level = profile.own_power_level;
                     popup.admin_count = profile.admin_count;
+                    if let Some(chooser) = &mut popup.role_chooser {
+                        chooser.admin_count = profile.admin_count;
+                    }
                 }
                 if popup.error.is_none()
                     && popup.notice.is_none()
@@ -235,8 +239,6 @@ impl App {
                 {
                     popup.selected = idx;
                 } else {
-                    // The row that asked is gone, and its question with it.
-                    popup.confirm = None;
                     popup.selected = popup.selected.min(rows.len().saturating_sub(1));
                 }
                 popup.close_what_is_not_offered(&rows);
@@ -318,8 +320,8 @@ impl App {
             .position(|r| *r == UserInfoRow::Action(UserAction::DirectChat))
         {
             popup.select(idx, &ctx);
+            self.row_asks(Confirm::NewChat(user_id.to_owned()), By::Itself);
         }
-        popup.ask(Confirm::NewChat(user_id.to_owned()));
         true
     }
 
@@ -387,13 +389,13 @@ impl App {
     }
 
     pub(super) fn escape_user_info(&mut self) {
+        if self.escapes_question() {
+            return;
+        }
         let Some(Modal::UserInfo(popup)) = &mut self.modal else {
             return;
         };
-        if popup.ban_prompt.take().is_some()
-            || popup.role_chooser.take().is_some()
-            || popup.confirm.take().is_some()
-        {
+        if popup.ban_prompt.take().is_some() || popup.role_chooser.take().is_some() {
             return;
         }
         self.modal = None;
@@ -474,6 +476,7 @@ impl App {
         let user_id = popup.user_id.clone();
         popup.error = None;
         popup.notice = Some("Copied Matrix ID".to_owned());
+        self.asking.withdraw();
         self.pending_copy = Some(user_id.into());
         self.show_toast("Matrix ID copied");
     }
@@ -554,6 +557,9 @@ impl App {
         let Some(Modal::UserInfo(popup)) = &mut self.modal else {
             return;
         };
+        if popup.busy.is_some() {
+            return;
+        }
         let Some(chooser) = popup.role_chooser.as_mut() else {
             return;
         };
@@ -564,11 +570,16 @@ impl App {
             popup.role_chooser = None;
             return;
         }
-        if chooser.needs_last_admin_confirm(level) && !chooser.confirm_last_admin {
-            chooser.confirm_last_admin = true;
+        let (user_id, asks) = (
+            chooser.user_id.clone(),
+            chooser.needs_last_admin_confirm(level),
+        );
+        if asks && !self.last_admin_pressed(&user_id, level) {
             return;
         }
-        let user_id = chooser.user_id.clone();
+        let Some(Modal::UserInfo(popup)) = &mut self.modal else {
+            return;
+        };
         popup.role_chooser = None;
         if !connected {
             popup.error = Some(offline_reason.to_owned());
@@ -608,10 +619,7 @@ impl App {
                     return;
                 };
                 let Some(room_idx) = self.rooms.iter().position(|r| r.id == room_id) else {
-                    if let Some(Modal::UserInfo(popup)) = &mut self.modal {
-                        popup.error = Some("That room is not in your room list yet.".to_owned());
-                    }
-                    return;
+                    return self.refuse("That room is not in your room list yet.");
                 };
                 self.modal = None;
                 self.show_room(room_idx);
@@ -627,9 +635,8 @@ impl App {
                     if let Some(Modal::UserInfo(popup)) = &mut self.modal {
                         popup.clear_subprompts();
                         popup.notice = None;
-                        popup.error = Some(reason.to_owned());
                     }
-                    return;
+                    return self.refuse(reason);
                 }
                 // Nothing can be sent now: what sends something says why instead, once its
                 // question is answered, and is not busy waiting for an answer.
@@ -643,14 +650,19 @@ impl App {
                         popup.error = None;
                         popup.notice = None;
                         let user_id = popup.user_id.clone();
-                        let confirmed = std::mem::take(&mut popup.confirm);
                         if let Some(reason) = offline {
-                            popup.error = Some(reason.to_owned());
+                            return self.refuse(reason);
+                        }
+                        let question = Confirm::NewChat(user_id.clone());
+                        if self.row_question() == Some(&question) {
+                            if self.row_pressed(question) {
+                                self.start_chat_with(&user_id);
+                            }
                             return;
                         }
-                        if confirmed == Some(Confirm::NewChat(user_id.clone())) {
-                            return self.start_chat_with(&user_id);
-                        }
+                        let Some(Modal::UserInfo(popup)) = &mut self.modal else {
+                            return;
+                        };
                         popup.wait_for(UserPending::Chat(request), "Opening the chat…");
                         self.manage(ManageCmd::DirectChat {
                             request,
@@ -710,21 +722,15 @@ impl App {
                         }
                     }
                     UserAction::Verify => {
-                        if !self.worker_live() {
-                            let reason = self.offline_or_demo_reason();
-                            if let Some(Modal::UserInfo(popup)) = &mut self.modal {
-                                popup.clear_subprompts();
-                                popup.error = Some(reason.to_owned());
-                            }
-                            return;
-                        }
-                        if self.verify.active().is_some() {
-                            if let Some(Modal::UserInfo(popup)) = &mut self.modal {
-                                popup.clear_subprompts();
-                                popup.error =
-                                    Some("Finish the active verification first.".to_owned());
-                            }
-                            return;
+                        let refusal = if let Some(reason) = offline {
+                            Some(reason)
+                        } else {
+                            let active = self.verify.active().is_some();
+                            active.then_some("Finish the active verification first.")
+                        };
+                        if let Some(reason) = refusal {
+                            self.clear_subprompts();
+                            return self.refuse(reason);
                         }
                         let user_id = {
                             let Some(Modal::UserInfo(popup)) = &mut self.modal else {
@@ -741,28 +747,22 @@ impl App {
                     }
                     UserAction::IgnoreToggle => {
                         let ignore_target = !ctx.ignored;
-                        let expected = if ignore_target {
+                        let question = if ignore_target {
                             Confirm::Ignore(ctx_uid.clone())
                         } else {
                             Confirm::Unignore(ctx_uid.clone())
                         };
-                        let confirmed = {
-                            let Some(Modal::UserInfo(popup)) = &mut self.modal else {
-                                return;
-                            };
+                        if let Some(Modal::UserInfo(popup)) = &mut self.modal {
                             popup.error = None;
                             popup.notice = None;
-                            popup.ban_prompt = None;
-                            popup.role_chooser = None;
-                            if popup.confirm.as_ref() != Some(&expected) {
-                                popup.ask(expected);
-                                return;
-                            }
-                            popup.confirm = None;
-                            if let Some(reason) = offline {
-                                popup.error = Some(reason.to_owned());
-                                return;
-                            }
+                        }
+                        if !self.row_pressed(question) {
+                            return;
+                        }
+                        if let Some(reason) = offline {
+                            return self.refuse(reason);
+                        }
+                        if let Some(Modal::UserInfo(popup)) = &mut self.modal {
                             popup.wait_for(
                                 UserPending::Ignore(ignore_target),
                                 if ignore_target {
@@ -771,9 +771,8 @@ impl App {
                                     "Unignoring…"
                                 },
                             );
-                            popup.user_id.clone()
-                        };
-                        self.send_ignore_user(confirmed, ignore_target);
+                        }
+                        self.send_ignore_user(ctx_uid, ignore_target);
                     }
                     UserAction::Role => {
                         if let Some(Modal::UserInfo(popup)) = &mut self.modal {
@@ -787,25 +786,21 @@ impl App {
                             };
                             popup.error = None;
                             popup.notice = None;
-                            let Some(member) = popup.effective_member().cloned() else {
+                            let Some(member) = popup.effective_member() else {
                                 return;
                             };
                             if !member.removable {
-                                popup.confirm = None;
-                                popup.error =
-                                    Some("You are not allowed to remove this member.".to_owned());
+                                return self.refuse("You are not allowed to remove this member.");
+                            }
+                            if !self.row_pressed(Confirm::Remove(ctx_uid)) {
                                 return;
                             }
-                            let expected = Confirm::Remove(popup.user_id.clone());
-                            if popup.confirm.as_ref() != Some(&expected) {
-                                popup.ask(expected);
-                                return;
-                            }
-                            popup.confirm = None;
                             if let Some(reason) = offline {
-                                popup.error = Some(reason.to_owned());
-                                return;
+                                return self.refuse(reason);
                             }
+                            let Some(Modal::UserInfo(popup)) = &mut self.modal else {
+                                return;
+                            };
                             let Some(room_id) = popup.room_id.clone() else {
                                 popup.error = Some("No room context is active.".to_owned());
                                 return;
@@ -828,9 +823,7 @@ impl App {
                                 .is_some_and(|member| member.bannable);
                             if !can_ban {
                                 popup.clear_subprompts();
-                                popup.error =
-                                    Some("You are not allowed to ban this member.".to_owned());
-                                return;
+                                return self.refuse("You are not allowed to ban this member.");
                             }
                             popup.open_ban_prompt();
                         }
@@ -846,21 +839,17 @@ impl App {
                                 .effective_member()
                                 .is_some_and(|member| member.unbannable);
                             if !can_unban {
-                                popup.confirm = None;
-                                popup.error =
-                                    Some("You are not allowed to unban this user.".to_owned());
+                                return self.refuse("You are not allowed to unban this user.");
+                            }
+                            if !self.row_pressed(Confirm::Unban(ctx_uid)) {
                                 return;
                             }
-                            let expected = Confirm::Unban(popup.user_id.clone());
-                            if popup.confirm.as_ref() != Some(&expected) {
-                                popup.ask(expected);
-                                return;
-                            }
-                            popup.confirm = None;
                             if let Some(reason) = offline {
-                                popup.error = Some(reason.to_owned());
-                                return;
+                                return self.refuse(reason);
                             }
+                            let Some(Modal::UserInfo(popup)) = &mut self.modal else {
+                                return;
+                            };
                             let Some(room_id) = popup.room_id.clone() else {
                                 popup.error = Some("No room context is active.".to_owned());
                                 return;
@@ -1585,7 +1574,9 @@ mod tests {
     };
     use crate::modal::Setting;
     use crate::model::{ItemRef, Message};
+    use crate::time::given::GivenClock;
     use crate::ui;
+    use crate::verify::GUARD;
 
     const ROOM: &str = "!rats:example.org";
     const OTHER: &str = "!other:example.org";
@@ -1892,6 +1883,7 @@ mod tests {
 
     #[test]
     fn user_info_actions_dm_mention_verify_ignore_copy_and_shared_rooms() {
+        let clock = GivenClock::start();
         let (mut app, mut terminal, mut commands) = connected();
         app.open_user_info(BOB.into(), Some(ROOM.into()), Some("Bob".into()));
         let req = match drain_cmds(&mut commands).pop() {
@@ -1968,6 +1960,7 @@ mod tests {
             user_id: BOB.into(),
         }));
         find(&screen(&mut app, &mut terminal), "Enter again to start one");
+        clock.pass(GUARD);
         app.on_event(key(KeyCode::Enter));
         assert!(matches!(
             drain_cmds(&mut commands).as_slice(),
@@ -2300,11 +2293,19 @@ mod tests {
             app.on_matrix(MatrixEvent::SessionRestarting);
             assert!(!app.worker_live());
             drain_cmds(&mut commands);
+            let row = UserInfoRow::Action(action);
+            let ctx = app.user_info_ctx(BOB);
+            let Some(Modal::UserInfo(popup)) = &mut app.modal else {
+                panic!("user info is not open");
+            };
+            let at = popup.rows(&ctx).iter().position(|it| *it == row);
+            popup.select(at.expect("it has that row"), &ctx);
             let act = |app: &mut App| {
-                app.activate_user_info_row(UserInfoRow::Action(action));
+                app.activate_user_info_row(row);
                 if asks {
                     assert!(app.window_asks().is_some(), "{what}: it did not ask");
-                    app.activate_user_info_row(UserInfoRow::Action(action));
+                    app.is_seen();
+                    app.activate_user_info_row(row);
                 }
             };
             act(&mut app);
