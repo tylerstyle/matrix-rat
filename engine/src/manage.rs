@@ -2869,8 +2869,22 @@ impl InfoPopup {
         }
     }
 
-    /// What somebody in the room is called, or who asks to join: with their ID where somebody
-    /// else there goes by the same name.
+    /// What somebody in the room is called, or who asks to join. Empty where they have no name,
+    /// or are not there.
+    pub fn name_of(&self, user_id: &str) -> &str {
+        let Some(details) = &self.details else {
+            return "";
+        };
+        let members = details.members.iter().map(|it| (&it.user_id, &it.name));
+        let requests = details.knock_requests.iter();
+        let mut everybody = members.chain(requests.map(|it| (&it.user_id, &it.name)));
+        everybody
+            .find(|(id, _)| *id == user_id)
+            .map_or("", |(_, name)| name.as_str())
+    }
+
+    /// The same, with their ID where somebody else there goes by the same name, and their ID
+    /// where they have none.
     pub fn label(&self, user_id: &str) -> String {
         let Some(details) = &self.details else {
             return user_id.to_owned();
@@ -2880,15 +2894,14 @@ impl InfoPopup {
             .knock_requests
             .iter()
             .map(|it| (&it.user_id, &it.name));
-        let everybody = members.chain(requests);
-        let named = everybody.clone().find(|(id, _)| *id == user_id);
-        let Some((_, name)) = named.filter(|(_, name)| !name.is_empty()) else {
+        let name = self.name_of(user_id);
+        if name.is_empty() {
             return user_id.to_owned();
-        };
-        let mut others = everybody.filter(|(id, _)| *id != user_id);
+        }
+        let mut others = members.chain(requests).filter(|(id, _)| *id != user_id);
         match others.any(|(_, other)| other == name) {
             true => disambiguated(name, user_id),
-            false => name.clone(),
+            false => name.to_owned(),
         }
     }
 

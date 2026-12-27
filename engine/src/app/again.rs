@@ -1227,6 +1227,15 @@ fn inner_window(screen: &Screen) -> Option<Rect> {
     Some(window.inner(Margin::new(2, 1)))
 }
 
+/// The first row of the open window: its frame, with the title.
+fn title_of_window(screen: &Screen) -> String {
+    let buffer = screen.terminal.backend().buffer();
+    let window = inner_window(screen).unwrap_or_default();
+    let columns = window.left()..window.right();
+    let above = window.y.saturating_sub(1);
+    columns.map(|x| buffer[(x, above)].symbol()).collect()
+}
+
 /// The words in the open window, one space between them.
 fn words_in_window(screen: &Screen) -> String {
     let buffer = screen.terminal.backend().buffer();
@@ -2986,6 +2995,7 @@ fn words_where_it_asks(screen: &Screen) -> String {
 #[test]
 fn a_question_is_open_only_where_it_can_be_read() {
     let mut asked = std::collections::BTreeMap::new();
+    let mut named = std::collections::BTreeSet::new();
     let mut look = |what: &'static str, screen: &Screen, size: (u16, u16)| {
         let text = format!("{what}, {size:?}\n{}", screen.text());
         let words = words_where_it_asks(screen);
@@ -2999,6 +3009,12 @@ fn a_question_is_open_only_where_it_can_be_read() {
         };
         *yes += 1;
         assert!(words.contains(&question), "{question}: {text}");
+        // Nobody gets a role for good, or is removed, without being named.
+        if let Some(About::Raise { .. } | About::Row(Confirm::Remove(_))) = screen.app.question() {
+            let title = title_of_window(screen);
+            assert!(title.contains("Bob"), "{title}: {text}");
+            named.insert(what);
+        }
         let chooser = match &screen.app.modal {
             Some(Modal::RoomInfo(info)) => info.role_chooser.as_ref(),
             Some(Modal::UserInfo(popup)) => popup.role_chooser.as_ref(),
@@ -3028,6 +3044,8 @@ fn a_question_is_open_only_where_it_can_be_read() {
     }
     let both = |(yes, no): &(i32, i32)| *yes > 0 && *no > 0;
     assert!(asked.values().all(both), "{asked:?}");
+    assert!(named.contains("an admin to be"), "{named:?}");
+    assert!(named.contains("an admin to be in user info"), "{named:?}");
 }
 
 /// The window gets so low that the rows of the request fill it: no line is left to ask on, and

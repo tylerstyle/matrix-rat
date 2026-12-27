@@ -9,8 +9,8 @@ use super::hit::{HitId, InputTarget};
 use super::image::{Avatar, avatar_tile, draw_avatar};
 use super::modal::{button, centered, field, popup, row};
 use super::roominfo::{
-    BAN_PROMPT_ROWS, RoleQuestion, RoleRows, Words, ask, draw_ban_prompt, draw_role_chooser,
-    draw_words, more_after,
+    BAN_PROMPT_ROWS, RoleQuestion, RoleRows, Words, ask, at_stake, draw_ban_prompt,
+    draw_role_chooser, draw_words, more_after, title_naming, title_room,
 };
 use crate::app::App;
 use crate::app::question::About;
@@ -52,7 +52,16 @@ pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut U
     } else {
         "↑↓ select · Enter · c copy ID · Esc close"
     };
-    let inner = popup(frame, app, area, rect, "User info", footer);
+    let title = match at_stake(app, info.ban_prompt.as_ref()) {
+        Some(user_id) => title_naming(
+            "User info",
+            &info.display_name(),
+            &user_id,
+            title_room(rect),
+        ),
+        None => "User info".to_owned(),
+    };
+    let inner = popup(frame, app, area, rect, &title, footer);
     let theme = app.theme.clone();
     if inner.width < 10 || inner.height == 0 {
         return;

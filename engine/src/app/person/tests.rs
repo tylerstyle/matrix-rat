@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use ratatui::layout::Rect;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::super::App;
@@ -23,8 +24,9 @@ use crate::matrix::{
 use crate::modal::Modal;
 use crate::model::{ItemRef, Message, RoomKind, RoomPower};
 use crate::people::{UserAction, UserInfoCtx, UserInfoPopup, UserInfoRow};
-use crate::person::Own;
+use crate::person::{Own, PersonStep};
 use crate::ui;
+use crate::ui::hit::HitId;
 
 const ROOM: &str = "!rats:example.org";
 const ME: &str = "@alice:example.org";
@@ -300,6 +302,10 @@ impl Seat {
             Some((crate::text::width(&line[..byte]) as u16, row as u16))
         });
         let (column, row) = found.unwrap_or_else(|| panic!("{words:?} is not on screen:\n{text}"));
+        self.click(column, row);
+    }
+
+    fn click(&mut self, column: u16, row: u16) {
         self.app.clicks_apart();
         self.app.on_event(InputEvent::Mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
@@ -385,24 +391,38 @@ fn a_level_of_its_own_stands_among_the_roles_by_its_height() {
     }
 }
 
+/// Where the open window is.
+fn window(seat: &Seat) -> Rect {
+    let last_row = seat.app.hits.last_rect_of(HitId::PopupEscape).unwrap();
+    // (The key bar has such a target, too.)
+    let is_window = |(at, target): &&(Rect, HitId)| {
+        *target == HitId::Overlay && at.bottom() == last_row.bottom()
+    };
+    seat.app.hits.entries().iter().find(is_window).unwrap().0
+}
+
+/// What the row `y` of the screen says between the edges of the open window.
+fn window_row(seat: &Seat, y: u16) -> String {
+    let (screen, at) = (seat.terminal.backend().buffer(), window(seat));
+    let columns = at.x + 1..at.right() - 1;
+    columns.map(|x| screen[(x, y)].symbol()).collect()
+}
+
 /// The words inside the open window, whatever rows they stand in.
 fn words_in_window(seat: &Seat) -> String {
-    let screen = seat.terminal.backend().buffer();
-    let at = |x, y| screen[(x, y)].symbol();
-    let row = |y, from, to| (from..to).map(|x| at(x, y)).collect::<String>();
-    let area = screen.area;
-    let titled = |x, y| {
-        let title = row(y, x + 1, area.width);
-        at(x, y) == "╭" && (title.starts_with(" Room info") || title.starts_with(" User info"))
-    };
-    let mut corners = (0..area.height).flat_map(|y| (0..area.width).map(move |x| (x, y)));
-    let (left, top) = corners.find(|(x, y)| titled(*x, *y)).expect("a window");
-    let right = (left..area.width).find(|x| at(*x, top) == "╮").unwrap();
-    let rows = (top + 1..area.height).take_while(|y| at(left, *y) == "│");
-    let rows: Vec<String> = rows.map(|y| row(y, left + 1, right)).collect();
+    let at = window(seat);
+    let rows: Vec<String> = (at.y + 1..at.bottom() - 1)
+        .map(|y| window_row(seat, y))
+        .collect();
     let rows = rows.join(" ");
     let words: Vec<&str> = rows.split_whitespace().collect();
     words.join(" ")
+}
+
+/// The title of the open window.
+fn title(seat: &Seat) -> String {
+    let row = window_row(seat, window(seat).y);
+    row.trim_end_matches('─').trim().to_owned()
 }
 
 /// Before somebody becomes an admin, or gets a role that we could not take back, it is asked
@@ -494,11 +514,9 @@ fn it_is_asked_before_somebody_becomes_an_admin_or_as_high_as_we_are() {
                             assert_eq!(behind, None, "{what}\n{}", seat.text());
                         }
                     }
-                    // Whom it is about stands there, too, in the heading or in the list, but
-                    // where the words need all rows but one.
-                    if size.1 > 12 {
-                        assert!(text.contains("Bob"), "{what}\n{}", seat.text());
-                    }
+                    // Whom it is about can be read wherever it is asked.
+                    let title = title(&seat);
+                    assert!(title.contains("Bob (@bob:"), "{what}\n{}", seat.text());
                     assert_eq!(line(&seat), before, "{what}\n{}", seat.text());
                     choose(&mut seat);
                 }
@@ -513,6 +531,77 @@ fn it_is_asked_before_somebody_becomes_an_admin_or_as_high_as_we_are() {
                 };
                 assert_eq!(level, role, "{what}");
             }
+        }
+    }
+}
+
+/// Whoever is to get a role, to be removed or banned is named in the title while that is asked or
+/// the reason is typed, with the beginning of their ID: also where two go by one name, where a
+/// name is very long, and where the window has room for little else. Then the title is as it was.
+#[test]
+fn whoever_something_is_about_to_be_done_to_is_named_in_the_title() {
+    let sizes = SIZES.into_iter().chain([(36, 23), (24, 12), (22, 9)]);
+    let names = [
+        ("Bob", "Bob"),
+        ("Alice", "Alice"),
+        ("Bartholomew of the seven long rivers and more", "Bartholom"),
+        ("Bob\u{202e}\nof the rats", "Bob of the"),
+        ("", "@bob:"),
+    ];
+    for (place, size) in PLACES
+        .into_iter()
+        .flat_map(|place| sizes.clone().map(move |size| (place, size)))
+    {
+        let steps = [
+            (PersonStep::Role, UserAction::Role),
+            (PersonStep::Remove, UserAction::Kick),
+            (PersonStep::Ban, UserAction::Ban),
+        ];
+        for ((name, start), (step, action)) in names
+            .into_iter()
+            .flat_map(|name| steps.map(|step| (name, step)))
+        {
+            let what = format!("{name:?} {step:?} {place:?} {size:?}");
+            let mut member = bob(0);
+            member.name = name.into();
+            let mut seat = Seat::at(place, size, &member);
+            let quiet = title(&seat);
+            assert!(
+                ["Room info", "User info"].contains(&&*quiet),
+                "{what}: {quiet}"
+            );
+            match place {
+                Place::RoomInfo => {
+                    seat.app.person_pressed(step);
+                    seat.draw();
+                }
+                Place::UserInfo => seat.choose(action),
+            }
+            if step == PersonStep::Role {
+                assert_eq!(title(&seat), quiet, "{what}");
+                seat.key(KeyCode::Up);
+                seat.key(KeyCode::Up);
+                seat.key(KeyCode::Enter);
+            }
+            let asks = ui::question_words(&seat.app).is_some();
+            // (The lowest window has no room for the question about a role.)
+            if step != PersonStep::Ban && !asks {
+                assert!(size.0 < 36, "{what}\n{}", seat.text());
+                assert!(seat.sent().is_empty(), "{what}");
+                continue;
+            }
+            let named = title(&seat);
+            // (User info was opened with a name.)
+            let start = match (name, place) {
+                ("", Place::UserInfo) => "Bob",
+                _ => start,
+            };
+            assert!(named.contains(start), "{what}: {named}\n{}", seat.text());
+            if size.0 >= 36 {
+                assert!(named.contains("@bob:"), "{what}: {named}\n{}", seat.text());
+            }
+            seat.key(KeyCode::Esc);
+            assert_eq!(title(&seat), quiet, "{what}");
         }
     }
 }
@@ -1038,7 +1127,12 @@ fn whom_it_is_about_is_told_by_the_id_where_two_have_one_name() {
             details.knock_requests = vec![request(other_request)];
             let mut seat = Seat::at(Place::RoomInfo, (100, 30), &bob(0));
             seat.told(details);
-            let named = |seat: &Seat| seat.text().matches("Bob (@bob:example.org)").count();
+            // (Not the title, which names whom it is about in any case.)
+            let named = |seat: &Seat| {
+                words_in_window(seat)
+                    .matches("Bob (@bob:example.org)")
+                    .count()
+            };
             assert_eq!(named(&seat), 0, "{}", seat.text());
             seat.press(code, mods);
             assert_eq!(named(&seat) == 1, twice, "{code:?}\n{}", seat.text());

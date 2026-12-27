@@ -1953,7 +1953,11 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
     } else {
         "Room info"
     };
-    let inner = popup(frame, app, area, rect, title, footer);
+    let title = match at_stake(app, info.ban_prompt.as_ref()) {
+        Some(user_id) => title_naming(title, info.name_of(&user_id), &user_id, title_room(rect)),
+        None => title.to_owned(),
+    };
+    let inner = popup(frame, app, area, rect, &title, footer);
     let theme = app.theme.clone();
     if inner.width < 8 || inner.height == 0 {
         return;
@@ -3838,6 +3842,56 @@ impl RoleRows {
     pub(super) fn all(self) -> usize {
         self.options + self.asked + usize::from(self.heading) + usize::from(self.rule)
     }
+}
+
+/// Whom the window is about to do something to that nobody simply takes back: they get a role,
+/// are removed, or are to be banned.
+pub(super) fn at_stake(app: &App, ban: Option<&BanPrompt>) -> Option<String> {
+    match app.question() {
+        Some(About::Raise { user_id, .. } | About::Row(Confirm::Remove(user_id))) => {
+            Some(user_id.clone())
+        }
+        _ => ban.map(|it| it.user_id.clone()),
+    }
+}
+
+/// The columns that the title has in the frame of a window.
+pub(super) fn title_room(rect: Rect) -> usize {
+    // (The corners, and a space on either side.)
+    usize::from(rect.width).saturating_sub(4)
+}
+
+/// The title of the window `what` while something is at stake for somebody: whom it is about
+/// can be read there however few rows the window has. Two people can go by one name, so the
+/// beginning of the ID stands beside it, but in the narrowest windows.
+pub(super) fn title_naming(what: &str, name: &str, user_id: &str, room: usize) -> String {
+    /// So much of a name and of an ID is left at least.
+    const START: usize = 12;
+    let (name, id) = (sanitize_line(name), sanitize_line(user_id));
+    if crate::text::is_blank(&name) || name == id {
+        let whole = format!("{what} · {id}");
+        return if width(&whole) <= room {
+            whole
+        } else {
+            truncate(&id, room)
+        };
+    }
+    let id_start = width(&id).min(START);
+    // (Three for the space and the brackets around the ID.)
+    let name_start = width(&name).min(START);
+    let left = room.checked_sub(id_start + 3);
+    let Some(for_name) = left.filter(|left| *left >= name_start) else {
+        return truncate(&name, room);
+    };
+    let name = truncate(&name, for_name);
+    let whole = format!("{what} · {name}");
+    let front = if width(&whole) <= for_name {
+        whole
+    } else {
+        name
+    };
+    let id = truncate(&id, room - width(&front) - 3);
+    format!("{front} ({id})")
 }
 
 /// What is asked in the list of roles before the chosen one is given.
@@ -5859,6 +5913,47 @@ mod tests {
                 }
             }
             assert_eq!(asked, (chosen + 1..=8).collect::<Vec<_>>(), "{label}");
+        }
+    }
+
+    /// The name comes first, then the beginning of the ID, then which window it is: each as far as
+    /// the columns go, and never more of them than there are.
+    #[test]
+    fn a_title_names_somebody_in_any_number_of_columns() {
+        let title =
+            |name: &str, room: usize| title_naming("Room info", name, "@bob:example.org", room);
+        for (name, room, expected) in [
+            ("Bob", 80, "Room info · Bob (@bob:example.org)"),
+            ("Bob", 34, "Room info · Bob (@bob:example.org)"),
+            ("Bob", 33, "Room info · Bob (@bob:example.o…)"),
+            ("Bob", 30, "Room info · Bob (@bob:exampl…)"),
+            ("Bob", 29, "Bob (@bob:example.org)"),
+            ("Bob", 18, "Bob (@bob:exampl…)"),
+            ("Bob", 17, "Bob"),
+            ("Bob", 2, "B…"),
+            (
+                "Bob of the seven rivers",
+                30,
+                "Bob of the sev… (@bob:exampl…)",
+            ),
+            ("Bob of the seven rivers", 20, "Bob of the seven ri…"),
+            ("", 30, "Room info · @bob:example.org"),
+            ("", 20, "@bob:example.org"),
+            ("@bob:example.org", 80, "Room info · @bob:example.org"),
+        ] {
+            assert_eq!(title(name, room), expected, "{name:?} {room}");
+        }
+        for name in [
+            "Bob",
+            "",
+            "日本語のとても長い名前です",
+            "B\u{202e}ob\tof\nthe rats",
+        ] {
+            for room in 0..90 {
+                let title = title(name, room);
+                assert!(width(&title) <= room, "{name:?} {room}: {title}");
+                assert!(!title.contains(['\u{202e}', '\n', '\t']), "{room}");
+            }
         }
     }
 
