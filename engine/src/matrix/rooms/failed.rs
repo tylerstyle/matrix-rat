@@ -596,6 +596,7 @@ async fn back_online_sends_what_failed_for_now() {
         stage.client.clone(),
         Arc::new(list.await.unwrap()),
         Default::default(),
+        Default::default(),
         std::time::Duration::from_millis(100),
     );
     starter.every_queue().await;

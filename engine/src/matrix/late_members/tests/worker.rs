@@ -28,6 +28,23 @@ struct Turns {
     /// Its answers of the sync are on their way until `way` has a permit.
     slow: AtomicBool,
     way: Arc<Semaphore>,
+    /// Its lists of members take a moment, as at any real server.
+    late_lists: AtomicBool,
+    /// What it says when it is asked who has which devices.
+    devices: Mutex<Devices>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Devices {
+    /// Nobody has one.
+    #[default]
+    None,
+    /// That it is too busy.
+    Busy,
+    /// That it will not say.
+    Refused,
+    /// Nothing at all.
+    Silence,
 }
 
 impl Default for Turns {
@@ -39,6 +56,8 @@ impl Default for Turns {
             down: AtomicBool::new(false),
             slow: AtomicBool::new(false),
             way: Arc::new(Semaphore::new(0)),
+            late_lists: AtomicBool::new(false),
+            devices: Mutex::default(),
         }
     }
 }
@@ -98,10 +117,14 @@ fn is_for_the_list(request: &fake::Request) -> bool {
 }
 
 fn write(handle: &MatrixHandle) {
+    write_this(handle, "hello");
+}
+
+fn write_this(handle: &MatrixHandle, text: &str) {
     handle.send(MatrixCmd::Send {
         send: 1,
         room_id: ROOM.to_owned(),
-        message: crate::format::parse("hello"),
+        message: crate::format::parse(text),
         reply_to: None,
     });
 }
@@ -155,7 +178,20 @@ impl Stage {
                     if now.came.load(Ordering::SeqCst) {
                         people.push((BOB, "join"));
                     }
-                    return Some(fake::Reply::Json(list(&people)));
+                    return Some(if now.late_lists.load(Ordering::SeqCst) {
+                        fake::Reply::Late(list(&people))
+                    } else {
+                        fake::Reply::Json(list(&people))
+                    });
+                }
+                let devices = *now.devices.lock().unwrap();
+                if request.path.ends_with("/keys/query") && devices != Devices::None {
+                    let no = json!({ "errcode": "M_UNKNOWN", "error": "no" }).to_string();
+                    return Some(match devices {
+                        Devices::Busy => fake::Reply::Status(503, no),
+                        Devices::Refused => fake::Reply::Status(400, no),
+                        Devices::None | Devices::Silence => fake::Reply::Never,
+                    });
                 }
                 if request.path.ends_with("/keys/query") {
                     // Nobody has a device. (Whoever the answer leaves out, or came while the
@@ -224,20 +260,25 @@ impl Stage {
     /// The app with the room open and its list of members fetched, from before bob came.
     async fn with_the_room_open(&self) -> (MatrixHandle, MatrixEventRx) {
         let (handle, mut events) = app(&self.root);
+        self.log_in(&handle, &mut events, 1).await;
+        self.until("the list of members", || lists_asked_for(&self.server) == 1)
+            .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        (handle, events)
+    }
+
+    /// Logs in and opens the room.
+    async fn log_in(&self, handle: &MatrixHandle, events: &mut MatrixEventRx, generation: u64) {
         handle.send(MatrixCmd::LoginPassword {
             homeserver: self.server.url.clone(),
             username: "alice".into(),
             password: String::from("pw").into(),
         });
-        caught_up(&mut events).await;
+        caught_up(events).await;
         handle.send(MatrixCmd::OpenRoom {
             room_id: ROOM.to_owned(),
-            generation: 1,
+            generation,
         });
-        self.until("the list of members", || lists_asked_for(&self.server) == 1)
-            .await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        (handle, events)
     }
 
     async fn until(&self, what: &str, there: impl Fn() -> bool) {
@@ -250,14 +291,31 @@ impl Stage {
         panic!("timed out waiting for {what}");
     }
 
+    /// Writes until no message has bob's devices asked for. The SDK asks for him beside the
+    /// sync: once it has, it does not ask before a message as long as the sync goes on.
+    async fn writes_until_nobody_is_asked_for(&self, handle: &MatrixHandle) {
+        for _ in 0..20 {
+            let from = self.server.requests().len();
+            write(handle);
+            self.lists_before_the_message(from).await;
+            let asked = self.server.requests();
+            if !asked[from..].iter().any(is_for_bobs_devices) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        panic!("asked for before each message");
+    }
+
     /// Writes a message that the server does not take for now, so that it waits: the SDK
     /// tries it three times and stops the room's queue.
     async fn write_in_vain(&self, handle: &MatrixHandle) {
         self.turns.refuses.store(true, Ordering::SeqCst);
+        let from = self.server.requests().len();
         write(handle);
         self.until("the tries", || {
             let asked = self.server.requests();
-            let tries = asked.iter().filter(|request| is_message(request));
+            let tries = asked[from..].iter().filter(|request| is_message(request));
             tries.count() >= 3
         })
         .await;
@@ -515,6 +573,10 @@ async fn a_start_that_waits_is_over_when_the_sync_is_started_anew() {
     stop(handle, events).await;
 }
 
+fn is_for_bobs_devices(request: &fake::Request) -> bool {
+    request.path.ends_with("/keys/query") && request.body.contains(BOB)
+}
+
 /// Bob came while there was no connection, or while the page was frozen, and a message had
 /// been waiting since before that.
 #[tokio::test(flavor = "multi_thread")]
@@ -553,6 +615,163 @@ async fn what_waited_for_the_connection_goes_to_who_came_meanwhile() {
             Back::ByItself => {}
         }
         assert_eq!(stage.lists_before_the_message(from).await, 1, "{back:?}");
+        stop(handle, events).await;
+    });
+    join_all(runs).await;
+}
+
+/// Bob has been in the room all along. He may have logged in on a new device while there was no
+/// connection or while the page was frozen, and the server does not say so when it is back: his
+/// devices are asked for before the message that waited since then.
+#[tokio::test(flavor = "multi_thread")]
+async fn devices_are_asked_for_before_what_waited_in_an_outage() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Back {
+        Resumed,
+        Nudged,
+        ByItself,
+        /// The sync went on all the time: only the message is tried again.
+        Tried,
+    }
+    let runs = [Back::Resumed, Back::Nudged, Back::ByItself, Back::Tried].map(async |back| {
+        let stage = Stage::new(&format!("devices-{back:?}"), Tells::ByTheCountAlone).await;
+        stage.turns.came.store(true, Ordering::SeqCst);
+        // (Had the SDK the list before it knows that the room is encrypted, it would not follow
+        // bob, and ask for him before each message.)
+        stage.turns.late_lists.store(true, Ordering::SeqCst);
+        let (handle, mut events) = stage.with_the_room_open().await;
+        stage.writes_until_nobody_is_asked_for(&handle).await;
+
+        stage.write_in_vain(&handle).await;
+        match back {
+            Back::Resumed => handle.send(MatrixCmd::PauseSync),
+            Back::Nudged | Back::ByItself => {
+                stage.turns.down.store(true, Ordering::SeqCst);
+                wait_for(&mut events, "the failure", |e| {
+                    matches!(e, MatrixEvent::SyncTrouble(_))
+                })
+                .await;
+            }
+            Back::Tried => {}
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        stage.turns.refuses.store(false, Ordering::SeqCst);
+        let from = stage.server.requests().len();
+        stage.turns.down.store(false, Ordering::SeqCst);
+        match back {
+            Back::Resumed => handle.send(MatrixCmd::ResumeSync),
+            Back::Nudged => handle.send(MatrixCmd::NudgeSync),
+            Back::ByItself | Back::Tried => {}
+        }
+        stage.lists_before_the_message(from).await;
+        let asked = stage.server.requests();
+        let message = from + asked[from..].iter().position(is_message).unwrap();
+        assert!(
+            asked[from..message].iter().any(is_for_bobs_devices),
+            "{back:?}"
+        );
+        stop(handle, events).await;
+    });
+    join_all(runs).await;
+}
+
+/// Two messages wait, and nobody says who has which devices. They go out all the same, each once
+/// and in their order, whatever comes meanwhile, and not during a pause.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_waited_goes_out_once_whatever_becomes_of_the_question_about_devices() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Meanwhile {
+        Nothing,
+        Pause,
+        Fence,
+        /// The fence is gone again before the session loop saw it.
+        FenceUnseen,
+        GoneAgain,
+        AppClosed,
+    }
+    let cases = [
+        (Devices::Busy, Meanwhile::Nothing),
+        (Devices::Refused, Meanwhile::Nothing),
+        (Devices::Silence, Meanwhile::Nothing),
+        (Devices::Silence, Meanwhile::Pause),
+        (Devices::Silence, Meanwhile::Fence),
+        (Devices::Silence, Meanwhile::FenceUnseen),
+        (Devices::Silence, Meanwhile::GoneAgain),
+        (Devices::Silence, Meanwhile::AppClosed),
+    ];
+    let runs = cases.map(async |(says, meanwhile)| {
+        let name = format!("no-devices-{says:?}-{meanwhile:?}");
+        let stage = Stage::new(&name, Tells::ByTheCountAlone).await;
+        stage.turns.came.store(true, Ordering::SeqCst);
+        stage.turns.late_lists.store(true, Ordering::SeqCst);
+        let (mut handle, mut events) = stage.with_the_room_open().await;
+        stage.writes_until_nobody_is_asked_for(&handle).await;
+
+        stage.write_in_vain(&handle).await;
+        while events.try_recv().is_ok() {}
+        write_this(&handle, &"long ".repeat(500));
+        wait_for(&mut events, "the second to be queued", |e| {
+            matches!(e, MatrixEvent::TextQueued(_))
+        })
+        .await;
+        handle.send(MatrixCmd::PauseSync);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        *stage.turns.devices.lock().unwrap() = says;
+        stage.turns.refuses.store(false, Ordering::SeqCst);
+        let from = AtomicUsize::new(stage.server.requests().len());
+        let since = |what: fn(&fake::Request) -> bool| -> Vec<usize> {
+            let asked = stage.server.requests();
+            let asked = asked[from.load(Ordering::SeqCst)..].iter();
+            let asked = asked.filter(|request| what(request));
+            asked.map(|request| request.body.len()).collect()
+        };
+        handle.send(MatrixCmd::ResumeSync);
+        stage
+            .until("the question", || !since(is_for_bobs_devices).is_empty())
+            .await;
+
+        // Longer than a question is waited for.
+        let long = crate::matrix::late_devices::ANSWER + Duration::from_secs(1);
+        match meanwhile {
+            Meanwhile::Nothing => {}
+            Meanwhile::Pause => {
+                handle.send(MatrixCmd::PauseSync);
+                tokio::time::sleep(long).await;
+                assert_eq!(since(is_message).len(), 0, "{name}");
+                handle.send(MatrixCmd::ResumeSync);
+            }
+            Meanwhile::Fence => {
+                handle.arm_write_fence();
+                tokio::time::sleep(long).await;
+                assert_eq!(since(is_message).len(), 0, "{name}");
+                handle.disarm_write_fence();
+                handle.send(MatrixCmd::ResumeSync);
+            }
+            Meanwhile::FenceUnseen => {
+                handle.arm_write_fence();
+                handle.disarm_write_fence();
+                handle.send(MatrixCmd::ResumeSync);
+            }
+            Meanwhile::GoneAgain => {
+                stage.turns.down.store(true, Ordering::SeqCst);
+                stage.turns.refuses.store(true, Ordering::SeqCst);
+                tokio::time::sleep(long).await;
+                stage.turns.down.store(false, Ordering::SeqCst);
+                from.store(stage.server.requests().len(), Ordering::SeqCst);
+                stage.turns.refuses.store(false, Ordering::SeqCst);
+                handle.send(MatrixCmd::NudgeSync);
+            }
+            Meanwhile::AppClosed => {
+                stop(handle, events).await;
+                // (After a start the SDK asks for everybody itself, and that wait is its own.)
+                *stage.turns.devices.lock().unwrap() = Devices::None;
+                (handle, events) = app(&stage.root);
+            }
+        }
+        stage.until(&name, || since(is_message).len() >= 2).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let gone = since(is_message);
+        assert!(gone.len() == 2 && gone[0] < gone[1], "{name}: {gone:?}");
         stop(handle, events).await;
     });
     join_all(runs).await;

@@ -34,6 +34,7 @@ mod invite;
 #[cfg(not(target_family = "wasm"))]
 mod keyring;
 mod keywords;
+mod late_devices;
 mod late_members;
 mod latest;
 mod left;
@@ -3746,6 +3747,7 @@ impl Worker {
             client.clone(),
             sync.room_list_service(),
             late_members.clone(),
+            late_devices::LateDevices::new(active.crypto.clone(), self.fenced.clone()),
             self.options.list_patience,
         );
         // Nothing goes out before the room list is up to date: not what waited from before,

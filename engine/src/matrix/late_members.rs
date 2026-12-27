@@ -112,7 +112,7 @@ fn is_in(membership: &MembershipState) -> bool {
 
 /// Whether the messages in `room` are encrypted, or may be: that is not known in its first
 /// moments, and these are the ones in which people come.
-fn may_be_encrypted(room: &Room) -> bool {
+pub(super) fn may_be_encrypted(room: &Room) -> bool {
     let encryption = room.encryption_state();
     encryption.is_encrypted() || encryption.is_unknown()
 }
