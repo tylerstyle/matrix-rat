@@ -50,6 +50,7 @@ mod media_store;
 mod moderation;
 mod notify;
 mod on_server;
+mod own_lists;
 mod paging;
 mod people;
 mod previews;

@@ -23,7 +23,9 @@ use matrix_sdk::ruma::events::room::power_levels::{
     RoomPowerLevels, RoomPowerLevelsEventContent, UserPowerLevel,
 };
 use matrix_sdk::ruma::events::room::tombstone::RoomTombstoneEventContent;
-use matrix_sdk::ruma::events::{MessageLikeEventType, StateEventType, TimelineEventType};
+use matrix_sdk::ruma::events::{
+    GlobalAccountDataEventType, MessageLikeEventType, StateEventType, TimelineEventType,
+};
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{
     Int, OwnedRoomAliasId, OwnedRoomOrAliasId, OwnedServerName, OwnedUserId, RoomAliasId, RoomId,
@@ -38,9 +40,9 @@ use tokio::sync::{Notify, watch};
 use super::MatrixEvent;
 use super::access::{KnownRules, RoomAllow, RoomGuestAccess};
 use super::invite::{Asked, Doubt, InviteFailed, PastMessages, PastShared};
-use super::on_server;
 use super::requests::{self, STEP};
 use super::spaces::{SpaceDetails, SpaceEdit};
+use super::{on_server, own_lists};
 use crate::model::RoomPower;
 use crate::picture_metadata::Metadata;
 use crate::rt::{self, JoinHandle};
@@ -1131,6 +1133,8 @@ pub struct Manager {
     left: super::left::LeftRooms,
     /// The session's view of the push rules, which knows a change made here at once.
     notify: NotificationSettings,
+    /// Changes to the list of direct chats, one at a time.
+    direct_turn: Arc<tokio::sync::Mutex<()>>,
     /// Has the session make the room list again.
     relist: Arc<Notify>,
     /// Tracks the session's space hierarchy for joined ancestor lookup.
@@ -1225,6 +1229,7 @@ impl Manager {
             own_refresh,
             left,
             notify,
+            direct_turn: Arc::default(),
             relist,
             space_service,
             bridges: super::bridge::BridgeStates::default(),
@@ -2056,6 +2061,7 @@ impl Manager {
                 );
             }
             ManageCmd::SetDirect { room_id, direct } => {
+                let turn = Arc::clone(&self.direct_turn);
                 self.spawn_setting(
                     room_id,
                     Change::Direct(direct),
@@ -2063,10 +2069,25 @@ impl Manager {
                         MEMBERS_TIMEOUT.saturating_add(STEP),
                         "the direct-chat setting was changed",
                     ),
-                    move |_, room| async move {
-                        room.set_is_direct(direct)
+                    move |client, room| async move {
+                        const WHAT: &str = "update the direct-chat setting";
+                        let people = if direct {
+                            let members = room.members(RoomMemberships::ACTIVE).await;
+                            let members = members.map_err(|err| failed(WHAT, &err).could_not())?;
+                            let ids = members.iter().map(|member| member.user_id());
+                            let others = ids.filter(|&id| id != room.own_user_id());
+                            Some(others.map(ToString::to_string).collect::<Vec<_>>())
+                        } else {
+                            None
+                        };
+                        let _turn = turn.lock().await;
+                        let edit = |list: &mut _| {
+                            own_lists::mark_direct(list, room.room_id(), people.as_deref())
+                        };
+                        own_lists::change(&client, GlobalAccountDataEventType::Direct, edit)
                             .await
-                            .map_err(|err| failed("update the direct-chat setting", &err))
+                            .map(|_| ())
+                            .map_err(|not| not.failed(WHAT))
                     },
                 );
             }
@@ -5614,6 +5635,97 @@ pub(super) mod tests {
             assert_eq!(details.permissions_pending, !known, "{id}");
         }
         manager.stop();
+    }
+
+    const CHAT: &str = "!chat:localhost";
+
+    /// Gives `changes` of whether [`CHAT`] is a direct chat to the worker, all at once, and
+    /// says what came of each. Bob and Carol are in it, and Dave is invited.
+    async fn marked_direct(
+        synced: Option<serde_json::Value>,
+        now: crate::matrix::spaces::fake::Reply,
+        changes: &[bool],
+    ) -> (Vec<serde_json::Value>, Vec<Result<(), String>>) {
+        use crate::matrix::own_lists::testing::Account;
+        use crate::matrix::spaces::fake;
+
+        let member = |user: &str, membership: &str| {
+            let content = serde_json::json!({ "membership": membership });
+            fake::state("m.room.member", user, content)
+        };
+        let more = vec![
+            member("@bob:localhost", "join"),
+            member("@carol:localhost", "join"),
+            member("@dave:localhost", "invite"),
+            member("@erin:localhost", "leave"),
+        ];
+        let rooms = serde_json::json!({ "join": { CHAT: fake::joined(false, more) } });
+        let account = Account::new("m.direct", rooms, synced, now).await;
+        let client = fake::client(&account.server).await;
+        let (mut manager, mut received) = commands(&client, &LeftRooms::default()).await;
+        for &direct in changes {
+            manager.handle(ManageCmd::SetDirect {
+                room_id: CHAT.to_owned(),
+                direct,
+            });
+        }
+        let mut told = Vec::new();
+        while told.len() < changes.len() {
+            if let ManageEvent::Done { result, .. } = next_manage(&mut received).await {
+                told.push(result);
+            }
+        }
+        manager.stop();
+        (account.sent(), told)
+    }
+
+    /// Another device has made a chat since the last sync, or no sync has brought the list yet,
+    /// as just after a login: what is on it stays.
+    #[tokio::test]
+    async fn marking_a_direct_chat_keeps_the_others() {
+        use crate::matrix::spaces::fake::Reply;
+
+        let now = serde_json::json!({
+            "@bob:localhost": ["!old:localhost"], "@frank:localhost": ["!frank:localhost"],
+        });
+        let behind = serde_json::json!({ "@bob:localhost": ["!old:localhost"] });
+        for synced in [None, Some(behind)] {
+            let list = Reply::Json(now.to_string());
+            let (sent, told) = marked_direct(synced.clone(), list, &[true]).await;
+            assert_eq!(told, [Ok(())]);
+            let expected = serde_json::json!({
+                "@bob:localhost": ["!old:localhost", CHAT],
+                "@carol:localhost": [CHAT],
+                "@dave:localhost": [CHAT],
+                "@frank:localhost": ["!frank:localhost"],
+            });
+            assert_eq!(sent, [expected], "after a sync with {synced:?}");
+        }
+        // And the other way round.
+        let mut marked = now.clone();
+        marked["@bob:localhost"] = serde_json::json!(["!old:localhost", CHAT]);
+        marked["@erin:localhost"] = serde_json::json!([CHAT]);
+        let list = Reply::Json(marked.to_string());
+        let behind = serde_json::json!({ "@erin:localhost": [CHAT] });
+        let (sent, told) = marked_direct(Some(behind), list, &[false]).await;
+        assert_eq!(told, [Ok(())]);
+        assert_eq!(sent, [now]);
+    }
+
+    #[tokio::test]
+    async fn the_list_of_direct_chats_is_left_alone_if_it_cannot_be_read() {
+        for (answer, why) in crate::matrix::own_lists::testing::no_list() {
+            let (sent, told) = marked_direct(None, answer, &[true]).await;
+            let [Err(said)] = &*told else {
+                panic!("{why}: {told:?}");
+            };
+            assert!(
+                said.starts_with("Could not update the direct-chat setting: ")
+                    && said.contains(why),
+                "{said}"
+            );
+            assert_eq!(sent, Vec::<serde_json::Value>::new(), "{why}");
+        }
     }
 
     #[tokio::test]

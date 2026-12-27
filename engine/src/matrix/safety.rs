@@ -1,15 +1,17 @@
 //! People & safety helpers: ignored users, content reporting, and user directory search.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use matrix_sdk::Client;
-use matrix_sdk::ruma::events::ignored_user_list::{IgnoredUser, IgnoredUserListEventContent};
+use matrix_sdk::ruma::events::GlobalAccountDataEventType;
+use matrix_sdk::ruma::events::ignored_user_list::IgnoredUserListEventContent;
 use matrix_sdk::ruma::{EventId, MxcUri, OwnedUserId, RoomId, UserId};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
 
+use super::own_lists::{self, List};
 use super::{MatrixEvent, UserMatch};
 use crate::rt::{self, JoinHandle};
 use crate::text::{is_blank, sanitize_line};
@@ -36,13 +38,19 @@ pub(super) fn is_ignored_in(ignored: &watch::Receiver<IgnoredSet>, user: &UserId
     ignored.borrow().contains(user)
 }
 
+/// Where the ignore list has the people.
+const IGNORED: &str = "ignored_users";
+
 enum IgnoreOp {
     Set { user_id: String, ignore: bool },
 }
 
-/// Keeps the session's `m.ignored_user_list` cached for all worker subsystems and
-/// serializes local ignore/unignore writes so rapid edits do not clobber one another
-/// before `/sync` reflects them back.
+/// What was changed here in the last [`LOCAL_IGNORE_GRACE`]: who, when, and whether they are
+/// ignored now.
+type Recent = HashMap<OwnedUserId, (Instant, bool)>;
+
+/// Keeps the session's `m.ignored_user_list` cached for all worker subsystems and makes the
+/// changes to it one after the other (see [`own_lists`]).
 pub(super) struct IgnoreTracker {
     rx: watch::Receiver<IgnoredSet>,
     ops: UnboundedSender<IgnoreOp>,
@@ -91,7 +99,7 @@ impl IgnoreTracker {
         let (ops, mut op_rx) = unbounded_channel::<IgnoreOp>();
 
         let task = rt::spawn(async move {
-            let mut local_content: Option<(Instant, IgnoredUserListEventContent)> = None;
+            let mut recent = Recent::new();
             let mut panics = 0usize;
 
             loop {
@@ -107,7 +115,7 @@ impl IgnoreTracker {
                                     &client,
                                     &events,
                                     &tx,
-                                    &mut local_content,
+                                    &mut recent,
                                     op,
                                     super::requests::STEP,
                                 )
@@ -116,14 +124,12 @@ impl IgnoreTracker {
                             sync_list = futures::StreamExt::next(&mut stream) => {
                                 let Some(ids) = sync_list else { break };
                                 let synced: HashSet<OwnedUserId> = ids.into_iter().collect();
-                                if let Some((at, ref pending)) = local_content {
-                                    let pending_set: HashSet<OwnedUserId> =
-                                        pending.ignored_users.keys().cloned().collect();
-                                    if synced != pending_set && at.elapsed() < LOCAL_IGNORE_GRACE {
-                                        // An in-flight `/sync` from before our PUT: wait for the echo.
-                                        continue;
-                                    }
-                                    local_content = None;
+                                recent.retain(|_, (at, _)| at.elapsed() < LOCAL_IGNORE_GRACE);
+                                let mut recently = recent.iter();
+                                if recently.any(|(user, (_, now))| synced.contains(user) != *now) {
+                                    // It was on its way before a change made here was: that
+                                    // one is still to come.
+                                    continue;
                                 }
                                 if **tx.borrow() != synced {
                                     let ids = sorted_ids(&synced);
@@ -170,12 +176,12 @@ impl Drop for IgnoreTracker {
     }
 }
 
-/// One change of the ignore list; `budget` bounds its request.
+/// One change of the ignore list; `budget` bounds all of it.
 async fn handle_ignore_op(
     client: &Client,
     events: &crate::matrix::MatrixEventTx,
     tx: &watch::Sender<IgnoredSet>,
-    local_content: &mut Option<(Instant, IgnoredUserListEventContent)>,
+    recent: &mut Recent,
     op: IgnoreOp,
     budget: Duration,
 ) {
@@ -197,59 +203,49 @@ async fn handle_ignore_op(
         return;
     }
 
-    let mut content = if let Some((_, pending)) = local_content.as_ref() {
-        pending.clone()
-    } else {
-        match read_ignored_content(client).await {
-            Ok(existing) => existing,
-            Err(err) => {
-                let _ = events.send(MatrixEvent::IgnoreResult {
-                    user_id,
-                    ignored: ignore,
-                    result: Err(format!("{err:#}")),
-                });
-                return;
-            }
+    let edit = |list: &mut List| {
+        let ignored = list
+            .entry(IGNORED)
+            .or_insert_with(|| List::new().into())
+            .as_object_mut()?;
+        if ignore {
+            ignored
+                .entry(parsed.as_str())
+                .or_insert_with(|| List::new().into());
+        } else {
+            ignored.remove(parsed.as_str());
         }
+        Some(())
     };
-
-    if ignore {
-        content
-            .ignored_users
-            .insert(parsed.clone(), IgnoredUser::new());
-    } else {
-        content.ignored_users.remove(&parsed);
-    }
-
     // In a queue: a server that asks for minutes of patience holds up the changes behind
     // this one no longer than the budget.
-    let sent = rt::timeout(budget, client.account().set_account_data(content.clone()))
+    let kind = GlobalAccountDataEventType::IgnoredUserList;
+    let changed = rt::timeout(budget, own_lists::change(client, kind, edit))
         .await
         .map_or_else(
             |_| Err(super::requests::TOO_SLOW.to_owned()),
-            |sent| sent.map_err(|err| format!("{err:#}")),
+            |changed| changed.map_err(|not| not.told()),
         );
-    match sent {
-        Ok(_) => {
-            let next: HashSet<OwnedUserId> = content.ignored_users.keys().cloned().collect();
-            let ids = sorted_ids(&next);
-            *local_content = Some((Instant::now(), content));
-            let _ = tx.send(Arc::new(next));
-            let _ = events.send(MatrixEvent::IgnoredUsers(ids));
-            let _ = events.send(MatrixEvent::IgnoreResult {
-                user_id,
-                ignored: ignore,
-                result: Ok(()),
-            });
-        }
-        Err(why) => {
-            let _ = events.send(MatrixEvent::IgnoreResult {
-                user_id,
-                ignored: ignore,
-                result: Err(why),
-            });
-        }
-    }
+    let result = changed.map(|list| {
+        let next = ignored_in(&list);
+        recent.insert(parsed, (Instant::now(), ignore));
+        let ids = sorted_ids(&next);
+        let _ = tx.send(Arc::new(next));
+        let _ = events.send(MatrixEvent::IgnoredUsers(ids));
+    });
+    let _ = events.send(MatrixEvent::IgnoreResult {
+        user_id,
+        ignored: ignore,
+        result,
+    });
+}
+
+/// Who is on the ignore list.
+fn ignored_in(list: &List) -> HashSet<OwnedUserId> {
+    let ignored = list.get(IGNORED).and_then(serde_json::Value::as_object);
+    let ids = ignored.into_iter().flat_map(List::keys);
+    ids.filter_map(|id| OwnedUserId::try_from(id.as_str()).ok())
+        .collect()
 }
 
 fn sorted_ids(users: &HashSet<OwnedUserId>) -> Vec<String> {
@@ -429,7 +425,11 @@ mod tests {
     use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
     use matrix_sdk::ruma::{MxcUri, RoomId};
 
+    use serde_json::json;
+
     use super::*;
+    use crate::matrix::own_lists::testing::Account;
+    use crate::matrix::spaces::fake::Reply;
     use crate::matrix::{ManageCmd, ManageEvent, MatrixCmd, spawn};
     use crate::paths::Paths;
 
@@ -475,7 +475,7 @@ mod tests {
         let client = fake::client(&server).await;
         let (events, mut shown) = crate::matrix::matrix_event_channel();
         let (tx, _rx) = watch::channel(IgnoredSet::default());
-        let mut local = None;
+        let mut recent = Recent::new();
         let op = IgnoreOp::Set {
             user_id: "@bob:localhost".to_owned(),
             ignore: true,
@@ -483,7 +483,7 @@ mod tests {
         let short = Duration::from_millis(300);
         let ignored = tokio::time::timeout(
             Duration::from_secs(5),
-            handle_ignore_op(&client, &events, &tx, &mut local, op, short),
+            handle_ignore_op(&client, &events, &tx, &mut recent, op, short),
         )
         .await;
         assert!(ignored.is_ok(), "the ignore queue waited on");
@@ -505,6 +505,87 @@ mod tests {
             reported,
             Err("the server did not answer in time".to_owned())
         );
+    }
+
+    const LIST: &str = "m.ignored_user_list";
+
+    /// Gives `changes` to the tracker, all at once, and says what came of each.
+    async fn after(account: &Account, changes: &[(&str, bool)]) -> Vec<Result<(), String>> {
+        let client = crate::matrix::spaces::fake::client(&account.server).await;
+        let (events, mut shown) = crate::matrix::matrix_event_channel();
+        let tracker = IgnoreTracker::start(client, events).await;
+        for &(user, ignore) in changes {
+            tracker.set(user.to_owned(), ignore);
+        }
+        let mut told = Vec::new();
+        while told.len() < changes.len() {
+            let next = tokio::time::timeout(Duration::from_secs(20), shown.recv()).await;
+            if let MatrixEvent::IgnoreResult { result, .. } = next.unwrap().unwrap() {
+                told.push(result);
+            }
+        }
+        told
+    }
+
+    /// Another device has changed the list since the last sync, or no sync has brought it yet,
+    /// as just after a login: who is on it stays, and so does what this client knows nothing
+    /// of.
+    #[tokio::test]
+    async fn ignoring_somebody_keeps_everybody_who_is_ignored_already() {
+        let now = json!({
+            "ignored_users": { "@bob:localhost": {}, "@carol:localhost": { "since": 5 } },
+            "org.example.kept": [1],
+        });
+        let behind = json!({ "ignored_users": { "@bob:localhost": {} } });
+        for synced in [None, Some(behind)] {
+            let list = Reply::Json(now.to_string());
+            let account = Account::new(LIST, json!({}), synced.clone(), list).await;
+            let told = after(&account, &[("@dave:localhost", true)]).await;
+            assert_eq!(told, [Ok(())]);
+            let mut expected = now.clone();
+            expected["ignored_users"]["@dave:localhost"] = json!({});
+            assert_eq!(account.sent(), [expected], "after a sync with {synced:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn changes_of_the_ignore_list_right_after_each_other_all_hold() {
+        let none = own_lists::testing::none_there();
+        let account = Account::new(LIST, json!({}), None, none).await;
+        let changes = [
+            ("@bob:localhost", true),
+            ("@carol:localhost", true),
+            ("@bob:localhost", false),
+            ("@dave:localhost", true),
+            // It is so already.
+            ("@carol:localhost", true),
+        ];
+        let told = after(&account, &changes).await;
+        assert!(told.iter().all(Result::is_ok), "{told:?}");
+        let sent = account.sent();
+        let expected = json!({ "@carol:localhost": {}, "@dave:localhost": {} });
+        assert_eq!(sent.last().unwrap()["ignored_users"], expected);
+        assert_eq!(sent.len(), 4);
+    }
+
+    /// Sent all the same, it would be a list of one.
+    #[tokio::test]
+    async fn an_ignore_list_that_cannot_be_read_is_left_alone() {
+        let mut answers = own_lists::testing::no_list();
+        let odd = Reply::Json(r#"{"ignored_users":["@bob:localhost"]}"#.to_owned());
+        answers.push((odd, "could not be read"));
+        for (answer, why) in answers {
+            let odd = json!({ "ignored_users": ["@bob:localhost"] });
+            for synced in [None, Some(odd)] {
+                let account = Account::new(LIST, json!({}), synced, answer.clone()).await;
+                let told = after(&account, &[("@dave:localhost", true)]).await;
+                let [Err(said)] = &*told else {
+                    panic!("{why}: {told:?}");
+                };
+                assert!(said.contains(why), "{said}");
+                assert_eq!(account.sent(), Vec::<serde_json::Value>::new(), "{why}");
+            }
+        }
     }
 
     /// The first answer of the server says who is ignored, and the tracker's task had no turn
@@ -1242,6 +1323,169 @@ mod tests {
             h1_guard.send(MatrixCmd::Shutdown);
             std::panic::resume_unwind(err.into_panic());
         }
+    }
+
+    /// Alice's lists as the server has them: who is ignored, and the direct chats.
+    async fn lists_of(alice: &Client) -> [serde_json::Value; 2] {
+        let mut lists = [json!({}), json!({})];
+        for (list, kind) in lists.iter_mut().zip(LISTS) {
+            let there = alice.account().fetch_account_data(kind).await.unwrap();
+            if let Some(there) = there {
+                *list = serde_json::from_str(there.json().get()).unwrap();
+            }
+        }
+        lists
+    }
+
+    async fn put_lists(alice: &Client, lists: &[serde_json::Value; 2]) {
+        for (list, kind) in lists.iter().zip(LISTS) {
+            let list = matrix_sdk::ruma::serde::Raw::new(list).unwrap();
+            let list = list.cast_unchecked();
+            alice
+                .account()
+                .set_account_data_raw(kind, list)
+                .await
+                .unwrap();
+        }
+    }
+
+    const LISTS: [GlobalAccountDataEventType; 2] = [
+        GlobalAccountDataEventType::IgnoredUserList,
+        GlobalAccountDataEventType::Direct,
+    ];
+
+    /// Alice ignores somebody here and marks a chat, while the sync gets no answer: from the
+    /// login on, or only later. What another device of hers has put on the lists, of which
+    /// nothing has come here, stays on them.
+    async fn lists_keep_what_another_device_added(folder: &str, from_the_login: bool) {
+        use matrix_sdk::ruma::api::client::membership::{invite_user, leave_room};
+
+        use crate::matrix::Change;
+        use crate::matrix::chaos::{Fault, Proxy, Rule};
+
+        let homeserver = std::env::var("MATRIX_RAT_TEST_HOMESERVER")
+            .unwrap_or_else(|_| "http://127.0.0.1:6167".to_owned());
+        let username = std::env::var("MATRIX_RAT_TEST_USER").expect("MATRIX_RAT_TEST_USER");
+        let password = std::env::var("MATRIX_RAT_TEST_PASSWORD").expect("MATRIX_RAT_TEST_PASSWORD");
+        let other = Client::builder()
+            .homeserver_url(&homeserver)
+            .build()
+            .await
+            .unwrap();
+        other
+            .matrix_auth()
+            .login_username(&username, &password)
+            .initial_device_display_name("matrix-rat safety test")
+            .send()
+            .await
+            .unwrap();
+        let before = lists_of(&other).await;
+        let server = other.user_id().unwrap().server_name().to_owned();
+        let user = |name: &str| format!("@{name}-{}:{server}", std::process::id());
+        let (there, here, bob) = (user("there"), user("here"), format!("@bob:{server}"));
+        let add = async || {
+            let [mut ignored, mut direct] = before.clone();
+            ignored["ignored_users"][&there] = json!({});
+            direct[&there] = json!(["!there:localhost"]);
+            put_lists(&other, &[ignored, direct]).await;
+        };
+
+        let proxy = Proxy::start(&homeserver).await;
+        proxy.short_polls(Duration::from_secs(1));
+        if from_the_login {
+            proxy.add(Rule::on("/sync", Fault::Stall { after_head: false }).method("POST"));
+            add().await;
+        }
+        let (root, handle, mut events, _) =
+            login_worker(folder, &proxy.url, &username, &password).await;
+        if !from_the_login {
+            proxy.hold_sync().await;
+            add().await;
+        }
+
+        handle.send(MatrixCmd::Manage(ManageCmd::Create {
+            request: 1,
+            name: "Safety chat".to_owned(),
+            topic: None,
+            encrypted: false,
+            alias: None,
+        }));
+        let room_id = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let event = events.recv().await.expect("worker stopped");
+                if let MatrixEvent::Manage(ManageEvent::Opened { result, .. }) = event {
+                    break result.expect("create room");
+                }
+            }
+        })
+        .await
+        .expect("timed out creating the room");
+        let room = RoomId::parse(&room_id).unwrap();
+        let bobs = invite_user::v3::InviteUserId::new(bob.as_str().try_into().unwrap());
+        other
+            .send(invite_user::v3::Request::new(room.clone(), bobs.into()))
+            .await
+            .unwrap();
+
+        handle.send(MatrixCmd::IgnoreUser {
+            user_id: here.clone(),
+        });
+        handle.send(MatrixCmd::Manage(ManageCmd::SetDirect {
+            room_id: room_id.clone(),
+            direct: true,
+        }));
+        let mut told = Vec::new();
+        let answers = tokio::time::timeout(Duration::from_secs(60), async {
+            while told.len() < 2 {
+                match events.recv().await.expect("worker stopped") {
+                    MatrixEvent::IgnoreResult { result, .. }
+                    | MatrixEvent::Manage(ManageEvent::Done {
+                        change: Change::Direct(true),
+                        result,
+                        ..
+                    }) => told.push(result),
+                    _ => {}
+                }
+            }
+        })
+        .await;
+
+        // As it was, before anything can fail.
+        let [ignored, direct] = lists_of(&other).await;
+        put_lists(&other, &before).await;
+        let _ = other.send(leave_room::v3::Request::new(room)).await;
+        handle.send(MatrixCmd::Shutdown);
+        let _ = tokio::time::timeout(Duration::from_secs(15), async {
+            while events.recv().await.is_some() {}
+        })
+        .await;
+        let _ = other.matrix_auth().logout().await;
+        let _ = std::fs::remove_dir_all(root);
+
+        answers.expect("timed out waiting for the answers");
+        assert_eq!(told, [Ok(()), Ok(())]);
+        let ignored = ignored["ignored_users"].as_object().unwrap();
+        let chats = |user: &str| direct[user].as_array().cloned().unwrap_or_default();
+        assert_eq!(
+            (ignored.contains_key(&here), ignored.contains_key(&there)),
+            (true, true),
+            "ignored here and there, chats there: {}",
+            chats(&there).len()
+        );
+        assert_eq!(chats(&there), [json!("!there:localhost")]);
+        assert!(chats(&bob).contains(&json!(room_id)), "marked here");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver"]
+    async fn server_lists_changed_before_the_first_sync_answer_lose_nothing() {
+        lists_keep_what_another_device_added("safety-first", true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver"]
+    async fn server_lists_changed_while_the_sync_hangs_lose_nothing() {
+        lists_keep_what_another_device_added("safety-behind", false).await;
     }
 
     /// A panic inside user directory search emits an empty `UserSearchResults`
