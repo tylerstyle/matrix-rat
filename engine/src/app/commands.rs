@@ -590,11 +590,12 @@ impl App {
         let (named, reason) = self.named(typed)?;
         let room = self.room().ok_or("No room is open")?;
         let own = self.user_id.as_deref();
-        let who = Person::in_room(room, own, &named.user_id, named.label());
+        let label = named.label_with_id();
+        let who = Person::in_room(room, own, &named.user_id, label);
         if let Some(why) = person::refusal(step, &who, LEAVE) {
             return Err(person::as_notice(why));
         }
-        let popup = popup(room_id, who.user_id, named.label_with_id());
+        let popup = popup(room_id, who.user_id, who.name);
         self.open_modal(Modal::ReasonConfirm(popup.with_reason(reason)));
         Ok(false)
     }
@@ -1063,9 +1064,15 @@ mod tests {
         fn without_the_right_to_moderate_nothing_is_asked() {
             let (mut app, mut commands) = connected(false);
             run(&mut app, "/kick bob");
-            assert_eq!(toast(&app), "You are not allowed to remove Bob here");
+            assert_eq!(
+                toast(&app),
+                "You are not allowed to remove Bob (@bob:example.org) here"
+            );
             run(&mut app, "/ban bob");
-            assert_eq!(toast(&app), "You are not allowed to ban Bob here");
+            assert_eq!(
+                toast(&app),
+                "You are not allowed to ban Bob (@bob:example.org) here"
+            );
             run(&mut app, "/topic New topic");
             assert_eq!(toast(&app), "You are not allowed to change the topic here");
             run(&mut app, "/roomname Rodents");

@@ -22,7 +22,7 @@ use crate::matrix::{
     UserProfile,
 };
 use crate::modal::Modal;
-use crate::model::{ItemRef, Message, RoomKind, RoomPower};
+use crate::model::{ItemRef, Message, MsgKind, RoomKind, RoomPower};
 use crate::people::{UserAction, UserInfoCtx, UserInfoPopup, UserInfoRow};
 use crate::person::{Own, PersonStep};
 use crate::ui;
@@ -1160,12 +1160,18 @@ fn whom_it_is_about_is_told_by_the_id_where_two_have_one_name() {
 }
 
 /// What the menu of a message leaves out until the room's permissions are here, it says: once,
-/// also where the message is our own, whole on a phone, and only until then.
+/// also where the message is our own, whole on a phone, and only until then. Of our own message
+/// that cannot be decrypted it leaves out nothing, but to unpin it.
 #[test]
 fn the_menu_of_a_message_says_that_the_permissions_are_missing() {
     const WORDS: &str = "Permissions not here yet";
-    for size in [(80, 24), (36, 23)] {
-        for own in [false, true] {
+    let messages = [(MsgKind::Text, false), (MsgKind::Undecryptable, false)];
+    let messages = messages.into_iter().chain([(MsgKind::Undecryptable, true)]);
+    for (kind, pinned) in messages {
+        for (size, own) in [(80, 24), (36, 23)]
+            .iter()
+            .flat_map(|s| [(*s, false), (*s, true)])
+        {
             for levels_known in [false, true] {
                 let mut seat = Seat::new(size);
                 seat.app.on_matrix(MatrixEvent::RoomPower {
@@ -1182,6 +1188,7 @@ fn the_menu_of_a_message_says_that_the_permissions_are_missing() {
                     sender_id: Some(if own { ME } else { BOB }.into()),
                     body: "hello".into(),
                     own,
+                    kind,
                     ..Message::default()
                 };
                 seat.app.on_matrix(MatrixEvent::Timeline {
@@ -1191,14 +1198,23 @@ fn the_menu_of_a_message_says_that_the_permissions_are_missing() {
                     reached_start: true,
                     detached: None,
                 });
+                if pinned {
+                    seat.app.on_matrix(MatrixEvent::PinnedEvents {
+                        room_id: ROOM.into(),
+                        ids: vec!["$e1:example.org".into()],
+                    });
+                }
                 seat.sent();
                 seat.app.perform(Action::SelectOlder);
                 seat.app.perform(Action::ContextMenu);
                 seat.draw();
                 let text = seat.text();
                 let said = text.matches(WORDS).count();
-                assert_eq!(said, usize::from(!levels_known), "{size:?} {own}\n{text}");
-                if !levels_known {
+                let leaves_out = !own || pinned || kind != MsgKind::Undecryptable;
+                let says = !levels_known && leaves_out;
+                let what = format!("{size:?} {kind:?} {own} {pinned}\n{text}");
+                assert_eq!(said, usize::from(says), "{what}");
+                if says {
                     // It only says so.
                     seat.tap(WORDS);
                     let sent = seat.sent();

@@ -800,7 +800,10 @@ pub fn message_items(message: &Message, facts: MessageFacts, keys: &Keymap) -> V
             items.push(Item::new("Ban user…", "", Run::BanUser));
         }
     }
-    if facts.connected && facts.permissions_pending && sent && addressable && !deleted {
+    // (In the menu of our own message that cannot be decrypted only "Unpin" waits for them.)
+    let by_permission = !message.own || !undecryptable || message.pinned;
+    let not_yet = facts.permissions_pending && by_permission;
+    if facts.connected && not_yet && sent && addressable && !deleted {
         items.push(Item::only_says("Permissions not here yet".to_owned()));
     }
     items
