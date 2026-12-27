@@ -2678,7 +2678,7 @@ mod tests {
         let Some(Modal::RoomInfo(mut info)) = with_info.modal.take() else {
             panic!("room info did not open");
         };
-        info.editing = Some((crate::manage::InfoRow::Topic, "a topic".into()));
+        info.on_top = crate::manage::OnTop::Field(crate::manage::InfoRow::Topic, "a topic".into());
         let _: &InfoPopup = &info;
         let with_keybinds = Some(Modal::Keybinds(crate::keymap::Editor::new(
             &crate::keymap::Keymap::default(),
@@ -2760,6 +2760,7 @@ mod tests {
                     crate::model::ItemRef::Event("$p1:example.org".into()),
                     "carol".into(),
                     "Off-topic preview text".into(),
+                    false,
                 ),
             )),
             Some(Modal::ReasonConfirm(crate::modal::ReasonConfirmPopup::ban(
@@ -3093,6 +3094,7 @@ mod tests {
             crate::model::ItemRef::Event("$1".into()),
             "carol".into(),
             "Morning! Is the sliding sync proxy still needed?".into(),
+            false,
         );
         redact_modal.reason.set("duplicate question");
         redact_app.modal = Some(Modal::ReasonConfirm(redact_modal));
@@ -3140,7 +3142,7 @@ mod tests {
                 ..RoomDetails::default()
             });
             info.select(crate::manage::InfoRow::Member(1));
-            info.ban_prompt = Some(crate::manage::BanPrompt::new(
+            info.on_top = crate::manage::OnTop::Reason(crate::manage::BanPrompt::new(
                 "@carol:example.org".into(),
                 "carol".into(),
             ));
@@ -3393,7 +3395,7 @@ mod tests {
             },
             ..RoomDetails::default()
         });
-        info.setting_view = Some(SettingSubview::Addresses {
+        info.on_top = crate::manage::OnTop::Page(SettingSubview::Addresses {
             input: LineEdit::new(),
             focus: 0,
             selected: 0,
@@ -6168,7 +6170,7 @@ mod tests {
         {
             let mut app = make_phone();
             let mut info = crate::manage::InfoPopup::new("!r:example.org", "Test", RoomKind::Room);
-            info.setting_view = Some(SettingSubview::History { selected: 2 });
+            info.on_top = crate::manage::OnTop::Page(SettingSubview::History { selected: 2 });
             app.modal = Some(Modal::RoomInfo(Box::new(info)));
             let v = render(&mut app, 36, 24);
             let modal_body: String = v.lines().skip(1).take(13).collect::<Vec<_>>().join("\n");
@@ -6180,12 +6182,12 @@ mod tests {
         {
             let mut app = make_phone();
             let mut info = crate::manage::InfoPopup::new("!r:example.org", "Test", RoomKind::Room);
-            info.role_chooser = Some(RoleChooser {
+            info.on_top = crate::manage::OnTop::Roles(RoleChooser {
                 user_id: "@alice:example.org".into(),
                 name: "Alice".into(),
                 current_level: 100,
                 is_self: false,
-                admin_count: 1,
+                own: crate::person::Own::default(),
                 options: vec![
                     (100, "Administrator with full rights"),
                     (50, "Moderator"),

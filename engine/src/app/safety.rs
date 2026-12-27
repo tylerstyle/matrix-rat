@@ -30,10 +30,11 @@ impl super::App {
         if !self.worker_live() {
             return self.show_toast("Not connected; cannot update ignored users right now");
         }
+        let request = self.next_request();
         let cmd = if ignore {
-            MatrixCmd::IgnoreUser { user_id }
+            MatrixCmd::IgnoreUser { request, user_id }
         } else {
-            MatrixCmd::UnignoreUser { user_id }
+            MatrixCmd::UnignoreUser { request, user_id }
         };
         self.send_matrix(cmd);
     }
@@ -218,11 +219,12 @@ impl super::App {
 
     pub(super) fn on_ignore_result(
         &mut self,
+        request: u64,
         user_id: String,
         ignored: bool,
         result: Result<(), String>,
     ) {
-        self.on_user_info_ignore_done(&user_id, ignored, &result);
+        self.person_ignored(request, ignored, &result);
         match result {
             Ok(()) => {
                 if ignored {
@@ -595,7 +597,7 @@ mod tests {
         let sent = drain_cmds(&mut commands);
         assert!(matches!(
             sent.as_slice(),
-            [MatrixCmd::IgnoreUser { user_id }] if user_id == BOB
+            [MatrixCmd::IgnoreUser { user_id, .. }] if user_id == BOB
         ));
 
         // After worker reports user is ignored, menu offers "Stop ignoring" with confirm.
@@ -613,7 +615,7 @@ mod tests {
         let sent = drain_cmds(&mut commands);
         assert!(matches!(
             sent.as_slice(),
-            [MatrixCmd::UnignoreUser { user_id }] if user_id == BOB
+            [MatrixCmd::UnignoreUser { user_id, .. }] if user_id == BOB
         ));
     }
 
@@ -648,11 +650,18 @@ mod tests {
         app.is_seen();
         app.on_event(key_mod(KeyCode::Char('i'), KeyModifiers::ALT));
         let sent = drain_cmds(&mut commands);
-        assert!(matches!(
-            sent.as_slice(),
-            [MatrixCmd::IgnoreUser { user_id }] if user_id == BOB
-        ));
+        let [MatrixCmd::IgnoreUser { request, user_id }] = sent.as_slice() else {
+            panic!("{sent:?}");
+        };
+        assert_eq!(user_id, BOB);
 
+        // The window waits for the answer.
+        app.on_matrix(MatrixEvent::IgnoreResult {
+            request: *request,
+            user_id: BOB.into(),
+            ignored: true,
+            result: Ok(()),
+        });
         // Ignored list sync updates member tag + " unignore " pill; a second click unignores.
         app.on_matrix(MatrixEvent::IgnoredUsers(vec![BOB.into()]));
         let text = screen(&mut app, &mut terminal);
@@ -666,7 +675,7 @@ mod tests {
         let sent = drain_cmds(&mut commands);
         assert!(matches!(
             sent.as_slice(),
-            [MatrixCmd::UnignoreUser { user_id }] if user_id == BOB
+            [MatrixCmd::UnignoreUser { user_id, .. }] if user_id == BOB
         ));
     }
 
@@ -703,7 +712,7 @@ mod tests {
         let sent = drain_cmds(&mut commands);
         assert!(matches!(
             sent.as_slice(),
-            [MatrixCmd::UnignoreUser { user_id }] if user_id == CAROL
+            [MatrixCmd::UnignoreUser { user_id, .. }] if user_id == CAROL
         ));
 
         // Worker confirms removal via IgnoredUsers list -> live sync updates open modal.
@@ -722,7 +731,7 @@ mod tests {
         let sent = drain_cmds(&mut commands);
         assert!(matches!(
             sent.as_slice(),
-            [MatrixCmd::UnignoreUser { user_id }] if user_id == BOB
+            [MatrixCmd::UnignoreUser { user_id, .. }] if user_id == BOB
         ));
     }
 
@@ -754,7 +763,7 @@ mod tests {
                     event_id,
                     reason: Some(reason),
                 },
-                MatrixCmd::IgnoreUser { user_id }
+                MatrixCmd::IgnoreUser { user_id, .. }
             ] if room_id == ROOM && event_id == "$ev1:example.org" && reason == "Spam link" && user_id == BOB
         ));
 
@@ -796,9 +805,11 @@ mod tests {
         };
         let cmds = [
             MatrixCmd::IgnoreUser {
+                request: 1,
                 user_id: BOB.into(),
             },
             MatrixCmd::UnignoreUser {
+                request: 2,
                 user_id: BOB.into(),
             },
             MatrixCmd::ReportContent {
@@ -814,6 +825,7 @@ mod tests {
         let events = [
             MatrixEvent::IgnoredUsers(vec![BOB.into()]),
             MatrixEvent::IgnoreResult {
+                request: 1,
                 user_id: BOB.into(),
                 ignored: true,
                 result: Ok(()),
@@ -1349,6 +1361,7 @@ mod tests {
         [
             MatrixEvent::IgnoredUsers(vec![user_id.to_owned()]),
             MatrixEvent::IgnoreResult {
+                request: 1,
                 user_id: user_id.to_owned(),
                 ignored: true,
                 result: Ok(()),

@@ -15,7 +15,8 @@ use crate::matrix::{
     RoomGuestAccess, RoomImagePackInfo, RoomJoinRule, RoomKnockRequest, RoomMember,
     RoomPermissions, SpaceChild,
 };
-use crate::model::RoomKind;
+use crate::model::{RoomKind, disambiguated};
+use crate::person::{self, Own, Person, PersonStep};
 use crate::rowguard::RowGuard;
 use crate::scroll::Drawn;
 use crate::time::Instant;
@@ -1949,7 +1950,8 @@ pub struct RoleChooser {
     pub name: String,
     pub current_level: i64,
     pub is_self: bool,
-    pub admin_count: usize,
+    /// What we are in the room ourselves.
+    pub own: Own,
     pub options: Vec<(i64, &'static str)>,
     pub selected: usize,
     /// First line of the options shown, where not all of them fit (as of the last draw).
@@ -1961,26 +1963,119 @@ impl std::fmt::Debug for RoleChooser {
         write!(
             f,
             "RoleChooser(current: {}, self: {}, admins: {})",
-            self.current_level, self.is_self, self.admin_count
+            self.current_level, self.is_self, self.own.admins
         )
     }
 }
 
+/// What is open on top of the rows of Room info or user info. That is one thing at most, the one
+/// that is drawn there and that the keys are for: what opens takes the place of what was open.
+#[derive(Clone, Default)]
+pub enum OnTop {
+    #[default]
+    Nothing,
+    /// The name, the topic or our own name, while it is typed in its row.
+    Field(InfoRow, LineEdit),
+    /// The reason for a ban, while it is typed.
+    Reason(BanPrompt),
+    /// The roles to choose one from for somebody.
+    Roles(RoleChooser),
+    /// The page of one of the room's settings.
+    Page(SettingSubview),
+}
+
+impl OnTop {
+    pub fn is_open(&self) -> bool {
+        !matches!(self, Self::Nothing)
+    }
+
+    /// Whether the rows below can be used. What is chosen or typed about somebody closes then;
+    /// a row that is typed in keeps the keys and the clicks, and a page covers them all.
+    pub fn leaves_the_rows(&self) -> bool {
+        match self {
+            Self::Nothing | Self::Reason(_) | Self::Roles(_) => true,
+            Self::Field(..) | Self::Page(_) => false,
+        }
+    }
+
+    /// The reason or the list of roles closes, if that is what is open.
+    pub fn close_about_them(&mut self) {
+        if matches!(self, Self::Reason(_) | Self::Roles(_)) {
+            *self = Self::Nothing;
+        }
+    }
+
+    /// The row that is typed in, and what.
+    pub fn field(&self) -> Option<(InfoRow, &LineEdit)> {
+        match self {
+            Self::Field(row, typed) => Some((*row, typed)),
+            Self::Nothing | Self::Reason(_) | Self::Roles(_) | Self::Page(_) => None,
+        }
+    }
+
+    pub fn field_mut(&mut self) -> Option<(InfoRow, &mut LineEdit)> {
+        match self {
+            Self::Field(row, typed) => Some((*row, typed)),
+            Self::Nothing | Self::Reason(_) | Self::Roles(_) | Self::Page(_) => None,
+        }
+    }
+
+    pub fn reason(&self) -> Option<&BanPrompt> {
+        match self {
+            Self::Reason(prompt) => Some(prompt),
+            Self::Nothing | Self::Field(..) | Self::Roles(_) | Self::Page(_) => None,
+        }
+    }
+
+    pub fn reason_mut(&mut self) -> Option<&mut BanPrompt> {
+        match self {
+            Self::Reason(prompt) => Some(prompt),
+            Self::Nothing | Self::Field(..) | Self::Roles(_) | Self::Page(_) => None,
+        }
+    }
+
+    pub fn roles(&self) -> Option<&RoleChooser> {
+        match self {
+            Self::Roles(chooser) => Some(chooser),
+            Self::Nothing | Self::Field(..) | Self::Reason(_) | Self::Page(_) => None,
+        }
+    }
+
+    pub fn roles_mut(&mut self) -> Option<&mut RoleChooser> {
+        match self {
+            Self::Roles(chooser) => Some(chooser),
+            Self::Nothing | Self::Field(..) | Self::Reason(_) | Self::Page(_) => None,
+        }
+    }
+
+    pub fn page(&self) -> Option<&SettingSubview> {
+        match self {
+            Self::Page(page) => Some(page),
+            Self::Nothing | Self::Field(..) | Self::Reason(_) | Self::Roles(_) => None,
+        }
+    }
+
+    pub fn page_mut(&mut self) -> Option<&mut SettingSubview> {
+        match self {
+            Self::Page(page) => Some(page),
+            Self::Nothing | Self::Field(..) | Self::Reason(_) | Self::Roles(_) => None,
+        }
+    }
+}
+
+/// Said where a list of roles does not offer what can be given now.
+pub const OTHER_ROLES: &str = "The roles that you can give have changed.";
+
 impl RoleChooser {
-    pub fn new(
-        member: &RoomMember,
-        own_is_creator: bool,
-        own_level: i64,
-        admin_count: usize,
-    ) -> Self {
+    pub fn new(who: &Person, own: Own) -> Self {
         let roles = [(100, "Admin"), (50, "Moderator"), (0, "Default")];
         let mut options: Vec<(i64, &'static str)> = roles
             .into_iter()
-            .filter(|(lvl, _)| own_is_creator || own_level >= *lvl)
+            .filter(|(lvl, _)| own.creator || own.level >= *lvl)
             .collect();
         // The level they have is always one of them, and highlighted: whoever opens the list
         // and presses Enter changes nothing.
-        let current = member.power_level;
+        let current = who.level;
         let selected = match options.iter().position(|(lvl, _)| *lvl == current) {
             Some(at) => at,
             None => {
@@ -1994,15 +2089,39 @@ impl RoleChooser {
             }
         };
         Self {
-            user_id: member.user_id.clone(),
-            name: member.name.clone(),
-            current_level: member.power_level,
-            is_self: member.own,
-            admin_count,
+            user_id: who.user_id.clone(),
+            name: who.name.clone(),
+            current_level: current,
+            is_self: who.own,
+            own,
             options,
             selected,
             scroll: 0,
         }
+    }
+
+    /// Whether `level` is one of the roles in the list.
+    pub fn offers(&self, level: i64) -> bool {
+        self.options.iter().any(|(offered, _)| *offered == level)
+    }
+
+    /// Takes what they are now, `who`, and what we are, `own`. Gives what to say where the list
+    /// is to close instead: other roles can be given than those it shows, and a highlight or a
+    /// tap would end on another one than the one meant; or nothing was chosen yet, and Enter
+    /// would no longer leave them what they are.
+    pub fn follow(&mut self, who: &Person, own: Own) -> Option<String> {
+        let now = Self::new(who, own);
+        let changed = now.current_level != self.current_level;
+        let untouched = self.chosen().map(|(level, _)| level) == Some(self.current_level);
+        if now.options != self.options || (changed && untouched) {
+            return Some(match (changed, self.is_self) {
+                (true, true) => "Your role has changed.".to_owned(),
+                (true, false) => "Their role has changed.".to_owned(),
+                (false, _) => OTHER_ROLES.to_owned(),
+            });
+        }
+        (self.current_level, self.own) = (now.current_level, own);
+        None
     }
 
     pub fn step(&mut self, delta: isize) {
@@ -2027,8 +2146,28 @@ impl RoleChooser {
     }
 
     pub fn needs_last_admin_confirm(&self, new_level: i64) -> bool {
-        self.is_self && self.current_level >= 100 && new_level < 100 && self.admin_count <= 1
+        self.is_self && self.current_level >= 100 && new_level < 100 && self.own.admins <= 1
     }
+
+    /// What is asked before they get `level`, if anything is. We can lower somebody again only
+    /// while we stand above them, as the creator of a room always does.
+    pub fn asks(&self, level: i64) -> Option<RoleAsks> {
+        if self.needs_last_admin_confirm(level) {
+            return Some(RoleAsks::LastAdmin);
+        }
+        let for_good = !self.own.creator && level >= self.own.level;
+        let raises = !self.is_self && level != self.current_level && (level >= 100 || for_good);
+        raises.then_some(RoleAsks::Raises { for_good })
+    }
+}
+
+/// What is asked before a role is given: see [`RoleChooser::asks`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoleAsks {
+    /// We are the last admin, and would be none any more.
+    LastAdmin,
+    /// Somebody else becomes an admin, or stands as high as we do: then it is for good, for us.
+    Raises { for_good: bool },
 }
 
 /// The answer the room info view is waiting for. Any other answer leaves it alone.
@@ -2039,6 +2178,8 @@ pub enum Pending {
     Change(crate::matrix::Change),
     /// A step on a person, by the number of the request.
     Step(u64),
+    /// Somebody to be ignored, or no longer, by the number of the request.
+    Ignore(u64),
     /// Someone who asked to join to be let in, by the number of the request: the next one
     /// can be accepted while this answer is still to come.
     Accept(u64),
@@ -2289,18 +2430,12 @@ pub struct InfoPopup {
     pub drawn: Option<Drawn>,
     /// Whether the collapsible Room settings section above Members is expanded.
     pub settings_open: bool,
-    /// Active Room Settings sub-dialog (JoinRule / History / EncryptConfirm / Picture / Addresses / Permissions).
-    pub setting_view: Option<SettingSubview>,
+    /// What is typed, chosen or shown on top of the rows.
+    pub on_top: OnTop,
     /// Whether the room is in the homeserver's public directory, as the server says.
     pub listed: Asked<bool>,
     /// Whether guests may join, as the server says: the sync does not bring it.
     pub guests: Asked<RoomGuestAccess>,
-    /// The name or topic while it is being typed.
-    pub editing: Option<(InfoRow, LineEdit)>,
-    /// Inline reason prompt for banning a member.
-    pub ban_prompt: Option<BanPrompt>,
-    /// Inline role chooser on a member row.
-    pub role_chooser: Option<RoleChooser>,
     /// A change is on its way to the server.
     pub busy: Option<&'static str>,
     /// Which answer ends `busy`.
@@ -2346,12 +2481,9 @@ impl InfoPopup {
             line: None,
             drawn: None,
             settings_open: false,
-            setting_view: None,
+            on_top: OnTop::Nothing,
             listed: Asked::default(),
             guests: Asked::default(),
-            editing: None,
-            ban_prompt: None,
-            role_chooser: None,
             busy: None,
             pending: None,
             wanted: None,
@@ -2389,8 +2521,10 @@ impl InfoPopup {
         self.selected = self.guard.changed(&ids, &now, self.selected);
     }
 
-    /// Locks the view until the answer `pending` is there.
+    /// Locks the view until the answer `pending` is there. What was chosen or typed about
+    /// somebody closes, whatever it is that begins.
     pub fn wait_for(&mut self, pending: Pending, label: &'static str) {
+        self.clear_subprompts();
         self.busy = Some(label);
         self.pending = Some(pending);
     }
@@ -2428,7 +2562,7 @@ impl InfoPopup {
 
     /// Whether `address` is the one that is highlighted among the room's, and can be deleted.
     pub fn may_delete(&self, address: &str) -> bool {
-        let Some(SettingSubview::Addresses { selected, .. }) = &self.setting_view else {
+        let Some(SettingSubview::Addresses { selected, .. }) = self.on_top.page() else {
             return false;
         };
         let entries = self.details.as_ref().map(address_entries);
@@ -2449,16 +2583,15 @@ impl InfoPopup {
         }
     }
 
-    /// What is chosen or typed at the highlighted row closes.
+    /// What is chosen or typed about the highlighted person closes.
     pub fn clear_subprompts(&mut self) {
-        self.ban_prompt = None;
-        self.role_chooser = None;
+        self.on_top.close_about_them();
     }
 
     /// What is typed where typing goes while a row or an address may ask something, and which
     /// field or button of the page has the focus.
     pub fn typed(&self) -> (&str, usize) {
-        match &self.setting_view {
+        match self.on_top.page() {
             Some(SettingSubview::Addresses { input, focus, .. }) => (input.as_str(), *focus),
             _ => (self.filter.as_str(), 0),
         }
@@ -2519,11 +2652,11 @@ impl InfoPopup {
         if bridged
             && !upgrading
             && matches!(
-                self.setting_view,
+                self.on_top.page(),
                 Some(SettingSubview::UpgradeConfirm { .. })
             )
         {
-            self.setting_view = None;
+            self.on_top = OnTop::Nothing;
             self.error = Some(BRIDGED_NO_UPGRADE.to_owned());
         }
     }
@@ -2564,9 +2697,9 @@ impl InfoPopup {
         // under way has an answer of its own.)
         if self.busy.is_none()
             && self.listed.known() == Some(&true)
-            && matches!(self.setting_view, Some(SettingSubview::ListConfirm { .. }))
+            && matches!(self.on_top.page(), Some(SettingSubview::ListConfirm { .. }))
         {
-            self.setting_view = None;
+            self.on_top = OnTop::Nothing;
             self.notice = Some("Listed in the public directory already.".to_owned());
         }
     }
@@ -2811,6 +2944,82 @@ impl InfoPopup {
         self.member(self.current()?)
     }
 
+    /// Whom `step` would be about: `user_id`, or else who is highlighted, where the step is one
+    /// for such a row.
+    pub fn person(&self, step: PersonStep, user_id: Option<&str>) -> Option<Person> {
+        let details = self.details.as_ref()?;
+        let known = !details.permissions_pending;
+        match step {
+            PersonStep::Accept | PersonStep::Decline | PersonStep::BanKnock => match user_id {
+                Some(id) => details.knock_requests.iter().find(|it| it.user_id == id),
+                None => self.selected_knock_request(),
+            }
+            .map(|request| Person {
+                name: self.label(&request.user_id),
+                ..Person::from_knock(request, known)
+            }),
+            PersonStep::Remove
+            | PersonStep::Ban
+            | PersonStep::Unban
+            | PersonStep::Role
+            | PersonStep::Ignore
+            | PersonStep::Unignore => match user_id {
+                Some(id) => details.members.iter().find(|it| it.user_id == id),
+                None => self.selected_member(),
+            }
+            .map(|member| Person {
+                name: self.label(&member.user_id),
+                ..Person::from_member(member, known)
+            }),
+        }
+    }
+
+    /// What somebody in the room is called, or who asks to join. Empty where they have no name,
+    /// or are not there.
+    pub fn name_of(&self, user_id: &str) -> &str {
+        let Some(details) = &self.details else {
+            return "";
+        };
+        let members = details.members.iter().map(|it| (&it.user_id, &it.name));
+        let requests = details.knock_requests.iter();
+        let mut everybody = members.chain(requests.map(|it| (&it.user_id, &it.name)));
+        everybody
+            .find(|(id, _)| *id == user_id)
+            .map_or("", |(_, name)| name.as_str())
+    }
+
+    /// The same, with their ID where somebody else there goes by the same name, and their ID
+    /// where they have none.
+    pub fn label(&self, user_id: &str) -> String {
+        let Some(details) = &self.details else {
+            return user_id.to_owned();
+        };
+        let members = details.members.iter().map(|it| (&it.user_id, &it.name));
+        let requests = details
+            .knock_requests
+            .iter()
+            .map(|it| (&it.user_id, &it.name));
+        let name = self.name_of(user_id);
+        if name.is_empty() {
+            return user_id.to_owned();
+        }
+        let mut others = members.chain(requests).filter(|(id, _)| *id != user_id);
+        match others.any(|(_, other)| other == name) {
+            true => disambiguated(name, user_id),
+            false => name.to_owned(),
+        }
+    }
+
+    /// What we are in the room ourselves.
+    pub fn own_rank(&self) -> Own {
+        let own = |details: &RoomDetails| Own {
+            creator: details.own_is_creator,
+            level: details.own_power_level,
+            admins: details.admin_count,
+        };
+        self.details.as_ref().map(own).unwrap_or_default()
+    }
+
     /// Selects `row` if it is shown; before the details are in, as soon as it is.
     pub fn select(&mut self, row: InfoRow) {
         if let Some(at) = self.rows().iter().position(|r| *r == row) {
@@ -2893,7 +3102,7 @@ impl InfoPopup {
     pub fn typing_blind(&self) -> bool {
         self.blind
             && !self.filter.is_empty()
-            && self.editing.is_none()
+            && self.on_top.field().is_none()
             && !matches!(self.current(), Some(InfoRow::Member(_)))
     }
 
@@ -2927,64 +3136,36 @@ impl InfoPopup {
         self.details_rev = self.details_rev.wrapping_add(1);
         // What we no longer have the right to do is withdrawn. (A question has a rule of its
         // own: [`Self::question_stands`].)
+        let mut on_top = std::mem::take(&mut self.on_top);
+        let who = |step, user_id: &str| self.person(step, Some(user_id));
+        if let Some(why) = person::follow(&mut on_top, self.own_rank(), who) {
+            self.error = Some(why);
+        }
+        self.on_top = on_top;
         let Some(details) = self.details.as_ref() else {
             return;
         };
-        if let Some(prompt) = &self.ban_prompt {
-            let is_knock = prompt.knock;
-            let valid = if is_knock {
-                details
-                    .knock_requests
-                    .iter()
-                    .any(|k| k.user_id == prompt.user_id && k.bannable)
-            } else {
-                details
-                    .members
-                    .iter()
-                    .any(|m| m.user_id == prompt.user_id && m.bannable)
-            };
-            if !valid {
-                self.ban_prompt = None;
-                self.error = Some(if is_knock {
-                    "You are no longer allowed to ban this user.".to_owned()
-                } else {
-                    "You are no longer allowed to ban this member.".to_owned()
-                });
-            }
-        }
-        if let Some(chooser) = &mut self.role_chooser {
-            if details
-                .members
-                .iter()
-                .any(|m| m.user_id == chooser.user_id && m.role_editable)
-            {
-                chooser.admin_count = details.admin_count;
-            } else {
-                self.role_chooser = None;
-                self.error = Some("You are no longer allowed to change this role.".to_owned());
-            }
-        }
-        let allowed = match self.editing.as_ref().map(|(row, _)| *row) {
+        let allowed = match self.on_top.field().map(|(row, _)| row) {
             Some(InfoRow::Name) => details.can_rename,
             Some(InfoRow::Topic) => details.can_set_topic,
             _ => true,
         };
         if !allowed {
-            self.editing = None;
+            self.on_top = OnTop::Nothing;
             self.error = Some("You are no longer allowed to change this.".to_owned());
         }
         // The upgrade under way closes the room itself: its answer is waited for.
         let upgrading = matches!(self.pending, Some(Pending::Upgrade(_)));
-        match &mut self.setting_view {
+        match self.on_top.page_mut() {
             Some(SettingSubview::JoinRule { .. } | SettingSubview::JoinSpaces { .. })
                 if !details.settings_power.can_join_rule =>
             {
-                self.setting_view = None;
+                self.on_top = OnTop::Nothing;
                 self.error = Some("You are no longer allowed to change who can join.".to_owned());
             }
             Some(SettingSubview::JoinSpaces { rows, selected, .. }) => {
                 if let Some(lock) = details.allow.locked {
-                    self.setting_view = None;
+                    self.on_top = OnTop::Nothing;
                     self.error = Some(lock.reason().to_owned());
                 } else {
                     follow_allow(rows, &details.allow);
@@ -2992,37 +3173,37 @@ impl InfoPopup {
                 }
             }
             Some(SettingSubview::GuestAccess { .. }) if !details.settings_power.can_guests => {
-                self.setting_view = None;
+                self.on_top = OnTop::Nothing;
                 self.error = Some("You are no longer allowed to change guest access.".to_owned());
             }
             Some(SettingSubview::History { .. }) if !details.settings_power.can_history => {
-                self.setting_view = None;
+                self.on_top = OnTop::Nothing;
                 self.error =
                     Some("You are no longer allowed to change history visibility.".to_owned());
             }
             Some(SettingSubview::EncryptConfirm { .. }) if details.encrypted == Some(true) => {
-                self.setting_view = None;
+                self.on_top = OnTop::Nothing;
                 self.notice = Some("Encryption is already enabled in this room.".to_owned());
             }
             Some(SettingSubview::EncryptConfirm { .. }) if !details.settings_power.can_encrypt => {
-                self.setting_view = None;
+                self.on_top = OnTop::Nothing;
                 self.error = Some("You are no longer allowed to turn on encryption.".to_owned());
             }
             Some(SettingSubview::UpgradeConfirm { .. }) if upgrading => {}
             Some(SettingSubview::UpgradeConfirm { .. }) if details.tombstoned => {
-                self.setting_view = None;
+                self.on_top = OnTop::Nothing;
                 self.notice = Some(UPGRADED_ALREADY.to_owned());
             }
             Some(SettingSubview::UpgradeConfirm { .. }) if details.permissions_pending => {
-                self.setting_view = None;
+                self.on_top = OnTop::Nothing;
                 self.error = Some(PERMISSIONS_NOT_YET.to_owned());
             }
             Some(SettingSubview::UpgradeConfirm { .. }) if !details.settings_power.can_upgrade => {
-                self.setting_view = None;
+                self.on_top = OnTop::Nothing;
                 self.error = Some("You are no longer allowed to upgrade this room.".to_owned());
             }
             Some(SettingSubview::Picture { .. }) if !details.settings_power.can_avatar => {
-                self.setting_view = None;
+                self.on_top = OnTop::Nothing;
                 self.error =
                     Some("You are no longer allowed to change the room picture.".to_owned());
             }
@@ -3056,7 +3237,7 @@ impl InfoPopup {
     }
 
     pub fn scroll_by(&mut self, lines: isize) {
-        match &mut self.setting_view {
+        match self.on_top.page_mut() {
             // These texts scroll on their own (kept in bounds when drawn).
             Some(
                 SettingSubview::UpgradeConfirm { scroll, .. }
@@ -3124,9 +3305,7 @@ impl InfoPopup {
         let before = self.rows();
         self.kind = kind;
         if was_pending != self.pending() {
-            self.editing = None;
-            self.clear_subprompts();
-            self.setting_view = None;
+            self.on_top = OnTop::Nothing;
             self.settings_open = false;
             self.listed = Asked::default();
             self.guests = Asked::default();
@@ -3939,11 +4118,11 @@ mod tests {
         popup.select(InfoRow::Favourite);
         assert!(!popup.question_stands(&Confirm::Leave));
         // An edit we lost the right to make is over, and says why.
-        popup.editing = Some((InfoRow::Topic, "new".into()));
+        popup.on_top = OnTop::Field(InfoRow::Topic, "new".into());
         let mut plain = details(&[("alice", false)]);
         plain.can_set_topic = false;
         popup.set_details(plain);
-        assert!(popup.editing.is_none() && popup.error.is_some());
+        assert!(popup.on_top.field().is_none() && popup.error.is_some());
     }
 
     /// The one that is highlighted, if it is on our own server and we may change them.
@@ -3957,7 +4136,7 @@ mod tests {
         popup.set_details(list.clone());
         let entries = address_entries(&list);
         for (at, entry) in entries.iter().enumerate() {
-            popup.setting_view = Some(SettingSubview::Addresses {
+            popup.on_top = OnTop::Page(SettingSubview::Addresses {
                 input: LineEdit::new(),
                 focus: 1,
                 selected: at,
@@ -3976,7 +4155,7 @@ mod tests {
             popup.set_details(list.clone());
         }
         assert_eq!(entries.iter().filter(|entry| entry.is_local).count(), 2);
-        popup.setting_view = None;
+        popup.on_top = OnTop::Nothing;
         assert!(!popup.may_delete("#rats:example.org"));
     }
 
@@ -4069,7 +4248,14 @@ mod tests {
             role_editable: true,
             ..RoomMember::default()
         };
-        let mut chooser = RoleChooser::new(&custom_mod, false, 80, 1);
+        let mut chooser = RoleChooser::new(
+            &Person::from_member(&custom_mod, true),
+            Own {
+                creator: false,
+                level: 80,
+                admins: 1,
+            },
+        );
         assert_eq!(
             chooser.options,
             [(75, "Custom"), (50, "Moderator"), (0, "Default")]
@@ -4088,7 +4274,14 @@ mod tests {
             role_editable: true,
             ..RoomMember::default()
         };
-        let self_admin_chooser = RoleChooser::new(&sole_admin, false, 100, 1);
+        let self_admin_chooser = RoleChooser::new(
+            &Person::from_member(&sole_admin, true),
+            Own {
+                creator: false,
+                level: 100,
+                admins: 1,
+            },
+        );
         assert!(self_admin_chooser.needs_last_admin_confirm(50));
         assert!(!self_admin_chooser.needs_last_admin_confirm(100));
 
@@ -4101,7 +4294,14 @@ mod tests {
             role_editable: true,
             ..RoomMember::default()
         };
-        let chooser_other = RoleChooser::new(&other, true, 100, 1);
+        let chooser_other = RoleChooser::new(
+            &Person::from_member(&other, true),
+            Own {
+                creator: true,
+                level: 100,
+                admins: 1,
+            },
+        );
         assert!(!chooser_other.needs_last_admin_confirm(50));
 
         let mut ban = BanPrompt::new("@bob:example.org".into(), "Bob Secret".into());
@@ -4155,11 +4355,11 @@ mod tests {
         );
         let question = Confirm::DeclineKnock("@bob:example.org".into());
         assert!(popup.question_stands(&question));
-        popup.ban_prompt = Some(BanPrompt::for_knock(
+        popup.on_top = OnTop::Reason(BanPrompt::for_knock(
             "@bob:example.org".into(),
             "Bob".into(),
         ));
-        let dbg = format!("{:?} {:?}", question, popup.ban_prompt.as_ref().unwrap());
+        let dbg = format!("{:?} {:?}", question, popup.on_top.reason().unwrap());
         assert!(!dbg.contains("bob") && !dbg.contains("Bob"), "{dbg}");
 
         let mut d2 = details(&[("mod", false)]);
@@ -4170,7 +4370,7 @@ mod tests {
         popup.set_details(d2);
         assert_eq!(popup.current(), Some(InfoRow::KnockRequest(0)));
         assert!(!popup.question_stands(&question));
-        assert!(popup.ban_prompt.is_none());
+        assert!(popup.on_top.reason().is_none());
         assert!(
             popup
                 .error
@@ -4292,13 +4492,13 @@ mod tests {
         assert_eq!(popup.upgrade_refused(), Some(PERMISSIONS_NOT_YET));
         assert!(!popup.setting_editable(RoomSetting::Upgrade));
         popup.set_details(d.clone());
-        popup.setting_view = Some(SettingSubview::UpgradeConfirm {
+        popup.on_top = OnTop::Page(SettingSubview::UpgradeConfirm {
             focus: 2,
             error: None,
             scroll: 0,
         });
         popup.set_details(pending);
-        assert!(popup.setting_view.is_none());
+        assert!(popup.on_top.page().is_none());
         assert_eq!(popup.error.as_deref(), Some(PERMISSIONS_NOT_YET));
         popup.error = None;
         popup.set_details(d.clone());
@@ -4327,7 +4527,7 @@ mod tests {
             ..RoomSettingsPower::default()
         };
         popup.set_details(d.clone());
-        popup.setting_view = Some(SettingSubview::UpgradeConfirm {
+        popup.on_top = OnTop::Page(SettingSubview::UpgradeConfirm {
             focus: 2,
             error: None,
             scroll: 0,
@@ -4335,7 +4535,7 @@ mod tests {
         let mut weak = d.clone();
         weak.settings_power.can_upgrade = false;
         popup.set_details(weak);
-        assert!(popup.setting_view.is_none());
+        assert!(popup.on_top.page().is_none());
         assert!(
             popup
                 .error
@@ -4345,7 +4545,7 @@ mod tests {
         // Under way: the tombstone the upgrade itself makes does not withdraw it.
         popup.error = None;
         popup.set_details(d.clone());
-        popup.setting_view = Some(SettingSubview::UpgradeConfirm {
+        popup.on_top = OnTop::Page(SettingSubview::UpgradeConfirm {
             focus: 1,
             error: None,
             scroll: 0,
@@ -4354,11 +4554,11 @@ mod tests {
         let mut done = d.clone();
         done.tombstoned = true;
         popup.set_details(done.clone());
-        assert!(popup.setting_view.is_some());
+        assert!(popup.on_top.page().is_some());
         // Not under way (upgraded elsewhere): withdrawn, and said why.
         assert!(popup.answered(Pending::Upgrade(7)));
         popup.set_details(done);
-        assert!(popup.setting_view.is_none());
+        assert!(popup.on_top.page().is_none());
         assert_eq!(popup.notice.as_deref(), Some(UPGRADED_ALREADY));
     }
 
@@ -4374,29 +4574,29 @@ mod tests {
         };
         popup.set_details(d);
         let confirm = || {
-            Some(SettingSubview::UpgradeConfirm {
+            OnTop::Page(SettingSubview::UpgradeConfirm {
                 focus: 2,
                 error: None,
                 scroll: 0,
             })
         };
         // None found: it stays.
-        popup.setting_view = confirm();
+        popup.on_top = confirm();
         popup.set_bridged(false);
-        assert!(popup.setting_view.is_some());
+        assert!(popup.on_top.page().is_some());
         assert_eq!(popup.error, None);
         // Found: withdrawn, with the reason the row gives too.
         popup.set_bridged(true);
-        assert!(popup.setting_view.is_none());
+        assert!(popup.on_top.page().is_none());
         assert_eq!(popup.error.as_deref(), Some(BRIDGED_NO_UPGRADE));
         assert_eq!(popup.upgrade_refused(), Some(BRIDGED_NO_UPGRADE));
         // Under way already: its answer is waited for.
         popup.error = None;
         popup.set_bridged(false);
-        popup.setting_view = confirm();
+        popup.on_top = confirm();
         popup.wait_for(Pending::Upgrade(3), "Upgrading the room…");
         popup.set_bridged(true);
-        assert!(popup.setting_view.is_some());
+        assert!(popup.on_top.page().is_some());
         assert_eq!(popup.error, None);
     }
 
@@ -4542,7 +4742,7 @@ mod tests {
 
         // Permission loss withdraws active editing subviews in set_details.
         popup.set_details(d.clone());
-        popup.setting_view = Some(SettingSubview::Picture {
+        popup.on_top = OnTop::Page(SettingSubview::Picture {
             path: LineEdit::new(),
             focus: 0,
             error: None,
@@ -4552,12 +4752,12 @@ mod tests {
         let mut revoked = d.clone();
         revoked.settings_power.can_avatar = false;
         popup.set_details(revoked);
-        assert!(popup.setting_view.is_none());
+        assert!(popup.on_top.page().is_none());
         assert!(popup.error.is_some());
 
         // Encryption becoming true withdraws EncryptConfirm with notice.
         popup.set_details(d.clone());
-        popup.setting_view = Some(SettingSubview::EncryptConfirm {
+        popup.on_top = OnTop::Page(SettingSubview::EncryptConfirm {
             confirm: LineEdit::new(),
             focus: 0,
             error: None,
@@ -4565,7 +4765,7 @@ mod tests {
         let mut now_enc = d;
         now_enc.encrypted = Some(true);
         popup.set_details(now_enc);
-        assert!(popup.setting_view.is_none());
+        assert!(popup.on_top.page().is_none());
         assert!(popup.notice.is_some());
     }
 

@@ -1560,6 +1560,17 @@ impl RoomPower {
     pub fn can_unban_user(&self, own_user_id: Option<&str>, target_user_id: &str) -> bool {
         self.can_unban && own_user_id != Some(target_user_id) && self.outranks(target_user_id)
     }
+
+    /// Whether the current user can change the role of `target_user_id` right now, their own
+    /// too. (The room's default level is nobody's to outrank: whoever has no level of their own
+    /// can be given one.)
+    pub fn can_change_role_of(&self, own_user_id: Option<&str>, target_user_id: &str) -> bool {
+        let outranks = |level: &i64| self.own_is_creator || self.own_level > *level;
+        self.can_change_roles
+            && !self.is_creator(target_user_id)
+            && (own_user_id == Some(target_user_id)
+                || (self.member_levels.get(target_user_id)).is_none_or(outranks))
+    }
 }
 
 /// Counts and flags only: never puts user IDs in logs.
