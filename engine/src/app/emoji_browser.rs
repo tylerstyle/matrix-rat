@@ -7,6 +7,7 @@
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::App;
+use super::typed::Input;
 use crate::composer::Composer;
 use crate::emoji::{EmojiCategory, SkinTone};
 use crate::input::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -355,7 +356,7 @@ impl App {
             return;
         }
         self.emoji_pick(index, keep_open);
-        self.keys_moved_by_user();
+        self.done_by_user(Input::Click);
     }
 
     /// [`Self::emoji_pick_at`] for an Enter in the page's own window, which counts as one in a
@@ -384,7 +385,7 @@ impl App {
             return;
         }
         self.close_modal();
-        self.keys_moved_by_user();
+        self.done_by_user(Input::Click);
         self.dirty = true;
     }
 
@@ -415,7 +416,7 @@ impl App {
             }
             _ => return,
         }
-        self.keys_moved_by_user();
+        self.done_by_user(Input::Click);
     }
 
     /// Morphs either standalone `Modal::QuickReact` or the pill floated above `Modal::Menu`
@@ -447,7 +448,7 @@ impl App {
             }
             _ => return,
         }
-        self.keys_moved_by_user();
+        self.done_by_user(Input::Click);
     }
 }
 

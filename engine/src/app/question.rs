@@ -380,6 +380,8 @@ impl App {
         let beside_a_field = matches!(self.question(), Some(About::Message | About::LogoutAtLogin));
         if beside_a_field && input != Input::Other && !stays {
             self.asking.withdraw();
+            // (A tap on the page's field changes nothing else that a frame would show.)
+            self.dirty = true;
         }
     }
 

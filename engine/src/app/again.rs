@@ -9,10 +9,10 @@ use ratatui::backend::TestBackend;
 use ratatui::layout::{Margin, Position, Rect};
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use super::App;
 use super::held::Place;
 use super::inventory::{extra_sweep_fixtures, fixtures};
 use super::question::{About, NO_ROOM};
+use super::{App, OsRequest, SelectedText};
 use crate::action::{Action, Pane};
 use crate::complete::Member;
 use crate::images::{Graphics, ImageStore};
@@ -3166,6 +3166,12 @@ fn whatever_turns_to_the_form_takes_the_question_of_the_login_back() {
         Input(InputEvent),
         /// The page's own field over the password, which gets no other input of the tap.
         PageField,
+        /// A key, while all that is typed is selected in the page's own field.
+        Selected(InputEvent),
+        /// The page's clipboard was asked for before Esc, and answers after it.
+        LatePaste(&'static str),
+        /// A notification, of the desktop or the phone.
+        Notice,
     }
     /// An input that is new is to be tried below.
     fn is_tried(input: &InputEvent) -> bool {
@@ -3271,7 +3277,7 @@ fn whatever_turns_to_the_form_takes_the_question_of_the_login_back() {
     inputs.extend([InputEvent::FocusLost, InputEvent::FocusGained]);
     assert!(inputs.iter().all(is_tried));
 
-    let (mut turned, mut stayed) = (0, 0);
+    let (mut turned, mut stayed, mut in_a_field) = (0, 0, 0);
     for (platform, size) in [
         (Platform::Terminal, ((80, 24), false)),
         (Platform::Browser, ((80, 24), false)),
@@ -3281,8 +3287,18 @@ fn whatever_turns_to_the_form_takes_the_question_of_the_login_back() {
             let screen = asked(platform, window, size);
             let ((width, height), _) = size;
             let mut ways: Vec<Way> = inputs.iter().cloned().map(Way::Input).collect();
-            ways.push(Way::PageField);
             ways.push(Way::Input(InputEvent::Resize(width, height)));
+            ways.push(Way::Notice);
+            if platform == Platform::Browser {
+                ways.push(Way::PageField);
+            }
+            // (The browser's login has no field, for a paste or for something selected.)
+            if platform == Platform::Browser && screen.app.text_focus().is_some() {
+                in_a_field += 1;
+                ways.extend(["", "x", "two words"].map(Way::LatePaste));
+                let keys = inputs.iter().filter(|it| matches!(it, InputEvent::Key(_)));
+                ways.extend(keys.cloned().map(Way::Selected));
+            }
             // Everything there is on the screen, once.
             let mut seen: Vec<Option<HitId>> = vec![Some(button)];
             for (column, row) in (0..height).flat_map(|row| (0..width).map(move |x| (x, row))) {
@@ -3310,6 +3326,18 @@ fn whatever_turns_to_the_form_takes_the_question_of_the_login_back() {
             assert!(seen.len() > 4, "{seen:?}\n{}", screen.text());
             for way in ways {
                 let mut screen = asked(platform, window, size);
+                let paste = matches!(way, Way::LatePaste(_)).then(|| {
+                    screen.app.on_event(InputEvent::Shell(ShellCommand::Paste));
+                    let asked_for = screen.app.take_os_requests();
+                    let [OsRequest::ReadClipboard { id }] = asked_for.as_slice() else {
+                        panic!("the clipboard was not asked for: {asked_for:?}");
+                    };
+                    screen.key(KeyCode::Esc);
+                    clock.pass(GUARD);
+                    assert!(screen.app.question().is_some(), "{}", screen.text());
+                    *id
+                });
+                screen.app.take_dirty();
                 let before = form(&screen);
                 let clicked = match &way {
                     Way::Input(InputEvent::Mouse(mouse)) => {
@@ -3317,15 +3345,37 @@ fn whatever_turns_to_the_form_takes_the_question_of_the_login_back() {
                         matches!(mouse.kind, MouseEventKind::Down(_))
                             && !matches!(on, Some(HitId::KeyBar(_)))
                     }
-                    Way::PageField => true,
-                    Way::Input(_) => false,
+                    Way::PageField | Way::Notice => true,
+                    Way::Input(_) | Way::Selected(_) | Way::LatePaste(_) => false,
                 };
                 match way.clone() {
                     Way::Input(input) => screen.app.on_event(input),
                     Way::PageField => screen.app.field_tapped(),
+                    Way::Selected(key) => {
+                        let selected = SelectedText {
+                            text: "abc",
+                            start: 0,
+                            end: 3,
+                        };
+                        screen.app.on_event_selected(key, selected);
+                    }
+                    Way::LatePaste(text) => {
+                        let id = paste.expect("it was asked for");
+                        screen.app.on_clipboard_paste(id, text.to_owned());
+                    }
+                    Way::Notice => screen.app.on_matrix(MatrixEvent::NoticeClicked {
+                        room_id: "!cats:example.org".into(),
+                        event: None,
+                    }),
                 }
+                let is_drawn = screen.app.take_dirty();
+                let goes = screen.app.question().is_none();
                 screen.draw();
                 let what = format!("{platform:?}, {window}, {way:?}\n{}", screen.text());
+                assert!(
+                    is_drawn || !goes,
+                    "the question is still on the screen: {what}"
+                );
                 assert!(!logs_out(&screen.sent()), "{what}");
                 let after = form(&screen);
                 let there = matches!(after, Some((.., LoginForm::LOGOUT_BUTTON)));
@@ -3354,6 +3404,7 @@ fn whatever_turns_to_the_form_takes_the_question_of_the_login_back() {
         }
     }
     assert!(turned > 300 && stayed > 50, "{turned}, {stayed}");
+    assert_eq!(in_a_field, 2, "on both sizes of the browser");
 }
 
 /// It broke off while Esc asked: Enter in the field, or on the button of the browser's login,

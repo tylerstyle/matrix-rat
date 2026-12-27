@@ -156,11 +156,11 @@ mod tests {
 
     use super::*;
     use crate::action::Action;
-    use crate::app::{OsRequest, ReloadLoses, UpdateBanner};
+    use crate::app::{OsRequest, ReloadLoses, SelectedText, UpdateBanner};
     use crate::config::Config;
     use crate::input::{
         InputEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
-        MouseEventKind,
+        MouseEventKind, ShellCommand,
     };
     use crate::matrix::{
         ManageEvent, MatrixCmd, MatrixEvent, MatrixHandle, ReauthKind, ReauthTarget, RoomCategory,
@@ -375,12 +375,25 @@ mod tests {
     #[test]
     fn whatever_else_is_done_takes_the_question_back() {
         type Does = fn(&mut App);
-        let does: [(&str, Does); 8] = [
+        let does: [(&str, Does); 11] = [
             ("a letter", |app| type_in(app, "!")),
             ("a letter held down", |app| held(app, KeyCode::Char('!'))),
             ("a key", |app| press(app, KeyCode::Left)),
             ("a key held down", |app| held(app, KeyCode::Left)),
             ("a paste", |app| app.on_event(InputEvent::Paste("!".into()))),
+            // (The page's clipboard answers when the browser has asked whether it may.)
+            ("a paste asked for before", |app| {
+                app.on_event(InputEvent::Shell(ShellCommand::Paste));
+                let asked = app.take_os_requests();
+                let [OsRequest::ReadClipboard { id }] = asked.as_slice() else {
+                    panic!("the clipboard was not asked for: {asked:?}");
+                };
+                press(app, KeyCode::Esc);
+                app.is_seen();
+                app.take_dirty();
+                assert!(app.asks_to_drop());
+                app.on_clipboard_paste(*id, "!".into());
+            }),
             ("the page's field", |app| {
                 app.on_event(InputEvent::Edit {
                     text: "see you!".into(),
@@ -391,14 +404,31 @@ mod tests {
                 click(app, HitId::Input(InputTarget::NewField(NewPopup::MESSAGE)));
             }),
             ("a tap on the page's field", App::field_tapped),
+            ("a key, with text selected in the page's field", |app| {
+                let selected = SelectedText {
+                    text: "see you",
+                    start: 4,
+                    end: 7,
+                };
+                let right = KeyEvent::new(KeyCode::Right, KeyModifiers::NONE);
+                app.on_event_selected(InputEvent::Key(right), selected);
+            }),
+            ("a click on a notification", |app| {
+                app.on_matrix(MatrixEvent::NoticeClicked {
+                    room_id: CATS.into(),
+                    event: None,
+                });
+            }),
         ];
         for (what, does) in does {
             let (mut app, _commands) = begun("see you");
             press(&mut app, KeyCode::Esc);
             app.is_seen();
             assert!(app.asks_to_drop(), "{what}");
+            app.take_dirty();
             does(&mut app);
             assert!(!app.asks_to_drop(), "{what}");
+            assert!(app.take_dirty(), "{what}: nothing draws that");
             press(&mut app, KeyCode::Esc);
             assert!(message(&app).starts_with("see you"), "{what}");
             app.is_seen();

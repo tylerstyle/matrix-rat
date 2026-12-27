@@ -2819,7 +2819,7 @@ impl App {
     /// silently; a matched `id` whose active text target changed shows a cancellation toast;
     /// an empty clipboard shows an empty toast.
     pub fn on_clipboard_paste(&mut self, id: u64, text: String) {
-        let text = zeroize::Zeroizing::new(text);
+        let mut text = zeroize::Zeroizing::new(text);
         let Some(pos) = self
             .pending_pastes
             .iter()
@@ -2841,10 +2841,8 @@ impl App {
             self.dirty = true;
             return;
         }
-        // A secret is taken as it is, as from a paste of the terminal (`on_event`).
-        if !self.paste_secret(&text) {
-            self.on_paste(&text);
-        }
+        // It is the paste that was asked for, as if the text had been there at once.
+        self.on_event(InputEvent::Paste(std::mem::take(&mut *text)));
     }
 
     /// The shell could not read text from the clipboard (`OsRequest::ReadClipboard { id }`
@@ -7695,7 +7693,7 @@ impl App {
             app.hide_left_replaced();
         });
         if clicked {
-            self.keys_moved_by_user();
+            self.done_by_user(typed::Input::Click);
         }
     }
 
@@ -8812,13 +8810,12 @@ impl App {
             }
             InputEvent::Paste(mut text) => {
                 self.enter_let_go();
-                // A secret is taken as it is and our copy of it wiped; everything
-                // else goes the usual way.
-                if self.paste_secret(&text) {
-                    zeroize::Zeroize::zeroize(&mut text);
-                } else {
+                // A secret is taken as it is; everything else goes the usual way.
+                if !self.paste_secret(&text) {
                     self.on_paste(&text);
                 }
+                // It may have been a password.
+                zeroize::Zeroize::zeroize(&mut text);
                 self.update_typing();
                 self.note_draft();
             }
@@ -8909,10 +8906,7 @@ impl App {
         // opened it may still look rooms up by their place in the list.
         self.hide_left_replaced();
         self.typing_from = None;
-        self.message_used(input);
-        self.question_used(input);
-        self.note_keys_went(input, &before);
-        self.check_question();
+        self.input_done(input, &before);
     }
 
     /// Whether what is typed goes into the message box: it has the focus, and nothing is over
