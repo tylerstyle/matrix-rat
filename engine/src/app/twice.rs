@@ -142,11 +142,10 @@ impl App {
             || (elsewhere && self.enter_settles());
         // On the same button, however long it is, or in the same cell if there is another one
         // now. Where another window has opened nothing is as it was, and the finger may have
-        // moved a little. (But for the key bar, which stays: the key beside is another key.)
+        // moved a little. (But for the key bar, which stays: another key there is meant.)
         let on = self.hits.at(mouse.column, mouse.row);
-        let on_the_bar = |id: &Option<HitId>| matches!(id, Some(HitId::KeyBar(_)));
-        let moved = elsewhere && !on_the_bar(&last.on) && !on_the_bar(&on);
-        let (columns, rows) = match moved {
+        let on_the_bar = matches!(on, Some(HitId::KeyBar(_)));
+        let (columns, rows) = match elsewhere && !on_the_bar {
             true => BESIDE,
             false => (0, 0),
         };
