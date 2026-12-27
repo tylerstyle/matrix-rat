@@ -533,7 +533,8 @@ it is greyed with the reason for those without the power to close the room, and 
 rooms ("A bridged room can't be upgraded here."). A room that was replaced shows a banner
 `"This room continues in …"` with `" Go to new room "`: only that joins the new room (never by
 itself), and once you are in the new room the old one leaves the room list (a link to it, or
-**Go to old room**, brings it back). The new room's first line leads back with
+**Go to old room**, brings it back). Leaving the new room leaves the older ones it replaced
+with it, if you are still in them. The new room's first line leads back with
 `"↖ Go to the old room"`; both ways are in the command palette too. Rooms with an active call show `● call` in the list and a `"call in progress"`
 banner with `" Open call "` (`V` opens the room's verified `matrix.to` link in the browser);
 incoming calls show a ringing banner/notice with `" Decline "`.
