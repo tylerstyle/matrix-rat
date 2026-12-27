@@ -16,7 +16,7 @@ use wasm_bindgen_futures::JsFuture;
 
 use super::*;
 use crate::matrix::{OwnKeys, Queued, SecretStoreMode, Waited, WorkerOptions, spawn_with};
-use crate::model::MsgKind;
+use crate::model::{ItemRef, Message, MsgKind};
 use crate::paths::Paths;
 
 /// Whom a scenario is played with: two accounts of the test homeserver, made for this run.
@@ -52,6 +52,8 @@ pub async fn play(name: &str, cast: &str) -> Result<String, String> {
         "another-in-between" => another_in_between(&cast, &mut app).await,
         "logs-in-again" => logs_in_again(&cast, &mut app).await,
         "starts-once-more" => starts_once_more(&cast, &mut app).await,
+        "expires-as-two-wait" => expires_as_two_wait(&cast, &mut app).await,
+        "says-so-and-sends" => says_so_and_sends(&cast, &mut app).await,
         "forgotten-and-kept" => forgotten_and_kept(&cast, &mut app).await,
         "starts-with-its-keys" => starts_with_its_keys(&cast, &mut app).await,
         _ => Err("there is no scenario of this name".to_owned()),
@@ -530,6 +532,92 @@ async fn starts_once_more(cast: &Cast, app: &mut App) -> Result<String, String> 
         }
     }
     Ok(format!("{WAITED:?} are one draft"))
+}
+
+/// What the login form says of a logout there, once the app asks for a login again on its device.
+async fn queued_at_login(app: &mut App) -> Result<Queued, String> {
+    let mut asks = false;
+    let said = |event| match event {
+        MatrixEvent::NeedReauth { .. } => {
+            asks = true;
+            None
+        }
+        MatrixEvent::NeedLogin { .. } => Some(Err("the app does not keep its device".to_owned())),
+        MatrixEvent::Queued {
+            request: None,
+            queued,
+        } if asks => Some(Ok(queued)),
+        _ => None,
+    };
+    app.until("what waits, at the login", said).await?
+}
+
+/// Ann writes two messages without a connection, and her session expires meanwhile. The form
+/// that asks for her password says how many a logout would drop. (The page is loaded anew then,
+/// and [`says_so_and_sends`] goes on.)
+async fn expires_as_two_wait(cast: &Cast, app: &mut App) -> Result<String, String> {
+    log_in(app, cast, &cast.ann).await?;
+    let elsewhere = log_in_elsewhere(cast, &cast.ann).await?;
+    let mut create = CreateRoom::new();
+    create.name = Some(WAITS.to_owned());
+    let room = make_room(&elsewhere, create).await?;
+    let id = room.room_id().to_string();
+    app.until("ann's room", |event| listed(event, &id)).await?;
+    open(app, &id).await?;
+    stage("cut").await?;
+    for text in WAITED {
+        write(app, &id, text).await?;
+    }
+    stage("forget").await?;
+    stage("mend").await?;
+    app.worker.send(MatrixCmd::NudgeSync);
+    match queued_at_login(app).await? {
+        Queued::Something(n) if n == WAITED.len() => Ok("expired".to_owned()),
+        other => Err(format!("a logout would say: {other:?}, or another number")),
+    }
+}
+
+/// The page starts with that session, of which there is nothing but its stores: the form says
+/// the same. After the password both messages go out, each once and in their order.
+async fn says_so_and_sends(cast: &Cast, app: &mut App) -> Result<String, String> {
+    let queued = queued_at_login(app).await?;
+    if queued != Queued::Something(WAITED.len()) {
+        return Err(format!(
+            "at the next start a logout would say: {queued:?}, or another number"
+        ));
+    }
+    app.worker.send(MatrixCmd::ReauthPassword {
+        password: cast.ann.password.clone().into(),
+    });
+    let (id, waited) = shows(app, WAITS, false).await?;
+    app.worker.send(MatrixCmd::OpenRoom {
+        room_id: id,
+        generation: 1,
+    });
+    let (mut is_draft, mut there) = (None, Vec::new());
+    let are_sent = |event| {
+        match event {
+            MatrixEvent::Draft { text, .. } => is_draft = Some(!text.is_empty()),
+            MatrixEvent::Timeline { messages, .. } => {
+                let sent = |message: &&Message| matches!(message.item, Some(ItemRef::Event(_)));
+                let ours = messages.iter().filter(sent).map(|message| &message.body);
+                let ours = ours.filter(|body| WAITED.contains(&body.as_str()));
+                there = ours.cloned().collect();
+            }
+            _ => {}
+        }
+        let all = is_draft == Some(true) || is_draft.is_some() && there.len() >= WAITED.len();
+        all.then(|| (is_draft, there.clone()))
+    };
+    let sent = app.until("both messages on the server", are_sent);
+    let (is_draft, there) = sent.await?;
+    if waited.is_some() || is_draft == Some(true) {
+        return Err("they are a draft, and the session went on".to_owned());
+    }
+    if there != WAITED {
+        return Err(format!("sent as {there:?}"));
+    }
+    Ok(format!("{WAITED:?} went out after the login"))
 }
 
 /// Bob, on a device that is new, writes in the room `id`, and the app can read it. What it says
