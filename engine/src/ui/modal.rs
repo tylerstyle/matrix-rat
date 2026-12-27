@@ -294,12 +294,15 @@ pub(super) fn draw_paste_text(frame: &mut Frame, app: &mut App, row_rect: Rect) 
 }
 
 /// The question before a logout, for its row.
-pub(super) fn logout_again(touch: bool) -> &'static str {
-    if touch {
-        "Tap again logs out · Esc stays"
-    } else {
-        "Enter again logs out · Esc stays"
-    }
+///
+/// The way out goes where it all does not fit in one line of `room` columns: the window's last
+/// line and the key bar name it, too.
+pub(super) fn logout_again(touch: bool, room: usize) -> &'static str {
+    let (whole, short) = match touch {
+        true => ("Tap again logs out · Esc stays", "Tap again logs out"),
+        false => ("Enter again logs out · Esc stays", "Enter again logs out"),
+    };
+    if width(whole) <= room { whole } else { short }
 }
 
 /// What a logout to confirm says below the settings, `width` columns wide: the question
@@ -320,7 +323,7 @@ fn logout_words(
     };
     let mut words = Vec::new();
     if !in_row {
-        words.extend(lines(logout_again(app.key_bar), Role::Error));
+        words.extend(lines(logout_again(app.key_bar, width), Role::Error));
     }
     let mut needed = words.len();
     let losses = match short {
@@ -820,15 +823,6 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
     // A logout to confirm asks on its row, where it was pressed: beside the label, or on the
     // lines below it that show the account otherwise. Else the question stands with the words.
     let asking = app.question() == Some(&About::Logout);
-    let question = crate::text::wrap_at_spaces(logout_again(app.key_bar), widths.wrap_w);
-    // The lines of the list that it takes there, if they have room for it.
-    let question_lines = match lines.get(selected_first) {
-        Some(SettingVisual::Inline { .. }) => (width(logout_again(app.key_bar))
-            <= widths.inline_room)
-            .then(|| selected_first..selected_first + 1),
-        _ => (question.len() <= selected_last - selected_first)
-            .then(|| selected_first + 1..selected_first + 1 + question.len()),
-    };
     // The last lines belong to what the selected row does: they are kept free also
     // where the rows alone would fill the popup, and the rows scroll instead.
     let hint_width = inner.width.max(1) as usize;
@@ -849,6 +843,23 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
     };
     let mut hint_lines = hint_rows(hint.len());
     let fits = lines.len() as u16 + hint_lines <= inner.height;
+    let inline = matches!(
+        lines.get(selected_first),
+        Some(SettingVisual::Inline { .. })
+    );
+    // (Where the rows scroll, the last column of a row may have the mark for that.)
+    let question_room = match inline {
+        true => widths.inline_room.saturating_sub(usize::from(!fits)),
+        false => widths.wrap_w,
+    };
+    let question = logout_again(app.key_bar, question_room);
+    let question = crate::text::wrap_at_spaces(question, question_room);
+    // The lines of the list that it takes there, if they have room for it.
+    let question_lines = match inline {
+        true => (question.len() == 1).then(|| selected_first..selected_first + 1),
+        false => (question.len() <= selected_last - selected_first)
+            .then(|| selected_first + 1..selected_first + 1 + question.len()),
+    };
     // Where the rows scroll, the question before a logout has its lines before it is asked:
     // asking moves nothing.
     if !fits && menu.current() == Setting::Logout && app.worker_live() {
@@ -871,7 +882,7 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
             }
         }
     }
-    let mut visible = if fits {
+    let visible = if fits {
         lines.len()
     } else {
         inner.height.saturating_sub(hint_lines) as usize
@@ -884,10 +895,9 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
         && menu.drawn.is_some_and(|last| {
             last.inner != inner || !(menu.scroll..menu.scroll + visible).contains(&selected_first)
         });
-    let mut scroll = if fits {
+    if fits {
         menu.scroll = 0;
         menu.reveal = false;
-        0
     } else {
         if menu.reveal || menu.editing.is_some() || follow {
             menu.reveal = false;
@@ -900,61 +910,90 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
             }
         }
         menu.scroll = menu.scroll.min(max_scroll);
-        menu.scroll
-    };
-    // Where asking takes more, or the hint of the row before took less, the rows stay as
-    // they were, and the words stand over some of them.
-    let mut blank = 0;
-    if asking
-        && let Some(last) = menu.drawn
-        && let Some(stay) = Drawn::stay(menu.drawn, inner, Some(selected_first))
-    {
-        scroll = stay.first;
-        menu.scroll = scroll;
-        blank = stay.blank;
-        visible = last.rows;
     }
-    let mut drawn = Drawn {
+    let scrolled = Drawn {
         inner,
-        first: scroll,
-        blank,
+        first: menu.scroll,
+        blank: 0,
         rows: visible,
         asked: None,
     };
-    if asking {
-        drawn.asked = drawn.row_of(selected_first);
-    }
-    let visible = visible.saturating_sub(usize::from(blank));
+    let in_sight = |drawn: &Drawn| {
+        let rows = drawn.rows.saturating_sub(usize::from(drawn.blank));
+        drawn.first..drawn.first + rows
+    };
+    // (Pressed at the lower edge, the row may have its label in sight and not the lines
+    // below it.)
+    let in_row = |drawn: &Drawn| {
+        let shown = in_sight(drawn);
+        let its = question_lines.as_ref();
+        its.is_some_and(|its| its.start >= shown.start && its.end <= shown.end)
+    };
+    // What the selected row does, at the bottom.
+    let hint_top = |drawn: &Drawn| {
+        let shown = in_sight(drawn);
+        let listed = shown.len().min(lines.len().saturating_sub(shown.start)) as u16;
+        drawn.blank + listed + u16::from(airy && fits)
+    };
+    // The words of the question, and the rows they stand on. It asks while a line of its row is
+    // in sight, and leaves those lines free. Where the question or a part of what is lost
+    // cannot be read, also not in short, it does not ask.
+    let asks = |drawn: &Drawn| {
+        let shown = in_sight(drawn);
+        let start = selected_first.max(shown.start);
+        let end = (selected_last + 1).min(shown.end).min(lines.len());
+        [false, true].into_iter().find_map(|short| {
+            if !asking || start >= end {
+                return None;
+            }
+            let caught = menu.logout_caught;
+            let (words, needed) = logout_words(app, short, in_row(drawn), caught, hint_width);
+            let rows = words.len() as u16;
+            let top = hint_top(drawn);
+            let at = if top + rows <= inner.height {
+                top..top + rows
+            } else {
+                let row = |line: usize| drawn.blank + (line - shown.start) as u16;
+                scroll::question_rows(inner.height, row(start)..row(end), words.len())
+            };
+            (at.len() >= needed).then_some((words, at))
+        })
+    };
+    // Where asking takes more, or the hint of the row before took less, the rows stay as they
+    // were, and the words stand over some of them. Where these have no room so, the rows
+    // scroll to where the highlighted row and its words have it.
+    let stay = menu.drawn.filter(|_| asking).and_then(|last| {
+        let stay = Drawn::stay(Some(last), inner, Some(selected_first))?;
+        Some(Drawn {
+            first: stay.first,
+            blank: stay.blank,
+            ..last
+        })
+    });
+    let (mut drawn, asked) = match stay {
+        None => (scrolled, asks(&scrolled)),
+        Some(stay) => {
+            let its = selected_first..selected_last + 1;
+            let anew = Drawn {
+                first: scroll::to_show(menu.scroll, its, visible, lines.len()),
+                ..scrolled
+            };
+            let mut layouts = [stay, anew].into_iter();
+            match layouts.find_map(|drawn| Some((drawn, asks(&drawn)?))) {
+                Some((drawn, asked)) => (drawn, Some(asked)),
+                None => (stay, None),
+            }
+        }
+    };
+    // Where it does not ask, the question is over, and the second press does not count.
+    drawn.asked = asked.as_ref().and_then(|_| drawn.row_of(selected_first));
+    let asks_in_row = asked.is_some() && in_row(&drawn);
+    let hint_top = hint_top(&drawn);
+    let (scroll, blank, visible) = (drawn.first, drawn.blank, in_sight(&drawn).len());
+    menu.scroll = scroll;
     menu.selected_visible = visible > 0
         && selected_first >= scroll
         && (selected_last < scroll + visible || selected_first == scroll);
-    let listed = blank + visible.min(lines.len().saturating_sub(scroll)) as u16;
-    // (Pressed at the lower edge, the row may have its label in sight and not the lines
-    // below it.)
-    let in_row =
-        question_lines.is_some_and(|its| its.start >= scroll && its.end <= scroll + visible);
-    // What the selected row does, at the bottom.
-    let hint_top = if airy && fits { listed + 1 } else { listed };
-    // It asks while a line of its row is in sight, and leaves those lines free.
-    let row_start = selected_first.max(scroll);
-    let row_end = (selected_last + 1).min(scroll + visible).min(lines.len());
-    // Where the question or a part of what is lost cannot be read, also not in short, it is
-    // over, and the second press does not count.
-    let asked = [false, true].into_iter().find_map(|short| {
-        if !asking || row_start >= row_end {
-            return None;
-        }
-        let (words, needed) = logout_words(app, short, in_row, menu.logout_caught, hint_width);
-        let rows = words.len() as u16;
-        let at = if hint_top + rows <= inner.height {
-            hint_top..hint_top + rows
-        } else {
-            let pressed = blank + (row_start - scroll) as u16..blank + (row_end - scroll) as u16;
-            scroll::question_rows(inner.height, pressed, words.len())
-        };
-        (at.len() >= needed).then_some((words, at))
-    });
-    let asks_in_row = in_row && asked.is_some();
     if asks_in_row {
         for (at, line) in lines[selected_first..=selected_last].iter_mut().enumerate() {
             if let (SettingVisual::WrappedText { text, role, .. }, Some(part)) =
@@ -965,9 +1004,8 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
             }
         }
     }
-    match asked {
-        Some(_) => app.question_is_shown(),
-        None => drawn.asked = None,
+    if asked.is_some() {
+        app.question_is_shown();
     }
     let (words, words_at) = asked.unwrap_or((hint, hint_top..inner.height));
     menu.drawn = Some(drawn);
@@ -1193,7 +1231,7 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
                     }
                     SettingKind::State => {
                         let (text, role) = if asks_in_row && setting == Setting::Logout {
-                            (logout_again(app.key_bar).to_owned(), Role::Error)
+                            (question.concat(), Role::Error)
                         } else {
                             let role = state_role(app, setting, &value);
                             (value, role)
