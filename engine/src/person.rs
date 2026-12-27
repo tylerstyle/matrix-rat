@@ -3,7 +3,7 @@
 //! is sent, what is said where it cannot be done, and what is sent. (Where it is pressed, and
 //! whether that was the answer to a question, is for the app: `crate::app::person`.)
 
-use crate::manage::{BanPrompt, Confirm, PERMISSIONS_NOT_YET, RoleChooser};
+use crate::manage::{BanPrompt, Confirm, OnTop, PERMISSIONS_NOT_YET, RoleChooser};
 use crate::matrix::{ManageCmd, MatrixCmd, MemberRole, RoomKnockRequest, RoomMember};
 use crate::model::Room;
 use crate::text::sanitize_line;
@@ -325,8 +325,7 @@ pub fn first(step: PersonStep, who: &Person, own: Own, leave: &str) -> Result<Fi
 /// is not known. Gives what to say of it. `who`: somebody as they are now, `None` if they are
 /// gone; `own`: what we are now.
 pub fn follow(
-    ban: &mut Option<BanPrompt>,
-    roles: &mut Option<RoleChooser>,
+    on_top: &mut OnTop,
     own: Own,
     who: impl Fn(PersonStep, &str) -> Option<Person>,
 ) -> Option<String> {
@@ -335,23 +334,22 @@ pub fn follow(
         Some(who) if refusal(step, &who, "").is_none() => None,
         _ => Some(format!("You are no longer allowed to {what}.")),
     };
-    let mut why = None;
-    if let Some(prompt) = ban {
-        let (step, what) = match prompt.knock {
-            true => (PersonStep::BanKnock, "ban this user"),
-            false => (PersonStep::Ban, "ban this member"),
-        };
-        why = for_nothing(step, &prompt.user_id, what);
-        if why.is_some() {
-            *ban = None;
+    let why = match on_top {
+        OnTop::Reason(prompt) => {
+            let (step, what) = match prompt.knock {
+                true => (PersonStep::BanKnock, "ban this user"),
+                false => (PersonStep::Ban, "ban this member"),
+            };
+            for_nothing(step, &prompt.user_id, what)
         }
-    }
-    if let Some(chooser) = roles {
-        chooser.own = own;
-        why = for_nothing(PersonStep::Role, &chooser.user_id, "change this role");
-        if why.is_some() {
-            *roles = None;
+        OnTop::Roles(chooser) => {
+            chooser.own = own;
+            for_nothing(PersonStep::Role, &chooser.user_id, "change this role")
         }
+        OnTop::Nothing | OnTop::Field(..) | OnTop::Page(_) => None,
+    };
+    if why.is_some() {
+        *on_top = OnTop::Nothing;
     }
     why
 }

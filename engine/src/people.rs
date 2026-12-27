@@ -4,7 +4,7 @@ use std::fmt;
 
 use crate::lineedit::LineEdit;
 use crate::lists::Move;
-use crate::manage::{BanPrompt, Confirm, RoleChooser, enter_or_tap};
+use crate::manage::{BanPrompt, Confirm, OnTop, enter_or_tap};
 use crate::matrix::{
     Membership, OwnProfile, OwnProfileAction, RoomMember, UserProfile, UserSharedRoom,
     UserVerifyStatus, fallback_localpart,
@@ -121,8 +121,8 @@ pub struct UserInfoPopup {
     pub line: Option<usize>,
     /// How it was drawn last: a row that asks stays where it was.
     pub drawn: Option<Drawn>,
-    pub ban_prompt: Option<BanPrompt>,
-    pub role_chooser: Option<RoleChooser>,
+    /// What is typed or chosen about them on top of the rows.
+    pub on_top: OnTop,
     pub busy: Option<&'static str>,
     pub pending: Option<UserPending>,
 }
@@ -172,8 +172,7 @@ impl UserInfoPopup {
             reveal: true,
             line: None,
             drawn: None,
-            ban_prompt: None,
-            role_chooser: None,
+            on_top: OnTop::Nothing,
             busy: None,
             pending: None,
         }
@@ -411,19 +410,18 @@ impl UserInfoPopup {
 
     /// What is chosen or typed at the highlighted row closes.
     pub fn clear_subprompts(&mut self) {
-        self.ban_prompt = None;
-        self.role_chooser = None;
+        self.on_top.close_about_them();
     }
 
     /// They are looked up: what is typed or chosen about them closes where that is for nothing
     /// now, and the window says so.
     pub fn follow_them(&mut self) {
-        let (mut ban, mut roles) = (self.ban_prompt.take(), self.role_chooser.take());
+        let mut on_top = std::mem::take(&mut self.on_top);
         let who = |step, _: &str| self.person(step, false);
-        if let Some(why) = person::follow(&mut ban, &mut roles, self.own_rank(), who) {
+        if let Some(why) = person::follow(&mut on_top, self.own_rank(), who) {
             self.error = Some(why);
         }
-        (self.ban_prompt, self.role_chooser) = (ban, roles);
+        self.on_top = on_top;
     }
 
     pub fn step(&mut self, delta: isize, ctx: &UserInfoCtx) {
@@ -669,8 +667,8 @@ mod tests {
         );
         popup.error = Some("secret failure detail".into());
         popup.notice = Some("secret notice".into());
-        popup.ban_prompt = Some(BanPrompt::new("@secret_target:hs".into(), "Secret".into()));
-        if let Some(bp) = &mut popup.ban_prompt {
+        popup.on_top = OnTop::Reason(BanPrompt::new("@secret_target:hs".into(), "Secret".into()));
+        if let Some(bp) = popup.on_top.reason_mut() {
             bp.reason.set("top secret reason");
         }
         let dbg = format!("{popup:?}");

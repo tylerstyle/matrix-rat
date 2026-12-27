@@ -5,7 +5,7 @@
 
 use super::App;
 use super::question::{About, Pressed};
-use crate::manage::{BanPrompt, Pending, RoleChooser};
+use crate::manage::{OnTop, Pending, RoleChooser};
 use crate::modal::Modal;
 use crate::people::UserPending;
 use crate::person::{self, Doing, First, Own, Person, PersonStep};
@@ -26,10 +26,10 @@ struct Seat {
 impl App {
     /// Whom `step` would be done to in the open window: `user_id`, for whom something was typed
     /// or chosen, or else whoever is highlighted. `None` where there is nobody for it, and while
-    /// the window waits for an answer or a name is typed in it.
+    /// the window waits for an answer, a name is typed in it, or a page covers its rows.
     fn seat(&self, step: PersonStep, user_id: Option<&str>) -> Option<Seat> {
         match &self.modal {
-            Some(Modal::RoomInfo(info)) if info.busy.is_none() && info.editing.is_none() => {
+            Some(Modal::RoomInfo(info)) if info.busy.is_none() && info.on_top.leaves_the_rows() => {
                 Some(Seat {
                     room_id: info.room_id.clone(),
                     person: info.person(step, user_id)?,
@@ -76,8 +76,8 @@ impl App {
                     self.person_does(doing, seat, "");
                 }
             }
-            First::Reason(prompt) => self.open_at_the_row(Some(prompt), None),
-            First::Roles(chooser) => self.open_at_the_row(None, Some(chooser)),
+            First::Reason(prompt) => self.open_on_top(OnTop::Reason(prompt)),
+            First::Roles(chooser) => self.open_on_top(OnTop::Roles(chooser)),
             First::Does(doing) => {
                 self.clear_subprompts();
                 self.person_does(doing, seat, "");
@@ -88,8 +88,8 @@ impl App {
     /// Enter where the reason for a ban is typed, or the button beside it.
     pub(super) fn person_reason_given(&mut self) {
         let prompt = match &self.modal {
-            Some(Modal::RoomInfo(info)) => info.ban_prompt.clone(),
-            Some(Modal::UserInfo(popup)) => popup.ban_prompt.clone(),
+            Some(Modal::RoomInfo(info)) => info.on_top.reason().cloned(),
+            Some(Modal::UserInfo(popup)) => popup.on_top.reason().cloned(),
             _ => None,
         };
         let Some(prompt) = prompt else {
@@ -231,17 +231,17 @@ impl App {
     /// The open list of roles, where one can be chosen: nothing else is under way.
     fn role_chooser(&mut self) -> Option<&mut RoleChooser> {
         match &mut self.modal {
-            Some(Modal::RoomInfo(info)) if info.busy.is_none() => info.role_chooser.as_mut(),
-            Some(Modal::UserInfo(popup)) if popup.busy.is_none() => popup.role_chooser.as_mut(),
+            Some(Modal::RoomInfo(info)) if info.busy.is_none() => info.on_top.roles_mut(),
+            Some(Modal::UserInfo(popup)) if popup.busy.is_none() => popup.on_top.roles_mut(),
             _ => None,
         }
     }
 
-    /// Opens the reason or the roles at the highlighted row, in place of what was open there.
-    fn open_at_the_row(&mut self, ban: Option<BanPrompt>, roles: Option<RoleChooser>) {
+    /// Opens the reason or the roles for the highlighted person, in place of what was open.
+    fn open_on_top(&mut self, opens: OnTop) {
         match &mut self.modal {
-            Some(Modal::RoomInfo(info)) => (info.ban_prompt, info.role_chooser) = (ban, roles),
-            Some(Modal::UserInfo(popup)) => (popup.ban_prompt, popup.role_chooser) = (ban, roles),
+            Some(Modal::RoomInfo(info)) => info.on_top = opens,
+            Some(Modal::UserInfo(popup)) => popup.on_top = opens,
             _ => {}
         }
     }

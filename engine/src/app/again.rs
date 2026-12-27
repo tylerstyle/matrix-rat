@@ -21,7 +21,8 @@ use crate::input::{
     MouseEventKind, ShellCommand,
 };
 use crate::manage::{
-    Click, Confirm, InfoPopup, InfoRow, NewPopup, RoleChooser, RoomSetting, SettingSubview, Stage,
+    Click, Confirm, InfoPopup, InfoRow, NewPopup, OnTop, RoleChooser, RoomSetting, SettingSubview,
+    Stage,
 };
 use crate::matrix::{
     BackupStatus, DeviceTrust, DevicesCmd, DevicesEvent, EmoteCatalog, EmotePack, Identity,
@@ -1714,7 +1715,7 @@ fn a_second_tap_on_the_same_role_gives_up_the_last_admins() {
             let me = &mut info.details.as_mut().unwrap().members[0];
             me.role_editable = true;
             let me = me.clone();
-            info.role_chooser = Some(RoleChooser::new(
+            info.on_top = OnTop::Roles(RoleChooser::new(
                 &Person::from_member(&me, true),
                 Own {
                     creator: true,
@@ -2491,7 +2492,7 @@ fn asking_about_people() -> Vec<(&'static str, Screen, KeyEvent)> {
                 details.own_is_creator = chooser.own.creator;
                 details.own_power_level = chooser.own.level;
             }
-            info.role_chooser = chooser;
+            info.on_top = chooser.map_or(OnTop::Nothing, OnTop::Roles);
             info.reveal = true;
         })
     };
@@ -2518,7 +2519,7 @@ fn asking_about_people() -> Vec<(&'static str, Screen, KeyEvent)> {
             let is_it = |row: &UserInfoRow| *row == UserInfoRow::Action(action);
             let at = popup.rows(&ctx).iter().position(is_it);
             popup.select(at.unwrap(), &ctx);
-            popup.role_chooser = chooser;
+            popup.on_top = chooser.map_or(OnTop::Nothing, OnTop::Roles);
             popup.reveal = true;
         })
     };
@@ -2734,7 +2735,9 @@ fn click_on(screen: &mut Screen, target: HitId) {
 #[test]
 fn a_question_about_a_member_closes_what_was_begun_at_their_row() {
     let begun = |screen: &Screen| match &screen.app.modal {
-        Some(Modal::RoomInfo(info)) => info.ban_prompt.is_some() || info.role_chooser.is_some(),
+        Some(Modal::RoomInfo(info)) => {
+            info.on_top.reason().is_some() || info.on_top.roles().is_some()
+        }
         _ => panic!("room info"),
     };
     let button = |click| HitId::Do(Action::Manage(click));
@@ -2812,7 +2815,7 @@ fn a_question_about_people_goes_when_something_else_is_pressed_there() {
             let Some(Modal::RoomInfo(info)) = &mut screen.app.modal else {
                 panic!("room info");
             };
-            if let Some(SettingSubview::Addresses { input, .. }) = &mut info.setting_view {
+            if let Some(SettingSubview::Addresses { input, .. }) = info.on_top.page_mut() {
                 input.clear();
             }
         }
@@ -3066,8 +3069,8 @@ fn a_question_is_open_only_where_it_can_be_read() {
             named.insert(what);
         }
         let chooser = match &screen.app.modal {
-            Some(Modal::RoomInfo(info)) => info.role_chooser.as_ref(),
-            Some(Modal::UserInfo(popup)) => popup.role_chooser.as_ref(),
+            Some(Modal::RoomInfo(info)) => info.on_top.roles(),
+            Some(Modal::UserInfo(popup)) => popup.on_top.roles(),
             _ => None,
         };
         if let Some((level, role)) = chooser.and_then(RoleChooser::chosen) {
@@ -3796,11 +3799,11 @@ fn a_role_is_not_chosen_while_something_is_under_way() {
             let has = |screen: &mut Screen, busy| match &mut screen.app.modal {
                 Some(Modal::RoomInfo(info)) => {
                     info.busy = busy;
-                    info.role_chooser.as_mut().unwrap().own.admins = admins;
+                    info.on_top.roles_mut().unwrap().own.admins = admins;
                 }
                 Some(Modal::UserInfo(popup)) => {
                     popup.busy = busy;
-                    popup.role_chooser.as_mut().unwrap().own.admins = admins;
+                    popup.on_top.roles_mut().unwrap().own.admins = admins;
                 }
                 _ => panic!("{what}"),
             };
@@ -3812,8 +3815,8 @@ fn a_role_is_not_chosen_while_something_is_under_way() {
                 _ => HitId::UserInfoRoleOption(index),
             };
             let chosen = |screen: &Screen| match &screen.app.modal {
-                Some(Modal::RoomInfo(info)) => info.role_chooser.as_ref().map(|it| it.selected),
-                Some(Modal::UserInfo(popup)) => popup.role_chooser.as_ref().map(|it| it.selected),
+                Some(Modal::RoomInfo(info)) => info.on_top.roles().map(|it| it.selected),
+                Some(Modal::UserInfo(popup)) => popup.on_top.roles().map(|it| it.selected),
                 _ => panic!("{what}"),
             };
             let before = chosen(&screen);
@@ -3915,7 +3918,7 @@ fn an_address_is_asked_about_where_it_is_highlighted_and_was_seen() {
     let Some(Modal::RoomInfo(info)) = &screen.app.modal else {
         panic!("room info");
     };
-    let Some(SettingSubview::Addresses { selected, .. }) = &info.setting_view else {
+    let Some(SettingSubview::Addresses { selected, .. }) = info.on_top.page() else {
         panic!("addresses");
     };
     let at = *selected;
@@ -4039,7 +4042,7 @@ fn typing_takes_a_question_beside_a_field_back() {
                     let Some(Modal::RoomInfo(info)) = &screen.app.modal else {
                         panic!("room info");
                     };
-                    let view = &info.setting_view;
+                    let view = info.on_top.page();
                     if matches!(view, Some(SettingSubview::Addresses { focus: 0, .. })) {
                         break;
                     }
@@ -4609,7 +4612,7 @@ fn del_that_is_held_down_in_the_address_field_deletes_on() {
         let Some(Modal::RoomInfo(info)) = &mut app.modal else {
             panic!("room info");
         };
-        let Some(SettingSubview::Addresses { input, focus, .. }) = &mut info.setting_view else {
+        let Some(SettingSubview::Addresses { input, focus, .. }) = info.on_top.page_mut() else {
             panic!("addresses");
         };
         input.set("cats");
@@ -4627,7 +4630,7 @@ fn del_that_is_held_down_in_the_address_field_deletes_on() {
     let Some(Modal::RoomInfo(info)) = &screen.app.modal else {
         panic!("room info");
     };
-    let Some(SettingSubview::Addresses { input, .. }) = &info.setting_view else {
+    let Some(SettingSubview::Addresses { input, .. }) = info.on_top.page() else {
         panic!("addresses");
     };
     assert_eq!(input.as_str(), "ts");
@@ -4648,7 +4651,7 @@ fn at_setting(screen: &mut Screen, setting: RoomSetting) {
 /// them on the screen, as nobody has read them yet, and a later one closes them.
 #[test]
 fn a_second_enter_does_not_put_a_question_of_the_room_settings_away() {
-    let asks = |screen: &Screen| matches!(&screen.app.modal, Some(Modal::RoomInfo(info)) if info.setting_view.is_some());
+    let asks = |screen: &Screen| matches!(&screen.app.modal, Some(Modal::RoomInfo(info)) if info.on_top.page().is_some());
     for setting in [RoomSetting::Directory, RoomSetting::Upgrade] {
         for platform in [Platform::Browser, Platform::Terminal] {
             let clock = GivenClock::start();

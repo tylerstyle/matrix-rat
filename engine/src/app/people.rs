@@ -360,7 +360,7 @@ impl App {
         let Some(Modal::UserInfo(popup)) = &mut self.modal else {
             return;
         };
-        if popup.ban_prompt.take().is_some() || popup.role_chooser.take().is_some() {
+        if std::mem::take(&mut popup.on_top).is_open() {
             return;
         }
         self.modal = None;
@@ -373,7 +373,7 @@ impl App {
         if popup.busy.is_some() {
             return;
         }
-        if let Some(prompt) = &mut popup.ban_prompt {
+        if let Some(prompt) = popup.on_top.reason_mut() {
             prompt.reason.paste(first_line);
         }
     }
@@ -402,7 +402,7 @@ impl App {
         let Some(Modal::UserInfo(popup)) = &mut self.modal else {
             return;
         };
-        if let Some(prompt) = &mut popup.ban_prompt {
+        if let Some(prompt) = popup.on_top.reason_mut() {
             if code == KeyCode::Enter && plain {
                 self.person_reason_given();
             } else {
@@ -410,7 +410,7 @@ impl App {
             }
             return;
         }
-        if popup.role_chooser.is_some() {
+        if popup.on_top.roles().is_some() {
             if code == KeyCode::Enter && plain {
                 self.person_role_chosen();
             }
@@ -1901,7 +1901,7 @@ mod tests {
 
         // Change role -> RoleChooser -> choose Moderator -> SetRole command.
         click_on(&mut app, &mut terminal, "Change role");
-        assert!(user_info(&app).role_chooser.is_some());
+        assert!(user_info(&app).on_top.roles().is_some());
         click_on(&mut app, &mut terminal, "Moderator");
         assert!(matches!(
             drain_cmds(&mut commands).as_slice(),
@@ -1988,7 +1988,7 @@ mod tests {
         drain_cmds(&mut commands);
 
         click_on(&mut app, &mut terminal, "Ban from room");
-        assert!(user_info(&app).ban_prompt.is_some());
+        assert!(user_info(&app).on_top.reason().is_some());
         app.on_paste("Spammer\nsecond line");
         app.on_event(key(KeyCode::Enter));
         assert!(matches!(

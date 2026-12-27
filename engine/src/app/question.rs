@@ -15,7 +15,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use super::App;
 use super::held::Window;
 use super::typed::Input;
-use crate::manage::{Confirm, RoleAsks, RoleChooser};
+use crate::manage::{Confirm, OnTop, RoleAsks, RoleChooser};
 use crate::menu::Run;
 use crate::modal::{Modal, Setting};
 use crate::time::Instant;
@@ -87,8 +87,8 @@ impl About {
     /// not one that the next press there would be meant for.
     fn stands_in(&self, app: &App) -> bool {
         // (Of a role: the same words, too, which say whether it is for good.)
-        let role = |list: &Option<RoleChooser>| {
-            let asks = list.as_ref().and_then(Self::of_role);
+        let role = |on_top: &OnTop| {
+            let asks = on_top.roles().and_then(Self::of_role);
             asks.as_ref() == Some(self)
         };
         // Somebody who is ignored is not asked about being ignored, nor the other way round.
@@ -115,10 +115,10 @@ impl About {
             }
             (Self::Address(address), Some(Modal::RoomInfo(info))) => info.may_delete(address),
             (Self::LastAdmin { .. } | Self::Raise { .. }, Some(Modal::RoomInfo(info))) => {
-                info.busy.is_none() && role(&info.role_chooser)
+                info.busy.is_none() && role(&info.on_top)
             }
             (Self::LastAdmin { .. } | Self::Raise { .. }, Some(Modal::UserInfo(popup))) => {
-                popup.busy.is_none() && role(&popup.role_chooser)
+                popup.busy.is_none() && role(&popup.on_top)
             }
             (Self::Keyword(word), Some(Modal::Keywords(popup))) => popup.question_stands(word),
             (Self::Message, Some(Modal::New(_))) => app.message_written(),
@@ -553,7 +553,7 @@ mod asked_for_tests {
                 }
                 (Modal::RoomInfo(info), About::Address(address)) => {
                     let entries = address_entries(info.details.as_ref().expect("its details"));
-                    let Some(SettingSubview::Addresses { selected, .. }) = &mut info.setting_view
+                    let Some(SettingSubview::Addresses { selected, .. }) = info.on_top.page_mut()
                     else {
                         panic!("no addresses are shown");
                     };
@@ -946,11 +946,11 @@ mod tests {
                 chooser.own.admins = admins;
                 match &mut app.modal {
                     Some(Modal::UserInfo(popup)) => {
-                        popup.role_chooser = Some(chooser);
+                        popup.on_top = OnTop::Roles(chooser);
                         popup.busy = busy;
                     }
                     Some(Modal::RoomInfo(info)) => {
-                        info.role_chooser = Some(chooser);
+                        info.on_top = OnTop::Roles(chooser);
                         info.busy = busy;
                     }
                     _ => panic!("{window}"),

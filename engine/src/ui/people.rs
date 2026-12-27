@@ -47,12 +47,12 @@ pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut U
         Some(About::Row(question)) => info.confirm_prompt(question, app.key_bar),
         _ => None,
     };
-    let footer = if info.ban_prompt.is_some() || info.role_chooser.is_some() || question.is_some() {
+    let footer = if info.on_top.is_open() || question.is_some() {
         "Enter apply · Esc cancel"
     } else {
         "↑↓ select · Enter · c copy ID · Esc close"
     };
-    let title = match at_stake(app, info.ban_prompt.as_ref()) {
+    let title = match at_stake(app, info.on_top.reason()) {
         Some(user_id) => title_naming(
             "User info",
             &info.display_name(),
@@ -196,10 +196,10 @@ pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut U
     let most = height.saturating_sub(usize::from(status) + 1);
     let role_question = RoleQuestion::open(app, room);
     let rows = |it| RoleRows::new(it, room, most, role_question.as_ref());
-    let role_rows = info.role_chooser.as_ref().map(rows).unwrap_or_default();
-    let prompt_rows: usize = if info.role_chooser.is_some() {
+    let role_rows = info.on_top.roles().map(rows).unwrap_or_default();
+    let prompt_rows: usize = if info.on_top.roles().is_some() {
         role_rows.all()
-    } else if info.ban_prompt.is_some() {
+    } else if info.on_top.reason().is_some() {
         BAN_PROMPT_ROWS.min(most)
     } else {
         0
@@ -396,7 +396,7 @@ pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut U
         height: inner.height - u16::from(status),
         ..inner
     };
-    if let Some(prompt) = &mut info.ban_prompt {
+    if let Some(prompt) = info.on_top.reason_mut() {
         let at = draw_ban_prompt(
             frame,
             app,
@@ -408,7 +408,7 @@ pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut U
             HitId::UserInfoBanSubmit,
         );
         cursor = at.or(cursor);
-    } else if let Some(chooser) = &mut info.role_chooser {
+    } else if let Some(chooser) = info.on_top.roles_mut() {
         draw_role_chooser(
             frame,
             app,
@@ -445,10 +445,10 @@ fn user_status_text(
     if let Some(notice) = &info.notice {
         return (sanitize_line(notice), Role::StatusOk);
     }
-    if info.ban_prompt.is_some() {
+    if info.on_top.reason().is_some() {
         return ("Enter to ban, Esc to cancel".to_owned(), Role::Muted);
     }
-    if info.role_chooser.is_some() {
+    if info.on_top.roles().is_some() {
         return (
             "↑↓ choose · Enter apply · Esc cancel".to_owned(),
             Role::Muted,

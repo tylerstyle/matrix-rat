@@ -46,7 +46,7 @@ use crate::keymap::{ACTIONS, DEFAULT, Editor, EditorStage, Keymap};
 use crate::keywords::KeywordsPopup;
 use crate::lineedit::LineEdit;
 use crate::manage::{
-    BanPrompt, Confirm, InfoPopup, InfoRow, NewPopup, RoleChooser, SettingSubview,
+    BanPrompt, Confirm, InfoPopup, InfoRow, NewPopup, OnTop, RoleChooser, SettingSubview,
     Stage as NewStage,
 };
 use crate::matrix::{
@@ -500,11 +500,11 @@ pub(super) fn popup_state(app: &App) -> String {
                 Modal::RoomInfo(i) => {
                     format!(
                         "editing={},ban={},role={},setting_view={},join_spaces={},confirm={},filter_empty={}",
-                        i.editing.is_some(),
-                        i.ban_prompt.is_some(),
-                        i.role_chooser.is_some(),
-                        i.setting_view.is_some(),
-                        matches!(i.setting_view, Some(SettingSubview::JoinSpaces { .. })),
+                        i.on_top.field().is_some(),
+                        i.on_top.reason().is_some(),
+                        i.on_top.roles().is_some(),
+                        i.on_top.page().is_some(),
+                        matches!(i.on_top.page(), Some(SettingSubview::JoinSpaces { .. })),
                         app.window_asks().is_some(),
                         i.filter.is_empty()
                     )
@@ -512,8 +512,8 @@ pub(super) fn popup_state(app: &App) -> String {
                 Modal::UserInfo(u) => format!(
                     "busy={},ban={},role={},confirm={}",
                     u.busy.is_some(),
-                    u.ban_prompt.is_some(),
-                    u.role_chooser.is_some(),
+                    u.on_top.reason().is_some(),
+                    u.on_top.roles().is_some(),
                     app.window_asks().is_some()
                 ),
                 Modal::OwnProfile(p) => format!("busy={}", p.busy.is_some()),
@@ -865,7 +865,7 @@ pub(super) fn fixtures() -> Vec<Fixture> {
             name: "room info editing",
             setup: |app| {
                 let mut info = room_info_base();
-                info.editing = Some((InfoRow::Topic, LineEdit::from("hi")));
+                info.on_top = OnTop::Field(InfoRow::Topic, LineEdit::from("hi"));
                 app.modal = Some(Modal::RoomInfo(Box::new(info)));
             },
             has_esc_footer: true,
@@ -875,7 +875,8 @@ pub(super) fn fixtures() -> Vec<Fixture> {
             name: "room info ban prompt",
             setup: |app| {
                 let mut info = room_info_base();
-                info.ban_prompt = Some(BanPrompt::new("@bob:example.org".into(), "Bob".into()));
+                info.on_top =
+                    OnTop::Reason(BanPrompt::new("@bob:example.org".into(), "Bob".into()));
                 app.modal = Some(Modal::RoomInfo(Box::new(info)));
             },
             has_esc_footer: true,
@@ -885,7 +886,7 @@ pub(super) fn fixtures() -> Vec<Fixture> {
             name: "room info role chooser",
             setup: |app| {
                 let mut info = room_info_base();
-                info.role_chooser = Some(RoleChooser::new(
+                info.on_top = OnTop::Roles(RoleChooser::new(
                     &Person::from_member(&RoomMember::default(), true),
                     Own {
                         creator: true,
@@ -902,7 +903,7 @@ pub(super) fn fixtures() -> Vec<Fixture> {
             name: "room info setting view",
             setup: |app| {
                 let mut info = room_info_base();
-                info.setting_view = Some(SettingSubview::EncryptConfirm {
+                info.on_top = OnTop::Page(SettingSubview::EncryptConfirm {
                     confirm: LineEdit::new(),
                     focus: 0,
                     error: None,
@@ -916,7 +917,7 @@ pub(super) fn fixtures() -> Vec<Fixture> {
             name: "room info spaces of a join rule",
             setup: |app| {
                 let mut info = room_info_base();
-                info.setting_view = Some(SettingSubview::JoinSpaces {
+                info.on_top = OnTop::Page(SettingSubview::JoinSpaces {
                     rule: crate::matrix::RoomJoinRule::Restricted,
                     rows: Vec::new(),
                     selected: 0,
@@ -932,7 +933,7 @@ pub(super) fn fixtures() -> Vec<Fixture> {
             name: "room info listing question",
             setup: |app| {
                 let mut info = room_info_base();
-                info.setting_view = Some(SettingSubview::ListConfirm {
+                info.on_top = OnTop::Page(SettingSubview::ListConfirm {
                     focus: 2,
                     scroll: 0,
                 });
@@ -970,7 +971,7 @@ pub(super) fn fixtures() -> Vec<Fixture> {
                 };
                 details.settings_power.can_aliases = true;
                 info.set_details(details);
-                info.setting_view = Some(SettingSubview::Addresses {
+                info.on_top = OnTop::Page(SettingSubview::Addresses {
                     input: LineEdit::new(),
                     focus: 0,
                     selected: 0,
@@ -995,7 +996,8 @@ pub(super) fn fixtures() -> Vec<Fixture> {
             name: "user info ban prompt",
             setup: |app| {
                 let mut popup = user_info_base();
-                popup.ban_prompt = Some(BanPrompt::new("@bob:example.org".into(), "Bob".into()));
+                popup.on_top =
+                    OnTop::Reason(BanPrompt::new("@bob:example.org".into(), "Bob".into()));
                 app.modal = Some(Modal::UserInfo(Box::new(popup)));
             },
             has_esc_footer: true,
@@ -1005,7 +1007,7 @@ pub(super) fn fixtures() -> Vec<Fixture> {
             name: "user info role chooser",
             setup: |app| {
                 let mut popup = user_info_base();
-                popup.role_chooser = Some(RoleChooser::new(
+                popup.on_top = OnTop::Roles(RoleChooser::new(
                     &Person::from_member(&RoomMember::default(), true),
                     Own {
                         creator: true,
@@ -2403,7 +2405,7 @@ pub(super) fn extra_sweep_fixtures() -> Vec<Fixture> {
             name: "extra: room info permissions",
             setup: |app| {
                 let mut info = populated_room_info();
-                info.setting_view = Some(SettingSubview::Permissions {
+                info.on_top = OnTop::Page(SettingSubview::Permissions {
                     draft: crate::matrix::PermissionsEdit::default(),
                     selected: 0,
                     error: None,
@@ -2417,7 +2419,7 @@ pub(super) fn extra_sweep_fixtures() -> Vec<Fixture> {
             name: "extra: room info permissions no details",
             setup: |app| {
                 let mut info = room_info_base();
-                info.setting_view = Some(SettingSubview::Permissions {
+                info.on_top = OnTop::Page(SettingSubview::Permissions {
                     draft: crate::matrix::PermissionsEdit::default(),
                     selected: 0,
                     error: None,
@@ -2431,7 +2433,7 @@ pub(super) fn extra_sweep_fixtures() -> Vec<Fixture> {
             name: "extra: room info upgrade confirm",
             setup: |app| {
                 let mut info = populated_room_info();
-                info.setting_view = Some(SettingSubview::UpgradeConfirm {
+                info.on_top = OnTop::Page(SettingSubview::UpgradeConfirm {
                     focus: 2,
                     error: None,
                     scroll: 0,
@@ -2445,7 +2447,7 @@ pub(super) fn extra_sweep_fixtures() -> Vec<Fixture> {
             name: "extra: room info join rule",
             setup: |app| {
                 let mut info = populated_room_info();
-                info.setting_view = Some(SettingSubview::JoinRule { selected: 0 });
+                info.on_top = OnTop::Page(SettingSubview::JoinRule { selected: 0 });
                 app.modal = Some(Modal::RoomInfo(Box::new(info)));
             },
             has_esc_footer: true,
@@ -2455,7 +2457,7 @@ pub(super) fn extra_sweep_fixtures() -> Vec<Fixture> {
             name: "extra: room info join spaces populated",
             setup: |app| {
                 let mut info = populated_room_info();
-                info.setting_view = Some(SettingSubview::JoinSpaces {
+                info.on_top = OnTop::Page(SettingSubview::JoinSpaces {
                     rule: RoomJoinRule::Restricted,
                     rows: vec![
                         SpaceChoice {
@@ -2484,7 +2486,7 @@ pub(super) fn extra_sweep_fixtures() -> Vec<Fixture> {
             name: "extra: room info guest access",
             setup: |app| {
                 let mut info = populated_room_info();
-                info.setting_view = Some(SettingSubview::GuestAccess { selected: 0 });
+                info.on_top = OnTop::Page(SettingSubview::GuestAccess { selected: 0 });
                 app.modal = Some(Modal::RoomInfo(Box::new(info)));
             },
             has_esc_footer: true,
@@ -2494,7 +2496,7 @@ pub(super) fn extra_sweep_fixtures() -> Vec<Fixture> {
             name: "extra: room info history",
             setup: |app| {
                 let mut info = populated_room_info();
-                info.setting_view = Some(SettingSubview::History { selected: 0 });
+                info.on_top = OnTop::Page(SettingSubview::History { selected: 0 });
                 app.modal = Some(Modal::RoomInfo(Box::new(info)));
             },
             has_esc_footer: true,
@@ -2504,7 +2506,7 @@ pub(super) fn extra_sweep_fixtures() -> Vec<Fixture> {
             name: "extra: room info picture",
             setup: |app| {
                 let mut info = populated_room_info();
-                info.setting_view = Some(SettingSubview::Picture {
+                info.on_top = OnTop::Page(SettingSubview::Picture {
                     path: LineEdit::from("room.png"),
                     focus: 0,
                     error: None,
@@ -2520,7 +2522,7 @@ pub(super) fn extra_sweep_fixtures() -> Vec<Fixture> {
             name: "extra: room info addresses populated",
             setup: |app| {
                 let mut info = populated_room_info();
-                info.setting_view = Some(SettingSubview::Addresses {
+                info.on_top = OnTop::Page(SettingSubview::Addresses {
                     input: LineEdit::from("#new:example.org"),
                     focus: 0,
                     selected: 0,
@@ -2536,7 +2538,7 @@ pub(super) fn extra_sweep_fixtures() -> Vec<Fixture> {
             name: "extra: room info addresses confirm populated",
             setup: |app| {
                 let mut info = populated_room_info();
-                info.setting_view = Some(SettingSubview::Addresses {
+                info.on_top = OnTop::Page(SettingSubview::Addresses {
                     input: LineEdit::new(),
                     focus: 0,
                     selected: 0,

@@ -11,7 +11,7 @@ impl App {
     /// What guards the rows of the open list, and which of them the highlight is on.
     fn guarded_list(&mut self) -> Option<(&mut RowGuard, usize)> {
         match &mut self.modal {
-            Some(Modal::RoomInfo(info)) => match &info.setting_view {
+            Some(Modal::RoomInfo(info)) => match info.on_top.page() {
                 Some(SettingSubview::Addresses { selected, .. }) => {
                     Some((&mut info.address_guard, *selected))
                 }
@@ -108,7 +108,7 @@ mod tests {
     use crate::input::{
         InputEvent, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     };
-    use crate::manage::{InfoPopup, InfoRow, RoomSetting, SettingSubview};
+    use crate::manage::{InfoPopup, InfoRow, OnTop, RoomSetting, SettingSubview};
     use crate::matrix::{
         ManageCmd, ManageEvent, MatrixHandle, RoomCategory, RoomDetails, RoomImagePackInfo,
         RoomKnockRequest, RoomSettingsPower, RoomSummary, SpaceChild, SpaceDetails,
@@ -331,7 +331,7 @@ mod tests {
                     assert_eq!(seat.app.window_asks(), None, "{told}");
                     let info = seat.info();
                     assert!(info.busy.is_none(), "{told}");
-                    assert!(info.ban_prompt.is_none(), "{told}");
+                    assert!(info.on_top.reason().is_none(), "{told}");
                     assert_eq!(info.filter.as_str(), "", "{told}");
                     // Also later: nobody is highlighted until the user chooses.
                     seat.look();
@@ -885,7 +885,7 @@ mod tests {
     fn a_setting_that_covers_the_room_info_is_not_held_back_by_its_rows() {
         let mut seat = Seat::take(SIZES[0]);
         seat.open_info(asking(&[CAROL, DAVE]), InfoRow::KnockRequest(0));
-        seat.info().setting_view = Some(SettingSubview::ListConfirm {
+        seat.info().on_top = OnTop::Page(SettingSubview::ListConfirm {
             focus: 2,
             scroll: 0,
         });
@@ -902,14 +902,14 @@ mod tests {
     impl Seat {
         /// Something stands over the open list, until `after` has happened under it.
         fn cover(&mut self, after: impl FnOnce(&mut Self)) {
-            self.info().setting_view = Some(SettingSubview::ListConfirm {
+            self.info().on_top = OnTop::Page(SettingSubview::ListConfirm {
                 focus: 2,
                 scroll: 0,
             });
             self.look();
             after(self);
             self.look();
-            self.info().setting_view = None;
+            self.info().on_top = OnTop::Nothing;
         }
 
         /// The phone is on its side for a moment, and the list scrolls to what is highlighted.
@@ -923,7 +923,7 @@ mod tests {
 
         fn chooses_who_can_join(&mut self) -> bool {
             matches!(
-                self.info().setting_view,
+                self.info().on_top.page(),
                 Some(SettingSubview::JoinRule { .. })
             )
         }
@@ -1010,7 +1010,7 @@ mod tests {
     fn requests_that_have_changed_under_a_setting_wait_until_they_are_seen() {
         let mut seat = Seat::take(SIZES[0]);
         seat.open_info(asking(&[CAROL, DAVE]), InfoRow::KnockRequest(0));
-        seat.info().setting_view = Some(SettingSubview::ListConfirm {
+        seat.info().on_top = OnTop::Page(SettingSubview::ListConfirm {
             focus: 2,
             scroll: 0,
         });
@@ -1018,7 +1018,7 @@ mod tests {
         seat.details(asking(&[CAROL, ERIN, DAVE]));
         seat.look();
         seat.clock.pass(GUARD * 2);
-        seat.info().setting_view = None;
+        seat.info().on_top = OnTop::Nothing;
         seat.look();
         seat.press(KeyCode::Down);
         seat.press(KeyCode::Enter);
@@ -1061,7 +1061,7 @@ mod tests {
             self.info().select(InfoRow::Setting(RoomSetting::Addresses));
             self.press(KeyCode::Enter);
             assert!(matches!(
-                self.info().setting_view,
+                self.info().on_top.page(),
                 Some(SettingSubview::Addresses { .. })
             ));
             self.press(KeyCode::Tab);
@@ -1167,8 +1167,8 @@ mod tests {
             let ants = seat.spot("#ants");
             seat.details(addresses("main", &["bees", "cats"], &[]));
             assert_eq!(seat.spot("#bees"), ants, "{size:?}");
-            let on = |seat: &mut Seat| match seat.info().setting_view {
-                Some(SettingSubview::Addresses { selected, .. }) => selected,
+            let on = |seat: &mut Seat| match seat.info().on_top.page() {
+                Some(SettingSubview::Addresses { selected, .. }) => *selected,
                 _ => panic!("the addresses are not open"),
             };
             seat.click(ants);

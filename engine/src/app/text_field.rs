@@ -16,7 +16,7 @@ use crate::composer::clean_raw;
 use crate::devices::{KeysStage, SessionStage};
 use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers, ShellCommand};
 use crate::lineedit::{EditOutcome, LineEdit};
-use crate::manage::{NewPopup, RoomSetting, SettingSubview, Stage as NewStage};
+use crate::manage::{NewPopup, OnTop, RoomSetting, SettingSubview, Stage as NewStage};
 use crate::modal::{Modal, PollFormSlot, ReasonConfirmKind, ReportForm};
 use crate::palette::Pick;
 use crate::people::OwnProfilePopup;
@@ -559,8 +559,7 @@ impl App {
                     .as_ref()
                     .is_some_and(|typed| !typed.is_empty()),
                 Some(Modal::UserInfo(popup)) => popup
-                    .ban_prompt
-                    .as_ref()
+                    .on_top.reason()
                     .is_some_and(|prompt| !prompt.reason.is_empty()),
                 _ => false,
             }
@@ -1041,7 +1040,7 @@ impl App {
                 }
             }
             Modal::RoomInfo(info) => {
-                if let Some(view) = &info.setting_view {
+                if let Some(view) = info.on_top.page() {
                     if info.busy.is_some() {
                         return None;
                     }
@@ -1091,16 +1090,16 @@ impl App {
                         | SettingSubview::UpgradeConfirm { .. } => None,
                     };
                 }
-                if let Some(prompt) = &info.ban_prompt {
+                if let Some(prompt) = info.on_top.reason() {
                     return line(T::BanReason, K::Prose, &prompt.reason, "Reason", "Ban", Go);
                 }
                 // The role chooser takes its keys; none of them type.
-                if info.role_chooser.is_some() {
+                if info.on_top.roles().is_some() {
                     return None;
                 }
-                if let Some((row, field)) = &info.editing {
+                if let Some((row, field)) = info.on_top.field() {
                     return line(
-                        T::InfoEdit(*row),
+                        T::InfoEdit(row),
                         K::Prose,
                         field,
                         row.edit_label(),
@@ -1131,7 +1130,7 @@ impl App {
                 if popup.busy.is_some() {
                     return None;
                 }
-                let prompt = popup.ban_prompt.as_ref()?;
+                let prompt = popup.on_top.reason()?;
                 line(T::BanReason, K::Prose, &prompt.reason, "Reason", "Ban", Go)
             }
             Modal::OwnProfile(form) => {
@@ -1572,8 +1571,8 @@ impl App {
                 outcome
             }
             InputTarget::InfoEdit(row) => match modal {
-                Some(Modal::RoomInfo(info)) => match &mut info.editing {
-                    Some((editing, field)) if *editing == row => set(field),
+                Some(Modal::RoomInfo(info)) => match info.on_top.field_mut() {
+                    Some((typed_in, field)) if typed_in == row => set(field),
                     _ => Ignored,
                 },
                 _ => Ignored,
@@ -1584,12 +1583,12 @@ impl App {
             },
             InputTarget::BanReason => match modal {
                 Some(Modal::RoomInfo(info)) => info
-                    .ban_prompt
-                    .as_mut()
+                    .on_top
+                    .reason_mut()
                     .map_or(Ignored, |p| set(&mut p.reason)),
                 Some(Modal::UserInfo(popup)) => popup
-                    .ban_prompt
-                    .as_mut()
+                    .on_top
+                    .reason_mut()
                     .map_or(Ignored, |p| set(&mut p.reason)),
                 _ => Ignored,
             },
@@ -1718,7 +1717,7 @@ impl App {
                 _ => Ignored,
             },
             InputTarget::RoomSettingEncrypt => match modal {
-                Some(Modal::RoomInfo(info)) => match &mut info.setting_view {
+                Some(Modal::RoomInfo(info)) => match info.on_top.page_mut() {
                     Some(SettingSubview::EncryptConfirm { confirm, error, .. }) => {
                         let outcome = set(confirm);
                         if outcome.changed() {
@@ -1731,7 +1730,7 @@ impl App {
                 _ => Ignored,
             },
             InputTarget::RoomSettingAvatar => match modal {
-                Some(Modal::RoomInfo(info)) => match &mut info.setting_view {
+                Some(Modal::RoomInfo(info)) => match info.on_top.page_mut() {
                     Some(SettingSubview::Picture {
                         path,
                         error,
@@ -1750,7 +1749,7 @@ impl App {
                 _ => Ignored,
             },
             InputTarget::RoomSettingAlias => match modal {
-                Some(Modal::RoomInfo(info)) => match &mut info.setting_view {
+                Some(Modal::RoomInfo(info)) => match info.on_top.page_mut() {
                     Some(SettingSubview::Addresses {
                         input,
                         error,
@@ -2581,7 +2580,7 @@ mod tests {
             },
             Case {
                 setup: |app| {
-                    info(app).editing = Some((InfoRow::Topic, LineEdit::from("old")));
+                    info(app).on_top = OnTop::Field(InfoRow::Topic, LineEdit::from("old"));
                 },
                 kind: PROSE,
                 label: "Topic",
@@ -2613,8 +2612,8 @@ mod tests {
             },
             Case {
                 setup: |app| {
-                    info(app).ban_prompt =
-                        Some(BanPrompt::new("@bob:example.org".into(), "Bob".into()));
+                    info(app).on_top =
+                        OnTop::Reason(BanPrompt::new("@bob:example.org".into(), "Bob".into()));
                 },
                 kind: PROSE,
                 label: "Reason",
@@ -2638,8 +2637,8 @@ mod tests {
                         1,
                         true,
                     );
-                    popup.ban_prompt =
-                        Some(BanPrompt::new("@bob:example.org".into(), "Bob".into()));
+                    popup.on_top =
+                        OnTop::Reason(BanPrompt::new("@bob:example.org".into(), "Bob".into()));
                     app.modal = Some(Modal::UserInfo(Box::new(popup)));
                 },
                 kind: PROSE,
@@ -2962,7 +2961,7 @@ mod tests {
             },
             Case {
                 setup: |app| {
-                    info(app).setting_view = Some(SettingSubview::EncryptConfirm {
+                    info(app).on_top = OnTop::Page(SettingSubview::EncryptConfirm {
                         confirm: LineEdit::from("ENC"),
                         focus: 0,
                         error: Some("Type ENCRYPT".into()),
@@ -2977,14 +2976,14 @@ mod tests {
                 typed: "ENCRYPT",
                 hook: Some(|app| {
                     matches!(&app.modal, Some(Modal::RoomInfo(i)) if matches!(
-                        &i.setting_view,
+                        i.on_top.page(),
                         Some(SettingSubview::EncryptConfirm { error: None, .. })
                     ))
                 }),
             },
             Case {
                 setup: |app| {
-                    info(app).setting_view = Some(SettingSubview::Picture {
+                    info(app).on_top = OnTop::Page(SettingSubview::Picture {
                         path: LineEdit::new(),
                         focus: 0,
                         error: Some("not a picture".into()),
@@ -3001,7 +3000,7 @@ mod tests {
                 typed: "room.png",
                 hook: Some(|app| {
                     matches!(&app.modal, Some(Modal::RoomInfo(i)) if matches!(
-                        &i.setting_view,
+                        i.on_top.page(),
                         Some(SettingSubview::Picture { error: None, notice: None, .. })
                     ))
                 }),
@@ -3017,7 +3016,7 @@ mod tests {
                         local_aliases: vec!["#old:example.org".into()],
                         ..RoomDetails::default()
                     });
-                    info.setting_view = Some(SettingSubview::Addresses {
+                    info.on_top = OnTop::Page(SettingSubview::Addresses {
                         input: LineEdit::new(),
                         focus: 0,
                         selected: 0,
@@ -3035,7 +3034,7 @@ mod tests {
                 typed: "lunch",
                 hook: Some(|app| {
                     matches!(&app.modal, Some(Modal::RoomInfo(i)) if matches!(
-                        &i.setting_view,
+                        i.on_top.page(),
                         Some(SettingSubview::Addresses { error: None, notice: None, .. })
                     )) && app.window_asks().is_none()
                 }),
@@ -3433,7 +3432,7 @@ mod tests {
             ..Message::default()
         };
         let mut role_chooser = InfoPopup::new("!room:example.org", "Room", RoomKind::Room);
-        role_chooser.role_chooser = Some(RoleChooser::new(
+        role_chooser.on_top = OnTop::Roles(RoleChooser::new(
             &Person::from_member(&crate::matrix::RoomMember::default(), true),
             Own {
                 creator: true,
@@ -3442,7 +3441,7 @@ mod tests {
             },
         ));
         let mut addresses = InfoPopup::new("!room:example.org", "Room", RoomKind::Room);
-        addresses.setting_view = Some(SettingSubview::Addresses {
+        addresses.on_top = OnTop::Page(SettingSubview::Addresses {
             input: LineEdit::new(),
             focus: 0,
             selected: 0,
@@ -4347,7 +4346,7 @@ mod tests {
                 members: vec![crate::matrix::RoomMember::default()],
                 ..RoomDetails::default()
             });
-            info.editing = Some((InfoRow::Topic, LineEdit::from("old")));
+            info.on_top = OnTop::Field(InfoRow::Topic, LineEdit::from("old"));
         }
         draw_at(&mut app, 110, 50);
         let cell = label_cell_of(&app, InputTarget::InfoEdit(InfoRow::Topic), "Change topic");
@@ -4789,7 +4788,7 @@ mod tests {
 
         // InfoEdit and DownloadDir auto-focus.
         let (mut app, _commands) = demo();
-        info(&mut app).editing = Some((InfoRow::Topic, LineEdit::from("old")));
+        info(&mut app).on_top = OnTop::Field(InfoRow::Topic, LineEdit::from("old"));
         assert!(app.text_focus().unwrap().auto_focus());
 
         let (mut app, _commands) = demo();
@@ -4817,7 +4816,7 @@ mod tests {
                 Some(Modal::Settings(menu)) if menu.editing.is_some()
             ) || matches!(
                 &app.modal,
-                Some(Modal::RoomInfo(info)) if info.editing.is_some()
+                Some(Modal::RoomInfo(info)) if info.on_top.field().is_some()
             );
             assert_eq!(
                 focus.auto_focus(),

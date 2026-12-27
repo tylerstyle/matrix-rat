@@ -36,7 +36,7 @@ use crate::action::{Action, Pane};
 use crate::devices::{KeysStage, SessionStage};
 use crate::input::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crate::keymap::EditorStage;
-use crate::manage::{SettingSubview, Stage};
+use crate::manage::{OnTop, SettingSubview, Stage};
 use crate::modal::Modal;
 #[cfg(doc)]
 use crate::platform::Platform;
@@ -88,16 +88,8 @@ enum Page {
 fn page_of(modal: &Modal) -> Option<Page> {
     match modal {
         Modal::New(form) => Some(Page::New(form.stage)),
-        Modal::RoomInfo(info) => {
-            let setting = || info.setting_view.as_ref().map(discriminant);
-            let role = || info.role_chooser.is_some().then_some(Page::Role);
-            let ban = info.ban_prompt.is_some().then_some(Page::Ban);
-            ban.or_else(role).or_else(|| setting().map(Page::Setting))
-        }
-        Modal::UserInfo(user) => {
-            let role = || user.role_chooser.is_some().then_some(Page::Role);
-            user.ban_prompt.is_some().then_some(Page::Ban).or_else(role)
-        }
+        Modal::RoomInfo(info) => page_on_top(&info.on_top),
+        Modal::UserInfo(user) => page_on_top(&user.on_top),
         Modal::Sessions(popup) => Some(Page::Sessions(discriminant(&popup.stage))),
         Modal::Keys(popup) => Some(Page::Keys(discriminant(&popup.stage))),
         Modal::Keybinds(editor) => Some(Page::Keybinds(discriminant(&editor.stage))),
@@ -130,6 +122,16 @@ fn page_of(modal: &Modal) -> Option<Page> {
         | Modal::Collect(_)
         | Modal::Gallery(_)
         | Modal::Toast(_) => None,
+    }
+}
+
+fn page_on_top(on_top: &OnTop) -> Option<Page> {
+    match on_top {
+        // (What is typed in a row of the window is typed on its first page.)
+        OnTop::Nothing | OnTop::Field(..) => None,
+        OnTop::Reason(_) => Some(Page::Ban),
+        OnTop::Roles(_) => Some(Page::Role),
+        OnTop::Page(page) => Some(Page::Setting(discriminant(page))),
     }
 }
 
@@ -170,9 +172,9 @@ fn enter_in(modal: &Modal, asks: bool) -> Enter {
         | Modal::CrashNote(_) => return Enter::Shows,
         // Its rows act at once, but for those that ask.
         Modal::RoomInfo(info) => {
-            asks || info.ban_prompt.is_some()
+            asks || info.on_top.reason().is_some()
                 || matches!(
-                    info.setting_view,
+                    info.on_top.page(),
                     Some(
                         SettingSubview::EncryptConfirm { .. }
                             | SettingSubview::ListConfirm { .. }
@@ -180,7 +182,7 @@ fn enter_in(modal: &Modal, asks: bool) -> Enter {
                     )
                 )
         }
-        Modal::UserInfo(user) => asks || user.ban_prompt.is_some(),
+        Modal::UserInfo(user) => asks || user.on_top.reason().is_some(),
         // (Of what it runs at once only "Try sending again" and "Cancel upload" can come first,
         // in the menu of a message that did not go out: that is what it was opened for.)
         Modal::Menu(_) | Modal::Settings(_) | Modal::Keywords(_) | Modal::Login(_) => asks,

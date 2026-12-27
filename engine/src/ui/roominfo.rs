@@ -14,9 +14,9 @@ use crate::action::Action;
 use crate::app::App;
 use crate::app::question::About;
 use crate::manage::{
-    BanPrompt, BrowseTarget, Click, Confirm, InfoPopup, InfoRow, NewPopup, PermAction, RoleChooser,
-    RoomSetting, SettingSubview, SpaceChoice, Stage, UNKNOWN_SPACE, address_entries, confirm_keys,
-    enter_or_tap, notify_label, validate_permissions_draft,
+    BanPrompt, BrowseTarget, Click, Confirm, InfoPopup, InfoRow, NewPopup, OnTop, PermAction,
+    RoleChooser, RoomSetting, SettingSubview, SpaceChoice, Stage, UNKNOWN_SPACE, address_entries,
+    confirm_keys, enter_or_tap, notify_label, validate_permissions_draft,
 };
 use crate::matrix::{
     PreviewMembership, RoomAllow, RoomGuestAccess, RoomHistory, RoomJoinRule, RoomKnockRequest,
@@ -1918,7 +1918,7 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
     };
     let rows = info.rows();
     // Under one of the settings nobody sees the rows.
-    let seen = info.setting_view.is_none();
+    let seen = info.on_top.page().is_none();
     if seen {
         info.guard.drawn();
     } else {
@@ -1928,7 +1928,7 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
     let highlighted = info.guard.highlighted(info.selected);
     let current = highlighted.and_then(|at| rows.get(at)).copied();
     let choose = format!("{CHOOSE_ANOTHER} · Esc close");
-    let footer = if info.editing.is_some() {
+    let footer = if info.on_top.field().is_some() {
         "Enter save · Esc cancel"
     } else if highlighted.is_none() {
         &choose
@@ -1954,7 +1954,7 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
     } else {
         "Room info"
     };
-    let title = match at_stake(app, info.ban_prompt.as_ref()) {
+    let title = match at_stake(app, info.on_top.reason()) {
         Some(user_id) => title_naming(title, info.name_of(&user_id), &user_id, title_room(rect)),
         None => title.to_owned(),
     };
@@ -2175,9 +2175,9 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
     let has_status = inner.height >= 4;
     let height = inner.height as usize;
     let most = height.saturating_sub(usize::from(has_status) + 1);
-    let prompt_rows: usize = if let Some(chooser) = &info.role_chooser {
+    let prompt_rows: usize = if let Some(chooser) = info.on_top.roles() {
         RoleRows::new(chooser, room, most, None).all()
-    } else if info.ban_prompt.is_some() {
+    } else if info.on_top.reason().is_some() {
         BAN_PROMPT_ROWS.min(most)
     } else {
         0
@@ -2187,7 +2187,7 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
     let role_rows = |hint_rows: usize| {
         let most = height.saturating_sub(hint_rows + 1);
         let rows = |it| RoleRows::new(it, room, most, role_question.as_ref());
-        info.role_chooser.as_ref().map(rows)
+        info.on_top.roles().map(rows)
     };
     // What has to be in view: the selected row, or, while a filter is typed that
     // nobody matches, the line it is typed on. A row chosen since is shown.
@@ -2212,7 +2212,7 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
     // The row that asks stays where it was. A question is only open while it can be read:
     // where it cannot, the second press must not count.
     let prompt = match app.question() {
-        Some(About::Row(question)) => Some(confirm_prompt(info, question, app.key_bar)),
+        Some(About::Row(question)) if seen => Some(confirm_prompt(info, question, app.key_bar)),
         _ => None,
     };
     let asked = prompt.as_ref().and_then(|prompt| {
@@ -2246,7 +2246,7 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
     } else {
         // An open list of roles stays where it is, wherever the list behind it goes on: its
         // hint has the rows that it needs with the sign at its end.
-        let sign_after = |listed_to| match info.role_chooser {
+        let sign_after = |listed_to| match info.on_top.roles() {
             Some(_) => MORE,
             None => more_after(listed_to),
         };
@@ -2420,7 +2420,8 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
                 } else {
                     let view = info.filter.view(max_cols, false);
                     let shown_w = width(&view.text);
-                    if info.editing.is_none() {
+                    // (What is open on top has the keys, and the cursor.)
+                    if !info.on_top.is_open() {
                         let x = (rect.x + 11 + view.cursor_col as u16)
                             .min(rect.right().saturating_sub(1));
                         cursor = Some(Position::new(x, rect.y));
@@ -2434,7 +2435,7 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
                 };
                 spans.push(Span::styled(note, theme.style(Role::Muted)));
                 crate::ui::draw_line(frame.buffer_mut(), rect, &Line::from(spans));
-                if !busy && info.editing.is_none() {
+                if !busy && info.on_top.leaves_the_rows() {
                     app.hits.add(
                         Rect::new(rect.x, rect.y, 11.min(rect.width), 1),
                         HitId::InputLabel(InputTarget::InfoFilter),
@@ -2458,7 +2459,7 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
         height: inner.height - words.lines.len() as u16,
         ..inner
     };
-    if let Some(prompt) = &mut info.ban_prompt {
+    if let Some(prompt) = info.on_top.reason_mut() {
         let at = draw_ban_prompt(
             frame,
             app,
@@ -2471,7 +2472,7 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
         );
         cursor = at.or(cursor);
     } else if let Some(rows) = role_rows
-        && let Some(chooser) = &mut info.role_chooser
+        && let Some(chooser) = info.on_top.roles_mut()
     {
         let area = Rect {
             height: inner.height - hint_rows as u16,
@@ -2482,7 +2483,7 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
     }
 
     draw_words(frame, &theme, inner, &words, hint_role);
-    if info.setting_view.is_some() {
+    if info.on_top.page().is_some() {
         draw_setting_subview(frame, app, area, info);
     } else if let Some(cursor) = cursor {
         frame.set_cursor_position(cursor);
@@ -2611,13 +2612,13 @@ fn status_text(
     if let (Some(error), Some(InfoRow::Member(_))) = (members_error, current) {
         return (crate::text::sanitize_line(error), Role::Error);
     }
-    if info.editing.is_some() {
+    if info.on_top.field().is_some() {
         return ("Enter to save, Esc to cancel".to_owned(), Role::Muted);
     }
-    if info.ban_prompt.is_some() {
+    if info.on_top.reason().is_some() {
         return ("Enter to ban, Esc to cancel".to_owned(), Role::Muted);
     }
-    if info.role_chooser.is_some() {
+    if info.on_top.roles().is_some() {
         return (
             "↑↓ choose · Enter apply · Esc cancel".to_owned(),
             Role::Muted,
@@ -2961,8 +2962,8 @@ fn info_row(
     }
 
     // Name or topic while it is typed: the whole row is the input.
-    if let Some((editing, text)) = &mut info.editing
-        && *editing == row
+    if let Some((typed_in, text)) = info.on_top.field_mut()
+        && typed_in == row
     {
         let label = row.edit_label();
         let value_x = rect.x + 2 + ACTION_LABEL as u16;
@@ -4051,8 +4052,12 @@ fn other_conditions(others: usize) -> String {
 }
 
 fn draw_setting_subview(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPopup) {
-    let Some(mut subview) = info.setting_view.take() else {
-        return;
+    let mut subview = match std::mem::take(&mut info.on_top) {
+        OnTop::Page(subview) => subview,
+        other => {
+            info.on_top = other;
+            return;
+        }
     };
     let theme = app.theme.clone();
     match &mut subview {
@@ -4227,7 +4232,7 @@ fn draw_setting_subview(frame: &mut Frame, app: &mut App, area: Rect, info: &mut
             );
         }
     }
-    info.setting_view = Some(subview);
+    info.on_top = OnTop::Page(subview);
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -5884,7 +5889,7 @@ mod tests {
                 let mut app = App::demo();
                 let mut info =
                     InfoPopup::new("!room:example.org", "Room", crate::model::RoomKind::Room);
-                info.role_chooser = Some(chooser.clone());
+                info.on_top = OnTop::Roles(chooser.clone());
                 app.modal = Some(Modal::RoomInfo(Box::new(info)));
                 app.set_window_asks(Some(About::LastAdmin {
                     user_id: me.user_id.clone(),
@@ -6610,7 +6615,7 @@ mod tests {
         let room = app.rooms[app.active].clone();
         let mut info = InfoPopup::new(&room.id, &room.name, room.kind);
         info.details = Some(details);
-        info.setting_view = Some(subview);
+        info.on_top = OnTop::Page(subview);
         info.error = info_error.map(str::to_owned);
         app.modal = Some(Modal::RoomInfo(Box::new(info)));
         if let Some(address) = asks_to_delete {
@@ -6735,7 +6740,7 @@ mod tests {
             let Some(Modal::RoomInfo(info)) = &app.modal else {
                 panic!("room info is not open");
             };
-            match info.setting_view.as_ref().expect("a setting is open") {
+            match info.on_top.page().expect("a setting is open") {
                 SettingSubview::EncryptConfirm { focus, .. }
                 | SettingSubview::JoinSpaces { focus, .. }
                 | SettingSubview::ListConfirm { focus, .. }
@@ -7682,7 +7687,7 @@ mod tests {
             let mut info =
                 InfoPopup::new("!room:example.org", "rust", crate::model::RoomKind::Room);
             info.details = Some(details);
-            info.setting_view = Some(SettingSubview::Addresses {
+            info.on_top = OnTop::Page(SettingSubview::Addresses {
                 input: LineEdit::default(),
                 focus: 0,
                 selected: target_idx,
@@ -7852,7 +7857,7 @@ mod tests {
             let room = app.rooms[app.active].clone();
             let mut info = InfoPopup::new(&room.id, &room.name, room.kind);
             info.details = Some(with_long_alias());
-            info.setting_view = Some(SettingSubview::Addresses {
+            info.on_top = OnTop::Page(SettingSubview::Addresses {
                 input: LineEdit::default(),
                 focus: 0,
                 selected: 3,
@@ -7892,7 +7897,7 @@ mod tests {
             let room = app.rooms[app.active].clone();
             let mut info = InfoPopup::new(&room.id, &room.name, room.kind);
             info.details = Some(with_long_alias());
-            info.setting_view = Some(SettingSubview::Addresses {
+            info.on_top = OnTop::Page(SettingSubview::Addresses {
                 input: LineEdit::default(),
                 focus: 0,
                 selected: 3,
@@ -7946,7 +7951,7 @@ mod tests {
             let room = app.rooms[app.active].clone();
             let mut info = InfoPopup::new(&room.id, &room.name, room.kind);
             info.details = Some(with_long_alias());
-            info.setting_view = Some(SettingSubview::Addresses {
+            info.on_top = OnTop::Page(SettingSubview::Addresses {
                 input: LineEdit::default(),
                 focus: 0,
                 selected: 3,
@@ -7982,7 +7987,7 @@ mod tests {
             let room = app.rooms[app.active].clone();
             let mut info = InfoPopup::new(&room.id, &room.name, room.kind);
             info.details = Some(full_settings_details());
-            info.setting_view = Some(SettingSubview::EncryptConfirm {
+            info.on_top = OnTop::Page(SettingSubview::EncryptConfirm {
                 confirm: LineEdit::default(),
                 focus: 0,
                 error: None,
@@ -8109,7 +8114,7 @@ mod tests {
             let mut app = App::demo();
             let mut info =
                 InfoPopup::new("!room:example.org", "Room", crate::model::RoomKind::Room);
-            info.setting_view = Some(subview);
+            info.on_top = OnTop::Page(subview);
             app.modal = Some(Modal::RoomInfo(Box::new(info)));
             let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
             terminal
@@ -8729,7 +8734,7 @@ mod tests {
             let mut info =
                 InfoPopup::new("!room:example.org", "Room", crate::model::RoomKind::Room);
             info.details = Some(full_settings_details());
-            info.setting_view = Some(SettingSubview::Addresses {
+            info.on_top = OnTop::Page(SettingSubview::Addresses {
                 input: LineEdit::default(),
                 focus: 0,
                 selected: 3,

@@ -1194,7 +1194,7 @@ fn window_name(app: &App) -> String {
     };
     let kind = modal_variant(modal);
     if let Modal::RoomInfo(info) = modal
-        && let Some(view) = &info.setting_view
+        && let Some(view) = info.on_top.page()
     {
         let view = match view {
             SettingSubview::JoinRule { .. } => "JoinRule",
@@ -1368,11 +1368,11 @@ fn focused_button(app: &App) -> Option<HitId> {
             if info.busy.is_some() {
                 return None;
             }
-            if let Some(chooser) = &info.role_chooser {
+            if let Some(chooser) = info.on_top.roles() {
                 return Some(manage(ManageClick::RoleOption(chooser.selected)));
             }
             let button = |slot: usize| Some(manage(ManageClick::SettingSlot(slot)));
-            match info.setting_view.as_ref()? {
+            match info.on_top.page()? {
                 SettingSubview::JoinRule { selected }
                 | SettingSubview::GuestAccess { selected }
                 | SettingSubview::History { selected } => {
@@ -1393,7 +1393,7 @@ fn focused_button(app: &App) -> Option<HitId> {
             }
         }
         Modal::UserInfo(info) => {
-            let chooser = info.role_chooser.as_ref()?;
+            let chooser = info.on_top.roles()?;
             info.busy
                 .is_none()
                 .then_some(HitId::UserInfoRoleOption(chooser.selected))

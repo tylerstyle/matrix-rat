@@ -28,6 +28,8 @@ use crate::person::{Own, PersonStep};
 use crate::ui;
 use crate::ui::hit::HitId;
 
+mod on_top;
+
 const ROOM: &str = "!rats:example.org";
 const ME: &str = "@alice:example.org";
 const BOB: &str = "@bob:example.org";
@@ -269,8 +271,8 @@ impl Seat {
 
     fn roles(&self) -> Option<&RoleChooser> {
         match &self.app.modal {
-            Some(Modal::RoomInfo(info)) => info.role_chooser.as_ref(),
-            Some(Modal::UserInfo(popup)) => popup.role_chooser.as_ref(),
+            Some(Modal::RoomInfo(info)) => info.on_top.roles(),
+            Some(Modal::UserInfo(popup)) => popup.on_top.roles(),
             _ => None,
         }
     }
@@ -1375,8 +1377,8 @@ fn what_user_info_no_longer_offers_is_no_longer_open_there() {
         (UserAction::Kick, |seat, _| {
             seat.text().contains("again to remove")
         }),
-        (UserAction::Ban, |_, popup| popup.ban_prompt.is_some()),
-        (UserAction::Role, |_, popup| popup.role_chooser.is_some()),
+        (UserAction::Ban, |_, popup| popup.on_top.reason().is_some()),
+        (UserAction::Role, |_, popup| popup.on_top.roles().is_some()),
     ];
     for (step, is_open) in steps {
         let open = |seat: &Seat| match &seat.app.modal {
@@ -1434,8 +1436,8 @@ fn a_reason_or_a_role_is_for_whom_it_was_opened_for() {
 #[test]
 fn a_reason_or_a_role_waits_where_it_is_for_the_connection() {
     let typed = |seat: &Seat| match &seat.app.modal {
-        Some(Modal::RoomInfo(info)) => info.ban_prompt.as_ref().map(|it| it.reason.clone()),
-        Some(Modal::UserInfo(popup)) => popup.ban_prompt.as_ref().map(|it| it.reason.clone()),
+        Some(Modal::RoomInfo(info)) => info.on_top.reason().map(|it| it.reason.clone()),
+        Some(Modal::UserInfo(popup)) => popup.on_top.reason().map(|it| it.reason.clone()),
         _ => None,
     };
     for (place, size) in PLACES.iter().flat_map(|p| SIZES.map(|size| (*p, size))) {
@@ -1986,8 +1988,8 @@ impl Seat {
     /// The second press: the step again, or Enter in what the first one opened.
     fn go_on(&mut self, step: Step) -> bool {
         let prompt = match &self.app.modal {
-            Some(Modal::RoomInfo(info)) => info.ban_prompt.is_some(),
-            Some(Modal::UserInfo(popup)) => popup.ban_prompt.is_some(),
+            Some(Modal::RoomInfo(info)) => info.on_top.reason().is_some(),
+            Some(Modal::UserInfo(popup)) => popup.on_top.reason().is_some(),
             _ => false,
         };
         if prompt {
@@ -1997,11 +1999,11 @@ impl Seat {
             let moderator = |it: &&RoleChooser| it.options.iter().position(|it| it.0 == 50);
             let at = self.roles().as_ref().and_then(moderator).unwrap();
             let chooser = match &mut self.app.modal {
-                Some(Modal::RoomInfo(info)) => &mut info.role_chooser,
-                Some(Modal::UserInfo(popup)) => &mut popup.role_chooser,
+                Some(Modal::RoomInfo(info)) => info.on_top.roles_mut(),
+                Some(Modal::UserInfo(popup)) => popup.on_top.roles_mut(),
                 _ => unreachable!("roles are open"),
             };
-            chooser.as_mut().unwrap().select(at);
+            chooser.unwrap().select(at);
             self.key(KeyCode::Enter);
         } else if !matches!(step, Step::Ban | Step::BanKnock | Step::Role) {
             return self.take(step);
@@ -2013,8 +2015,8 @@ impl Seat {
     fn outcome(&mut self) -> String {
         let mut said = Vec::new();
         let (busy, prompt) = match &self.app.modal {
-            Some(Modal::RoomInfo(info)) => (info.busy, info.ban_prompt.is_some()),
-            Some(Modal::UserInfo(popup)) => (popup.busy, popup.ban_prompt.is_some()),
+            Some(Modal::RoomInfo(info)) => (info.busy, info.on_top.reason().is_some()),
+            Some(Modal::UserInfo(popup)) => (popup.busy, popup.on_top.reason().is_some()),
             other => panic!("no window about a person: {other:?}"),
         };
         said.extend(busy.map(str::to_owned));
