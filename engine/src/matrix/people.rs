@@ -1363,7 +1363,8 @@ async fn member_on_server(room: &Room, target: &UserId) -> OnServer {
     OnServer { member, levels }
 }
 
-/// The same from the store, where the server did not say it.
+/// The same where the server did not say it: from the store, or from the whole list of a small
+/// room whose members are not there yet. And whether nobody could say it.
 async fn resolve_context_member(room: &Room, target: &UserId) -> (Option<ResolvedMember>, bool) {
     if let Ok(Some(member)) = room.get_member_no_sync(target).await {
         return (Some(member_from_local(&member)), false);
@@ -1382,15 +1383,7 @@ async fn resolve_context_member(room: &Room, target: &UserId) -> (Option<Resolve
             };
         }
     }
-    // Either `are_members_synced()` was already set before `target` joined (for example via an
-    // early `OwnMembers::ensure` sync), the room has an unknown member count (`0` joined), or
-    // the room exceeds `SHARED_ROOM_MAX_MEMBERS`: fetch only `m.room.member/{target}` rather than
-    // trusting stale cache state or downloading all members.
-    match fetch_single_member_state(room, target).await {
-        SingleMemberFetch::Found(member) => (Some(member), false),
-        SingleMemberFetch::NotFound => (None, false),
-        SingleMemberFetch::Failed => (None, true),
-    }
+    (None, true)
 }
 
 async fn build_shared_room(room: &Room, state: RoomState) -> UserSharedRoom {
