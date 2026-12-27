@@ -216,7 +216,8 @@ impl App {
         if waits && !asked {
             self.bookmarks.confirm =
                 Some(((room_id.to_owned(), event_id.to_owned()), Instant::now()));
-            self.show_toast("This message has a reminder set: once more removes both");
+            // (Short enough for the status line of a phone.)
+            self.show_toast("Again removes it and its reminder");
             self.notice_asks_again();
             return false;
         }
@@ -2160,7 +2161,7 @@ mod tests {
         let (mut app, mut terminal, _commands) = with_reminder();
         app.on_event(key(KeyCode::Char('b')));
         assert_eq!(saved_ids(&app), ["$e1"]);
-        assert!(toast(&app).contains("once more"), "{}", toast(&app));
+        assert_eq!(toast(&app), "Again removes it and its reminder");
         app.on_event(key(KeyCode::Char('b')));
         assert!(saved_ids(&app).is_empty());
 
@@ -2181,6 +2182,22 @@ mod tests {
         app.on_event(key(KeyCode::Up));
         app.on_event(key(KeyCode::Delete));
         assert!(saved_ids(&app).is_empty());
+    }
+
+    #[test]
+    fn that_question_can_be_read_whole_on_a_phone() {
+        let (mut app, _, _commands) = with_reminder();
+        app.key_bar = true;
+        app.perform(Action::OpenSaved);
+        app.on_event(key(KeyCode::Delete));
+        assert_eq!(saved_ids(&app), ["$e1"]);
+        for size in [(41, 40), (41, 23), (36, 30)] {
+            let mut terminal = Terminal::new(TestBackend::new(size.0, size.1)).unwrap();
+            find(
+                &screen(&mut app, &mut terminal),
+                "Again removes it and its reminder",
+            );
+        }
     }
 
     #[test]
