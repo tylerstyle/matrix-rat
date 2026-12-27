@@ -379,92 +379,98 @@ async fn archive_with_name_at(
     let stop = Arc::new(AtomicBool::new(false));
     let _guard = StopOnDrop(stop.clone());
 
+    // One writer for both. In the browser it gives the page its turns; natively it has nobody
+    // to wait for, and works through on a thread where writing to the disk may take its time.
     #[cfg(not(target_family = "wasm"))]
-    let (saved, count, cut) = {
+    let written = {
         let stop = stop.clone();
-        tokio::task::spawn_blocking(
-            move || -> std::io::Result<(crate::files::Saved, usize, Option<Cut>)> {
-                match target {
-                    ArchiveTarget::File(file) => {
-                        let (path, count) = super::write_slice(
-                            file, messages, &members, since, cut, &room_name, &now, &stop,
-                        )?;
-                        Ok((crate::files::Saved::Path(path), count, cut))
-                    }
-                    ArchiveTarget::Bytes { name } => {
-                        let cap = usize::try_from(crate::files::LARGE_FILE).unwrap_or(usize::MAX);
-                        let (data, count, cut) = super::write_bytes_slice(
-                            cap, messages, &members, since, cut, &room_name, &now, &stop,
-                        )?;
-                        Ok((
-                            crate::files::Saved::Bytes {
-                                name,
-                                mime: "text/markdown".to_owned(),
-                                data: data.into(),
-                            },
-                            count,
-                            cut,
-                        ))
-                    }
-                }
-            },
-        )
+        tokio::task::spawn_blocking(move || {
+            at_once(write(
+                target,
+                messages,
+                &members,
+                since,
+                cut,
+                &room_name,
+                &now,
+                &stop,
+                &mut Yielder::new(),
+            ))
+        })
         .await
         .map_err(|_| anyhow!("writing the file failed"))?
-        .map_err(|err| anyhow!("could not write the file: {err}"))?
     };
-
     #[cfg(target_family = "wasm")]
-    let (saved, count, cut) = {
-        let written: std::io::Result<(crate::files::Saved, usize, Option<Cut>)> = match target {
-            ArchiveTarget::File(file) => {
-                let (path, count) = super::write_slice_async(
-                    file,
-                    messages,
-                    &members,
-                    since,
-                    cut,
-                    &room_name,
-                    &now,
-                    &stop,
-                    &mut yielder,
-                )
-                .await?;
-                Ok((crate::files::Saved::Path(path), count, cut))
-            }
-            ArchiveTarget::Bytes { name } => {
-                let cap = usize::try_from(crate::files::LARGE_FILE).unwrap_or(usize::MAX);
-                let (data, count, cut) = super::write_bytes_slice_async(
-                    cap,
-                    messages,
-                    &members,
-                    since,
-                    cut,
-                    &room_name,
-                    &now,
-                    &stop,
-                    &mut yielder,
-                )
-                .await?;
-                Ok((
-                    crate::files::Saved::Bytes {
-                        name,
-                        mime: "text/markdown".to_owned(),
-                        data: data.into(),
-                    },
-                    count,
-                    cut,
-                ))
-            }
-        };
-        written.map_err(|err| anyhow!("could not write the file: {err}"))?
-    };
+    let written = write(
+        target,
+        messages,
+        &members,
+        since,
+        cut,
+        &room_name,
+        &now,
+        &stop,
+        &mut yielder,
+    )
+    .await;
+    let (saved, count, cut) = written.map_err(|err| anyhow!("could not write the file: {err}"))?;
 
     Ok(Archived {
         saved,
         messages: count,
         cut,
     })
+}
+
+/// Writes the archive of `messages` to where it goes: what came of it, how many messages it
+/// holds, and what it lacks.
+#[allow(clippy::too_many_arguments)]
+async fn write(
+    target: ArchiveTarget,
+    messages: Vec<Message>,
+    members: &[(String, String)],
+    since: Option<u64>,
+    cut: Option<Cut>,
+    room_name: &str,
+    now: &Stamp,
+    stop: &AtomicBool,
+    yielder: &mut Yielder,
+) -> std::io::Result<(crate::files::Saved, usize, Option<Cut>)> {
+    match target {
+        ArchiveTarget::File(file) => {
+            let (path, count) = super::write_slice(
+                file, messages, members, since, cut, room_name, now, stop, yielder,
+            )
+            .await?;
+            Ok((crate::files::Saved::Path(path), count, cut))
+        }
+        ArchiveTarget::Bytes { name } => {
+            let cap = usize::try_from(crate::files::LARGE_FILE).unwrap_or(usize::MAX);
+            let (data, count, cut) = super::write_bytes_slice(
+                cap, messages, members, since, cut, room_name, now, stop, yielder,
+            )
+            .await?;
+            let saved = crate::files::Saved::Bytes {
+                name,
+                mime: "text/markdown".to_owned(),
+                data: data.into(),
+            };
+            Ok((saved, count, cut))
+        }
+    }
+}
+
+/// What the writer `work` comes to, on this thread and in one go: natively nothing in it ever
+/// waits ([`Yielder`]). One that waits all the same is given up and is an error, so that
+/// neither a thread stands still for it nor half an archive is taken for a whole one.
+#[cfg(not(target_family = "wasm"))]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "nothing of the SDK is polled here, only the writer, which keeps no waker"
+)]
+pub(super) fn at_once<T>(work: impl Future<Output = std::io::Result<T>>) -> std::io::Result<T> {
+    futures::FutureExt::now_or_never(work)
+        .unwrap_or_else(|| Err(std::io::Error::other("the writer had to wait")))
 }
 
 /// If the very first `/messages` page failed (offline, 5xx, 429), falls back to the room's
@@ -3292,9 +3298,9 @@ mod tests {
     ) -> (String, usize) {
         let now = crate::collect::tests::written_at();
         let stop = AtomicBool::new(false);
-        let (buf, count) = super::super::write_to_slice(
+        let (buf, count) = super::super::tests::write_to(
             Vec::new(),
-            messages,
+            || messages.iter().cloned(),
             members,
             since,
             cut,

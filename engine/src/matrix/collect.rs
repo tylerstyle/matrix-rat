@@ -1440,29 +1440,7 @@ fn keep_after_since(
 }
 
 /// Scans `slice` once for the header's date span and any namesakes (including `members`).
-#[cfg(any(not(target_family = "wasm"), test))]
-fn scan_slice(
-    slice: &[Message],
-    members: &[(String, String)],
-) -> (Namesakes, Option<u64>, Option<u64>) {
-    let (mut first, mut last) = (None, None);
-    let mut namesakes = Namesakes::default();
-    for message in slice {
-        namesakes.learn(message);
-        if message.kind != crate::model::MsgKind::ReadMarker
-            && message.state == crate::model::SendState::Sent
-            && let Some(at) = message.sent_at
-        {
-            first = Some(first.map_or(at, |f: u64| f.min(at)));
-            last = Some(last.map_or(at, |l: u64| l.max(at)));
-        }
-    }
-    namesakes.learn_members(pairs(members));
-    (namesakes, first, last)
-}
-
-#[cfg(target_family = "wasm")]
-async fn scan_slice_async(
+async fn scan_slice(
     slice: &[Message],
     members: &[(String, String)],
     yielder: &mut archive::Yielder,
@@ -1503,43 +1481,8 @@ fn entry_marked(message: &Message, namesakes: &Namesakes) -> Option<collect::Ent
 
 /// Writes `slice` (already filtered by `since`) into `out`, calling `before` just before
 /// each written entry with its index in `slice`. Ends early when `stop` is set.
-#[cfg(any(not(target_family = "wasm"), test))]
 #[allow(clippy::too_many_arguments)]
-fn write_slice_marked<W: std::io::Write>(
-    out: W,
-    slice: &[Message],
-    members: &[(String, String)],
-    cut: Option<Cut>,
-    room_name: &str,
-    now: &Stamp,
-    stop: &AtomicBool,
-    mut before: impl FnMut(usize),
-) -> std::io::Result<(W, usize)> {
-    let (namesakes, first, last) = scan_slice(slice, members);
-    let given_up = || std::io::Error::other("given up");
-    let mut writer = crate::archive::Writer::new(out, now.zone.clone());
-    writer.header(room_name, &now.at, first, last, cut)?;
-    for (at, message) in slice.iter().enumerate() {
-        if stop.load(Ordering::Relaxed) {
-            return Err(given_up());
-        }
-        let Some(entry) = entry_marked(message, &namesakes) else {
-            continue;
-        };
-        before(at);
-        writer.entry(&entry)?;
-    }
-    let (out, count) = writer.finish();
-    // Once more before the archive is finished: after that a file on disk is there to stay.
-    if stop.load(Ordering::Relaxed) {
-        return Err(given_up());
-    }
-    Ok((out, count))
-}
-
-#[cfg(target_family = "wasm")]
-#[allow(clippy::too_many_arguments)]
-async fn write_slice_marked_async<W: std::io::Write>(
+async fn write_slice_marked<W: std::io::Write>(
     out: W,
     slice: &[Message],
     members: &[(String, String)],
@@ -1550,7 +1493,7 @@ async fn write_slice_marked_async<W: std::io::Write>(
     yielder: &mut archive::Yielder,
     mut before: impl FnMut(usize),
 ) -> std::io::Result<(W, usize)> {
-    let (namesakes, first, last) = scan_slice_async(slice, members, yielder).await;
+    let (namesakes, first, last) = scan_slice(slice, members, yielder).await;
     let given_up = || std::io::Error::other("given up");
     let mut writer = crate::archive::Writer::new(out, now.zone.clone());
     writer.header(room_name, &now.at, first, last, cut)?;
@@ -1568,51 +1511,16 @@ async fn write_slice_marked_async<W: std::io::Write>(
         writer.entry(&entry)?;
     }
     let (out, count) = writer.finish();
+    // Once more before the archive is finished: after that a file on disk is there to stay.
     if stop.load(Ordering::Relaxed) {
         return Err(given_up());
     }
     Ok((out, count))
 }
 
-/// Writes `messages` (filtering by `since` in one pass) into `out`.
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-fn write_to_slice<W: std::io::Write>(
-    out: W,
-    messages: Vec<Message>,
-    members: &[(String, String)],
-    since: Option<u64>,
-    cut: Option<Cut>,
-    room_name: &str,
-    now: &Stamp,
-    stop: &AtomicBool,
-) -> std::io::Result<(W, usize)> {
-    let kept = keep_after_since(messages, since);
-    write_slice_marked(out, &kept, members, cut, room_name, now, stop, |_| {})
-}
-
 /// Writes `messages` into a [`crate::files::NewFile`], publishing it under its final name.
-#[cfg(not(target_family = "wasm"))]
 #[allow(clippy::too_many_arguments)]
-fn write_slice(
-    file: crate::files::NewFile,
-    messages: Vec<Message>,
-    members: &[(String, String)],
-    since: Option<u64>,
-    cut: Option<Cut>,
-    room_name: &str,
-    now: &Stamp,
-    stop: &AtomicBool,
-) -> std::io::Result<(std::path::PathBuf, usize)> {
-    let kept = keep_after_since(messages, since);
-    let (file, count) =
-        write_slice_marked(file, &kept, members, cut, room_name, now, stop, |_| {})?;
-    Ok((file.finish()?, count))
-}
-
-#[cfg(target_family = "wasm")]
-#[allow(clippy::too_many_arguments)]
-async fn write_slice_async(
+async fn write_slice(
     file: crate::files::NewFile,
     messages: Vec<Message>,
     members: &[(String, String)],
@@ -1625,7 +1533,7 @@ async fn write_slice_async(
 ) -> std::io::Result<(std::path::PathBuf, usize)> {
     let kept = keep_after_since(messages, since);
     yielder.maybe_yield().await;
-    let (file, count) = write_slice_marked_async(
+    let (file, count) = write_slice_marked(
         file,
         &kept,
         members,
@@ -1637,51 +1545,6 @@ async fn write_slice_async(
         |_| {},
     )
     .await?;
-    Ok((file.finish()?, count))
-}
-
-/// Writes the archive of `messages` (iterated **once**, oldest first) into `out`.
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-fn write_to<W: std::io::Write, I: Iterator<Item = Message>>(
-    out: W,
-    messages: impl Fn() -> I,
-    members: &[(String, String)],
-    since: Option<u64>,
-    cut: Option<Cut>,
-    room_name: &str,
-    now: &Stamp,
-    stop: &AtomicBool,
-) -> std::io::Result<(W, usize)> {
-    write_to_slice(
-        out,
-        messages().collect(),
-        members,
-        since,
-        cut,
-        room_name,
-        now,
-        stop,
-    )
-}
-
-/// Writes the archive of `messages` (iterated **once**, oldest first) into a
-/// [`crate::files::NewFile`], publishing it under its final name.
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-fn write<I: Iterator<Item = Message>>(
-    file: crate::files::NewFile,
-    messages: impl Fn() -> I,
-    members: &[(String, String)],
-    since: Option<u64>,
-    cut: Option<Cut>,
-    room_name: &str,
-    now: &Stamp,
-    stop: &AtomicBool,
-) -> std::io::Result<(std::path::PathBuf, usize)> {
-    let kept = keep_after_since(messages(), since);
-    let (file, count) =
-        write_slice_marked(file, &kept, members, cut, room_name, now, stop, |_| {})?;
     Ok((file.finish()?, count))
 }
 
@@ -1738,112 +1601,8 @@ impl std::io::Write for CountWriter<'_> {
 /// `cut` unchanged. Otherwise the oldest go until the newest that are left fit, and the
 /// archive says so ([`Cut::Size`], in its header and in the popup). No buffer is ever
 /// longer than `cap` or allocated larger.
-#[cfg(any(not(target_family = "wasm"), test))]
 #[allow(clippy::too_many_arguments)]
-fn write_bytes_slice(
-    cap: usize,
-    messages: Vec<Message>,
-    members: &[(String, String)],
-    since: Option<u64>,
-    cut: Option<Cut>,
-    room_name: &str,
-    now: &Stamp,
-    stop: &AtomicBool,
-) -> std::io::Result<(Vec<u8>, usize, Option<Cut>)> {
-    use std::cell::Cell;
-
-    let kept = keep_after_since(messages, since);
-    let mut overflowed = false;
-    let first_err = match write_slice_marked(
-        CappedVec {
-            buf: Vec::new(),
-            cap,
-            overflowed: &mut overflowed,
-        },
-        &kept,
-        members,
-        cut,
-        room_name,
-        now,
-        stop,
-        |_| {},
-    ) {
-        Ok((out, count)) => {
-            let mut buf = out.buf;
-            buf.shrink_to_fit();
-            return Ok((buf, count, cut));
-        }
-        Err(err) => err,
-    };
-    if !overflowed {
-        return Err(first_err);
-    }
-
-    let cut = Some(Cut::Size);
-    let counted = Cell::new(0usize);
-    let mut starts: Vec<(usize, usize)> = Vec::new();
-    write_slice_marked(
-        CountWriter(&counted),
-        &kept,
-        members,
-        cut,
-        room_name,
-        now,
-        stop,
-        |at| starts.push((at, counted.get())),
-    )?;
-    let whole = counted.get();
-    let header = starts.first().map_or(whole, |&(_, offset)| offset);
-    let mut from = starts
-        .iter()
-        .skip(1)
-        .position(|&(_, offset)| header.saturating_add(whole - offset) <= cap)
-        .map_or(starts.len(), |position| position + 1);
-    loop {
-        let skip = starts.get(from).map_or(kept.len(), |&(at, _)| at);
-        let tail = &kept[skip.min(kept.len())..];
-        let counted = Cell::new(0usize);
-        write_slice_marked(
-            CountWriter(&counted),
-            tail,
-            members,
-            cut,
-            room_name,
-            now,
-            stop,
-            |_| {},
-        )?;
-        let size = counted.get();
-        if size <= cap {
-            let mut overflowed = false;
-            let (out, count) = write_slice_marked(
-                CappedVec {
-                    buf: Vec::with_capacity(size),
-                    cap,
-                    overflowed: &mut overflowed,
-                },
-                tail,
-                members,
-                cut,
-                room_name,
-                now,
-                stop,
-                |_| {},
-            )?;
-            return Ok((out.buf, count, cut));
-        }
-        if from >= starts.len() {
-            return Err(std::io::Error::other("archive exceeds the browser limit"));
-        }
-        from += 1;
-    }
-}
-
-/// Async wasm version of [`write_bytes_slice`], yielding by elapsed time while scanning,
-/// counting, and rendering so the browser stays responsive.
-#[cfg(target_family = "wasm")]
-#[allow(clippy::too_many_arguments)]
-async fn write_bytes_slice_async(
+async fn write_bytes_slice(
     cap: usize,
     messages: Vec<Message>,
     members: &[(String, String)],
@@ -1859,7 +1618,7 @@ async fn write_bytes_slice_async(
     let kept = keep_after_since(messages, since);
     yielder.maybe_yield().await;
     let mut overflowed = false;
-    let first_err = match write_slice_marked_async(
+    let first_err = match write_slice_marked(
         CappedVec {
             buf: Vec::new(),
             cap,
@@ -1890,7 +1649,7 @@ async fn write_bytes_slice_async(
     let cut = Some(Cut::Size);
     let counted = Cell::new(0usize);
     let mut starts: Vec<(usize, usize)> = Vec::new();
-    write_slice_marked_async(
+    write_slice_marked(
         CountWriter(&counted),
         &kept,
         members,
@@ -1914,7 +1673,7 @@ async fn write_bytes_slice_async(
         let skip = starts.get(from).map_or(kept.len(), |&(at, _)| at);
         let tail = &kept[skip.min(kept.len())..];
         let counted = Cell::new(0usize);
-        write_slice_marked_async(
+        write_slice_marked(
             CountWriter(&counted),
             tail,
             members,
@@ -1929,7 +1688,7 @@ async fn write_bytes_slice_async(
         let size = counted.get();
         if size <= cap {
             let mut overflowed = false;
-            let (out, count) = write_slice_marked_async(
+            let (out, count) = write_slice_marked(
                 CappedVec {
                     buf: Vec::with_capacity(size),
                     cap,
@@ -1952,31 +1711,6 @@ async fn write_bytes_slice_async(
         }
         from += 1;
     }
-}
-
-/// Iterator wrapper over [`write_bytes_slice`]; iterates `messages` **once**.
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-fn write_bytes<I: Iterator<Item = Message>>(
-    cap: usize,
-    messages: impl Fn() -> I,
-    members: &[(String, String)],
-    since: Option<u64>,
-    cut: Option<Cut>,
-    room_name: &str,
-    now: &Stamp,
-    stop: &AtomicBool,
-) -> std::io::Result<(Vec<u8>, usize, Option<Cut>)> {
-    write_bytes_slice(
-        cap,
-        messages().collect(),
-        members,
-        since,
-        cut,
-        room_name,
-        now,
-        stop,
-    )
 }
 
 #[cfg(test)]
@@ -2203,6 +1937,83 @@ pub(super) mod tests {
     }
     use crate::collect::tests::{AT, said, written_at};
     use crate::files::NewFile;
+
+    /// Writes `messages`, those since `since`, into `out`, as an archive is written.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::matrix) fn write_to<W: std::io::Write, I: Iterator<Item = Message>>(
+        out: W,
+        messages: impl Fn() -> I,
+        members: &[(String, String)],
+        since: Option<u64>,
+        cut: Option<Cut>,
+        room_name: &str,
+        now: &Stamp,
+        stop: &AtomicBool,
+    ) -> std::io::Result<(W, usize)> {
+        let kept = keep_after_since(messages(), since);
+        archive::at_once(write_slice_marked(
+            out,
+            &kept,
+            members,
+            cut,
+            room_name,
+            now,
+            stop,
+            &mut archive::Yielder::new(),
+            |_| {},
+        ))
+    }
+
+    /// Writes `messages` into the file `file`, as the terminal's archive is written.
+    #[allow(clippy::too_many_arguments)]
+    fn write<I: Iterator<Item = Message>>(
+        file: NewFile,
+        messages: impl Fn() -> I,
+        members: &[(String, String)],
+        since: Option<u64>,
+        cut: Option<Cut>,
+        room_name: &str,
+        now: &Stamp,
+        stop: &AtomicBool,
+    ) -> std::io::Result<(PathBuf, usize)> {
+        archive::at_once(write_slice(
+            file,
+            messages().collect(),
+            members,
+            since,
+            cut,
+            room_name,
+            now,
+            stop,
+            &mut archive::Yielder::new(),
+        ))
+    }
+
+    /// Writes `messages` into memory, at most `cap` bytes, as the browser's archive is
+    /// written.
+    #[allow(clippy::too_many_arguments)]
+    fn write_bytes<I: Iterator<Item = Message>>(
+        cap: usize,
+        messages: impl Fn() -> I,
+        members: &[(String, String)],
+        since: Option<u64>,
+        cut: Option<Cut>,
+        room_name: &str,
+        now: &Stamp,
+        stop: &AtomicBool,
+    ) -> std::io::Result<(Vec<u8>, usize, Option<Cut>)> {
+        archive::at_once(write_bytes_slice(
+            cap,
+            messages().collect(),
+            members,
+            since,
+            cut,
+            room_name,
+            now,
+            stop,
+            &mut archive::Yielder::new(),
+        ))
+    }
 
     fn with_id(id: &str, sender: &str, body: &str) -> Slot {
         Slot {
@@ -5192,9 +5003,9 @@ pub(super) mod tests {
                 &stop,
             )
             .unwrap();
-            let (p_new, c_new) = write_slice(
+            let (p_new, c_new) = write(
                 f_new,
-                msgs.clone(),
+                || msgs.iter().cloned(),
                 &members,
                 since,
                 cut,
@@ -5225,9 +5036,9 @@ pub(super) mod tests {
             &stop,
         )
         .unwrap();
-        let (full_new, full_c_new, full_cut_new) = write_bytes_slice(
+        let (full_new, full_c_new, full_cut_new) = write_bytes(
             1_000_000,
-            msgs.clone(),
+            || msgs.iter().cloned(),
             &members,
             since,
             None,
@@ -5256,9 +5067,9 @@ pub(super) mod tests {
                 &stop,
             )
             .unwrap();
-            let new = write_bytes_slice(
+            let new = write_bytes(
                 cap,
-                msgs.clone(),
+                || msgs.iter().cloned(),
                 &members,
                 since,
                 None,
@@ -5273,6 +5084,14 @@ pub(super) mod tests {
             assert_eq!(new.0, old.0, "trimmed bytes mismatch at cap={cap}");
             assert!(new.0.len() <= cap);
         }
+    }
+
+    /// Natively nobody would come back to a writer that waits: it is given up, not taken for
+    /// one that is through.
+    #[test]
+    fn a_writer_that_would_wait_is_an_error() {
+        assert!(archive::at_once(std::future::pending::<std::io::Result<()>>()).is_err());
+        assert!(archive::at_once(std::future::ready(Ok(()))).is_ok());
     }
 
     /// End-to-end M3 test through `archive::archive_at`: when `/messages` fails on the
