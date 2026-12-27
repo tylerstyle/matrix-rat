@@ -310,7 +310,8 @@ impl App {
         }
     }
 
-    pub(super) fn on_gallery_key(&mut self, code: KeyCode, mods: KeyModifiers) {
+    /// `held`: the key is said to be held down, and so was done with as it was pressed.
+    pub(super) fn on_gallery_key(&mut self, code: KeyCode, mods: KeyModifiers, held: bool) {
         let Some(Modal::Gallery(list)) = &mut self.modal else {
             return;
         };
@@ -319,7 +320,7 @@ impl App {
                 let selected = list.place.selected;
                 self.activate_gallery_row(selected);
             }
-            (KeyCode::Char('s'), KeyModifiers::NONE) => {
+            (KeyCode::Char('s'), KeyModifiers::NONE) if !held => {
                 if let Some(item) = list.selected_item().cloned() {
                     self.save_gallery_item(&item, false, "s");
                 }
@@ -515,7 +516,7 @@ mod tests {
     use crate::collect::Cut;
     use crate::gallery::testing::{picture, with_file, with_picture, with_video};
     use crate::images::{Graphics, ImageStore};
-    use crate::input::{InputEvent, KeyEvent};
+    use crate::input::{InputEvent, KeyEvent, KeyEventKind};
     use crate::manage::InfoRow;
     use crate::matrix::{CollectEvent, MatrixEvent, MatrixHandle};
     use crate::model::{MediaKind, Message, MsgKind, Room, RoomKind};
@@ -665,6 +666,24 @@ mod tests {
 
     fn toast(app: &App) -> String {
         app.toast.clone().map(|(text, _)| text).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_held_key_saves_an_entry_of_the_list_once() {
+        let (mut app, mut commands) = app_with(held());
+        app.perform(Action::OpenGallery);
+        let plain = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE);
+        let mut files = Vec::new();
+        for kind in [
+            KeyEventKind::Press,
+            KeyEventKind::Repeat,
+            KeyEventKind::Repeat,
+        ] {
+            app.on_event(InputEvent::Key(KeyEvent { kind, ..plain }));
+            files.extend(saved(&mut commands));
+            app.saving.clear();
+        }
+        assert_eq!(files.len(), 1);
     }
 
     #[test]

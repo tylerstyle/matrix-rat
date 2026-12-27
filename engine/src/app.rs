@@ -7480,7 +7480,9 @@ impl App {
             Some(Modal::Doctor(_)) => self.on_doctor_key(code, mods),
             Some(Modal::CrashNote(_)) => self.on_crash_note_key(code, mods),
             Some(Modal::Collect(_)) => self.on_collect_key(code, mods),
-            Some(Modal::Gallery(_)) => self.on_gallery_key(code, mods),
+            Some(Modal::Gallery(_)) => {
+                self.on_gallery_key(code, mods, key.kind == KeyEventKind::Repeat);
+            }
             Some(Modal::Toast(popup)) => match (code, mods) {
                 (KeyCode::Enter, KeyModifiers::NONE) => self.close_modal(),
                 // One that opened by itself can come between two words: what is typed
@@ -8938,12 +8940,14 @@ impl App {
             }
             return;
         }
+        // Said to be held: what opens a picture or saves a file has done it as it was pressed.
+        let held = key.kind == KeyEventKind::Repeat;
         if self.video_open() {
-            self.on_video_key(code, mods);
+            self.on_video_key(code, mods, held);
             return;
         }
         if self.images.viewer_open() {
-            self.on_viewer_key(code, mods);
+            self.on_viewer_key(code, mods, held);
             return;
         }
 
@@ -9004,6 +9008,9 @@ impl App {
                 action = Action::Newline;
             }
             if action == Action::Send && self.is_still_down(key) {
+                return;
+            }
+            if held && action.opens_or_saves() {
                 return;
             }
             self.perform(action);

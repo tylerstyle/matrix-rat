@@ -1204,7 +1204,9 @@ impl App {
         }
     }
 
-    pub(super) fn on_viewer_key(&mut self, code: KeyCode, mods: KeyModifiers) {
+    /// `held`: the key is said to be held down. It goes on through the pictures, but neither
+    /// closes what it opened itself nor saves or opens the same file again.
+    pub(super) fn on_viewer_key(&mut self, code: KeyCode, mods: KeyModifiers, held: bool) {
         if let Some(action) = self
             .keymap
             .lookup_popup_global(code, mods)
@@ -1237,6 +1239,9 @@ impl App {
         }
         if timeline_action == Some(crate::action::Action::OpenPalette) {
             self.perform(crate::action::Action::OpenPalette);
+            return;
+        }
+        if held && timeline_action.is_some_and(crate::action::Action::opens_or_saves) {
             return;
         }
         if timeline_action == Some(crate::action::Action::Save) {
@@ -1279,8 +1284,8 @@ impl App {
             return;
         }
         match (code, mods) {
-            (KeyCode::Esc | KeyCode::Enter, _)
-            | (KeyCode::Char('q' | 'o' | ' '), KeyModifiers::NONE) => self.close_viewer(),
+            (KeyCode::Esc | KeyCode::Enter, _) => self.close_viewer(),
+            (KeyCode::Char('q' | 'o' | ' '), KeyModifiers::NONE) if !held => self.close_viewer(),
             _ => {}
         }
     }
@@ -3148,6 +3153,48 @@ mod tests {
 
     fn viewer_toast(app: &App) -> &str {
         app.toast.as_ref().map_or("", |(text, _)| text.as_str())
+    }
+
+    /// A key that stays down as a browser tells it: the press, and then that it is held. What
+    /// was saved meanwhile, each file being there before the key comes again.
+    fn hold(app: &mut App, commands: &mut UnboundedReceiver<MatrixCmd>, code: KeyCode) -> usize {
+        let mut saved = 0;
+        for time in 0..6 {
+            let kind = match time {
+                0 => KeyEventKind::Press,
+                _ => KeyEventKind::Repeat,
+            };
+            let plain = KeyEvent::new(code, KeyModifiers::NONE);
+            app.on_event(InputEvent::Key(KeyEvent { kind, ..plain }));
+            saved += saved_files(commands).len();
+            app.saving.clear();
+        }
+        saved
+    }
+
+    #[test]
+    fn a_held_key_opens_or_closes_a_picture_and_saves_it_once() {
+        let messages = [("1", "p1"), ("2", "p2"), ("3", "p3")]
+            .map(|(id, key)| picture(id, named_image(&format!("mxc://example.org/{key}"), key)));
+        let (mut app, _terminal, mut commands) =
+            app_with(Graphics::halfblocks(), messages.to_vec());
+        app.download_dir = "/tmp/matrix-rat-never-written".to_owned();
+        app.focus = Pane::Timeline;
+        app.timeline.selected = Some(2);
+
+        let mut hold = |app: &mut App, code| hold(app, &mut commands, code);
+        assert_eq!(hold(&mut app, KeyCode::Char('s')), 1);
+        assert_eq!(hold(&mut app, KeyCode::Char('O')), 1);
+        assert_eq!(hold(&mut app, KeyCode::Char('o')), 0);
+        assert!(app.images.viewer_open());
+        assert_eq!(hold(&mut app, KeyCode::Char('s')), 1);
+        assert_eq!(hold(&mut app, KeyCode::Char('O')), 1);
+        // On through the pictures, as far as they go.
+        hold(&mut app, KeyCode::Left);
+        let shown = app.images.viewer_info().map(|info| info.name.clone());
+        assert_eq!(shown.as_deref(), Some("p1"));
+        hold(&mut app, KeyCode::Char('o'));
+        assert!(!app.images.viewer_open());
     }
 
     #[test]

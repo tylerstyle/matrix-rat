@@ -652,8 +652,9 @@ impl App {
         Some(video.origin)
     }
 
-    /// Handles a key press while the browser video overlay is topmost.
-    pub(super) fn on_video_key(&mut self, code: KeyCode, mods: KeyModifiers) {
+    /// Handles a key press while the browser video overlay is topmost. `held`: the key is said
+    /// to be held down, and saves no second time.
+    pub(super) fn on_video_key(&mut self, code: KeyCode, mods: KeyModifiers, held: bool) {
         if let Some(action) = self
             .keymap
             .lookup_popup_global(code, mods)
@@ -686,7 +687,9 @@ impl App {
             return;
         }
         if timeline_action == Some(Action::Save) {
-            self.save_video_original();
+            if !held {
+                self.save_video_original();
+            }
             return;
         }
         if matches!(
@@ -763,7 +766,7 @@ mod tests {
     use super::*;
     use crate::action::Pane;
     use crate::files::HeldDownload;
-    use crate::input::InputEvent;
+    use crate::input::{InputEvent, KeyEventKind};
     use crate::matrix::{Checked, MatrixEvent, MatrixHandle, SyncStatus};
     use crate::model::{ItemRef, MediaKind, MsgKind, Room, RoomKind, SendState};
     use crate::platform::Platform;
@@ -1815,12 +1818,15 @@ mod tests {
         assert!(!app.binds(key('s')));
         assert!(!app.binds(key(' ')));
 
+        // Once, however long it is held.
         app.on_event(InputEvent::Key(key('d')));
-        assert!(
-            app.take_os_requests()
-                .iter()
-                .any(|req| matches!(req, OsRequest::DownloadVideo { .. }))
-        );
+        for _ in 0..3 {
+            let kind = KeyEventKind::Repeat;
+            app.on_event(InputEvent::Key(KeyEvent { kind, ..key('d') }));
+        }
+        let requests = app.take_os_requests();
+        let saves = |req: &&OsRequest| matches!(req, OsRequest::DownloadVideo { .. });
+        assert_eq!(requests.iter().filter(saves).count(), 1);
     }
 
     #[test]
