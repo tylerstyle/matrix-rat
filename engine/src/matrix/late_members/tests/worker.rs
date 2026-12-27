@@ -25,9 +25,6 @@ struct Turns {
     forbids: AtomicBool,
     /// Its sync has no answers either.
     down: AtomicBool,
-    /// How many requests it had so far, and had when it last gave no answer to the sync.
-    had: AtomicUsize,
-    went: AtomicUsize,
     /// Its answers of the sync are on their way until `way` has a permit.
     slow: AtomicBool,
     way: Arc<Semaphore>,
@@ -57,8 +54,6 @@ impl Default for Turns {
             refuses: AtomicBool::new(false),
             forbids: AtomicBool::new(false),
             down: AtomicBool::new(false),
-            had: AtomicUsize::new(0),
-            went: AtomicUsize::new(0),
             slow: AtomicBool::new(false),
             way: Arc::new(Semaphore::new(0)),
             late_lists: AtomicBool::new(false),
@@ -178,7 +173,6 @@ impl Stage {
         let server = fake::Server::answering(
             json!({}),
             Box::new(move |request| {
-                let had = now.had.fetch_add(1, Ordering::SeqCst) + 1;
                 if request.path.ends_with("/members") {
                     let mut people = vec![(fake::ME, "join")];
                     if now.came.load(Ordering::SeqCst) {
@@ -240,7 +234,6 @@ impl Stage {
                     return answer;
                 }
                 if now.down.load(Ordering::SeqCst) {
-                    now.went.store(had, Ordering::SeqCst);
                     let down = json!({ "errcode": "M_UNKNOWN", "error": "down" });
                     return Some(fake::Reply::Status(502, down.to_string()));
                 }
@@ -582,6 +575,49 @@ async fn a_start_that_waits_is_over_when_the_sync_is_started_anew() {
 
 fn is_for_bobs_devices(request: &fake::Request) -> bool {
     request.path.ends_with("/keys/query") && request.body.contains(BOB)
+}
+
+/// Bob came while there was no connection, or while the page was frozen, and a message had
+/// been waiting since before that.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_waited_for_the_connection_goes_to_who_came_meanwhile() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Back {
+        /// The page goes on.
+        Resumed,
+        /// The network is said to be back.
+        Nudged,
+        /// The sync is tried again.
+        ByItself,
+    }
+    let runs = [Back::Resumed, Back::Nudged, Back::ByItself].map(async |back| {
+        let stage = Stage::new(&format!("{back:?}"), Tells::ByTheCountAlone).await;
+        let (handle, mut events) = stage.with_the_room_open().await;
+        stage.write_in_vain(&handle).await;
+        if back == Back::Resumed {
+            handle.send(MatrixCmd::PauseSync);
+        } else {
+            stage.turns.down.store(true, Ordering::SeqCst);
+            wait_for(&mut events, "the failure", |e| {
+                matches!(e, MatrixEvent::SyncTrouble(_))
+            })
+            .await;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        stage.turns.came.store(true, Ordering::SeqCst);
+        stage.turns.refuses.store(false, Ordering::SeqCst);
+        stage.turns.down.store(false, Ordering::SeqCst);
+
+        let from = stage.server.requests().len();
+        match back {
+            Back::Resumed => handle.send(MatrixCmd::ResumeSync),
+            Back::Nudged => handle.send(MatrixCmd::NudgeSync),
+            Back::ByItself => {}
+        }
+        assert_eq!(stage.lists_before_the_message(from).await, 1, "{back:?}");
+        stop(handle, events).await;
+    });
+    join_all(runs).await;
 }
 
 /// Bob has been in the room all along. He may have logged in on a new device while there was no
