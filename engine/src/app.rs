@@ -841,8 +841,9 @@ pub struct App {
     /// Monotonic generation bumped whenever a modal opens, closes, or is replaced so late
     /// modal-scoped background filesystem replies never apply to a reopened modal.
     modal_gen: u64,
-    /// Until when an Enter is still the one that opened the window ([`held`]).
-    enter_opened: Option<Instant>,
+    /// Until when an Enter is still the one that opened or closed a window, or moved the focus
+    /// ([`held`]).
+    enter_moved: Option<Instant>,
     /// What the last key or click asked, for the same to answer (see `held`).
     asked: Option<held::Asked>,
     /// Bounded queue of `(request_id, active text target)` pairs recorded when async
@@ -1527,7 +1528,7 @@ impl App {
             worker_restart_requested: false,
             fs_queries: fs_query::FsQueryState::default(),
             modal_gen: 0,
-            enter_opened: None,
+            enter_moved: None,
             asked: None,
             pending_pastes: std::collections::VecDeque::new(),
             next_paste_id: 1,
@@ -4601,7 +4602,7 @@ impl App {
             focus: _,
             help_open: _,
             help_lines: _,
-            enter_opened: _,
+            enter_moved: _,
             asked: _,
             key_bar_latch: _,
             dragging_splitter: _,
@@ -8630,10 +8631,10 @@ impl App {
             InputEvent::Shell(command) => {
                 // (The Enter of an on-screen keyboard, which sends a slash command.)
                 let enter = command == crate::input::ShellCommand::Submit;
-                let window = self.window_open();
+                let place = self.enter_place();
                 self.on_shell(command);
                 if enter {
-                    self.note_enter(window);
+                    self.note_enter(place);
                 }
                 self.update_typing();
                 self.note_draft();
@@ -8906,11 +8907,11 @@ impl App {
         if self.is_held(key) {
             return;
         }
-        let window = self.window_open();
+        let place = self.enter_place();
         self.take_key(key, from);
         self.note_asked(key);
         if key.code == KeyCode::Enter {
-            self.note_enter(window);
+            self.note_enter(place);
         }
     }
 
@@ -9017,6 +9018,9 @@ impl App {
                 && !self.phone_enter_sends()
             {
                 action = Action::Newline;
+            }
+            if action == Action::Send && self.is_still_down(key) {
+                return;
             }
             self.perform(action);
             return;

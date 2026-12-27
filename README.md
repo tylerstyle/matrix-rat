@@ -361,7 +361,9 @@ browser, which tells it from a held one. Most terminals do not, and there it cou
 moment, as it does everywhere for a question, a sticker, a reaction, a vote and the room to forward
 a message to. The key that asks before a large file is saved is another press only after a moment,
 too. Where the browser or the terminal tells a held key from one that is pressed again, no question
-at all is answered by the key that asked it, be it `Enter`, `Del` or another.
+at all is answered by the key that asked it, be it `Enter`, `Del` or another. An `Enter` that closed
+a window, began a reply or opened a room does not send what stands in the message box, nor run a
+command there, while it is still down; the next one does, in the same way.
 
 | Command | Does |
 |---|---|

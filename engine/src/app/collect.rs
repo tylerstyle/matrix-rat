@@ -1394,6 +1394,7 @@ mod tests {
 
         // Popup made way while running: still starts the download and shows a toast.
         app.perform(Action::ArchiveRoom);
+        app.after_a_pause();
         app.on_event(key(KeyCode::Enter));
         let _ = commands.try_recv();
         app.modal = None;

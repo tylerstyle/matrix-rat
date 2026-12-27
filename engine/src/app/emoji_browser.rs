@@ -366,9 +366,9 @@ impl App {
         if self.is_held(KeyEvent { kind, ..enter }) {
             return;
         }
-        let window = self.window_open();
+        let place = self.enter_place();
         self.emoji_pick_at(index, rev, keep_open);
-        self.note_enter(window);
+        self.note_enter(place);
     }
 
     /// Toggles the global `[● all rooms]` flag for pack section `section_idx`.
@@ -464,6 +464,7 @@ mod tests {
     /// of the app. One that types a name first is another press.
     #[test]
     fn an_enter_in_the_pages_emoji_window_counts_as_one_in_the_app_does() {
+        use crate::app::held::Place;
         use crate::time::given::GivenClock;
         use crate::verify::GUARD;
 
@@ -480,7 +481,7 @@ mod tests {
             } else {
                 app.perform(Action::OpenEmoji);
             }
-            app.note_enter(None);
+            app.note_enter(Place::Pane(app.focus));
             clock.pass(wait);
             if typed {
                 app.emoji_set_query("rat".to_owned());

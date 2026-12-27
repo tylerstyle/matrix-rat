@@ -7469,9 +7469,9 @@ if (part("kb")) {
       }
       await desk.cmd("Input.dispatchKeyEvent", { type: "keyUp", ...key });
     };
-    // Runs `press` at the entry of the palette, the newest message selected.
-    const fromPalette = async (entry, shown, press) => {
-      await desk.key("2", "Digit2", 50, 1);
+    // Runs `press` at the entry of the palette, the newest message selected (or in `pane`).
+    const fromPalette = async (entry, shown, press, pane = 2) => {
+      await desk.key(`${pane}`, `Digit${pane}`, 48 + pane, 1);
       await desk.key("p", "KeyP", 80, 2);
       const open = await desk.waitText("Command palette", 5000);
       await desk.type(entry);
@@ -7528,6 +7528,31 @@ if (part("kb")) {
     ok("A reaction is sent by no Enter that comes right after the one that offered it, nor by one that is held down in the page's emoji window; a later press sends it",
       quick.length === 2 && pillStays && afterQuick === before && windowStays && afterHeld === before && windowClosed && afterPress !== before,
       `pill=${pillStays}, window=${windowStays}, closed=${windowClosed}, reactions=${JSON.stringify([before, afterQuick, afterHeld, afterPress])}`);
+
+    // What stands in the message box goes out by a press of its own only.
+    const inChat = async (words) => (await desk.text()).split("3 Message")[0].includes(words);
+    const goesOut = async (draft) => {
+      await enter();
+      return desk.waitFor((t) => t.split("3 Message")[0].includes(draft), "the draft sent", 5000);
+    };
+    const drafts = { palette: "held-draft-one", reply: "held-draft-two" };
+    await desk.key("3", "Digit3", 51, 1);
+    await desk.type(drafts.palette);
+    const down = await fromPalette("big emoji", "Big emoji", holdEnter, 3);
+    const closed = await desk.waitGone("Command palette", 5000);
+    await sleep(300);
+    const early = await inChat(drafts.palette);
+    const later = await goesOut(drafts.palette);
+    await desk.type(drafts.reply);
+    await desk.key("2", "Digit2", 50, 1);
+    await holdEnter();
+    const begun = await desk.waitText("Replying to", 5000);
+    await sleep(300);
+    const earlyReply = await inChat(drafts.reply);
+    const laterReply = await goesOut(drafts.reply);
+    ok("An Enter that is held down at an entry of the palette or at a message does not send the draft in the message box; the next press does",
+      down.filter((key) => key.held).length === 15 && closed && !early && later && begun && !earlyReply && laterReply,
+      `held=${down.filter((key) => key.held).length}, closed=${closed}, early=${early}, later=${later}, reply=${begun}, early=${earlyReply}, later=${laterReply}`);
   } finally {
     await desk.close();
   }

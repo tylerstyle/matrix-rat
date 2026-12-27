@@ -1,5 +1,5 @@
-//! An Enter that is held down answers no question that it opened itself, and does nothing else
-//! in a window it opened.
+//! An Enter that is held down answers no question that it opened itself, does nothing else in a
+//! window it opened, and sends no draft after it did something else.
 //!
 //! The Enter that runs `/ban`, or takes "Leave…" in the palette, is still down as the window
 //! with the question opens, and what comes while it is down is for what was there before. The
@@ -20,12 +20,16 @@
 //! let go of. (What a tap asks from outside of the window has [`InfoPopup::just_asked`].) So it
 //! is with the other keys that ask and answer: Del at a row, and the ones that ignore a member
 //! or take a saved message off the list.
+//!
+//! The Enter that takes "Reply" in a menu, a room in the list or an entry of the palette is still
+//! down as the message box has the focus again, maybe with a draft in it, which others would get
+//! unfinished ([`App::is_still_down`]).
 
 use std::mem::Discriminant;
 use std::time::Duration;
 
 use super::App;
-use crate::action::Action;
+use crate::action::{Action, Pane};
 use crate::devices::{KeysStage, SessionStage};
 use crate::input::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crate::keymap::EditorStage;
@@ -64,6 +68,13 @@ pub(super) struct Window {
     opened: u64,
     stage: Option<Stage>,
     ban: bool,
+}
+
+/// Where Enter goes: the window that is open, or else what has the focus.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Place {
+    Window(Window),
+    Pane(Pane),
 }
 
 /// What Enter does in a window, which decides what one does that comes right after the window
@@ -198,6 +209,11 @@ impl App {
         })
     }
 
+    pub(super) fn enter_place(&self) -> Place {
+        self.window_open()
+            .map_or(Place::Pane(self.focus), Place::Window)
+    }
+
     /// Whether `key` goes nowhere: it is still the press that asked something or that opened the
     /// window, or a key that is held and has just asked the question it would answer.
     pub(super) fn is_held(&mut self, key: KeyEvent) -> bool {
@@ -210,8 +226,8 @@ impl App {
             return held && self.key_answers(key);
         }
         // Else it is another press, or nothing was opened by the one that is held.
-        self.enter_opened = self.enter_opened.and_then(|until| same_press(until, held));
-        let opened = self.enter_opened.is_some();
+        self.enter_moved = self.enter_moved.and_then(|until| same_press(until, held));
+        let opened = self.enter_moved.is_some();
         let enter = match &self.modal {
             Some(modal) => enter_in(modal),
             // It closes either, or plays the video that the viewer shows.
@@ -220,9 +236,21 @@ impl App {
         };
         match enter {
             Enter::Shows => held && opened,
-            Enter::Acts => held || (opened && !self.platform.tells_held_keys()),
+            Enter::Acts => self.is_still_down(key),
             Enter::Settles => held || opened,
         }
+    }
+
+    /// Whether `key` is held, as far as that is known: it says so, or it is an Enter that comes
+    /// as one would that opened or closed a window or moved the focus and is still down.
+    ///
+    /// Such a one does not send what stands in the message box: a key that is said to be held
+    /// did something else as it was pressed, or it would have sent it then. (It also may have
+    /// taken a name that was offered. Where that is not told, the next Enter does send: the name
+    /// and the message, Enter and Enter, is how one writes, however quickly.)
+    pub(super) fn is_still_down(&self, key: KeyEvent) -> bool {
+        key.kind == KeyEventKind::Repeat
+            || (self.enter_moved.is_some() && !self.platform.tells_held_keys())
     }
 
     /// Something was asked, and whoever does it once more means it. The key that asked is
@@ -284,15 +312,14 @@ impl App {
 
     /// Something else was done than pressing a key again: the next one is another press.
     pub(super) fn enter_let_go(&mut self) {
-        self.enter_opened = None;
+        self.enter_moved = None;
         self.asked = None;
     }
 
-    /// Enter was done with, `before` was the window until then: whether it opened another.
-    pub(super) fn note_enter(&mut self, before: Option<Window>) {
-        let now = self.window_open();
-        if now != before {
-            self.enter_opened = now.map(|_| Instant::now() + GUARD);
+    /// Enter was done with, which went to `before`: whether the next one would go elsewhere.
+    pub(super) fn note_enter(&mut self, before: Place) {
+        if self.enter_place() != before {
+            self.enter_moved = Some(Instant::now() + GUARD);
         }
     }
 }
