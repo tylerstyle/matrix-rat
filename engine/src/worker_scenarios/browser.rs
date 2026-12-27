@@ -10,7 +10,7 @@ use matrix_sdk::ruma::api::client::uiaa::{
 };
 use matrix_sdk::ruma::events::InitialStateEvent;
 use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
-use matrix_sdk::ruma::{OwnedUserId, RoomId};
+use matrix_sdk::ruma::{OwnedDeviceId, OwnedUserId, RoomId};
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 
@@ -309,12 +309,22 @@ async fn logs_in_after(cast: &Cast, app: &mut App) -> Result<String, String> {
 const WAITS: &str = "where it waits";
 const WAITED: [&str; 2] = ["the first", "the second"];
 
-/// Signs every other device of the account out, as its owner does with the password.
-async fn sign_others_out(client: &Client, account: &Account) -> Result<(), String> {
+/// The devices of the account.
+async fn devices(client: &Client) -> Result<Vec<OwnedDeviceId>, String> {
     let all = client.devices().await;
     let all = all.map_err(|err| format!("the devices: {}", kind(&err)))?;
-    let ids = all.devices.into_iter().map(|device| device.device_id);
-    let others: Vec<_> = ids.filter(|id| client.device_id() != Some(id)).collect();
+    Ok(all.devices.into_iter().map(|one| one.device_id).collect())
+}
+
+/// Signs every device of the account out that is not in `stay`, as its owner does with the
+/// password.
+async fn sign_others_out(
+    client: &Client,
+    account: &Account,
+    stay: &[OwnedDeviceId],
+) -> Result<(), String> {
+    let mut others = devices(client).await?;
+    others.retain(|id| !stay.contains(id));
     let Err(asks) = client.delete_devices(&others, None).await else {
         return Ok(());
     };
@@ -379,6 +389,8 @@ async fn draft(app: &mut App, id: &str) -> Result<String, String> {
 /// another device of hers. (The page is loaded anew after each of the four parts.)
 async fn ends_as_two_wait(cast: &Cast, app: &mut App) -> Result<String, String> {
     let elsewhere = log_in_elsewhere(cast, &cast.ann).await?;
+    // (The driver has one, too, with which it gives the account back in the end.)
+    let stay = devices(&elsewhere).await?;
     log_in(app, cast, &cast.ann).await?;
     let mut create = CreateRoom::new();
     create.name = Some(WAITS.to_owned());
@@ -390,7 +402,7 @@ async fn ends_as_two_wait(cast: &Cast, app: &mut App) -> Result<String, String> 
     for text in WAITED {
         write(app, &id, text).await?;
     }
-    sign_others_out(&elsewhere, &cast.ann).await?;
+    sign_others_out(&elsewhere, &cast.ann, &stay).await?;
     stage("mend").await?;
     app.worker.send(MatrixCmd::NudgeSync);
     login_screen(app).await?;
