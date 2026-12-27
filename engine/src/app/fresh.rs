@@ -33,7 +33,7 @@ use super::inventory::{Fixture, extra_sweep_fixtures, fixtures};
 use super::late_news;
 use super::samples::{self, Asked};
 use super::thread::Threads;
-use super::{App, ComposerView, SidebarState, TimelineState};
+use super::{App, ComposerView, Pane, SidebarState, TimelineState};
 use crate::action::Action;
 use crate::audio::record::{RecordEvent, RecordUpdate, Recording};
 use crate::clipboard::{self, Done, Ran, Tool};
@@ -41,14 +41,17 @@ use crate::complete::COMMANDS;
 use crate::devices::DevicesState;
 use crate::files::{Picked, PickedFile, Source};
 use crate::gallery;
-use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
-use crate::keymap::ACTIONS;
+use crate::input::{
+    InputEvent, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use crate::keybar::BarKey;
+use crate::keymap::{ACTIONS, Keymap, Preset};
 use crate::keywords::KeywordsState;
 use crate::matrix::{
     BigUploadState, BigUploadUpdate, Interrupted, MatrixCmd, MatrixEvent, MatrixHandle,
-    RoomCategory, SyncStatus,
+    RecoveryStatus, RoomCategory, SyncStatus,
 };
-use crate::modal::{LoginForm, Modal, Setting};
+use crate::modal::{LoginForm, Modal, Setting, SettingKind};
 use crate::model::Room;
 use crate::platform::Platform;
 use crate::saved::{LoadProblem, SavedState};
@@ -56,6 +59,7 @@ use crate::storage::MemStorage;
 use crate::time::given::GivenClock;
 use crate::transcode::{self, Converted, TempVideo, Update};
 use crate::ui;
+use crate::ui::hit::HitId;
 use crate::upload::tests::Scratch;
 use crate::verify::VerifyState;
 
@@ -213,6 +217,7 @@ impl<T: Debug> ByDebug for &&Pair<'_, T> {
 impl<T: Holds> ByCount for &Pair<'_, T> {
     fn compare(&self, look: &mut Look) {
         let new = self.1.count();
+        if look.path() == "images.avatars" && self.0.count() != new {}
         look.differs::<T>(self.0.count() != new);
         if new > 0 {
             look.by_debug
@@ -660,6 +665,63 @@ const BOTH: &[Platform] = &[Platform::Terminal, Platform::Browser];
 type Begun = (&'static str, &'static [Platform], fn(&mut Stage));
 
 const BEGUN: &[Begun] = &[
+    ("every setting changed", BOTH, |stage| {
+        for setting in Setting::ALL {
+            if let SettingKind::Switch | SettingKind::Choice = setting.kind() {
+                stage.app.change_setting(setting, 1);
+            }
+        }
+        stage.app.keymap = Keymap::from_preset(Preset::Vim);
+    }),
+    ("a day behind other windows", BOTH, |stage| {
+        stage.app.on_event(InputEvent::FocusLost);
+        stage.clock.pass(Duration::from_secs(86_400));
+        stage.app.on_tick();
+    }),
+    ("a phone, with a window open", BROWSER, |stage| {
+        stage.app.set_coarse_pointer(true);
+        stage.app.set_key_bar(true);
+        stage.app.key_bar_latch.press_bar(BarKey::Ctrl);
+        stage.app.request_clipboard_paste();
+        stage.app.perform(Action::OpenSettings);
+        stage.draw_at(41, 23);
+    }),
+    ("a click on a message", BOTH, |stage| {
+        let kind = MouseEventKind::Down(MouseButton::Left);
+        let at = stage.app.hits.entries().iter();
+        let message = at.rev().find(|(_, id)| matches!(id, HitId::Message(_)));
+        let (rect, _) = message.unwrap();
+        let (column, row, modifiers) = (rect.x, rect.y, KeyModifiers::NONE);
+        stage.app.on_event(InputEvent::Mouse(MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers,
+        }));
+    }),
+    ("a message that is being written", BOTH, |stage| {
+        for letter in "Hello @bo".chars() {
+            stage.press(KeyCode::Char(letter));
+        }
+        // The question for the recovery key waits until it is written.
+        stage.hear(MatrixEvent::Recovery(RecoveryStatus::NeedsKey));
+    }),
+    ("a notice that is too long for the window", BOTH, |stage| {
+        stage
+            .app
+            .show_toast("It did not go as it should have. ".repeat(9));
+        stage.draw_at(41, 8);
+    }),
+    ("a room that is upgraded", BOTH, |stage| {
+        stage.app.note_upgrade(1)
+    }),
+    ("a room that is looked for", BOTH, |stage| {
+        stage.app.perform(Action::FilterUnread);
+        stage.app.perform(Action::FilterPeople);
+        stage.app.set_focus(Pane::Sidebar);
+        stage.press(KeyCode::Char('/'));
+        stage.press(KeyCode::Char('l'));
+    }),
     ("what the app keeps of a chat", BOTH, |stage| {
         late_news::keep_of_a_chat(&mut stage.app);
     }),
@@ -806,6 +868,21 @@ const BEGUN: &[Begun] = &[
         room.server_notifications += 1;
         stage.hear(MatrixEvent::Rooms(vec![room]));
     }),
+    ("the list of keywords", BOTH, |stage| {
+        stage.app.open_keywords()
+    }),
+    ("push that is being switched on", BROWSER, |stage| {
+        // An uncompressed point, which is all that is looked at.
+        let key = format!("B{}", "A".repeat(86));
+        let offer = format!(
+            r#"{{"de.tergelius.matrix_rat.push": {{
+                "url": "https://example.org/_matrix/push/v1/notify",
+                "vapid_public_key": "{key}"
+            }}}}"#
+        );
+        let offer = crate::push::Offer::read(offer.as_bytes());
+        stage.app.on_push_offer_for_test(offer);
+    }),
     ("a jump to a message that is not there yet", BOTH, |stage| {
         let message = "$earlier:example.org".to_owned();
         stage
@@ -819,8 +896,7 @@ const BEGUN: &[Begun] = &[
         };
         let picture = |item: &gallery::Item| item.kind == gallery::Kind::Picture;
         list.place.selected = list.found.items().iter().position(picture).unwrap();
-        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
-        stage.app.on_event(InputEvent::Key(enter));
+        stage.press(KeyCode::Enter);
     }),
 ];
 
@@ -908,6 +984,11 @@ impl Stage {
             shell_is_busy: false,
             clock: Rc::clone(clock),
         }
+    }
+
+    fn press(&mut self, code: KeyCode) {
+        let key = KeyEvent::new(code, KeyModifiers::NONE);
+        self.app.on_event(InputEvent::Key(key));
     }
 
     fn hear(&mut self, event: MatrixEvent) {
@@ -1162,11 +1243,16 @@ fn run(filling: Filling, end: End, platform: Platform) -> Option<Outcome> {
             old.draw();
             if answered {
                 old.answers();
+            } else {
+                // Into its field, where it has one.
+                old.press(KeyCode::Char('a'));
+                old.draw();
             }
         }
         Filling::Action(at, answered) => {
-            // About every message there is; what it opens for the last one stays open.
-            for message in 0..samples::messages().len() {
+            // About every message there is; what it opens for the last one stays open. An odd
+            // number of times: a switch does not end as it began.
+            for message in (0..samples::messages().len()).chain([0]) {
                 old.app.modal = None;
                 old.app.timeline.selected = Some(message);
                 old.app.perform(ACTIONS[at].action);
@@ -1251,6 +1337,10 @@ const PARTS: [Part; 3] = [
     Part::Steps(Platform::Browser),
     Part::Random,
 ];
+
+const TERMINAL_PART: usize = 0;
+const BROWSER_PART: usize = 1;
+const RANDOM_PART: usize = 2;
 
 /// Where a field differed: at which end, and whether somebody else had logged in since.
 type Place = (End, bool);
@@ -1368,6 +1458,8 @@ enum When {
     Always,
     /// Until somebody logs in.
     UntilALogin,
+    /// Only once somebody has: at the login screen there is none of it.
+    SinceALogin,
     /// Where the server ended the session, and the account may come back to it: its own
     /// login finds it again, and no other. A logout takes it.
     ForItsAccount,
@@ -1385,6 +1477,7 @@ impl Stays {
         let now = match self.when {
             When::Always => true,
             When::UntilALogin => !later,
+            When::SinceALogin => later,
             When::ForItsAccount => end == End::ByTheServer,
         };
         now && self.fields.contains(&path)
@@ -1392,11 +1485,12 @@ impl Stays {
 
     /// Whether `path` still differs as long as it is said to.
     fn is_true_of(&self, path: &str) -> bool {
-        (0..PARTS.len()).any(|part| {
+        let lasts = matches!(self.when, When::Always | When::SinceALogin);
+        [TERMINAL_PART, BROWSER_PART].into_iter().any(|part| {
             Report::of(part).left.get(path).is_some_and(|(_, places)| {
                 places
                     .keys()
-                    .any(|(_, later)| *later || self.when != When::Always)
+                    .any(|(end, later)| self.allows(path, *end, *later) && (*later || !lasts))
             })
         })
     }
@@ -1437,6 +1531,7 @@ const STAYS: &[Stays] = &[
             "images.playing.next_anim_id",
             "images.spinner",
             "images.viewer_seq",
+            "keywords.next_watch",
             "modal_gen",
             "next_gen",
             "next_paste_id",
@@ -1469,19 +1564,38 @@ const STAYS: &[Stays] = &[
         when: When::Always,
         why: "settings: this device's, whoever is logged in",
         fields: &[
+            "animated_images",
+            "audio.speed",
             "base_theme",
+            "big_emoji",
             "config_theme",
+            "config_theme_dark",
             "config_theme_light",
             "date_style",
+            "do_not_disturb",
+            "esc_closes_chat",
+            "images.playing.mode",
             "keymap",
             "link_previews",
             "mouse",
+            "notes.keep",
             "notify_mode",
             "phone_enter",
+            "read_markers",
+            "read_receipts",
+            "record_voice",
+            "remove_picture_metadata",
+            "room_previews",
             "rooms_bar",
+            "search_history",
             "sidebar.hidden",
+            "sidebar.width",
             "skin_tone",
+            "text_size",
+            "theme",
+            "theme_dark",
             "theme_light",
+            "typing_notices",
             "wanted_theme",
             "window_title",
         ],
@@ -1492,6 +1606,7 @@ const STAYS: &[Stays] = &[
         fields: &[
             "attach.video_found",
             "clock_seen",
+            "coarse_pointer",
             "crash_note",
             "focus_lost_at",
             "found.focus_reports",
@@ -1530,6 +1645,7 @@ const STAYS: &[Stays] = &[
             "composer_view.cursor",
             "composer_view.width",
             "hits",
+            "row_cache.key.big",
             "row_cache.key.dates",
             "row_cache.key.theme",
             "row_cache.key.width",
@@ -1538,6 +1654,11 @@ const STAYS: &[Stays] = &[
             "title_written",
             "video_bottom_rows",
         ],
+    },
+    Stays {
+        when: When::SinceALogin,
+        why: "the pictures of the room list, which a user can hide: then there are none",
+        fields: &["images.avatars"],
     },
     Stays {
         when: When::UntilALogin,
@@ -1581,7 +1702,6 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
     (
         "settings, and what this machine or browser is: a session's end leaves them alone",
         &[
-            "animated_images",
             "audio.browser",
             "audio.browser_record_supported",
             "audio.dir",
@@ -1589,24 +1709,18 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
             "audio.recorder",
             "audio.recorder_setting",
             "audio.setting",
-            "audio.speed",
             "audio.ssh",
-            "big_emoji",
             "bookmarks.clock",
             "bookmarks.stored",
             "browser_login",
-            "coarse_pointer",
             "collect.command",
             "collect.summary_setting",
             "color_scheme",
             "config_stored",
-            "config_theme_dark",
             "crash_note_this_run",
             "crash_pill_hidden",
             "date_clock",
-            "do_not_disturb",
             "download_dir",
-            "esc_closes_chat",
             "found.config_broken",
             "found.ignored_settings",
             "found.image_mode",
@@ -1625,7 +1739,6 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
             "images.platform",
             "images.playing.browser",
             "images.playing.browser_max_bytes",
-            "images.playing.mode",
             "images.playing.most_bytes",
             "images.playing.reduced_motion",
             "images.playing.rest",
@@ -1634,7 +1747,6 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
             "modal.login.no_browser",
             "no_color",
             "notes.dir",
-            "notes.keep",
             "notes.stored",
             "notes.transcribe_command",
             "notes.transcribe_model",
@@ -1654,19 +1766,8 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
             "push.support",
             "push.wanted",
             "quick_reactions_config",
-            "read_markers",
-            "read_receipts",
-            "record_voice",
-            "remove_picture_metadata",
-            "room_previews",
-            "search_history",
-            "sidebar.width",
-            "text_size",
-            "theme",
-            "theme_dark",
             "theme_names",
             "truecolor",
-            "typing_notices",
             "update_banner",
             "video.browser",
         ],
@@ -1685,7 +1786,6 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
         &[
             "bookmarks.next_request",
             "keywords.next_request",
-            "keywords.next_watch",
             "notes.next_id",
         ],
     ),
@@ -1709,11 +1809,28 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
         &[
             "row_cache.anchor",
             "row_cache.emote_wants",
-            "row_cache.key.big",
             "row_cache.key.emotes",
             "row_cache.key.revealed",
+            "row_cache.key.room",
             "row_cache.key.way_back",
+            "row_cache.memo",
             "row_cache.wants",
+        ],
+    ),
+    (
+        "of the session: only the random runs fill them, now and then",
+        &[
+            "attach.stash",
+            "devices.catch_request",
+            "devices.grant_asked",
+            "devices.key_at_work",
+            "devices.next_request",
+            "devices.recovery_request",
+            "drafts.edited",
+            "sidebar.scroll",
+            "timeline.scroll",
+            "verify.dismissed",
+            "verify.done_at",
         ],
     ),
     (
@@ -1797,13 +1914,10 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
             "images.playing.too_large",
             "images.previews",
             "images.unverified",
-            "keywords.watch",
             "manage.demo_suggested",
             "manage.leaving",
-            "manage.pending_open",
             "modal.login.error_from_attempt",
             "modal.login.logout_offered",
-            "modal.login.password",
             "notes.notes.locked",
             "notes.notes.map",
             "notes.notes.next_seq",
@@ -1817,7 +1931,6 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
             "offline_drafts.file_waits",
             "offline_drafts.unmerged_file",
             "push.active",
-            "push.busy",
             "push.trouble",
             "replaced.following",
             "replaced.hidden",
@@ -1835,7 +1948,6 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
             "timeline.marked_read",
             "timeline.older_failed",
             "timeline.older_failures",
-            "timeline.reveal_unread",
             "timeline.want_newer",
             "unread.read",
             "verify.keys_warned",
@@ -1877,21 +1989,22 @@ fn assert_as_good_as_new(part: usize) {
 
 #[test]
 fn a_terminal_app_whose_session_has_ended_is_as_good_as_new() {
-    assert_as_good_as_new(0);
+    assert_as_good_as_new(TERMINAL_PART);
 }
 
 #[test]
 fn a_browser_app_whose_session_has_ended_is_as_good_as_new() {
-    assert_as_good_as_new(1);
+    assert_as_good_as_new(BROWSER_PART);
 }
 
 #[test]
 fn whatever_was_done_an_app_whose_session_has_ended_is_as_good_as_new() {
-    assert_as_good_as_new(2);
+    assert_as_good_as_new(RANDOM_PART);
 }
 
 /// Red for a field that is new in one of the lists of what is not seen, and for one that is
-/// in a list and need not be.
+/// in a list and need not be. The random runs do not count here: what they reach changes with
+/// every new key and window.
 #[test]
 fn the_lists_of_what_stays_and_of_what_is_not_seen_are_true() {
     let mut wrong = String::new();
@@ -1907,7 +2020,7 @@ fn the_lists_of_what_stays_and_of_what_is_not_seen_are_true() {
         }
     }
     let (mut filled, mut by_debug, mut all) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
-    for part in 0..PARTS.len() {
+    for part in [TERMINAL_PART, BROWSER_PART] {
         let report = Report::of(part);
         filled.extend(report.filled.iter().chain(report.left.keys()));
         by_debug.extend(&report.by_debug);
