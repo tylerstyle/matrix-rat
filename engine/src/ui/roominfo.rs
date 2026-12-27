@@ -5442,7 +5442,7 @@ fn draw_permissions_subview(
     theme: &Theme,
     area: Rect,
     info: &InfoPopup,
-    draft: &crate::matrix::RoomPermissions,
+    draft: &crate::matrix::PermissionsEdit,
     selected: usize,
     error: Option<&str>,
 ) {
@@ -5528,7 +5528,7 @@ fn draw_permissions_subview(
     {
         let r = row(inner, list_y + offset as u16);
         let is_sel = selected == row_idx;
-        let val = action.get(draft);
+        let val = action.get(&draft.next);
         let mut x = r.x;
         let marker = if is_sel { "› " } else { "  " };
         let label = format!("{:<17}", action.label());
@@ -6402,7 +6402,7 @@ mod tests {
     fn a_button_tab_reaches_in_a_room_setting_is_drawn_at_every_width_of_a_phone() {
         use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
         use crate::lineedit::LineEdit;
-        use crate::matrix::RoomPermissions;
+        use crate::matrix::PermissionsEdit;
         use crate::platform::Platform;
 
         let focused = |app: &App| -> Option<usize> {
@@ -6488,7 +6488,7 @@ mod tests {
                     "permissions",
                     2,
                     SettingSubview::Permissions {
-                        draft: RoomPermissions::default(),
+                        draft: PermissionsEdit::default(),
                         selected: 0,
                         error: None,
                     },
@@ -6619,7 +6619,7 @@ mod tests {
     #[test]
     fn every_room_setting_subview_stays_usable_in_short_windows() {
         use crate::lineedit::LineEdit;
-        use crate::matrix::{KnownRules, RoomPermissions};
+        use crate::matrix::{KnownRules, PermissionsEdit};
         use crate::platform::Platform;
 
         let sample_spaces = vec![
@@ -7186,7 +7186,7 @@ mod tests {
                     let (app, inner, lines) = render_setting_subview(
                         base.clone(),
                         SettingSubview::Permissions {
-                            draft: RoomPermissions::default(),
+                            draft: PermissionsEdit::default(),
                             selected: sel,
                             error: None,
                         },
@@ -7233,7 +7233,7 @@ mod tests {
                         let (app, inner, lines) = render_setting_subview(
                             ro.clone(),
                             SettingSubview::Permissions {
-                                draft: RoomPermissions::default(),
+                                draft: PermissionsEdit::default(),
                                 selected: sel,
                                 error: None,
                             },
@@ -7780,7 +7780,7 @@ mod tests {
                 notice: None,
             },
             SettingSubview::Permissions {
-                draft: crate::matrix::RoomPermissions::default(),
+                draft: crate::matrix::PermissionsEdit::default(),
                 selected: 0,
                 error: None,
             },
