@@ -455,8 +455,8 @@ or delete it. You are told once how many there were and in which rooms, and how 
 changes, deletions, reactions and votes also waited, which cannot be drafts. Another account
 that logs in before learns nothing of it. After a login again of the same session (it had only
 expired) they go out as usual. Others see that you are typing only while you type: not for
-text that comes back into the composer (a discarded message, the editor's, a draft), nor while you scroll or
-click with a draft waiting.
+text that comes back into the composer (a discarded message, the editor's, a draft), nor
+while you scroll or click with a draft waiting.
 To ignore or report someone, use the message menu (`m` or right-click) or Room info (`F4`, `Alt-I`);
 you can manage ignored users under **Settings → Ignored users** (`F2`). Where your room
 permissions allow, the message menu and Room info also let you pin or delete other members'
@@ -900,8 +900,9 @@ There is no command that lists or removes profiles; a profile is its two folders
   then move the two from `store.previous.<n>` in their place. Messages that waited to be sent
   in that store go out then, also those that came back as drafts after the login since. A
   session the server ended keeps its store and key the same way until the next login.
-  **Log out** deletes the set-aside stores of the same account with the rest (its confirmation says how many); those of other accounts, and
-  ones whose account is not known (an older build's `store.previous`), stay. Where the
+  **Log out** deletes the set-aside stores of the same account with the rest (its
+  confirmation says how many); those of other accounts, and ones whose account is not
+  known (an older build's `store.previous`), stay. Where the
   new login takes over the keyring entry of the old one (the same device), the old key
   first gets an entry of its own, named for the folder it was set aside in with a random
   part (its `session.json` names it; with `secret_store = "file"`, or `"auto"` while
