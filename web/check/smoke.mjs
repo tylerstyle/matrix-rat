@@ -27077,7 +27077,8 @@ if (sessionUrl && part("phone-live")) {
       if (aliasListed && del1) {
         await aPage.tap(del1[0], del1[1], touchId());
         confirmWhole = await aPage.waitText("Tap again to confirm.", 6000);
-        await sleep(100);
+        // (A tap right after the one that asked is the second one of a double tap, and no answer.)
+        await sleep(WINDOW_READ);
         del2 = await findCenter(aPage, delLabel);
         const afterText = await aPage.text();
         topButtonsAfter = afterText.includes("[Create") && afterText.includes("[Publish");
