@@ -12,7 +12,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use super::App;
 use super::held::Place;
 use super::inventory::{extra_sweep_fixtures, fixtures};
-use super::question::About;
+use super::question::{About, NO_ROOM};
 use crate::action::{Action, Pane};
 use crate::complete::Member;
 use crate::images::{Graphics, ImageStore};
@@ -21,7 +21,7 @@ use crate::input::{
     MouseEventKind, ShellCommand,
 };
 use crate::manage::{
-    Click, Confirm, InfoPopup, InfoRow, NewPopup, RoleChooser, RoomSetting, Stage,
+    Click, Confirm, InfoPopup, InfoRow, NewPopup, RoleChooser, RoomSetting, SettingSubview, Stage,
 };
 use crate::matrix::{
     BackupStatus, DeviceTrust, DevicesCmd, DevicesEvent, EmoteCatalog, EmotePack, Identity,
@@ -32,6 +32,7 @@ use crate::matrix::{
 use crate::menu::Anchor;
 use crate::modal::{Modal, Setting, SettingsMenu};
 use crate::model::{ItemRef, MsgKind, PollAnswer, PollInfo, Room, RoomKind, RoomPower, SendState};
+use crate::people::{UserAction, UserInfoRow};
 use crate::platform::Platform;
 use crate::time::given::GivenClock;
 use crate::ui;
@@ -1664,6 +1665,317 @@ fn a_key_that_is_held_down_on_a_row_asks_and_does_not_answer() {
     }
 }
 
+/// All that asks first in Room info and in user info, highlighted there, with the key that asks
+/// and answers.
+fn asking_about_people() -> Vec<(&'static str, Screen, KeyEvent)> {
+    const SIZE: (u16, u16) = (80, 24);
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    let gives_it_up = || {
+        let me = RoomMember {
+            user_id: "@alice:example.org".into(),
+            name: "Alice".into(),
+            power_level: 100,
+            own: true,
+            ..RoomMember::default()
+        };
+        let mut chooser = RoleChooser::new(&me, true, 100, 1);
+        assert!(chooser.select(1));
+        Some(chooser)
+    };
+    let room_info = |row: InfoRow, chooser: Option<RoleChooser>| {
+        Screen::open(SIZE, "extra: room info populated", |app| {
+            let Some(Modal::RoomInfo(info)) = &mut app.modal else {
+                panic!("room info");
+            };
+            info.select(row);
+            info.role_chooser = chooser;
+            info.reveal = true;
+        })
+    };
+    let user_info = |action: UserAction, chooser: Option<RoleChooser>| {
+        Screen::open(SIZE, "user info idle", |app| {
+            let ctx = app.user_info_ctx("@bob:example.org");
+            let Some(Modal::UserInfo(popup)) = &mut app.modal else {
+                panic!("user info");
+            };
+            let is_it = |row: &UserInfoRow| *row == UserInfoRow::Action(action);
+            let at = popup.rows(&ctx).iter().position(is_it);
+            popup.select(at.unwrap(), &ctx);
+            popup.role_chooser = chooser;
+            popup.reveal = true;
+        })
+    };
+    let mut all = asking_rows();
+    all.retain(|(what, ..)| *what != "a keyword");
+    all.extend([
+        ("leaving", room_info(InfoRow::Leave, None), enter),
+        (
+            "the last admin",
+            room_info(InfoRow::Member(0), gives_it_up()),
+            enter,
+        ),
+        (
+            "ignored in user info",
+            user_info(UserAction::IgnoreToggle, None),
+            enter,
+        ),
+        (
+            "the last admin in user info",
+            user_info(UserAction::DirectChat, gives_it_up()),
+            enter,
+        ),
+    ]);
+    all
+}
+
+/// Presses `key`, and no frame is drawn.
+fn press(screen: &mut Screen, key: KeyEvent) {
+    screen.app.on_event(InputEvent::Key(key));
+}
+
+/// Two presses in one go, before the app comes to draw anything.
+#[test]
+fn presses_before_the_next_frame_only_ask_about_people() {
+    for (what, mut screen, key) in asking_about_people() {
+        screen.sent();
+        for _ in 0..3 {
+            press(&mut screen, key);
+        }
+        let sent = screen.sent();
+        assert!(sent.is_empty(), "{what}: {sent:?}");
+        screen.draw();
+        assert!(
+            ui::question_words(&screen.app).is_some(),
+            "{what}\n{}",
+            screen.text()
+        );
+        press(&mut screen, key);
+        let sent = screen.sent();
+        assert_eq!(sent.len(), 1, "{what}: {sent:?}");
+        assert_eq!(ui::question_words(&screen.app), None, "{what}");
+    }
+}
+
+/// Neither is anything done there, nor is it kept from the user why.
+#[test]
+fn a_question_about_people_without_room_for_its_words_is_over() {
+    for (what, mut screen, key) in asking_about_people() {
+        let small = (18, 6);
+        screen.resize(small);
+        for _ in 0..2 {
+            screen.sent();
+            screen.app.toast = None;
+            press(&mut screen, key);
+            screen.draw();
+            assert_eq!(
+                ui::question_words(&screen.app),
+                None,
+                "{what}\n{}",
+                screen.text()
+            );
+            let told = screen.app.toast.as_ref().map(|(words, _)| words.as_str());
+            assert_eq!(told, Some(NO_ROOM), "{what}\n{}", screen.text());
+            let sent = screen.sent();
+            assert!(sent.is_empty(), "{what}: {sent:?}");
+        }
+        // It was open when the room for it went: over, too.
+        screen.resize((80, 24));
+        press(&mut screen, key);
+        screen.draw();
+        assert!(ui::question_words(&screen.app).is_some(), "{what}");
+        screen.resize(small);
+        screen.resize((80, 24));
+        assert_eq!(ui::question_words(&screen.app), None, "{what}");
+        press(&mut screen, key);
+        let sent = screen.sent();
+        assert!(sent.is_empty(), "{what}: {sent:?}");
+    }
+}
+
+/// There and back, with no frame in between: the next press asks.
+#[test]
+fn a_question_about_people_is_over_once_something_else_is_highlighted() {
+    let code = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    for (there, back) in [
+        (KeyCode::Up, KeyCode::Down),
+        (KeyCode::PageDown, KeyCode::PageUp),
+    ] {
+        for (what, mut screen, key) in asking_about_people() {
+            press(&mut screen, key);
+            screen.draw();
+            assert!(ui::question_words(&screen.app).is_some(), "{what}");
+            screen.sent();
+            press(&mut screen, code(there));
+            assert_eq!(
+                ui::question_words(&screen.app),
+                None,
+                "{what}: {there:?}\n{}",
+                screen.text()
+            );
+            press(&mut screen, code(back));
+            screen.draw();
+            assert_eq!(ui::question_words(&screen.app), None, "{what}: {there:?}");
+        }
+    }
+}
+
+/// A list key at the end of a list goes nowhere; somebody looks around, and answers nothing.
+#[test]
+fn a_list_key_takes_a_question_about_people_back_also_where_the_list_ends() {
+    let mut seen = 0;
+    for code in [KeyCode::End, KeyCode::PageDown] {
+        for (what, mut screen, key) in asking_about_people() {
+            let end = KeyEvent::new(KeyCode::End, KeyModifiers::NONE);
+            // (The last of these lists that asks.)
+            press(&mut screen, end);
+            screen.draw();
+            screen.sent();
+            press(&mut screen, key);
+            screen.draw();
+            if ui::question_words(&screen.app).is_none() {
+                continue;
+            }
+            seen += 1;
+            press(&mut screen, KeyEvent::new(code, KeyModifiers::NONE));
+            assert_eq!(ui::question_words(&screen.app), None, "{what}: {code:?}");
+            screen.draw();
+            press(&mut screen, key);
+            let sent = screen.sent();
+            assert!(sent.is_empty(), "{what}: {code:?}: {sent:?}");
+        }
+    }
+    assert_eq!(seen, 18);
+}
+
+/// There is one question: what else is pressed at the same row asks its own, or opens a page.
+#[test]
+fn a_question_about_somebody_gives_way_to_what_else_is_pressed_there() {
+    let alt = |letter| KeyEvent::new(KeyCode::Char(letter), KeyModifiers::ALT);
+    let of = |name: &str| {
+        let all = asking_about_people().into_iter();
+        let (_, screen, key) = all.into_iter().find(|(what, ..)| *what == name).unwrap();
+        (screen, key)
+    };
+    for with in ['i', 'b', 'r'] {
+        let (mut screen, key) = of("a member");
+        let ask = |screen: &mut Screen, key: KeyEvent| {
+            press(screen, key);
+            screen.draw();
+            ui::question_words(&screen.app)
+        };
+        let to_remove = ask(&mut screen, key);
+        assert!(to_remove.is_some());
+        let other = ask(&mut screen, alt(with));
+        assert_ne!(other, to_remove, "{with}");
+        assert_eq!(other.is_some(), with == 'i', "{with}");
+        // It is not there again when the other is taken back.
+        screen.key(KeyCode::Esc);
+        assert_eq!(ui::question_words(&screen.app), None, "{with}");
+        assert_eq!(ask(&mut screen, key), to_remove, "{with}");
+        let sent = screen.sent();
+        assert!(sent.is_empty(), "{with}: {sent:?}");
+    }
+}
+
+/// It is about somebody, not about a line of the list. News from the server that leave them
+/// there leave the question, too; it goes with them, and with the right to do it.
+#[test]
+fn a_question_about_somebody_stays_with_them_when_the_list_changes() {
+    type News = fn(&mut Vec<RoomMember>);
+    let news: [(&str, bool, News); 4] = [
+        ("somebody came before them", true, |members| {
+            let new = RoomMember {
+                user_id: "@bea:example.org".into(),
+                name: "Bea".into(),
+                removable: true,
+                ..RoomMember::default()
+            };
+            members.insert(1, new);
+        }),
+        ("somebody went before them", true, |members| {
+            members.remove(0);
+        }),
+        ("they went", false, |members| {
+            members.remove(1);
+        }),
+        ("they are above us now", false, |members| {
+            members[1].removable = false;
+        }),
+    ];
+    for (what, stays, change) in news {
+        let mut screen = Screen::open((80, 24), "extra: room info member selected", |_| ());
+        let Some(Modal::RoomInfo(info)) = &screen.app.modal else {
+            panic!("room info");
+        };
+        let (room_id, mut details) = (info.room_id.clone(), info.details.clone().unwrap());
+        screen.key(KeyCode::Delete);
+        let asked = ui::question_words(&screen.app);
+        assert!(asked.is_some());
+        screen.sent();
+        change(&mut details.members);
+        let event = ManageEvent::Info {
+            room_id,
+            result: Ok(Box::new(details)),
+        };
+        screen.app.on_matrix(MatrixEvent::Manage(event));
+        screen.draw();
+        let asks = ui::question_words(&screen.app);
+        assert_eq!(asks, asked.filter(|_| stays), "{what}");
+        screen.key(KeyCode::Delete);
+        let sent = screen.sent();
+        if stays {
+            assert!(
+                matches!(
+                    sent.as_slice(),
+                    [MatrixCmd::Manage(ManageCmd::Kick { user_id, .. })]
+                        if user_id == "@bob:example.org"
+                ),
+                "{what}: {sent:?}"
+            );
+        } else {
+            assert!(sent.is_empty(), "{what}: {sent:?}");
+        }
+    }
+}
+
+/// Typing narrows the list or goes on with an address: that is something else than an answer,
+/// also when the same is there again.
+#[test]
+fn typing_takes_a_question_about_people_back() {
+    let letter = InputEvent::Key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+    for typed in [letter, InputEvent::Paste("b".into())] {
+        for (what, mut screen, key) in asking_about_people() {
+            // (There is no field in user info and in a list of roles.)
+            if what.contains("user info") || what.contains("admin") {
+                continue;
+            }
+            press(&mut screen, key);
+            screen.draw();
+            // Tab leads to the field of an address, and answers nothing.
+            for _ in 0..8 {
+                assert!(
+                    ui::question_words(&screen.app).is_some(),
+                    "{what}\n{}",
+                    screen.text()
+                );
+                match &screen.app.modal {
+                    Some(Modal::RoomInfo(info)) => match &info.setting_view {
+                        Some(SettingSubview::Addresses { focus: 1.., .. }) => {
+                            screen.key(KeyCode::Tab);
+                        }
+                        _ => break,
+                    },
+                    _ => panic!("room info"),
+                }
+            }
+            screen.app.on_event(typed.clone());
+            assert_eq!(ui::question_words(&screen.app), None, "{what}: {typed:?}");
+            screen.key(KeyCode::Backspace);
+            assert_eq!(ui::question_words(&screen.app), None, "{what}: {typed:?}");
+        }
+    }
+}
+
 /// A saved message with a reminder goes with a second press, from its list and from the room.
 #[test]
 fn a_key_that_is_held_down_takes_no_reminder_away() {
@@ -2202,8 +2514,6 @@ fn any_key_that_is_held_down_takes_no_reminder_away() {
 /// the list asks.
 #[test]
 fn del_that_is_held_down_in_the_address_field_deletes_on() {
-    use crate::manage::SettingSubview;
-
     let mut screen = Screen::open((80, 24), "extra: room info addresses populated", |app| {
         let Some(Modal::RoomInfo(info)) = &mut app.modal else {
             panic!("room info");
