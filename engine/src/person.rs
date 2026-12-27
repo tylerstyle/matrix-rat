@@ -210,6 +210,9 @@ pub fn refusal(step: PersonStep, who: &Person, leave: &str) -> Option<String> {
         Ban if who.standing == Some(Standing::Banned) => {
             return Some("This user is already banned.".to_owned());
         }
+        Role if who.creator => {
+            return Some("The creator of a room has no role to change.".to_owned());
+        }
         Remove => (who.may.remove, format!("remove {}", whom("this member"))),
         Ban => (who.may.ban, format!("ban {}", whom("this member"))),
         BanKnock => (who.may.ban, format!("ban {}", whom("this user"))),

@@ -1614,7 +1614,8 @@ Unban
   ThenNotKnown: asks > This room's permissions have not arrived yet. Try again in a moment.
 Role
   Allowed: roles > Updating role… + SetRole(50)
-  NotAllowed, Creator, Banned, Invited: You are not allowed to change this member's role.
+  NotAllowed, Banned, Invited: You are not allowed to change this member's role.
+  Creator: The creator of a room has no role to change.
   Myself: roles > asks + roles
   NotKnown: This room's permissions have not arrived yet. Try again in a moment.
   Offline: Not connected; try again once reconnected.
