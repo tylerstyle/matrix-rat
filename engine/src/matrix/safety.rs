@@ -11,7 +11,7 @@ use matrix_sdk::ruma::{EventId, MxcUri, OwnedUserId, RoomId, UserId};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
 
-use super::own_lists::{self, List};
+use super::own_lists::{self, List, NotChanged};
 use super::{MatrixEvent, UserMatch};
 use crate::rt::{self, JoinHandle};
 use crate::text::{is_blank, sanitize_line};
@@ -20,6 +20,7 @@ use crate::time::Instant;
 pub(super) type IgnoredSet = Arc<HashSet<OwnedUserId>>;
 
 const USER_SEARCH_LIMIT: u64 = 10;
+/// How long the sync gets to tell of a change to the ignore list that was made here.
 const LOCAL_IGNORE_GRACE: Duration = Duration::from_secs(10);
 
 /// Accepts only well-formed `mxc://server/id` URIs without whitespace or control chars.
@@ -45,9 +46,54 @@ enum IgnoreOp {
     Set { user_id: String, ignore: bool },
 }
 
-/// What was changed here in the last [`LOCAL_IGNORE_GRACE`]: who, when, and whether they are
-/// ignored now.
-type Recent = HashMap<OwnedUserId, (Instant, bool)>;
+/// What was changed here and is still to come with the sync.
+struct Recent {
+    /// Who, and whether they are ignored now.
+    changes: HashMap<OwnedUserId, bool>,
+    /// When the server is asked who is ignored, unless the sync has told of all of them.
+    ask_at: Option<Instant>,
+    /// How long that is after a change.
+    grace: Duration,
+}
+
+impl Recent {
+    fn new(grace: Duration) -> Self {
+        Self {
+            changes: HashMap::new(),
+            ask_at: None,
+            grace,
+        }
+    }
+
+    /// `user` was changed here, and `now` are all who are ignored on the server. If that says
+    /// something else of somebody who was changed here before, another device has changed them
+    /// since.
+    fn changed(&mut self, user: OwnedUserId, ignore: bool, now: &HashSet<OwnedUserId>) {
+        self.changes.retain(|who, was| now.contains(who) == *was);
+        self.changes.insert(user, ignore);
+        self.ask_later();
+    }
+
+    /// Whether the sync, which says that `synced` are ignored, knows of all that was changed
+    /// here. Then everything after that is newer.
+    fn told_by(&mut self, synced: &HashSet<OwnedUserId>) -> bool {
+        let mut changes = self.changes.iter();
+        let all = changes.all(|(who, now)| synced.contains(who) == *now);
+        if all {
+            self.settle();
+        }
+        all
+    }
+
+    fn settle(&mut self) {
+        self.changes.clear();
+        self.ask_at = None;
+    }
+
+    fn ask_later(&mut self) {
+        self.ask_at = Some(Instant::now() + self.grace);
+    }
+}
 
 /// Keeps the session's `m.ignored_user_list` cached for all worker subsystems and makes the
 /// changes to it one after the other (see [`own_lists`]).
@@ -84,6 +130,14 @@ fn ignore_list_changes(
 impl IgnoreTracker {
     /// To be started before the sync: what the first answer says of the list is heard of.
     pub(super) async fn start(client: Client, events: crate::matrix::MatrixEventTx) -> Self {
+        Self::start_with(client, events, LOCAL_IGNORE_GRACE).await
+    }
+
+    async fn start_with(
+        client: Client,
+        events: crate::matrix::MatrixEventTx,
+        grace: Duration,
+    ) -> Self {
         // (Here, not in the task: that has its first turn whenever it has.)
         let mut changes = Some(ignore_list_changes(&client));
         let initial = match read_ignored_content(&client).await {
@@ -99,7 +153,7 @@ impl IgnoreTracker {
         let (ops, mut op_rx) = unbounded_channel::<IgnoreOp>();
 
         let task = rt::spawn(async move {
-            let mut recent = Recent::new();
+            let mut recent = Recent::new(grace);
             let mut panics = 0usize;
 
             loop {
@@ -124,18 +178,15 @@ impl IgnoreTracker {
                             sync_list = futures::StreamExt::next(&mut stream) => {
                                 let Some(ids) = sync_list else { break };
                                 let synced: HashSet<OwnedUserId> = ids.into_iter().collect();
-                                recent.retain(|_, (at, _)| at.elapsed() < LOCAL_IGNORE_GRACE);
-                                let mut recently = recent.iter();
-                                if recently.any(|(user, (_, now))| synced.contains(user) != *now) {
-                                    // It was on its way before a change made here was: that
-                                    // one is still to come.
-                                    continue;
+                                // If not, it was on its way before a change made here was, and
+                                // that one is still to come. (Or another device has changed the
+                                // same by now, and nothing comes: then the server is asked.)
+                                if recent.told_by(&synced) {
+                                    show_ignored(&events, &tx, synced);
                                 }
-                                if **tx.borrow() != synced {
-                                    let ids = sorted_ids(&synced);
-                                    let _ = tx.send(Arc::new(synced));
-                                    let _ = events.send(MatrixEvent::IgnoredUsers(ids));
-                                }
+                            }
+                            () = rt::until(recent.ask_at) => {
+                                look_again(&client, &events, &tx, &mut recent).await;
                             }
                         }
                     }
@@ -174,6 +225,47 @@ impl Drop for IgnoreTracker {
     fn drop(&mut self) {
         self.task.abort();
     }
+}
+
+/// Asks the server who is ignored: the sync has not told of all that was changed here. It tells
+/// of a list only if that is another than the last one, so it says nothing if another device
+/// has taken the change back before.
+async fn look_again(
+    client: &Client,
+    events: &crate::matrix::MatrixEventTx,
+    tx: &watch::Sender<IgnoredSet>,
+    recent: &mut Recent,
+) {
+    // From here on the sync is believed again.
+    recent.settle();
+    match own_lists::now(client, GlobalAccountDataEventType::IgnoredUserList).await {
+        Ok(list) => show_ignored(events, tx, ignored_in(&list)),
+        Err(NotChanged::NotHad(_) | NotChanged::Late) => {
+            tracing::debug!("the ignored people could not be asked for again yet");
+            recent.ask_later();
+        }
+        Err(
+            NotChanged::Unreadable
+            | NotChanged::TooLong
+            | NotChanged::Busy
+            | NotChanged::NotTaken(_)
+            | NotChanged::Unanswered,
+        ) => tracing::debug!("the list of ignored people could not be read"),
+    }
+}
+
+/// `ignored` are ignored from now on, if they were not before.
+fn show_ignored(
+    events: &crate::matrix::MatrixEventTx,
+    tx: &watch::Sender<IgnoredSet>,
+    ignored: HashSet<OwnedUserId>,
+) {
+    if **tx.borrow() == ignored {
+        return;
+    }
+    let ids = sorted_ids(&ignored);
+    let _ = tx.send(Arc::new(ignored));
+    let _ = events.send(MatrixEvent::IgnoredUsers(ids));
 }
 
 /// One change of the ignore list; `budget` bounds all of it.
@@ -228,7 +320,7 @@ async fn handle_ignore_op(
         );
     let result = changed.map(|list| {
         let next = ignored_in(&list);
-        recent.insert(parsed, (Instant::now(), ignore));
+        recent.changed(parsed, ignore, &next);
         let ids = sorted_ids(&next);
         let _ = tx.send(Arc::new(next));
         let _ = events.send(MatrixEvent::IgnoredUsers(ids));
@@ -421,6 +513,9 @@ impl Drop for UserSearcher {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use matrix_sdk::config::SyncSettings;
     use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
     use matrix_sdk::ruma::{MxcUri, RoomId};
@@ -429,7 +524,7 @@ mod tests {
 
     use super::*;
     use crate::matrix::own_lists::testing::Account;
-    use crate::matrix::spaces::fake::Reply;
+    use crate::matrix::spaces::fake::{self, Reply};
     use crate::matrix::{ManageCmd, ManageEvent, MatrixCmd, spawn};
     use crate::paths::Paths;
 
@@ -461,7 +556,6 @@ mod tests {
     /// it), and in the browser so did the report's popup, for ever.
     #[tokio::test]
     async fn an_ignore_and_a_report_the_server_never_answers_are_told_as_too_slow() {
-        use crate::matrix::spaces::fake;
         let room = "!r:localhost";
         let server = fake::Server::answering(
             serde_json::json!({ "join": { room: fake::joined(false, vec![]) } }),
@@ -475,7 +569,7 @@ mod tests {
         let client = fake::client(&server).await;
         let (events, mut shown) = crate::matrix::matrix_event_channel();
         let (tx, _rx) = watch::channel(IgnoredSet::default());
-        let mut recent = Recent::new();
+        let mut recent = Recent::new(LOCAL_IGNORE_GRACE);
         let op = IgnoreOp::Set {
             user_id: "@bob:localhost".to_owned(),
             ignore: true,
@@ -508,6 +602,9 @@ mod tests {
     }
 
     const LIST: &str = "m.ignored_user_list";
+    const BOB: &str = "@bob:localhost";
+    const CAROL: &str = "@carol:localhost";
+    const DAVE: &str = "@dave:localhost";
 
     /// Gives `changes` to the tracker, all at once, and says what came of each.
     async fn after(account: &Account, changes: &[(&str, bool)]) -> Vec<Result<(), String>> {
@@ -568,6 +665,194 @@ mod tests {
         assert_eq!(sent.len(), 4);
     }
 
+    /// The ignore list as this app shows it, as the server has it and as the sync tells of it.
+    /// Another device changes it, too.
+    struct Devices {
+        client: Client,
+        tracker: IgnoreTracker,
+        events: crate::matrix::MatrixEventRx,
+        list: Arc<Mutex<serde_json::Value>>,
+        told: Arc<Mutex<serde_json::Value>>,
+        /// How often the server refuses to say what is on the list.
+        refusals: Arc<AtomicUsize>,
+        _server: fake::Server,
+    }
+
+    fn ignoring(who: &[&str]) -> serde_json::Value {
+        let ignored = who.iter().map(|&user| (user.to_owned(), json!({})));
+        json!({ "ignored_users": ignored.collect::<List>() })
+    }
+
+    impl Devices {
+        async fn new(grace: Duration) -> Self {
+            let list = Arc::new(Mutex::new(ignoring(&[])));
+            let told = Arc::new(Mutex::new(ignoring(&[])));
+            let refusals = Arc::new(AtomicUsize::new(0));
+            let syncs = AtomicUsize::new(0);
+            let (has, tells, refuses) = (list.clone(), told.clone(), refusals.clone());
+            let server = fake::Server::answering(
+                json!({}),
+                Box::new(move |request| {
+                    if request.path.ends_with("/sync") {
+                        let content = tells.lock().unwrap().clone();
+                        let answer = json!({
+                            "next_batch": format!("s{}", syncs.fetch_add(1, Ordering::SeqCst)),
+                            "account_data": { "events": [{ "type": LIST, "content": content }] },
+                        });
+                        return Some(Reply::Json(answer.to_string()));
+                    }
+                    if !request.path.ends_with(LIST) {
+                        return None;
+                    }
+                    let mut list = has.lock().unwrap();
+                    if request.method == "PUT" {
+                        *list = serde_json::from_str(&request.body).unwrap();
+                        return None;
+                    }
+                    let left = refuses.load(Ordering::SeqCst);
+                    if left > 0 {
+                        refuses.store(left - 1, Ordering::SeqCst);
+                        let refused = r#"{"errcode":"M_FORBIDDEN","error":""}"#.to_owned();
+                        return Some(Reply::Status(403, refused));
+                    }
+                    Some(Reply::Json(list.to_string()))
+                }),
+            )
+            .await;
+            let client = fake::client(&server).await;
+            let (sender, events) = crate::matrix::matrix_event_channel();
+            let tracker = IgnoreTracker::start_with(client.clone(), sender, grace).await;
+            Self {
+                client,
+                tracker,
+                events,
+                list,
+                told,
+                refusals,
+                _server: server,
+            }
+        }
+
+        /// A change made here.
+        async fn here(&mut self, user: &str, ignore: bool) {
+            self.tracker.set(user.to_owned(), ignore);
+            loop {
+                let next = tokio::time::timeout(Duration::from_secs(20), self.events.recv());
+                if let MatrixEvent::IgnoreResult { result, .. } = next.await.unwrap().unwrap() {
+                    return assert_eq!(result, Ok(()));
+                }
+            }
+        }
+
+        /// Another device has made it `who`.
+        fn elsewhere(&self, who: &[&str]) {
+            *self.list.lock().unwrap() = ignoring(who);
+        }
+
+        /// An answer of the sync that says it is `who`. (Those before it were heard of by then:
+        /// this one comes over the network.)
+        async fn sync(&self, who: &[&str]) {
+            *self.told.lock().unwrap() = ignoring(who);
+            let settings = SyncSettings::default();
+            self.client.sync_once(settings).await.unwrap();
+        }
+
+        /// Whether the app shows `who`, now or within half of [`LOCAL_IGNORE_GRACE`].
+        async fn shows(&self, who: &[&str]) -> bool {
+            let who = who.iter().map(|&user| user.try_into().unwrap()).collect();
+            let mut shown = self.tracker.subscribe();
+            let there = shown.wait_for(|ignored| **ignored == who);
+            let there = tokio::time::timeout(LOCAL_IGNORE_GRACE / 2, there).await;
+            there.is_ok()
+        }
+    }
+
+    /// The sync has told of what was changed here: from then on it is newer.
+    #[tokio::test]
+    async fn an_ignore_that_the_sync_told_of_can_be_taken_back_elsewhere_right_after() {
+        for ignore in [true, false] {
+            let mut devices = Devices::new(LOCAL_IGNORE_GRACE).await;
+            let (ours, theirs): (&[&str], &[&str]) = if ignore {
+                (&[BOB], &[])
+            } else {
+                devices.elsewhere(&[BOB]);
+                devices.sync(&[BOB]).await;
+                (&[], &[BOB])
+            };
+            devices.here(BOB, ignore).await;
+            devices.sync(ours).await;
+            devices.elsewhere(theirs);
+            devices.sync(theirs).await;
+            assert!(devices.shows(theirs).await, "ignored here: {ignore}");
+        }
+    }
+
+    /// Changing somebody else here shows that another device has taken the first change back.
+    #[tokio::test]
+    async fn an_ignore_taken_back_elsewhere_keeps_no_later_change_from_being_shown() {
+        let mut devices = Devices::new(LOCAL_IGNORE_GRACE).await;
+        devices.here(BOB, true).await;
+        devices.elsewhere(&[CAROL]);
+        devices.here(DAVE, true).await;
+        assert!(devices.shows(&[CAROL, DAVE]).await);
+        let last = [CAROL, DAVE, "@erin:localhost"];
+        devices.elsewhere(&last);
+        devices.sync(&last).await;
+        assert!(devices.shows(&last).await);
+    }
+
+    /// The sync tells of each of them only after the last was made.
+    #[tokio::test]
+    async fn an_ignore_that_is_changed_again_and_again_ends_as_it_was_left() {
+        for changes in [&[true, false, true][..], &[true, false, true, false]] {
+            let mut devices = Devices::new(LOCAL_IGNORE_GRACE).await;
+            for &ignore in changes {
+                devices.here(BOB, ignore).await;
+            }
+            let list = |ignore: bool| if ignore { &[BOB][..] } else { &[] };
+            for &ignore in changes {
+                devices.sync(list(ignore)).await;
+            }
+            let last = list(*changes.last().unwrap());
+            // The same once more: the tracker has had its turn after the one before.
+            devices.sync(last).await;
+            let ignored = devices.tracker.subscribe().borrow().clone();
+            assert_eq!(sorted_ids(&ignored), last, "{changes:?}");
+        }
+    }
+
+    /// Another device has changed the same before the sync told of the change made here: then it
+    /// tells of both at once, or of nothing where they cancel out. The server is asked, and once
+    /// more if it did not say.
+    #[tokio::test]
+    async fn an_ignore_that_the_sync_never_tells_of_is_asked_for() {
+        let short = Duration::from_millis(100);
+        for theirs in [&[][..], &[CAROL]] {
+            for refusals in [0, 1] {
+                let mut devices = Devices::new(short).await;
+                devices.here(BOB, true).await;
+                devices.elsewhere(theirs);
+                devices.refusals.store(refusals, Ordering::SeqCst);
+                devices.sync(theirs).await;
+                let shown = devices.shows(theirs).await;
+                assert!(shown, "{theirs:?}, refused {refusals} times");
+            }
+        }
+    }
+
+    #[test]
+    fn an_ignore_that_the_sync_told_of_is_not_asked_for() {
+        let [bob, carol] = [BOB, CAROL].map(|user| OwnedUserId::try_from(user).unwrap());
+        let both = HashSet::from([bob.clone(), carol.clone()]);
+        let mut recent = Recent::new(LOCAL_IGNORE_GRACE);
+        recent.changed(bob.clone(), true, &HashSet::from([bob.clone()]));
+        recent.changed(carol, true, &both);
+        assert!(!recent.told_by(&HashSet::from([bob])));
+        assert!(recent.ask_at.is_some());
+        assert!(recent.told_by(&both));
+        assert!(recent.ask_at.is_none());
+    }
+
     /// Sent all the same, it would be a list of one.
     #[tokio::test]
     async fn an_ignore_list_that_cannot_be_read_is_left_alone() {
@@ -592,8 +877,6 @@ mod tests {
     /// before that.
     #[test]
     fn a_change_of_the_ignore_list_before_the_trackers_first_turn_is_heard_of() {
-        use crate::matrix::spaces::fake;
-
         let runtime = || {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -648,7 +931,6 @@ mod tests {
     /// with nothing found: the popup said "Searching…" until the user typed again.
     #[tokio::test]
     async fn a_user_search_the_server_never_answers_ends_after_its_budget() {
-        use crate::matrix::spaces::fake;
         let server = fake::Server::answering(
             serde_json::json!({ "join": {} }),
             Box::new(|request| {
@@ -691,7 +973,6 @@ mod tests {
     /// Before, nobody was told that the list is not all there is.
     #[tokio::test]
     async fn a_user_search_says_when_the_server_has_more_people() {
-        use crate::matrix::spaces::fake;
         for (given, limited, more) in [
             (0, false, false),
             (3, false, false),
