@@ -7094,8 +7094,14 @@ pub(super) mod tests {
                             power.can_kick_user(me, target),
                             power.can_ban_user(me, target),
                             power.can_unban_user(me, target),
+                            power.can_change_role_of(me, target),
                         ];
-                        let by_member = [joined.removable, joined.bannable, banned.unbannable];
+                        let by_member = [
+                            joined.removable,
+                            joined.bannable,
+                            banned.unbannable,
+                            joined.role_editable,
+                        ];
                         allowed += by_member.iter().filter(|may| **may).count();
                         if by_power != by_member {
                             wrong.push(format!(

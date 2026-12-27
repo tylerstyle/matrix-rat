@@ -3,16 +3,19 @@
 use std::collections::HashSet;
 
 use super::App;
-use super::rooms::NO_ACCOUNT;
 use crate::action::Pane;
 use crate::input::{KeyCode, KeyModifiers};
 use crate::lineedit::EditKeys;
-use crate::matrix::{ManageCmd, MatrixCmd};
+use crate::matrix::MatrixCmd;
 use crate::modal::{Modal, PinnedPopup, ReasonConfirmKind, ReasonConfirmPopup};
 use crate::model::{ItemRef, Message, MsgKind, PinnedMessage, ReadBy, Room, SendState};
 use crate::palette::{ForwardTarget, Palette};
+use crate::person::{self, Doing, Person, PersonStep};
 use crate::text::sanitize_line;
 use crate::time::Instant;
+
+/// The way out of a room, where there is no window with a button for it.
+pub(super) const LEAVE: &str = "/leave";
 
 impl App {
     pub(super) fn can_redact_message(room: &Room, message: &Message) -> bool {
@@ -40,21 +43,21 @@ impl App {
             && message.state == SendState::Sent
     }
 
-    pub(super) fn can_ban_sender(
-        room: &Room,
-        message: &Message,
-        self_user: Option<&str>,
-    ) -> Option<String> {
-        if message.is_system_or_marker() || message.own {
-            return None;
+    /// The sender of `message`, to be banned, or why they cannot be.
+    pub(super) fn sender_to_ban(&self, room: &Room, message: &Message) -> Result<Person, String> {
+        let sender = message.sender_id.as_deref();
+        let Some(user_id) = sender.filter(|_| !message.is_system_or_marker()) else {
+            return Err("No user identity is available for this message".to_owned());
+        };
+        // Whom a ban is for is not left to a name someone else has too.
+        let name = sanitize_line(&message.sender_name());
+        // (What we sent ourselves is ours, whatever the account is called.)
+        let own = message.own.then_some(user_id).or(self.user_id.as_deref());
+        let who = Person::in_room(room, own, user_id, name);
+        match person::refusal(PersonStep::Ban, &who, LEAVE) {
+            Some(why) => Err(person::as_notice(why)),
+            None => Ok(who),
         }
-        let sender_id = message.sender_id.as_ref()?;
-        if self_user == Some(sender_id.as_str()) {
-            return None;
-        }
-        room.power
-            .can_ban_user(self_user, sender_id)
-            .then(|| sender_id.clone())
     }
 
     pub(super) fn open_redact_confirm(&mut self, index: usize) {
@@ -97,23 +100,15 @@ impl App {
         let Some(message) = self.messages().get(index) else {
             return;
         };
-        let Some(user_id) = Self::can_ban_sender(room, message, self.user_id.as_deref()) else {
-            let why = "You cannot ban that member";
-            // (That we cannot ban ourselves does not depend on the room.)
-            let why = match message.own {
-                true => why.to_owned(),
-                false => room.refusal(why),
-            };
-            self.show_toast(why);
-            return;
+        let who = match self.sender_to_ban(room, message) {
+            Ok(who) => who,
+            Err(why) => return self.show_toast(why),
         };
         let room_id = room.id.clone();
-        // Whom a ban is for is not left to a name someone else has too.
-        let display_name = sanitize_line(&message.sender_name());
         self.open_modal(Modal::ReasonConfirm(ReasonConfirmPopup::ban(
             room_id,
-            user_id,
-            display_name,
+            who.user_id,
+            who.name,
         )));
     }
 
@@ -160,10 +155,6 @@ impl App {
         let Some(Modal::ReasonConfirm(popup)) = self.modal.take() else {
             return;
         };
-        let reason = {
-            let trimmed = sanitize_line(popup.reason.as_str()).trim().to_owned();
-            (!trimmed.is_empty()).then_some(trimmed)
-        };
         match popup.kind {
             ReasonConfirmKind::Redact { room_id, item, .. } => {
                 if !self.is_demo() {
@@ -174,7 +165,7 @@ impl App {
                     self.send_matrix(MatrixCmd::Redact {
                         room_id,
                         item,
-                        reason,
+                        reason: person::reason(popup.reason.as_str()),
                     });
                 } else if self.room_id().as_deref() == Some(room_id.as_str())
                     && let Some(idx) = self.messages().iter().position(|m| {
@@ -188,62 +179,24 @@ impl App {
             }
             ReasonConfirmKind::Ban {
                 room_id, user_id, ..
-            } => {
-                if self.is_demo() {
-                    self.show_toast(NO_ACCOUNT);
-                    return;
-                }
-                if !self.worker_live() {
-                    self.show_toast("Not connected; cannot ban user right now");
-                    return;
-                }
-                let request = self.next_request();
-                self.send_matrix(MatrixCmd::Manage(ManageCmd::Ban {
-                    request,
-                    room_id,
-                    user_id,
-                    reason,
-                }));
-            }
+            } => self.moderates(Doing::Ban, room_id, user_id, popup.reason.as_str()),
             ReasonConfirmKind::Kick {
                 room_id, user_id, ..
-            } => {
-                if self.is_demo() {
-                    self.show_toast(NO_ACCOUNT);
-                    return;
-                }
-                if !self.worker_live() {
-                    self.show_toast("Not connected; cannot kick user right now");
-                    return;
-                }
-                let request = self.next_request();
-                self.send_matrix(MatrixCmd::Manage(ManageCmd::Kick {
-                    request,
-                    room_id,
-                    user_id,
-                    reason,
-                }));
-            }
+            } => self.moderates(Doing::Remove, room_id, user_id, popup.reason.as_str()),
             ReasonConfirmKind::Unban {
                 room_id, user_id, ..
-            } => {
-                if self.is_demo() {
-                    self.show_toast(NO_ACCOUNT);
-                    return;
-                }
-                if !self.worker_live() {
-                    self.show_toast("Not connected; cannot unban user right now");
-                    return;
-                }
-                let request = self.next_request();
-                self.send_matrix(MatrixCmd::Manage(ManageCmd::Unban {
-                    request,
-                    room_id,
-                    user_id,
-                    reason,
-                }));
-            }
+            } => self.moderates(Doing::Unban, room_id, user_id, popup.reason.as_str()),
         }
+    }
+
+    /// Sends what the reason window has asked about somebody. The answer comes as a notice.
+    fn moderates(&mut self, doing: Doing, room_id: String, user_id: String, reason: &str) {
+        if !self.worker_live() {
+            return self.show_toast(self.offline_or_demo_reason());
+        }
+        let request = self.next_request();
+        let (command, _) = person::send(doing, request, room_id, user_id, reason);
+        self.send_matrix(command);
     }
 
     pub(super) fn toggle_pin_message(&mut self, index: Option<usize>) {
@@ -1078,6 +1031,35 @@ mod tests {
             panic!("no report form");
         };
         assert_eq!(form.sender_name, "bob (@bob:elsewhere.org)");
+    }
+
+    /// In the words of the commands, whoever the message is from.
+    #[test]
+    fn a_ban_from_a_message_is_refused_with_the_reason() {
+        let (mut app, _terminal, mut commands) = connected();
+        drain_cmds(&mut commands);
+        let mut told = |message: usize, power: RoomPower| {
+            app.on_matrix(MatrixEvent::RoomPower {
+                room_id: ROOM_A.into(),
+                power,
+            });
+            app.toast = None;
+            app.open_ban_confirm_from_message(message);
+            assert!(app.modal.is_none());
+            app.toast.as_ref().map(|toast| toast.0.clone())
+        };
+        let may_not = power(false, false, false, false, false);
+        let why = "You are not allowed to ban bob here";
+        assert_eq!(told(0, may_not.clone()).as_deref(), Some(why));
+        let not_yet = RoomPower {
+            levels_known: false,
+            ..may_not
+        };
+        let why = crate::manage::PERMISSIONS_NOT_YET;
+        assert_eq!(told(0, not_yet).as_deref(), Some(why));
+        let may = power(true, true, true, true, true);
+        assert_eq!(told(1, may).as_deref(), Some("You cannot ban yourself"));
+        assert!(drain_cmds(&mut commands).is_empty());
     }
 
     #[test]

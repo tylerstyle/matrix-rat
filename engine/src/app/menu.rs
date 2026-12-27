@@ -165,9 +165,7 @@ impl App {
         let can_redact_other =
             room.is_some_and(|r| !message.own && Self::can_redact_message(r, message));
         let can_pin = room.is_some_and(|r| Self::can_pin_message(r, message));
-        let can_ban_sender = room
-            .and_then(|r| Self::can_ban_sender(r, message, self.user_id.as_deref()))
-            .is_some();
+        let can_ban_sender = room.is_some_and(|r| self.sender_to_ban(r, message).is_ok());
         let facts = MessageFacts {
             connected: !self.is_demo(),
             in_thread: self.thread_open(),

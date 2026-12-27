@@ -5,6 +5,7 @@
 
 use crate::manage::{BanPrompt, Confirm, PERMISSIONS_NOT_YET, RoleChooser};
 use crate::matrix::{ManageCmd, MatrixCmd, MemberRole, RoomKnockRequest, RoomMember};
+use crate::model::Room;
 use crate::text::sanitize_line;
 
 /// Something to do to somebody.
@@ -131,6 +132,33 @@ impl Person {
         }
     }
 
+    /// Somebody who is only named, by a command or as the sender of a message: what they are in
+    /// the room is not known here.
+    pub fn in_room(room: &Room, own: Option<&str>, user_id: &str, name: String) -> Self {
+        let power = &room.power;
+        let creator = power.is_creator(user_id);
+        Self {
+            user_id: user_id.to_owned(),
+            name,
+            own: own == Some(user_id),
+            creator,
+            level: match creator {
+                true => i64::MAX,
+                false => power.user_level(user_id),
+            },
+            standing: None,
+            may: May {
+                remove: power.can_kick_user(own, user_id),
+                ban: power.can_ban_user(own, user_id),
+                unban: power.can_unban_user(own, user_id),
+                role: power.can_change_role_of(own, user_id),
+                accept: false,
+            },
+            // (Where we are not in the room, there are none on their way.)
+            levels_known: power.levels_known || room.is_pending(),
+        }
+    }
+
     /// Somebody who is not in the room, or of whom nothing is known there: only what is about
     /// our account can be done to them.
     pub fn outside(user_id: &str, name: String, own: bool) -> Self {
@@ -165,24 +193,30 @@ pub fn refusal(step: PersonStep, who: &Person, leave: &str) -> Option<String> {
         Remove | Decline => Some(format!("To go yourself, use {leave}.")),
         Ban | BanKnock => Some("You cannot ban yourself.".to_owned()),
         Ignore | Unignore => Some("You cannot ignore your own account.".to_owned()),
-        Role | Unban | Accept => None,
+        Unban | Accept => Some("That is you.".to_owned()),
+        Role => None,
     };
     if ours.is_some() {
         return ours;
     }
+    // Whoever is only named is told apart by their name, and need not be a member.
+    let whom = |here: &str| match who.standing {
+        Some(_) => here.to_owned(),
+        None => format!("{} here", who.name),
+    };
     let (may, not_allowed) = match step {
         // (That is about our account, not about the room.)
         Ignore | Unignore => return None,
         Ban if who.standing == Some(Standing::Banned) => {
             return Some("This user is already banned.".to_owned());
         }
-        Remove => (who.may.remove, "remove this member"),
-        Ban => (who.may.ban, "ban this member"),
-        BanKnock => (who.may.ban, "ban this user"),
-        Unban => (who.may.unban, "unban this user"),
-        Role => (who.may.role, "change this member's role"),
-        Accept => (who.may.accept, "accept this request"),
-        Decline => (who.may.remove, "decline this request"),
+        Remove => (who.may.remove, format!("remove {}", whom("this member"))),
+        Ban => (who.may.ban, format!("ban {}", whom("this member"))),
+        BanKnock => (who.may.ban, format!("ban {}", whom("this user"))),
+        Unban => (who.may.unban, format!("unban {}", whom("this user"))),
+        Role => (who.may.role, "change this member's role".to_owned()),
+        Accept => (who.may.accept, "accept this request".to_owned()),
+        Decline => (who.may.remove, "decline this request".to_owned()),
     };
     if !who.levels_known {
         Some(PERMISSIONS_NOT_YET.to_owned())
@@ -190,6 +224,14 @@ pub fn refusal(step: PersonStep, who: &Person, leave: &str) -> Option<String> {
         None
     } else {
         Some(format!("You are not allowed to {not_allowed}."))
+    }
+}
+
+/// A [`refusal`] as a notice: without the full stop, but where it is two sentences.
+pub fn as_notice(refusal: String) -> String {
+    match refusal.strip_suffix('.') {
+        Some(alone) if refusal != PERMISSIONS_NOT_YET => alone.to_owned(),
+        _ => refusal,
     }
 }
 
@@ -342,4 +384,77 @@ pub fn send(
         Doing::Ignore(false) => return (MatrixCmd::UnignoreUser { user_id }, "Unignoring…"),
     };
     (MatrixCmd::Manage(command), busy)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bob() -> Person {
+        Person::from_member(
+            &RoomMember {
+                user_id: "@bob:example.org".into(),
+                name: "Bob".into(),
+                removable: true,
+                bannable: true,
+                role_editable: true,
+                ..RoomMember::default()
+            },
+            true,
+        )
+    }
+
+    /// Below everybody else there is no role that we could give.
+    #[test]
+    fn a_list_with_no_role_in_it_does_not_open() {
+        let own = |level| Own {
+            level,
+            ..Own::default()
+        };
+        let opens = |level| match first(PersonStep::Role, &bob(), own(level), "") {
+            Ok(First::Roles(roles)) => Ok(roles.options.len()),
+            Ok(other) => panic!("{other:?}"),
+            Err(why) => Err(why),
+        };
+        assert_eq!(opens(0), Ok(1));
+        let why = "You are not allowed to change this member's role.";
+        assert_eq!(opens(-1), Err(why.to_owned()));
+    }
+
+    #[test]
+    fn a_refusal_as_a_notice_has_no_full_stop_of_its_own() {
+        let mut who = Person {
+            standing: None,
+            may: May::default(),
+            ..bob()
+        };
+        let told = |who: &Person| as_notice(refusal(PersonStep::Ban, who, "/leave").unwrap());
+        assert_eq!(told(&who), "You are not allowed to ban Bob here");
+        who.name = "Bob Jr.".into();
+        assert_eq!(told(&who), "You are not allowed to ban Bob Jr. here");
+        who.levels_known = false;
+        assert_eq!(told(&who), PERMISSIONS_NOT_YET);
+    }
+
+    #[test]
+    fn a_reason_of_blanks_is_none() {
+        assert_eq!(reason("  \t "), None);
+        assert_eq!(reason(" too\nloud "), Some("too loud".to_owned()));
+    }
+
+    #[test]
+    fn a_step_prints_nobody() {
+        let own = Own {
+            level: 100,
+            ..Own::default()
+        };
+        let steps = [PersonStep::Remove, PersonStep::Ban, PersonStep::Role];
+        let printed = format!(
+            "{:?} {:?}",
+            bob(),
+            steps.map(|it| first(it, &bob(), own, ""))
+        );
+        assert!(!printed.to_lowercase().contains("bob"), "{printed}");
+        assert!(!printed.contains("example.org"), "{printed}");
+    }
 }

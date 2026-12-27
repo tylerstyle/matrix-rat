@@ -1301,7 +1301,8 @@ Ban
   ThenNotKnown: reason > Banning… + Ban(reason: true)
 Unban
   Allowed, Banned: asks > Unbanning… + Unban(reason: false)
-  NotAllowed, Creator, Myself, Invited: You are not allowed to unban this user.
+  NotAllowed, Creator, Invited: You are not allowed to unban this user.
+  Myself: That is you.
   NotKnown: This room's permissions have not arrived yet. Try again in a moment.
   Offline, ThenOffline: asks > Not connected; try again once reconnected.
   Demo: asks > The demo has no account to do this with.
