@@ -954,7 +954,7 @@ def check_dist(
         if len(csp_metas) != 1:
             errors.append(f"expected 1 Content-Security-Policy meta tag, found {len(csp_metas)}")
         elif (csp_metas[0].get("content") or "") != EXPECTED_CSP:
-            errors.append("Content-Security-Policy does not match docs/WEB-PHASE-2.md §5")
+            errors.append("Content-Security-Policy does not match docs/developers/WEB-PHASE-2.md §5")
         else:
             seen_csp = False
             for tag, attrs in inspector.events:

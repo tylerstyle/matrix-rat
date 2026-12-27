@@ -1,4 +1,4 @@
-//! Step 5 inventory tests (`docs/WEB-PHASE-2.md` §3 "Two tests keep it so"):
+//! Step 5 inventory tests (`docs/developers/WEB-PHASE-2.md` §3 "Two tests keep it so"):
 //!
 //! 1. Every action in `keymap::ACTIONS` has a way on a phone: a default key a phone
 //!    keyboard or the key bar has (no Esc, Ctrl or Alt), the command palette, or an
@@ -131,7 +131,7 @@ fn border_footer(label: &str, app: &App, terminal: &Terminal<TestBackend>, row: 
 
 /// Actions whose default keys all require Esc, Ctrl, Alt, or a non-phone key (F-keys,
 /// PgUp/PgDn, Del, Home/End, Shift-Tab, Shift-Enter) and that the command palette leaves
-/// out, with the tap/gesture way that reaches each (`docs/WEB-PHASE-2.md` §3). Where
+/// out, with the tap/gesture way that reaches each (`docs/developers/WEB-PHASE-2.md` §3). Where
 /// that way is a tap target, its `HitId` is checked in rendered demo frames: the first
 /// in a wide one (160 columns), the second on a phone (40 columns: the chat, or the room
 /// list shown in its place).

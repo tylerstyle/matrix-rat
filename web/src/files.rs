@@ -1,4 +1,4 @@
-//! Pure rules for files in the browser (docs/WEB-PHASE-2.md §4): picker attributes,
+//! Pure rules for files in the browser (docs/developers/WEB-PHASE-2.md §4): picker attributes,
 //! pre-read size checks against what the app sends (`App::send_limit`: 100 MiB, or the
 //! server's limit where that is smaller) and what it reads whole ([`read_whole`]),
 //! fallback names for unnamed pasted files, drag-type detection and download defaults.

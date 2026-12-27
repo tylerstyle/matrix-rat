@@ -4,7 +4,7 @@
 
 [graph]
 # What is released: Linux on the two architectures the archives are built for, and the
-# browser build (docs/WEB-PHASE-2.md).
+# browser build (docs/developers/WEB-PHASE-2.md).
 targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "wasm32-unknown-unknown"]
 
 [advisories]

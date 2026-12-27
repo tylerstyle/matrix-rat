@@ -1,6 +1,6 @@
 //! The mouse, wheel and touch on the grid: the cell under a point, the buttons, the wheel
 //! (pixel, line and page modes brought to lines) and touch gestures (tap, long press,
-//! vertical swipe) (docs/WEB-PHASE-2.md §2, "Keys and mouse").
+//! vertical swipe) (docs/developers/WEB-PHASE-2.md §2, "Keys and mouse").
 
 use matrix_rat_engine::engine::{KeyModifiers, MouseButton};
 

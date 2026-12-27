@@ -1,4 +1,4 @@
-//! Big and spilled files in the browser, the app's side (PLAN §6.1 item 10). A file the
+//! Big and spilled files in the browser, the app's side. A file the
 //! page holds ([`PickedFile`], either over [`crate::files::BIG_FILE`] or spilled past the
 //! 20 MB cumulative in-memory batch budget) is sent around the send queue
 //! (`matrix::big_upload`) strictly one at a time in pick order: until its message is in

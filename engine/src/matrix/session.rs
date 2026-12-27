@@ -3932,7 +3932,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
     }
 
-    /// A store set aside by a login of the same device, moved back by hand as the README
+    /// A store set aside by a login of the same device, moved back by hand as docs/SETTINGS.md
     /// says, opens with the passphrase in its own keyring entry, also after its tokens
     /// are saved again.
     #[tokio::test]

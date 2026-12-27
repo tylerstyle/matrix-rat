@@ -10,7 +10,7 @@ publish = false
 
 # A cdylib for the page (trunk and wasm-bindgen make the browser's module of it), and an
 # rlib, so that the pure modules (the keys, the cell under the pointer, the storage over
-# a map) build and are tested natively in `cargo test --workspace` (docs/WEB-PHASE-2.md
+# a map) build and are tested natively in `cargo test --workspace` (docs/developers/WEB-PHASE-2.md
 # §1, §6). What touches the page is `cfg(target_family = "wasm")`.
 [lib]
 crate-type = ["cdylib", "rlib"]

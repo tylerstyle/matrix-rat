@@ -1,4 +1,4 @@
-//! Visual viewport tracking and grid dimension geometry (docs/WEB-PHASE-2.md §3, "The
+//! Visual viewport tracking and grid dimension geometry (docs/developers/WEB-PHASE-2.md §3, "The
 //! grid follows the visual viewport", §6).
 //!
 //! Mobile browsers (especially iOS Safari) open the soft keyboard over the page and shrink

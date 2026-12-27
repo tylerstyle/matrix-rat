@@ -1,4 +1,4 @@
-//! One page of matrix-rat runs the session on an origin (docs/WEB-PHASE-2.md §2, "One
+//! One page of matrix-rat runs the session on an origin (docs/developers/WEB-PHASE-2.md §2, "One
 //! page"): two tabs or windows (or a tab and the installed app) on one record, one
 //! rotating refresh token and one crypto store would spend each other's tokens and fork
 //! the device's keys. The Web Locks API keeps them apart:

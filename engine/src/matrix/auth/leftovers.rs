@@ -1,5 +1,5 @@
 //! One-time cleanup of the phase 1 test build's leftovers on the same origin
-//! (docs/WEB-PHASE-2.md §2, "The test build's leftovers on the same origin, at the first
+//! (docs/developers/WEB-PHASE-2.md §2, "The test build's leftovers on the same origin, at the first
 //! start"):
 //!
 //! - `localStorage`: `mrw.session`, `mrw.passphrase`, and (from earlier test builds)

@@ -29,7 +29,7 @@ impl Platform {
     }
 
     /// Whether room key export/import to and from local files is available on this
-    /// platform (`docs/WEB-PHASE-2.md` §4). False on [`Platform::Browser`], where the
+    /// platform (`docs/developers/WEB-PHASE-2.md` §4). False on [`Platform::Browser`], where the
     /// SDK has no file export/import and keys come from key backup.
     pub fn has_key_files(self) -> bool {
         !self.is_browser()
@@ -44,11 +44,12 @@ impl Platform {
     }
 }
 
-/// Why room key export and import are greyed out in the browser (`docs/WEB-PHASE-2.md` §4).
+/// Why room key export and import are greyed out in the browser
+/// (`docs/developers/WEB-PHASE-2.md` §4).
 pub const BROWSER_KEYS_UNAVAILABLE: &str =
     "Not available in the browser: use the terminal app or another client";
 
-/// The 13 actions hidden on [`Platform::Browser`] (`docs/WEB-PHASE-2.md` §3; since
+/// The 13 actions hidden on [`Platform::Browser`] (`docs/developers/WEB-PHASE-2.md` §3; since
 /// 1.4 the page plays voice and audio messages itself, so playing, pausing and seeking
 /// are offered there). Kept in one place so the palette, the help, the menus, the
 /// key-bindings editor and the inventory tests cannot drift apart.
@@ -68,7 +69,7 @@ pub(crate) const BROWSER_HIDDEN_ACTIONS: [Action; 13] = [
     Action::OpenExternal,
 ];
 
-/// The 11 settings rows hidden on [`Platform::Browser`] (`docs/WEB-PHASE-2.md` §3).
+/// The 11 settings rows hidden on [`Platform::Browser`] (`docs/developers/WEB-PHASE-2.md` §3).
 /// Kept in one place so the settings menu, the command palette and the tests share
 /// the same list.
 pub(crate) const BROWSER_HIDDEN_SETTINGS: [Setting; 11] = [
@@ -85,7 +86,7 @@ pub(crate) const BROWSER_HIDDEN_SETTINGS: [Setting; 11] = [
     Setting::SummaryCommand,
 ];
 
-/// The settings rows only the browser offers (`docs/WEB-PHASE-3.md`, "Enter on phones",
+/// The settings rows only the browser offers (`docs/developers/WEB-PHASE-3.md`, "Enter on phones",
 /// "Text size by pinching", "Record voice messages", `Connection`, "Notifications when
 /// closed"): absent from the terminal's settings menu, palette and help; a value of one
 /// in a native configuration file is read and ignored there.
