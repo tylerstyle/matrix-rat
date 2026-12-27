@@ -4344,7 +4344,7 @@ impl Worker {
                                 keys_went_up,
                                 std::sync::Arc::clone(&self.fenced),
                                 verifier.own_keys(),
-                                self.options.sign_pauses,
+                                own_keys::Waits::new(self.options.sign_pauses),
                             ));
                             // The session works, and the clock is right enough for a server's
                             // certificate: old logins kept beside it may go.

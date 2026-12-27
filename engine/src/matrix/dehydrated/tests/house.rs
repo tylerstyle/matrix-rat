@@ -81,6 +81,12 @@ pub struct Trouble {
     pub drops_device_keys: bool,
     /// Whatever it does with them, it answers that it is in trouble.
     pub unsure_of_device_keys: bool,
+    /// Whatever it does with them, it answers nothing at all.
+    pub silent_device_keys: bool,
+    /// It gives them out only once a device has asked for its own so many times.
+    pub slow_device_keys: usize,
+    /// Once they came, it does not say any more which keys the account has.
+    pub no_keys_after: bool,
     /// Asked for the account's keys, it answers nothing at all.
     pub silent_keys: bool,
     /// Asked for them, it answers that it could not reach the account's server, and names no
@@ -106,6 +112,9 @@ pub struct State {
     /// How often signatures came in, and how often it was asked for keys.
     signatures: usize,
     queries: usize,
+    /// How often a device asked for its own keys, which the SDK never does, and got what there
+    /// was to say.
+    pub own_looks: usize,
     /// The devices' own keys, each time that they were sent.
     pub sent_keys: Vec<Value>,
     /// How often one-time keys were sent.
@@ -248,7 +257,7 @@ impl State {
                     let why = json!({ "errcode": why, "error": "-" });
                     return Some(Reply::Status(status, why.to_string()));
                 }
-                let there = if self.trouble.late_keys > 0 {
+                let there = if self.trouble.late_keys > 0 || self.trouble.slow_device_keys > 0 {
                     &mut self.coming
                 } else {
                     &mut self.devices
@@ -258,6 +267,9 @@ impl State {
                 }
                 if self.trouble.unsure_of_device_keys {
                     return Some(Reply::Status(502, String::new()));
+                }
+                if self.trouble.silent_device_keys {
+                    return Some(Reply::Never);
                 }
             }
             return json(json!({ "one_time_key_counts": { "signed_curve25519": 50 } }));
@@ -308,10 +320,20 @@ impl State {
         }
         if path.ends_with("/keys/query") {
             self.queries += 1;
+            let one = body["device_keys"][fake::ME].as_array();
+            if one.is_some_and(|ids| !ids.is_empty()) {
+                self.own_looks += 1;
+                if self.trouble.slow_device_keys > 0 && !self.coming.is_empty() {
+                    self.trouble.slow_device_keys -= 1;
+                    if self.trouble.slow_device_keys == 0 {
+                        self.devices.append(&mut self.coming);
+                    }
+                }
+            }
             if self.trouble.silent_keys {
                 return Some(Reply::Never);
             }
-            if self.trouble.no_keys {
+            if self.trouble.no_keys || self.trouble.no_keys_after && !self.sent_keys.is_empty() {
                 return Some(refused());
             }
             if self.trouble.unreached_keys {

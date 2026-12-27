@@ -29,8 +29,22 @@ use crate::{logsafe, rt};
 /// All of it together, also when the server does not answer.
 const TIME: Duration = Duration::from_secs(30);
 
-/// For the keys to go up. They go once: whether they arrived is asked, not tried again.
-const UPLOAD: Duration = Duration::from_secs(10);
+/// How long the look waits: shorter in a test.
+#[derive(Clone, Copy)]
+pub(super) struct Waits<'a> {
+    /// Before each question whether something has arrived.
+    pub pauses: &'a [Duration],
+    /// For one answer of the server. Kept here: in the browser the SDK does not apply a
+    /// request's own timeout.
+    pub answer: Duration,
+}
+
+impl<'a> Waits<'a> {
+    pub(super) fn new(pauses: &'a [Duration]) -> Self {
+        let answer = Duration::from_secs(10);
+        Self { pauses, answer }
+    }
+}
 
 /// Whether others can encrypt for this device, by what the server has of its keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -116,43 +130,49 @@ enum OnServer {
 
 /// To be run once a session, in the background, after the first answer of the sync: looks
 /// whether the server has this device's keys, and then to its signature, which the server can
-/// only put on keys it has ([`sign_after_start`]). `went_up`: [`went_up_before`]. `pauses` are
-/// before each question whether something has arrived.
+/// only put on keys it has ([`sign_after_start`]). `went_up`: [`went_up_before`].
 pub(super) async fn after_start(
     client: Client,
     crypto: CryptoHandle,
     went_up: bool,
     fenced: Arc<AtomicBool>,
     found: Found,
-    pauses: &[Duration],
+    waits: Waits<'_>,
 ) {
+    // Another page has this device then, and looks for itself.
+    let fenced = || fenced.load(Ordering::SeqCst) || super::is_browser_write_fenced_any();
     if went_up {
         let work = async {
-            let looking = look(&client, &crypto, &fenced, &found, pauses);
+            let looking = look(&client, &crypto, &fenced, &found, waits);
             if rt::timeout(TIME, looking).await.is_err() {
                 tracing::info!("no answer in time about this device's own keys");
             }
         };
         crate::reply_guard::run_or_reply_on_panic("own_keys::look", work, || {}).await;
     }
-    sign_after_start(client, pauses).await;
+    if !fenced() && !found.get().missing() {
+        sign_after_start(client, waits.pauses).await;
+    }
 }
 
 /// One look, and at most one time that the keys are sent. Without a clear answer nothing is
-/// said and nothing is sent: the next start looks again.
-async fn look(
+/// said and nothing is sent: the next start looks again. `fenced` is asked right before
+/// anything is written, here or on the server.
+pub(super) async fn look(
     client: &Client,
     crypto: &CryptoHandle,
-    fenced: &AtomicBool,
+    fenced: &(impl Fn() -> bool + Sync),
     found: &Found,
-    pauses: &[Duration],
+    waits: Waits<'_>,
 ) {
-    // Another page has this device then, and looks for itself.
-    let fenced = || fenced.load(Ordering::SeqCst) || super::is_browser_write_fenced_any();
     let Some(own) = stored(client, crypto).await else {
         return;
     };
-    match on_server(client, &own).await {
+    let theirs = on_server(client, &own, waits.answer).await;
+    if fenced() {
+        return;
+    }
+    match theirs {
         None | Some(OnServer::Ours) => return,
         Some(OnServer::Others) => {
             tracing::warn!(
@@ -162,14 +182,11 @@ async fn look(
         }
         Some(OnServer::Nothing) => found.set(OwnKeys::Gone),
     }
-    if fenced() {
-        return;
-    }
-    // With the device its one-time keys went. Said before anything is sent: the SDK keeps it, so
-    // that they come back also if this ends between the upload and its answer.
-    if crypto.no_one_time_keys_left().await {
-        found.hurry.notify_one();
-    }
+    // With the device its one-time keys went. Said before anything is sent, and the SDK keeps
+    // it: should this end between the upload and its answer, the next start finds the device's
+    // keys there and has no reason to say it. (If they do not arrive, new one-time keys go up all
+    // the same, with the sync. Nobody asks for those of a device that is not there.)
+    crypto.no_one_time_keys_left().await;
     if fenced() {
         return;
     }
@@ -177,30 +194,38 @@ async fn look(
     // them.)
     let mut request = upload_keys::v3::Request::new();
     request.device_keys = Some(own.to_raw());
-    let once = client.request_config().disable_retry().timeout(UPLOAD);
-    let sent = client.send(request).with_request_config(once).await;
-    if let Err(err) = &sent {
-        tracing::warn!(why = %logsafe::kind(err), "the server lost this device's keys, and did not say that it has them again");
+    let once = client.request_config().disable_retry();
+    let sending = client.send(request).with_request_config(once);
+    let sent = rt::timeout(waits.answer, sending).await;
+    let why = match &sent {
+        Ok(Ok(_)) => None,
+        Ok(Err(err)) => Some(logsafe::kind(err)),
+        Err(_) => Some(logsafe::TIMED_OUT),
+    };
+    if let Some(why) = why {
+        tracing::warn!(%why, "the server lost this device's keys, and did not say that it has them again");
     }
-    let taken = match sent.as_ref().map_err(refused) {
-        Ok(_) => true,
+    let taken = match sent.as_ref().map(|answer| answer.as_ref().map_err(refused)) {
+        Ok(Ok(_)) => true,
         // The session ended, which is told in its own way.
-        Err(Some(401)) => return found.set(OwnKeys::There),
-        Err(Some(400 | 403)) => {
+        Ok(Err(Some(401))) => return found.set(OwnKeys::There),
+        Ok(Err(Some(400 | 403))) => {
             tracing::warn!("nobody can encrypt for this device. {ONLY_A_NEW_LOGIN}");
             return found.set(OwnKeys::Lost);
         }
         // (They can have arrived all the same.)
-        Err(_) => false,
+        Ok(Err(_)) | Err(_) => false,
     };
     let mut there = None;
-    for pause in pauses {
+    for pause in waits.pauses {
         rt::sleep(*pause).await;
-        there = on_server(client, &own).await;
+        there = on_server(client, &own, waits.answer).await;
         if there == Some(OnServer::Ours) {
             tracing::warn!(
                 "the server had lost this device's keys and has them again: what was sent meanwhile stays unreadable here, unless the key backup has its keys"
             );
+            // The new one-time keys go now, and not only when the sync is next answered.
+            found.hurry.notify_one();
             return found.set(OwnKeys::SentAgain);
         }
     }
@@ -260,15 +285,19 @@ fn is(one: &DeviceKeys, own: &DeviceKeys) -> bool {
 /// By the server's own words: the SDK keeps this device in its store as it is, whatever the
 /// server says of it. `None` where that cannot be told: there was no answer, or it was not the
 /// one for this account (the one server that is asked for is among those that failed).
-async fn on_server(client: &Client, own: &DeviceKeys) -> Option<OnServer> {
+async fn on_server(client: &Client, own: &DeviceKeys, limit: Duration) -> Option<OnServer> {
     let mut request = get_keys::v3::Request::new();
     request
         .device_keys
         .insert(own.user_id.clone(), vec![own.device_id.clone()]);
-    let answer = match client.send(request).await {
-        Ok(answer) => answer,
-        Err(err) => {
+    let answer = match rt::timeout(limit, client.send(request)).await {
+        Ok(Ok(answer)) => answer,
+        Ok(Err(err)) => {
             tracing::info!(why = %logsafe::kind(&err), "could not look for this device's own keys");
+            return None;
+        }
+        Err(_) => {
+            tracing::info!(why = %logsafe::TIMED_OUT, "could not look for this device's own keys");
             return None;
         }
     };
