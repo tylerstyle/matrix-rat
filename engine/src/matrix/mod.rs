@@ -8779,7 +8779,7 @@ mod tests {
         assert_eq!(format!("{:?}", MatrixCmd::WaitedTold), "WaitedTold");
         let event = MatrixEvent::Queued {
             request: Some(7),
-            queued: Queued::Something,
+            queued: Queued::Something(4711),
         };
         assert_eq!(format!("{event:?}"), "Queued(Something)");
         assert_eq!(event.describe(), "Queued(Something)");

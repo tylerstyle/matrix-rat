@@ -419,8 +419,8 @@ async fn ends_as_two_wait(cast: &Cast, app: &mut App) -> Result<String, String> 
     for text in WAITED {
         write(app, &id, text).await?;
     }
-    if queued(app).await? != Queued::Something {
-        return Err("a logout would not say that something waits".to_owned());
+    if queued(app).await? != Queued::Something(WAITED.len()) {
+        return Err("a logout would not say how many wait".to_owned());
     }
     sign_others_out(&elsewhere, &cast.ann, &stay).await?;
     stage("mend").await?;

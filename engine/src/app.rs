@@ -126,8 +126,8 @@ use crate::input::{
 use crate::keymap::{self, Context, Keymap};
 use crate::lineedit::{EditKeys, EditOutcome, LineEdit};
 use crate::matrix::{
-    MatrixCmd, MatrixEvent, MatrixHandle, Queued, Recovered, RecoveryStatus, RoomCategory,
-    RoomSummary, SyncStatus,
+    MatrixCmd, MatrixEvent, MatrixHandle, Recovered, RecoveryStatus, RoomCategory, RoomSummary,
+    SyncStatus,
 };
 use crate::modal::{
     EmojiPicker, LoginForm, Modal, Pick, ReportForm, Setting, SettingKind, SettingsMenu,
@@ -412,7 +412,6 @@ pub enum UpdateBanner {
 }
 
 /// What the logout's confirmation says it loses (`App::logout_losses`).
-const LOGOUT_UNSENT: &str = "Some messages are not sent yet: logging out drops them.";
 const LOGOUT_NO_BACKUP: &str = "Key backup is not on: encrypted messages read here may not \
      open again after logging out.";
 const LOGOUT_EARLIER_STORE: &str = "Logging out also deletes the store kept here from an \
@@ -420,8 +419,6 @@ const LOGOUT_EARLIER_STORE: &str = "Logging out also deletes the store kept here
 /// The logout's question says this too where the worker found it so.
 pub(crate) const LOGOUT_CAUGHT: &str = "Messages sent while you are logged out are caught: \
      your recovery key fetches them.";
-const LOGOUT_UNSENT_NO_BACKUP: &str = "Some messages are not sent yet, and key backup is not \
-     on: logging out drops them, and encrypted messages read here may not open again.";
 
 /// The status line's note while the session's refreshed tokens are not saved.
 const SESSION_UNSAVED: &str = "session not saved: trying again";
@@ -3742,7 +3739,7 @@ impl App {
     /// The same in few words, for where these have no room.
     pub(crate) fn logout_offer_in_short(&self) -> String {
         let mut offer = LoginForm::LOGOUT_OFFER_SHORT.to_owned();
-        for lost in [self.unsent_lost(), self.old_stores_lost()]
+        for lost in [self.unsent_in_short(), self.old_stores_lost()]
             .into_iter()
             .flatten()
         {
@@ -3755,21 +3752,11 @@ impl App {
     /// What a logout at the login screen loses beside what it always says there: what
     /// still waits to be sent, and the stores of earlier logins.
     pub(crate) fn losses_at_login(&self) -> Option<String> {
-        let unsent = self.loses_unsent().then(|| LOGOUT_UNSENT.to_owned());
+        let unsent = self.unsent_words();
+        let unsent = unsent.map(|(some, them)| format!("{some}: logging out drops {them}."));
         let lost = [unsent, self.earlier_stores_lost()];
         let lost: Vec<String> = lost.into_iter().flatten().collect();
         (!lost.is_empty()).then(|| lost.join(" "))
-    }
-
-    /// Whether messages go with a logout that are not sent yet. (Where nobody knows, it is not
-    /// said that nothing is lost.)
-    fn loses_unsent(&self) -> bool {
-        self.unsent() != Queued::Nothing
-    }
-
-    /// The same, in few words.
-    fn unsent_lost(&self) -> Option<String> {
-        self.loses_unsent().then(|| "unsent messages".to_owned())
     }
 
     /// The stores that go with a logout, in few words.
@@ -3800,15 +3787,18 @@ impl App {
     /// set aside at earlier logins of the account. None when it loses only what the
     /// setting's hint says.
     pub(crate) fn logout_losses(&self) -> Option<String> {
-        let lost = match self.lost_by_logout() {
-            (false, false) => None,
-            (true, false) => Some(LOGOUT_UNSENT),
-            (false, true) => Some(LOGOUT_NO_BACKUP),
-            (true, true) => Some(LOGOUT_UNSENT_NO_BACKUP),
+        let lost = match (self.unsent_words(), self.loses_keys()) {
+            (None, false) => None,
+            (Some((some, them)), false) => Some(format!("{some}: logging out drops {them}.")),
+            (None, true) => Some(LOGOUT_NO_BACKUP.to_owned()),
+            (Some((some, them)), true) => Some(format!(
+                "{some}, and key backup is not on: logging out drops {them}, and encrypted \
+                 messages read here may not open again."
+            )),
         };
         match (lost, self.earlier_stores_lost()) {
             (None, None) => None,
-            (Some(lost), None) => Some(lost.to_owned()),
+            (Some(lost), None) => Some(lost),
             (None, Some(earlier)) => Some(earlier),
             (Some(lost), Some(earlier)) => Some(format!("{lost} {earlier}")),
         }
@@ -3817,27 +3807,23 @@ impl App {
     /// The same losses as [`App::logout_losses`] names, in few words, for where its
     /// sentences have no room.
     pub(crate) fn logout_losses_in_short(&self) -> Option<String> {
-        let (_, no_backup) = self.lost_by_logout();
         let lost = [
-            self.unsent_lost(),
-            no_backup.then(|| "keys (no backup)".to_owned()),
+            self.unsent_in_short(),
+            self.loses_keys().then(|| "keys (no backup)".to_owned()),
             self.old_stores_lost(),
         ];
         let lost: Vec<String> = lost.into_iter().flatten().collect();
         (!lost.is_empty()).then(|| format!("Lost: {}", lost.join(", ")))
     }
 
-    /// Whether a logout loses messages not sent yet, and whether it loses the keys, since
-    /// key backup is known not to be on.
-    fn lost_by_logout(&self) -> (bool, bool) {
-        let unsent = self.loses_unsent();
-        let no_backup = self.verify.security.is_some_and(|security| {
+    /// Whether a logout loses the keys, since key backup is known not to be on.
+    fn loses_keys(&self) -> bool {
+        self.verify.security.is_some_and(|security| {
             !matches!(
                 security.backup,
                 crate::matrix::BackupStatus::Enabled | crate::matrix::BackupStatus::Downloading
             )
-        });
-        (unsent, no_backup)
+        })
     }
 
     /// The user logs out: what the account kept in the storage goes, with everything

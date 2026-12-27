@@ -326,7 +326,7 @@ samples! {
         });
         vec![MatrixEvent::Queued {
             request,
-            queued: crate::matrix::Queued::Something,
+            queued: crate::matrix::Queued::Something(3),
         }]
     };
     LoggedOut => |_| vec![MatrixEvent::LoggedOut];

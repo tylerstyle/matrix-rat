@@ -428,7 +428,7 @@ async fn what_waited_at_a_soft_logout_goes_out_after_the_login() {
 
 /// What a user reads at "Log out", in the settings or in the form for a login again.
 fn warns(app: &App) -> bool {
-    let says = |words: String| words.contains("not sent yet");
+    let says = |words: String| words.contains("1 message is not sent yet");
     match at_the_login(app) {
         true => says(app.logout_offer()),
         false => app.logout_losses().is_some_and(says),

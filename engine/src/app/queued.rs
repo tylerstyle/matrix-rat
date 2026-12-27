@@ -64,7 +64,30 @@ impl App {
         }
     }
 
-    /// Whether something waits to be sent, or a change to it, or a file is on its way: as the
+    /// What waits to be sent, for the beginning of a sentence, and how the sentence goes on
+    /// about it. (Where nobody knows, it does not say that nothing does.)
+    pub(super) fn unsent_words(&self) -> Option<(String, &'static str)> {
+        Some(match self.unsent() {
+            Queued::Nothing => return None,
+            Queued::Unknown => ("Some messages may not be sent yet".to_owned(), "them"),
+            Queued::Something(0) => ("Some messages are not sent yet".to_owned(), "them"),
+            Queued::Something(1) => ("1 message is not sent yet".to_owned(), "it"),
+            Queued::Something(n) => (format!("{n} messages are not sent yet"), "them"),
+        })
+    }
+
+    /// The same, in few words.
+    pub(super) fn unsent_in_short(&self) -> Option<String> {
+        Some(match self.unsent() {
+            Queued::Nothing => return None,
+            Queued::Unknown => "maybe unsent messages".to_owned(),
+            Queued::Something(0) => "unsent messages".to_owned(),
+            Queued::Something(1) => "1 unsent message".to_owned(),
+            Queued::Something(n) => format!("{n} unsent messages"),
+        })
+    }
+
+    /// What waits to be sent, changes to messages and files on their way with it: as the
     /// worker said, and what the app knows since.
     pub(super) fn unsent(&self) -> Queued {
         let waiting = |messages: &[Message]| {
@@ -76,8 +99,7 @@ impl App {
         let is_open = |room: &&Room| Some(room.id.as_str()) == open;
         // A room whose thread is open keeps its own messages beside the thread's.
         let in_room = self.threads.open.as_ref();
-        let here = self.sends_out()
-            || in_room.is_some_and(|view| waiting(view.room_messages()))
+        let here = in_room.is_some_and(|view| waiting(view.room_messages()))
             || rooms
                 .find(is_open)
                 .is_some_and(|room| waiting(&room.messages));
@@ -86,12 +108,15 @@ impl App {
             false => self.queued.said,
         };
         match said {
-            _ if here => Queued::Something,
+            // Not in the queue yet, and in no number.
+            _ if self.sends_out() => Queued::Something(0),
+            Queued::Something(_) => said,
+            _ if here => Queued::Something(0),
             // Of a room that is not open the app has what it saw there last.
             Queued::Unknown if self.rooms.iter().any(|room| waiting(&room.messages)) => {
-                Queued::Something
+                Queued::Something(0)
             }
-            Queued::Unknown | Queued::Nothing | Queued::Something => said,
+            Queued::Unknown | Queued::Nothing => said,
         }
     }
 }
@@ -142,6 +167,11 @@ mod tests {
         losses.is_some_and(|losses| losses.contains("not sent yet"))
     }
 
+    fn may_warn(app: &App) -> bool {
+        let losses = app.logout_losses();
+        losses.is_some_and(|losses| losses.contains("may not be sent yet"))
+    }
+
     /// The app has nothing of a room it has not opened since the start. The settings ask when
     /// they open, so that the answer is there before "Log out" is pressed.
     #[test]
@@ -152,7 +182,7 @@ mod tests {
             panic!("not asked once");
         };
         // (Nobody knows yet: that nothing is lost would be a guess.)
-        assert!(warns(&app));
+        assert!(may_warn(&app));
         answer(&mut app, request, Queued::Nothing);
         assert_eq!(app.logout_losses(), None);
         app.modal = None;
@@ -160,8 +190,59 @@ mod tests {
         let [request] = asked(&mut commands)[..] else {
             panic!("not asked anew");
         };
-        answer(&mut app, request, Queued::Something);
+        answer(&mut app, request, Queued::Something(1));
         assert!(warns(&app));
+    }
+
+    /// In full and in short, at the settings and at the login.
+    #[test]
+    fn a_logout_says_how_many_messages_it_drops_or_that_nobody_knows() {
+        let (mut app, _commands) = connected();
+        let request = None;
+        for (queued, long, short) in [
+            (
+                Queued::Unknown,
+                "Some messages may not be sent yet: logging out drops them.",
+                "maybe unsent messages",
+            ),
+            (
+                Queued::Something(0),
+                "Some messages are not sent yet: logging out drops them.",
+                "unsent messages",
+            ),
+            (
+                Queued::Something(1),
+                "1 message is not sent yet: logging out drops it.",
+                "1 unsent message",
+            ),
+            (
+                Queued::Something(12),
+                "12 messages are not sent yet: logging out drops them.",
+                "12 unsent messages",
+            ),
+        ] {
+            app.on_matrix(MatrixEvent::Queued { request, queued });
+            assert_eq!(app.logout_losses().as_deref(), Some(long));
+            let lost = app.logout_losses_in_short();
+            assert_eq!(lost.unwrap(), format!("Lost: {short}"));
+            assert_eq!(app.losses_at_login().as_deref(), Some(long));
+            let offer = app.logout_offer_in_short();
+            assert!(offer.ends_with(&format!(", {short}")), "{offer}");
+        }
+        // Without key backup it is one sentence with that.
+        app.on_matrix(MatrixEvent::Security(Security {
+            backup: BackupStatus::Inactive,
+            ..Security::default()
+        }));
+        let queued = Queued::Something(1);
+        app.on_matrix(MatrixEvent::Queued { request, queued });
+        assert_eq!(
+            app.logout_losses().as_deref(),
+            Some(
+                "1 message is not sent yet, and key backup is not on: logging out drops it, and \
+                 encrypted messages read here may not open again."
+            )
+        );
     }
 
     /// The store cannot be read: the user hears of messages that may be lost.
@@ -171,7 +252,7 @@ mod tests {
         app.ask_queued();
         let request = asked(&mut commands)[0];
         answer(&mut app, request, Queued::Unknown);
-        assert!(warns(&app));
+        assert!(may_warn(&app));
         // The demo has no worker, and sends nothing.
         (app.is_demo, app.matrix) = (true, None);
         assert_eq!(app.logout_losses(), None);
@@ -185,7 +266,7 @@ mod tests {
         let [first, second] = asked(&mut commands)[..] else {
             panic!("not asked twice");
         };
-        answer(&mut app, second, Queued::Something);
+        answer(&mut app, second, Queued::Something(2));
         answer(&mut app, first, Queued::Nothing);
         assert!(warns(&app));
         app.reset_session();
@@ -222,7 +303,7 @@ mod tests {
         let (mut app, mut commands) = connected();
         app.perform(Action::OpenSettings);
         let first = asked(&mut commands);
-        answer(&mut app, first[0], Queued::Something);
+        answer(&mut app, first[0], Queued::Something(1));
         clock.pass(AGAIN);
         app.on_tick();
         assert_eq!(asked(&mut commands).len(), 0, "nobody is at \"Log out\"");
@@ -261,18 +342,18 @@ mod tests {
             },
             reason: "Log in again.".to_owned(),
         });
-        let warned = |app: &App| app.logout_offer().contains("not sent yet");
         answer(&mut app, late, Queued::Nothing);
-        assert!(warned(&app));
+        assert!(app.logout_offer().contains("may not be sent yet"));
         let request = None;
-        for (queued, warns) in [
-            (Queued::Something, true),
-            (Queued::Unknown, true),
-            (Queued::Nothing, false),
+        for (queued, says) in [
+            (Queued::Something(2), "2 messages are not sent yet"),
+            (Queued::Unknown, "may not be sent yet"),
         ] {
             app.on_matrix(MatrixEvent::Queued { request, queued });
-            assert_eq!(warned(&app), warns, "{queued:?}");
+            assert!(app.logout_offer().contains(says), "{queued:?}");
         }
+        let queued = Queued::Nothing;
+        app.on_matrix(MatrixEvent::Queued { request, queued });
         assert_eq!(app.logout_offer(), LoginForm::LOGOUT_OFFER);
     }
 }

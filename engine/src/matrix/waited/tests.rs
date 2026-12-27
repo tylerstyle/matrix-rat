@@ -448,6 +448,9 @@ async fn what_cannot_be_a_draft_is_counted() {
     let place = json!({ "msgtype": "m.location", "body": "here", "geo_uri": "geo:1,2" });
     old.event(ROOM, MESSAGE, place).await;
     old.event(ROOM, "org.example.unknown", json!({})).await;
+    // Before a logout: the three pictures, the poll, the sticker and the place are messages.
+    let queued = Queued::of(&old.store).await.unwrap();
+    assert_eq!(queued, Queued::Something(6));
 
     let client = session_in(&[ROOM]).await;
     let taken = takes(&client, &folder).await;
@@ -714,9 +717,10 @@ async fn whether_something_waits_is_said_only_where_it_can_be_read() {
     let mut old = folder.old(1, ME).await;
     assert_eq!(asked(PASSPHRASE).await, Queued::Nothing);
     old.text(ROOM, "still here").await;
-    assert_eq!(asked(PASSPHRASE).await, Queued::Something);
+    assert_eq!(asked(PASSPHRASE).await, Queued::Something(1));
     assert_eq!(asked("another").await, Queued::Unknown);
-    assert_eq!(asked(PASSPHRASE).await, Queued::Something);
+    old.text(OTHER, "and in another room").await;
+    assert_eq!(asked(PASSPHRASE).await, Queued::Something(2));
 }
 
 /// Another account's texts are neither shown nor counted, and stay.

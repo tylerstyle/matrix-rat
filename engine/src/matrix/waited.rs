@@ -538,23 +538,44 @@ pub(super) async fn tell(client: Client, untold: Untold, events: MatrixEventTx) 
     let _ = events.send(MatrixEvent::Waited(waited));
 }
 
-/// Whether anything the user sent waits in the send queue, in whichever room: a logout would
+/// What the user sent and what still waits in the send queue, in all rooms: a logout would
 /// lose it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum Queued {
     /// Nobody has looked yet, or the store cannot be read.
     #[default]
     Unknown,
     Nothing,
-    Something,
+    /// So many messages; a file is one, with its preview and its caption. None of them, if only
+    /// something else waits (a reaction, a change, a deletion), or if nobody has counted.
+    Something(usize),
+}
+
+/// Hand-written: how many there are is not told.
+impl std::fmt::Debug for Queued {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Unknown => "Unknown",
+            Self::Nothing => "Nothing",
+            Self::Something(_) => "Something",
+        })
+    }
 }
 
 impl Queued {
     async fn of(store: &DynStateStore) -> Result<Self> {
-        let rooms = store.load_rooms_with_unsent_requests().await?;
-        Ok(match rooms.is_empty() {
-            true => Self::Nothing,
-            false => Self::Something,
+        let (mut something, mut messages) = (false, 0);
+        for room in store.load_rooms_with_unsent_requests().await? {
+            let requests = store.load_send_queue_requests(&room).await?;
+            let dependents = store.load_dependent_queued_requests(&room).await?;
+            // (Also where the user has deleted all of it since: it may be on its way.)
+            something |= !requests.is_empty();
+            let all = waiting(requests, dependents);
+            messages += all.iter().filter(|one| one.is_message()).count();
+        }
+        Ok(match something {
+            true => Self::Something(messages),
+            false => Self::Nothing,
         })
     }
 
@@ -785,6 +806,14 @@ impl What {
 }
 
 impl Waiting {
+    /// Whether it is a message of its own, and not something done to one.
+    fn is_message(&self) -> bool {
+        match self.what {
+            What::Message(_) => true,
+            What::Counted(kind) => matches!(kind, Kind::File | Kind::Sticker | Kind::Poll),
+        }
+    }
+
     /// `content` is what the user made of it.
     fn change(&mut self, content: &SerializableEventContent) {
         let What::Message(before) = &mut self.what else {
