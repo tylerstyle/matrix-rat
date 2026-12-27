@@ -17,7 +17,8 @@ use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
     Document, Element, Event, EventTarget, FocusOptions, HtmlElement, HtmlInputElement,
-    HtmlMediaElement, MediaStream, PageTransitionEvent, VisualViewport, Window,
+    HtmlMediaElement, HtmlTextAreaElement, MediaStream, PageTransitionEvent, VisualViewport,
+    Window,
 };
 
 use crate::page;
@@ -380,22 +381,18 @@ pub(crate) fn js_defer_crash_lock_release(timeout_ms: u32) -> bool {
 /// it runs without that script (`trunk serve` without post_build) (`A7-8`, `A7-9`).
 pub(crate) fn js_crash_teardown() {
     let _ = call_crash_overlay("teardown", None);
-    if let Some(secret) =
-        element("field-secret").and_then(|el| el.dyn_into::<HtmlInputElement>().ok())
-    {
-        secret.set_value("");
-    }
     empty_page();
 }
 
 /// What stays of the page's body when the app stops (`web/crash_overlay.js` has the same rule).
 const KEPT_WHEN_STOPPED: [&str; 2] = ["bar", "overlay"];
 
+/// Takes everything else off the page, as `emptyPage` in `web/crash_overlay.js` does.
 fn empty_page() {
-    let Some(body) = document().and_then(|doc| doc.body()) else {
-        return;
-    };
+    let Some(doc) = document() else { return };
+    let Some(body) = doc.body() else { return };
     let _ = body.class_list().add_1("mr-stopped");
+    let mut gone = Vec::new();
     let mut next = body.first_child();
     while let Some(node) = next {
         next = node.next_sibling();
@@ -403,8 +400,36 @@ fn empty_page() {
             .dyn_ref::<Element>()
             .is_some_and(|el| KEPT_WHEN_STOPPED.contains(&el.id().as_str()));
         if !kept {
-            let _ = body.remove_child(&node);
+            gone.push(node);
         }
+    }
+    // Before its field goes, so that a phone puts the keyboard away.
+    if let Some(active) = doc.active_element()
+        && gone.iter().any(|node| node.contains(Some(&active)))
+        && let Some(active) = active.dyn_ref::<HtmlElement>()
+    {
+        let _ = active.blur();
+    }
+    for node in gone {
+        if let Some(el) = node.dyn_ref::<Element>() {
+            empty_field(el);
+            let inside = el.get_elements_by_tag_name("*");
+            for el in (0..inside.length()).filter_map(|i| inside.item(i)) {
+                empty_field(&el);
+            }
+        }
+        let _ = body.remove_child(&node);
+    }
+}
+
+/// What was typed into `el` goes, and what plays in it stops: the module may hold on to it.
+fn empty_field(el: &Element) {
+    if let Some(field) = el.dyn_ref::<HtmlInputElement>() {
+        field.set_value("");
+    } else if let Some(field) = el.dyn_ref::<HtmlTextAreaElement>() {
+        field.set_value("");
+    } else if let Some(media) = el.dyn_ref::<HtmlMediaElement>() {
+        let _ = media.pause();
     }
 }
 
