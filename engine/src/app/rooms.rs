@@ -2852,6 +2852,7 @@ impl App {
         self.composer.set_selection(None);
         // It names a person, by what a server calls them.
         let text = crate::text::sanitize_line(text);
+        self.bump_modal_gen();
         self.modal = Some(Modal::Toast(ToastPopup::unasked(text)));
         self.dirty = true;
     }

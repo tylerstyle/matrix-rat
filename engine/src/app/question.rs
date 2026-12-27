@@ -392,13 +392,18 @@ mod tests {
     use super::*;
     use crate::action::Action;
     use crate::app::App;
-    use crate::input::{InputEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+    use crate::app::inventory::fixtures;
+    use crate::input::{
+        InputEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+        MouseEventKind,
+    };
     use crate::matrix::{DevicesCmd, DevicesEvent, MatrixCmd, MatrixEvent, MatrixHandle};
     use crate::menu::{Anchor, Item, Menu, Target};
     use crate::modal::SettingsMenu;
     use crate::model::ItemRef;
     use crate::platform::Platform;
     use crate::time::given::GivenClock;
+    use crate::ui::hit::HitId;
 
     /// The settings opened twice: two windows, however alike they are.
     fn windows() -> [Window; 2] {
@@ -610,6 +615,58 @@ mod tests {
         asking.ask(About::Logout, window, By::Press);
         shows(&mut asking);
         assert_eq!(asking.press(About::Logout, other), Pressed::Asks);
+    }
+
+    /// Also a notice that opens by itself, the one that a click opens in full, and the gallery
+    /// that comes back once nothing is over it.
+    #[test]
+    fn whatever_opens_a_window_opens_another_one() {
+        type Opens = fn(&mut App);
+        fn note(app: &mut App) {
+            app.modal = None;
+            app.tell_later.push_back("The invitation went out".into());
+            app.on_tick();
+        }
+        fn details(app: &mut App) {
+            app.modal = None;
+            app.show_toast("Notifications: blocked by the browser, allow them there. ".repeat(3));
+            on_screen(app, (41, 23));
+            let at = app.hits.rect_of(HitId::ToastDetails).unwrap();
+            app.on_event(InputEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: at.x + 2,
+                row: at.y,
+                modifiers: KeyModifiers::NONE,
+            }));
+        }
+        fn gallery(app: &mut App) {
+            if let Some(Modal::Gallery(list)) = app.modal.take() {
+                app.gallery_behind = Some(list);
+                app.on_tick();
+            } else {
+                let list = fixtures().into_iter().find(|it| it.name == "gallery list");
+                (list.unwrap().setup)(app);
+            }
+        }
+        let ways: [(&str, Opens); 3] = [
+            ("a note", note),
+            ("details", details),
+            ("the gallery", gallery),
+        ];
+        let mut same = ways.to_vec();
+        same.retain(|(what, open)| {
+            let mut app = App::demo();
+            let [first, second] = [(); 2].map(|()| {
+                app.clicks_apart();
+                open(&mut app);
+                let window = app.window_open();
+                assert!(window.is_some(), "{what}");
+                window
+            });
+            first == second
+        });
+        let same: Vec<_> = same.into_iter().map(|(what, _)| what).collect();
+        assert!(same.is_empty(), "{same:?}");
     }
 
     #[test]

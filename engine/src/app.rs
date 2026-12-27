@@ -842,7 +842,8 @@ pub struct App {
     /// Cancellable background filesystem queries (`/upload`, key export/import stat checks).
     fs_queries: fs_query::FsQueryState,
     /// Monotonic generation bumped whenever a modal opens, closes, or is replaced so late
-    /// modal-scoped background filesystem replies never apply to a reopened modal.
+    /// modal-scoped background filesystem replies never apply to a reopened modal, nor a
+    /// question to a window it was not asked in ([`question`]).
     modal_gen: u64,
     /// Until when an Enter is still the one that opened or closed a window, or moved the focus
     /// ([`held`]).
@@ -6953,6 +6954,8 @@ impl App {
         self.prune_pending_pastes();
     }
 
+    /// The window that is open from here on is another one, or none: what was asked in the one
+    /// before, or is looked up for it, has nothing to do with it.
     pub(super) fn bump_modal_gen(&mut self) {
         self.modal_gen = self.modal_gen.wrapping_add(1);
     }
@@ -9622,6 +9625,7 @@ impl App {
                         {
                             self.composer.set_selection(None);
                             let text = text.clone();
+                            self.bump_modal_gen();
                             self.modal = Some(Modal::Toast(crate::modal::ToastPopup::new(text)));
                             self.dirty = true;
                         }
