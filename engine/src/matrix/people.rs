@@ -182,6 +182,37 @@ impl fmt::Debug for UserSharedRoom {
     }
 }
 
+/// What is known of somebody's membership in the room their details were opened from.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub enum Membership {
+    /// It could not be looked up (or no room was asked about): what was known before stands.
+    #[default]
+    Unknown,
+    /// They are not in the room, not invited and not banned, or we are not in it ourselves:
+    /// nothing can be done to them there.
+    Gone,
+    /// They are joined, invited or banned, with what we may do to them.
+    Member(RoomMember),
+}
+
+impl Membership {
+    pub fn member(&self) -> Option<&RoomMember> {
+        match self {
+            Self::Member(member) => Some(member),
+            Self::Unknown | Self::Gone => None,
+        }
+    }
+
+    /// Which of the three it is, for `Debug`: nothing of the person.
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Gone => "gone",
+            Self::Member(_) => "member",
+        }
+    }
+}
+
 /// Full profile snapshot gathered for the User Info popup.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct UserProfile {
@@ -195,8 +226,8 @@ pub struct UserProfile {
     pub shared_rooms: Vec<UserSharedRoom>,
     /// True when fallback room member checks left candidates unqueried or errored/timed out.
     pub shared_rooms_incomplete: bool,
-    /// Member details & moderation permissions in the context room, when applicable.
-    pub room_member: Option<RoomMember>,
+    /// Member details & moderation permissions in the context room.
+    pub room_member: Membership,
     pub room_name: Option<String>,
     pub own_is_creator: bool,
     pub own_power_level: i64,
@@ -215,7 +246,7 @@ impl fmt::Debug for UserProfile {
             .field("verify", &self.verify)
             .field("shared_rooms", &self.shared_rooms.len())
             .field("shared_rooms_incomplete", &self.shared_rooms_incomplete)
-            .field("has_room_member", &self.room_member.is_some())
+            .field("room_member", &self.room_member.kind())
             .field("own", &self.own)
             .finish()
     }
@@ -1149,7 +1180,7 @@ async fn fetch_user_profile(
         }
     }
     if display_name.is_none()
-        && let Some(member) = &ctx.member
+        && let Some(member) = ctx.member.member()
         && !is_blank(&member.name)
     {
         display_name = Some(member.name.clone());
@@ -1158,7 +1189,7 @@ async fn fetch_user_profile(
     if let Some(err) = &remote_err
         && display_name.is_none()
         && avatar.is_none()
-        && ctx.member.is_none()
+        && ctx.member.member().is_none()
         && shared_rooms.is_empty()
         && matches!(verify, UserVerifyStatus::NoKeys | UserVerifyStatus::Unknown)
     {
@@ -1185,7 +1216,7 @@ async fn fetch_user_profile(
 
 #[derive(Default)]
 struct ContextRoomInfo {
-    member: Option<RoomMember>,
+    member: Membership,
     room_name: Option<String>,
     own_is_creator: bool,
     own_power_level: i64,
@@ -1395,6 +1426,7 @@ async fn context_room_info(
     };
     if !matches!(state, RoomState::Joined | RoomState::Invited) {
         return ContextRoomInfo {
+            member: Membership::Gone,
             room_name: Some(rname),
             ..ContextRoomInfo::default()
         };
@@ -1403,6 +1435,10 @@ async fn context_room_info(
     let (resolved, failed) = resolve_context_member(&room, target).await;
     let Some(resolved) = resolved else {
         return ContextRoomInfo {
+            member: match failed {
+                true => Membership::Unknown,
+                false => Membership::Gone,
+            },
             room_name: Some(rname),
             shared_check_failed: failed && can_remember,
             checked_membership: (can_remember && !failed).then_some(MembershipCheck::NotMember),
@@ -1411,6 +1447,7 @@ async fn context_room_info(
     };
     let Some(status) = member_status(resolved.membership.clone()) else {
         return ContextRoomInfo {
+            member: Membership::Gone,
             room_name: Some(rname),
             checked_membership: can_remember.then_some(MembershipCheck::NotMember),
             ..ContextRoomInfo::default()
@@ -1471,7 +1508,7 @@ async fn context_room_info(
         }
     });
     ContextRoomInfo {
-        member: Some(info),
+        member: Membership::Member(info),
         room_name: Some(rname),
         own_is_creator,
         own_power_level,
@@ -2097,7 +2134,7 @@ mod tests {
         let own = load_own_profile(&client, &left, &names).await;
         assert!(own.room_names.is_empty());
         let context = context_room_info(&client, &left, room.as_str(), bob, me, &names).await;
-        assert!(context.shared_room.is_none() && context.member.is_none());
+        assert!(context.shared_room.is_none() && context.member == Membership::Gone);
     }
 
     const ROOM: &str = "!room:localhost";
@@ -2494,7 +2531,7 @@ mod tests {
             identity: Some(IdentityKey([213; 32])),
             shared_rooms: vec![shared],
             shared_rooms_incomplete: false,
-            room_member: None,
+            room_member: Membership::Unknown,
             room_name: Some(secret_room.to_owned()),
             own_is_creator: false,
             own_power_level: 0,
@@ -3728,6 +3765,78 @@ mod tests {
         );
     }
 
+    /// The details of a person tell three things apart: what they are in the room, that they
+    /// are not in it, and that nobody could say.
+    #[tokio::test]
+    async fn the_details_tell_who_is_not_in_the_room_from_what_is_not_known() {
+        use crate::matrix::spaces::fake;
+
+        const PATH: &str = "/state/m.room.member/@bob:localhost";
+        let bob = |membership: &str| {
+            let content = serde_json::json!({ "membership": membership });
+            fake::state("m.room.member", "@bob:localhost", content)
+        };
+        let server = fake::Server::answering(
+            serde_json::json!({
+                "join": {
+                    "!joined:localhost": fake::joined(false, vec![bob("join")]),
+                    "!banned:localhost": fake::joined(false, vec![bob("ban")]),
+                    "!removed:localhost": fake::joined(false, vec![bob("leave")]),
+                    "!never:localhost": fake::joined(false, vec![]),
+                    "!silent:localhost": fake::joined(false, vec![]),
+                },
+                "invite": { "!invited:localhost": fake::invited(false) },
+                "leave": { "!left:localhost": fake::left(false) },
+            }),
+            Box::new(|request| match request.path.as_str() {
+                "/_matrix/client/v3/profile/@bob:localhost" => {
+                    Some(fake::Reply::Json(r#"{"displayname":"Bob"}"#.to_owned()))
+                }
+                path if path.ends_with(PATH) && path.contains("!never:") => {
+                    let body = r#"{"errcode":"M_NOT_FOUND","error":"not found"}"#;
+                    Some(fake::Reply::Status(404, body.to_owned()))
+                }
+                path if path.ends_with(PATH) && path.contains("!silent:") => {
+                    let body = r#"{"errcode":"M_UNKNOWN","error":"broken"}"#;
+                    Some(fake::Reply::Status(400, body.to_owned()))
+                }
+                _ => None,
+            }),
+        )
+        .await;
+        let client = fake::client(&server).await;
+        let told = async |room: &str| {
+            fetch_user_profile(
+                &client,
+                &LeftRooms::default(),
+                "@bob:localhost",
+                Some(room),
+                &OwnRoomNames::default(),
+                &MemberSyncCooldown::default(),
+                &SharedRoomChecks::default(),
+            )
+            .await
+            .unwrap()
+            .room_member
+        };
+        for (room, banned) in [("!joined:localhost", false), ("!banned:localhost", true)] {
+            let membership = told(room).await;
+            let member = membership.member().expect("a member");
+            assert_eq!(member.banned, banned, "{room}");
+        }
+        for room in [
+            "!removed:localhost",
+            "!never:localhost",
+            "!invited:localhost",
+            "!left:localhost",
+        ] {
+            assert!(told(room).await == Membership::Gone, "{room}");
+        }
+        for room in ["!silent:localhost", "!elsewhere:localhost"] {
+            assert!(told(room).await == Membership::Unknown, "{room}");
+        }
+    }
+
     /// Your picture and a room's are made ready by the same code: with the setting on they
     /// go without their metadata, from memory as from the disk, and one that cannot be
     /// cleaned does not go; with it off they go as they are.
@@ -4402,7 +4511,7 @@ mod tests {
             assert!(
                 profile
                     .room_member
-                    .as_ref()
+                    .member()
                     .is_some_and(|m| m.user_id == bob_id)
             );
 

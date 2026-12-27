@@ -6,8 +6,8 @@ use crate::lineedit::LineEdit;
 use crate::lists::Move;
 use crate::manage::{BanPrompt, Confirm, RoleChooser, enter_or_tap};
 use crate::matrix::{
-    OwnProfile, OwnProfileAction, RoomMember, UserProfile, UserSharedRoom, UserVerifyStatus,
-    fallback_localpart,
+    Membership, OwnProfile, OwnProfileAction, RoomMember, UserProfile, UserSharedRoom,
+    UserVerifyStatus, fallback_localpart,
 };
 use crate::scroll::Drawn;
 use crate::text::is_blank;
@@ -191,12 +191,14 @@ impl UserInfoPopup {
         true
     }
 
-    /// Context-room membership details, preferring the refreshed remote snapshot.
+    /// The person as a member of the room, as last looked up. What the window was opened with
+    /// stands only until then, and where it could not be looked up.
     pub fn effective_member(&self) -> Option<&RoomMember> {
-        self.profile
-            .as_ref()
-            .and_then(|p| p.room_member.as_ref())
-            .or(self.initial_member.as_ref())
+        match self.profile.as_ref().map(|profile| &profile.room_member) {
+            Some(Membership::Member(member)) => Some(member),
+            Some(Membership::Gone) => None,
+            Some(Membership::Unknown) | None => self.initial_member.as_ref(),
+        }
     }
 
     pub fn display_name(&self) -> String {

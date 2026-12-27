@@ -1547,9 +1547,9 @@ mod tests {
     use crate::input::{InputEvent, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
     use crate::manage::InfoRow;
     use crate::matrix::{
-        Change, ManageEvent, MatrixEvent, MatrixHandle, MemberRole, NotifyLevel, RoomCategory,
-        RoomDetails, RoomSummary, UserMatch, UserSharedRoom, UserVerifyStatus, VerifyStage,
-        VerifyUpdate,
+        Change, ManageEvent, MatrixEvent, MatrixHandle, MemberRole, Membership, NotifyLevel,
+        RoomCategory, RoomDetails, RoomSummary, UserMatch, UserSharedRoom, UserVerifyStatus,
+        VerifyStage, VerifyUpdate,
     };
     use crate::modal::Setting;
     use crate::model::{ItemRef, Message};
@@ -1773,6 +1773,10 @@ mod tests {
         }
     }
 
+    fn known(member: Option<RoomMember>) -> Membership {
+        member.map_or(Membership::Gone, Membership::Member)
+    }
+
     fn user_info(app: &App) -> &UserInfoPopup {
         match &app.modal {
             Some(Modal::UserInfo(popup)) => popup,
@@ -1895,7 +1899,7 @@ mod tests {
                         invited: false,
                     },
                 ],
-                room_member: sample_details().members.into_iter().nth(1),
+                room_member: known(sample_details().members.into_iter().nth(1)),
                 room_name: Some("Rats".into()),
                 own_power_level: 100,
                 admin_count: 2,
@@ -2106,7 +2110,7 @@ mod tests {
                     direct: false,
                     invited: false,
                 }],
-                room_member: sample_details().members.into_iter().nth(1),
+                room_member: known(sample_details().members.into_iter().nth(1)),
                 room_name: Some("Rats".into()),
                 own_power_level: 100,
                 admin_count: 1,
@@ -2149,7 +2153,7 @@ mod tests {
                 user_id: "@alice:example.org".into(),
                 display_name: Some("alice".into()),
                 verify: UserVerifyStatus::Verified,
-                room_member: sample_details().members.into_iter().next(),
+                room_member: known(sample_details().members.into_iter().next()),
                 room_name: Some("Rats".into()),
                 own_power_level: 100,
                 admin_count: 1,
@@ -2185,7 +2189,7 @@ mod tests {
             result: Ok(Box::new(UserProfile {
                 user_id: BOB.into(),
                 display_name: Some("Bob".into()),
-                room_member: sample_details().members.into_iter().nth(1),
+                room_member: known(sample_details().members.into_iter().nth(1)),
                 room_name: Some("Rats".into()),
                 own_power_level: 100,
                 admin_count: 2,
@@ -2241,7 +2245,7 @@ mod tests {
                 result: Ok(Box::new(UserProfile {
                     user_id: BOB.into(),
                     display_name: Some("Bob".into()),
-                    room_member: Some(member(banned)),
+                    room_member: Membership::Member(member(banned)),
                     room_name: Some("Rats".into()),
                     own_power_level: 100,
                     admin_count: 2,

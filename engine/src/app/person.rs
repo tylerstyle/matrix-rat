@@ -14,8 +14,8 @@ use crate::input::{
 };
 use crate::manage::{InfoRow, RoleChooser};
 use crate::matrix::{
-    Change, ManageCmd, ManageEvent, MatrixCmd, MatrixEvent, MatrixHandle, MemberRole, RoomCategory,
-    RoomDetails, RoomKnockRequest, RoomMember, RoomSummary, UserProfile,
+    Change, ManageCmd, ManageEvent, MatrixCmd, MatrixEvent, MatrixHandle, MemberRole, Membership,
+    RoomCategory, RoomDetails, RoomKnockRequest, RoomMember, RoomSummary, UserProfile,
 };
 use crate::modal::Modal;
 use crate::people::{UserAction, UserInfoRow};
@@ -159,8 +159,13 @@ impl Seat {
         self.draw();
     }
 
-    /// The worker's answer about the person of the open window.
+    /// The worker's answer about the person of the open window, who is in the room.
     fn profile(&mut self, member: &RoomMember) {
+        self.looked_up(member, Membership::Member(member.clone()));
+    }
+
+    /// The worker's answer about them: what they are in the room, if it knows.
+    fn looked_up(&mut self, member: &RoomMember, room_member: Membership) {
         let request = match self.sent().pop() {
             Some(MatrixCmd::FetchUserProfile { request, .. }) => request,
             other => panic!("nothing was asked about them: {other:?}"),
@@ -170,7 +175,7 @@ impl Seat {
             result: Ok(Box::new(UserProfile {
                 user_id: member.user_id.clone(),
                 display_name: Some(member.name.clone()),
-                room_member: Some(member.clone()),
+                room_member,
                 room_name: Some("Rats".into()),
                 own_power_level: 100,
                 admin_count: 1,
@@ -539,4 +544,37 @@ fn the_answer_to_a_step_before_does_not_end_the_wait_for_the_same_step() {
         seat.done(second, Change::Kick, Ok(()));
         assert!(!seat.busy(), "{place:?}");
     }
+}
+
+/// Room info hands over what it knows of a member. It stands until they are looked up, and
+/// where that did not work; somebody who has left meanwhile is offered nothing any more.
+#[test]
+fn user_info_from_room_info_shows_who_has_left_as_gone() {
+    let steps = [UserAction::Role, UserAction::Kick, UserAction::Ban].map(UserInfoRow::Action);
+    let offered = |seat: &Seat| {
+        let ctx = seat.app.user_info_ctx(BOB);
+        let Some(Modal::UserInfo(popup)) = &seat.app.modal else {
+            panic!("user info");
+        };
+        let rows = popup.rows(&ctx);
+        steps.map(|step| rows.contains(&step))
+    };
+    for (answer, still) in [(Membership::Gone, false), (Membership::Unknown, true)] {
+        let mut seat = Seat::at(Place::RoomInfo, (80, 24), &bob(50));
+        seat.key(KeyCode::Enter);
+        assert_eq!(offered(&seat), [true; 3]);
+        assert!(seat.text().contains("In room"), "{}", seat.text());
+        seat.looked_up(&bob(50), answer);
+        assert_eq!(offered(&seat), [still; 3]);
+        assert_eq!(seat.text().contains("In room"), still, "{}", seat.text());
+    }
+    // As after they were removed from here.
+    let mut seat = Seat::at(Place::RoomInfo, (80, 24), &bob(50));
+    seat.key(KeyCode::Enter);
+    seat.profile(&bob(50));
+    seat.remove(Place::UserInfo);
+    let request = seat.request();
+    seat.done(request, Change::Kick, Ok(()));
+    seat.looked_up(&bob(50), Membership::Gone);
+    assert_eq!(offered(&seat), [false; 3]);
 }
