@@ -39,7 +39,7 @@ use super::super::media::{self, Refused};
 use super::super::safety::IgnoredSet;
 use super::{PAGE_TIMEOUT, READ_BUDGET, READ_PAGES, SEND_TIMEOUT, content_of, strict_doubt};
 use crate::agent::proto::{self, MediaHint, Msg, Page, Trust};
-use crate::model::{Message, Shield, UtdWhy};
+use crate::model::{Message, Shield};
 use crate::rt;
 use crate::time::Instant;
 
@@ -273,13 +273,7 @@ fn told(vouched: &Vouched, encrypted: bool) -> Option<Msg> {
     let untrusted = doubt_of(kind, original).or_else(|| edit.and_then(|info| doubt_of(kind, info)));
     let warning = shield_of(kind, original, encrypted)
         .or_else(|| edit.and_then(|info| shield_of(kind, info, encrypted)));
-    let text: &str = match &vouched.said {
-        Said::Undecryptable => UtdWhy::NoKey.text(),
-        Said::Message(_) | Said::Sticker | Said::Poll | Said::Redacted | Said::Unknown => {
-            &message.body
-        }
-    };
-    let words = proto::Words::of(kind, text, &message.sender);
+    let words = proto::Words::of(kind, &message.body, &message.sender);
     let (reply_to, media, reactions) = beside(message, content);
     Some(Msg {
         event_id: proto::clean_id(&message.id)?,

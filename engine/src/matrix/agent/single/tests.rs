@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use super::*;
 use crate::agent::proto::Trust;
 use crate::matrix::spaces::fake;
+use crate::model::UtdWhy;
 
 const ANN: &str = "@ann:localhost";
 const EVE: &str = "@eve:localhost";
@@ -174,6 +175,31 @@ async fn judged(events: Vec<TimelineEvent>) -> (Option<String>, Option<String>) 
             .doubt(Trust::Verified)
             .map(|_| found.message.untrusted.clone().unwrap_or_default()),
     )
+}
+
+/// A message that cannot be read says why in the words the chat has for it: one that is
+/// older than this device, in an account without a key backup, does not wait for a key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_that_cannot_be_read_says_what_the_chat_says() {
+    const ROOM: &str = "!locked:localhost";
+    let old = locked_edit("$1", ANN);
+    let room = json!({ "join": { ROOM: fake::joined(false, vec![]) } });
+    let server = fake::Server::start(room).await;
+    let client = fake::client(&server).await;
+    let room = client.get_room(ROOM.try_into().unwrap()).unwrap();
+    let seen = sighted(
+        vec![old],
+        event_id!("$1"),
+        Some(&room),
+        user_id!("@alice:localhost"),
+        &RoomVersionRules::V11,
+        &IgnoredSet::default(),
+        true,
+    )
+    .await
+    .expect("the message is there");
+    assert_eq!(seen.message.kind, "undecryptable");
+    assert_eq!(seen.message.body, UtdWhy::HistoryNoBackup.text());
 }
 
 /// An edit can put another file into a message. The file and whose word it is come from

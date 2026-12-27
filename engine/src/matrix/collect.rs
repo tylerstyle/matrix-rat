@@ -4321,6 +4321,442 @@ pub(super) mod tests {
         }
     }
 
+    /// The messages of a room that holds `events` (oldest first), made both ways: from its
+    /// timeline, as the chat shows them, on a homeserver made up for it, and from the events
+    /// alone, as the archive, the gallery and an agent's older messages have them.
+    ///
+    /// The chat's are waited for until they say the same as the others by `carried`, or
+    /// nothing more comes: what is still different then is for the caller to find.
+    async fn both_ways(
+        events: Vec<serde_json::Value>,
+        carried: impl Fn(&Message) -> String,
+    ) -> (Vec<Message>, Vec<Message>) {
+        use matrix_sdk::deserialized_responses::TimelineEvent;
+        use matrix_sdk::ruma::{EventId, RoomId, RoomVersionId, user_id};
+        use serde_json::json;
+
+        use crate::matrix::rooms::tests::fake_client_with_cache;
+        use crate::matrix::spaces::fake;
+
+        const ROOM: &str = "!both-ways:localhost";
+        let mut room = fake::joined(false, vec![]);
+        room["timeline"]["events"] = json!(events);
+        let server = fake::Server::start(json!({ "join": { ROOM: room } })).await;
+        let client = fake_client_with_cache(&server.url).await;
+        let room = client.get_room(<&RoomId>::try_from(ROOM).unwrap()).unwrap();
+        let own = user_id!("@alice:localhost");
+        let ignored = std::collections::HashSet::new();
+        let timeline = super::open(&room).await.unwrap();
+        let (mut items, mut changes) = timeline.subscribe().await;
+        // It begins with the newest few; the others were synced, too, and no server has more.
+        let _ = timeline.paginate_backwards(100).await;
+
+        // As the server tells them, whole, but for the encrypted ones: those as the client
+        // has them, with what it found when it tried to read them.
+        let (cache, _drop) = crate::matrix::cache::room(&room).await.unwrap();
+        let mut raw = Vec::new();
+        for event in events {
+            if event["type"] == "m.room.encrypted" {
+                let id = <&EventId>::try_from(event["event_id"].as_str().unwrap()).unwrap();
+                raw.push(cache.find_event(id).await.unwrap().expect("it was synced"));
+            } else {
+                raw.push(TimelineEvent::from_plaintext(
+                    serde_json::from_value(event).unwrap(),
+                ));
+            }
+        }
+        let found = archive::messages_from(
+            raw,
+            &RoomVersionId::V11.rules().unwrap(),
+            Some(&room),
+            own,
+            &ignored,
+            &Zone::Local.now(),
+            &mut archive::Profiles::default(),
+            &mut archive::Yielder::new(),
+        )
+        .await;
+
+        let said = |messages: &[Message]| messages.iter().map(&carried).collect::<Vec<_>>();
+        let wanted = said(&found);
+        loop {
+            let shown: Vec<Message> = super::messages_of(&items, own, &ignored).collect();
+            if said(&shown) == wanted {
+                return (shown, found);
+            }
+            match tokio::time::timeout(Duration::from_secs(5), changes.next()).await {
+                Ok(Some(diffs)) => apply_diffs(&mut items, diffs),
+                Ok(None) | Err(_) => return (shown, found),
+            };
+        }
+    }
+
+    /// The message of the event `id` among `messages`.
+    fn of_event<'a>(messages: &'a [Message], id: &str) -> &'a Message {
+        let message = messages.iter().find(|m| m.event_id() == Some(id));
+        message.unwrap_or_else(|| panic!("no {id}"))
+    }
+
+    /// Everything that is in a room is the same message in the chat and from its events
+    /// alone, but for what only a chat that is open knows.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_message_is_the_same_in_the_chat_and_from_its_events_alone() {
+        use serde_json::{Value, json};
+
+        use crate::collect::tests::AT;
+        use crate::matrix::rooms::reuse::whole;
+
+        const ALICE: &str = "@alice:localhost";
+        const BOB: &str = "@bob:localhost";
+        const CAROL: &str = "@carol:localhost";
+        let mut events: Vec<Value> = Vec::new();
+        let mut add = |id: &str, sender: &str, kind: &str, content: Value, more: Value| {
+            let mut event = json!({
+                "type": kind, "event_id": id, "sender": sender,
+                "origin_server_ts": AT + 1000 * events.len() as u64, "content": content,
+            });
+            for (key, value) in more.as_object().into_iter().flatten() {
+                event[key] = value.clone();
+            }
+            events.push(event);
+        };
+        let state = |key: &str| json!({ "state_key": key });
+        let text = |body: &str| json!({ "msgtype": "m.text", "body": body });
+        let file = |kind: &str, name: &str, info: Value| {
+            json!({
+                "msgtype": kind, "body": name, "info": info,
+                "url": format!("mxc://localhost/{name}"),
+            })
+        };
+        let answer = |body: &str, to: &str| {
+            json!({
+                "msgtype": "m.text", "body": body,
+                "m.relates_to": { "m.in_reply_to": { "event_id": to } },
+            })
+        };
+        let redaction = |id: &str, reason: &str| {
+            (
+                json!({ "redacts": id, "reason": reason }),
+                json!({ "redacts": id }),
+            )
+        };
+        const SAID: &str = "m.room.message";
+
+        // Who came, and what was set.
+        add(
+            "$create",
+            BOB,
+            "m.room.create",
+            json!({
+                "creator": BOB, "room_version": "11",
+                "predecessor": { "room_id": "!old:localhost", "event_id": "$last" },
+            }),
+            state(""),
+        );
+        let bob = json!({ "membership": "join", "displayname": "Bob\u{1b}[31m" });
+        add("$bob", BOB, "m.room.member", bob.clone(), state(BOB));
+        let invited = json!({ "membership": "invite", "displayname": "Carol" });
+        add(
+            "$invited",
+            BOB,
+            "m.room.member",
+            invited.clone(),
+            state(CAROL),
+        );
+        let again = |sender: &str, before: &Value| {
+            json!({
+                "state_key": CAROL,
+                "unsigned": { "prev_content": before, "prev_sender": sender },
+            })
+        };
+        add(
+            "$again",
+            BOB,
+            "m.room.member",
+            invited.clone(),
+            again(BOB, &invited),
+        );
+        add(
+            "$withdrawn",
+            BOB,
+            "m.room.member",
+            invited.clone(),
+            again(BOB, &invited),
+        );
+        add(
+            "$renamed",
+            BOB,
+            "m.room.member",
+            json!({ "membership": "join", "displayname": "Bob" }),
+            json!({ "state_key": BOB, "unsigned": { "prev_content": bob } }),
+        );
+        add(
+            "$name",
+            BOB,
+            "m.room.name",
+            json!({ "name": "Ops" }),
+            state(""),
+        );
+        add(
+            "$topic",
+            BOB,
+            "m.room.topic",
+            json!({ "topic": "Work" }),
+            state(""),
+        );
+
+        // What was said.
+        add(
+            "$text",
+            BOB,
+            SAID,
+            json!({
+                "msgtype": "m.text", "body": "one\u{1b}[31m\ntwo",
+                "format": "org.matrix.custom.html", "formatted_body": "<b>one</b><br>two",
+                "m.mentions": { "user_ids": [ALICE] },
+            }),
+            Value::Null,
+        );
+        add(
+            "$emote",
+            ALICE,
+            SAID,
+            json!({ "msgtype": "m.emote", "body": "waves" }),
+            Value::Null,
+        );
+        add(
+            "$notice",
+            BOB,
+            SAID,
+            json!({ "msgtype": "m.notice", "body": "a bot's words" }),
+            Value::Null,
+        );
+        let info = json!({ "mimetype": "image/png", "w": 64, "h": 32, "size": 500 });
+        add(
+            "$picture",
+            BOB,
+            SAID,
+            file("m.image", "p.png", info.clone()),
+            Value::Null,
+        );
+        add(
+            "$file",
+            BOB,
+            SAID,
+            file("m.file", "f.pdf", json!({ "size": 9 })),
+            Value::Null,
+        );
+        let mut voice = file(
+            "m.audio",
+            "v.ogg",
+            json!({ "mimetype": "audio/ogg", "duration": 2000 }),
+        );
+        voice["org.matrix.msc3245.voice"] = json!({});
+        voice["org.matrix.msc1767.audio"] = json!({ "duration": 2000, "waveform": [1, 500, 1024] });
+        add("$voice", BOB, SAID, voice, Value::Null);
+        add(
+            "$sound",
+            BOB,
+            SAID,
+            file("m.audio", "s.mp3", json!({ "size": 9 })),
+            Value::Null,
+        );
+        add(
+            "$video",
+            BOB,
+            SAID,
+            file("m.video", "m.mp4", json!({ "duration": 5 })),
+            Value::Null,
+        );
+        add(
+            "$place",
+            BOB,
+            SAID,
+            json!({ "msgtype": "m.location", "body": "the bridge", "geo_uri": "geo:1.5,2.5" }),
+            Value::Null,
+        );
+        add(
+            "$sticker",
+            BOB,
+            "m.sticker",
+            json!({ "body": "a cat", "url": "mxc://localhost/cat", "info": info }),
+            Value::Null,
+        );
+        add(
+            "$poll",
+            BOB,
+            "org.matrix.msc3381.poll.start",
+            json!({
+                "org.matrix.msc1767.text": "Tea?",
+                "org.matrix.msc3381.poll.start": {
+                    "kind": "org.matrix.msc3381.poll.disclosed", "max_selections": 1,
+                    "question": { "org.matrix.msc1767.text": "Tea?" },
+                    "answers": [
+                        { "id": "yes", "org.matrix.msc1767.text": "Yes" },
+                        { "id": "no", "org.matrix.msc1767.text": "No" },
+                    ],
+                },
+            }),
+            Value::Null,
+        );
+        add(
+            "$vote",
+            ALICE,
+            "org.matrix.msc3381.poll.response",
+            json!({
+                "org.matrix.msc3381.poll.response": { "answers": ["yes"] },
+                "m.relates_to": { "rel_type": "m.reference", "event_id": "$poll" },
+            }),
+            Value::Null,
+        );
+        add(
+            "$request",
+            BOB,
+            SAID,
+            json!({
+                "msgtype": "m.key.verification.request", "body": "Get a better client",
+                "from_device": "BOB", "methods": ["m.sas.v1"], "to": ALICE,
+            }),
+            Value::Null,
+        );
+        add(
+            "$to-request",
+            ALICE,
+            SAID,
+            answer("on my way", "$request"),
+            Value::Null,
+        );
+        add(
+            "$to-text",
+            ALICE,
+            SAID,
+            answer("right", "$text"),
+            Value::Null,
+        );
+        add(
+            "$to-picture",
+            ALICE,
+            SAID,
+            answer("nice", "$picture"),
+            Value::Null,
+        );
+        add(
+            "$to-sticker",
+            ALICE,
+            SAID,
+            answer("meow", "$sticker"),
+            Value::Null,
+        );
+
+        // What was changed afterwards.
+        add("$edited", BOB, SAID, text("frist"), Value::Null);
+        let mut edit = text("* first");
+        edit["m.new_content"] = json!({
+            "msgtype": "m.text", "body": "first", "m.mentions": { "user_ids": [CAROL] },
+        });
+        edit["m.relates_to"] = json!({ "rel_type": "m.replace", "event_id": "$edited" });
+        add("$edit", BOB, SAID, edit, Value::Null);
+        for (id, sender, key) in [("$r1", ALICE, "👍"), ("$r2", BOB, "👍"), ("$r3", BOB, "🎉")]
+        {
+            let to = json!({ "rel_type": "m.annotation", "event_id": "$text", "key": key });
+            add(
+                id,
+                sender,
+                "m.reaction",
+                json!({ "m.relates_to": to }),
+                Value::Null,
+            );
+        }
+
+        // What was deleted: long ago, so that nothing of it is left on the server, and
+        // while we had it.
+        for (id, sender, by) in [("$gone", BOB, BOB), ("$removed", BOB, ALICE)] {
+            let (content, _) = redaction(id, "off  topic\n\u{202e}");
+            let because = json!({
+                "type": "m.room.redaction", "event_id": format!("{id}-by"), "sender": by,
+                "origin_server_ts": AT + 90_000, "content": content, "redacts": id,
+            });
+            add(
+                id,
+                sender,
+                SAID,
+                json!({}),
+                json!({ "unsigned": { "redacted_because": because } }),
+            );
+        }
+        add("$late", BOB, SAID, text("never mind"), Value::Null);
+        for (id, of) in [("$d1", "$late"), ("$d2", "$withdrawn")] {
+            let (content, more) = redaction(of, "a slip");
+            add(id, BOB, "m.room.redaction", content, more);
+        }
+
+        // What cannot be read: sent before we came, and in a way nobody knows.
+        let locked = |algorithm: &str| {
+            json!({
+                "algorithm": algorithm, "ciphertext": "x", "sender_key": "k",
+                "device_id": "BOB", "session_id": "s",
+            })
+        };
+        add(
+            "$before",
+            BOB,
+            "m.room.encrypted",
+            locked("m.megolm.v1.aes-sha2"),
+            json!({ "unsigned": { "membership": "leave" } }),
+        );
+        add(
+            "$strange",
+            BOB,
+            "m.room.encrypted",
+            locked("m.unheard.of"),
+            Value::Null,
+        );
+        add(
+            "$other-way",
+            BOB,
+            "m.room.encrypted",
+            json!({
+                "algorithm": "m.olm.v1.curve25519-aes-sha2", "sender_key": "k", "ciphertext": {},
+            }),
+            Value::Null,
+        );
+
+        // Without what only the timeline knows: its own name for the item, a doubt about
+        // the sender, who has read it, and whether a poll can still be changed.
+        let carried = |message: &Message| {
+            let mut message = message.clone();
+            message.id.clear();
+            message.shield = None;
+            message.read_by = Default::default();
+            if let Some(poll) = &mut message.poll {
+                poll.editable = false;
+            }
+            whole(&message)
+        };
+        let (chat, found) = both_ways(events, carried).await;
+        let ids = |messages: &[Message]| -> Vec<String> {
+            messages
+                .iter()
+                .filter_map(|message| message.event_id().map(str::to_owned))
+                .collect()
+        };
+        assert_eq!(ids(&found), ids(&chat));
+        assert!(found.len() >= 30, "{}", found.len());
+        let other: Vec<String> = found
+            .iter()
+            .zip(&chat)
+            .map(|(found, chat)| (carried(found), carried(chat)))
+            .filter(|(found, chat)| found != chat)
+            .map(|(found, chat)| format!("events: {found}\n  chat: {chat}"))
+            .collect();
+        assert!(
+            other.is_empty(),
+            "{} differ:\n{}",
+            other.len(),
+            other.join("\n")
+        );
+    }
+
     /// A video has the same file and the same picture whichever way its message is made:
     /// from the timeline, as the chat shows it, or from its events alone, as the gallery's
     /// walk finds it. The type its sender states goes with it, cleaned and cut, and so does
@@ -4328,14 +4764,10 @@ pub(super) mod tests {
     /// first sent; type, size and picture are those of the edit that counts.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_video_is_the_same_in_the_chat_and_from_its_events_alone() {
-        use matrix_sdk::deserialized_responses::TimelineEvent;
-        use matrix_sdk::ruma::{RoomId, RoomVersionId, user_id};
         use serde_json::{Value, json};
 
         use crate::collect::tests::AT;
         use crate::matrix::rooms::reuse::whole;
-        use crate::matrix::rooms::tests::fake_client_with_cache;
-        use crate::matrix::spaces::fake;
         use crate::model::MediaKind;
 
         /// A video that is sent, and what comes of it.
@@ -4349,7 +4781,6 @@ pub(super) mod tests {
             picture: bool,
         }
 
-        const ROOM: &str = "!videos:localhost";
         const MP4: Option<&str> = Some("video/mp4");
         let video = |name: &str, info: Value| {
             json!({
@@ -4466,49 +4897,6 @@ pub(super) mod tests {
             }
         }
 
-        // The chat's way: the room's timeline, on a homeserver made up for it.
-        let mut room = fake::joined(false, vec![]);
-        room["timeline"]["events"] = json!(events);
-        let server = fake::Server::start(json!({ "join": { ROOM: room } })).await;
-        let client = fake_client_with_cache(&server.url).await;
-        let room = client.get_room(<&RoomId>::try_from(ROOM).unwrap()).unwrap();
-        let own = user_id!("@alice:localhost");
-        let ignored = std::collections::HashSet::new();
-        let timeline = super::open(&room).await.unwrap();
-        let edits = cases.iter().filter(|case| case.edit.is_some()).count();
-        let chat = tokio::time::timeout(Duration::from_secs(15), async {
-            loop {
-                let items = timeline.items().await;
-                let shown: Vec<Message> = super::messages_of(&items, own, &ignored).collect();
-                let there = |id: &str| shown.iter().any(|m| m.event_id() == Some(id));
-                if cases.iter().all(|case| there(case.id))
-                    && shown.iter().filter(|message| message.edited).count() == edits
-                {
-                    return shown;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the timeline shows the videos and their edits");
-
-        // The gallery's way: the same events, without a timeline.
-        let found = archive::messages_from(
-            events
-                .into_iter()
-                .map(|event| TimelineEvent::from_plaintext(serde_json::from_value(event).unwrap()))
-                .collect(),
-            &RoomVersionId::V11.rules().unwrap(),
-            None,
-            own,
-            &ignored,
-            &Zone::Local.now(),
-            &mut archive::Profiles::default(),
-            &mut archive::Yielder::new(),
-        )
-        .await;
-        assert_eq!(found.len(), cases.len());
-
         // What a message says and carries, without what only the timeline knows.
         let carried = |message: &Message| {
             whole(&Message {
@@ -4520,21 +4908,19 @@ pub(super) mod tests {
                 ..Message::default()
             })
         };
+        let (chat, found) = both_ways(events, carried).await;
+        assert_eq!(found.len(), cases.len());
         for case in &cases {
             let id = case.id;
-            let of = |messages: &[Message]| {
-                let message = messages.iter().find(|m| m.event_id() == Some(id));
-                message.unwrap_or_else(|| panic!("no {id}")).clone()
-            };
-            let (chat, found) = (of(&chat), of(&found));
-            for (way, message) in [("the chat", &chat), ("the events", &found)] {
+            let (chat, found) = (of_event(&chat, id), of_event(&found, id));
+            for (way, message) in [("the chat", chat), ("the events", found)] {
                 let file = message.file.as_ref().expect("a file");
                 assert_eq!(file.kind, MediaKind::Video, "{id}, {way}");
                 assert_eq!(file.mime.as_deref(), case.mime, "{id}, {way}");
                 assert_eq!(file.gif_loop, case.gif_loop, "{id}, {way}");
                 assert_eq!(message.image.is_some(), case.picture, "{id}, {way}");
             }
-            assert_eq!(carried(&found), carried(&chat), "{id}");
+            assert_eq!(carried(found), carried(chat), "{id}");
         }
     }
 
