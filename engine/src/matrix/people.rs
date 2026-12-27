@@ -9,8 +9,11 @@ use futures::StreamExt;
 use matrix_sdk::deserialized_responses::TimelineEvent;
 use matrix_sdk::ruma::api::client::profile::{AvatarUrl, DisplayName, get_profile};
 use matrix_sdk::ruma::api::error::ErrorKind;
+use matrix_sdk::ruma::events::StateEventType;
 use matrix_sdk::ruma::events::room::member::{MembershipState, SyncRoomMemberEvent};
-use matrix_sdk::ruma::events::room::power_levels::UserPowerLevel;
+use matrix_sdk::ruma::events::room::power_levels::{
+    RoomPowerLevels, RoomPowerLevelsEventContent, RoomPowerLevelsSource, UserPowerLevel,
+};
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{OwnedMxcUri, OwnedUserId, UserId};
 use matrix_sdk::sync::{RoomUpdates, State as SyncState};
@@ -1114,10 +1117,17 @@ async fn fetch_user_profile(
     let own_user = client.user_id().map(ToOwned::to_owned);
     let own = own_user.as_deref() == Some(&*parsed);
 
+    let ctx_asked_at = Instant::now();
     let account = client.account();
     let profile_fut = rt::timeout(PROFILE_TIMEOUT, account.fetch_user_profile_of(&parsed));
     let verify_fut = lookup_verify_status(client, &parsed);
-    let (profile_res, (verify, identity)) = tokio::join!(profile_fut, verify_fut);
+    let now_fut = async {
+        let room = resolve_room(client, room_id?).ok()?;
+        let joined = room.state() == RoomState::Joined && !left.gone(&room);
+        Some(joined.then_some(member_on_server(&room, &parsed))?.await)
+    };
+    let (profile_res, (verify, identity), now) = tokio::join!(profile_fut, verify_fut, now_fut);
+    let now = now.unwrap_or_default();
 
     let mut display_name: Option<String> = None;
     let mut avatar: Option<String> = None;
@@ -1136,14 +1146,14 @@ async fn fetch_user_profile(
         }
     }
 
-    let ctx_asked_at = Instant::now();
     let ctx = match (room_id, own_user.as_deref()) {
         (Some(rid), Some(own_id)) => {
-            context_room_info(client, left, rid, &parsed, own_id, own_room_names).await
+            context_room_info(client, left, rid, &parsed, now, own_id, own_room_names).await
         }
         _ => ContextRoomInfo::default(),
     };
 
+    let not_in_context = matches!(ctx.checked_membership, Some(MembershipCheck::NotMember));
     if let (Some(rid), Some(status)) = (room_id, ctx.checked_membership) {
         cooldown.clear(rid);
         shared_checks.record(
@@ -1158,6 +1168,9 @@ async fn fetch_user_profile(
     let shared =
         collect_shared_rooms(client, left, &parsed, room_id, cooldown, shared_checks).await;
     let mut shared_rooms = shared.rooms;
+    if not_in_context {
+        shared_rooms.retain(|room| room_id != Some(room.room_id.as_str()));
+    }
     let shared_rooms_incomplete = shared.incomplete | ctx.shared_check_failed;
     if let Some(ctx_shared) = ctx.shared_room
         && !shared_rooms.iter().any(|r| r.room_id == ctx_shared.room_id)
@@ -1239,13 +1252,21 @@ struct ResolvedMember {
     display_name: String,
     raw_display_name: Option<String>,
     avatar_url: Option<String>,
-    from_fallback: bool,
 }
 
+#[derive(Default)]
 enum SingleMemberFetch {
     Found(ResolvedMember),
     NotFound,
+    #[default]
     Failed,
+}
+
+/// What the server said of a person in a room when it was asked, as far as it did.
+#[derive(Default)]
+struct OnServer {
+    member: SingleMemberFetch,
+    levels: Option<RoomPowerLevels>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1290,13 +1311,12 @@ struct SharedRoomsResult {
     member_avatar: Option<String>,
 }
 
-fn member_from_local(member: &matrix_sdk::room::RoomMember, from_fallback: bool) -> ResolvedMember {
+fn member_from_local(member: &matrix_sdk::room::RoomMember) -> ResolvedMember {
     ResolvedMember {
         membership: member.membership().clone(),
         display_name: member.name().to_owned(),
         raw_display_name: clean_name(member.display_name()),
         avatar_url: member.avatar_url().and_then(safety::safe_mxc),
-        from_fallback,
     }
 }
 
@@ -1319,13 +1339,34 @@ async fn fetch_single_member_state(room: &Room, target: &UserId) -> SingleMember
         display_name,
         raw_display_name,
         avatar_url,
-        from_fallback: true,
     })
 }
 
+/// What `target` is in `room` now. The store cannot be asked for that: a server may tell of
+/// the members who change in the timeline only (continuwuity does), and the SDK leaves the
+/// member it has as it was (see [`super::late_members`]). Somebody just removed would stay a
+/// member here. The power levels go along, since a step may have changed them a moment ago.
+async fn member_on_server(room: &Room, target: &UserId) -> OnServer {
+    let levels = async {
+        let kind = StateEventType::RoomPowerLevels;
+        let content = on_server::state(room, kind, "", KEYS_TIMEOUT).await.ok()?;
+        let content = content.deserialize_as_unchecked::<RoomPowerLevelsEventContent>();
+        let source = RoomPowerLevelsSource::Original(content.ok()?);
+        let rules = room.clone_info().room_version_rules_or_default();
+        Some(RoomPowerLevels::new(
+            source,
+            &rules.authorization,
+            room.creators()?,
+        ))
+    };
+    let (member, levels) = tokio::join!(fetch_single_member_state(room, target), levels);
+    OnServer { member, levels }
+}
+
+/// The same from the store, where the server did not say it.
 async fn resolve_context_member(room: &Room, target: &UserId) -> (Option<ResolvedMember>, bool) {
     if let Ok(Some(member)) = room.get_member_no_sync(target).await {
-        return (Some(member_from_local(&member, false)), false);
+        return (Some(member_from_local(&member)), false);
     }
     if room.state() != RoomState::Joined {
         return (None, false);
@@ -1335,7 +1376,7 @@ async fn resolve_context_member(room: &Room, target: &UserId) -> (Option<Resolve
         let count = joined.saturating_add(room.invited_members_count());
         if joined > 0 && count <= SHARED_ROOM_MAX_MEMBERS {
             return match rt::timeout(KEYS_TIMEOUT, room.get_member(target)).await {
-                Ok(Ok(Some(member))) => (Some(member_from_local(&member, false)), false),
+                Ok(Ok(Some(member))) => (Some(member_from_local(&member)), false),
                 Ok(Ok(None)) => (None, false),
                 Ok(Err(_)) | Err(_) => (None, true),
             };
@@ -1417,6 +1458,7 @@ async fn context_room_info(
     left: &LeftRooms,
     room_id: &str,
     target: &UserId,
+    now: OnServer,
     own: &UserId,
     own_room_names: &OwnRoomNames,
 ) -> ContextRoomInfo {
@@ -1438,7 +1480,11 @@ async fn context_room_info(
         };
     }
     let can_remember = state == RoomState::Joined && !room.is_space();
-    let (resolved, failed) = resolve_context_member(&room, target).await;
+    let (resolved, failed) = match now.member {
+        SingleMemberFetch::Found(member) => (Some(member), false),
+        SingleMemberFetch::NotFound => (None, false),
+        SingleMemberFetch::Failed => resolve_context_member(&room, target).await,
+    };
     let Some(resolved) = resolved else {
         return ContextRoomInfo {
             member: match failed {
@@ -1459,21 +1505,22 @@ async fn context_room_info(
             ..ContextRoomInfo::default()
         };
     };
-    let levels = if state == RoomState::Joined {
-        room.power_levels().await.ok()
-    } else {
-        None
+    let levels = match now.levels {
+        None if state == RoomState::Joined => room.power_levels().await.ok(),
+        levels => levels,
     };
     let permissions_pending = state == RoomState::Joined && levels.is_none();
     let own_pl = levels.as_ref().map(|l| l.for_user(own));
     let own_is_creator = matches!(own_pl, Some(UserPowerLevel::Infinite));
     let own_power_level = own_pl.map_or(0, numeric_level);
+    // The admins beside `target`, whom the store may have as they were.
     let mut admin_count = if let Some(ref lvls) = levels {
         room.members_no_sync(RoomMemberships::JOIN)
             .await
             .map(|joined| {
                 joined
                     .iter()
+                    .filter(|m| m.user_id() != target)
                     .filter(|m| member_role(lvls.for_user(m.user_id())) >= MemberRole::Admin)
                     .count()
             })
@@ -1482,10 +1529,7 @@ async fn context_room_info(
         0
     };
     let mut info = build_member(target, &resolved.display_name, status, levels.as_ref(), own);
-    if resolved.from_fallback
-        && matches!(resolved.membership, MembershipState::Join)
-        && info.role >= MemberRole::Admin
-    {
+    if matches!(resolved.membership, MembershipState::Join) && info.role >= MemberRole::Admin {
         admin_count = admin_count.saturating_add(1);
     }
     let mut name_fallback = resolved.raw_display_name;
@@ -2125,7 +2169,8 @@ pub(super) mod tests {
         assert_eq!(in_room.as_deref(), Some(BOB_PICTURE));
         let own = load_own_profile(&client, &left, &names).await;
         assert!(own.room_names.contains_key(room.as_str()));
-        let context = context_room_info(&client, &left, room.as_str(), bob, me, &names).await;
+        let now = OnServer::default();
+        let context = context_room_info(&client, &left, room.as_str(), bob, now, me, &names).await;
         assert!(context.shared_room.is_some());
 
         left.mark(room);
@@ -2141,7 +2186,8 @@ pub(super) mod tests {
         assert_eq!(in_room, None);
         let own = load_own_profile(&client, &left, &names).await;
         assert!(own.room_names.is_empty());
-        let context = context_room_info(&client, &left, room.as_str(), bob, me, &names).await;
+        let now = OnServer::default();
+        let context = context_room_info(&client, &left, room.as_str(), bob, now, me, &names).await;
         assert!(context.shared_room.is_none() && context.member == Membership::Gone);
     }
 
@@ -3856,6 +3902,71 @@ pub(super) mod tests {
         }
         for room in ["!silent:localhost", "!elsewhere:localhost"] {
             assert!(told(room).await == Membership::Unknown, "{room}");
+        }
+    }
+
+    /// The store may have somebody as they were: the server says what they are now. Where it
+    /// does not answer, the store's word stands.
+    #[tokio::test]
+    async fn the_details_say_what_somebody_is_in_the_room_now() {
+        use crate::matrix::spaces::fake;
+
+        const BOB: &str = "@bob:localhost";
+        // The store has bob as a member with level 0 in all of them.
+        const ROOMS: [&str; 5] = [
+            "!promoted:localhost",
+            "!admin:localhost",
+            "!banned:localhost",
+            "!removed:localhost",
+            "!silent:localhost",
+        ];
+        let levels = |bob: i64| serde_json::json!({ "users": { fake::ME: 100, BOB: bob } });
+        let bob = |membership: &str| serde_json::json!({ "membership": membership });
+        let stored = || {
+            let bob = fake::state("m.room.member", BOB, bob("join"));
+            let levels = fake::state("m.room.power_levels", "", levels(0));
+            fake::joined(false, vec![bob, levels])
+        };
+        let rooms = ROOMS.map(|room| (room.to_owned(), stored()));
+        let rooms: serde_json::Map<_, _> = rooms.into_iter().collect();
+        let server = fake::Server::answering(
+            serde_json::json!({ "join": rooms }),
+            Box::new(move |request| {
+                let (room, asked) = request.path.split_once("/state/")?;
+                let (membership, level) = match room.rsplit('/').next()? {
+                    "!promoted:localhost" => ("join", 50),
+                    "!admin:localhost" => ("join", 100),
+                    "!banned:localhost" => ("ban", 0),
+                    "!removed:localhost" => ("leave", 0),
+                    _ => {
+                        let body = r#"{"errcode":"M_UNKNOWN","error":"broken"}"#;
+                        return Some(fake::Reply::Status(400, body.to_owned()));
+                    }
+                };
+                let content = match asked.starts_with("m.room.power_levels") {
+                    true => levels(level),
+                    false => bob(membership),
+                };
+                Some(fake::Reply::Json(content.to_string()))
+            }),
+        )
+        .await;
+        let client = fake::client(&server).await;
+        // Their level and whether they are banned, how many admins there are, and whether the
+        // room is one of those shared with them.
+        for (room, member, admins, shared) in [
+            ("!promoted:localhost", Some((50, false)), 1, true),
+            ("!admin:localhost", Some((100, false)), 2, true),
+            ("!banned:localhost", Some((0, true)), 1, false),
+            ("!removed:localhost", None, 0, false),
+            ("!silent:localhost", Some((0, false)), 1, true),
+        ] {
+            let profile = profile_in(&client, BOB, room).await;
+            let told = profile.room_member.member();
+            assert_eq!(told.map(|m| (m.power_level, m.banned)), member, "{room}");
+            assert_eq!(profile.admin_count, admins, "{room}");
+            let mut rooms = profile.shared_rooms.iter();
+            assert_eq!(rooms.any(|one| one.room_id == room), shared, "{room}");
         }
     }
 

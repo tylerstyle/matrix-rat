@@ -5574,10 +5574,17 @@ pub(super) mod tests {
         };
         let content = serde_json::json!({ "users": { fake::ME: 100 } });
         let levels = fake::state("m.room.power_levels", "", content);
-        let server = fake::Server::start(serde_json::json!({ "join": {
-            "!new:localhost": fake::joined(false, vec![bob()]),
-            "!known:localhost": fake::joined(false, vec![bob(), levels]),
-        } }))
+        let server = fake::Server::answering(
+            serde_json::json!({ "join": {
+                "!new:localhost": fake::joined(false, vec![bob()]),
+                "!known:localhost": fake::joined(false, vec![bob(), levels]),
+            } }),
+            Box::new(|request| {
+                let body = r#"{"errcode":"M_UNKNOWN","error":"broken"}"#;
+                let state = request.path.contains("/state/");
+                state.then(|| fake::Reply::Status(400, body.to_owned()))
+            }),
+        )
         .await;
         let client = fake::client(&server).await;
         let (mut manager, mut received) = commands(&client, &LeftRooms::default()).await;
