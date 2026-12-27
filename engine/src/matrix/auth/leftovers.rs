@@ -48,7 +48,7 @@ const AUTH_METADATA_PATHS: [&str; 2] = [
     "/_matrix/client/unstable/org.matrix.msc2965/auth_metadata",
 ];
 
-/// Known IndexedDB suffixes created by `matrix-sdk-indexeddb 0.19.1` under a store
+/// Known IndexedDB suffixes created by `matrix-sdk-indexeddb` under a store
 /// prefix, used only as a fallback when `indexedDB.databases()` is unavailable.
 const FALLBACK_SUFFIXES: [&str; 5] = [
     "::matrix-sdk-state",

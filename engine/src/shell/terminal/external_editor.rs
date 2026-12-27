@@ -87,7 +87,7 @@ pub fn back_from_editor<E>(
     }
     let taken_back = take_back();
     app.images.forget_encoded();
-    app.window_title_lost();
+    app.terminal_is_back();
     app.finish_editor(outcome);
     if let Some(kept) = kept {
         app.show_toast(kept_message(kept));
@@ -157,6 +157,7 @@ pub async fn next_matrix_event(
 mod tests {
     use super::*;
     use crate::editor::{Failure, Request};
+    use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
     use crate::model::{ItemRef, Message};
 
     /// A fresh empty folder for one test, removed at its end.
@@ -336,6 +337,10 @@ mod tests {
         assert_eq!(ends, Ok(false));
         assert!(taken_back);
         assert!(!app.should_quit());
+        assert_eq!(app.composer.text(), "on");
+        // An Enter that saved the file and ended the editor may still be down.
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        app.on_event(InputEvent::Key(enter));
         assert_eq!(app.composer.text(), "on");
         let failed = back_from_editor(&mut app, (Outcome::Unchanged, None), false, || Err("gone"));
         assert_eq!(failed, Err("gone"));

@@ -269,8 +269,6 @@ impl App {
             return;
         };
         match (code, mods) {
-            // Keep App::binds in step with any Ctrl/Alt/F-key chord handled here.
-            (KeyCode::Char('p'), m) if m == KeyModifiers::CONTROL => self.close_palette(),
             (KeyCode::Enter, _) => {
                 let selected = palette.place.selected;
                 self.run_palette_at(selected);

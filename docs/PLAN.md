@@ -139,7 +139,13 @@ Rust 1.99 or newer.
 - **One way in.** Every key, click, palette entry, menu item and slash command resolves to an
   `Action` (`engine/src/action.rs`, `engine/src/keymap.rs`). A second way to do something is
   another way to the same action, with the same confirmation and the same rights check, never a
-  second implementation. No key is handled outside the keymap.
+  second implementation. Every key that performs an `Action` comes from the keymap, and so from
+  the user's `[keys]`; so does the key that closes the window it opened (`App::closes_again`,
+  `engine/src/app/lists.rs`). The other keys of a window are fixed: those that move in its list
+  (`App::list_move`), answer what it asks, edit its text or close it (`Esc`), and those of the
+  picture viewer and the video. Fixed are also the ones that edit the draft, take what is offered
+  while typing or move among the files that wait, and `Ctrl-C`. A chord that a window handles
+  itself is named in `App::binds`, too: a browser keeps every other one.
 - **Mouse** goes through a per-frame `HitMap` (`engine/src/ui/hit.rs`): what was drawn says what
   a click on it means.
 - **Nothing private in logs or debug output**: no message text, typed text, secrets, ids, paths,

@@ -1637,6 +1637,8 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     // Coalesced input events paused mid-batch while a single-slot shell hand-off runs.
     let mut pending_input: VecDeque<CrosstermEvent> = VecDeque::new();
 
+    // The Enter that started the app in the shell may still be down.
+    app.enter_may_be_down();
     // An error ends the loop, not the function: what runs after it (players stopped,
     // the worker shut down cleanly) runs for an error too, and the error is returned
     // then. Returned at once, it dropped the runtime under the worker, whose store
@@ -1681,8 +1683,7 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                 crate::audio::hold_programs(false);
                 crate::transcode::hold(false);
                 suspended?;
-                // The shell's title was put back meanwhile.
-                app.window_title_lost();
+                app.terminal_is_back();
                 app.mark_dirty();
             }
             if let Some(request) = app.take_editor_request() {

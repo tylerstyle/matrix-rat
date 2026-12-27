@@ -35,45 +35,30 @@ impl App {
         let Some(Modal::Keybinds(mut editor)) = self.modal.take() else {
             return;
         };
-        let keep_open = match editor.stage {
-            EditorStage::Capture => {
-                self.handle_capture_key(&mut editor, raw_key);
-                true
-            }
+        match editor.stage {
+            EditorStage::Capture => self.handle_capture_key(&mut editor, raw_key),
             EditorStage::Conflict {
                 code: c,
                 mods: m,
                 displaced,
-            } => {
-                match (code, mods) {
-                    (KeyCode::Char('n'), KeyModifiers::NONE) => {
-                        editor.stage = EditorStage::Browse;
-                        editor.feedback = None;
-                    }
-                    (KeyCode::Enter, _) | (KeyCode::Char('y'), KeyModifiers::NONE) => {
-                        self.confirm_conflict_rebind(&mut editor, c, m, displaced);
-                    }
-                    _ => {}
+            } => match (code, mods) {
+                (KeyCode::Char('n'), KeyModifiers::NONE) => {
+                    editor.stage = EditorStage::Browse;
+                    editor.feedback = None;
                 }
-                true
-            }
+                (KeyCode::Enter, _) | (KeyCode::Char('y'), KeyModifiers::NONE) => {
+                    self.confirm_conflict_rebind(&mut editor, c, m, displaced);
+                }
+                _ => {}
+            },
             EditorStage::Browse => self.handle_browse_key(&mut editor, code, mods),
-        };
-        if keep_open {
-            self.modal = Some(Modal::Keybinds(editor));
         }
+        self.modal = Some(Modal::Keybinds(editor));
     }
 
-    fn handle_browse_key(
-        &mut self,
-        editor: &mut Editor,
-        code: KeyCode,
-        mods: KeyModifiers,
-    ) -> bool {
+    fn handle_browse_key(&mut self, editor: &mut Editor, code: KeyCode, mods: KeyModifiers) {
         let plain = mods.is_empty();
         match (code, plain) {
-            // Keep App::binds in step with any Ctrl/Alt/F-key chord handled here.
-            (KeyCode::F(2), _) => return false,
             (KeyCode::Left, true) => {
                 let next = self.keymap.preset().step(-1);
                 self.editor_switch_preset(editor, next);
@@ -91,7 +76,6 @@ impl App {
             (KeyCode::Char('R'), true) => self.editor_reset_all(editor),
             _ => {}
         }
-        true
     }
 
     fn handle_capture_key(&mut self, editor: &mut Editor, raw_key: KeyEvent) {
