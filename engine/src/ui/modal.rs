@@ -823,17 +823,6 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
     // A logout to confirm asks on its row, where it was pressed: beside the label, or on the
     // lines below it that show the account otherwise. Else the question stands with the words.
     let asking = app.question() == Some(&About::Logout);
-    let question =
-        crate::text::wrap_at_spaces(logout_again(app.key_bar, widths.wrap_w), widths.wrap_w);
-    // The lines of the list that it takes there, if they have room for it.
-    let question_lines = match lines.get(selected_first) {
-        Some(SettingVisual::Inline { .. }) => {
-            (width(logout_again(app.key_bar, widths.inline_room)) <= widths.inline_room)
-                .then(|| selected_first..selected_first + 1)
-        }
-        _ => (question.len() <= selected_last - selected_first)
-            .then(|| selected_first + 1..selected_first + 1 + question.len()),
-    };
     // The last lines belong to what the selected row does: they are kept free also
     // where the rows alone would fill the popup, and the rows scroll instead.
     let hint_width = inner.width.max(1) as usize;
@@ -854,6 +843,23 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
     };
     let mut hint_lines = hint_rows(hint.len());
     let fits = lines.len() as u16 + hint_lines <= inner.height;
+    let inline = matches!(
+        lines.get(selected_first),
+        Some(SettingVisual::Inline { .. })
+    );
+    // (Where the rows scroll, the last column of a row may have the mark for that.)
+    let question_room = match inline {
+        true => widths.inline_room.saturating_sub(usize::from(!fits)),
+        false => widths.wrap_w,
+    };
+    let question = logout_again(app.key_bar, question_room);
+    let question = crate::text::wrap_at_spaces(question, question_room);
+    // The lines of the list that it takes there, if they have room for it.
+    let question_lines = match inline {
+        true => (question.len() == 1).then(|| selected_first..selected_first + 1),
+        false => (question.len() <= selected_last - selected_first)
+            .then(|| selected_first + 1..selected_first + 1 + question.len()),
+    };
     // Where the rows scroll, the question before a logout has its lines before it is asked:
     // asking moves nothing.
     if !fits && menu.current() == Setting::Logout && app.worker_live() {
@@ -1198,7 +1204,7 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
                     }
                     SettingKind::State => {
                         let (text, role) = if asks_in_row && setting == Setting::Logout {
-                            (logout_again(app.key_bar, room).to_owned(), Role::Error)
+                            (question.concat(), Role::Error)
                         } else {
                             let role = state_role(app, setting, &value);
                             (value, role)

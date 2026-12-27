@@ -785,7 +785,11 @@ fn log_out_asks_where_it_can_be_read_at_every_height() {
             let whole = words.contains(&format!("{question} · Esc stays"));
             let narrow = [36, 52, 60].contains(&width);
             assert!(whole || narrow, "{width}x{height}\n{text}");
-            assert_eq!(whole, words.contains("· Esc stay"), "{width}x{height}\n{text}");
+            assert_eq!(
+                whole,
+                words.contains("· Esc stay"),
+                "{width}x{height}\n{text}"
+            );
         }
     }
     assert!(below > 0);
@@ -1164,10 +1168,13 @@ fn words_in_window(screen: &Screen) -> String {
 }
 
 /// The question before a logout stands in the window, with what is lost: in full or in short,
-/// which is returned.
+/// which is returned. Nothing covers a part of it.
 fn reads_all_that_is_lost(screen: &Screen, what: &str) -> bool {
     let words = words_in_window(screen);
-    assert!(words.contains(&screen.asks("logs out")), "{what}");
+    let question = screen.asks("logs out");
+    assert!(words.contains(&question), "{what}");
+    let whole = words.contains(&format!("{question} · Esc stays"));
+    assert_eq!(whole, words.contains("· Esc"), "{what}");
     let in_full = words.contains(&screen.app.logout_losses().unwrap());
     let short = screen.app.logout_losses_in_short().unwrap();
     assert_ne!(in_full, words.contains(&short), "{what}");
@@ -1276,6 +1283,33 @@ fn asks_and_logs_out(size: (u16, u16), bar: bool, loses: Loses, tapped: bool) {
     let sent = screen.sent();
     let logs_out = sent.iter().any(|cmd| matches!(cmd, MatrixCmd::Logout));
     assert!(logs_out, "{what}");
+}
+
+/// The question on the uppermost row, beside the label, and more rows above that: the mark for
+/// them stands beside the question.
+#[test]
+fn the_mark_for_more_settings_covers_no_word_of_the_question() {
+    let mut seen = 0;
+    for (width, height) in (56..=64).flat_map(|width| (8..=16).map(move |height| (width, height))) {
+        for loses in LOSES {
+            for bar in [false, true] {
+                let mut screen = with_losses((width, height), bar, Setting::Logout, loses);
+                screen.key(KeyCode::Enter);
+                let what = format!("{width}x{height}\n{}", screen.text());
+                let Some(window) = inner_window(&screen) else {
+                    continue;
+                };
+                let buffer = screen.terminal.backend().buffer();
+                let mark = buffer[(window.right() - 1, window.y)].symbol();
+                let row = screen.find("› Log out").unwrap().1;
+                if ui::question_words(&screen.app).is_some() && row == window.y && mark == "▲" {
+                    seen += 1;
+                    reads_all_that_is_lost(&screen, &what);
+                }
+            }
+        }
+    }
+    assert!(seen > 0);
 }
 
 /// A phone with its keyboard open, held sideways and upright: whatever is lost.
