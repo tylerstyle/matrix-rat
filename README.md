@@ -102,7 +102,7 @@ Ubuntu 22.04, Debian 12, Fedora 36 and later): releases from 0.7.0 on carry a
 are on [GitHub](https://github.com/tylerstyle/matrix-rat/releases)).
 
 ```sh
-f=matrix-rat-1.9.2-x86_64-unknown-linux-gnu   # the archive you downloaded, without .tar.gz
+f=matrix-rat-1.9.3-x86_64-unknown-linux-gnu   # the archive you downloaded, without .tar.gz
 sha256sum -c $f.tar.gz.sha256                 # the file is the one that was built
 tar -xzf $f.tar.gz
 install -Dm755 $f/matrix-rat ~/.local/bin/matrix-rat
@@ -352,18 +352,19 @@ opens, `s` saves it. Voice messages and stickers are left out. Each entry shows 
 it was sent today, else its date as the `date_style` setting writes dates (`16 Dec` where
 that is `off`: the list has no day lines).
 
-Commands for rooms and people do what the menus and popups do, and ask the same questions
-before anything changes. The `Enter` that runs a command does not answer its question, however long
-it is held down: press it again a moment after the question is there. The same goes for every window
-that an `Enter` opens, from the palette or a menu, and for every page it leads to in a window, such as
-a setting of the room: while that one is down it does nothing there. A second `Enter` right after it runs the first entry of a menu, or changes the setting, at once in the
-browser, which tells it from a held one. Most terminals do not, and there it counts after that
-moment, as it does everywhere for a question, a sticker, a reaction, a vote and the room to forward
-a message to. The key that asks before a large file is saved is another press only after a moment,
-too. Where the browser or the terminal tells a held key from one that is pressed again, no question
-at all is answered by the key that asked it, be it `Enter`, `Del` or another. An `Enter` that closed
-a window, began a reply or opened a room does not send what stands in the message box, nor run a
-command there, while it is still down; the next one does, in the same way.
+Commands for rooms and people do what the menus and popups do, and ask the same questions before
+anything changes. The `Enter` that runs a command does not answer its question, however long it is
+held down: press it again a moment after the question is there. The same goes for every window that
+an `Enter` opens, from the palette or a menu, and for every page it leads to in a window, such as a
+setting of the room: while that one is down it does nothing there. A second `Enter` right after it
+runs the first entry of a menu, or changes the setting, at once in the browser, which tells it from
+a held one. Most terminals do not, and there it counts after that moment, as it does everywhere for
+a question, a sticker, a reaction, a vote and the room to forward a message to. The key that asks
+before a large file is saved is another press only after a moment, too. Where the browser or the
+terminal tells a held key from one that is pressed again, no question at all is answered by the key
+that asked it, be it `Enter`, `Del` or another. An `Enter` that closed a window, began a reply or
+opened a room does not send what stands in the message box, nor run a command there, while it is
+still down; the next one does, in the same way.
 
 A double click, or a tap that lands twice, answers no question either: another click at the same
 place, or on the same button, counts 0.7 seconds after the one that asked. Elsewhere it counts at
