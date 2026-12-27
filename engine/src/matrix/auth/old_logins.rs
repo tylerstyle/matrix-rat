@@ -84,9 +84,13 @@ impl Aside {
             .is_some_and(|at| now.saturating_sub(at) >= KEPT_FOR)
     }
 
-    /// Whether a message may still wait in it that did not come back in a later session.
+    /// Whether a message may still wait in it that did not come back in a later session. (The
+    /// keys are not needed for that, but what opens the queue is.)
     fn keeps_a_queue(&self, names: &[String]) -> bool {
-        self.record.queue_taken != Some(true) && self.can_open(names)
+        let mut state = record::state_databases(&self.record.store).into_iter();
+        self.record.queue_taken != Some(true)
+            && self.passphrase
+            && state.all(|name| names.contains(&name))
     }
 
     /// Dates it.

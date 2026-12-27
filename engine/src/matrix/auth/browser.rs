@@ -1631,16 +1631,18 @@ pub(in crate::matrix) async fn left_queues(_paths: &Paths, user_id: &str) -> Vec
 pub(in crate::matrix) async fn open_queue(
     left: &LeftQueue,
 ) -> anyhow::Result<Option<std::sync::Arc<matrix_sdk_base::store::DynStateStore>>> {
-    // Its database has the name of the stores. (Opened all the same, it would be made.)
     let store = left.queue.store.as_str();
-    let there = match page::database_names().await {
-        Some(names) => Some(names.iter().any(|name| name == store)),
-        None => page::database_exists(store).await,
-    };
-    match there {
-        Some(true) => {}
-        Some(false) => return Ok(None),
-        None => return Err(anyhow!("the browser does not say whether it is there")),
+    let names = page::database_names().await;
+    for database in record::state_databases(store) {
+        let there = match &names {
+            Some(names) => Some(names.contains(&database)),
+            None => page::database_exists(&database).await,
+        };
+        match there {
+            Some(true) => {}
+            Some(false) => return Ok(None),
+            None => return Err(anyhow!("the browser does not say whether it is there")),
+        }
     }
     let passphrase = PageStorage::local()
         .and_then(|local| old_logins::passphrase_of(&local, &left.queue))

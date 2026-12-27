@@ -102,12 +102,13 @@ fn dated_now(kv: &MemoryKv, n: usize) -> bool {
     date(kv, n).is_some_and(|at| at <= NOW && at > NOW - 60)
 }
 
-/// The databases of these stores: the ones that hold their keys.
+/// The databases of these stores: the ones that hold their keys, and what waits to be sent.
 fn databases(stores: impl IntoIterator<Item = usize>) -> Vec<String> {
-    stores
-        .into_iter()
-        .map(|n| crypto_database(&store(n)))
-        .collect()
+    let of = |n: usize| {
+        let state = record::state_databases(&store(n));
+        [crypto_database(&store(n))].into_iter().chain(state)
+    };
+    stores.into_iter().flat_map(of).collect()
 }
 
 /// The running session's look, with the databases of every login there.
@@ -1277,6 +1278,21 @@ fn an_old_login_stays_until_its_queue_was_looked_into() {
     mark_queue_taken(&kv, oldest).unwrap();
     assert_eq!(run(&kv, late), 1);
     assert_eq!(taken(&kv), [1]);
+}
+
+/// Without either of the two databases that have it, there is nothing left to look for.
+#[test]
+fn an_old_login_whose_queue_is_gone_goes_after_30_days() {
+    for lost in record::state_databases(&store(2)) {
+        let kv = running();
+        for n in [1, 2] {
+            put_unread(&kv, n, ALICE, n, Some(NOW - n as u64 * DAY));
+        }
+        let mut names = databases([1, 2]);
+        names.retain(|name| *name != lost);
+        let gone = drop_old(&kv, &names, ALICE, RUNNING, NOW + 40 * DAY);
+        assert_eq!((gone, taken(&kv)), (1, vec![1]), "without {lost}");
+    }
 }
 
 /// The end of a session says that nobody has looked into its queue yet, whatever stood there.

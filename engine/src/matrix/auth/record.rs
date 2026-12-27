@@ -877,6 +877,12 @@ pub(crate) fn crypto_database(store: &str) -> String {
     format!("{store}::matrix-sdk-crypto")
 }
 
+/// The databases of the state store of the stores named `store`, which has the send queue: its
+/// own, and the one with the key of that. Opened without one of them, it would be made.
+pub(crate) fn state_databases(store: &str) -> [String; 2] {
+    [store.to_owned(), format!("{store}::matrix-sdk-state")]
+}
+
 /// The browser's name for opening a database at a lower version than its own.
 pub(crate) const VERSION_ERROR: &str = "VersionError";
 
