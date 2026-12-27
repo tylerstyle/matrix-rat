@@ -8,7 +8,7 @@
 use super::App;
 use crate::images::{BrowserAnim, Decoded};
 use crate::matrix::{
-    AgentEvent, Archived, BackupUpload, BigUploadCmd, BigUploadState, BigUploadUpdate, CatchCmd,
+    AgentEvent, Archived, BackupUpload, BigUploadCmd, BigUploadState, BigUploadUpdate,
     CatchOutcome, Catching, Change, CodeData, CollectCmd, CollectEvent, CustomEmoji, DevicesCmd,
     DevicesEvent, DirectoryPage, EditHistory, EditVersion, EmoteCatalog, EmotePack, EventSource,
     Fetching, GalleryEnd, GrantStep, GrantSupport, HistoryRun, Hold, IdentityCmd, IdentityEvent,
@@ -1478,7 +1478,7 @@ mod tests {
             app: &app,
             commands: &[MatrixCmd::Devices(DevicesCmd::Catch {
                 request: 3,
-                command: CatchCmd::Again,
+                command: crate::matrix::CatchCmd::Again,
             })],
         };
         check(EVENTS, kind_of, &asked);

@@ -61,7 +61,7 @@ mod rooms;
 mod rooms_bar;
 mod rowguard;
 mod safety;
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzzing"))]
 mod samples;
 mod saved;
 pub mod search;
