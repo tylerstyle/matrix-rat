@@ -2524,7 +2524,10 @@ pub(super) mod tests {
         // archive says why it is not complete.
         // They are of several days, and the server of one of the newest claims another time.
         let many: Vec<Message> = (0..20)
-            .map(|i| said("Ann", &format!("entry-{i:02}: {}", "x".repeat(40))))
+            .map(|i| Message {
+                sent_at: Some(if i == 18 { 1 } else { AT + i / 3 * 86_400_000 }),
+                ..said("Ann", &format!("entry-{i:02}: {}", "x".repeat(40)))
+            })
             .collect();
         let bytes_of = |cap: usize, messages: &[Message]| {
             write_bytes(
@@ -4115,15 +4118,17 @@ pub(super) mod tests {
 
     /// The messages of a room that holds `events` (oldest first), made both ways: from its
     /// timeline, as the chat shows them, on a homeserver made up for it, and from the events
-    /// alone, as the archive, the gallery and an agent's older messages have them.
+    /// alone, as the archive, the gallery and an agent's older messages have them. Those come
+    /// twice: made of the `events` as they are, and of what the room's cache here keeps of
+    /// them, where a deletion that came later has been applied.
     ///
-    /// The chat's are waited for until they say the same as the others by `carried`, or
+    /// The chat's are waited for until they say the same as the last by `carried`, or
     /// nothing more comes: what is still different then is for the caller to find.
     async fn both_ways(
         events: Vec<serde_json::Value>,
         carried: impl Fn(&Message) -> String,
-    ) -> (Vec<Message>, Vec<Message>) {
-        use matrix_sdk::deserialized_responses::TimelineEvent;
+    ) -> (Vec<Message>, [Vec<Message>; 2]) {
+        use matrix_sdk::deserialized_responses::{TimelineEvent, TimelineEventKind};
         use matrix_sdk::ruma::{EventId, RoomId, RoomVersionId, user_id};
         use serde_json::json;
 
@@ -4141,36 +4146,49 @@ pub(super) mod tests {
         let timeline = super::open(&room).await.unwrap();
         let (mut items, mut changes) = timeline.subscribe().await;
         // It begins with the newest few; the others were synced, too, and no server has more.
-        let _ = timeline.paginate_backwards(100).await;
-
-        // As the server tells them, whole, but for the encrypted ones: those as the client
-        // has them, with what it found when it tried to read them.
-        let (cache, _drop) = crate::matrix::cache::room(&room).await.unwrap();
-        let mut raw = Vec::new();
-        for event in events {
-            if event["type"] == "m.room.encrypted" {
-                let id = <&EventId>::try_from(event["event_id"].as_str().unwrap()).unwrap();
-                raw.push(cache.find_event(id).await.unwrap().expect("it was synced"));
-            } else {
-                raw.push(TimelineEvent::from_plaintext(
-                    serde_json::from_value(event).unwrap(),
-                ));
+        for _ in 0..events.len() {
+            if !matches!(timeline.paginate_backwards(100).await, Ok(false)) {
+                break;
             }
         }
-        let found = archive::messages_from(
-            raw,
-            &RoomVersionId::V11.rules().unwrap(),
-            Some(&room),
-            own,
-            &ignored,
-            &Zone::Local.now(),
-            &mut archive::Profiles::default(),
-            &mut archive::Yielder::new(),
-        )
-        .await;
+
+        // As the server tells them, whole; with an encrypted one goes what the client found
+        // when it tried to read it.
+        let (cache, _drop) = crate::matrix::cache::room(&room).await.unwrap();
+        let (mut raw, mut kept_here) = (Vec::new(), Vec::new());
+        for event in events {
+            let id = <&EventId>::try_from(event["event_id"].as_str().unwrap()).unwrap();
+            let kept = cache.find_event(id).await.unwrap().expect("it was synced");
+            let told = serde_json::from_value(event).unwrap();
+            raw.push(match &kept.kind {
+                TimelineEventKind::UnableToDecrypt { utd_info, .. } => {
+                    TimelineEvent::from_utd(told, utd_info.clone())
+                }
+                TimelineEventKind::Decrypted(_) | TimelineEventKind::PlainText { .. } => {
+                    TimelineEvent::from_plaintext(told)
+                }
+            });
+            kept_here.push(kept);
+        }
+        let rules = RoomVersionId::V11.rules().unwrap();
+        let mut found = [raw, kept_here].map(|events| (events, Vec::new()));
+        for (events, messages) in &mut found {
+            *messages = archive::messages_from(
+                std::mem::take(events),
+                &rules,
+                Some(&room),
+                own,
+                &ignored,
+                &Zone::Local.now(),
+                &mut archive::Profiles::default(),
+                &mut archive::Yielder::new(),
+            )
+            .await;
+        }
+        let found = found.map(|(_, messages)| messages);
 
         let said = |messages: &[Message]| messages.iter().map(&carried).collect::<Vec<_>>();
-        let wanted = said(&found);
+        let wanted = said(&found[1]);
         loop {
             let shown: Vec<Message> = super::messages_of(&items, own, &ignored).collect();
             if said(&shown) == wanted {
@@ -4193,14 +4211,21 @@ pub(super) mod tests {
     /// alone, but for what only a chat that is open knows.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_message_is_the_same_in_the_chat_and_from_its_events_alone() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        use matrix_sdk::ruma::RoomVersionId;
+        use matrix_sdk_base::apply_redaction;
         use serde_json::{Value, json};
 
         use crate::collect::tests::AT;
         use crate::matrix::rooms::reuse::whole;
+        use crate::matrix::spaces::fake;
+        use crate::model::UtdWhy;
 
         const ALICE: &str = "@alice:localhost";
         const BOB: &str = "@bob:localhost";
         const CAROL: &str = "@carol:localhost";
+        const DAVE: &str = "@dave:localhost";
         let mut events: Vec<Value> = Vec::new();
         let mut add = |id: &str, sender: &str, kind: &str, content: Value, more: Value| {
             let mut event = json!({
@@ -4296,6 +4321,44 @@ pub(super) mod tests {
             json!({ "topic": "Work" }),
             state(""),
         );
+        add(
+            "$avatar",
+            BOB,
+            "m.room.avatar",
+            json!({ "url": "mxc://localhost/room" }),
+            state(""),
+        );
+        add(
+            "$encryption",
+            BOB,
+            "m.room.encryption",
+            json!({ "algorithm": "m.megolm.v1.aes-sha2" }),
+            state(""),
+        );
+        // What Dave was before, who changed it, and what he is then.
+        for (id, by, before, after) in [
+            ("$asked", DAVE, "leave", "knock"),
+            ("$let-in", BOB, "knock", "invite"),
+            ("$came", DAVE, "invite", "join"),
+            ("$left", DAVE, "join", "leave"),
+            ("$kicked", BOB, "join", "leave"),
+            ("$refused", DAVE, "invite", "leave"),
+            ("$not-invited", BOB, "invite", "leave"),
+            ("$banned", BOB, "join", "ban"),
+            ("$unbanned", BOB, "ban", "leave"),
+        ] {
+            let was = json!({ "membership": before, "displayname": "Dave" });
+            add(
+                id,
+                by,
+                "m.room.member",
+                json!({ "membership": after, "displayname": "Dave" }),
+                json!({
+                    "state_key": DAVE,
+                    "unsigned": { "prev_content": was, "prev_sender": BOB },
+                }),
+            );
+        }
 
         // What was said.
         add(
@@ -4374,23 +4437,25 @@ pub(super) mod tests {
             json!({ "body": "a cat", "url": "mxc://localhost/cat", "info": info }),
             Value::Null,
         );
-        add(
-            "$poll",
-            BOB,
-            "org.matrix.msc3381.poll.start",
-            json!({
-                "org.matrix.msc1767.text": "Tea?",
-                "org.matrix.msc3381.poll.start": {
-                    "kind": "org.matrix.msc3381.poll.disclosed", "max_selections": 1,
-                    "question": { "org.matrix.msc1767.text": "Tea?" },
-                    "answers": [
-                        { "id": "yes", "org.matrix.msc1767.text": "Yes" },
-                        { "id": "no", "org.matrix.msc1767.text": "No" },
-                    ],
-                },
-            }),
-            Value::Null,
-        );
+        for id in ["$poll", "$open-poll"] {
+            add(
+                id,
+                BOB,
+                "org.matrix.msc3381.poll.start",
+                json!({
+                    "org.matrix.msc1767.text": "Tea?",
+                    "org.matrix.msc3381.poll.start": {
+                        "kind": "org.matrix.msc3381.poll.disclosed", "max_selections": 1,
+                        "question": { "org.matrix.msc1767.text": "Tea?" },
+                        "answers": [
+                            { "id": "yes", "org.matrix.msc1767.text": "Yes" },
+                            { "id": "no", "org.matrix.msc1767.text": "No" },
+                        ],
+                    },
+                }),
+                Value::Null,
+            );
+        }
         add(
             "$vote",
             ALICE,
@@ -4440,6 +4505,59 @@ pub(super) mod tests {
             Value::Null,
         );
 
+        add(
+            "$call",
+            BOB,
+            "m.call.invite",
+            json!({
+                "call_id": "c", "party_id": "p", "lifetime": 60000, "version": "1",
+                "offer": { "type": "offer", "sdp": "x" },
+            }),
+            Value::Null,
+        );
+        add(
+            "$ringing",
+            BOB,
+            "m.rtc.notification",
+            json!({
+                "sender_ts": AT, "lifetime": 30000, "notification_type": "ring",
+                "m.mentions": { "room": true },
+                "m.relates_to": { "rel_type": "m.reference", "event_id": "$member" },
+            }),
+            Value::Null,
+        );
+        add(
+            "$live-place",
+            BOB,
+            "org.matrix.msc3672.beacon_info",
+            json!({
+                "live": true, "timeout": 60000, "org.matrix.msc3488.ts": AT,
+                "org.matrix.msc3488.asset": { "type": "m.self" },
+            }),
+            state(BOB),
+        );
+        add(
+            "$unheard-of",
+            BOB,
+            SAID,
+            json!({ "msgtype": "org.example.dance", "body": "dances" }),
+            Value::Null,
+        );
+        add(
+            "$other-kind",
+            BOB,
+            "org.example.kind",
+            json!({ "body": "something else" }),
+            Value::Null,
+        );
+        add(
+            "$broken",
+            BOB,
+            SAID,
+            json!({ "msgtype": "m.text", "body": 5 }),
+            Value::Null,
+        );
+
         // What was changed afterwards.
         add("$edited", BOB, SAID, text("frist"), Value::Null);
         let mut edit = text("* first");
@@ -4483,24 +4601,18 @@ pub(super) mod tests {
         }
 
         // What cannot be read: sent before we came, and in a way nobody knows.
-        let locked = |algorithm: &str| {
-            json!({
-                "algorithm": algorithm, "ciphertext": "x", "sender_key": "k",
-                "device_id": "BOB", "session_id": "s",
-            })
-        };
         add(
             "$before",
             BOB,
             "m.room.encrypted",
-            locked("m.megolm.v1.aes-sha2"),
+            fake::locked(),
             json!({ "unsigned": { "membership": "leave" } }),
         );
         add(
             "$strange",
             BOB,
             "m.room.encrypted",
-            locked("m.unheard.of"),
+            json!({ "algorithm": "m.unheard.of", "ciphertext": "x" }),
             Value::Null,
         );
         add(
@@ -4512,6 +4624,82 @@ pub(super) mod tests {
             }),
             Value::Null,
         );
+
+        // What is in the room only in its deleted forms: these change another message.
+        add("$kept", BOB, SAID, text("as it was"), Value::Null);
+        let mut edit = text("* as it is not");
+        edit["m.new_content"] = text("as it is not");
+        edit["m.relates_to"] = json!({ "rel_type": "m.replace", "event_id": "$kept" });
+        add("$undone-edit", BOB, SAID, edit, Value::Null);
+        add(
+            "$undone-reaction",
+            CAROL,
+            "m.reaction",
+            json!({
+                "m.relates_to": {
+                    "rel_type": "m.annotation", "event_id": "$kept", "key": "👍",
+                },
+            }),
+            Value::Null,
+        );
+        add(
+            "$undone-vote",
+            BOB,
+            "org.matrix.msc3381.poll.response",
+            json!({
+                "org.matrix.msc3381.poll.response": { "answers": ["no"] },
+                "m.relates_to": { "rel_type": "m.reference", "event_id": "$poll" },
+            }),
+            Value::Null,
+        );
+        add(
+            "$undone-end",
+            BOB,
+            "org.matrix.msc3381.poll.end",
+            json!({
+                "org.matrix.msc3381.poll.end": {}, "org.matrix.msc1767.text": "over",
+                "m.relates_to": { "rel_type": "m.reference", "event_id": "$open-poll" },
+            }),
+            Value::Null,
+        );
+
+        // Each of these once more in both ways of being deleted: long ago, so that the
+        // server has nothing of it, and while we had it.
+        let rules = RoomVersionId::V11.rules().unwrap();
+        let mut all = Vec::new();
+        for event in &events {
+            let id = event["event_id"].as_str().unwrap();
+            if event["type"] == "m.room.redaction" || id == "$gone" || id == "$removed" {
+                continue;
+            }
+            for way in ["before", "here"] {
+                let mut event = event.clone();
+                event["event_id"] = json!(format!("{id}-{way}"));
+                let mut by = json!({
+                    "type": "m.room.redaction", "event_id": format!("{id}-{way}-by"),
+                    "sender": ALICE, "origin_server_ts": AT + 90_000,
+                });
+                (by["content"], _) = redaction(&format!("{id}-{way}"), "off  topic\n\u{202e}");
+                by["redacts"] = event["event_id"].clone();
+                if way == "here" {
+                    all.extend([event, by]);
+                    continue;
+                }
+                let deleted = apply_redaction(
+                    &serde_json::from_value(event).unwrap(),
+                    &serde_json::from_value(by).unwrap(),
+                    &rules.redaction,
+                );
+                all.push(
+                    deleted
+                        .unwrap()
+                        .deserialize_as_unchecked::<Value>()
+                        .unwrap(),
+                );
+            }
+        }
+        events.retain(|event| !event["event_id"].as_str().unwrap().starts_with("$undone"));
+        all.append(&mut events);
 
         // Without what only the timeline knows: its own name for the item, a doubt about
         // the sender, who has read it, and whether a poll can still be changed.
@@ -4525,28 +4713,56 @@ pub(super) mod tests {
             }
             whole(&message)
         };
-        let (chat, found) = both_ways(events, carried).await;
-        let ids = |messages: &[Message]| -> Vec<String> {
-            messages
-                .iter()
-                .filter_map(|message| message.event_id().map(str::to_owned))
+        let (chat, [told, kept]) = both_ways(all, carried).await;
+        assert!(chat.len() >= 150, "{}", chat.len());
+        let by_event = |messages: &[Message]| -> BTreeMap<String, String> {
+            let event = |message: &Message| message.event_id().unwrap().to_owned();
+            messages.iter().map(|m| (event(m), carried(m))).collect()
+        };
+        // The events of which something else is said than in the chat, or that only one has.
+        let differ = |found: &[Message]| -> Vec<String> {
+            let (found, chat) = (by_event(found), by_event(&chat));
+            let all: BTreeSet<_> = found.keys().chain(chat.keys()).collect();
+            let other = all.into_iter().filter(|id| found.get(*id) != chat.get(*id));
+            other
+                .inspect(|id| {
+                    println!(
+                        "{id}\n  events: {:?}\n  chat: {:?}",
+                        found.get(*id),
+                        chat.get(*id)
+                    );
+                })
+                .cloned()
                 .collect()
         };
-        assert_eq!(ids(&found), ids(&chat));
-        assert!(found.len() >= 30, "{}", found.len());
-        let other: Vec<String> = found
-            .iter()
-            .zip(&chat)
-            .map(|(found, chat)| (carried(found), carried(chat)))
-            .filter(|(found, chat)| found != chat)
-            .map(|(found, chat)| format!("events: {found}\n  chat: {chat}"))
-            .collect();
-        assert!(
-            other.is_empty(),
-            "{} differ:\n{}",
-            other.len(),
-            other.join("\n")
+        assert_eq!(differ(&kept), [""; 0]);
+        // Still said otherwise where the events hold both what was deleted, whole, and its
+        // deletion, which a server does not tell so (what it has deleted comes empty): of what
+        // has no line of its own or cannot be read, the chat has a line "Message deleted" then,
+        // and a poll whose end was deleted is open again.
+        assert_eq!(
+            differ(&told),
+            [
+                "$broken-here",
+                "$edit-here",
+                "$open-poll",
+                "$other-kind-here",
+                "$strange-here",
+                "$undone-edit-here",
+                "$undone-end-here",
+                "$undone-vote-here",
+                "$unheard-of-here",
+                "$vote-here",
+            ]
         );
+        let before_us = of_event(&told, "$before").utd;
+        assert_eq!(before_us, Some(UtdWhy::SentBeforeJoin));
+        // They stand in one order.
+        let order = |messages: &[Message]| -> Vec<Option<String>> {
+            let events = messages.iter().map(|m| m.event_id().map(str::to_owned));
+            events.collect()
+        };
+        assert_eq!(order(&kept), order(&chat));
     }
 
     /// A video has the same file and the same picture whichever way its message is made:
@@ -4700,7 +4916,7 @@ pub(super) mod tests {
                 ..Message::default()
             })
         };
-        let (chat, found) = both_ways(events, carried).await;
+        let (chat, [found, _]) = both_ways(events, carried).await;
         assert_eq!(found.len(), cases.len());
         for case in &cases {
             let id = case.id;
@@ -4714,6 +4930,14 @@ pub(super) mod tests {
             }
             assert_eq!(carried(found), carried(chat), "{id}");
         }
+    }
+
+    /// Natively nobody would come back to a writer that waits: it is given up, not taken for
+    /// one that is through.
+    #[test]
+    fn a_writer_that_would_wait_is_an_error() {
+        assert!(archive::at_once(std::future::pending::<std::io::Result<()>>()).is_err());
+        assert!(archive::at_once(std::future::ready(Ok(()))).is_ok());
     }
 
     /// The whole text of an archive, word for word, and the same room cut at a size limit.
@@ -4932,14 +5156,6 @@ five
                 },
                 tokens: SessionTokens {
                     access_token: "tok".to_owned(),
-    /// Natively nobody would come back to a writer that waits: it is given up, not taken for
-    /// one that is through.
-    #[test]
-    fn a_writer_that_would_wait_is_an_error() {
-        assert!(archive::at_once(std::future::pending::<std::io::Result<()>>()).is_err());
-        assert!(archive::at_once(std::future::ready(Ok(()))).is_ok());
-    }
-
                     refresh_token: None,
                 },
             }))

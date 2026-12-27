@@ -1534,6 +1534,19 @@ enum AggKind {
     UnreadableEvent,
 }
 
+impl AggKind {
+    /// What is left of a change of `user_id`'s membership or profile once it is deleted: that
+    /// there was one.
+    fn deleted_change(user_id: OwnedUserId) -> Self {
+        Self::MembershipChange {
+            user_id,
+            display_name: None,
+            change: None,
+            is_invite: false,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct AggThreadSummary {
     replies: u32,
@@ -1713,21 +1726,19 @@ impl AggItem {
                 self.reactions.clear();
                 self.because = because;
             }
-            AggKind::MembershipChange {
-                display_name,
-                is_invite,
-                ..
-            } => {
-                *display_name = None;
-                *is_invite = false;
+            AggKind::MembershipChange { user_id, .. } => {
+                let user_id = user_id.clone();
+                self.kind = AggKind::deleted_change(user_id);
             }
+            // A profile is changed by whose it is.
+            AggKind::ProfileChange => self.kind = AggKind::deleted_change(self.sender.clone()),
             AggKind::OtherState { continues, .. } => *continues = false,
             AggKind::Redacted => {
                 if self.because.by.is_none() {
                     self.because = because;
                 }
             }
-            AggKind::ProfileChange | AggKind::UnreadableEvent => {}
+            AggKind::UnreadableEvent => {}
         }
     }
 }
@@ -1792,6 +1803,7 @@ impl<'a> InRoom<'a> {
                 self.device = device;
             }
         }
+        self.device
     }
 }
 
@@ -2525,12 +2537,7 @@ async fn aggregate_events_with(
                                     }
                                 }
                             }
-                            SyncStateEvent::Redacted(ev) => AggKind::MembershipChange {
-                                user_id: ev.state_key,
-                                display_name: None,
-                                change: None,
-                                is_invite: false,
-                            },
+                            SyncStateEvent::Redacted(ev) => AggKind::deleted_change(ev.state_key),
                         };
                         let idx = items.len();
                         index_by_id.insert(event_id.clone(), idx);
