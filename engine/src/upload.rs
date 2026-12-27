@@ -2700,8 +2700,9 @@ pub(crate) mod tests {
     }
 
     /// What a camera wrote into a photo goes out with it, from the app and from an
-    /// agent; the small version made here has none of it. (Said in docs/SETTINGS.md and
-    /// docs/AUTOMATION.md: to be changed there too, should this change.)
+    /// agent; the small version made here has none of it. (Said in docs/SETTINGS.md,
+    /// "Picture metadata", and in docs/AUTOMATION.md: to be changed there too, should this
+    /// change.)
     #[test]
     fn a_photo_is_sent_with_what_its_camera_wrote_into_it() {
         let photo = turned(&jpeg_of(1200, 700));
