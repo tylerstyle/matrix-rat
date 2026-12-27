@@ -42,6 +42,8 @@ mod notes;
 mod palette;
 mod paste_picture;
 mod people;
+#[cfg(test)]
+mod person;
 mod picked;
 #[cfg(test)]
 mod platform;

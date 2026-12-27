@@ -1944,7 +1944,8 @@ impl std::fmt::Debug for BanPrompt {
     }
 }
 
-/// Inline role picker for a member row (`Admin` / `Moderator` / `Default`).
+/// Inline role picker for a member row (`Admin` / `Moderator` / `Default`, and the level they
+/// have where it is none of these).
 #[derive(Clone)]
 pub struct RoleChooser {
     pub user_id: String,
@@ -1976,10 +1977,19 @@ impl RoleChooser {
         own_level: i64,
         admin_count: usize,
     ) -> Self {
-        let options: Vec<(i64, &'static str)> = [(100, "Admin"), (50, "Moderator"), (0, "Default")]
+        let roles = [(100, "Admin"), (50, "Moderator"), (0, "Default")];
+        let mut options: Vec<(i64, &'static str)> = roles
             .into_iter()
             .filter(|(lvl, _)| own_is_creator || own_level >= *lvl)
             .collect();
+        // The level they have is always one of them, and highlighted: whoever opens the list
+        // and presses Enter changes nothing.
+        let current = member.power_level;
+        if !options.is_empty() && options.iter().all(|(lvl, _)| *lvl != current) {
+            let name = roles.iter().find(|(lvl, _)| *lvl == current);
+            let above = options.iter().filter(|(lvl, _)| *lvl > current).count();
+            options.insert(above, (current, name.map_or("Custom", |(_, name)| *name)));
+        }
         let selected = options
             .iter()
             .position(|(lvl, _)| *lvl == member.power_level)
@@ -4018,9 +4028,13 @@ mod tests {
             ..RoomMember::default()
         };
         let mut chooser = RoleChooser::new(&custom_mod, false, 80, 1);
-        assert_eq!(chooser.options, [(50, "Moderator"), (0, "Default")]);
+        assert_eq!(
+            chooser.options,
+            [(75, "Custom"), (50, "Moderator"), (0, "Default")]
+        );
+        assert_eq!(chooser.chosen(), Some((75, "Custom")));
         assert!(!chooser.needs_last_admin_confirm(50));
-        assert!(chooser.select(1));
+        assert!(chooser.select(2));
         assert_eq!(chooser.chosen(), Some((0, "Default")));
 
         let sole_admin = RoomMember {
