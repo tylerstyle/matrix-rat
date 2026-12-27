@@ -287,7 +287,6 @@ impl App {
             return Pressed::Waits;
         };
         debug_assert!(about.stands_in(self), "what was pressed is not highlighted");
-        self.dirty = true;
         self.asking.press(about, here)
     }
 
