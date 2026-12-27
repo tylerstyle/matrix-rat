@@ -4,14 +4,18 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
+use matrix_sdk::ruma::api::client::uiaa::{
+    AuthData, MatrixUserIdentifier, Password, UserIdentifier,
+};
 use matrix_sdk::ruma::events::InitialStateEvent;
 use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
-use matrix_sdk::ruma::{OwnedUserId, RoomId};
+use matrix_sdk::ruma::{OwnedDeviceId, OwnedUserId, RoomId};
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 
 use super::*;
-use crate::matrix::{SecretStoreMode, WorkerOptions, spawn_with};
+use crate::matrix::{OwnKeys, SecretStoreMode, WorkerOptions, spawn_with};
+use crate::model::MsgKind;
 use crate::paths::Paths;
 
 /// Whom a scenario is played with: two accounts of the test homeserver, made for this run.
@@ -43,6 +47,8 @@ pub async fn play(name: &str, cast: &str) -> Result<String, String> {
         "written-while-offline" => written_while_offline(&cast, &mut app).await,
         "logs-out" => logs_out(&cast, &mut app).await,
         "logs-in-after" => logs_in_after(&cast, &mut app).await,
+        "forgotten-and-kept" => forgotten_and_kept(&cast, &mut app).await,
+        "starts-with-its-keys" => starts_with_its_keys(&cast, &mut app).await,
         _ => Err("there is no scenario of this name".to_owned()),
     };
     // Also when it went wrong: what the worker still did would stand in the console, too.
@@ -51,7 +57,8 @@ pub async fn play(name: &str, cast: &str) -> Result<String, String> {
 }
 
 /// Asks the driver for what the page cannot do: to `cut` the app's way to the homeserver, to
-/// `mend` it, or to `look` at what the browser keeps.
+/// `mend` it, to `look` at what the browser keeps, to answer the app as a server that made it
+/// `forget` its session, though not its device, or to wait until it has `looked` for its keys.
 async fn stage(what: &str) -> Result<(), String> {
     let window = web_sys::window().ok_or("there is no window")?;
     let said = JsFuture::from(window.fetch_with_str(&format!("/stage/{what}"))).await;
@@ -153,6 +160,25 @@ async fn says(app: &mut App, room: &Room, reader: &Client, text: &str) -> Result
         .ok_or_else(|| format!("{text:?} cannot be read, and there was a connection"))
 }
 
+async fn encrypted_room(client: &Client) -> Result<Room, String> {
+    let mut create = CreateRoom::new();
+    create.preset = Some(RoomPreset::PrivateChat);
+    let encrypted = RoomEncryptionEventContent::with_recommended_defaults();
+    create.initial_state = vec![InitialStateEvent::with_empty_state_key(encrypted).to_raw_any()];
+    make_room(client, create).await
+}
+
+async fn joins(app: &mut App, id: &str) -> Result<(), String> {
+    app.worker.send(MatrixCmd::Join {
+        room_id: id.to_owned(),
+    });
+    let is_joined = |event| {
+        let room = listed(event, id)?;
+        (room.category != RoomCategory::Invite).then_some(())
+    };
+    app.until("the join", is_joined).await
+}
+
 async fn lively_room(cast: &Cast, app: &mut App) -> Result<String, String> {
     let bob = log_in_elsewhere(cast, &cast.bob).await?;
     log_in(app, cast, &cast.ann).await?;
@@ -168,21 +194,10 @@ async fn lively_room(cast: &Cast, app: &mut App) -> Result<String, String> {
 async fn written_while_offline(cast: &Cast, app: &mut App) -> Result<String, String> {
     let bob = log_in_elsewhere(cast, &cast.bob).await?;
     log_in(app, cast, &cast.ann).await?;
-    let mut create = CreateRoom::new();
-    create.preset = Some(RoomPreset::PrivateChat);
-    let encrypted = RoomEncryptionEventContent::with_recommended_defaults();
-    create.initial_state = vec![InitialStateEvent::with_empty_state_key(encrypted).to_raw_any()];
-    let room = make_room(&bob, create).await?;
+    let room = encrypted_room(&bob).await?;
     let id = room.room_id().to_string();
     invite(&room, &cast.ann.id, app).await?;
-    app.worker.send(MatrixCmd::Join {
-        room_id: id.clone(),
-    });
-    let is_joined = |event| {
-        let room = listed(event, &id)?;
-        (room.category != RoomCategory::Invite).then_some(())
-    };
-    app.until("the join", is_joined).await?;
+    joins(app, &id).await?;
     open(app, &id).await?;
     says(app, &room, &bob, "hello").await?;
 
@@ -295,4 +310,127 @@ async fn logs_in_after(cast: &Cast, app: &mut App) -> Result<String, String> {
     let others = rooms.iter().filter(|room| *room != id).count();
     let seen = format!("{others} rooms that are not his");
     if others == 0 { Ok(seen) } else { Err(seen) }
+}
+
+async fn devices_of(client: &Client) -> Result<Vec<OwnedDeviceId>, String> {
+    let all = client.devices().await;
+    let all = all.map_err(|err| format!("the devices: {}", kind(&err)))?;
+    Ok(all.devices.into_iter().map(|one| one.device_id).collect())
+}
+
+/// Signs the devices of ann's that came after `others` out, as she does `elsewhere` with her
+/// password.
+async fn forget_the_app(
+    cast: &Cast,
+    elsewhere: &Client,
+    others: &[OwnedDeviceId],
+) -> Result<(), String> {
+    let mut apps = devices_of(elsewhere).await?;
+    apps.retain(|id| !others.contains(id));
+    if apps.is_empty() {
+        return Err("the app's device is not in the list".to_owned());
+    }
+    let Err(asks) = elsewhere.delete_devices(&apps, None).await else {
+        return Ok(());
+    };
+    let asks = asks.as_uiaa_response().ok_or("no password is asked for")?;
+    let who = MatrixUserIdentifier::new(cast.ann.id.to_string());
+    let mut proof = Password::new(UserIdentifier::Matrix(who), cast.ann.password.clone());
+    proof.session.clone_from(&asks.session);
+    let proof = Some(AuthData::Password(proof));
+    let gone = elsewhere.delete_devices(&apps, proof).await;
+    gone.map(drop)
+        .map_err(|err| format!("the sign-out: {}", kind(&err)))
+}
+
+/// Bob, on a device that is new, writes in the room `id`, and the app can read it. What it says
+/// of its own keys until then.
+async fn is_told(cast: &Cast, app: &mut App, id: &str, text: &str) -> Result<Vec<OwnKeys>, String> {
+    let bob = log_in_elsewhere(cast, &cast.bob).await?;
+    let room = RoomId::parse(id).ok().and_then(|id| bob.get_room(&id));
+    let room = room.ok_or("bob is not in the room")?;
+    app.worker.send(MatrixCmd::OpenRoom {
+        room_id: id.to_owned(),
+        generation: 1,
+    });
+    let sent = room.send(RoomMessageEventContent::text_plain(text)).await;
+    sent.map_err(|err| format!("a message: {}", kind(&err)))?;
+    let mut said = Vec::new();
+    let is_read = |event| match event {
+        MatrixEvent::Security(now) => {
+            said.push(now.own_keys);
+            None
+        }
+        MatrixEvent::Timeline { messages, .. } => {
+            let mut all = messages.iter();
+            all.any(|message| message.kind != MsgKind::Undecryptable && message.body == text)
+                .then_some(())
+        }
+        _ => None,
+    };
+    app.until("bob's message to be read", is_read).await?;
+    Ok(said)
+}
+
+/// The server forgets the app's device, with its keys, and the app logs in on it again: it
+/// finds that out, sends the same keys, and others can write to it. (The page is loaded anew
+/// then, and [`starts_with_its_keys`] goes on.)
+///
+/// Natively: `a_device_that_the_server_forgot_and_the_app_kept_can_be_written_to_again`.
+async fn forgotten_and_kept(cast: &Cast, app: &mut App) -> Result<String, String> {
+    let bob = log_in_elsewhere(cast, &cast.bob).await?;
+    let elsewhere = log_in_elsewhere(cast, &cast.ann).await?;
+    // (The driver has one of ann's, too, with which it gives the account back in the end.)
+    let others = devices_of(&elsewhere).await?;
+    log_in(app, cast, &cast.ann).await?;
+    let room = encrypted_room(&bob).await?;
+    let id = room.room_id().as_str();
+    invite(&room, &cast.ann.id, app).await?;
+    joins(app, id).await?;
+    is_told(cast, app, id, "before").await?;
+
+    stage("forget").await?;
+    let asks = app.until("the end of the session", |event| match event {
+        MatrixEvent::NeedReauth { .. } => Some(true),
+        MatrixEvent::NeedLogin { .. } => Some(false),
+        _ => None,
+    });
+    if !asks.await? {
+        return Err("the app does not keep its device".to_owned());
+    }
+    forget_the_app(cast, &elsewhere, &others).await?;
+    app.worker.send(MatrixCmd::ReauthPassword {
+        password: cast.ann.password.clone().into(),
+    });
+    let is_mended = |event| match event {
+        MatrixEvent::Security(now) => (now.own_keys == OwnKeys::SentAgain).then_some(()),
+        _ => None,
+    };
+    app.until("the keys to be sent again", is_mended).await?;
+    is_told(cast, app, id, "after").await?;
+    Ok("mended".to_owned())
+}
+
+/// The page starts with that session: the app looks, finds its keys, and says nothing.
+async fn starts_with_its_keys(cast: &Cast, app: &mut App) -> Result<String, String> {
+    let (mut caught_up, mut room, mut said) = (false, None, Vec::new());
+    let is_back = |event| {
+        match event {
+            MatrixEvent::CaughtUp => caught_up = true,
+            MatrixEvent::Security(now) => said.push(now.own_keys),
+            MatrixEvent::Rooms(listed) => {
+                room = listed.into_iter().next().map(|room| room.id);
+            }
+            _ => {}
+        }
+        room.clone().filter(|_| caught_up)
+    };
+    let id = app.until("the app with its room", is_back).await?;
+    stage("looked").await?;
+    said.extend(is_told(cast, app, &id, "at the next start").await?);
+    if said.iter().all(|own_keys| *own_keys == OwnKeys::There) {
+        Ok("mended, and still there at the next start".to_owned())
+    } else {
+        Err(format!("at the next start: {said:?}"))
+    }
 }

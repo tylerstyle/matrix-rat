@@ -10,6 +10,7 @@ use crate::matrix::{
     DeviceTrust, DevicesCmd, GrantEnd, GrantStep, GrantSupport, Identity, MatrixCmd,
 };
 use crate::modal::Modal;
+use crate::verify::Standing;
 
 /// The buttons under the approval address, in their order.
 pub(crate) const APPROVE_BUTTONS: [(&str, Click); 3] = [
@@ -29,6 +30,9 @@ impl App {
             return Some(refusal);
         }
         if let Some(security) = &self.verify.security {
+            if security.standing() == Standing::OwnKeysGone {
+                return Some(Refusal::OwnKeysGone);
+            }
             // The new device gets all three signing keys from this one.
             if matches!(security.device, DeviceTrust::Unverified)
                 || security.identity == Identity::Missing
@@ -352,7 +356,7 @@ mod tests {
         type_text,
     };
     use crate::matrix::{
-        BackupStatus, CodeData, DevicesEvent, MatrixEvent, RecoveryStatus, Security,
+        BackupStatus, CodeData, DevicesEvent, MatrixEvent, OwnKeys, RecoveryStatus, Security,
     };
     use crate::modal::Setting;
     use crate::time::Instant;
@@ -543,6 +547,16 @@ mod tests {
             )
         }));
         assert_eq!(app.grant_refused(), Some(Refusal::KeysMissing));
+        // It is verified by its store alone: the server does not have its keys.
+        app.on_matrix(MatrixEvent::Security(Security {
+            own_keys: OwnKeys::Gone,
+            ..security(
+                DeviceTrust::Verified,
+                BackupStatus::Enabled,
+                RecoveryStatus::Ready,
+            )
+        }));
+        assert_eq!(app.grant_refused(), Some(Refusal::OwnKeysGone));
         // What no verification changes comes first.
         app.devices.grant_support = Some(GrantSupport::NotOffered);
         assert_eq!(app.grant_refused(), Some(Refusal::NotOffered));
@@ -854,6 +868,7 @@ mod tests {
         let refusals = [
             Refusal::VerifyFirst,
             Refusal::KeysMissing,
+            Refusal::OwnKeysGone,
             Refusal::NeedsBrowserLogin,
             Refusal::NotOffered,
             Refusal::Unknown,

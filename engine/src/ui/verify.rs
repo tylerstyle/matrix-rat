@@ -15,7 +15,7 @@ use crate::theme::{Role, Theme};
 use crate::time::Instant;
 use crate::verify::{
     Approval, Button, Hint, PeopleRefusal, PopupKind, REPLACED_ASKED, VerifyPopup, VerifyState,
-    describe, replaced, still_checking, stuck, unconfirmed, unsigned,
+    describe, missing_keys_note, replaced, still_checking, stuck, unconfirmed, unsigned,
 };
 
 const WIDTH: u16 = 66;
@@ -239,6 +239,12 @@ fn status_body(state: &VerifyState) -> (String, &'static str, Vec<Row>) {
         .into_iter()
         .map(|(label, value)| Row::Text(format!("{label:<15}{value}"), Role::Text))
         .collect();
+    if let Some(note) = missing_keys_note(&security) {
+        rows.push(Row::Blank);
+        rows.push(Row::Text(note.to_owned(), Role::Text));
+        // What else there is to do can wait: this device may have to go.
+        return ("Encryption".to_owned(), "Enter or Esc close", rows);
+    }
     if still_checking(&security) {
         rows.push(Row::Blank);
         rows.push(Row::Text(
@@ -690,6 +696,14 @@ pub(super) fn status_notice(state: &VerifyState, modal: &Option<Modal>) -> Optio
                 "show",
                 "verification",
                 Action::Verify(Button::Show),
+            ),
+            Hint::OwnKeysGone => (
+                "⚠",
+                Role::Error,
+                "this device's keys are gone",
+                "details",
+                "device keys gone",
+                Action::StartVerification,
             ),
             Hint::Unverified => (
                 "⚠",

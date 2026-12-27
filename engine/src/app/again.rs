@@ -26,8 +26,8 @@ use crate::manage::{
 };
 use crate::matrix::{
     BackupStatus, DeviceTrust, DevicesCmd, DevicesEvent, EmoteCatalog, EmotePack, Identity,
-    ManageCmd, ManageEvent, MatrixCmd, MatrixEvent, MatrixHandle, Membership, PastMessages,
-    PreviewJoinRule, PreviewMembership, RecoveryStatus, RoomCategory, RoomDetails,
+    ManageCmd, ManageEvent, MatrixCmd, MatrixEvent, MatrixHandle, Membership, OwnKeys,
+    PastMessages, PreviewJoinRule, PreviewMembership, RecoveryStatus, RoomCategory, RoomDetails,
     RoomKnockRequest, RoomMember, RoomPreview, RoomSummary, Security, SpaceChild, SpaceDetails,
     StickerItem, SyncTrouble, UserProfile,
 };
@@ -827,6 +827,89 @@ fn log_out(size: (u16, u16), unsent: bool, backup: BackupStatus, selected: Setti
         "{what}: {sent:?}\n{}",
         screen.text()
     );
+}
+
+/// What became of this device's own keys is told in a window that stays, and comes by itself.
+/// While "Log out" asks, it waits: the question stands, and the next press answers it. Taken
+/// back with Esc, the window comes once nothing else is open.
+#[test]
+fn news_of_this_devices_keys_waits_while_log_out_asks() {
+    for size in SIZES {
+        for found in [OwnKeys::SentAgain, OwnKeys::Lost] {
+            let clock = GivenClock::start();
+            let news = |own_keys| {
+                MatrixEvent::Security(Security {
+                    backup: BackupStatus::Enabled,
+                    recovery: RecoveryStatus::Ready,
+                    own_keys,
+                    ..Security::default()
+                })
+            };
+            let open = || {
+                let mut screen = Screen::new(size);
+                screen.app.on_matrix(news(OwnKeys::Gone));
+                let menu = SettingsMenu::select_on(Setting::Logout, false, Platform::Browser);
+                screen.app.modal = Some(Modal::Settings(menu));
+                screen.draw();
+                screen
+            };
+            let what = format!("{size:?}, {found:?}");
+
+            let mut screen = open();
+            let question = screen.asks("logs out");
+            screen.tap(screen.find("Log out").unwrap());
+            let sent = screen.sent();
+            let [MatrixCmd::Devices(DevicesCmd::CatchesAfterLogout { request })] = sent.as_slice()
+            else {
+                panic!("{what}: {sent:?}");
+            };
+            let (request, caught) = (*request, true);
+            let answer = DevicesEvent::CatchesAfterLogout { request, caught };
+            screen.app.on_matrix(MatrixEvent::Devices(answer));
+            screen.app.on_matrix(news(found));
+            screen.app.tell_later_tick();
+            screen.draw();
+            assert_eq!(screen.app.window_asks(), Some(About::Logout), "{what}");
+            assert!(
+                screen.find(&question).is_some(),
+                "{what}\n{}",
+                screen.text()
+            );
+            // (The rows above can take fewer lines now.)
+            screen.app.clicks_apart();
+            screen.tap(screen.find("Log out").unwrap());
+            let sent = screen.sent();
+            assert!(
+                matches!(sent.as_slice(), [MatrixCmd::Logout]),
+                "{what}: {sent:?}\n{}",
+                screen.text()
+            );
+
+            let mut screen = open();
+            screen.tap(screen.find("Log out").unwrap());
+            screen.app.on_matrix(news(found));
+            screen.draw();
+            assert_eq!(screen.app.window_asks(), Some(About::Logout), "{what}");
+            for _ in 0..3 {
+                if matches!(screen.app.modal, Some(Modal::Settings(_))) {
+                    screen.key(KeyCode::Esc);
+                }
+            }
+            assert!(screen.app.modal.is_none(), "{what}\n{}", screen.text());
+            clock.pass(Duration::from_secs(10));
+            screen.app.tell_later_tick();
+            screen.draw();
+            let text = match found {
+                OwnKeys::Lost => crate::verify::KEYS_LOST,
+                _ => crate::verify::KEYS_SENT_AGAIN,
+            };
+            assert!(
+                matches!(&screen.app.modal, Some(Modal::Toast(note)) if note.text == text),
+                "{what}\n{}",
+                screen.text()
+            );
+        }
+    }
 }
 
 /// Pressed on the last line of the list, with the account's name out of sight below it: the

@@ -6453,6 +6453,7 @@ mod tests {
                 devices: 1,
                 recovery: RecoveryStatus::NotSetUp,
                 backup: BackupStatus::Inactive,
+                own_keys: crate::matrix::OwnKeys::There,
             });
 
             // Bottom/account view: Notification keywords, What the app found, Encryption,

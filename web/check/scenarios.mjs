@@ -12,11 +12,13 @@ import { join } from "node:path";
 import { Browser } from "./piped-browser.mjs";
 
 // Each with its parts, between which the page is loaded anew. `forgets`: the first part ends
-// with a logout, of which the browser keeps nothing.
+// with a logout, of which the browser keeps nothing. `uploads`: how often the app sends its
+// device's own keys, in all parts together.
 const SCENARIOS = {
   "joins-a-lively-room": { parts: ["joins-a-lively-room"] },
   "written-while-offline": { parts: ["written-while-offline"] },
   "another-account-after-a-logout": { parts: ["logs-out", "logs-in-after"], forgets: true },
+  "device-forgotten-by-the-server": { parts: ["forgotten-and-kept", "starts-with-its-keys"], uploads: 2 },
 };
 
 const stopWith = (why) => {
@@ -126,6 +128,30 @@ const ELSEWHERE = "/elsewhere";
 // What the app asked for and has no whole answer to, and whether its way is cut.
 const underway = new Set();
 let cut = false;
+// The app's device is signed out elsewhere, and the app keeps it. "ended": until it logs in
+// again, the server's answers say so (as those of Tuwunel up to 2.1.1 do, on any server).
+// "lost": its first question for its own keys finds none (Continuwuity gives those of a device
+// that it forgot out again once there is a login on it).
+let forgotten = "";
+// How often the app got an answer when it looked for its own keys, how often it sent them, and who
+// waits for a look. (What the end of the session answers is neither.)
+let [keyLooks, keyUploads, lookers] = [0, 0, []];
+// What the driver answers itself; it has the whole body then.
+function ownAnswer({ method, headers }, path, body) {
+  if (forgotten === "ended") {
+    if (method === "POST" && path.endsWith("/login")) forgotten = "lost";
+    // (What it asks without a token has nothing to do with its session.)
+    else if (headers.authorization || path.endsWith("/refresh")) {
+      return [401, { errcode: "M_UNKNOWN_TOKEN", error: "ended", soft_logout: true }];
+    }
+  }
+  // (Only this question names a device.)
+  if (path.endsWith("/keys/query") && body.includes('["') && forgotten === "lost") {
+    forgotten = "";
+    return [200, { device_keys: {} }];
+  }
+  return null;
+}
 // What a scenario can ask for (`stage` in worker_scenarios.rs).
 const STAGE = {
   "/stage/cut": () => {
@@ -136,9 +162,16 @@ const STAGE = {
     cut = false;
   },
   "/stage/look": async () => looks.push(await look()),
+  "/stage/forget": () => {
+    forgotten = "ended";
+    for (const answer of underway) answer.destroy();
+  },
+  // Until the app has looked for its own keys since the page was loaded, and has the answer.
+  "/stage/looked": () => keyLooks || new Promise((done) => lookers.push(done)),
 };
 
-function handOn(ask, answer) {
+// (`body`: what was read of the question already, all of it.)
+function handOn(ask, answer, body) {
   const token = /^Bearer (.+)$/.exec(ask.headers.authorization ?? "")?.[1];
   if (token) secrets.add(token);
   noteIds(ask.url.replace(/%[0-9a-f]{2}/gi, (one) => String.fromCharCode(parseInt(one.slice(1), 16))));
@@ -156,7 +189,28 @@ function handOn(ask, answer) {
   });
   on.on("error", () => answer.destroy());
   answer.on("close", () => on.destroy());
-  ask.pipe(on);
+  if (body) on.end(body);
+  else ask.pipe(on);
+}
+// The app's questions about its session and its keys, which are read here first.
+const READ = ["/login", "/keys/query", "/keys/upload"];
+async function readFirst(path, ask, answer) {
+  const pieces = [];
+  for await (const piece of ask) pieces.push(piece);
+  const body = Buffer.concat(pieces);
+  // (Its way may have been cut meanwhile.)
+  if (answer.destroyed) return undefined;
+  const own = ownAnswer(ask, path, body);
+  const ended = own?.[0] === 401;
+  if (path.endsWith("/keys/upload") && body.includes('"device_keys"') && !ended) keyUploads++;
+  if (path.endsWith("/keys/query") && body.includes('["') && !ended) {
+    answer.on("finish", () => {
+      keyLooks++;
+      for (const done of lookers.splice(0)) done();
+    });
+  }
+  if (!own) return handOn(ask, answer, body);
+  return answer.writeHead(own[0], { "Content-Type": "application/json" }).end(JSON.stringify(own[1]));
 }
 const site = http.createServer((ask, answer) => {
   if (ask.url.startsWith(`${ELSEWHERE}/`)) {
@@ -168,6 +222,9 @@ const site = http.createServer((ask, answer) => {
     if (cut) return answer.destroy();
     underway.add(answer);
     answer.on("close", () => underway.delete(answer));
+    if (forgotten === "ended" || READ.some((end) => path.endsWith(end))) {
+      return readFirst(path, ask, answer).catch(() => answer.destroy());
+    }
     return handOn(ask, answer);
   }
   if (Object.hasOwn(STAGE, path)) {
@@ -231,10 +288,11 @@ function stillThere(first, later, who) {
 
 // What was seen in the end; it throws if that is not as it should be.
 async function play(name, cast) {
-  const { parts, forgets } = SCENARIOS[name];
-  [cut, looks] = [false, []];
+  const { parts, forgets, uploads } = SCENARIOS[name];
+  [cut, looks, forgotten, keyUploads] = [false, [], "", 0];
   let seen;
   for (const part of parts) {
+    [keyLooks, lookers] = [0, []];
     await browser.open(`${origin}/`);
     const given = [part, JSON.stringify(cast)].map((one) => JSON.stringify(one)).join(", ");
     const { ok, value } = await browser.evaluate(`ready.then((play) => play(${given}))`);
@@ -246,6 +304,7 @@ async function play(name, cast) {
   const end = await look();
   if (!end.databases.length) throw new Error(`${seen}, and the browser keeps no database`);
   seen += `, ${end.databases.length} databases`;
+  if (uploads && keyUploads !== uploads) throw new Error(`${seen}, and the app sent its keys ${keyUploads} times`);
   if (!forgets) return seen;
   // While ann was logged in, and at the login screen after her logout.
   const [first, atLogin, ...more] = looks;
