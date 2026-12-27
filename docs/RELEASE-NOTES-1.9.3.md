@@ -44,9 +44,9 @@ tapped, and the same keys move in every window with a list.
   is sent, and matrix-rat tells you. Nor is encryption turned on while the server does not say whether it is on already.
 - **Polls:** the votes are counted by the server's clock, so a device whose clock is wrong ends a poll correctly.
   Ending one needs a connection now.
-- @ONLY IF NUMBER 13 IS IN@ **A message you wrote without a connection** can be read on a device the other person logged
-  in on meanwhile, too: before it goes out, matrix-rat asks the server who has a new device. It waits four seconds at
-  most, and sends it then in any case.
+- **A message you wrote without a connection** can be read on a device the other person logged in on meanwhile, too:
+  before it goes out, matrix-rat asks the server who has a new device. It waits four seconds at most, and sends it
+  then in any case.
 
 ### Keys that are held down
 
@@ -67,8 +67,8 @@ tapped, and the same keys move in every window with a list.
 
 ### Pictures, videos and windows
 
-- **Videos in the browser's gallery** are the same as in the chat: GIFs from bridges loop in silence, and a kind your browser
-  cannot play is refused before it is loaded.
+- **Videos in the browser's gallery** are the same as in the chat: GIFs from bridges loop in silence, and a kind your
+  browser cannot play is refused before it is loaded.
 - **When the app stops while a phone's keyboard is open,** the window that says so has the whole page. With the phone on
   its side its buttons were out of sight.
 - **Accounts with thousands of rooms that all look the same,** such as a flood of invitations with one name, no longer
