@@ -222,7 +222,7 @@ impl super::App {
         ignored: bool,
         result: Result<(), String>,
     ) {
-        self.on_user_info_ignore_done(&user_id, ignored, &result);
+        self.person_ignored(&user_id, ignored, &result);
         match result {
             Ok(()) => {
                 if ignored {
@@ -653,6 +653,12 @@ mod tests {
             [MatrixCmd::IgnoreUser { user_id }] if user_id == BOB
         ));
 
+        // The window waits for the answer.
+        app.on_matrix(MatrixEvent::IgnoreResult {
+            user_id: BOB.into(),
+            ignored: true,
+            result: Ok(()),
+        });
         // Ignored list sync updates member tag + " unignore " pill; a second click unignores.
         app.on_matrix(MatrixEvent::IgnoredUsers(vec![BOB.into()]));
         let text = screen(&mut app, &mut terminal);

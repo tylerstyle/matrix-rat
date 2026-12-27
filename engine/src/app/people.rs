@@ -255,31 +255,6 @@ impl App {
         }
     }
 
-    pub(super) fn on_user_info_ignore_done(
-        &mut self,
-        user_id: &str,
-        ignored: bool,
-        result: &Result<(), String>,
-    ) {
-        let Some(Modal::UserInfo(popup)) = &mut self.modal else {
-            return;
-        };
-        if popup.user_id != user_id || !popup.answered(UserPending::Ignore(ignored)) {
-            return;
-        }
-        match result {
-            Ok(()) => {
-                popup.error = None;
-                popup.notice = Some(if ignored {
-                    "User ignored".to_owned()
-                } else {
-                    "Removed from ignored list".to_owned()
-                });
-            }
-            Err(err) => popup.error = Some(err.clone()),
-        }
-    }
-
     pub(super) fn on_user_info_manage_opened(
         &mut self,
         request: u64,

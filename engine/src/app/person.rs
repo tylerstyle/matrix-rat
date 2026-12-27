@@ -157,12 +157,15 @@ impl App {
     /// Sends what was decided about somebody, and has the window wait for the answer.
     fn person_does(&mut self, doing: Doing, seat: Seat, reason: &str) {
         let request = self.next_request();
-        let user_id = seat.person.user_id;
+        let (user_id, about) = (seat.person.user_id.clone(), seat.person.user_id);
         let (command, busy) = person::send(doing, request, seat.room_id, user_id, reason);
         match &mut self.modal {
             Some(Modal::RoomInfo(info)) => match doing {
                 Doing::Accept => info.wait_for(Pending::Accept(request), busy),
-                Doing::Ignore(_) => {}
+                Doing::Ignore(ignore) => {
+                    info.ignoring = Some(about);
+                    info.wait_for(Pending::Ignore(ignore), busy);
+                }
                 Doing::Remove
                 | Doing::Ban
                 | Doing::BanKnock
@@ -186,6 +189,43 @@ impl App {
             _ => return,
         }
         self.send_matrix(command);
+    }
+
+    /// Whether somebody is ignored now, or no longer: the window that waits for it says so.
+    pub(super) fn person_ignored(
+        &mut self,
+        user_id: &str,
+        ignored: bool,
+        result: &Result<(), String>,
+    ) {
+        let (answered, error, notice) = match &mut self.modal {
+            Some(Modal::RoomInfo(info)) => (
+                info.ignoring.as_deref() == Some(user_id)
+                    && info.answered(Pending::Ignore(ignored)),
+                &mut info.error,
+                &mut info.notice,
+            ),
+            Some(Modal::UserInfo(popup)) => (
+                popup.user_id == user_id && popup.answered(UserPending::Ignore(ignored)),
+                &mut popup.error,
+                &mut popup.notice,
+            ),
+            _ => return,
+        };
+        if !answered {
+            return;
+        }
+        match result {
+            Ok(()) => {
+                *error = None;
+                let now = match ignored {
+                    true => "User ignored",
+                    false => "Removed from ignored list",
+                };
+                *notice = Some(now.to_owned());
+            }
+            Err(why) => *error = Some(why.clone()),
+        }
     }
 
     fn role_chooser(&mut self) -> Option<&mut RoleChooser> {

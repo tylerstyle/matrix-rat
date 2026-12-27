@@ -633,6 +633,50 @@ fn what_we_are_in_the_room_is_as_last_looked_up() {
     }
 }
 
+/// A window waits until it is known whether somebody is ignored, and says so. The answer about
+/// somebody else, or about the other way round, is not the one it waits for.
+#[test]
+fn a_window_waits_for_the_answer_about_whom_it_ignores() {
+    let ignored = |user_id: &str, ignored, result| MatrixEvent::IgnoreResult {
+        user_id: user_id.into(),
+        ignored,
+        result,
+    };
+    for place in PLACES {
+        for result in [Ok(()), Err("Could not reach the server.".to_owned())] {
+            let mut seat = Seat::at(place, (80, 24), &bob(0));
+            match place {
+                Place::RoomInfo => {
+                    seat.press(KeyCode::Char('i'), KeyModifiers::ALT);
+                    seat.press(KeyCode::Char('i'), KeyModifiers::ALT);
+                }
+                Place::UserInfo => {
+                    seat.choose(UserAction::IgnoreToggle);
+                    seat.key(KeyCode::Enter);
+                }
+            }
+            assert!(seat.text().contains("Ignoring…"), "{}", seat.text());
+            assert_eq!(seat.sent().len(), 1, "{place:?}");
+            for other in [
+                ignored("@carol:example.org", true, Ok(())),
+                ignored(BOB, false, Ok(())),
+            ] {
+                seat.app.on_matrix(other);
+                assert!(seat.busy(), "{place:?}");
+            }
+            seat.app.on_matrix(ignored(BOB, true, result.clone()));
+            seat.draw();
+            assert!(!seat.busy(), "{place:?}");
+            assert_eq!(seat.error(), result.clone().err().as_deref(), "{place:?}");
+            let says = |words| seat.text().contains(words);
+            match &result {
+                Ok(()) => assert!(says("User ignored"), "{}", seat.text()),
+                Err(why) => assert!(says(why), "{}", seat.text()),
+            }
+        }
+    }
+}
+
 /// Room info hands over what it knows of a member. It stands until they are looked up, and
 /// where that did not work; somebody who has left meanwhile is offered nothing any more.
 #[test]
@@ -1496,16 +1540,16 @@ Role
   ThenNotAllowed, ThenGone: roles > You are no longer allowed to change this role.
   ThenNotKnown: roles > This room's permissions have not arrived yet. Try again in a moment.
 Ignore
-  Allowed, NotAllowed, Banned, Invited, Creator, NotKnown: asks > IgnoreUser
-  ThenNotAllowed, ThenNotKnown: asks > IgnoreUser
+  Allowed, NotAllowed, Banned, Invited, Creator, NotKnown: asks > Ignoring… + IgnoreUser
+  ThenNotAllowed, ThenNotKnown: asks > Ignoring… + IgnoreUser
   Myself: You cannot ignore your own account.
   Offline: Not connected; try again once reconnected.
   ThenOffline: asks > Not connected; try again once reconnected.
   Demo: The demo has no account to do this with.
   ThenGone: asks >
 Unignore
-  Allowed, NotAllowed, Banned, Invited, Creator, NotKnown: asks > UnignoreUser
-  ThenNotAllowed, ThenNotKnown: asks > UnignoreUser
+  Allowed, NotAllowed, Banned, Invited, Creator, NotKnown: asks > Unignoring… + UnignoreUser
+  ThenNotAllowed, ThenNotKnown: asks > Unignoring… + UnignoreUser
   Myself: You cannot ignore your own account.
   Offline: Not connected; try again once reconnected.
   ThenOffline: asks > Not connected; try again once reconnected.
@@ -1540,11 +1584,6 @@ BanKnock
 
 /// What user info does otherwise, whichever way it was opened, and why.
 const APART_IN_USER_INFO: &str = "
-Says that it waits
-  Ignore Allowed, NotAllowed, Banned, Invited, Creator, NotKnown: asks > Ignoring… + IgnoreUser
-  Ignore ThenNotAllowed, ThenNotKnown: asks > Ignoring… + IgnoreUser
-  Unignore Allowed, NotAllowed, Banned, Invited, Creator, NotKnown: asks > Unignoring… + UnignoreUser
-  Unignore ThenNotAllowed, ThenNotKnown: asks > Unignoring… + UnignoreUser
 It is about them, also when they have left the room
   Ignore ThenGone: asks > Ignoring… + IgnoreUser
   Unignore ThenGone: asks > Unignoring… + UnignoreUser
