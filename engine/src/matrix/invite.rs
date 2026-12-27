@@ -210,8 +210,10 @@ impl Doubt {
 /// Why someone was not invited.
 #[derive(Clone, PartialEq, Eq)]
 pub struct InviteFailed {
-    /// In words for the user.
+    /// In words for the user. (All of them are [`Self::told`].)
     pub text: String,
+    /// Only the room's member list says what became of it.
+    pub look: bool,
     /// It was, or may have been, the sharing of past messages that failed: without them
     /// the invitation may go through.
     pub sharing: bool,
@@ -243,9 +245,22 @@ impl InviteFailed {
     pub(super) fn itself(text: String) -> Self {
         Self {
             text,
+            look: false,
             sharing: false,
             doubt: None,
             to_be_read: false,
+        }
+    }
+
+    /// All that there is to say to the user, whose key for the room's info is `key`.
+    pub fn told(&self, key: Option<&str>) -> String {
+        let text = &self.text;
+        match (self.look, key) {
+            (false, _) => text.clone(),
+            (true, Some(key)) => {
+                format!("{text} Open Room info ({key}) and check the member list.")
+            }
+            (true, None) => format!("{text} Open Room info and check the member list."),
         }
     }
 
@@ -255,14 +270,11 @@ impl InviteFailed {
         let text = match invitation {
             Invitation::None => format!("{} {}", doubt.reason(), asked.not_yet(user)),
             Invitation::Earlier => doubt.reason().to_owned(),
-            Invitation::Unknown => format!(
-                "{} {}: open Room info (F4) and check the member list.",
-                doubt.headline(),
-                asked.maybe(user, true)
-            ),
+            Invitation::Unknown => format!("{} {}.", doubt.headline(), asked.maybe(user, true)),
         };
         Self {
             text,
+            look: invitation == Invitation::Unknown,
             sharing: true,
             doubt: Some(doubt),
             to_be_read: true,
@@ -273,11 +285,12 @@ impl InviteFailed {
     /// to say of the keys to past messages.
     fn unknown(asked: Asked, user: &UserId, why: &str, out: Option<&str>) -> Self {
         let maybe = asked.maybe(user, false);
-        let mut text = format!("{maybe} ({why}): open Room info (F4) and check the member list.");
+        let mut text = format!("{maybe} ({why}).");
         if let Some(out) = out {
             text = format!("{text} {out}");
         }
         Self {
+            look: true,
             to_be_read: true,
             ..Self::itself(text)
         }
@@ -902,6 +915,7 @@ fn not_shared(
     };
     InviteFailed {
         text,
+        look: false,
         sharing: true,
         doubt: None,
         to_be_read: out.is_some(),
@@ -1501,10 +1515,7 @@ pub(in crate::matrix) mod tests {
                                 Asked::Invite => "the invitation went out",
                                 Asked::Accept => "@bob:localhost was let in",
                             };
-                            let text = format!(
-                                "It is not known whether {done} ({why}): open Room info (F4) and \
-                                 check the member list."
-                            );
+                            let text = format!("It is not known whether {done} ({why}).");
                             if share {
                                 format!("{text} {KEYS_OUT}")
                             } else {
@@ -1515,6 +1526,7 @@ pub(in crate::matrix) mod tests {
                     let failed = result.expect_err(&shown);
                     assert_eq!(failed.text, expected, "{shown}");
                     assert_eq!(failed.to_be_read, share || has.is_none(), "{shown}");
+                    assert_eq!(failed.look, has.is_none(), "{shown}");
                 });
             }
         }
@@ -1731,7 +1743,7 @@ pub(in crate::matrix) mod tests {
         assert_eq!(
             InviteFailed::doubtful(doubt, Invitation::Unknown, Asked::Accept, user).text,
             "Identity changed: ask them. It is not known whether @bob:localhost was let in with \
-             the past messages: open Room info (F4) and check the member list."
+             the past messages."
         );
     }
 
@@ -2058,8 +2070,7 @@ pub(in crate::matrix) mod tests {
                     );
                     assert_eq!(
                         text.ends_with(
-                            "It is not known whether the invitation went out with the past messages: \
-                             open Room info (F4) and check the member list."
+                            "It is not known whether the invitation went out with the past messages."
                         ),
                         expected == Told::Unknown,
                         "{shown}: {text}"
@@ -2505,6 +2516,7 @@ pub(in crate::matrix) mod tests {
     fn the_debug_output_of_a_failed_invitation_holds_no_text() {
         let failed = InviteFailed {
             text: "Not invited. words of the server".into(),
+            look: false,
             sharing: true,
             doubt: None,
             to_be_read: false,
