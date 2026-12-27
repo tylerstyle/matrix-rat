@@ -6,20 +6,25 @@ use std::hash::{BuildHasher, BuildHasherDefault, Hasher, RandomState};
 use std::sync::Arc;
 
 use jiff::ZonedDateTime;
+use matrix_sdk::ruma::events::poll::start::PollKind;
+use matrix_sdk::ruma::events::room::create::RoomCreateEventContent;
 use matrix_sdk::ruma::events::room::member::MembershipState;
 use matrix_sdk::ruma::events::room::message::{
     AudioMessageEventContent, FormattedBody, LocationMessageEventContent, MessageType,
     VideoMessageEventContent,
 };
 use matrix_sdk::ruma::events::room::{ImageInfo as RumaImageInfo, MediaSource};
-use matrix_sdk::ruma::events::{AnySyncTimelineEvent, StateEventContentChange};
+use matrix_sdk::ruma::events::sticker::StickerEventContent;
+use matrix_sdk::ruma::events::{
+    AnySyncTimelineEvent, Mentions, StateEventContentChange, StateEventType,
+};
 use matrix_sdk::ruma::serde::Raw;
-use matrix_sdk::ruma::{MilliSecondsSinceUnixEpoch, OwnedUserId, UInt, UserId};
+use matrix_sdk::ruma::{EventId, MilliSecondsSinceUnixEpoch, OwnedUserId, UInt, UserId};
 use matrix_sdk_base::crypto::types::events::UtdCause;
 use matrix_sdk_ui::eyeball_im::Vector;
 use matrix_sdk_ui::timeline::{
-    AnyOtherStateEventContentChange, EncryptedMessage, EventSendState, EventTimelineItem,
-    MembershipChange, MsgLikeKind, Profile, TimelineDetails, TimelineEventItemId, TimelineItem,
+    AnyOtherStateEventContentChange, EventSendState, EventTimelineItem, MembershipChange,
+    MsgLikeKind, PollState, Profile, TimelineDetails, TimelineEventItemId, TimelineItem,
     TimelineItemContent, VirtualTimelineItem,
 };
 
@@ -40,7 +45,7 @@ pub(super) const MAX_MESSAGE_HTML_BYTES: usize = 128 * 1024;
 /// Longest type of a sound or a video that is kept, as its sender states it, in characters.
 const MAX_STATED_TYPE: usize = 100;
 
-pub(super) fn bounded_html(formatted: Option<&FormattedBody>) -> Option<String> {
+fn bounded_html(formatted: Option<&FormattedBody>) -> Option<String> {
     bounded_html_with_limit(formatted, MAX_MESSAGE_HTML_BYTES)
 }
 
@@ -263,9 +268,10 @@ impl Hasher for Address {
     }
 }
 
-/// Why a message could not be decrypted, from what the SDK worked out.
-pub(super) fn utd_why(encrypted: &EncryptedMessage) -> UtdWhy {
-    let EncryptedMessage::MegolmV1AesSha2 { cause, .. } = encrypted else {
+/// Why a message could not be decrypted, from the cause the SDK worked out: `None` for one
+/// that is not encrypted the way messages in rooms are.
+pub(super) fn utd_why(cause: Option<UtdCause>) -> UtdWhy {
+    let Some(cause) = cause else {
         return UtdWhy::Unsupported;
     };
     match cause {
@@ -609,11 +615,6 @@ pub(super) fn event_message(
     if !event.is_own() && ignored.contains(event.sender()) {
         return None;
     }
-    let sender = display_name(event.sender_profile(), event.sender());
-    let sender_ambiguous = ambiguous(event.sender_profile());
-    // In a line of its own ("… joined") the name stands alone: told apart there.
-    let shown = shown_name(event.sender_profile(), event.sender());
-    let when = local_time(event.timestamp());
     let mut message = Message {
         shield: shield(event),
         id,
@@ -626,19 +627,14 @@ pub(super) fn event_message(
             Some(EventSendState::SendingFailed { .. }) => SendState::Failed,
             _ => SendState::Sent,
         },
-        time: when
-            .as_ref()
-            .map(|t| t.strftime("%H:%M").to_string())
-            .unwrap_or_default(),
-        day: when.as_ref().map(|t| day_label(t, now)).unwrap_or_default(),
-        date: when.map(|t| t.date()),
-        sent_at: Some(u64::from(event.timestamp().get())),
         encrypted: event.encryption_info().is_some() || event.content().is_unable_to_decrypt(),
-        own: event.is_own(),
-        sender,
-        sender_id: Some(event.sender().to_string()),
-        sender_ambiguous,
-        ..Message::default()
+        ..begun(
+            event.sender(),
+            event.sender_profile(),
+            event.timestamp(),
+            event.is_own(),
+            now,
+        )
     };
     match event.send_state() {
         // The browser learns nothing of an upload's progress (`Uploads::new`): all the
@@ -686,9 +682,9 @@ pub(super) fn event_message(
 
     #[expect(
         clippy::wildcard_enum_match_arm,
-        reason = "foreign matrix_sdk_ui TimelineItemContent, TimelineDetails, MsgLikeKind, and ruma MessageType"
+        reason = "foreign matrix_sdk_ui TimelineItemContent, TimelineDetails and MsgLikeKind"
     )]
-    match event.content() {
+    let says = match event.content() {
         TimelineItemContent::MsgLike(content) => {
             message.thread = super::threads::summary(content, ignored);
             // Any event can carry reactions; they are shown under messages only, and those
@@ -697,232 +693,296 @@ pub(super) fn event_message(
                 .reactions()
                 .iter()
                 .filter_map(|(key, senders)| {
-                    let count = senders
-                        .keys()
-                        .filter(|user| !ignored.contains(*user))
-                        .count() as u32;
-                    let ours = senders.get(own);
-                    (count > 0).then(|| Reaction {
-                        key: key.clone(),
-                        count,
-                        own: ours.is_some(),
-                        failed: ours.is_some_and(|info| {
-                            matches!(info.send_state, Some(EventSendState::SendingFailed { .. }))
-                        }),
-                    })
+                    let mut reaction = reaction(key, senders.keys(), own, ignored)?;
+                    reaction.failed = senders.get(own).is_some_and(|info| {
+                        matches!(info.send_state, Some(EventSendState::SendingFailed { .. }))
+                    });
+                    Some(reaction)
                 })
                 .collect();
-            message.reply_to = content
-                .in_reply_to
-                .as_ref()
-                .map(|reply| match &reply.event {
-                    TimelineDetails::Ready(original) if ignored.contains(&original.sender) => {
-                        (String::new(), "message from ignored user".to_owned())
-                    }
-                    TimelineDetails::Ready(original) => (
-                        shown_name(&original.sender_profile, &original.sender),
-                        original
-                            .content
-                            .as_message()
-                            .map(|m| super::asked::body(m.msgtype()))
-                            .unwrap_or_else(|| "a message".to_owned()),
-                    ),
-                    _ => (String::new(), "an earlier message".to_owned()),
-                });
-            message.reply_sender =
-                content
-                    .in_reply_to
-                    .as_ref()
-                    .and_then(|reply| match &reply.event {
-                        TimelineDetails::Ready(original) if !ignored.contains(&original.sender) => {
-                            Some(original.sender.to_string())
-                        }
-                        _ => None,
-                    });
-            message.reply_event = content
-                .in_reply_to
-                .as_ref()
-                .map(|reply| reply.event_id.to_string());
+            if let Some(reply) = &content.in_reply_to {
+                let original = match &reply.event {
+                    TimelineDetails::Ready(original) => Some((
+                        &*original.sender,
+                        &original.sender_profile,
+                        original.content.as_message().map(|said| said.msgtype()),
+                    )),
+                    _ => None,
+                };
+                answers(&mut message, &reply.event_id, original, ignored);
+            }
             match &content.kind {
-                MsgLikeKind::Message(msg) => {
-                    message.edited = msg.is_edited();
-                    message.mentions = msg.mentions().cloned();
-                    message.body = match msg.msgtype() {
-                        MessageType::Emote(c) => {
-                            message.kind = MsgKind::Emote;
-                            message.html = bounded_html(c.formatted.as_ref());
-                            c.body.clone()
-                        }
-                        MessageType::Text(c) => {
-                            message.html = bounded_html(c.formatted.as_ref());
-                            c.body.clone()
-                        }
-                        MessageType::Notice(c) => {
-                            message.kind = MsgKind::Notice;
-                            message.html = bounded_html(c.formatted.as_ref());
-                            c.body.clone()
-                        }
-                        MessageType::ServerNotice(c) => {
-                            message.kind = MsgKind::Notice;
-                            c.body.clone()
-                        }
-                        MessageType::Image(c) => {
-                            let image = image_info(
-                                c.source.clone(),
-                                c.filename(),
-                                c.caption(),
-                                c.info.as_deref(),
-                            );
-                            let text = image_fallback(&image);
-                            message.image = Some(image);
-                            text
-                        }
-                        MessageType::File(c) => {
-                            let size = c.info.as_ref().and_then(|info| info.size);
-                            attach_media(
-                                &mut message,
-                                MediaKind::File,
-                                "📎",
-                                &c.source,
-                                c.filename(),
-                                c.caption(),
-                                size,
-                                None,
-                                None,
-                            )
-                        }
-                        MessageType::Video(c) => {
-                            attach_video(&mut message, c, event.original_json())
-                        }
-                        MessageType::Audio(c) => {
-                            let is_voice = c.voice.is_some();
-                            let (kind, icon) = if is_voice {
-                                (MediaKind::Voice, "🎤")
-                            } else {
-                                (MediaKind::Audio, "🔊")
-                            };
-                            let meta = audio_meta(c);
-                            // The bounded length: a sender's absurd one is not shown.
-                            let duration = meta.duration;
-                            let waveform = waveform_bars(&meta.waveform);
-                            let size = c.info.as_ref().and_then(|info| info.size);
-                            let summary = attach_media(
-                                &mut message,
-                                kind,
-                                icon,
-                                &c.source,
-                                c.filename(),
-                                c.caption(),
-                                size,
-                                duration,
-                                waveform.as_deref(),
-                            );
-                            if let Some(file) = &mut message.file {
-                                file.audio = Some(std::sync::Arc::new(meta));
-                            }
-                            summary
-                        }
-                        MessageType::Location(c) => format_location(c),
-                        MessageType::VerificationRequest(_) => {
-                            message.kind = MsgKind::Notice;
-                            super::asked::ASKED.to_owned()
-                        }
-                        other => other.body().to_owned(),
-                    };
-                }
-                MsgLikeKind::Redacted => {
-                    // A deleted message has no content to doubt.
-                    message.shield = None;
-                    message.kind = MsgKind::Redacted;
-                    message.body = "Message deleted".to_owned();
-                    message.deleted = Some(Deletion {
-                        reason: deletion_reason(event.redaction_reason()),
-                        by: match deleter(event, own) {
-                            Deleter::Sender => DeletedBy::Sender,
-                            Deleter::Us => DeletedBy::Us,
-                            // Named by `receipts::Names`, as readers are.
-                            Deleter::Other(user) => DeletedBy::Other {
-                                user_id: user.to_string(),
-                                name: sanitize_line(user.as_str()),
-                            },
-                        },
-                    });
-                }
+                MsgLikeKind::Message(said) => Says::Message {
+                    content: said.msgtype(),
+                    mentions: said.mentions(),
+                    edited: said.is_edited(),
+                    sent: event.original_json(),
+                },
+                MsgLikeKind::Redacted => Says::Deleted {
+                    by: deleter(event, own),
+                    reason: event.redaction_reason(),
+                },
                 MsgLikeKind::UnableToDecrypt(encrypted) => {
-                    let why = utd_why(encrypted);
-                    message.kind = MsgKind::Undecryptable;
-                    message.body = why.text().to_owned();
-                    message.utd = Some(why);
+                    Says::Locked(utd_why(encrypted.utd_cause()))
                 }
-                MsgLikeKind::Sticker(sticker) => {
-                    let (image, body) = sticker_parts(sticker.content());
-                    message.body = body;
-                    message.image = Some(image);
-                }
-                MsgLikeKind::Poll(poll) => {
-                    convert_poll(&mut message, poll, event.is_editable(), own, ignored);
-                }
-                _ => message.body = "[unsupported message]".to_owned(),
+                MsgLikeKind::Sticker(sticker) => Says::Sticker(sticker.content()),
+                MsgLikeKind::Poll(poll) => Says::Poll(Poll::of(poll, event.is_editable())),
+                _ => Says::Unsupported,
             }
         }
-        TimelineItemContent::MembershipChange(change) => {
+        TimelineItemContent::MembershipChange(change) => Says::Membership {
+            user: change.user_id(),
+            name: change.display_name(),
+            change: change.change(),
+            invites: matches!(
+                change.content(),
+                StateEventContentChange::Original { content, .. }
+                    if content.membership == MembershipState::Invite
+            ),
+        },
+        TimelineItemContent::ProfileChange(_) => Says::Profile,
+        TimelineItemContent::OtherState(state) => Says::State {
+            what: state.content().event_type(),
+            continues: continues_older(state.content()),
+        },
+        TimelineItemContent::CallInvite | TimelineItemContent::RtcNotification { .. } => Says::Call,
+        _ => Says::Unreadable,
+    };
+    say(
+        message,
+        says,
+        event.sender(),
+        event.sender_profile(),
+        own,
+        ignored,
+    )
+}
+
+/// What an event says, as far as a message shows it. The chat has it from an item of the
+/// SDK's timeline ([`event_message`]); the archive, the gallery and an agent's older
+/// messages have it from the event alone, without a timeline (`collect::archive`).
+///
+/// What only an open chat knows is not in here: whether and how a message of ours was sent
+/// and a doubt about the sender (judged by keys as they are now), which [`event_message`]
+/// puts into the message, and what became of a request to verify, which the open room adds
+/// once it is known (`asked::Requests`).
+pub(super) enum Says<'a> {
+    Message {
+        /// After an edit, what the edit says; so are the `mentions`.
+        content: &'a MessageType,
+        mentions: Option<&'a Mentions>,
+        edited: bool,
+        /// Its event as it was first sent (see [`attach_video`]).
+        sent: Option<&'a Raw<AnySyncTimelineEvent>>,
+    },
+    Sticker(&'a StickerEventContent),
+    Poll(Poll),
+    Deleted {
+        by: Deleter,
+        reason: Option<&'a str>,
+    },
+    /// It cannot be decrypted.
+    Locked(UtdWhy),
+    /// A message of a kind that is not known here.
+    Unsupported,
+    Membership {
+        user: &'a UserId,
+        /// What the change calls them.
+        name: Option<String>,
+        change: Option<MembershipChange>,
+        /// Whether they are invited after it.
+        invites: bool,
+    },
+    Profile,
+    State {
+        what: StateEventType,
+        /// Whether it is the creation of a room that continues an older one ([`leads_back`]).
+        continues: bool,
+    },
+    Call,
+    /// An event that makes no sense here.
+    Unreadable,
+}
+
+/// A message of `sender` that does not say anything yet: whose it is and when it was sent.
+pub(super) fn begun(
+    sender: &UserId,
+    profile: &TimelineDetails<Profile>,
+    at: MilliSecondsSinceUnixEpoch,
+    own: bool,
+    now: &ZonedDateTime,
+) -> Message {
+    let when = local_time(at);
+    Message {
+        time: when
+            .as_ref()
+            .map(|t| t.strftime("%H:%M").to_string())
+            .unwrap_or_default(),
+        day: when.as_ref().map(|t| day_label(t, now)).unwrap_or_default(),
+        date: when.map(|t| t.date()),
+        sent_at: Some(u64::from(at.get())),
+        own,
+        sender: display_name(profile, sender),
+        sender_id: Some(sender.to_string()),
+        sender_ambiguous: ambiguous(profile),
+        ..Message::default()
+    }
+}
+
+/// The reaction `key` as it is counted under a message, from those who chose it; `None` if
+/// all of them are `ignored`.
+pub(super) fn reaction<'a>(
+    key: &str,
+    senders: impl IntoIterator<Item = &'a OwnedUserId>,
+    own: &UserId,
+    ignored: &HashSet<OwnedUserId>,
+) -> Option<Reaction> {
+    let mut count = 0u32;
+    let mut ours = false;
+    for sender in senders {
+        ours |= sender == own;
+        count += u32::from(!ignored.contains(sender));
+    }
+    (count > 0).then(|| Reaction {
+        key: key.to_owned(),
+        count,
+        own: ours,
+        failed: false,
+    })
+}
+
+/// Makes `message` an answer to the event `id`. `original`: that event where it is at hand,
+/// as its sender, their profile, and what it says if it is a message with words.
+pub(super) fn answers(
+    message: &mut Message,
+    id: &EventId,
+    original: Option<(&UserId, &TimelineDetails<Profile>, Option<&MessageType>)>,
+    ignored: &HashSet<OwnedUserId>,
+) {
+    message.reply_event = Some(id.to_string());
+    message.reply_to = Some(match original {
+        Some((sender, ..)) if ignored.contains(sender) => {
+            (String::new(), "message from ignored user".to_owned())
+        }
+        Some((sender, profile, said)) => {
+            message.reply_sender = Some(sender.to_string());
+            (
+                shown_name(profile, sender),
+                said.map_or_else(|| "a message".to_owned(), super::asked::body),
+            )
+        }
+        None => (String::new(), "an earlier message".to_owned()),
+    });
+}
+
+/// Puts what an event of `sender` `says` into `message`, and makes the text of other people
+/// in it safe to show. `None` for an event that is not worth a line in a chat view.
+pub(super) fn say(
+    mut message: Message,
+    says: Says<'_>,
+    sender: &UserId,
+    profile: &TimelineDetails<Profile>,
+    own: &UserId,
+    ignored: &HashSet<OwnedUserId>,
+) -> Option<Message> {
+    // In a line of its own ("… joined") the name stands alone: told apart there.
+    let shown = || shown_name(profile, sender);
+    // Whom such a line is about, unless it says somebody else.
+    let subject = |message: &Message| Some((message.sender.clone(), sender.to_string()));
+    match says {
+        Says::Message {
+            content,
+            mentions,
+            edited,
+            sent,
+        } => {
+            message.edited = edited;
+            message.mentions = mentions.cloned();
+            message.body = message_text(&mut message, content, sent);
+        }
+        Says::Sticker(content) => {
+            let (image, body) = sticker_parts(content);
+            message.body = body;
+            message.image = Some(image);
+        }
+        Says::Poll(poll) => convert_poll(&mut message, poll, own, ignored),
+        Says::Deleted { by, reason } => {
+            // A deleted message has no content to doubt.
+            message.shield = None;
+            message.kind = MsgKind::Redacted;
+            message.body = "Message deleted".to_owned();
+            message.deleted = Some(Deletion {
+                reason: deletion_reason(reason),
+                by: match by {
+                    Deleter::Sender => DeletedBy::Sender,
+                    Deleter::Us => DeletedBy::Us,
+                    // Named by `receipts::Names`, as readers are.
+                    Deleter::Other(user) => DeletedBy::Other {
+                        user_id: user.to_string(),
+                        name: sanitize_line(user.as_str()),
+                    },
+                },
+            });
+        }
+        Says::Locked(why) => {
+            message.kind = MsgKind::Undecryptable;
+            message.body = why.text().to_owned();
+            message.utd = Some(why);
+        }
+        Says::Unsupported => message.body = "[unsupported message]".to_owned(),
+        Says::Membership {
+            user,
+            name,
+            change,
+            invites,
+        } => {
             // Whom it is about, told apart from a namesake: one's own joining or
             // leaving as the sender is; someone else by the name the change gives
             // them (with their ID where a namesake is loaded: see `mark_namesakes`).
-            let user = change.user_id();
-            let (name, who) = if user == event.sender() {
+            let shown = shown();
+            let (name, who) = if user == sender {
                 (message.sender.clone(), shown.clone())
             } else {
-                let name = change
-                    .display_name()
+                let name = name
                     .map(|name| sanitize_line(&name))
                     .filter(|name| !crate::text::is_blank(name))
                     .unwrap_or_else(|| sanitize_line(user.localpart()));
                 (name.clone(), name)
             };
             message.subject = Some((name, user.to_string()));
-            let is_invite = matches!(
-                change.content(),
-                StateEventContentChange::Original { content, .. }
-                    if content.membership == MembershipState::Invite
-            );
-            let what = membership_change_text(change.change(), is_invite, &shown);
+            let what = membership_change_text(change, invites, &shown);
             system(&mut message, format!("{who} {what}"));
         }
-        TimelineItemContent::ProfileChange(_) => {
-            message.subject = Some((message.sender.clone(), event.sender().to_string()));
-            system(&mut message, format!("{shown} updated their profile"));
+        Says::Profile => {
+            message.subject = subject(&message);
+            system(&mut message, format!("{} updated their profile", shown()));
         }
-        TimelineItemContent::OtherState(state) => {
-            let what = state.content().event_type().to_string();
-            let what = match what.as_str() {
-                "m.room.name" => "the room name".to_owned(),
-                "m.room.topic" => "the topic".to_owned(),
-                "m.room.avatar" => "the room picture".to_owned(),
-                "m.room.encryption" => "encryption (now on)".to_owned(),
-                "m.room.create" => {
-                    message.subject = Some((message.sender.clone(), event.sender().to_string()));
-                    let continues = continues_older(state.content());
-                    let text = if continues {
-                        format!("{shown} created this room to continue an older one")
-                    } else {
-                        format!("{shown} created the room")
-                    };
-                    let mut message = system_owned(message, text);
-                    message.continues = continues;
-                    return Some(message);
+        Says::State { what, continues } => {
+            #[expect(
+                clippy::wildcard_enum_match_arm,
+                reason = "foreign ruma StateEventType"
+            )]
+            let did = match what {
+                StateEventType::RoomName => "changed the room name",
+                StateEventType::RoomTopic => "changed the topic",
+                StateEventType::RoomAvatar => "changed the room picture",
+                StateEventType::RoomEncryption => "changed encryption (now on)",
+                StateEventType::RoomCreate if continues => {
+                    message.continues = true;
+                    "created this room to continue an older one"
                 }
+                StateEventType::RoomCreate => "created the room",
                 // Power levels, join rules and the like: noise in a chat view.
                 _ => return None,
             };
-            message.subject = Some((message.sender.clone(), event.sender().to_string()));
-            system(&mut message, format!("{shown} changed {what}"));
+            message.subject = subject(&message);
+            system(&mut message, format!("{} {did}", shown()));
         }
-        TimelineItemContent::CallInvite | TimelineItemContent::RtcNotification { .. } => {
-            message.subject = Some((message.sender.clone(), event.sender().to_string()));
-            system(&mut message, format!("{shown} started a call"));
+        Says::Call => {
+            message.subject = subject(&message);
+            system(&mut message, format!("{} started a call", shown()));
         }
-        _ => system(&mut message, "An event this app cannot read".to_owned()),
+        Says::Unreadable => system(&mut message, "An event this app cannot read".to_owned()),
     }
     // Text from other people goes to the terminal: no control characters.
     message.sender = sanitize_line(&message.sender);
@@ -937,10 +997,98 @@ pub(super) fn event_message(
     Some(message)
 }
 
+/// Puts what a message with `content` is and carries into `message`; its text. `sent`: see
+/// [`attach_video`].
+fn message_text(
+    message: &mut Message,
+    content: &MessageType,
+    sent: Option<&Raw<AnySyncTimelineEvent>>,
+) -> String {
+    match content {
+        MessageType::Emote(c) => {
+            message.kind = MsgKind::Emote;
+            message.html = bounded_html(c.formatted.as_ref());
+            c.body.clone()
+        }
+        MessageType::Text(c) => {
+            message.html = bounded_html(c.formatted.as_ref());
+            c.body.clone()
+        }
+        MessageType::Notice(c) => {
+            message.kind = MsgKind::Notice;
+            message.html = bounded_html(c.formatted.as_ref());
+            c.body.clone()
+        }
+        MessageType::ServerNotice(c) => {
+            message.kind = MsgKind::Notice;
+            c.body.clone()
+        }
+        MessageType::Image(c) => {
+            let image = image_info(
+                c.source.clone(),
+                c.filename(),
+                c.caption(),
+                c.info.as_deref(),
+            );
+            let text = image_fallback(&image);
+            message.image = Some(image);
+            text
+        }
+        MessageType::File(c) => {
+            let size = c.info.as_ref().and_then(|info| info.size);
+            attach_media(
+                message,
+                MediaKind::File,
+                "📎",
+                &c.source,
+                c.filename(),
+                c.caption(),
+                size,
+                None,
+                None,
+            )
+        }
+        MessageType::Video(c) => attach_video(message, c, sent),
+        MessageType::Audio(c) => {
+            let (kind, icon) = if c.voice.is_some() {
+                (MediaKind::Voice, "🎤")
+            } else {
+                (MediaKind::Audio, "🔊")
+            };
+            let meta = audio_meta(c);
+            // The bounded length: a sender's absurd one is not shown.
+            let duration = meta.duration;
+            let waveform = waveform_bars(&meta.waveform);
+            let size = c.info.as_ref().and_then(|info| info.size);
+            let summary = attach_media(
+                message,
+                kind,
+                icon,
+                &c.source,
+                c.filename(),
+                c.caption(),
+                size,
+                duration,
+                waveform.as_deref(),
+            );
+            if let Some(file) = &mut message.file {
+                file.audio = Some(Arc::new(meta));
+            }
+            summary
+        }
+        MessageType::Location(c) => format_location(c),
+        MessageType::VerificationRequest(_) => {
+            message.kind = MsgKind::Notice;
+            super::asked::ASKED.to_owned()
+        }
+        other => other.body().to_owned(),
+    }
+}
+
 /// Text after the subject for a room membership change event. When `change` is `None`
 /// (same previous and new membership) and the new state is `invite`, render it as a
 /// repeated invitation instead of a generic membership change.
-pub(super) fn membership_change_text(
+fn membership_change_text(
     change: Option<MembershipChange>,
     is_invite: bool,
     shown: &str,
@@ -975,20 +1123,23 @@ pub(super) enum Deleter {
     Other(OwnedUserId),
 }
 
+impl Deleter {
+    /// Who `by` is for an event of `sender`, as `own` sees it.
+    pub(super) fn of(by: Option<&UserId>, sender: &UserId, own: &UserId) -> Self {
+        match by {
+            Some(user) if user == sender => Self::Sender,
+            Some(user) if user == own => Self::Us,
+            Some(user) => Self::Other(user.to_owned()),
+            None => Self::Sender,
+        }
+    }
+}
+
 /// Who deleted `event`, which is deleted. While a deletion of ours is on its way, it
-/// is ours. Otherwise the server's copy says: a deleted event carries the deletion in
-/// `unsigned.redacted_because`, with its sender (the SDK keeps only the reason, see
-/// `redaction_reason`). Where it does not say (some servers; a deletion that has just
-/// come in, before the event cache's copy), it counts as the sender's.
+/// is ours. Otherwise the server's copy says ([`redacted_because`]; the SDK keeps only the
+/// reason, see `redaction_reason`). Where it does not say (some servers; a deletion that has
+/// just come in, before the event cache's copy), it counts as the sender's.
 pub(super) fn deleter(event: &EventTimelineItem, own: &UserId) -> Deleter {
-    #[derive(serde::Deserialize)]
-    struct Unsigned {
-        redacted_because: Option<Because>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Because {
-        sender: Option<OwnedUserId>,
-    }
     if event.redaction_send_state().is_some() {
         return if event.sender() == own {
             Deleter::Sender
@@ -996,15 +1147,47 @@ pub(super) fn deleter(event: &EventTimelineItem, own: &UserId) -> Deleter {
             Deleter::Us
         };
     }
-    let said = event
-        .original_json()
-        .and_then(|raw| raw.get_field::<Unsigned>("unsigned").ok().flatten())
-        .and_then(|unsigned| unsigned.redacted_because?.sender);
-    match said {
-        Some(user) if user == event.sender() => Deleter::Sender,
-        Some(user) if user == own => Deleter::Us,
-        Some(user) => Deleter::Other(user),
-        None => Deleter::Sender,
+    let said = event.original_json().map(redacted_because);
+    let by = said.as_ref().and_then(|said| said.by.as_deref());
+    Deleter::of(by, event.sender(), own)
+}
+
+/// What a deletion says: who deleted the event, and why. No `Debug`: neither is for a log.
+#[derive(Clone, Default)]
+pub(super) struct Because {
+    pub(super) by: Option<OwnedUserId>,
+    /// As it was written (see [`deletion_reason`]).
+    pub(super) reason: Option<String>,
+}
+
+/// What the deletion of `event` says, which a deleted event carries in
+/// `unsigned.redacted_because`; nothing where it does not.
+pub(super) fn redacted_because(event: &Raw<AnySyncTimelineEvent>) -> Because {
+    #[derive(serde::Deserialize)]
+    struct Unsigned {
+        redacted_because: Option<Redaction>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Redaction {
+        sender: Option<OwnedUserId>,
+        // Anything: a strange one takes nothing from who it was.
+        content: Option<serde_json::Value>,
+    }
+    let redaction = event
+        .get_field::<Unsigned>("unsigned")
+        .ok()
+        .flatten()
+        .and_then(|unsigned| unsigned.redacted_because);
+    let Some(redaction) = redaction else {
+        return Because::default();
+    };
+    Because {
+        by: redaction.sender,
+        reason: redaction
+            .content
+            .as_ref()
+            .and_then(|content| content.get("reason")?.as_str())
+            .map(str::to_owned),
     }
 }
 
@@ -1064,7 +1247,7 @@ fn format_duration(duration: std::time::Duration) -> String {
 }
 
 /// The line of bars under a voice message; `None` without a waveform.
-pub(super) fn waveform_bars(waveform: &[u16]) -> Option<String> {
+fn waveform_bars(waveform: &[u16]) -> Option<String> {
     (!waveform.is_empty()).then(|| crate::audio::bars(waveform))
 }
 
@@ -1144,7 +1327,7 @@ pub(super) fn format_location(c: &LocationMessageEventContent) -> String {
 
 /// Marks a message as carrying a file or playable media and returns the summary text.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn attach_media(
+fn attach_media(
     message: &mut Message,
     kind: MediaKind,
     icon: &str,
@@ -1232,7 +1415,7 @@ fn is_mau_gif(event: &Raw<AnySyncTimelineEvent>) -> bool {
 /// `sent` is the message's event as it was first sent; `None` while it is on its way.
 /// Whether the video loops is read from it, for an edited message too, whose `video` is
 /// what the edit says: ruma's content does not hold the bridge's mark.
-pub(super) fn attach_video(
+fn attach_video(
     message: &mut Message,
     video: &VideoMessageEventContent,
     sent: Option<&Raw<AnySyncTimelineEvent>>,
@@ -1351,7 +1534,7 @@ pub(super) fn sticker_parts(
 }
 
 /// The text shown instead of a picture where pictures are not drawn.
-pub(super) fn image_fallback(image: &ImageInfo) -> String {
+fn image_fallback(image: &ImageInfo) -> String {
     match &image.caption {
         Some(caption) => format!("🖼  {}\n{caption}", image.name),
         None => format!("🖼  {}", image.name),
@@ -1367,68 +1550,63 @@ fn system(message: &mut Message, text: String) {
 /// upgrade) whose id is a valid one. The line then leads back there, where the room's
 /// own lineage agrees (it alone knows the room's id, and leaves out a room that names
 /// itself; see `crate::replaced` and the timeline's layout).
-fn continues_older(change: &AnyOtherStateEventContentChange) -> bool {
-    let AnyOtherStateEventContentChange::RoomCreate(StateEventContentChange::Original {
-        content,
-        ..
-    }) = change
-    else {
-        return false;
-    };
-    content
+pub(super) fn leads_back(creation: &RoomCreateEventContent) -> bool {
+    creation
         .predecessor
         .as_ref()
         .is_some_and(|previous| crate::manage::checked_room_id(previous.room_id.as_str()).is_some())
 }
 
-fn system_owned(mut message: Message, text: String) -> Message {
-    system(&mut message, text);
-    message
+/// [`leads_back`] for what the timeline says was set. Once it is deleted it leads nowhere.
+fn continues_older(change: &AnyOtherStateEventContentChange) -> bool {
+    matches!(
+        change,
+        AnyOtherStateEventContentChange::RoomCreate(StateEventContentChange::Original {
+            content,
+            ..
+        }) if leads_back(content)
+    )
 }
 
-fn convert_poll(
-    message: &mut Message,
-    poll: &matrix_sdk_ui::timeline::PollState,
-    editable: bool,
-    own: &UserId,
-    ignored: &HashSet<OwnedUserId>,
-) {
-    let results = poll.results();
-    let disclosed = matches!(
-        results.kind,
-        matrix_sdk::ruma::events::poll::start::PollKind::Disclosed
-    );
-    let answers: Vec<(String, String)> = results
-        .answers
-        .into_iter()
-        .map(|answer| (answer.id, answer.text))
-        .collect();
-    convert_poll_parts(
-        message,
-        &results.question,
-        disclosed,
-        results.max_selections,
-        answers,
-        &results.votes,
-        results.end_time.is_some(),
-        results.has_been_edited,
-        editable,
-        own,
-        ignored,
-    );
+/// A poll with its votes.
+pub(super) struct Poll {
+    pub(super) question: String,
+    /// Whether the counts are shown while it is open.
+    pub(super) disclosed: bool,
+    pub(super) max_selections: u64,
+    /// Each with its id and its text.
+    pub(super) answers: Vec<(String, String)>,
+    /// Who chose each answer, by its id.
+    pub(super) votes: HashMap<String, Vec<OwnedUserId>>,
+    pub(super) ended: bool,
+    pub(super) edited: bool,
+    /// Whether it can still be edited here: known in the chat alone.
+    pub(super) editable: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn convert_poll_parts(
+impl Poll {
+    fn of(poll: &PollState, editable: bool) -> Self {
+        let results = poll.results();
+        Self {
+            question: results.question,
+            disclosed: matches!(results.kind, PollKind::Disclosed),
+            max_selections: results.max_selections,
+            answers: results
+                .answers
+                .into_iter()
+                .map(|answer| (answer.id, answer.text))
+                .collect(),
+            votes: results.votes,
+            ended: results.end_time.is_some(),
+            edited: results.has_been_edited,
+            editable,
+        }
+    }
+}
+
+pub(super) fn convert_poll(
     message: &mut Message,
-    raw_question: &str,
-    disclosed: bool,
-    max_selections: u64,
-    raw_answers: Vec<(String, String)>,
-    votes_by_answer: &std::collections::HashMap<String, Vec<OwnedUserId>>,
-    ended: bool,
-    has_been_edited: bool,
-    editable: bool,
+    poll: Poll,
     own: &UserId,
     ignored: &HashSet<OwnedUserId>,
 ) {
@@ -1442,16 +1620,17 @@ pub(super) fn convert_poll_parts(
             .take(TEXT_CHARS)
             .collect()
     };
-    let question = cut(raw_question);
+    let question = cut(&poll.question);
     let mut voters: HashSet<&UserId> = HashSet::new();
-    let answers: Vec<crate::model::PollAnswer> = raw_answers
+    let answers: Vec<crate::model::PollAnswer> = poll
+        .answers
         .into_iter()
         .filter(|(id, _)| !id.is_empty() && id.len() <= ID_BYTES)
         .take(crate::modal::MAX_POLL_ANSWERS)
         .map(|(id, text)| {
             let mut votes = 0u32;
             let mut own_voted = false;
-            if let Some(list) = votes_by_answer.get(&id) {
+            if let Some(list) = poll.votes.get(&id) {
                 for uid in list {
                     if ignored.contains(uid) {
                         continue;
@@ -1484,15 +1663,15 @@ pub(super) fn convert_poll_parts(
     } else {
         format!("📊 {question} ({})", options.join(" / "))
     };
-    message.edited |= has_been_edited;
+    message.edited |= poll.edited;
     message.poll = Some(crate::model::PollInfo {
         question,
-        disclosed,
-        max_selections,
+        disclosed: poll.disclosed,
+        max_selections: poll.max_selections,
         answers,
         total_voters: voters.len() as u32,
-        ended,
-        editable: editable && !ended,
+        ended: poll.ended,
+        editable: poll.editable && !poll.ended,
     });
 }
 
@@ -1500,6 +1679,7 @@ pub(super) fn convert_poll_parts(
 mod tests {
     use super::*;
     use jiff::SignedDuration;
+    use matrix_sdk_ui::timeline::EncryptedMessage;
 
     /// A room's creation as the timeline has it, naming `predecessor` (if any) as the
     /// room it continues.
@@ -1513,6 +1693,26 @@ mod tests {
             content,
             prev_content: None,
         })
+    }
+
+    /// Only the creation of a room leads back to an older one, whatever is said of another
+    /// event.
+    #[test]
+    fn nothing_but_the_creation_of_a_room_continues_an_older_one() {
+        let nobody = HashSet::new();
+        let ann = matrix_sdk::ruma::user_id!("@ann:example.org");
+        let continues = |what: StateEventType| {
+            let says = Says::State {
+                what,
+                continues: true,
+            };
+            let profile = TimelineDetails::Unavailable;
+            say(Message::default(), says, ann, &profile, ann, &nobody).map(|m| m.continues)
+        };
+        assert_eq!(continues(StateEventType::RoomCreate), Some(true));
+        assert_eq!(continues(StateEventType::RoomName), Some(false));
+        assert_eq!(continues(StateEventType::RoomEncryption), Some(false));
+        assert_eq!(continues(StateEventType::RoomJoinRules), None);
     }
 
     /// A room made by an upgrade leads back to the old room; one made from nothing does
@@ -1679,18 +1879,24 @@ mod tests {
         ];
         let mut texts = HashSet::new();
         for (cause, why) in causes {
-            assert_eq!(utd_why(&megolm(cause)), why);
+            assert_eq!(utd_why(megolm(cause).utd_cause()), why);
             // One line each, different from all others, and none names an id.
             let text = why.text();
             assert!(texts.insert(text), "{text}");
             assert!(!text.contains('\n') && !text.contains("session"), "{text}");
             assert!(!why.advice().is_empty());
         }
-        assert_eq!(utd_why(&EncryptedMessage::Unknown), UtdWhy::Unsupported);
         assert_eq!(
-            utd_why(&EncryptedMessage::OlmV1Curve25519AesSha2 {
-                sender_key: "key".to_owned()
-            }),
+            utd_why(EncryptedMessage::Unknown.utd_cause()),
+            UtdWhy::Unsupported
+        );
+        assert_eq!(
+            utd_why(
+                EncryptedMessage::OlmV1Curve25519AesSha2 {
+                    sender_key: "key".to_owned()
+                }
+                .utd_cause()
+            ),
             UtdWhy::Unsupported
         );
         assert!(texts.insert(UtdWhy::Unsupported.text()));
@@ -2004,19 +2210,17 @@ mod tests {
         answers.insert(1, ("x".repeat(300), "a huge id".into()));
         answers.insert(2, ("long".into(), "y".repeat(5000)));
         let mut message = Message::default();
-        convert_poll_parts(
-            &mut message,
-            &"q".repeat(5000),
-            true,
-            1,
+        let poll = Poll {
+            question: "q".repeat(5000),
+            disclosed: true,
+            max_selections: 1,
             answers,
-            &std::collections::HashMap::new(),
-            false,
-            false,
-            false,
-            &own,
-            &HashSet::new(),
-        );
+            votes: HashMap::new(),
+            ended: false,
+            edited: false,
+            editable: false,
+        };
+        convert_poll(&mut message, poll, &own, &HashSet::new());
         let poll = message.poll.as_ref().unwrap();
         assert_eq!(poll.answers.len(), crate::modal::MAX_POLL_ANSWERS);
         assert_eq!(poll.answers[0].id, "long");
@@ -2042,22 +2246,20 @@ mod tests {
             own: true,
             ..Message::default()
         };
-        convert_poll_parts(
-            &mut msg,
-            "Best\u{1b}[31m snack?\nPick one",
-            false,
-            2,
-            vec![
+        let poll = Poll {
+            question: "Best\u{1b}[31m snack?\nPick one".into(),
+            disclosed: false,
+            max_selections: 2,
+            answers: vec![
                 ("a1".into(), "Chips\x07".into()),
                 ("a2".into(), "Fruit".into()),
             ],
-            &votes,
-            false,
-            true,
-            false,
-            &own,
-            &ignored,
-        );
+            votes: votes.clone(),
+            ended: false,
+            edited: true,
+            editable: false,
+        };
+        convert_poll(&mut msg, poll, &own, &ignored);
         let p = msg.poll.as_ref().expect("poll populated");
         assert!(msg.edited);
         assert_eq!(p.question, "Best[31m snack? Pick one");
@@ -2079,19 +2281,17 @@ mod tests {
             own: true,
             ..Message::default()
         };
-        convert_poll_parts(
-            &mut ended_msg,
-            "Winner?",
-            false,
-            1,
-            vec![("a1".into(), "One".into()), ("a2".into(), "Two".into())],
-            &votes,
-            true,
-            false,
-            true,
-            &own,
-            &ignored,
-        );
+        let poll = Poll {
+            question: "Winner?".into(),
+            disclosed: false,
+            max_selections: 1,
+            answers: vec![("a1".into(), "One".into()), ("a2".into(), "Two".into())],
+            votes,
+            ended: true,
+            edited: false,
+            editable: true,
+        };
+        convert_poll(&mut ended_msg, poll, &own, &ignored);
         let ended_p = ended_msg.poll.as_ref().unwrap();
         assert!(ended_p.ended);
         assert!(ended_p.shows_counts());

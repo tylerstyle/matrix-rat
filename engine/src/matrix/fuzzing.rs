@@ -64,17 +64,15 @@ pub(crate) fn convert_poll_parts(
     own: &UserId,
     ignored: &HashSet<OwnedUserId>,
 ) {
-    super::convert::convert_poll_parts(
-        message,
-        question,
+    let poll = super::convert::Poll {
+        question: question.to_owned(),
         disclosed,
         max_selections,
         answers,
-        votes,
+        votes: votes.clone(),
         ended,
         edited,
         editable,
-        own,
-        ignored,
-    );
+    };
+    super::convert::convert_poll(message, poll, own, ignored);
 }

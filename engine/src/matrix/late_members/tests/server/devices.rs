@@ -82,6 +82,8 @@ impl Device {
 }
 
 /// A message waits for the connection, which comes back by itself or once the page goes on.
+///
+/// In a real browser: `written_while_offline` in `worker_scenarios/browser.rs`.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a local homeserver"]
 async fn a_device_that_is_new_since_an_outage_can_read_what_waited_in_it() {
