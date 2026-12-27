@@ -810,6 +810,49 @@ fn log_out_does_not_ask_where_it_cannot_be_read() {
     assert!(ui::question_words(&screen.app).is_some());
 }
 
+/// Tapped on a line of a long address, with "Log out" itself above the upper edge of a low
+/// window: it asks on the lines of its row.
+#[test]
+fn log_out_asks_in_its_row_also_when_its_label_is_above_the_edge() {
+    let mut asked = 0;
+    for size in [(41, 8), (41, 9), (41, 12), (60, 8)] {
+        for notches in 1..4 {
+            let mut screen = Screen::new(size);
+            screen.app.user_id = Some(format!("@{}:example.org", "alice-".repeat(20)));
+            let menu = SettingsMenu::select_on(Setting::Logout, false, Platform::Browser);
+            screen.app.modal = Some(Modal::Settings(menu));
+            screen.draw();
+            for _ in 0..notches {
+                screen.app.on_event(InputEvent::Scroll {
+                    column: size.0 / 2,
+                    row: 2,
+                    lines: 1,
+                });
+                screen.draw();
+            }
+            if screen.find("Log out").is_some() {
+                continue;
+            }
+            let Some(at) = screen.find("alice-") else {
+                continue;
+            };
+            screen.tap(at);
+            let what = format!("{size:?}, {notches} lines down\n{}", screen.text());
+            if ui::question_words(&screen.app).is_none() {
+                continue;
+            }
+            asked += 1;
+            assert!(screen.find(&screen.asks("logs out")).is_some(), "{what}");
+            let target = screen.app.hits.at(at.0, at.1);
+            assert!(
+                matches!(target, Some(HitId::Setting(..))),
+                "{target:?}, {what}"
+            );
+        }
+    }
+    assert!(asked > 0);
+}
+
 /// Asked in a wide window, which then gets narrow and low (a phone is turned, its keyboard
 /// comes up): the settings above take more lines now, and "Log out" is in sight with its
 /// question all the same. Where the question has no room, it is over.

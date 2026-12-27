@@ -917,7 +917,8 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
         let at = if hint_top + rows <= inner.height {
             hint_top..hint_top + rows
         } else {
-            let pressed = blank + (selected_first - scroll) as u16..listed;
+            // (Its label may be above the upper edge.)
+            let pressed = blank + selected_first.saturating_sub(scroll) as u16..listed;
             scroll::question_rows(inner.height, pressed, words.len())
         };
         (words, at)
