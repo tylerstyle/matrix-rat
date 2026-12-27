@@ -5686,8 +5686,67 @@ mod tests {
 
     use super::*;
     use crate::app::question::About;
-    use crate::matrix::RoomDetails;
+    use crate::matrix::{RoomDetails, RoomMember};
     use crate::modal::Modal;
+
+    /// However few rows the list of roles has: whoever is asked whether to give up the last
+    /// admin reads the whole of the role they choose.
+    #[test]
+    fn the_last_admin_is_asked_beside_the_whole_of_the_role_they_choose() {
+        const WIDTH: u16 = 30;
+        let me = RoomMember {
+            user_id: "@alice:example.org".into(),
+            name: "Alice".into(),
+            power_level: 100,
+            own: true,
+            ..RoomMember::default()
+        };
+        let mut chooser = RoleChooser::new(&me, true, 100, 1);
+        for (label, chosen) in [("Guard", 1), ("Guard of the house and all its rooms", 2)] {
+            chooser.options = vec![(100, "Admin"), (50, label), (0, "Member")];
+            chooser.selected = 1;
+            let lines = role_lines(&chooser, WIDTH.into());
+            let own: Vec<&String> = lines
+                .iter()
+                .filter(|it| it.0 == 1)
+                .map(|it| &it.1)
+                .collect();
+            assert_eq!(own.len(), chosen);
+            let mut asked = Vec::new();
+            for rows in 0..=8 {
+                let mut app = App::demo();
+                let mut info =
+                    InfoPopup::new("!room:example.org", "Room", crate::model::RoomKind::Room);
+                info.role_chooser = Some(chooser.clone());
+                app.modal = Some(Modal::RoomInfo(Box::new(info)));
+                app.set_window_asks(Some(About::LastAdmin {
+                    user_id: me.user_id.clone(),
+                    level: 50,
+                }));
+                let mut terminal = Terminal::new(TestBackend::new(WIDTH, 10)).unwrap();
+                let theme = app.theme.clone();
+                let mut list = chooser.clone();
+                let hit = HitId::UserInfoRoleOption;
+                terminal
+                    .draw(|frame| {
+                        let area = frame.area();
+                        draw_role_chooser(frame, &mut app, &theme, area, rows, &mut list, hit);
+                    })
+                    .unwrap();
+                app.question_frame_done();
+                if app.question().is_none() {
+                    continue;
+                }
+                asked.push(rows);
+                let text = terminal.backend().to_string();
+                assert!(text.contains(last_admin(false)), "{rows}\n{text}");
+                for line in &own {
+                    assert!(text.contains(line.as_str()), "{rows}\n{text}");
+                }
+            }
+            assert_eq!(asked, (chosen + 1..=8).collect::<Vec<_>>(), "{label}");
+        }
+    }
 
     /// A newline or a tab in a hint ends a word as a space does, and no blank line and no
     /// orphan comes of it.

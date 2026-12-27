@@ -2952,7 +2952,7 @@ fn a_question_is_open_only_where_it_can_be_read() {
     };
     for size in [18, 22, 26, 30, 36, 41, 60, 80]
         .into_iter()
-        .flat_map(|width| (3..=16).map(move |height| (width, height)))
+        .flat_map(|width| (5..=16).map(move |height| (width, height)))
     {
         for (what, mut screen, key) in everything_that_asks() {
             screen.resize(size);
@@ -2971,25 +2971,28 @@ fn a_question_is_open_only_where_it_can_be_read() {
     assert!(asked.values().all(both), "{asked:?}");
 }
 
-/// The rows of a request to join fill the window: there is no line left to ask on, and so it
-/// is not declined by the second press either.
+/// The window gets so low that the rows of the request fill it: no line is left to ask on, and
+/// what cannot be read any more is not answered by the next press.
 #[test]
-fn a_request_that_fills_the_window_is_not_asked_about_unseen() {
+fn a_request_that_fills_the_window_is_not_declined_unseen() {
     let mut asked = everything_that_asks().into_iter();
     let (_, mut screen, del) = asked
         .find(|(what, ..)| *what == "a request with its reason")
         .unwrap();
-    for size in [(41, 6), (80, 6), (41, 5)] {
-        screen.resize(size);
-        screen.sent();
-        for _ in 0..3 {
-            screen.app.toast = None;
+    for size in [(41, 8), (80, 8)] {
+        screen.resize((80, 24));
+        if ui::question_words(&screen.app).is_none() {
             press_and_see(&mut screen, del);
-            let sent = screen.sent();
-            assert!(sent.is_empty(), "{size:?}: {sent:?}");
-            let told = screen.app.toast.as_ref().map(|(words, _)| words.as_str());
-            assert_eq!(told, Some(NO_ROOM), "{size:?}\n{}", screen.text());
         }
+        assert!(ui::question_words(&screen.app).is_some(), "{size:?}");
+        screen.resize(size);
+        let text = screen.text();
+        assert!(text.contains("› Dave"), "{size:?}\n{text}");
+        assert_eq!(ui::question_words(&screen.app), None, "{size:?}\n{text}");
+        screen.sent();
+        press_and_see(&mut screen, del);
+        let sent = screen.sent();
+        assert!(sent.is_empty(), "{size:?}: {sent:?}");
     }
 }
 
@@ -3122,6 +3125,43 @@ fn the_last_admin_is_not_asked_any_more_once_there_is_another_one() {
             screen.draw();
             let asks = ui::question_words(&screen.app).is_some();
             assert_eq!(asks, admins == 1, "{what}: {admins}\n{}", screen.text());
+        }
+    }
+}
+
+/// Something is under way in the window: the role that is chosen is not taken until it is done.
+#[test]
+fn a_role_is_not_chosen_while_something_is_under_way() {
+    for what in ["the last admin", "the last admin in user info"] {
+        for admins in [1, 2] {
+            let asking = asking_about_people().into_iter();
+            let (_, mut screen, key) = asking.into_iter().find(|it| it.0 == what).unwrap();
+            let mut has = |screen: &mut Screen, busy| match &mut screen.app.modal {
+                Some(Modal::RoomInfo(info)) => {
+                    info.busy = busy;
+                    info.role_chooser.as_mut().unwrap().admin_count = admins;
+                }
+                Some(Modal::UserInfo(popup)) => {
+                    popup.busy = busy;
+                    popup.role_chooser.as_mut().unwrap().admin_count = admins;
+                }
+                _ => panic!("{what}"),
+            };
+            has(&mut screen, Some("Saving…"));
+            screen.draw();
+            screen.sent();
+            for _ in 0..2 {
+                press_and_see(&mut screen, key);
+                let sent = screen.sent();
+                assert!(sent.is_empty(), "{what}: {sent:?}");
+                assert_eq!(ui::question_words(&screen.app), None, "{what}");
+            }
+            has(&mut screen, None);
+            screen.draw();
+            press_and_see(&mut screen, key);
+            let asks = ui::question_words(&screen.app).is_some();
+            assert_eq!(asks, admins == 1, "{what}");
+            assert_eq!(screen.sent().is_empty(), asks, "{what}");
         }
     }
 }

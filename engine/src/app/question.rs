@@ -494,6 +494,10 @@ mod kept_by_windows {
                 (Modal::Login(form), Some(About::LogoutAtLogin)) => form.logout_offered = true,
                 (Modal::Keywords(popup), Some(About::Keyword(word))) => popup.confirm = Some(word),
                 (Modal::New(form), Some(About::Message)) => form.drop_asked = true,
+                (
+                    Modal::RoomInfo(_) | Modal::UserInfo(_),
+                    Some(about @ About::LastAdmin { .. }),
+                ) => self.asks_and_is_read(about),
                 (Modal::UserInfo(popup), Some(About::Row(question))) => {
                     let ctx = ctx.expect("it has a context");
                     let rows = popup.rows(&ctx).len();
@@ -885,36 +889,36 @@ mod tests {
         let mut chooser = RoleChooser::new(&member, true, 100, 1);
         assert!(chooser.select(1));
         let level = chooser.chosen().unwrap().0;
-        let list = fixtures()
-            .into_iter()
-            .find(|it| it.name == "user info idle");
-        (list.unwrap().setup)(&mut app);
-        let Some(Modal::UserInfo(popup)) = &mut app.modal else {
-            panic!("user info");
-        };
-        popup.role_chooser = Some(chooser);
-        for (user_id, level, stands) in [
-            ("@alice:example.org", level, true),
-            ("@alice:example.org", level + 1, false),
-            ("@bob:example.org", level, false),
-        ] {
-            let user_id = user_id.to_owned();
-            let about = About::LastAdmin { user_id, level };
-            assert_eq!(about.stands_in(&app), stands);
-        }
-        let user_id = "@alice:example.org".to_owned();
-        let about = About::LastAdmin { user_id, level };
-        for (busy, admins, stands) in [
-            (None, 1, true),
-            (None, 2, false),
-            (Some("Saving…"), 1, false),
-        ] {
-            let Some(Modal::UserInfo(popup)) = &mut app.modal else {
-                panic!("user info");
-            };
-            popup.busy = busy;
-            popup.role_chooser.as_mut().unwrap().admin_count = admins;
-            assert_eq!(about.stands_in(&app), stands, "{busy:?}, {admins}");
+        let alice = "@alice:example.org";
+        let bob = "@bob:example.org";
+        for window in ["user info role chooser", "room info role chooser"] {
+            let list = fixtures().into_iter().find(|it| it.name == window);
+            (list.unwrap().setup)(&mut app);
+            for (busy, admins, user_id, level, stands) in [
+                (None, 1, alice, level, true),
+                (None, 1, alice, level + 1, false),
+                (None, 1, bob, level, false),
+                (None, 2, alice, level, false),
+                (Some("Saving…"), 1, alice, level, false),
+            ] {
+                let mut chooser = chooser.clone();
+                chooser.admin_count = admins;
+                match &mut app.modal {
+                    Some(Modal::UserInfo(popup)) => {
+                        popup.role_chooser = Some(chooser);
+                        popup.busy = busy;
+                    }
+                    Some(Modal::RoomInfo(info)) => {
+                        info.role_chooser = Some(chooser);
+                        info.busy = busy;
+                    }
+                    _ => panic!("{window}"),
+                }
+                let user_id = user_id.to_owned();
+                let about = About::LastAdmin { user_id, level };
+                let what = format!("{window}: {busy:?}, {admins}, {level}");
+                assert_eq!(about.stands_in(&app), stands, "{what}");
+            }
         }
     }
 
