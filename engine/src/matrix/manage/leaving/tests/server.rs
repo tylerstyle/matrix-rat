@@ -4,7 +4,7 @@ use std::panic::AssertUnwindSafe;
 use std::time::Duration;
 
 use futures::FutureExt;
-use matrix_sdk::config::SyncSettings;
+use matrix_sdk::config::{SyncSettings, SyncToken};
 use matrix_sdk::ruma::api::client::membership::{forget_room, joined_rooms, leave_room};
 use matrix_sdk::ruma::api::client::room::create_room;
 use matrix_sdk::ruma::serde::Raw;
@@ -14,11 +14,9 @@ use serde_json::{Value, json};
 
 use super::{CHILD, apart};
 use crate::manage::PERMISSIONS_NOT_YET;
-use crate::matrix::manage::tests::{
-    ServerWorker, answer, next_manage, rooms_until, test_server_and_accounts,
-};
+use crate::matrix::manage::tests::{ServerWorker, test_server_and_accounts};
 use crate::matrix::manage::{ManageCmd, ManageEvent};
-use crate::matrix::{RoomCategory, RoomSummary};
+use crate::matrix::{MatrixEvent, RoomCategory, RoomSummary};
 
 /// Alice's app, a second client of hers that says what the server knows, and Bob.
 struct Stage {
@@ -26,6 +24,8 @@ struct Stage {
     other: Client,
     bob: Client,
     server: String,
+    /// Her room list, as the app has it.
+    list: Vec<RoomSummary>,
     /// What each made, to be left in the end.
     hers: Vec<String>,
     his: Vec<OwnedRoomId>,
@@ -47,6 +47,7 @@ impl Stage {
             bob: login(&bob, &bob_pass).await,
             alice: ServerWorker::login(tag, &server, &alice, &alice_pass).await,
             server,
+            list: Vec::new(),
             hers: Vec::new(),
             his: Vec::new(),
         }
@@ -69,6 +70,40 @@ impl Stage {
         }
     }
 
+    /// The next thing Alice's app tells, other than its room list, which is kept.
+    async fn told(&mut self) -> Option<ManageEvent> {
+        let event = tokio::time::timeout(Duration::from_secs(60), self.alice.events.recv());
+        match event
+            .await
+            .expect("nothing more is told")
+            .expect("worker stopped")
+        {
+            MatrixEvent::Manage(event) => return Some(event),
+            MatrixEvent::Rooms(rooms) => self.list = rooms,
+            MatrixEvent::LoginFailed(err) | MatrixEvent::Error(err) => panic!("{err}"),
+            _ => {}
+        }
+        None
+    }
+
+    /// Waits until her room list is `ready`.
+    async fn lists(&mut self, ready: impl Fn(&[RoomSummary]) -> bool) {
+        while !ready(&self.list) {
+            self.told().await;
+        }
+    }
+
+    /// The answer to the request numbered `wanted` that opens a room.
+    async fn answer(&mut self, wanted: u64) -> Result<String, String> {
+        loop {
+            if let Some(ManageEvent::Opened { request, result }) = self.told().await
+                && request == wanted
+            {
+                return result;
+            }
+        }
+    }
+
     /// Alice makes a room.
     async fn makes_a_room(&mut self, request: u64) -> String {
         self.alice.manage(ManageCmd::Create {
@@ -78,7 +113,7 @@ impl Stage {
             alias: None,
             encrypted: false,
         });
-        let room = answer(&mut self.alice.events, request).await.unwrap();
+        let room = self.answer(request).await.unwrap();
         self.hers.push(room.clone());
         room
     }
@@ -88,8 +123,7 @@ impl Stage {
         let left = room.to_owned();
         self.alice.manage(ManageCmd::Leave { room_id: left });
         loop {
-            let event = next_manage(&mut self.alice.events).await;
-            if let ManageEvent::Left { room_id, result } = event
+            if let Some(ManageEvent::Left { room_id, result }) = self.told().await
                 && room_id == room
             {
                 break result.unwrap();
@@ -130,24 +164,23 @@ async fn declining_or_leaving_a_room_leaves_no_other_room() {
             stage.his.push(made.room_id);
         }
         let his = stage.his.clone();
-        let events = &mut stage.alice.events;
-        rooms_until(events, |rooms| his.iter().all(|room| is(rooms, room, true))).await;
+        let invited = |rooms: &[RoomSummary]| his.iter().all(|room| is(rooms, room, true));
+        stage.lists(invited).await;
         stage.alice.manage(ManageCmd::Join {
             request: 3,
             target: his[1].to_string(),
             via: Vec::new(),
         });
-        let events = &mut stage.alice.events;
-        answer(events, 3).await.unwrap();
+        stage.answer(3).await.unwrap();
         // The new room says so in her list, too.
         let named = Some(hers[1].as_str());
-        rooms_until(events, |rooms| {
+        let joined = |rooms: &[RoomSummary]| {
             let mut rooms = rooms.iter();
             rooms.any(|room| {
                 room.id == his[1].as_str() && room.lineage.predecessor.as_deref() == named
             })
-        })
-        .await;
+        };
+        stage.lists(joined).await;
 
         let rooms = [hers[0].as_str(), hers[1].as_str(), his[1].as_str()];
         assert_eq!(stage.is_in(rooms).await, [true, true, true], "before");
@@ -182,7 +215,7 @@ async fn the_room_before_an_upgrade_goes_along_when_the_new_one_is_left() {
                 request,
                 room_id: old.clone(),
             });
-            match answer(&mut stage.alice.events, request).await {
+            match stage.answer(request).await {
                 Ok(new) => break new,
                 Err(err)
                     if (err.contains("still looking") || err == PERMISSIONS_NOT_YET)
@@ -195,21 +228,21 @@ async fn the_room_before_an_upgrade_goes_along_when_the_new_one_is_left() {
             }
         };
         stage.hers.push(new.clone());
-        rooms_until(&mut stage.alice.events, |rooms| {
+        let replaced = |rooms: &[RoomSummary]| {
             let lineage = |id: &str| rooms.iter().find(|room| room.id == id).map(|r| &r.lineage);
             lineage(&new).is_some_and(|new| new.predecessor.as_deref() == Some(old.as_str()))
                 && lineage(&old).is_some_and(|old| old.successor.as_deref() == Some(new.as_str()))
-        })
-        .await;
+        };
+        stage.lists(replaced).await;
         let rooms = [new.as_str(), old.as_str(), apart.as_str()];
         assert_eq!(stage.is_in(rooms).await, [true, true, true], "before");
         stage.leaves(&new).await;
         assert_eq!(stage.is_in(rooms).await, [false, false, true]);
-        rooms_until(&mut stage.alice.events, |rooms| {
+        let without = |rooms: &[RoomSummary]| {
             let there = |id: &str| rooms.iter().any(|room| room.id == id);
             there(&apart) && !there(&new) && !there(&old)
-        })
-        .await;
+        };
+        stage.lists(without).await;
     };
     Stage::new("leave-upgraded").await.run(test).await;
 }
@@ -256,18 +289,21 @@ async fn child_that_declines_an_invitation_to_a_room_after_itself() {
         let alice = stage.alice.user_id.clone();
         let room = a_room_after_itself(&stage.server, &stage.bob, &alice).await;
         stage.his.push(room.clone());
-        rooms_until(&mut stage.alice.events, |rooms| is(rooms, &room, true)).await;
+        stage.lists(|rooms| is(rooms, &room, true)).await;
+        // From the start each time: what is new says nothing on Continuwuity of an invitation
+        // that was declined and forgotten.
         let invited = async |stage: &Stage| {
             let settings = SyncSettings::default().timeout(Duration::ZERO);
-            stage.other.sync_once(settings).await.unwrap();
-            let mut rooms = stage.other.invited_rooms().into_iter();
-            rooms.find(|there| there.room_id() == room)
+            let settings = settings.token(SyncToken::NoToken);
+            let said = stage.other.sync_once(settings).await.unwrap();
+            said.rooms.invited.contains_key(&room)
         };
-        let before = invited(stage).await.expect("she is invited");
+        assert!(invited(stage).await, "she is not invited");
+        let before = stage.other.get_room(&room).unwrap();
         let named = before.predecessor_room().map(|before| before.room_id);
         assert_eq!(named.as_ref(), Some(&room), "what the invitation says");
         stage.leaves(room.as_str()).await;
-        assert!(invited(stage).await.is_none(), "she is still invited");
+        assert!(!invited(stage).await, "she is still invited");
         println!("declined;");
     };
     Stage::new("leave-ring").await.run(test).await;

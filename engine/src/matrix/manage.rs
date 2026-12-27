@@ -8659,7 +8659,7 @@ pub(super) mod tests {
     }
 
     /// The answer to the request numbered `wanted` that opens a room.
-    pub(super) async fn answer(
+    async fn answer(
         events: &mut crate::matrix::MatrixEventRx,
         wanted: u64,
     ) -> Result<String, String> {
@@ -8673,7 +8673,7 @@ pub(super) mod tests {
     }
 
     /// The first room list that is `ready`.
-    pub(super) async fn rooms_until(
+    async fn rooms_until(
         events: &mut crate::matrix::MatrixEventRx,
         ready: impl Fn(&[crate::matrix::RoomSummary]) -> bool,
     ) -> Vec<crate::matrix::RoomSummary> {
