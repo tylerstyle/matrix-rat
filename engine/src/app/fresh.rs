@@ -163,7 +163,7 @@ impl Fields for Modal {
             (Self::Login(old), Self::Login(new)) => {
                 look.field("login", |look| old.look(new, look));
             }
-            _ => (&&Pair(self, new)).compare(look),
+            _ => (&&&Pair(self, new)).compare(look),
         }
     }
 }
@@ -1141,6 +1141,17 @@ impl Stage {
         self.app.attach_worker(handle);
     }
 
+    /// Whether the same is kept in the storage as in that of `new`: what is not is told by its
+    /// name there.
+    fn kept_as_in(&self, new: &Self, look: &mut Look) {
+        let (old, new) = (self.storage.contents(), new.storage.contents());
+        for name in old.keys().chain(new.keys()) {
+            if old.get(name) != new.get(name) {
+                look.differ.insert(format!("storage: {name}"), "kept there");
+            }
+        }
+    }
+
     /// The session ends; `false` where the user cannot log out as things are.
     fn end(&mut self, end: End) -> bool {
         if self.app.matrix.is_none() || self.app.worker_crashing {
@@ -1166,7 +1177,6 @@ impl Stage {
             self.hear(MatrixEvent::LoggedOut);
         }
         self.hear(MatrixEvent::NeedLogin { reason: None });
-        self.draw();
         true
     }
 }
@@ -1313,15 +1323,13 @@ fn run(filling: Filling, end: End, platform: Platform) -> Option<Outcome> {
         return None;
     }
     new.hear(MatrixEvent::NeedLogin { reason: None });
-    new.draw();
     let mut left = Look::default();
     old.app.look(&new.app, &mut left);
-    let kept = new.storage.names();
-    for name in old.storage.names() {
-        if !kept.contains(&name) {
-            left.differ.insert(format!("storage: {name}"), "kept there");
-        }
-    }
+    // Once more with the login screen drawn.
+    old.draw();
+    new.draw();
+    old.app.look(&new.app, &mut left);
+    old.kept_as_in(&new, &mut left);
     clock.pass(STEP);
     for stage in [&mut old, &mut new] {
         stage.shell_is_busy = false;
@@ -1331,14 +1339,17 @@ fn run(filling: Filling, end: End, platform: Platform) -> Option<Outcome> {
     }
     // The list of saved messages that the server's end left in the storage is another
     // account's: whoever logs in is told that, and no more.
-    if left.differ.contains_key("storage: saved")
-        && let Some((toast, _)) = old.app.toast.take()
-    {
+    if left.differ.contains_key("storage: saved") {
         let told = LoadProblem::OtherAccount { kept: true }.message();
-        assert!(toast == told, "the next account is told something else");
+        let toast = old.app.toast.take();
+        assert!(
+            toast.is_some_and(|(toast, _)| toast == told),
+            "the next account is told nothing, or something else"
+        );
     }
     let mut left_after_login = Look::default();
     old.app.look(&new.app, &mut left_after_login);
+    old.kept_as_in(&new, &mut left_after_login);
     Some(Outcome {
         filled,
         left,
@@ -1377,9 +1388,9 @@ struct Report {
     /// As in [`Look`].
     by_debug: BTreeSet<String>,
     all: BTreeSet<String>,
-    /// How often a session was ended, and how often it could not end so.
+    /// How often a session was ended, and after what it could not end so.
     ended: usize,
-    not_ended: usize,
+    not_ended: Vec<String>,
 }
 
 impl Report {
@@ -1397,7 +1408,7 @@ impl Report {
         self.by_debug.extend(other.by_debug);
         self.all.extend(other.all);
         self.ended += other.ended;
-        self.not_ended += other.not_ended;
+        self.not_ended.extend(other.not_ended);
     }
 
     fn run(&mut self, name: &str, end: End, outcome: Outcome) {
@@ -1436,7 +1447,7 @@ impl Report {
                                 for end in ENDS {
                                     match run(*filling, end, platform) {
                                         Some(outcome) => found.run(name, end, outcome),
-                                        None => found.not_ended += 1,
+                                        None => found.not_ended.push(name.clone()),
                                     }
                                 }
                             }
@@ -1650,15 +1661,20 @@ const STAYS: &[Stays] = &[
         fields: &[
             "clicks.last",
             "enter_moved",
-            "field_place",
             "focus",
             "help_lines",
             "identities.changed_at",
             "key_bar_latch",
-            "keys_went",
             "moved_by",
             "verify.last_key",
         ],
+    },
+    Stays {
+        when: When::Always,
+        why: "where the user's hands are, too, but these two hold the ids of the room, and of \
+              its open thread, that the ended session was at: until the next input, and \
+              nothing shows them",
+        fields: &["field_place", "keys_went"],
     },
     Stays {
         when: When::Always,
@@ -1695,8 +1711,15 @@ const STAYS: &[Stays] = &[
         fields: &[
             "auto_opened",
             "backdrop_dim",
+            "browser_quick_react",
+            "composer_view.first_row",
             "explicit_logout",
             "field_taken",
+            "images.animating",
+            "images.encoded_this_frame",
+            "overlay_cutouts",
+            "screen",
+            "sidebar.reveal_cursor",
         ],
     },
     Stays {
@@ -1722,6 +1745,7 @@ const STAYS: &[Stays] = &[
             "offline_drafts.first_told",
             "offline_drafts.kept_chats",
             "storage: saved",
+            "storage: saved.other-account",
         ],
     },
 ];
@@ -1816,7 +1840,25 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
             "bookmarks.next_request",
             "keywords.next_request",
             "notes.next_id",
+            "notes.notes.next_seq",
         ],
+    ),
+    (
+        "the account's, where the server ended the session: what is known of its file of \
+         drafts, which its own login finds again. A logout takes it, and each login reads the \
+         file anew",
+        &[
+            "offline_drafts.applied_file_owner",
+            "offline_drafts.file_changed",
+            "offline_drafts.file_is_last",
+            "offline_drafts.file_locked",
+            "offline_drafts.file_waits",
+            "offline_drafts.unmerged_file",
+        ],
+    ),
+    (
+        "for the shell, as its fellow of the recorder is in `STAYS`: the word to stop is in it",
+        &["audio.browser_control"],
     ),
     (
         "while an input is handled or a frame drawn, or for the shell to take",
@@ -1863,9 +1905,9 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "of the session: one of them that stayed would not be seen here",
+        "of the session: a logout empties each of them, but one that stayed would not be seen \
+         here",
         &[
-            "audio.browser_control",
             "audio.current",
             "audio.leaving_anyway",
             "audio.record_start",
@@ -1943,16 +1985,9 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
             "modal.login.logout_offered",
             "notes.notes.locked",
             "notes.notes.map",
-            "notes.notes.next_seq",
             "notes.runs",
             "notes.starts",
             "notes.wavs",
-            "offline_drafts.applied_file_owner",
-            "offline_drafts.file_changed",
-            "offline_drafts.file_is_last",
-            "offline_drafts.file_locked",
-            "offline_drafts.file_waits",
-            "offline_drafts.unmerged_file",
             "push.active",
             "push.trouble",
             "replaced.following",
@@ -2005,9 +2040,12 @@ fn assert_as_good_as_new(part: usize) {
     let Report {
         ended, not_ended, ..
     } = Report::of(part);
+    // At most one in twenty.
     assert!(
-        not_ended * 20 < *ended,
-        "{not_ended} sessions could not be ended, {ended} could"
+        *ended > 0 && not_ended.len() * 20 <= *ended + not_ended.len(),
+        "{ended} sessions could be ended, {} not: after {}",
+        not_ended.len(),
+        not_ended.join("; ")
     );
     let not_allowed = not_allowed(part);
     assert!(
@@ -2030,6 +2068,17 @@ fn a_browser_app_whose_session_has_ended_is_as_good_as_new() {
 #[test]
 fn whatever_was_done_an_app_whose_session_has_ended_is_as_good_as_new() {
     assert_as_good_as_new(RANDOM_PART);
+}
+
+#[test]
+fn the_pictures_of_the_samples_are_whole() {
+    for (picture, format) in [
+        (samples::PNG, image::ImageFormat::Png),
+        (samples::GIF, image::ImageFormat::Gif),
+    ] {
+        let picture = image::load_from_memory_with_format(picture, format).unwrap();
+        assert_eq!((picture.width(), picture.height()), (1, 1));
+    }
 }
 
 /// Red for a field that is new in one of the lists of what is not seen, and for one that is

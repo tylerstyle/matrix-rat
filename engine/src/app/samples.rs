@@ -197,12 +197,13 @@ fn decoded() -> Decoded {
 }
 
 /// A PNG of one pixel.
-fn picture_bytes() -> Vec<u8> {
-    vec![
-        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
-        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00,
-    ]
-}
+pub(super) const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\0\0\0\0\
+    \x3a\x7e\x9b\x55\0\0\0\x0aIDAT\x78\x9c\x63\x68\0\0\0\x82\0\x81\x77\xcd\x72\xb6\
+    \0\0\0\0IEND\xae\x42\x60\x82";
+
+/// A GIF of one pixel.
+pub(super) const GIF: &[u8] = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff\
+    \x21\xf9\x04\0\0\0\0\0\x2c\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0\x3b";
 
 /// The room `id` in the list, as the server tells of it.
 pub(super) fn room(id: &str, name: &str, category: RoomCategory) -> RoomSummary {
@@ -392,7 +393,7 @@ samples! {
     ImageBytes => |_| vec![MatrixEvent::ImageBytes {
         key: text(MXC),
         full: false,
-        bytes: picture_bytes(),
+        bytes: PNG.to_vec(),
         mime: "image/png",
         original: (4, 3),
         target: (4, 3),
@@ -409,7 +410,7 @@ samples! {
         vec![MatrixEvent::BrowserAnim {
             key,
             result: Ok(BrowserAnim {
-                bytes: picture_bytes(),
+                bytes: GIF.to_vec(),
                 mime: "image/gif",
                 moves: true,
             }),
@@ -505,7 +506,7 @@ samples! {
     }];
     AvatarBytes => |asked| vec![MatrixEvent::AvatarBytes {
         url: avatar(asked),
-        bytes: picture_bytes(),
+        bytes: PNG.to_vec(),
         mime: "image/png",
         original: (4, 3),
     }];
@@ -538,7 +539,7 @@ samples! {
     };
     EmoteBytes => |asked| vec![MatrixEvent::EmoteBytes {
         url: emote(asked),
-        bytes: picture_bytes(),
+        bytes: PNG.to_vec(),
         mime: "image/png",
         original: (4, 3),
     }];
