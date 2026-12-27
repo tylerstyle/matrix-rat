@@ -875,13 +875,14 @@ mod tests {
     #[test]
     fn a_question_in_user_info_is_about_its_row() {
         const BOB: &str = "@bob:example.org";
+        type Asks = fn(String) -> Confirm;
         let mut app = App::demo();
         let list = fixtures()
             .into_iter()
             .find(|it| it.name == "user info idle");
         (list.unwrap().setup)(&mut app);
         let ctx = app.user_info_ctx(BOB);
-        let to: [(UserAction, fn(String) -> Confirm); 4] = [
+        let to: [(UserAction, Asks); 4] = [
             (UserAction::DirectChat, Confirm::NewChat),
             (UserAction::IgnoreToggle, Confirm::Ignore),
             (UserAction::Kick, Confirm::Remove),
