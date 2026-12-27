@@ -25,7 +25,7 @@ use crate::model::{PinnedMessage, ThreadInfo};
 use crate::palette::{Category, ForwardTarget, Palette, Pick, PickItem};
 use crate::people::UserInfoPopup;
 use crate::saved::{SavedDetails, SavedItem, SavedText};
-use crate::theme::Role;
+use crate::theme::{Role, Theme};
 use crate::ui::hit::HitId;
 
 const ROOM: &str = "!rats:example.org";
@@ -539,6 +539,32 @@ fn a_highlighted_row_the_user_has_scrolled_away_from_stays_away() {
             seat.press(KeyCode::Up);
             seat.look();
             assert!(seat.highlighted().is_some(), "{case}");
+        }
+    }
+    none(&wrong);
+}
+
+/// What stands on a filled row, in every theme: a name in the colour of the filling is not there
+/// for the eye.
+#[test]
+fn all_that_stands_on_the_highlighted_row_can_be_read() {
+    let mut wrong = Vec::new();
+    for name in Theme::builtin_names() {
+        for list in &LISTS {
+            let mut seat = Seat::take(list, 80);
+            seat.app.theme = Theme::builtin(&name).unwrap();
+            let screen = seat.screen();
+            let pill = seat.app.theme.style(Role::Pill);
+            let popup = seat.app.hits.last_rect_of(HitId::Overlay).unwrap();
+            let hidden: String = popup
+                .positions()
+                .map(|at| &screen[at])
+                .filter(|cell| Some(cell.bg) == pill.bg && Some(cell.fg) != pill.fg)
+                .map(|cell| cell.symbol())
+                .collect();
+            if !hidden.trim().is_empty() {
+                wrong.push(format!("{name}, {}: {}", list.name, hidden.trim()));
+            }
         }
     }
     none(&wrong);
