@@ -564,6 +564,38 @@ fn the_answer_to_a_step_before_does_not_end_the_wait_for_the_same_step() {
     }
 }
 
+/// The server's no is news, too: something is other than the window has it, which looks again.
+/// What it said stays to be read.
+#[test]
+fn a_no_from_the_server_has_the_window_look_again() {
+    for place in PLACES {
+        let (mut seat, request) = Seat::waiting(place, Change::Kick);
+        seat.done(request, Change::Kick, Err("Could not remove.".to_owned()));
+        let sent = seat.sent();
+        let looks = match place {
+            Place::RoomInfo => matches!(sent[..], [MatrixCmd::Manage(ManageCmd::Info { .. })]),
+            Place::UserInfo => matches!(sent[..], [MatrixCmd::FetchUserProfile { .. }]),
+        };
+        assert!(looks, "{place:?}: {sent:?}");
+        assert_eq!(seat.error(), Some("Could not remove."), "{place:?}");
+        let Some(MatrixCmd::FetchUserProfile { request, .. }) = sent.first() else {
+            continue;
+        };
+        seat.app.on_matrix(MatrixEvent::UserProfile {
+            request: *request,
+            result: Ok(Box::new(UserProfile {
+                user_id: BOB.into(),
+                room_member: Membership::Member(untouchable()),
+                own_power_level: 100,
+                ..UserProfile::default()
+            })),
+        });
+        seat.draw();
+        assert_eq!(seat.error(), Some("Could not remove."), "{place:?}");
+        assert!(!seat.text().contains("Remove from room"), "{}", seat.text());
+    }
+}
+
 /// Room info hands over what it knows of a member. It stands until they are looked up, and
 /// where that did not work; somebody who has left meanwhile is offered nothing any more.
 #[test]

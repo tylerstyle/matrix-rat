@@ -332,30 +332,24 @@ impl App {
         let Pending::Step(request) = answer else {
             return false;
         };
-        let refresh_args = {
-            let Some(Modal::UserInfo(popup)) = &mut self.modal else {
-                return false;
-            };
-            if !popup.answered(UserPending::Step(request)) {
-                return false;
-            }
-            match result {
-                Ok(()) => {
-                    popup.error = None;
-                    if !done_msg.is_empty() {
-                        popup.notice = Some(done_msg.to_owned());
-                    }
-                    Some((popup.user_id.clone(), popup.room_id.clone()))
-                }
-                Err(err) => {
-                    popup.error = Some(err.clone());
-                    None
-                }
-            }
+        let Some(Modal::UserInfo(popup)) = &mut self.modal else {
+            return false;
         };
-        if let Some((user_id, ctx_room)) = refresh_args {
-            self.ask_user_info_again(user_id, ctx_room);
+        if !popup.answered(UserPending::Step(request)) {
+            return false;
         }
+        match result {
+            Ok(()) => {
+                popup.error = None;
+                if !done_msg.is_empty() {
+                    popup.notice = Some(done_msg.to_owned());
+                }
+            }
+            Err(err) => popup.error = Some(err.clone()),
+        }
+        // (Also after a no: something is other than the window has it.)
+        let (user_id, room_id) = (popup.user_id.clone(), popup.room_id.clone());
+        self.ask_user_info_again(user_id, room_id);
         true
     }
 
