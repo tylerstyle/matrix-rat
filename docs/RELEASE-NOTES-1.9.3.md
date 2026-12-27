@@ -95,16 +95,16 @@ tapped, and the same keys move in every window with a list.
   until the next start.
 - **Known:** the first login with thousands of rooms is slow, in the browser about 105 seconds for 5,000 rooms on a
   fast computer. Later starts take about a second.
-- **Tests:** @N@ unit tests, @N@ tests against a real homeserver, all of them on Continuwuity and on Tuwunel, @N@
-  checks in a headless Chromium, @N@ in Firefox on Linux, 18 fuzz targets for 30 minutes each, and a round on an
+- **Tests:** 5,287 unit tests, 142 tests against a real homeserver, all of them on Continuwuity and on Tuwunel, 658
+  checks in a headless Chromium, 215 in Firefox on Linux, 18 fuzz targets for 30 minutes each, and a round on an
   Android phone.
 
 ## For packagers and server operators
 
 - `matrix-sdk` stays at `=0.21.0`. The minimum Rust version (1.99), the profile format, the content security policy and
   the supported browsers are unchanged.
-- **`eyeball-im-util` 0.11.0 is a patched copy in the repository now** (`engine/vendor/eyeball-im-util`, MPL-2.0, named in
-  `NOTICE`), beside `ruma-html`, `syntect` and `ratzilla`.
+- **`eyeball-im-util` 0.11.0 is a patched copy in the repository now** (`engine/vendor/eyeball-im-util`, MPL-2.0,
+  named in `NOTICE`), beside `ruma-html`, `syntect` and `ratzilla`.
 - Ten packages fewer in `Cargo.lock`: the browser app's copy of `ratzilla` holds only what the app draws with.
-- The first visit loads @X@ MiB (5.14 MiB with 1.9.2), or about @X@ MiB (7.1 MiB) where the web server compresses
+- The first visit loads 5.17 MiB (5.14 MiB with 1.9.2), or about 7.2 MiB (7.1 MiB) where the web server compresses
   the files itself.
