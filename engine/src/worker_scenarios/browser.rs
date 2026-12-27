@@ -15,7 +15,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 
 use super::*;
-use crate::matrix::{SecretStoreMode, Waited, WorkerOptions, spawn_with};
+use crate::matrix::{Queued, SecretStoreMode, Waited, WorkerOptions, spawn_with};
 use crate::paths::Paths;
 
 /// Whom a scenario is played with: two accounts of the test homeserver, made for this run.
@@ -385,6 +385,19 @@ async fn draft(app: &mut App, id: &str) -> Result<String, String> {
     app.until("the draft", stored).await?
 }
 
+/// What the app says before a logout: whether something waits to be sent.
+async fn queued(app: &mut App) -> Result<Queued, String> {
+    app.worker.send(MatrixCmd::AskQueued { request: 1 });
+    let said = |event| match event {
+        MatrixEvent::Queued {
+            request: Some(1),
+            queued,
+        } => Some(queued),
+        _ => None,
+    };
+    app.until("whether something waits", said).await
+}
+
 /// Ann writes two messages without a connection, and her session is signed out meanwhile, from
 /// another device of hers, which ends it for good (on Tuwunel, too: see `/refresh` in
 /// web/check/scenarios.mjs). The page is loaded anew after each of the four parts.
@@ -399,9 +412,15 @@ async fn ends_as_two_wait(cast: &Cast, app: &mut App) -> Result<String, String> 
     let id = room.room_id().to_string();
     app.until("ann's room", |event| listed(event, &id)).await?;
     open(app, &id).await?;
+    if queued(app).await? != Queued::Nothing {
+        return Err("something was said to wait before anything did".to_owned());
+    }
     stage("cut").await?;
     for text in WAITED {
         write(app, &id, text).await?;
+    }
+    if queued(app).await? != Queued::Something {
+        return Err("a logout would not say that something waits".to_owned());
     }
     sign_others_out(&elsewhere, &cast.ann, &stay).await?;
     stage("mend").await?;
@@ -456,6 +475,10 @@ async fn logs_in_again(cast: &Cast, app: &mut App) -> Result<String, String> {
     let there = draft(app, &id).await?;
     if there != WAITED.join("\n\n") {
         return Err(format!("the draft is {there:?}"));
+    }
+    // They are a draft now, and wait no more.
+    if queued(app).await? != Queued::Nothing {
+        return Err("a logout would say that something waits".to_owned());
     }
     app.worker.send(MatrixCmd::WaitedTold);
     Ok(there)
