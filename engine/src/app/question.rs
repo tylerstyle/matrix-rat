@@ -19,7 +19,7 @@ use crate::time::Instant;
 use crate::verify::GUARD;
 
 /// Why nothing comes of a press on what asks first, where its window cannot ask.
-const NO_ROOM: &str = "No room to ask here: make the window larger";
+const NO_ROOM: &str = "No room to ask: enlarge the window";
 
 /// What is asked about, by what it is, not by where it stands.
 #[derive(Clone, PartialEq, Eq)]
