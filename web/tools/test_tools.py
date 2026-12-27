@@ -1,23 +1,30 @@
 #!/usr/bin/env python3
-"""Unit tests for web/tools/{check_versions,post_build,check_dist}.py, maskable icon and check/smoke.sh."""
+"""Unit tests for web/tools/{check_versions,post_build,check_dist}.py, maskable icon,
+check/smoke.sh and check/scenarios.mjs."""
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
 import os
 import re
 import shutil
+import signal
+import socket
 import stat
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import tomllib
 import unicodedata
 import unittest
 import zlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -844,7 +851,8 @@ for (const wrong of [
             wasm_file.write_bytes(
                 make_wasm(
                     payload=b"\x00" * (120 * 1024)
-                    + b"smoke_download\x00test_crash_hook\x00/home/alice/src/lib.rs\x00"
+                    + b"smoke_download\x00test_crash_hook\x00play_worker_scenario\x00"
+                    + b"/home/alice/src/lib.rs\x00"
                 )
             )
             html_file = stage / "index.html"
@@ -861,6 +869,7 @@ for (const wrong of [
             joined = "\n".join(errors)
             self.assertIn("debug/test symbol smoke_download", joined)
             self.assertIn("debug/test symbol test_crash_hook", joined)
+            self.assertIn("debug/test symbol worker_scenario", joined)
             self.assertIn("leaked local path (/home/)", joined)
             # Never echo the private path itself.
             self.assertNotIn("/home/alice", joined)
@@ -1759,6 +1768,339 @@ assert.strictEqual(knownError({{ level: "exception", url: hs, text: "status of 4
                     self.assertIn("parallel shards total: 12 passed, 0 failed", done.stdout)
                 else:
                     self.assertIn("parallel shards total: 10 passed, 1 failed", done.stdout)
+
+
+# A browser for check/scenarios.mjs that is none: it speaks the debugging protocol on
+# descriptors 3 and 4, and does what STAND_IN says.
+STAND_IN_CHROMIUM = r"""
+const fs = require("node:fs");
+const { spawn } = require("node:child_process");
+const { STAND_IN: how, RECORD: record, TMPDIR: temp } = process.env;
+const write = (text) => fs.writeSync(4, text);
+const say = (what) => write(`${JSON.stringify(what)}\0`);
+const load = (loaderId) => say({ method: "Page.lifecycleEvent", params: { name: "load", loaderId } });
+const consoleSays = (value) => say({ method: "Runtime.consoleAPICalled", params: { args: [{ value }] } });
+
+const profile = process.argv.find((arg) => arg.startsWith("--user-data-dir=")).split("=")[1];
+for (const folder of [profile, temp]) {
+  fs.writeFileSync(`${folder}/kept`, "");
+  fs.appendFileSync(`${record}/files`, `${folder}/kept\n`);
+}
+const helper = spawn("sleep", ["600"], { stdio: "ignore" });
+fs.writeFileSync(`${record}/processes`, `${process.pid} ${helper.pid}`);
+if (how === "hangs") process.on("SIGTERM", () => {});
+
+let [page, loaded] = ["", false];
+// What the browser keeps of two logins, one after the other, and of the first after its logout.
+const [hers, his] = ["0a", "1b"].map((byte) => `mr-${byte.repeat(12)}`);
+const login = (store, user) => ({
+  databases: [store, `${store}::crypto`],
+  entries: [["mr.homeserver", page], ["mr.session", JSON.stringify({ store, user, homeserver: page })], ["mr.passphrase", `passphrase-${store.slice(3, 7)}`]],
+});
+let kept = { databases: how === "keeps nothing" ? [] : ["one"], entries: [] };
+const PARTS = {
+  "logs-out": async ({ ann }) => {
+    kept = login(hers, ann.id);
+    if (how !== "does not look") await fetch(`${page}stage/look`);
+    const { databases, entries } = kept;
+    kept = { databases: [], entries: entries.slice(0, 1) };
+    if (how === "leaves a database") kept.databases = databases.slice(1);
+    if (how === "leaves an entry") kept.entries.push(entries[2]);
+    if (how === "leaves a short entry") kept.entries.push(["mr.count", "1"]);
+    return "out";
+  },
+  "logs-in-after": async ({ bob }) => {
+    await fetch(`${page}stage/look`);
+    const { databases, entries } = login(his, bob.id);
+    kept = { databases: [...kept.databases, ...databases], entries };
+    if (how === "has her secret again") entries.push(["mr.old", login(hers, "").entries[2][1]]);
+    return "in again";
+  },
+  "written-while-offline": async ({ homeserver, elsewhere }) => {
+    const asks = (way, what) => fetch(`${way}/_matrix/client/v3/${what}`, { method: "POST", body: "{}" }).then(({ ok }) => ok, () => false);
+    const held = asks(homeserver, "held");
+    const both = async () => [await asks(homeserver, "login"), await asks(elsewhere, "login")].join("/");
+    const seen = [await both()];
+    await fetch(`${page}stage/cut`);
+    seen.push(`held ${await held}`, await both());
+    await fetch(`${page}stage/mend`);
+    seen.push(await both());
+    return seen.join(", ");
+  },
+};
+async function answer({ id, method, params }) {
+  if (method === "Target.createTarget") return say({ id, result: { targetId: "T" } });
+  if (method === "Target.attachToTarget") return say({ id, result: { sessionId: "S" } });
+  if (method === "Page.navigate") {
+    page = params.url;
+    // The load of the empty page before it, and an answer to what nobody asked.
+    load("before");
+    say({ id: 4711, result: {} });
+    say({ id, result: { loaderId: "asked for" } });
+    load("before");
+    return setTimeout(() => {
+      loaded = true;
+      load("asked for");
+    }, 100);
+  }
+  if (method !== "Runtime.evaluate") return say({ id, result: {} });
+  if (!params.expression.startsWith("ready")) return say({ id, result: { result: { value: kept } } });
+  const threw = (value) => say({ id, result: { result: {}, exceptionDetails: { exception: { value } } } });
+  if (!loaded) return threw("ready is not defined");
+  fs.writeFileSync(`${record}/plays`, "");
+  if (how === "hangs") return undefined;
+  if (how === "says nonsense") return write(`{"id":${id},\0`);
+  if (how === "ends") {
+    write(`{"id":${id},`);
+    return process.exit(0);
+  }
+  if (how === "is red") return threw("told nothing");
+  const [part, given] = JSON.parse(`[${/play\((.*)\)\)$/.exec(params.expression)[1]}]`);
+  const cast = JSON.parse(given);
+  if (PARTS[part]) return say({ id, result: { result: { value: await PARTS[part](cast) } } });
+  const { ann } = cast;
+  const asked = await fetch(`${page}_matrix/client/v3/login`, { method: "POST", body: "{}" });
+  const room = (await asked.json()).room;
+  if (how === "tells the room") consoleSays(`in ${room}`);
+  if (how === "tells the name") consoleSays(`for ${ann.id.slice(1).split(":")[0]}`);
+  // (In two pieces, as a long answer comes.)
+  const text = `${JSON.stringify({ id, result: { result: { value: "all as it should be" } } })}\0`;
+  write(text.slice(0, 20));
+  return setTimeout(() => write(text.slice(20)), 20);
+}
+let rest = "";
+fs.createReadStream(null, { fd: 3 }).on("data", (piece) => {
+  const all = (rest + piece).split("\0");
+  rest = all.pop();
+  for (const one of all) answer(JSON.parse(one));
+});
+"""
+
+
+class StandInHomeserver(ThreadingHTTPServer):
+    """Makes accounts and deactivates them, but for those whose name begins as `refuses` says."""
+
+    daemon_threads = True
+    ROOM = "!TheRoomThatTheyAreIn:here"
+
+    def __init__(self, refuses: dict[str, str]) -> None:
+        self.refuses = refuses
+        self.made: list[str] = []
+        self.gone: list[str] = []
+        super().__init__(("127.0.0.1", 0), StandInHomeserverAnswer)
+        threading.Thread(target=self.serve_forever, args=(0.02,), daemon=True).start()
+
+
+class StandInHomeserverAnswer(BaseHTTPRequestHandler):
+    server: StandInHomeserver
+
+    def log_message(self, *_: object) -> None:
+        pass
+
+    def do_POST(self) -> None:
+        asked = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))) or b"{}")
+        if self.path.endswith("/held"):
+            # No answer, for as long as somebody waits for it.
+            self.close_connection = True
+            self.rfile.read(1)
+            return
+        self._answer(*self._said(self.path.rsplit("/", 1)[-1], asked))
+
+    def _said(self, what: str, asked: dict) -> tuple[int, dict]:
+        if what not in ("register", "deactivate"):
+            return 200, {"room": self.server.ROOM}
+        if "auth" not in asked:
+            return 401, {"session": "one"}
+        name = asked["username"] if what == "register" else asked["auth"]["identifier"]["user"][1:].split(":")[0]
+        if name.startswith(self.server.refuses.get(what, "nobody")):
+            return 500, {}
+        if what == "deactivate":
+            self.server.gone.append(name)
+            return 200, {}
+        self.server.made.append(name)
+        return 200, {"user_id": f"@{name}:here", "access_token": f"token-of-{name}"}
+
+    def _answer(self, status: int, said: dict) -> None:
+        body = json.dumps(said).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class ScenarioDriverTests(unittest.TestCase):
+    """web/check/scenarios.mjs with a stand-in for the browser and one for the homeserver: a
+    round ends, says how it went, and leaves nothing behind, whatever the browser does."""
+
+    def _play(
+        self,
+        how: str,
+        *args: str,
+        scenario: str = "joins-a-lively-room",
+        refuses: dict[str, str] | None = None,
+        built: bool = True,
+        port: int = 0,
+        signal_to_send: signal.Signals | None = None,
+        by_its_script: bool = False,
+    ) -> tuple[int, str, StandInHomeserver]:
+        node = shutil.which("node")
+        self.assertIsNotNone(node, "node must be on PATH")
+        homeserver = StandInHomeserver(refuses or {})
+        self.addCleanup(homeserver.server_close)
+        self.addCleanup(homeserver.shutdown)
+        with tempfile.TemporaryDirectory() as td_str:
+            td = Path(td_str)
+            for name in ("bin", "built", "record"):
+                (td / name).mkdir()
+            chromium = td / "bin" / "chromium"
+            chromium.write_text(f"#!{node}\n{STAND_IN_CHROMIUM}", encoding="utf-8")
+            chromium.chmod(0o755)
+            if built:
+                for name in ("worker_scenarios.js", "worker_scenarios_bg.wasm"):
+                    (td / "built" / name).write_text("built", encoding="utf-8")
+            env = os.environ | {
+                "PATH": f"{td / 'bin'}{os.pathsep}{os.environ.get('PATH', '')}",
+                "RECORD": str(td / "record"),
+                "STAND_IN": how,
+            }
+            if not port:
+                with socket.socket() as free:
+                    free.bind(("127.0.0.1", 0))
+                    port = free.getsockname()[1]
+            check = REPO_ROOT / "web" / "check"
+            driver = [node, str(check / "scenarios.mjs"), str(td / "built")]
+            if by_its_script:
+                driver = ["bash", str(check / "scenarios.sh")]
+                env["SCENARIOS_BUILT"] = str(td / "built")
+            driver += [str(homeserver.server_port), "--only", scenario, "--port", str(port), *args]
+            files, processes = td / "record" / "files", td / "record" / "processes"
+            with subprocess.Popen(
+                driver, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True
+            ) as playing:
+                try:
+                    if signal_to_send is not None:
+                        self._until((td / "record" / "plays").exists, "the round to begin")
+                        playing.send_signal(signal_to_send)
+                    said, _ = playing.communicate(timeout=60)
+                except BaseException:
+                    # The browser is a process group of its own.
+                    browser = processes.read_text(encoding="utf-8").split()[:1] if processes.exists() else []
+                    for group in (playing.pid, *map(int, browser)):
+                        with contextlib.suppress(ProcessLookupError):
+                            os.killpg(group, signal.SIGKILL)
+                    raise
+            if processes.exists():
+                left = [path for path in files.read_text(encoding="utf-8").splitlines() if Path(path).exists()]
+                self.assertEqual(left, [], said)
+                for pid in processes.read_text(encoding="utf-8").split():
+                    self._until(lambda pid=pid: self._has_ended(int(pid)), "the browser to end")
+        return playing.returncode, said, homeserver
+
+    def _until(self, is_so, what: str) -> None:
+        for _ in range(500):
+            if is_so():
+                return
+            time.sleep(0.02)
+        self.fail(f"waited too long for {what}")
+
+    @staticmethod
+    def _has_ended(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+            # (Ended, but nobody has asked for its exit code.)
+            return Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").rsplit(")", 1)[1].split()[0] == "Z"
+        except (ProcessLookupError, FileNotFoundError):
+            return True
+
+    def _assert_failed(self, played: tuple[int, str, StandInHomeserver], why: str) -> None:
+        code, said, homeserver = played
+        self.assertEqual(code, 1, said)
+        self.assertIn(why, said)
+        self.assertIn("0 passed, 1 failed", said)
+        self.assertEqual(len(homeserver.made), 2, said)
+        self.assertCountEqual(homeserver.gone, homeserver.made, said)
+
+    def test_a_round_that_goes_well_leaves_nothing(self) -> None:
+        code, said, homeserver = self._play("goes well", "--rounds", "2")
+        self.assertEqual(code, 0, said)
+        self.assertIn("2 passed, 0 failed", said)
+        self.assertEqual(len(homeserver.made), 4)
+        self.assertCountEqual(homeserver.gone, homeserver.made)
+
+    def test_a_scenario_that_goes_wrong_fails_with_what_was_seen(self) -> None:
+        self._assert_failed(self._play("is red"), "told nothing")
+
+    def test_a_browser_that_hangs_is_ended_and_leaves_nothing(self) -> None:
+        self._assert_failed(self._play("hangs", "--longest", "2"), "it took too long")
+
+    def test_told_to_stop_it_ends_the_round_and_leaves_nothing(self) -> None:
+        for told in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(told=told):
+                played = self._play("hangs", "--rounds", "3", signal_to_send=told)
+                self._assert_failed(played, "told to stop")
+
+    def test_a_signal_for_its_script_alone_stops_it_too(self) -> None:
+        for told in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            with self.subTest(told=told):
+                played = self._play("hangs", "--rounds", "3", signal_to_send=told, by_its_script=True)
+                self._assert_failed(played, "told to stop")
+        code, said, _ = self._play("goes well", by_its_script=True)
+        self.assertEqual(code, 0, said)
+
+    def test_what_cannot_be_read_and_an_early_end_fail_the_round(self) -> None:
+        self._assert_failed(self._play("says nonsense"), "what cannot be read")
+        self._assert_failed(self._play("ends"), "the browser ")
+
+    def test_a_browser_that_keeps_no_database_fails_the_round(self) -> None:
+        self._assert_failed(self._play("keeps nothing"), "keeps no database")
+
+    def test_who_plays_and_where_must_not_stand_in_the_console(self) -> None:
+        for how, word in (("tells the room", "TheRoom"), ("tells the name", "scene-ann")):
+            with self.subTest(how=how):
+                played = self._play(how)
+                self._assert_failed(played, "FAILED the console says")
+                self.assertNotIn(word, played[1])
+
+    def test_the_app_s_way_to_the_homeserver_is_cut_and_no_other(self) -> None:
+        code, said, _ = self._play("goes well", scenario="written-while-offline")
+        self.assertEqual(code, 0, said)
+        self.assertIn(": true/true, held false, false/true, true/true, 1 databases", said)
+
+    def test_what_a_logout_leaves_behind_fails_the_round(self) -> None:
+        scenario = "another-account-after-a-logout"
+        code, said, _ = self._play("goes well", scenario=scenario)
+        self.assertEqual(code, 0, said)
+        self.assertIn("nothing left of ann's 2 databases and 3 entries", said)
+        for how, what in (
+            ("leaves a database", "after the logout: the database …::crypto; after the next login: the database …::crypto"),
+            ("leaves an entry", "after the logout: the entry mr.passphrase; after the next login: nothing"),
+            ("leaves a short entry", "after the logout: the entry mr.count; after the next login: nothing"),
+            ("has her secret again", "after the logout: nothing; after the next login: the entry mr.old"),
+            ("does not look", "ann was not looked at"),
+        ):
+            with self.subTest(how=how):
+                self._assert_failed(self._play(how, scenario=scenario), what)
+
+    def test_an_account_is_given_back_whatever_becomes_of_the_other(self) -> None:
+        code, said, homeserver = self._play("goes well", refuses={"register": "scene-bob"})
+        self.assertEqual((code, len(homeserver.made)), (1, 1), said)
+        self.assertEqual(homeserver.gone, homeserver.made)
+        code, said, homeserver = self._play("goes well", refuses={"deactivate": "scene-bob"})
+        self.assertEqual((code, len(homeserver.made)), (1, 2), said)
+        self.assertIn("the account of bob is left", said)
+        self.assertEqual([name[:9] for name in homeserver.gone], ["scene-ann"])
+
+    def test_without_a_build_or_a_port_no_account_is_made(self) -> None:
+        code, said, homeserver = self._play("goes well", built=False)
+        self.assertEqual((code, homeserver.made), (2, []), said)
+        self.assertIn("build it first", said)
+        with socket.socket() as taken:
+            taken.bind(("127.0.0.1", 0))
+            taken.listen()
+            code, said, homeserver = self._play("goes well", port=taken.getsockname()[1])
+        self.assertEqual((code, homeserver.made), (2, []), said)
+        self.assertIn("EADDRINUSE", said)
 
 
 class PrecompressTests(unittest.TestCase):
