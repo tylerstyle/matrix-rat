@@ -1002,6 +1002,7 @@ mod tests {
             })
             .map(|(row, _)| row as u16)
             .unwrap_or_else(|| panic!("{label:?} is not in the menu:\n{text}"));
+        app.clicks_apart();
         app.on_event(left(rect.x + 2, row));
     }
 

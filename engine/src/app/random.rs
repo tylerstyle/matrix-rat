@@ -46,6 +46,7 @@ use super::inventory::{
     Fixture, extra_sweep_fixtures, fixtures, is_bordered_popup, modal_variant, popup_hits_slice,
     popup_state,
 };
+use super::twice::Question;
 use crate::action::Action;
 use crate::devices::{Click as DevicesClick, ExportForm, ImportForm, KeysStage, SessionStage};
 use crate::input::{
@@ -54,9 +55,7 @@ use crate::input::{
 };
 use crate::keybar::BarKey;
 use crate::keymap::{ACTIONS, Context, DEFAULT};
-use crate::manage::{
-    Click as ManageClick, Confirm, NewPopup, PermAction, RoleChooser, SettingSubview, Stage,
-};
+use crate::manage::{Click as ManageClick, NewPopup, PermAction, SettingSubview, Stage};
 use crate::matrix::{
     MatrixCmd, MatrixEvent, MatrixHandle, RecoveryStatus, Security, SpaceSummary, SyncStatus,
     VerifyStage, VerifyUpdate,
@@ -670,17 +669,18 @@ impl<'a> Run<'a> {
             && !self.app.key_bar_rests()
             && self.palette_can_open();
         // (One that opens a window with its question, as `/leave` sent with the mouse, is not
-        // the button to press again.)
+        // the button to press again. And "Log out" on the login form does not stay where it is.)
         let open = self.app.modal.is_some();
-        let before = asks_again(&self.app);
+        let before = self.app.asks_again();
         for kind in [MouseEventKind::Down(button), MouseEventKind::Up(button)] {
             self.input(mouse(kind, column, row));
         }
-        let now = asks_again(&self.app);
+        let now = self.app.asks_again();
         if button == MouseButton::Left
             && open
             && now.is_some()
             && now != before
+            && now != Some(Question::LogoutAtLogin)
             && let Some(button) = target
         {
             self.asked = Some(Asked {
@@ -884,7 +884,7 @@ impl<'a> Run<'a> {
             }
         }
         if let Some(asked) = &self.asked
-            && asks_again(&self.app).is_some()
+            && self.app.asks_again().is_some()
         {
             let now = self.app.hits.at(asked.column, asked.row);
             if now != Some(asked.button) {
@@ -1232,59 +1232,6 @@ fn devices(click: DevicesClick) -> HitId {
 
 fn manage(click: ManageClick) -> HitId {
     HitId::Do(Action::Manage(click))
-}
-
-/// What was pressed once in the open window and asks to be pressed again: another of the
-/// same window is another question.
-#[derive(PartialEq, Eq)]
-enum Question {
-    /// An entry of a menu.
-    Entry(usize),
-    Logout,
-    /// A keyword or an address to take away.
-    Named(String),
-    /// A saved message, by its room and its event.
-    Saved(String, String),
-    /// A room's button, or one about a person.
-    Button(Confirm),
-    /// The role that the last admin would get.
-    LastAdmin(usize),
-    /// The message written in the "New chat" window, to drop.
-    Message,
-}
-
-/// The question that is open now.
-fn asks_again(app: &App) -> Option<Question> {
-    let last_admin = |chooser: &Option<RoleChooser>| {
-        let chooser = chooser.as_ref().filter(|it| it.confirm_last_admin)?;
-        Some(Question::LastAdmin(chooser.selected))
-    };
-    match app.modal.as_ref()? {
-        Modal::Menu(menu) => menu.armed.map(Question::Entry),
-        Modal::Settings(menu) => menu.confirm_logout.then_some(Question::Logout),
-        Modal::Keywords(popup) => popup.confirm.clone().map(Question::Named),
-        Modal::Saved(_) => {
-            let ((room, event), _) = app.bookmarks.confirm.clone()?;
-            Some(Question::Saved(room, event))
-        }
-        Modal::UserInfo(popup) => {
-            let button = popup.confirm.clone().map(Question::Button);
-            button.or_else(|| last_admin(&popup.role_chooser))
-        }
-        Modal::RoomInfo(popup) => {
-            if let Some(SettingSubview::Addresses {
-                confirm_delete: Some(address),
-                ..
-            }) = &popup.setting_view
-            {
-                return Some(Question::Named(address.clone()));
-            }
-            let button = popup.confirm.clone().map(Question::Button);
-            button.or_else(|| last_admin(&popup.role_chooser))
-        }
-        Modal::New(form) => form.drop_asked.then_some(Question::Message),
-        _ => None,
-    }
 }
 
 /// The target of the button (or the choice, or the switch) of the open window that has the

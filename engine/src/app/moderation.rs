@@ -914,6 +914,7 @@ mod tests {
         assert!(drain_cmds(&mut commands).is_empty());
         let text = screen(&mut app, &mut terminal);
         find(&text, "Again to delete");
+        app.clicks_apart();
         app.on_event(click(col, row));
         assert!(app.modal.is_none());
         let sent = drain_cmds(&mut commands);

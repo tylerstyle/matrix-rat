@@ -20,9 +20,9 @@
 //!
 //! A question that is asked at a row or button, which asks to be pressed again, is answered by
 //! the next press at once after that moment: only where a key is said to be held does it wait to
-//! be let go of. (What a tap asks from outside of the window has [`InfoPopup::just_asked`].) So it
-//! is with the other keys that ask and answer: Del at a row, and the ones that ignore a member
-//! or take a saved message off the list.
+//! be let go of. (What a click asks has [`super::twice`], and [`InfoPopup::just_asked`] what one
+//! asks from outside of the window.) So it is with the other keys that ask and answer: Del at a
+//! row, and the ones that ignore a member or take a saved message off the list.
 //!
 //! The Enter that takes "Reply" in a menu, a room in the list or an entry of the palette is still
 //! down as the message box has the focus again, maybe with a draft in it, which others would get
@@ -269,6 +269,13 @@ impl App {
         })
     }
 
+    /// Whether the open window asks something, or at once sends what others see: nobody has
+    /// read or chosen that yet as it opens.
+    pub(super) fn enter_settles(&self) -> bool {
+        let settles = |modal: &Modal| enter_in(modal) == Enter::Settles;
+        self.modal.as_ref().is_some_and(settles)
+    }
+
     pub(super) fn enter_place(&self) -> Place {
         self.window_open()
             .map_or(Place::Pane(self.focus), Place::Window)
@@ -321,6 +328,7 @@ impl App {
             by: None,
             until: Instant::now() + GUARD,
         });
+        self.notice_asks_again();
     }
 
     /// `key` was done with: what it asked is asked by it.

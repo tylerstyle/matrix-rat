@@ -7491,6 +7491,7 @@ mod tests {
             }
 
             // Second tap at the exact same coordinates must delete the alias.
+            app.clicks_apart();
             app.on_event(click_at(del1.x, del1.y));
             while let Ok(cmd) = rx.try_recv() {
                 cmds.push(cmd);
@@ -8149,6 +8150,7 @@ mod tests {
             .rect_of(hit(Click::KnockDecline))
             .expect("decline button after confirm");
         assert_eq!(decline_again, decline);
+        app.clicks_apart();
         app.on_event(click(decline_again.x, decline_again.y));
         let mut declined = false;
         while let Ok(cmd) = rx.try_recv() {

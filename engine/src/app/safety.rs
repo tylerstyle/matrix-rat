@@ -589,6 +589,7 @@ mod tests {
         let text = screen(&mut app, &mut terminal);
         find(&text, "Again to ignore");
         // Second click confirms and closes menu cleanly.
+        app.clicks_apart();
         app.on_event(click(col, row));
         assert!(app.modal.is_none());
         let sent = drain_cmds(&mut commands);
@@ -606,6 +607,7 @@ mod tests {
         assert!(drain_cmds(&mut commands).is_empty());
         let text = screen(&mut app, &mut terminal);
         find(&text, "Again to stop ignoring");
+        app.clicks_apart();
         app.on_event(click(col, row));
         assert!(app.modal.is_none());
         let sent = drain_cmds(&mut commands);
@@ -650,7 +652,7 @@ mod tests {
             [MatrixCmd::IgnoreUser { user_id }] if user_id == BOB
         ));
 
-        // Ignored list sync updates member tag + " unignore " pill; double-click unignores.
+        // Ignored list sync updates member tag + " unignore " pill; a second click unignores.
         app.on_matrix(MatrixEvent::IgnoredUsers(vec![BOB.into()]));
         let text = screen(&mut app, &mut terminal);
         find(&text, "ignored");
@@ -658,6 +660,7 @@ mod tests {
         app.on_event(click(col + 1, row));
         let text = screen(&mut app, &mut terminal);
         find(&text, "Confirm unignore");
+        app.clicks_apart();
         app.on_event(click(col + 1, row));
         let sent = drain_cmds(&mut commands);
         assert!(matches!(

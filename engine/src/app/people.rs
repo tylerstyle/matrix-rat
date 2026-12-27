@@ -1623,6 +1623,7 @@ mod tests {
     fn click_on(app: &mut App, terminal: &mut Terminal<TestBackend>, needle: &str) {
         let text = screen(app, terminal);
         let (col, row) = find(&text, needle);
+        app.clicks_apart();
         app.on_event(click(col + 1, row));
     }
 
