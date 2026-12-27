@@ -421,6 +421,9 @@ impl Stage {
         match way {
             Way::SignedOut | Way::KeptHere => {
                 if way == Way::KeptHere {
+                    // Bob has just taken a key to begin with. A new one that is still on its way
+                    // would arrive after the login, and Continuwuity would count them again.
+                    self.syncs(6).await;
                     self.proxy.add(Rule::on("/", Fault::SoftLogout));
                 }
                 let mut ask = delete_devices::v3::Request::new(vec![device.clone()]);
@@ -571,6 +574,11 @@ async fn found(what: &str, way: Way, tokens: Tokens) -> Found {
     println!("== {way:?}: device kept {asked_again}, before {before:?}");
     println!("== signed out {signed_out:?}, after the login {after_login:?}");
 
+    if way == Way::KeptHere {
+        // (Continuwuity tells nobody that it knows the device again. Tuwunel does: see the ways
+        // that lead there by themselves.)
+        let _ = stage.known_to_bob(&now).await;
+    }
     let at_once = stage.bob_to_ann("at once").await;
     let bob_at_once = stage.ann_to_bob("ann at once").await;
     let bob_knows = stage.known_to_bob(&now).await;

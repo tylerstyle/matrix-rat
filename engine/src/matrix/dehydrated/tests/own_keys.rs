@@ -1,10 +1,13 @@
 //! What a session does once at its start about this device's own keys on the server
 //! (`matrix::own_keys`), in a whole app on the made-up server.
 
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use super::house::{APP, House, Trouble};
 use super::start::{App, ends, goes_on};
+use crate::matrix::own_keys::{Found, after_start};
 use crate::matrix::verify::tests::wait_for;
 use crate::matrix::{
     MatrixEvent, MatrixEventRx, MatrixHandle, OwnKeys, SecretStoreMode, WorkerOptions,
@@ -182,6 +185,34 @@ async fn nothing_is_sent_over_other_keys_under_the_same_id() {
     let state = house.state();
     assert!(state.sent_keys.is_empty());
     assert_eq!(state.devices[APP], other);
+}
+
+/// Another page has the device and its store by the time the server's answer is there: this one
+/// writes nothing more, neither to the server nor to the store. Without that the keys go out as
+/// they were, with the signature of the account's identity.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_that_has_lost_the_device_sends_and_stores_nothing() {
+    let house = House::open().await;
+    let (phone, _) = house.first().await;
+    let had = house.state().devices.remove("FIRST").unwrap();
+    let signatures = had["signatures"][phone.client.user_id().unwrap().as_str()].as_object();
+    assert_eq!(signatures.unwrap().len(), 2, "its own and the identity's");
+    let sent = house.state().sent_keys.len();
+    // What it found, how many keys were sent, and how many one-time keys the server has by the
+    // store.
+    let looks = async |fenced: bool| {
+        let found = Found::new(Arc::default(), Arc::default());
+        let (client, crypto) = (phone.client.clone(), phone.crypto.clone());
+        let fenced = Arc::new(AtomicBool::new(fenced));
+        let pauses = [Duration::ZERO];
+        after_start(client, crypto, true, fenced, found.clone(), &pauses).await;
+        let account = phone.store.load_account().await.unwrap().unwrap();
+        let more = house.state().sent_keys.len() - sent;
+        (found.get(), more, account.uploaded_key_count())
+    };
+    assert_eq!(looks(true).await, (OwnKeys::Gone, 0, 50));
+    assert_eq!(looks(false).await, (OwnKeys::SentAgain, 1, 0));
+    assert_eq!(house.state().devices["FIRST"], had);
 }
 
 /// It says no, or nothing at all, when it is asked: that is no sign of anything, also where the

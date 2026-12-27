@@ -664,6 +664,7 @@ impl House {
 pub struct Phone {
     pub client: Client,
     pub catcher: Catcher,
+    pub crypto: CryptoHandle,
     pub store: Arc<DynCryptoStore>,
     pub events: MatrixEventRx,
     pub imported: UnboundedReceiver<()>,
@@ -707,13 +708,20 @@ impl Phone {
         client.sync_once(SyncSettings::default()).await.unwrap();
         let (events, seen) = matrix_event_channel();
         let (imported, came) = tokio::sync::mpsc::unbounded_channel();
-        let mut catcher = Catcher::new(client.clone(), crypto, events, Arc::default(), imported);
+        let mut catcher = Catcher::new(
+            client.clone(),
+            crypto.clone(),
+            events,
+            Arc::default(),
+            imported,
+        );
         catcher.limits.request = Duration::from_secs(5);
         catcher.times.start = Duration::ZERO;
         catcher.times.spread = Duration::ZERO;
         Self {
             client,
             catcher,
+            crypto,
             store,
             events: seen,
             imported: came,
