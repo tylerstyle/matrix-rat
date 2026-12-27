@@ -7,7 +7,7 @@
 - `engine/` — `matrix-rat-engine`: TUI, Matrix worker, audio/media, and `engine/src/agent/` (`serve`, `mcp`, `send`/`read`/`listen`)
 - `web/` — `matrix-rat-web`: browser shell around the engine (see `web/AGENTS.md` for browser rules; not a default workspace member)
 - `docs/` — Design docs (`PLAN.md` §3–4 for architecture & workflow, `REVIEW-LOG.md`, `reviews/`, `screenshots/`)
-- `scripts/check.sh` — Milestone gate (`Cargo.lock` up to date, `fmt`, `deny`, `clippy` native + wasm32, `test`, tool tests, those again with the Node and Python of the image in `checks.yml` (`scripts/image-tools.nix`), `build`)
+- `scripts/check.sh` — Milestone gate (`Cargo.lock` up to date, `fmt`, `deny`, `clippy` native + wasm32, `test`, tool tests, those again with the Node and Python of the workflows' images (`scripts/image-tools.nix`), `build`)
 - `default.nix`, `shell.nix` — Nix package & matching Rust toolchain dev shell
 
 ## Architecture & Invariants (see `docs/PLAN.md` §3–4)

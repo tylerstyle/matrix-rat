@@ -1,7 +1,6 @@
-# The Node and Python of the image that the repository's checks run in (.forgejo/workflows/checks.yml,
-# ubuntu-24.04: Node 18, Python 3.12), for the second run of the tool tests in scripts/check.sh: what
-# the scripts use has to exist in both. From the last nixpkgs that has the two ready built, which
-# stays as it is. When the checks get another image, this gets its versions.
+# The Node and Python of the images that the repository's workflows run in, for the tool tests in
+# scripts/check.sh: what the scripts use has to exist in all of them. From the last nixpkgs that has
+# them ready built, which stays as it is. When a workflow gets another image, this gets its versions.
 let
   nixpkgs = fetchTarball {
     url = "https://github.com/NixOS/nixpkgs/archive/b134951a4c9f3c995fd7be05f3243f8ecd65d798.tar.gz"; # 24.05
@@ -12,7 +11,12 @@ let
     overlays = [ ];
   };
 in
-[
-  pkgs.nodejs_18
-  pkgs.python312
-]
+{
+  # .forgejo/workflows/checks.yml, and the most of release.yml: ubuntu-24.04.
+  checks = [
+    pkgs.nodejs_18
+    pkgs.python312
+  ];
+  # The binaries of release.yml, which only .forgejo/release.py packs and uploads: ubuntu-22.04.
+  binaries = pkgs.python310;
+}

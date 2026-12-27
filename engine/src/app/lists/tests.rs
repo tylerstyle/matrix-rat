@@ -592,6 +592,32 @@ fn a_key_taken_from_the_find_bar_does_there_what_it_is_bound_to() {
     assert!(matches!(app.modal, Some(Modal::Palette(_))));
 }
 
+/// The pane below the find bar may use the key for something else, which opens nothing.
+#[test]
+fn what_a_key_opens_from_the_find_bar_it_closes() {
+    for (name, key) in [("palette", "f9"), ("settings", "alt-y")] {
+        for platform in [Platform::Terminal, Platform::Browser] {
+            let keys = format!("{name} = \"{key}\"\n[keys.composer]\nedit_last = \"{key}\"");
+            let mut app = with_keys(platform, &keys);
+            app.perform(Action::Focus(Pane::Composer));
+            press_key(&mut app, key);
+            assert!(app.modal.is_none(), "{name}");
+            press_key(&mut app, "ctrl-f");
+            assert!(matches!(app.modal, Some(Modal::Search(_))), "{name}");
+            press_key(&mut app, key);
+            let opened = match &app.modal {
+                Some(Modal::Palette(_)) => "palette",
+                Some(Modal::Settings(_)) => "settings",
+                other => panic!("{name}: {other:?}"),
+            };
+            assert_eq!(opened, name);
+            assert!(app.binds(named(key)), "{name}: the browser has the key");
+            press_key(&mut app, key);
+            assert!(app.modal.is_none(), "{name}: {:?}", app.modal);
+        }
+    }
+}
+
 /// A picture has the keys of the messages, whatever has the focus below it: what opens there
 /// is closed by the same key, and the help has no key but its own.
 #[test]
