@@ -216,8 +216,6 @@ pub struct Menu {
     /// chosen again stays under the finger.
     pub first: usize,
     pub anchor: Anchor,
-    /// Whether the entry that was chosen once and asks to be chosen again.
-    pub armed: Option<usize>,
     /// Optional floating Quick-React Pill shown directly above a message context menu
     /// (skin-tone-applied slots). `None` for non-message menus or unreactable messages.
     pub quick_react: Option<Vec<&'static emojis::Emoji>>,
@@ -244,7 +242,6 @@ impl std::fmt::Debug for Menu {
             .field("selected", &self.selected)
             .field("first", &self.first)
             .field("anchor", &self.anchor)
-            .field("armed", &self.armed)
             .field("quick_react_len", &self.quick_react.as_ref().map(Vec::len))
             .field("quick_react_shown", &self.quick_react_shown)
             .finish_non_exhaustive()
@@ -291,7 +288,6 @@ impl Menu {
             selected: 0,
             first: 0,
             anchor,
-            armed: None,
             quick_react: None,
             quick_react_shown: false,
         })
@@ -352,36 +348,17 @@ impl Menu {
         self.select(to.round_from(self.selected, len, len));
     }
 
-    /// Selects an entry. Moving away from an armed one takes its question back.
+    /// Selects an entry.
     pub fn select(&mut self, index: usize) {
-        if index < self.items.len() && index != self.selected {
+        if index < self.items.len() {
             self.selected = index;
-            self.armed = None;
         }
     }
 
-    /// What the entry at `index` shows: its label, or the question once armed.
-    pub fn label(&self, index: usize) -> &str {
-        match self.items.get(index) {
-            Some(item) if self.armed == Some(index) => item.confirm.unwrap_or(&item.label),
-            Some(item) => &item.label,
-            None => "",
-        }
-    }
-
-    /// Choosing the entry at `index`: true if it may run now. An entry that asks
-    /// first is armed by the first choice and runs on the second.
-    pub fn confirmed(&mut self, index: usize) -> bool {
-        let asks = self
-            .items
-            .get(index)
-            .is_some_and(|item| item.confirm.is_some());
-        if asks && self.armed != Some(index) {
-            self.selected = index;
-            self.armed = Some(index);
-            return false;
-        }
-        true
+    /// What the entry at `index` does, if it asks before it does it.
+    pub(crate) fn asks_first(&self, index: usize) -> Option<Run> {
+        let item = self.items.get(index)?;
+        item.run.filter(|_| item.confirm.is_some())
     }
 
     /// Selects the next entry that starts with `letter`. Nothing is run by a letter:
@@ -1961,7 +1938,7 @@ mod tests {
     }
 
     #[test]
-    fn delete_asks_once_before_it_runs() {
+    fn delete_asks_before_it_runs() {
         let items = message_items(&text(true), CONNECTED, &keys());
         let delete = items
             .iter()
@@ -1979,11 +1956,10 @@ mod tests {
         assert!(unsent.iter().all(|item| item.confirm.is_none()));
 
         let target = room_target();
-        let mut menu = Menu::new(target, "", items, Anchor::at(0, 0)).unwrap();
-        assert!(menu.confirmed(0));
-        assert!(!menu.confirmed(delete));
-        assert_eq!(menu.selected, delete);
-        assert_eq!(menu.label(delete), "Again to delete");
+        let menu = Menu::new(target, "", items, Anchor::at(0, 0)).unwrap();
+        let run = Some(Run::Do(Action::Delete));
+        assert_eq!((menu.asks_first(0), menu.asks_first(delete)), (None, run));
+        assert_eq!(menu.items[delete].confirm, Some("Again to delete"));
         // The question fits whatever else is in the menu, also without a key.
         let mut bare = keys();
         for action in [
@@ -2031,17 +2007,6 @@ mod tests {
         assert!(wanted.fits(&message));
         message.kind = MsgKind::Redacted;
         assert!(!wanted.fits(&message));
-        assert!(menu.confirmed(delete));
-        // Moving away takes the question back.
-        menu.armed = None;
-        assert!(!menu.confirmed(delete));
-        menu.go(Move::Up);
-        assert_eq!(menu.armed, None);
-        assert_eq!(menu.label(delete), "Delete");
-        menu.go(Move::Down);
-        assert!(!menu.confirmed(delete));
-        menu.jump('r');
-        assert_eq!(menu.armed, None);
     }
 
     #[test]
@@ -2081,10 +2046,7 @@ mod tests {
             .position(|i| i.run == Some(Run::IgnoreUser))
             .unwrap();
         assert_eq!(items[ignore_at].label, "Ignore user");
-        let mut menu = Menu::new(room_target(), "", items, Anchor::at(0, 0)).unwrap();
-        assert!(!menu.confirmed(ignore_at));
-        assert_eq!(menu.label(ignore_at), "Again to ignore");
-        assert!(menu.confirmed(ignore_at));
+        assert_eq!(items[ignore_at].confirm, Some("Again to ignore"));
 
         let unignore_facts = MessageFacts {
             sender_ignored: true,
@@ -2096,9 +2058,6 @@ mod tests {
             .position(|i| i.run == Some(Run::UnignoreUser))
             .unwrap();
         assert_eq!(items[unignore_at].label, "Stop ignoring");
-        let mut menu = Menu::new(room_target(), "", items, Anchor::at(0, 0)).unwrap();
-        assert!(!menu.confirmed(unignore_at));
-        assert_eq!(menu.label(unignore_at), "Again to stop ignoring");
-        assert!(menu.confirmed(unignore_at));
+        assert_eq!(items[unignore_at].confirm, Some("Again to stop ignoring"));
     }
 }

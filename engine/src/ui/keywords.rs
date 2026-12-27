@@ -269,6 +269,7 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     use super::*;
+    use crate::app::question::About;
     use crate::modal::Modal;
 
     fn render_keywords(app: &mut App, w: u16, h: u16) -> String {
@@ -307,10 +308,7 @@ mod tests {
             app.modal = Some(Modal::Keywords(popup));
             let _ = render_keywords(&mut app, w, h);
             let before = app.hits.rect_of(HitId::KeywordRemove(2));
-            let Some(Modal::Keywords(popup)) = &mut app.modal else {
-                panic!("keywords closed");
-            };
-            popup.confirm = Some("gamma".to_owned());
+            app.set_window_asks(Some(About::Keyword("gamma".to_owned())));
             let shown = render_keywords(&mut app, w, h);
             assert!(
                 shown.contains("Del again removes, Esc keeps"),

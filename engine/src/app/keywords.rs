@@ -254,6 +254,7 @@ mod tests {
 
     use crate::action::Action;
     use crate::app::App;
+    use crate::app::question::About;
     use crate::config::Config;
     use crate::input::{
         InputEvent, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -512,13 +513,13 @@ mod tests {
         assert!(sent(&mut commands).is_empty());
         // Esc steps back from the question, and only from it.
         app.on_event(key(KeyCode::Esc));
-        assert!(popup(&app).confirm.is_none());
+        assert_eq!(app.window_asks(), None);
         assert!(app.modal.is_some());
         // Moving on drops the question too.
         app.on_event(key(KeyCode::Delete));
         app.on_event(key(KeyCode::Down));
         app.on_event(key(KeyCode::Delete));
-        assert_eq!(popup(&app).confirm.as_deref(), Some("gamma"));
+        assert_eq!(app.window_asks(), Some(About::Keyword("gamma".into())));
         assert!(sent(&mut commands).is_empty());
         app.on_event(key(KeyCode::Delete));
         let asked = sent(&mut commands);
@@ -531,7 +532,7 @@ mod tests {
         // Nothing else is asked while that is under way.
         app.on_event(key(KeyCode::Up));
         app.on_event(key(KeyCode::Delete));
-        assert!(popup(&app).confirm.is_none());
+        assert_eq!(app.window_asks(), None);
         app.on_matrix(done(request, Ok(())));
         assert_eq!(keywords(&app), ["alpha", "beta"]);
 

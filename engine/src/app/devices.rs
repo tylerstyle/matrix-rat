@@ -1163,7 +1163,7 @@ impl App {
             DevicesEvent::Catching { state, .. } => self.on_catching(state),
             DevicesEvent::Catch { request, outcome } => self.on_catch(request, outcome),
             DevicesEvent::CatchesAfterLogout { request, caught } => {
-                // For a question that is no longer asked: nothing.
+                // Of the question that was asked last. (Where that is over, nothing shows it.)
                 if let Some(Modal::Settings(menu)) = &mut self.modal
                     && menu.logout_asked == Some(request)
                 {
@@ -3153,9 +3153,7 @@ pub(super) mod tests {
             app.platform,
         )));
         let arm = |app: &mut App, armed: bool| {
-            if let Some(Modal::Settings(menu)) = &mut app.modal {
-                menu.confirm_logout = armed;
-            }
+            app.set_window_asks(armed.then_some(crate::app::question::About::Logout));
         };
         // Backed up, nothing waiting: the hint as ever.
         arm(&mut app, true);

@@ -107,6 +107,8 @@ pub struct UserInfoPopup {
     pub admin_count: usize,
     pub loading: bool,
     pub request: u64,
+    /// They were looked up once more, because the room's permissions overtook the answer.
+    pub overtaken: bool,
     pub profile: Option<UserProfile>,
     pub error: Option<String>,
     pub notice: Option<String>,
@@ -160,6 +162,7 @@ impl UserInfoPopup {
             admin_count,
             loading,
             request,
+            overtaken: false,
             profile: None,
             error: None,
             notice: None,
@@ -285,7 +288,9 @@ impl UserInfoPopup {
             }
             rows.push(UserInfoRow::Action(UserAction::IgnoreToggle));
         }
-        if let Some(member) = self.effective_member() {
+        if let Some(member) = self.effective_member()
+            && !self.permissions_pending()
+        {
             if member.role_editable {
                 rows.push(UserInfoRow::Action(UserAction::Role));
             }
@@ -362,6 +367,18 @@ impl UserInfoPopup {
         self.confirm = None;
         self.ban_prompt = None;
         self.role_chooser = None;
+    }
+
+    /// What is open to ban them or to change their role closes where that is not among `rows`
+    /// any more.
+    pub fn close_what_is_not_offered(&mut self, rows: &[UserInfoRow]) {
+        let offered = |action| rows.contains(&UserInfoRow::Action(action));
+        if !offered(UserAction::Ban) {
+            self.ban_prompt = None;
+        }
+        if !offered(UserAction::Role) {
+            self.role_chooser = None;
+        }
     }
 
     pub fn step(&mut self, delta: isize, ctx: &UserInfoCtx) {

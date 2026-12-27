@@ -1204,9 +1204,17 @@ impl App {
         }
     }
 
-    /// `held`: the key is said to be held down. It goes on through the pictures, but neither
-    /// closes what it opened itself nor saves or opens the same file again.
-    pub(super) fn on_viewer_key(&mut self, code: KeyCode, mods: KeyModifiers, held: bool) {
+    /// What `key` is bound to that the picture viewer has for it.
+    pub(super) fn viewer_action(&self, key: KeyEvent) -> Option<Action> {
+        let action = self.keymap.lookup(Context::Timeline, key)?;
+        let has = matches!(
+            action,
+            Action::Save | Action::OpenExternal | Action::ToggleHelp | Action::OpenPalette
+        );
+        (has && action.available_on(self.platform)).then_some(action)
+    }
+
+    pub(super) fn on_viewer_key(&mut self, code: KeyCode, mods: KeyModifiers) {
         if let Some(action) = self
             .keymap
             .lookup_popup_global(code, mods)
@@ -1241,9 +1249,6 @@ impl App {
             self.perform(crate::action::Action::OpenPalette);
             return;
         }
-        if held && timeline_action.is_some_and(crate::action::Action::opens_or_saves) {
-            return;
-        }
         if timeline_action == Some(crate::action::Action::Save) {
             if !self.save_attachment(false) {
                 self.show_toast("This picture cannot be saved");
@@ -1258,34 +1263,18 @@ impl App {
             }
             return;
         }
-        let plain = !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-        if self.gallery_behind.is_some() || self.timeline_viewer.is_some() {
-            match (code, mods) {
-                (KeyCode::Left, _) if plain => {
-                    self.step_viewer(true);
-                    return;
-                }
-                (KeyCode::Right, _) if plain => {
-                    self.step_viewer(false);
-                    return;
-                }
-                (KeyCode::Char('h'), KeyModifiers::NONE) => {
-                    self.step_viewer(true);
-                    return;
-                }
-                (KeyCode::Char('l'), KeyModifiers::NONE) => {
-                    self.step_viewer(false);
-                    return;
-                }
-                _ => {}
-            }
+        if (self.gallery_behind.is_some() || self.timeline_viewer.is_some())
+            && let Some(older) = viewer_step(code, mods)
+        {
+            self.step_viewer(older);
+            return;
         }
         if self.gallery_behind.is_some() && self.on_gallery_viewer_key(code, mods) {
             return;
         }
         match (code, mods) {
             (KeyCode::Esc | KeyCode::Enter, _) => self.close_viewer(),
-            (KeyCode::Char('q' | 'o' | ' '), KeyModifiers::NONE) if !held => self.close_viewer(),
+            (KeyCode::Char('q' | 'o' | ' '), KeyModifiers::NONE) => self.close_viewer(),
             _ => {}
         }
     }
@@ -1306,6 +1295,19 @@ impl App {
             list.place.reveal = true;
         }
         self.gallery_back();
+    }
+}
+
+/// Where this key goes from the picture that the viewer shows: to the older one (`true`) or
+/// the newer one.
+pub(super) fn viewer_step(code: KeyCode, mods: KeyModifiers) -> Option<bool> {
+    let plain = !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+    match (code, mods) {
+        (KeyCode::Left, _) if plain => Some(true),
+        (KeyCode::Right, _) if plain => Some(false),
+        (KeyCode::Char('h'), KeyModifiers::NONE) => Some(true),
+        (KeyCode::Char('l'), KeyModifiers::NONE) => Some(false),
+        _ => None,
     }
 }
 

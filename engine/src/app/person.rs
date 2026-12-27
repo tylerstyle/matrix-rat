@@ -13,14 +13,14 @@ use crate::config::Config;
 use crate::input::{
     InputEvent, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use crate::manage::{InfoRow, PERMISSIONS_NOT_YET, RoleChooser};
+use crate::manage::{Click, InfoRow, PERMISSIONS_NOT_YET, RoleChooser};
 use crate::matrix::{
     Change, ManageCmd, ManageEvent, MatrixCmd, MatrixEvent, MatrixHandle, MemberRole, Membership,
     RoomCategory, RoomDetails, RoomKnockRequest, RoomMember, RoomSummary, UserProfile,
 };
 use crate::modal::Modal;
 use crate::model::{RoomKind, RoomPower};
-use crate::people::{UserAction, UserInfoRow};
+use crate::people::{UserAction, UserInfoPopup, UserInfoRow};
 use crate::ui;
 
 const ROOM: &str = "!rats:example.org";
@@ -88,31 +88,36 @@ fn details(member: RoomMember) -> RoomDetails {
     }
 }
 
+/// The worker has signed in, and tells of one room.
+fn sign_in(app: &mut App) {
+    app.on_matrix(MatrixEvent::LoggedIn { user_id: ME.into() });
+    app.on_matrix(MatrixEvent::Rooms(vec![RoomSummary {
+        encrypted: false,
+        id: ROOM.into(),
+        name: "Rats".into(),
+        category: RoomCategory::Room,
+        notifications: 0,
+        server_notifications: 0,
+        mention: false,
+        mentions: 0,
+        unread: false,
+        marked_unread: false,
+        preview: None,
+        avatar: None,
+        alias: None,
+        direct: false,
+        muted: false,
+        call_participants: 0,
+        lineage: Default::default(),
+    }]));
+}
+
 impl Seat {
     /// The app with an account and one room, at a window of this size.
     fn new((width, height): (u16, u16)) -> Self {
         let (handle, commands) = MatrixHandle::for_test();
         let mut app = App::new(&Config::default(), PathBuf::new(), Some(handle));
-        app.on_matrix(MatrixEvent::LoggedIn { user_id: ME.into() });
-        app.on_matrix(MatrixEvent::Rooms(vec![RoomSummary {
-            encrypted: false,
-            id: ROOM.into(),
-            name: "Rats".into(),
-            category: RoomCategory::Room,
-            notifications: 0,
-            server_notifications: 0,
-            mention: false,
-            mentions: 0,
-            unread: false,
-            marked_unread: false,
-            preview: None,
-            avatar: None,
-            alias: None,
-            direct: false,
-            muted: false,
-            call_participants: 0,
-            lineage: Default::default(),
-        }]));
+        sign_in(&mut app);
         let terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         let mut seat = Self {
             app,
@@ -667,6 +672,133 @@ fn until_the_permissions_arrive_room_info_does_nothing_to_anybody() {
     assert_eq!(seat.error(), Some("To go yourself, use “Leave”."));
 }
 
+/// What is not for the highlighted row has nothing to wait for: a request to join has no role,
+/// and nobody declines a member.
+#[test]
+fn only_what_is_for_the_row_waits_for_the_permissions() {
+    let mut waiting = details(bob(0));
+    waiting.knock_requests = vec![RoomKnockRequest {
+        user_id: "@carol:example.org".into(),
+        name: "Carol".into(),
+        ..RoomKnockRequest::default()
+    }];
+    waiting.permissions_pending = true;
+    let mut seat = Seat::at(Place::RoomInfo, (100, 30), &bob(0));
+    seat.app.on_matrix(MatrixEvent::Manage(ManageEvent::Info {
+        room_id: ROOM.into(),
+        result: Ok(Box::new(waiting)),
+    }));
+    let (member, request) = (InfoRow::Member(1), InfoRow::KnockRequest(0));
+    let steps = [
+        (Click::MemberRole, member),
+        (Click::MemberRemove, member),
+        (Click::MemberUnban, member),
+        (Click::KnockDecline, request),
+    ];
+    let mut wrong = Vec::new();
+    for (step, its) in steps {
+        for row in [member, request] {
+            if let Some(Modal::RoomInfo(info)) = &mut seat.app.modal {
+                info.select(row);
+                info.error = None;
+            }
+            seat.app.clicks_apart();
+            seat.app.perform(Action::Manage(step));
+            let waits = seat.error() == Some(PERMISSIONS_NOT_YET);
+            if waits != (row == its) {
+                wrong.push(format!("{step:?} on {row:?}: waits: {waits}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// What somebody was about to do in User info when its answer came: that closes if the answer
+/// says that they are gone, that it may not be done, or that this is not known yet, and stays
+/// if it may be done.
+#[test]
+fn what_user_info_no_longer_offers_is_no_longer_open_there() {
+    let may = || Membership::Member(bob(50));
+    let may_not = || Membership::Member(untouchable());
+    // What it says, whether the permissions are still to come, and whether it stays open.
+    let answers = [
+        ("gone", Membership::Gone, false, false),
+        ("may not", may_not(), false, false),
+        ("may not, not known", may_not(), true, false),
+        ("may, not known", may(), true, false),
+        ("may", may(), false, true),
+        ("no answer", Membership::Unknown, false, true),
+    ];
+    type Open = fn(&Seat, &UserInfoPopup) -> bool;
+    let steps: [(UserAction, Open); 3] = [
+        (UserAction::Kick, |seat, _| {
+            seat.text().contains("again to remove")
+        }),
+        (UserAction::Ban, |_, popup| popup.ban_prompt.is_some()),
+        (UserAction::Role, |_, popup| popup.role_chooser.is_some()),
+    ];
+    for (step, is_open) in steps {
+        let open = |seat: &Seat| match &seat.app.modal {
+            Some(Modal::UserInfo(popup)) => is_open(seat, popup),
+            other => panic!("user info: {other:?}"),
+        };
+        for (said, answer, pending, stays) in &answers {
+            let what = format!("{step:?}: {said}");
+            let mut seat = Seat::at(Place::RoomInfo, (100, 30), &bob(50));
+            // The question about them is on its way.
+            seat.key(KeyCode::Enter);
+            seat.choose(step);
+            assert!(open(&seat), "{what}\n{}", seat.text());
+            seat.looked_up_with(&bob(50), answer.clone(), *pending);
+            assert_eq!(open(&seat), *stays, "{what}\n{}", seat.text());
+            seat.sent();
+            if !stays {
+                seat.key(KeyCode::Enter);
+                let sent = seat.sent();
+                let steps = |sent: &MatrixCmd| matches!(sent, MatrixCmd::Manage(_));
+                assert!(!sent.iter().any(steps), "{what}: {sent:?}");
+            }
+        }
+    }
+}
+
+/// The permissions came while the person was still being looked up without them: they are
+/// looked up again, once.
+#[test]
+fn user_info_looks_again_if_the_permissions_overtook_its_answer() {
+    let mut seat = Seat::new((80, 24));
+    let power = |levels_known| MatrixEvent::RoomPower {
+        room_id: ROOM.into(),
+        power: RoomPower {
+            levels_known,
+            ..RoomPower::default()
+        },
+    };
+    seat.app.on_matrix(power(false));
+    seat.open_user_info(BOB);
+    seat.app.on_matrix(power(true));
+    let member = || Membership::Member(untouchable());
+    seat.looked_up_with(&bob(0), member(), true);
+    // The answer to the second question, which says so again.
+    seat.looked_up_with(&bob(0), member(), true);
+    let sent = seat.sent();
+    assert!(sent.is_empty(), "{sent:?}");
+}
+
+/// The answer to a step of the last session is not taken for the answer to the next one's.
+#[test]
+fn a_step_of_the_last_session_answers_none_of_the_next() {
+    let mut seat = Seat::at(Place::RoomInfo, (80, 24), &bob(0));
+    seat.remove(Place::RoomInfo);
+    let first = seat.request();
+    seat.app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+    sign_in(&mut seat.app);
+    seat.open(Place::RoomInfo, &bob(0));
+    seat.remove(Place::RoomInfo);
+    assert!(seat.busy(), "{}", seat.text());
+    assert_ne!(seat.request(), first);
+}
+
 /// User info says why nothing is offered, and looks again when the permissions are here.
 #[test]
 fn user_info_waits_for_the_permissions_and_looks_again() {
@@ -691,6 +823,7 @@ fn user_info_waits_for_the_permissions_and_looks_again() {
         let mut details = details(bob(0));
         details.permissions_pending = true;
         let mut seat = Seat::at(Place::RoomInfo, size, &bob(0));
+        seat.app.on_matrix(power(ROOM, false));
         seat.app.on_matrix(MatrixEvent::Manage(ManageEvent::Info {
             room_id: ROOM.into(),
             result: Ok(Box::new(details)),

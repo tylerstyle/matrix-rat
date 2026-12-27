@@ -77,6 +77,22 @@ impl std::fmt::Debug for ManageState {
 }
 
 impl ManageState {
+    /// A session ended, and what was waited for in it with it.
+    pub(super) fn reset_session(&mut self) {
+        let Self {
+            pending_open,
+            // Counts on: a late answer is not the next session's.
+            requests: _,
+            pending_space,
+            demo_suggested,
+            leaving,
+        } = self;
+        *pending_open = None;
+        *pending_space = None;
+        demo_suggested.clear();
+        *leaving = Default::default();
+    }
+
     pub(super) fn record_pending_open(&mut self, room_id: String) {
         self.pending_open = Some((room_id, Instant::now()));
     }
@@ -1549,11 +1565,7 @@ impl App {
             }
             _ => {
                 let keys = EditKeys {
-                    arrows: blind
-                        || !matches!(
-                            row,
-                            Some(InfoRow::Notify | InfoRow::SettingsToggle | InfoRow::ImagePack(_))
-                        ),
+                    arrows: !info.row_has_arrows(),
                     home_end: false,
                     delete: blind
                         || !matches!(
@@ -2062,15 +2074,20 @@ impl App {
 
     /// While the room's permissions have not arrived, what the selected row says may be done
     /// to somebody goes by the defaults: neither a step nor a refusal is right then, and that
-    /// is said instead.
-    fn permissions_awaited(&mut self, about: impl FnOnce(&RoomMember) -> bool) -> bool {
+    /// is said instead. Only of a step that is for such a row: `members` says of which it is
+    /// for, `requests` whether it is for requests to join.
+    fn permissions_awaited(
+        &mut self,
+        members: impl FnOnce(&RoomMember) -> bool,
+        requests: bool,
+    ) -> bool {
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
             return false;
         };
         let pending = info.details.as_ref().is_some_and(|d| d.permissions_pending);
         let step = match info.selected_member() {
-            Some(member) => about(member),
-            None => info.selected_knock_request().is_some(),
+            Some(member) => members(member),
+            None => requests && info.selected_knock_request().is_some(),
         };
         if !pending || !step || info.busy.is_some() || info.editing.is_some() {
             return false;
@@ -2084,7 +2101,7 @@ impl App {
 
     /// Del on a member: asks first, removes on the second press.
     fn remove_member(&mut self) {
-        if self.permissions_awaited(|member| !member.own) {
+        if self.permissions_awaited(|member| !member.own, false) {
             return;
         }
         let connected = self.worker_live();
@@ -2144,7 +2161,7 @@ impl App {
     }
 
     fn accept_knock(&mut self) {
-        if self.permissions_awaited(|member| !member.own) {
+        if self.permissions_awaited(|_| false, true) {
             return;
         }
         let connected = self.worker_live();
@@ -2184,7 +2201,7 @@ impl App {
 
     /// Del on an incoming knock request: asks first, declines on the second press.
     fn decline_knock(&mut self) {
-        if self.permissions_awaited(|member| !member.own) {
+        if self.permissions_awaited(|_| false, true) {
             return;
         }
         let connected = self.worker_live();
@@ -2227,7 +2244,7 @@ impl App {
     }
 
     fn open_ban_prompt(&mut self) {
-        if self.permissions_awaited(|member| !member.own && !member.banned) {
+        if self.permissions_awaited(|member| !member.own && !member.banned, true) {
             return;
         }
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
@@ -2303,7 +2320,7 @@ impl App {
     }
 
     fn unban_member(&mut self) {
-        if self.permissions_awaited(|member| !member.own) {
+        if self.permissions_awaited(|member| !member.own, false) {
             return;
         }
         let connected = self.worker_live();
@@ -2347,7 +2364,7 @@ impl App {
     }
 
     fn open_role_chooser(&mut self) {
-        if self.permissions_awaited(|_| true) {
+        if self.permissions_awaited(|_| true, false) {
             return;
         }
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
@@ -2786,6 +2803,11 @@ impl App {
         change: Change,
         result: Result<PastShared, InviteFailed>,
     ) {
+        let result = result.map_err(|failed| InviteFailed {
+            text: failed.told(self.keymap.label_for(Action::RoomInfo)),
+            look: false,
+            ..failed
+        });
         let accepted = change == Change::AcceptKnock;
         let done = match &result {
             Ok(past) => invited_text(accepted, *past),
@@ -2913,6 +2935,7 @@ impl App {
         self.composer.set_selection(None);
         // It names a person, by what a server calls them.
         let text = crate::text::sanitize_line(text);
+        self.bump_modal_gen();
         self.modal = Some(Modal::Toast(ToastPopup::unasked(text)));
         self.dirty = true;
     }
@@ -4747,6 +4770,7 @@ fn display_user_label(name: &str, user_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::question::About;
     use crate::input::{InputEvent, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
     use crate::manage::ACCEPTED_READ_PAST;
     use crate::matrix::{Doubt, IdentityKey, MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
@@ -5018,7 +5042,7 @@ mod tests {
             KeyCode::Delete,
             KeyModifiers::CONTROL,
         )));
-        assert!(info(&app).confirm.is_none());
+        assert_eq!(app.window_asks(), None);
         assert!(sent(&mut commands).is_empty());
 
         // Enter does not run a row that is out of view: not Leave, not a setting.
@@ -5027,7 +5051,7 @@ mod tests {
             type_text(&mut app, "zed");
             assert!(info(&app).typing_blind());
             app.on_event(key(KeyCode::Enter));
-            assert!(info(&app).confirm.is_none(), "{row:?}");
+            assert_eq!(app.window_asks(), None, "{row:?}");
             assert_eq!(info(&app).filter.as_str(), "zed");
             assert!(sent(&mut commands).is_empty(), "{row:?}");
             app.on_event(key(KeyCode::Esc));
@@ -5381,6 +5405,7 @@ mod tests {
     fn not_shared() -> InviteFailed {
         InviteFailed {
             text: "Not invited. Past messages could not be shared: no luck.".into(),
+            look: false,
             sharing: true,
             doubt: None,
             to_be_read: false,
@@ -5435,6 +5460,7 @@ mod tests {
             ERIN,
             Err(InviteFailed {
                 text: "Could not invite: not allowed".into(),
+                look: false,
                 sharing: false,
                 doubt: None,
                 to_be_read: false,
@@ -5732,6 +5758,7 @@ mod tests {
     fn doubtful(doubt: Doubt) -> InviteFailed {
         InviteFailed {
             text: format!("{} Not invited yet.", doubt.reason()),
+            look: false,
             sharing: true,
             doubt: Some(doubt),
             to_be_read: true,
@@ -6203,6 +6230,40 @@ mod tests {
             told.text,
             format!("{ERIN} · Rats: Identity changed: ask them. It is not known whether.")
         );
+    }
+
+    /// The worker says that the member list knows, and the app by which key it is opened.
+    #[test]
+    fn an_invitation_that_may_have_gone_out_names_the_key_of_the_rooms_info() {
+        for (keys, way) in [
+            ("", "Open Room info (F4) and check the member list."),
+            (
+                "[keys]\nroom_info = \"f5\"",
+                "Open Room info (F5) and check the member list.",
+            ),
+            (
+                "[keys]\nroom_info = \"none\"",
+                "Open Room info and check the member list.",
+            ),
+        ] {
+            let (mut app, _terminal, _commands) = connected();
+            let config = crate::config::Config::parse(keys).unwrap();
+            app.keymap = crate::keymap::Keymap::from_config(&config).0;
+            hands_off(&mut app);
+            let maybe = InviteFailed {
+                look: true,
+                to_be_read: true,
+                ..InviteFailed::for_test("It is not known whether.")
+            };
+            invited(&mut app, ERIN, Err(maybe));
+            let Some(Modal::Toast(told)) = &app.modal else {
+                panic!("nothing is told: {:?}", app.modal)
+            };
+            assert_eq!(
+                told.text,
+                format!("{ERIN} · Rats: It is not known whether. {way}")
+            );
+        }
     }
 
     #[test]
@@ -6729,6 +6790,7 @@ mod tests {
             &mut app,
             Err(InviteFailed {
                 text: "Could not accept that join request: not allowed".into(),
+                look: false,
                 sharing: false,
                 doubt: None,
                 to_be_read: false,
@@ -6747,18 +6809,18 @@ mod tests {
         sent(&mut commands);
         // Selected, not armed: one Enter only asks.
         assert_eq!(info(&app).current(), Some(InfoRow::Leave));
-        assert_eq!(info(&app).confirm, None);
+        assert_eq!(app.window_asks(), None);
         app.on_event(key(KeyCode::Enter));
-        assert_eq!(info(&app).confirm, Some(Confirm::Leave));
+        assert_eq!(app.window_asks(), Some(About::Row(Confirm::Leave)));
         find(&screen(&mut app, &mut terminal), "Enter again to leave");
         assert!(sent(&mut commands).is_empty());
         // Esc takes the question back, moving away does too.
         app.on_event(key(KeyCode::Esc));
-        assert_eq!(info(&app).confirm, None);
+        assert_eq!(app.window_asks(), None);
         app.on_event(key(KeyCode::Enter));
         app.on_event(key(KeyCode::Up));
         app.on_event(key(KeyCode::Down));
-        assert_eq!(info(&app).confirm, None);
+        assert_eq!(app.window_asks(), None);
         assert!(sent(&mut commands).is_empty());
         app.on_event(key(KeyCode::Enter));
         app.on_event(key(KeyCode::Enter));
@@ -6852,10 +6914,13 @@ mod tests {
         // Removing needs a second Del, and the right to do it.
         app.on_event(key(KeyCode::Delete));
         assert!(sent(&mut commands).is_empty());
-        assert!(matches!(info(&app).confirm, Some(Confirm::Remove(_))));
+        assert!(matches!(
+            app.window_asks(),
+            Some(About::Row(Confirm::Remove(_)))
+        ));
         find(&screen(&mut app, &mut terminal), "Del again to remove");
         app.on_event(key(KeyCode::Esc));
-        assert_eq!(info(&app).confirm, None);
+        assert_eq!(app.window_asks(), None);
         assert_eq!(info(&app).filter, "bo");
         app.on_event(key(KeyCode::Delete));
         app.on_event(key(KeyCode::Delete));
@@ -7163,7 +7228,7 @@ mod tests {
         type_text(&mut app, "leave room");
         app.on_event(key(KeyCode::Enter));
         assert_eq!(info(&app).current(), Some(InfoRow::Leave));
-        assert_eq!(info(&app).confirm, None);
+        assert_eq!(app.window_asks(), None);
         app.on_event(key(KeyCode::Esc));
         app.on_event(ctrl('p'));
         type_text(&mut app, "room info");
@@ -7339,7 +7404,10 @@ mod tests {
         let Modal::UserInfo(popup) = app.modal.as_ref().unwrap() else {
             panic!("user info closed");
         };
-        assert_eq!(popup.confirm, Some(Confirm::NewChat(user.clone())));
+        assert_eq!(
+            app.window_asks(),
+            Some(About::Row(Confirm::NewChat(user.clone())))
+        );
         assert!(popup.busy.is_none());
         find(
             &screen(&mut app, &mut terminal),
@@ -7348,10 +7416,11 @@ mod tests {
         assert!(sent(&mut commands).is_empty());
         // Esc, or walking away, withdraws it: the next Enter asks afresh.
         app.on_event(key(KeyCode::Esc));
-        let Modal::UserInfo(popup) = app.modal.as_ref().unwrap() else {
-            panic!("user info closed on confirm cancel");
-        };
-        assert_eq!(popup.confirm, None);
+        assert!(
+            matches!(app.modal, Some(Modal::UserInfo(_))),
+            "user info closed on confirm cancel"
+        );
+        assert_eq!(app.window_asks(), None);
         app.on_event(key(KeyCode::Enter));
         let (request, _, create) = chat_request(&sent(&mut commands)[0]);
         assert!(!create);
@@ -7430,7 +7499,7 @@ mod tests {
                 user_id: "@gone:example.org".into(),
             },
         );
-        assert_eq!(info(&app).confirm, None);
+        assert_eq!(app.window_asks(), None);
         assert!(info(&app).busy.is_none());
     }
 
@@ -7635,7 +7704,7 @@ mod tests {
         }
         app.on_event(key(KeyCode::F(4)));
         app.on_event(key(KeyCode::Enter));
-        assert_eq!(info(&app).confirm, Some(Confirm::Leave));
+        assert_eq!(app.window_asks(), Some(About::Row(Confirm::Leave)));
         find(&screen(&mut app, &mut terminal), "Decline invitation");
         // Accepted elsewhere: it is a room now, and nothing stays armed.
         app.on_matrix(MatrixEvent::Rooms(vec![
@@ -7643,7 +7712,7 @@ mod tests {
             summary(CHAT, "bob", RoomCategory::Person),
             summary("!inv:example.org", "Party", RoomCategory::Room),
         ]));
-        assert_eq!(info(&app).confirm, None);
+        assert_eq!(app.window_asks(), None);
         assert_eq!(
             info(&app).rows(),
             [
@@ -7830,7 +7899,7 @@ mod tests {
         app.on_event(key(KeyCode::Enter));
         app.on_event(key(KeyCode::Enter));
         assert!(info(&app).details.as_ref() == Some(&before));
-        assert!(info(&app).busy.is_none() && info(&app).confirm.is_none());
+        assert!(info(&app).busy.is_none() && app.window_asks().is_none());
         assert_eq!(info(&app).error.as_deref(), Some(NO_ACCOUNT));
         find(&screen(&mut app, &mut terminal), NO_ACCOUNT);
     }
@@ -7990,7 +8059,7 @@ mod tests {
         app.perform(Action::LeaveRoom);
         sent(&mut commands);
         app.on_event(key(KeyCode::Enter));
-        assert_eq!(info(&app).confirm, Some(Confirm::Leave));
+        assert_eq!(app.window_asks(), Some(About::Row(Confirm::Leave)));
         // Says what else leaving does.
         find(
             &screen(&mut app, &mut terminal),
@@ -8000,7 +8069,7 @@ mod tests {
         // Enter is a first one again.
         let mut small = Terminal::new(TestBackend::new(22, 6)).unwrap();
         screen(&mut app, &mut small);
-        assert_eq!(info(&app).confirm, None);
+        assert_eq!(app.window_asks(), None);
         app.on_event(key(KeyCode::Enter));
         screen(&mut app, &mut small);
         app.on_event(key(KeyCode::Enter));
@@ -8012,19 +8081,19 @@ mod tests {
         let text = screen(&mut app, &mut low);
         find(&text, "Enter again to leave, Esc to stay");
         find(&text, "› Leave room");
-        assert_eq!(info(&app).confirm, Some(Confirm::Leave));
+        assert_eq!(app.window_asks(), Some(About::Row(Confirm::Leave)));
         // As narrow, but high enough: on more lines.
         let mut narrow = Terminal::new(TestBackend::new(22, 20)).unwrap();
         let text = screen(&mut app, &mut narrow);
         find(&text, "Enter again to");
         find(&text, "leave, Esc to");
         find(&text, "› Leave room");
-        assert_eq!(info(&app).confirm, Some(Confirm::Leave));
+        assert_eq!(app.window_asks(), Some(About::Row(Confirm::Leave)));
         // The explanation is what gets cut.
         let mut tight = Terminal::new(TestBackend::new(46, 20)).unwrap();
         let text = screen(&mut app, &mut tight);
         find(&text, "Enter again to leave, Esc to stay");
-        assert_eq!(info(&app).confirm, Some(Confirm::Leave));
+        assert_eq!(app.window_asks(), Some(About::Row(Confirm::Leave)));
         // An error that arrives meanwhile does not push the question off the screen.
         answer(
             &mut app,
@@ -8207,7 +8276,7 @@ mod tests {
         app.on_event(key(KeyCode::End)); // lands on bob (last visible row)
         assert!(matches!(info(&app).current(), Some(InfoRow::Member(_))));
         app.on_event(key(KeyCode::Delete));
-        assert!(info(&app).confirm.is_some());
+        assert!(app.window_asks().is_some());
         assert_eq!(info(&app).filter, "bo");
     }
 
