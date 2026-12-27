@@ -362,8 +362,9 @@ a held one. Most terminals do not, and there it counts after that moment, as it 
 a question, a sticker, a reaction, a vote and the room to forward a message to. The key that asks
 before a large file is saved is another press only after a moment, too. Where the browser or the
 terminal tells a held key from one that is pressed again, no question at all is answered by the key
-that asked it, be it `Enter`, `Del` or another, and a held `o`, `O` or `s` opens a picture or file,
-closes the picture, or saves, once. An `Enter` that closed a window, began a reply or
+that asked it, be it `Enter`, `Del` or another, and a key does what it does once, however long it is
+held: it opens a window and does nothing more in that, opens a call, or saves a file. Only what
+moves, scrolls, or writes and deletes text goes on until you let go. An `Enter` that closed a window, began a reply or
 opened a room does not send what stands in the message box, nor run a command there, while it is
 still down; the next one does, in the same way. So it is in the terminal with the `Enter` that
 started the app, brought it back with `fg` or ended the editor, and with the one that ran
