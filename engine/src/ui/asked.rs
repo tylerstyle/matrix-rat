@@ -25,7 +25,8 @@ pub(crate) fn question_words(app: &App) -> Option<String> {
         }
         Modal::Settings(_) => {
             app.question()?;
-            Some(modal::logout_again(app.key_bar).to_owned())
+            // (What it says in the narrowest window, and in every other one.)
+            Some(modal::logout_again(app.key_bar, 0).to_owned())
         }
         Modal::Keywords(popup) => {
             let keyword = popup.confirm.as_ref()?;

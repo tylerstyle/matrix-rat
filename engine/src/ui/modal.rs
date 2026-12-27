@@ -294,12 +294,15 @@ pub(super) fn draw_paste_text(frame: &mut Frame, app: &mut App, row_rect: Rect) 
 }
 
 /// The question before a logout, for its row.
-pub(super) fn logout_again(touch: bool) -> &'static str {
-    if touch {
-        "Tap again logs out · Esc stays"
-    } else {
-        "Enter again logs out · Esc stays"
-    }
+///
+/// The way out goes where it all does not fit in one line of `room` columns: the window's last
+/// line and the key bar name it, too.
+pub(super) fn logout_again(touch: bool, room: usize) -> &'static str {
+    let (whole, short) = match touch {
+        true => ("Tap again logs out · Esc stays", "Tap again logs out"),
+        false => ("Enter again logs out · Esc stays", "Enter again logs out"),
+    };
+    if width(whole) <= room { whole } else { short }
 }
 
 /// What a logout to confirm says below the settings, `width` columns wide: the question
@@ -320,7 +323,7 @@ fn logout_words(
     };
     let mut words = Vec::new();
     if !in_row {
-        words.extend(lines(logout_again(app.key_bar), Role::Error));
+        words.extend(lines(logout_again(app.key_bar, width), Role::Error));
     }
     let mut needed = words.len();
     let losses = match short {
@@ -820,12 +823,14 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
     // A logout to confirm asks on its row, where it was pressed: beside the label, or on the
     // lines below it that show the account otherwise. Else the question stands with the words.
     let asking = app.question() == Some(&About::Logout);
-    let question = crate::text::wrap_at_spaces(logout_again(app.key_bar), widths.wrap_w);
+    let question =
+        crate::text::wrap_at_spaces(logout_again(app.key_bar, widths.wrap_w), widths.wrap_w);
     // The lines of the list that it takes there, if they have room for it.
     let question_lines = match lines.get(selected_first) {
-        Some(SettingVisual::Inline { .. }) => (width(logout_again(app.key_bar))
-            <= widths.inline_room)
-            .then(|| selected_first..selected_first + 1),
+        Some(SettingVisual::Inline { .. }) => {
+            (width(logout_again(app.key_bar, widths.inline_room)) <= widths.inline_room)
+                .then(|| selected_first..selected_first + 1)
+        }
         _ => (question.len() <= selected_last - selected_first)
             .then(|| selected_first + 1..selected_first + 1 + question.len()),
     };
@@ -1193,7 +1198,7 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
                     }
                     SettingKind::State => {
                         let (text, role) = if asks_in_row && setting == Setting::Logout {
-                            (logout_again(app.key_bar).to_owned(), Role::Error)
+                            (logout_again(app.key_bar, room).to_owned(), Role::Error)
                         } else {
                             let role = state_role(app, setting, &value);
                             (value, role)
