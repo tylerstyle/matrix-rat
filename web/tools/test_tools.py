@@ -1467,6 +1467,8 @@ class SmokeScriptTests(unittest.TestCase):
         harness = f"""
 import assert from "node:assert/strict";
 import {{ LookedFor }} from "{module}";
+// (The Node of the repository's own checks is an old one.)
+delete String.prototype.toWellFormed;
 const key = "EsT1 aB2c dE3f gH4j kL5m nP6q rS7t uV8w xY9z Ab1C De2F Gh3J";
 const groups = key.split(" ");
 const noted = new LookedFor();
@@ -1509,6 +1511,11 @@ assert.deepEqual(inAddresses("http://h/user/%40ann%3Aexample.org/ANNSDEVICE"), [
 assert.deepEqual(inAddresses(`http://h/?q=${{encodeURIComponent(groups.slice(1, 3).join(" "))}}`), [["key", 11, "http://h/?q=…"]]);
 assert.deepEqual(inAddresses(`http://h/?${{new URLSearchParams({{ q: key }})}}`), [["key", 9, "http://h/?q=…"]]);
 assert.deepEqual(inAddresses("http://h/?q=tok%2Faccess%2B1&u=%40ann%3Aexample.org"), [["token", 12, "http://h/?q=…&u=…"]]);
+
+// Half of a character stands in an address as the sign for what cannot be shown.
+const half = new LookedFor();
+half.secret("password", "half\\ud83d and \\u{{1f600}}");
+assert.deepEqual(half.inAddresses(["http://h/?q=half%EF%BF%BD%20and%20%F0%9F%98%80"]).map((one) => one.line), ["http://h/?q=…"]);
 
 // A value that chance can find is told of, and one without a kind is not taken.
 assert.deepEqual(noted.tooShort(), []);

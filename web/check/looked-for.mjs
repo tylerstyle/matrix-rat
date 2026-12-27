@@ -103,8 +103,10 @@ export class LookedFor {
     for (const value of values) {
       if (!value) continue;
       const had = this.#values.get(value);
-      // An address has a space, and much else, in another form.
-      const forms = had?.forms ?? [...new Set([value, encodeURIComponent(value.toWellFormed())])];
+      // An address has a space, and much else, in another form. (It takes no half of a character.
+      // `toWellFormed` would do, but Node 18 does not have it.)
+      const whole = value.replace(/\p{Surrogate}/gu, "\ufffd");
+      const forms = had?.forms ?? [...new Set([value, encodeURIComponent(whole)])];
       this.#values.set(value, { kind: had?.kind ?? kind, forms, inAddresses: inAddresses || !!had?.inAddresses });
     }
   }
