@@ -376,8 +376,9 @@ fn a_second_tap_starts_a_chat_and_declines_an_invitation_also_on_a_phone() {
     }
 }
 
-/// "Direct chat" in user info, and " chat " at a member's row, pressed where there is none yet.
-fn no_chat_yet() -> [(&'static str, Screen, Open); 2] {
+/// "Direct chat" in user info, and " chat " at a member's row, where there is none yet: how to
+/// press it, and what the question calls that. (Enter on a member's row opens user info.)
+fn no_chat_yet() -> [(&'static str, Screen, Open, &'static str); 2] {
     let on_enter: Open = |screen| screen.key(KeyCode::Enter);
     let on_button: Open = |screen| {
         let button = HitId::Do(Action::Manage(Click::MemberChat));
@@ -385,10 +386,10 @@ fn no_chat_yet() -> [(&'static str, Screen, Open); 2] {
         screen.tap((at.x + 1, at.y));
     };
     [
-        ("user info idle", on_enter),
-        ("extra: room info member selected", on_button),
+        ("user info idle", on_enter, "Enter"),
+        ("extra: room info member selected", on_button, "Click"),
     ]
-    .map(|(window, press)| (window, Screen::open((80, 24), window, |_| ()), press))
+    .map(|(window, press, key)| (window, Screen::open((80, 24), window, |_| ()), press, key))
 }
 
 /// The server says that there is none.
@@ -413,12 +414,13 @@ fn there_is_no_chat(screen: &mut Screen) {
 /// It comes when the server has answered, and what is pressed just then was not meant for it.
 #[test]
 fn whether_to_start_a_chat_has_a_moment_to_be_read() {
-    for (window, mut screen, press) in no_chat_yet() {
+    for (window, mut screen, press, key) in no_chat_yet() {
         let clock = GivenClock::start();
         press(&mut screen);
         clock.pass(Duration::from_secs(2));
         there_is_no_chat(&mut screen);
-        let question = "Enter again to start one, Esc to stay";
+        let question = format!("{key} again to start one, Esc to stay");
+        let question = question.as_str();
         for _ in 0..2 {
             assert!(
                 screen.find(question).is_some(),

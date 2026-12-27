@@ -2523,6 +2523,7 @@ pub(super) fn confirm_prompt(info: &InfoPopup, question: &Confirm, touch: bool) 
     };
     let key = if touch { "Tap" } else { "Del" };
     let enter = enter_or_tap(touch);
+    let click = if touch { "Tap" } else { "Click" };
     match question {
         Confirm::Leave => info.leave_confirm(touch),
         Confirm::Remove(user_id) => format!(
@@ -2545,8 +2546,9 @@ pub(super) fn confirm_prompt(info: &InfoPopup, question: &Confirm, touch: bool) 
             "Confirm unignore, Esc to stay · {}'s messages will show again",
             name(user_id)
         ),
+        // (Its button alone answers it: Enter on the row opens user info.)
         Confirm::NewChat(user_id) => format!(
-            "{enter} again to start one, Esc to stay · no chat with {} yet; they get an invitation",
+            "{click} again to start one, Esc to stay · no chat with {} yet; they get an invitation",
             name(user_id)
         ),
         Confirm::RemoveFromSpace(_) => format!(
@@ -5795,7 +5797,7 @@ mod tests {
         let backend = TestBackend::new(WIDEST, HIGHEST);
         let mut terminal = Terminal::new(backend).unwrap();
         for prompt in [
-            "Enter again to start one, Esc to stay · no chat with Bob yet; they get an invitation",
+            "Click again to start one, Esc to stay · no chat with Bob yet; they get an invitation",
             "Del again to remove, Esc to keep · Bob will be out of the room",
             "Confirm unignore, Esc to stay · Bob's messages will show again",
             "Enter again to leave, Esc to stay",
@@ -8152,7 +8154,7 @@ mod tests {
         assert!(declined, "tapping decline twice did not decline knock");
     }
 
-    /// Also the questions that Enter answers on a keyboard.
+    /// Also the questions that Enter or a click answers on a computer.
     #[test]
     fn every_question_about_a_room_asks_for_a_tap_on_a_phone() {
         use crate::model::RoomKind::{Invite, Knock, Person, Room};
@@ -8179,7 +8181,7 @@ mod tests {
                 assert!(tap.starts_with("Tap again to "), "{tap}");
                 let key = confirm_prompt(&info, &confirm, false);
                 let (name, rest) = key.split_once(' ').unwrap();
-                assert!(matches!(name, "Enter" | "Del"), "{key}");
+                assert!(matches!(name, "Enter" | "Del" | "Click"), "{key}");
                 assert_eq!(tap, format!("Tap {rest}"));
             }
         }
