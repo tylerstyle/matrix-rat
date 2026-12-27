@@ -2506,21 +2506,7 @@ fn wrap_hint_with_more(text: &str, room: usize, more: &str, max_rows: usize) -> 
 /// What `question` says. The keys come first, up to the `·`: a narrow window may cut the
 /// explanation, never them (see `confirm_keys`).
 pub(super) fn confirm_prompt(info: &InfoPopup, question: &Confirm, touch: bool) -> String {
-    let name = |user_id: &String| {
-        info.details
-            .iter()
-            .flat_map(|details| &details.members)
-            .find(|member| member.user_id == *user_id)
-            .map(|member| member.name.clone())
-            .or_else(|| {
-                info.details
-                    .iter()
-                    .flat_map(|details| &details.knock_requests)
-                    .find(|req| req.user_id == *user_id)
-                    .map(|req| req.name.clone())
-            })
-            .unwrap_or_else(|| user_id.clone())
-    };
+    let name = |user_id: &String| info.label(user_id);
     let key = if touch { "Tap" } else { "Del" };
     let enter = enter_or_tap(touch);
     let click = if touch { "Tap" } else { "Click" };

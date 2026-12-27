@@ -15,7 +15,7 @@ use crate::matrix::{
     RoomGuestAccess, RoomImagePackInfo, RoomJoinRule, RoomKnockRequest, RoomMember,
     RoomPermissions, SpaceChild,
 };
-use crate::model::RoomKind;
+use crate::model::{RoomKind, disambiguated};
 use crate::person::{self, Own, Person, PersonStep};
 use crate::rowguard::RowGuard;
 use crate::scroll::Drawn;
@@ -2826,7 +2826,10 @@ impl InfoPopup {
                 Some(id) => details.knock_requests.iter().find(|it| it.user_id == id),
                 None => self.selected_knock_request(),
             }
-            .map(|request| Person::from_knock(request, known)),
+            .map(|request| Person {
+                name: self.label(&request.user_id),
+                ..Person::from_knock(request, known)
+            }),
             PersonStep::Remove
             | PersonStep::Ban
             | PersonStep::Unban
@@ -2836,7 +2839,33 @@ impl InfoPopup {
                 Some(id) => details.members.iter().find(|it| it.user_id == id),
                 None => self.selected_member(),
             }
-            .map(|member| Person::from_member(member, known)),
+            .map(|member| Person {
+                name: self.label(&member.user_id),
+                ..Person::from_member(member, known)
+            }),
+        }
+    }
+
+    /// What somebody in the room is called, or who asks to join: with their ID where somebody
+    /// else there goes by the same name.
+    pub fn label(&self, user_id: &str) -> String {
+        let Some(details) = &self.details else {
+            return user_id.to_owned();
+        };
+        let members = details.members.iter().map(|it| (&it.user_id, &it.name));
+        let requests = details
+            .knock_requests
+            .iter()
+            .map(|it| (&it.user_id, &it.name));
+        let everybody = members.chain(requests);
+        let named = everybody.clone().find(|(id, _)| *id == user_id);
+        let Some((_, name)) = named.filter(|(_, name)| !name.is_empty()) else {
+            return user_id.to_owned();
+        };
+        let mut others = everybody.filter(|(id, _)| *id != user_id);
+        match others.any(|(_, other)| other == name) {
+            true => disambiguated(name, user_id),
+            false => name.clone(),
         }
     }
 

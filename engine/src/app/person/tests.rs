@@ -703,6 +703,63 @@ fn a_step_takes_away_what_was_said_of_the_last_one() {
     }
 }
 
+/// Where somebody else in the room goes by the same name, a question, a reason and a list of
+/// roles in Room info say with the ID whom they are about.
+#[test]
+fn whom_it_is_about_is_told_by_the_id_where_two_have_one_name() {
+    let namesake = |id: &str, name: &str| RoomMember {
+        user_id: id.into(),
+        name: name.into(),
+        ..bob(0)
+    };
+    let request = |name: &str| RoomKnockRequest {
+        user_id: "@bob:elsewhere.org".into(),
+        name: name.into(),
+        declinable: true,
+        bannable: true,
+        ..RoomKnockRequest::default()
+    };
+    let (plain, alt) = (KeyModifiers::NONE, KeyModifiers::ALT);
+    for (code, mods) in [
+        (KeyCode::Delete, plain),
+        (KeyCode::Char('b'), alt),
+        (KeyCode::Char('r'), alt),
+        (KeyCode::Char('i'), alt),
+    ] {
+        for (other_member, other_request, twice) in [
+            ("Bob", "Carol", true),
+            ("Carol", "Bob", true),
+            ("Carol", "Dave", false),
+        ] {
+            let mut details = details(bob(0));
+            details
+                .members
+                .push(namesake("@bobby:example.org", other_member));
+            details.knock_requests = vec![request(other_request)];
+            let mut seat = Seat::at(Place::RoomInfo, (100, 30), &bob(0));
+            seat.told(details);
+            let named = |seat: &Seat| seat.text().matches("Bob (@bob:example.org)").count();
+            assert_eq!(named(&seat), 0, "{}", seat.text());
+            seat.press(code, mods);
+            assert_eq!(named(&seat) == 1, twice, "{code:?}\n{}", seat.text());
+        }
+    }
+    // Whoever asks to join, too.
+    let mut details = details(bob(0));
+    details.knock_requests = vec![request("Bob")];
+    let mut seat = Seat::at(Place::RoomInfo, (100, 30), &bob(0));
+    seat.told(details);
+    if let Some(Modal::RoomInfo(info)) = &mut seat.app.modal {
+        info.select(InfoRow::KnockRequest(0));
+    }
+    seat.key(KeyCode::Delete);
+    assert!(
+        seat.text().contains("Bob (@bob:elsewhere.org) will not"),
+        "{}",
+        seat.text()
+    );
+}
+
 /// Room info hands over what it knows of a member. It stands until they are looked up, and
 /// where that did not work; somebody who has left meanwhile is offered nothing any more.
 #[test]
