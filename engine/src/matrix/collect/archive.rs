@@ -101,7 +101,7 @@ pub(super) const MAX_EMPTY_PAGES: usize = 20;
 const BACKUP_RETRY_BUDGET: Duration = Duration::from_secs(5);
 /// Stop waiting early if no needed room key arrives within this idle window.
 const BACKUP_IDLE_TIMEOUT: Duration = Duration::from_secs(1);
-/// How long an agent's older messages wait for what tells why one cannot be read.
+/// How long an agent's messages wait at most for what tells why one cannot be read.
 #[cfg(not(target_family = "wasm"))]
 const DEVICE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Elapsed wall time between browser event-loop yields on `wasm32`.
@@ -1735,9 +1735,9 @@ impl AggItem {
 struct Aggregated {
     items: Vec<AggItem>,
     index_by_id: HashMap<OwnedEventId, usize>,
-    /// What there is to know of this device to say why a message cannot be read. Unless
-    /// [`Aggregated::ask_device`] was called, a device about which nothing is known: then
-    /// only what the event itself says counts.
+    /// What there is to know of this device to say why a message cannot be read. Unless an
+    /// [`InRoom`] told it, a device about which nothing is known: then only what the event
+    /// itself says counts.
     device: CryptoContextInfo,
     /// Total per-target lookup/scan steps counted inside the indexed maps (`TargetIndex`,
     /// `ValidEdits`, `ReactionOrder`) during aggregation. Stays O(N) for indexed lookups and
@@ -1746,18 +1746,51 @@ struct Aggregated {
     lookup_steps: usize,
 }
 
-impl Aggregated {
-    /// Learns what the chat goes by, too, when it says why a message cannot be read, if there
-    /// is one: whether it is older than this device, and what could still bring its key. The
-    /// server may be asked for it (whether the account has a key backup), so only where the
-    /// reason is shown: neither an archive's file nor the gallery does.
-    #[cfg(not(target_family = "wasm"))]
-    async fn ask_device(&mut self, room: &Room) {
-        let locked = |item: &AggItem| matches!(item.kind, AggKind::UnableToDecrypt(_));
-        if self.items.iter().any(locked)
-            && let Ok(device) = rt::timeout(DEVICE_TIMEOUT, room.crypto_context_info()).await
+/// The room that [`vouched`] messages are in: it knows who their senders are and, if asked,
+/// what the chat goes by, too, when it says why a message cannot be read: whether that is
+/// older than this device, and what could still bring its key.
+#[cfg(not(target_family = "wasm"))]
+pub(in crate::matrix) struct InRoom<'a> {
+    room: &'a Room,
+    /// Until when the server may be asked whether the account has a key backup. `None` where
+    /// nobody is shown the reason, and once it was asked, whatever came of it.
+    ask_until: Option<crate::time::Instant>,
+    device: CryptoContextInfo,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl<'a> InRoom<'a> {
+    pub fn new(room: &'a Room) -> Self {
+        Self {
+            room,
+            ask_until: None,
+            device: unknown_device(),
+        }
+    }
+
+    /// For messages whose reader is told why one of them cannot be read. The server is asked
+    /// for that once, however many they are, and not waited for after `until`.
+    pub fn saying_why(self, until: crate::time::Instant) -> Self {
+        Self {
+            ask_until: Some(until),
+            ..self
+        }
+    }
+
+    pub fn room(&self) -> &'a Room {
+        self.room
+    }
+
+    /// What is known of this device, after asking if it has a part in what is said of `items`.
+    async fn device(&mut self, items: &[AggItem]) -> CryptoContextInfo {
+        let locked = |item: &AggItem| matches!(item.kind, AggKind::UnableToDecrypt(Some(_)));
+        if items.iter().any(locked)
+            && let Some(until) = self.ask_until.take()
         {
-            self.device = device;
+            let until = until.min(crate::time::Instant::now() + DEVICE_TIMEOUT);
+            if let Ok(device) = rt::timeout_at(until, self.room.crypto_context_info()).await {
+                self.device = device;
+            }
         }
     }
 }
@@ -2980,7 +3013,7 @@ pub(in crate::matrix) struct Vouched {
 pub(in crate::matrix) async fn vouched(
     raw: Vec<TimelineEvent>,
     rules: &RoomVersionRules,
-    room: Option<&Room>,
+    room: Option<&mut InRoom<'_>>,
     own: &UserId,
     ignored: &HashSet<OwnedUserId>,
 ) -> Vec<Vouched> {
@@ -2988,8 +3021,8 @@ pub(in crate::matrix) async fn vouched(
     let mut aggregated = aggregate_events(raw, rules, &mut yielder).await;
     let mut profiles = Profiles::default();
     if let Some(room) = room {
-        load_profiles_into(room, &aggregated.items, &mut profiles, &mut yielder).await;
-        aggregated.ask_device(room).await;
+        load_profiles_into(room.room, &aggregated.items, &mut profiles, &mut yielder).await;
+        aggregated.device = room.device(&aggregated.items).await;
     }
     let now = crate::time::Zone::Local.now();
     aggregated

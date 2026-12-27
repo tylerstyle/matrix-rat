@@ -34,7 +34,7 @@ use matrix_sdk::ruma::events::{AnySyncMessageLikeEvent, AnySyncTimelineEvent};
 use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedRoomId, UserId};
 use matrix_sdk::{Client, Room};
 
-use super::super::collect::{self, Said, Vouched};
+use super::super::collect::{self, InRoom, Said, Vouched};
 use super::super::media::{self, Refused};
 use super::super::safety::IgnoredSet;
 use super::{PAGE_TIMEOUT, READ_BUDGET, READ_PAGES, SEND_TIMEOUT, content_of, strict_doubt};
@@ -312,7 +312,7 @@ struct Sighted {
 async fn sighted(
     events: Vec<TimelineEvent>,
     id: &EventId,
-    room: Option<&Room>,
+    room: Option<&mut InRoom<'_>>,
     own: &UserId,
     rules: &matrix_sdk::ruma::room_version_rules::RoomVersionRules,
     ignored: &IgnoredSet,
@@ -536,7 +536,12 @@ async fn encrypted(room: &Room) -> bool {
 
 /// The message `id` of `room` as it stands now, edits and all; and whether that is certain.
 /// It is not if there was no end of edits by others and none by the sender was seen.
-async fn look_up(room: &Room, id: &EventId, ignored: &IgnoredSet) -> Result<(Sighted, bool)> {
+async fn look_up(
+    mut in_room: InRoom<'_>,
+    id: &EventId,
+    ignored: &IgnoredSet,
+) -> Result<(Sighted, bool)> {
+    let room = in_room.room();
     let event = event_of(room, id).await?;
     let sender = event.sender().ok_or_else(|| anyhow!(NO_SUCH))?;
     let mut events = vec![event];
@@ -548,7 +553,7 @@ async fn look_up(room: &Room, id: &EventId, ignored: &IgnoredSet) -> Result<(Sig
     let sighted = sighted(
         events,
         id,
-        Some(room),
+        Some(&mut in_room),
         room.own_user_id(),
         &rules,
         ignored,
@@ -564,7 +569,9 @@ async fn look_up(room: &Room, id: &EventId, ignored: &IgnoredSet) -> Result<(Sig
 /// Refused if it is not certain what the message holds now: that somebody else can keep it
 /// from being had does less harm than an older file in the place of the one that is meant.
 pub(super) async fn find(room: &Room, id: &str, ignored: &IgnoredSet) -> Result<Found> {
-    let (sighted, certain) = look_up(room, &parsed(id)?, ignored).await?;
+    let id = parsed(id)?;
+    let in_room = InRoom::new(room).saying_why(Instant::now() + READ_BUDGET);
+    let (sighted, certain) = look_up(in_room, &id, ignored).await?;
     // (Of a deleted one nothing is left that could have been edited.)
     if !certain && sighted.message.kind != "redacted" {
         bail!(NO_LAST_EDIT);
@@ -629,7 +636,8 @@ pub(super) async fn edit(
     let id = parsed(id)?;
     // (Whether an older edit was found makes no difference: the new one takes its place, and
     // whose message it is stands in the message itself.)
-    may_edit(&look_up(room, &id, ignored).await?.0, signature)?;
+    let (sighted, _) = look_up(InRoom::new(room), &id, ignored).await?;
+    may_edit(&sighted, signature)?;
     let content = EditedContent::RoomMessage(content_of(text)?.into());
     let content = rt::timeout(LOOK_TIMEOUT, room.make_edit_event(&id, content))
         .await
@@ -661,7 +669,7 @@ pub(super) async fn react(room: &Room, id: &str, key: &str, ignored: &IgnoredSet
     let sighted = sighted(
         vec![event],
         &id,
-        Some(room),
+        Some(&mut InRoom::new(room)),
         room.own_user_id(),
         &rules,
         ignored,
@@ -704,7 +712,7 @@ pub(super) async fn react(room: &Room, id: &str, key: &str, ignored: &IgnoredSet
 /// that came with an edit that cannot be read is nobody's word.
 async fn messages_in(
     events: Vec<TimelineEvent>,
-    room: Option<&Room>,
+    room: Option<&mut InRoom<'_>>,
     own: &UserId,
     rules: &matrix_sdk::ruma::room_version_rules::RoomVersionRules,
     ignored: &IgnoredSet,
@@ -760,6 +768,7 @@ pub(super) async fn page(
     }
     let rules = room.clone_info().room_version_rules_or_default();
     let encrypted = encrypted(room).await;
+    let mut in_room = InRoom::new(room).saying_why(give_up);
     // Newest first, as the server tells them.
     let mut events = around.events_before;
     let mut from = around.prev_batch_token;
@@ -770,7 +779,8 @@ pub(super) async fn page(
         let mut raw = events.clone();
         raw.reverse();
         let own = room.own_user_id();
-        let mut messages = messages_in(raw, Some(room), own, &rules, ignored, encrypted).await;
+        let mut messages =
+            messages_in(raw, Some(&mut in_room), own, &rules, ignored, encrypted).await;
         messages.retain(|message| message.event_id != before.as_str());
         let Some(token) = from
             .take()
