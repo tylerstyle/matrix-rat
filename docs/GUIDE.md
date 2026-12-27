@@ -85,7 +85,8 @@ You are then logged in, verified, and have your keys. `Esc` stops at any step.
 ### Finding your way
 
 `Ctrl-K` and a few letters find any room. `Alt-N` goes to the next room with something new, `Alt-P` back
-to the one before. `Alt-O` shows only unread rooms, `Alt-D` only people. The same key again shows all.
+to the one before. `Alt-O` shows only unread rooms, `Alt-D` only people.
+The same key again shows all, and so does `Esc` in the room list.
 
 Right-click a room to make it a favourite or move it to low priority, to mark it as read or unread, or to
 choose what notifies you: all messages, mentions only, or nothing. Your other clients see a room that you
