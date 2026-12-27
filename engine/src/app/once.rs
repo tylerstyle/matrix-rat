@@ -108,10 +108,6 @@ impl App {
     /// ([`Self::perform_by`]).
     fn goes_on_in_a_pane(&self, code: KeyCode, mods: KeyModifiers) -> bool {
         let writes = self.focus == Pane::Composer;
-        #[expect(
-            clippy::wildcard_enum_match_arm,
-            reason = "input events stand in for the terminal's (crate::input)"
-        )]
         match (code, mods) {
             // It empties the draft, also the one that comes back as an edit is given up.
             (KeyCode::Char('c'), KeyModifiers::CONTROL) => false,
@@ -144,21 +140,15 @@ fn scrolls(code: KeyCode, mods: KeyModifiers) -> bool {
 
 /// Whether Del takes the highlighted row away, and nothing in the window's field.
 fn deletes_a_row(modal: &Modal) -> bool {
-    match modal {
-        Modal::IgnoredUsers(_) | Modal::Keywords(_) => true,
-        Modal::RoomInfo(info) => lists::on_first_page(info),
-        _ => false,
-    }
+    matches!(modal, Modal::IgnoredUsers(_) | Modal::Keywords(_))
+        || matches!(modal, Modal::RoomInfo(info) if lists::on_first_page(info))
 }
 
 /// Whether the window's buttons wait until nothing is typed any more that was meant for what
 /// was there before: a letter does nothing else there.
 fn counts_as_typed(modal: &Modal) -> bool {
-    match modal {
-        Modal::Verify(_) => true,
-        Modal::Keys(popup) => matches!(popup.stage, KeysStage::SetUp(_)),
-        _ => false,
-    }
+    matches!(modal, Modal::Verify(_))
+        || matches!(modal, Modal::Keys(popup) if matches!(popup.stage, KeysStage::SetUp(_)))
 }
 
 #[cfg(test)]
