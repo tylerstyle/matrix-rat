@@ -3959,6 +3959,7 @@ impl Worker {
             relist.clone(),
             space_service.clone(),
         )
+        .with_crypto(active.crypto.clone())
         .with_bridges(bridges.clone())
         .with_direct_chats(direct_chats);
         let mut devices = devices::Devices::new(client.clone(), self.events.clone());
