@@ -321,6 +321,7 @@ fn a_second_tap_on_ignore_user_ignores_them_also_with_a_ban_begun() {
 /// The longest questions, on more than one line on a phone.
 #[test]
 fn a_second_tap_starts_a_chat_and_declines_an_invitation_also_on_a_phone() {
+    let clock = GivenClock::start();
     for size in SIZES {
         let mut screen = Screen::open(size, "user info idle", |_| ());
         let question = screen.asks("to start");
@@ -341,6 +342,7 @@ fn a_second_tap_starts_a_chat_and_declines_an_invitation_also_on_a_phone() {
                     user_id: user_id.clone(),
                 }));
             screen.draw();
+            clock.pass(GUARD);
         });
         let sent = sent.unwrap_or_else(|| panic!("{size:?}\n{}", screen.text()));
         assert!(
@@ -370,6 +372,76 @@ fn a_second_tap_starts_a_chat_and_declines_an_invitation_also_on_a_phone() {
             ),
             "{size:?}: {sent:?}\n{}",
             screen.text()
+        );
+    }
+}
+
+/// "Direct chat" in user info, and " chat " at a member's row, pressed where there is none yet.
+fn no_chat_yet() -> [(&'static str, Screen, Open); 2] {
+    let on_enter: Open = |screen| screen.key(KeyCode::Enter);
+    let on_button: Open = |screen| {
+        let button = HitId::Do(Action::Manage(Click::MemberChat));
+        let at = screen.app.hits.rect_of(button).unwrap();
+        screen.tap((at.x + 1, at.y));
+    };
+    [
+        ("user info idle", on_enter),
+        ("extra: room info member selected", on_button),
+    ]
+    .map(|(window, press)| (window, Screen::open((80, 24), window, |_| ()), press))
+}
+
+/// The server says that there is none.
+fn there_is_no_chat(screen: &mut Screen) {
+    let sent = screen.sent();
+    let [
+        MatrixCmd::Manage(ManageCmd::DirectChat {
+            request, user_id, ..
+        }),
+    ] = sent.as_slice()
+    else {
+        panic!("{sent:?}");
+    };
+    let answer = ManageEvent::NoDirectChat {
+        request: *request,
+        user_id: user_id.clone(),
+    };
+    screen.app.on_matrix(MatrixEvent::Manage(answer));
+    screen.draw();
+}
+
+/// It comes when the server has answered, and what is pressed just then was not meant for it.
+#[test]
+fn whether_to_start_a_chat_has_a_moment_to_be_read() {
+    for (window, mut screen, press) in no_chat_yet() {
+        let clock = GivenClock::start();
+        press(&mut screen);
+        clock.pass(Duration::from_secs(2));
+        there_is_no_chat(&mut screen);
+        let question = "Enter again to start one, Esc to stay";
+        for _ in 0..2 {
+            assert!(
+                screen.find(question).is_some(),
+                "{window}\n{}",
+                screen.text()
+            );
+            press(&mut screen);
+            assert!(screen.sent().is_empty(), "{window}");
+            clock.pass(GUARD / 2);
+        }
+        assert!(
+            screen.find(question).is_some(),
+            "{window}\n{}",
+            screen.text()
+        );
+        press(&mut screen);
+        let sent = screen.sent();
+        assert!(
+            sent.iter().any(|sent| matches!(
+                sent,
+                MatrixCmd::Manage(ManageCmd::DirectChat { create: true, .. })
+            )),
+            "{window}: {sent:?}"
         );
     }
 }

@@ -2591,7 +2591,7 @@ impl App {
                     );
                     if let Some(row) = row {
                         info.select(row);
-                        self.row_asks(Confirm::NewChat(user_id), By::Press);
+                        self.row_asks(Confirm::NewChat(user_id), By::Itself);
                     }
                 }
             }
@@ -4643,7 +4643,9 @@ mod tests {
     use crate::input::{InputEvent, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
     use crate::manage::ACCEPTED_READ_PAST;
     use crate::matrix::{Doubt, IdentityKey, MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
+    use crate::time::given::GivenClock;
     use crate::ui;
+    use crate::verify::GUARD;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use tokio::sync::mpsc::UnboundedReceiver;
@@ -7204,6 +7206,7 @@ mod tests {
 
     #[test]
     fn a_new_chat_from_a_member_row_asks_first() {
+        let clock = GivenClock::start();
         let (mut app, mut terminal, mut commands) = connected();
         with_info(&mut app, &mut commands);
         type_text(&mut app, "carol");
@@ -7263,8 +7266,9 @@ mod tests {
                 user_id: user.clone(),
             },
         );
-        // The second Enter makes the chat.
+        // The second Enter makes the chat, once the question was there for a moment.
         app.is_seen();
+        clock.pass(GUARD);
         app.on_event(key(KeyCode::Enter));
         let (_, made_for, create) = chat_request(&sent(&mut commands)[0]);
         assert!(create && made_for == user);
@@ -7282,6 +7286,7 @@ mod tests {
 
     #[test]
     fn the_chat_button_asks_first_too_and_the_question_finds_its_row() {
+        let clock = GivenClock::start();
         let (mut app, mut terminal, mut commands) = connected();
         with_info(&mut app, &mut commands);
         wheel_down(&mut app, &mut terminal);
@@ -7299,6 +7304,8 @@ mod tests {
             },
         );
         assert_eq!(info(&app).selected_member().unwrap().user_id, user);
+        app.is_seen();
+        clock.pass(GUARD);
         click_on(&mut app, &mut terminal, " chat ");
         // (The room's window went, and with it what the worker watched for it.)
         assert!(chat_request(sent(&mut commands).last().unwrap()).2);

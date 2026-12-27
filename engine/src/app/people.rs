@@ -300,7 +300,7 @@ impl App {
         {
             popup.select(idx, &ctx);
         }
-        self.row_asks(Confirm::NewChat(user_id.to_owned()), By::Press);
+        self.row_asks(Confirm::NewChat(user_id.to_owned()), By::Itself);
         true
     }
 
@@ -1540,7 +1540,9 @@ mod tests {
     };
     use crate::modal::Setting;
     use crate::model::{ItemRef, Message};
+    use crate::time::given::GivenClock;
     use crate::ui;
+    use crate::verify::GUARD;
 
     const ROOM: &str = "!rats:example.org";
     const OTHER: &str = "!other:example.org";
@@ -1843,6 +1845,7 @@ mod tests {
 
     #[test]
     fn user_info_actions_dm_mention_verify_ignore_copy_and_shared_rooms() {
+        let clock = GivenClock::start();
         let (mut app, mut terminal, mut commands) = connected();
         app.open_user_info(BOB.into(), Some(ROOM.into()), Some("Bob".into()));
         let req = match drain_cmds(&mut commands).pop() {
@@ -1919,6 +1922,7 @@ mod tests {
             user_id: BOB.into(),
         }));
         find(&screen(&mut app, &mut terminal), "Enter again to start one");
+        clock.pass(GUARD);
         app.on_event(key(KeyCode::Enter));
         assert!(matches!(
             drain_cmds(&mut commands).as_slice(),
