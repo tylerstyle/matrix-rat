@@ -627,6 +627,16 @@ impl MemStorage {
         names
     }
 
+    /// What is kept under each of [`Self::names`].
+    #[cfg(test)]
+    pub fn contents(&self) -> std::collections::BTreeMap<String, Vec<u8>> {
+        let kept = self.kept.borrow();
+        let asides = kept.asides.iter();
+        let asides =
+            asides.map(|((name, label), bytes)| (format!("{name}.{label}"), bytes.clone()));
+        kept.entries.clone().into_iter().chain(asides).collect()
+    }
+
     pub fn put(&self, key: &Key, bytes: &[u8]) {
         self.kept
             .borrow_mut()

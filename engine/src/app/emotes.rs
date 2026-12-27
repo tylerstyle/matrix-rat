@@ -353,6 +353,15 @@ impl App {
     }
 }
 
+#[cfg(all(test, not(target_family = "wasm")))]
+crate::app::fresh::fields!(EmoteState {
+    catalog,
+    requested,
+    room,
+    loaded,
+    rev,
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;

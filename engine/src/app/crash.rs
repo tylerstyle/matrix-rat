@@ -135,6 +135,19 @@ mod tests {
     use crate::ui;
     use crate::ui::hit::HitId;
 
+    /// A new worker is not the one that was crashing, also if nobody said that one's end: what
+    /// it says of a message counts.
+    #[test]
+    fn a_new_worker_is_not_crashing() {
+        use crate::matrix::{MatrixEvent, MatrixHandle};
+
+        let mut app = App::demo();
+        app.on_matrix(MatrixEvent::WorkerCrashing);
+        assert!(app.worker_crashing);
+        app.attach_worker(MatrixHandle::for_test().0);
+        assert!(!app.worker_crashing);
+    }
+
     fn sample_note(platform: Platform, part: CrashPart) -> String {
         format_note(
             platform,

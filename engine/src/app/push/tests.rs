@@ -670,6 +670,32 @@ fn logging_out_drops_the_subscription_and_switches_the_setting_off() {
     assert_eq!(app.setting_value(Setting::PushWhenClosed), "not available");
 }
 
+/// The browser may not have had its turn since the login: nobody is subscribed for a session
+/// that has ended meanwhile.
+#[test]
+fn a_session_that_ends_leaves_no_subscription_to_make() {
+    let config = Config::parse("push_when_closed = true").unwrap();
+    let ends = [
+        MatrixEvent::NeedLogin { reason: None },
+        MatrixEvent::Blocked {
+            hold: Hold::Keyring,
+            reason: "the keyring is locked".into(),
+        },
+    ];
+    for end in ends {
+        let (mut app, _storage, _commands) =
+            offered_session(&config, NotificationPermission::Granted);
+        app.on_matrix(end);
+        let left = os_push(&mut app);
+        assert!(
+            !left
+                .iter()
+                .any(|it| matches!(it, OsRequest::PushSubscribe { .. })),
+            "{left:?}"
+        );
+    }
+}
+
 #[test]
 fn a_start_that_could_not_open_the_session_keeps_push_on() {
     // A locked keyring (or a store that cannot be read just now) is not the session's

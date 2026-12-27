@@ -23,8 +23,8 @@ use crate::manage::{
 };
 use crate::matrix::{
     Change, DirectoryPage, InviteFailed, ManageCmd, ManageEvent, MatrixCmd, MemberRole,
-    NotifyLevel, PAST_LOOK, PastMessages, PastShared, PreviewMembership, RoomDetails,
-    RoomGuestAccess, RoomHistory, RoomJoinRule, RoomMember,
+    NotifyLevel, PAST_LOOK, PastMessages, PastShared, PermissionsEdit, PreviewMembership,
+    RoomDetails, RoomGuestAccess, RoomHistory, RoomJoinRule, RoomMember,
 };
 use crate::modal::{Modal, ToastPopup};
 use crate::model::{MsgKind, RoomKind};
@@ -1739,8 +1739,11 @@ impl App {
                     self.unpublish_alias_at(idx);
                 }
             }
-            // Asks first, by the address.
-            Click::AddressDeleteLocal(idx) => self.delete_local_alias_at(idx),
+            Click::AddressDeleteLocal(idx) => {
+                if self.row_click_counts(Some(idx)) {
+                    self.delete_local_alias_at(idx);
+                }
+            }
             Click::AddToSpace => self.add_target_room_to_space(),
             // Asked in the room's info, as leaving is.
             Click::RemoveFromSpace => {
@@ -1773,7 +1776,7 @@ impl App {
                     }) = &mut info.setting_view
                 {
                     *selected = row_idx;
-                    action.set(draft, level);
+                    action.set(&mut draft.next, level);
                     *error = None;
                 }
             }
@@ -2387,9 +2390,9 @@ impl App {
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
             return;
         };
-        let Some(_details) = info.details.as_ref() else {
+        if info.details.is_none() || info.busy.is_some() {
             return;
-        };
+        }
         let Some(chooser) = info.role_chooser.as_mut() else {
             return;
         };
@@ -3508,7 +3511,7 @@ impl App {
             }
             RoomSetting::Permissions => {
                 info.setting_view = Some(SettingSubview::Permissions {
-                    draft: details.permissions,
+                    draft: PermissionsEdit::of(details.permissions),
                     selected: 0,
                     error: None,
                 });
@@ -3814,8 +3817,8 @@ impl App {
                     KeyCode::Left | KeyCode::Right if plain => {
                         let step = if code == KeyCode::Left { -1 } else { 1 };
                         if let Some(action) = PermAction::ALL.get(*selected).copied() {
-                            let next = step_perm_level(action.get(draft), step);
-                            action.set(draft, next);
+                            let next = step_perm_level(action.get(&draft.next), step);
+                            action.set(&mut draft.next, next);
                             *error = None;
                         } else if *selected >= rows {
                             *selected = if *selected == rows { rows + 1 } else { rows };
@@ -4539,6 +4542,10 @@ impl App {
             return;
         }
         let alias = entry.alias.clone();
+        // (Asked is about the one that is highlighted.)
+        if !info.may_delete(&alias) {
+            return;
+        }
         let Some(SettingSubview::Addresses { error, notice, .. }) = &mut info.setting_view else {
             return;
         };
@@ -4569,13 +4576,10 @@ impl App {
             return;
         }
         let room_id = info.room_id.clone();
-        let permissions = *draft;
+        let edit = *draft;
         self.send_room_setting(
             Change::Permissions,
-            ManageCmd::SetPermissions {
-                room_id,
-                permissions,
-            },
+            ManageCmd::SetPermissions { room_id, edit },
             "Saving permissions…",
         );
     }
@@ -4715,6 +4719,15 @@ fn display_user_label(name: &str, user_id: &str) -> String {
         sanitize_line(name)
     }
 }
+
+#[cfg(all(test, not(target_family = "wasm")))]
+crate::app::fresh::fields!(ManageState {
+    pending_open,
+    requests,
+    pending_space,
+    demo_suggested,
+    leaving,
+});
 
 #[cfg(test)]
 mod tests {
@@ -7445,6 +7458,7 @@ mod tests {
         assert!(new_popup(&app).single, "Esc closes the window");
         app.on_event(key(KeyCode::Esc));
         assert_eq!(&*new_popup(&app).message, "hello", "it asks first");
+        app.is_seen();
         app.on_event(key(KeyCode::Esc));
         assert!(app.modal.is_none());
         // An answer about someone who is no longer listed asks nothing.
@@ -10908,13 +10922,28 @@ mod tests {
         app.on_event(key(KeyCode::Right));
         let text = screen(&mut app, &mut terminal);
         insta::assert_snapshot!("room_settings_permissions", text);
+        // Another admin changes one meanwhile: it was not changed in this window.
+        let mut meanwhile = base_details();
+        meanwhile.permissions.ban = 75;
+        app.on_matrix(MatrixEvent::Manage(ManageEvent::Info {
+            room_id: ROOM.into(),
+            result: Ok(Box::new(meanwhile)),
+        }));
+        let opened = base_details().permissions;
+        let edit = PermissionsEdit {
+            shown: opened,
+            next: RoomPermissions {
+                invite: 50,
+                ..opened
+            },
+        };
         later_enter(&mut app);
         assert!(matches!(
             sent(&mut commands).as_slice(),
             [ManageCmd::SetPermissions {
                 room_id,
-                permissions
-            }] if room_id == ROOM && permissions.invite == 50
+                edit: sent
+            }] if room_id == ROOM && *sent == edit
         ));
         app.on_matrix(MatrixEvent::Manage(ManageEvent::Done {
             room_id: ROOM.into(),

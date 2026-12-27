@@ -6,8 +6,8 @@
 //! The same bytes are always the same run. The app goes by a given clock
 //! (`crate::time::given`), keeps its things in memory and finds no programs; what it asks
 //! of the machine around it (a link to open, the clipboard, whether a file is there) is
-//! dropped unanswered, and what it tells the worker goes nowhere. A run ends where the
-//! app would end.
+//! dropped unanswered. With a worker it hears everything a worker can say (`app::samples`),
+//! as an answer to what it asked last or out of the blue. A run ends where the app would end.
 //!
 //! The rules ([`check`] panics where one does not hold, after a line `finding: ...` by
 //! which `fuzz/run.sh` tells its cases apart; [`KNOWN`] is what does not hold yet):
@@ -47,6 +47,7 @@ use super::inventory::{
     popup_state,
 };
 use super::question::About;
+use super::samples::{self, Asked as AskedOfWorker};
 use super::twice::Question;
 use crate::action::Action;
 use crate::devices::{Click as DevicesClick, ExportForm, ImportForm, KeysStage, SessionStage};
@@ -337,6 +338,8 @@ struct Run<'a> {
     clock: GivenClock,
     /// What the app tells the worker, if it has one.
     commands: Option<UnboundedReceiver<MatrixCmd>>,
+    /// What it was told so far, oldest first: the samples answer it.
+    told: Vec<MatrixCmd>,
     width: u16,
     height: u16,
     asked: Option<Asked>,
@@ -382,6 +385,7 @@ impl<'a> Run<'a> {
             terminal,
             clock,
             commands: None,
+            told: Vec::new(),
             width,
             height,
             asked: None,
@@ -486,7 +490,9 @@ impl<'a> Run<'a> {
         self.app.take_repaint();
         self.app.suspend_requested = false;
         if let Some(commands) = &mut self.commands {
-            while commands.try_recv().is_ok() {}
+            while let Ok(command) = commands.try_recv() {
+                self.told.push(command);
+            }
         }
         if self.app.should_quit {
             self.say(format_args!("the app ends"));
@@ -596,6 +602,8 @@ impl<'a> Run<'a> {
                 self.input(InputEvent::Edit { text, cursor });
             }
             27 => self.shell_command(a)?,
+            // (Told apart by a bit that no older case has: those say what they always did.)
+            28 | 29 if kind >= 128 && self.commands.is_some() => self.sample(a, b),
             28 | 29 => self.news(a, b),
             30 => {
                 // What the palette and the menus of the main view run.
@@ -799,6 +807,26 @@ impl<'a> Run<'a> {
         self.app.on_matrix(news);
     }
 
+    /// Whatever else a worker says (`app::samples`), as an answer to what the app asked it
+    /// last: everything there is of a kind, or one thing of it.
+    fn sample(&mut self, which: u8, detail: u8) {
+        let kinds = samples::EVENTS;
+        let Some((name, make)) = kinds.get(usize::from(which) % kinds.len()) else {
+            return;
+        };
+        let mut made = make(&AskedOfWorker {
+            app: &self.app,
+            commands: &self.told,
+        });
+        if detail.is_multiple_of(2) && !made.is_empty() {
+            made = vec![made.swap_remove(usize::from(detail / 2) % made.len())];
+        }
+        self.say(format_args!("the worker says {}: {name}", made.len()));
+        for event in made {
+            self.app.on_matrix(event);
+        }
+    }
+
     // ----- the rules ------------------------------------------------------------------
 
     /// A rule that does not hold, unless that is known.
@@ -843,15 +871,39 @@ impl<'a> Run<'a> {
         Ok(())
     }
 
-    /// `Esc` until the main view is there.
+    /// `Esc` until the main view is there. A message that is begun does not go from a window
+    /// that is too small to be drawn, and to ask: it waits for a larger one.
     fn home(&mut self) -> Result<(), Broken> {
+        let drawn = |run: &Self| {
+            let targets = run.app.hits.entries();
+            targets.iter().any(|(_, it)| *it == HitId::Overlay)
+        };
+        let gone = self.escapes()?;
+        if !gone && self.app.message_written() && !drawn(self) {
+            self.resize((80, 24));
+            self.after()?;
+            if self.escapes()? {
+                return Ok(());
+            }
+        } else if gone {
+            return Ok(());
+        }
+        self.broken(
+            Rule::EscLeadsHome,
+            format!("{ESCAPES} times Esc"),
+            String::new(),
+        )
+    }
+
+    /// `Esc` a few times: whether the main view is there then.
+    fn escapes(&mut self) -> Result<bool, Broken> {
         self.say(format_args!("home by Esc"));
         // Keys from here on: what the event before left out of sight comes back.
         self.asked = None;
         self.scrolled = false;
         for _ in 0..ESCAPES {
             if self.at_home() || stays_open(&self.app) {
-                return Ok(());
+                return Ok(true);
             }
             self.clock.pass(Duration::from_secs(1));
             self.app.on_event(InputEvent::Key(KeyEvent::new(
@@ -861,17 +913,10 @@ impl<'a> Run<'a> {
             self.app.on_tick();
             self.after()?;
             if self.over {
-                return Ok(());
+                return Ok(true);
             }
         }
-        if self.at_home() || stays_open(&self.app) {
-            return Ok(());
-        }
-        self.broken(
-            Rule::EscLeadsHome,
-            format!("{ESCAPES} times Esc"),
-            String::new(),
-        )
+        Ok(self.at_home() || stays_open(&self.app))
     }
 
     /// The rules for the frame just drawn.
@@ -948,6 +993,13 @@ impl<'a> Run<'a> {
                 } else {
                     window
                 };
+                continue;
+            }
+            // What brings the app back to work stays over every window, on the status line,
+            // which is the last one.
+            if matches!(target, HitId::WorkerRestart | HitId::UpdateReload)
+                && rect.bottom() == self.height
+            {
                 continue;
             }
             // The way out is on the frame's lower border.
@@ -1043,6 +1095,40 @@ impl<'a> Run<'a> {
         }
         Ok(())
     }
+}
+
+/// An app with a worker after the run `number`, for the test of what a session leaves
+/// (`app::fresh`); not `filled`: as that run starts. `None` where the run ends the app.
+#[cfg(test)]
+pub(super) fn played(
+    number: u64,
+    filled: bool,
+) -> Option<(GivenClock, App, UnboundedReceiver<MatrixCmd>)> {
+    let mut data = tests::bytes(number);
+    data[1] |= 8;
+    let (head, events) = data.split_first_chunk::<HEAD>()?;
+    let mut head = *head;
+    if !filled {
+        head[0] = 0;
+    }
+    let mut run = Run::new(&head, KNOWN);
+    run.draw();
+    for &[kind, a, b] in events.as_chunks::<EVENT>().0 {
+        if !filled {
+            break;
+        }
+        run.event(kind, a, b).ok()?;
+        if run.over {
+            return None;
+        }
+    }
+    let Run {
+        clock,
+        app,
+        commands,
+        ..
+    } = run;
+    Some((clock, app, commands?))
 }
 
 /// The app as `--demo` starts it, with nothing of this machine: no programs, no files.
@@ -1420,7 +1506,7 @@ mod tests {
     const THREADS: u64 = 4;
 
     /// The bytes of one run: always the same for one number.
-    fn bytes(number: u64) -> Vec<u8> {
+    pub(super) fn bytes(number: u64) -> Vec<u8> {
         let mut state = (number + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let mut next = move || {
             state ^= state << 13;

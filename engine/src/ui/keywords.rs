@@ -92,34 +92,33 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Key
         Some(About::Keyword(keyword)) => Some(keyword.clone()),
         _ => None,
     };
-    let confirm_block: Option<(Vec<String>, Range<u16>)> =
-        asked.as_ref().and_then(|keyword| {
-            let prompt = confirm_prompt(keyword, app.key_bar);
-            let lines = wrap_at_spaces(&prompt, inner.width as usize);
-            let keys_rows =
-                wrap_at_spaces(confirm_keys(&sanitize_line(&prompt)), inner.width as usize).len();
-            let pressed = state.list.as_ref().and_then(|keywords| {
-                let idx = keywords.iter().position(|k| k == keyword)?;
-                let offset = idx.checked_sub(state.place.scroll)?;
-                (offset < rows).then_some(list_top + offset as u16)
-            });
-            // Keep the Add input row (FocusShown) and the confirmed keyword row
-            // (AskedAgainInPlace) uncovered so neither focus nor repeat-tap shifts.
-            let free_start = input_y + 1;
-            let area_h = inner.height.saturating_sub(free_start);
-            let q_rows = match pressed.map(|p| p.saturating_sub(free_start)) {
-                Some(rel) => {
-                    let range = scroll::question_rows(area_h, rel..rel + 1, lines.len());
-                    (free_start + range.start)..(free_start + range.end)
-                }
-                None => {
-                    let take = u16::try_from(lines.len()).unwrap_or(u16::MAX).min(area_h);
-                    inner.height.saturating_sub(take)..inner.height
-                }
-            };
-            // A question stays open only while its key instruction can be read.
-            (q_rows.len() >= keys_rows).then_some((lines, q_rows))
+    let confirm_block: Option<(Vec<String>, Range<u16>)> = asked.as_ref().and_then(|keyword| {
+        let prompt = confirm_prompt(keyword, app.key_bar);
+        let lines = wrap_at_spaces(&prompt, inner.width as usize);
+        let keys_rows =
+            wrap_at_spaces(confirm_keys(&sanitize_line(&prompt)), inner.width as usize).len();
+        let pressed = state.list.as_ref().and_then(|keywords| {
+            let idx = keywords.iter().position(|k| k == keyword)?;
+            let offset = idx.checked_sub(state.place.scroll)?;
+            (offset < rows).then_some(list_top + offset as u16)
         });
+        // Keep the Add input row (FocusShown) and the confirmed keyword row
+        // (AskedAgainInPlace) uncovered so neither focus nor repeat-tap shifts.
+        let free_start = input_y + 1;
+        let area_h = inner.height.saturating_sub(free_start);
+        let q_rows = match pressed.map(|p| p.saturating_sub(free_start)) {
+            Some(rel) => {
+                let range = scroll::question_rows(area_h, rel..rel + 1, lines.len());
+                (free_start + range.start)..(free_start + range.end)
+            }
+            None => {
+                let take = u16::try_from(lines.len()).unwrap_or(u16::MAX).min(area_h);
+                inner.height.saturating_sub(take)..inner.height
+            }
+        };
+        // A question stays open only while its key instruction can be read.
+        (q_rows.len() >= keys_rows).then_some((lines, q_rows))
+    });
     if confirm_block.is_some() {
         app.question_is_shown();
     }

@@ -11,8 +11,9 @@ use matrix_sdk::ruma::{EventId, MatrixToUri, MatrixUri, RoomAliasId, RoomId, Ser
 use crate::lineedit::{EditOutcome, LineEdit};
 use crate::lists::{Move, Place};
 use crate::matrix::{
-    AllowLock, Doubt, MemberRole, NotifyLevel, RoomAllow, RoomDetails, RoomGuestAccess,
-    RoomImagePackInfo, RoomJoinRule, RoomKnockRequest, RoomMember, RoomPermissions, SpaceChild,
+    AllowLock, Doubt, MemberRole, NotifyLevel, PermissionsEdit, RoomAllow, RoomDetails,
+    RoomGuestAccess, RoomImagePackInfo, RoomJoinRule, RoomKnockRequest, RoomMember,
+    RoomPermissions, SpaceChild,
 };
 use crate::model::RoomKind;
 use crate::rowguard::RowGuard;
@@ -1756,14 +1757,14 @@ impl PermAction {
 /// Checks power-level cap and non-creator self-lockout before sending permission updates.
 pub fn validate_permissions_draft(
     details: &RoomDetails,
-    draft: &RoomPermissions,
+    draft: &PermissionsEdit,
 ) -> Result<(), String> {
     if !details.settings_power.can_permissions {
         return Err("You do not have permission to edit room permissions.".to_owned());
     }
     for action in PermAction::ALL {
-        let value = action.get(draft);
-        if value != action.get(&details.permissions)
+        let value = action.get(&draft.next);
+        if value != action.get(&draft.shown)
             && !details.own_is_creator
             && value > details.own_power_level
         {
@@ -1775,8 +1776,11 @@ pub fn validate_permissions_draft(
     }
     let effective_pl_req = if details.permissions.explicit_power_levels_rule {
         details.permissions.power_levels_event_level
+    } else if draft.next.change_settings == draft.shown.change_settings {
+        // Left alone, it stays what it is by now.
+        details.permissions.change_settings
     } else {
-        draft.change_settings
+        draft.next.change_settings
     };
     if !details.own_is_creator && effective_pl_req > details.own_power_level {
         return Err("That change would lock you out of editing room permissions.".to_owned());
@@ -1834,7 +1838,7 @@ pub enum SettingSubview {
         notice: Option<String>,
     },
     Permissions {
-        draft: RoomPermissions,
+        draft: PermissionsEdit,
         selected: usize,
         error: Option<String>,
     },
@@ -2416,7 +2420,8 @@ impl InfoPopup {
                 row == InfoRow::RemoveFromSpace && self.in_space.as_ref().is_some_and(this)
             }
             Confirm::RemoveChild(room_id) => {
-                self.can_edit_children() && self.child(row).is_some_and(|it| it.room_id == *room_id)
+                let this = |it: &SpaceChild| it.room_id == *room_id;
+                known && self.can_edit_children() && self.child(row).is_some_and(this)
             }
         }
     }
@@ -2450,11 +2455,12 @@ impl InfoPopup {
         self.role_chooser = None;
     }
 
-    /// What is typed where typing goes while a row or an address may ask something.
-    pub fn typed(&self) -> &str {
+    /// What is typed where typing goes while a row or an address may ask something, and which
+    /// field or button of the page has the focus.
+    pub fn typed(&self) -> (&str, usize) {
         match &self.setting_view {
-            Some(SettingSubview::Addresses { input, .. }) => input.as_str(),
-            _ => self.filter.as_str(),
+            Some(SettingSubview::Addresses { input, focus, .. }) => (input.as_str(), *focus),
+            _ => (self.filter.as_str(), 0),
         }
     }
 
@@ -3033,7 +3039,7 @@ impl InfoPopup {
             Some(SettingSubview::Permissions { draft, .. })
                 if !details.settings_power.can_permissions =>
             {
-                *draft = details.permissions;
+                *draft = PermissionsEdit::of(details.permissions);
             }
             _ => {}
         }
@@ -3112,11 +3118,12 @@ impl InfoPopup {
         self.reveal = true;
     }
 
-    /// The room list's view of the room changed (an invitation was accepted, say).
-    /// Returns whether the details have to be asked for again.
+    /// The room list's view of the room changed (an invitation was accepted, say). Returns
+    /// whether leaving it is something else now: "Decline", "Withdraw request" or "Leave".
     pub fn set_kind(&mut self, kind: RoomKind) -> bool {
         let was_pending = self.pending();
         let before = self.rows();
+        let another = self.kind != kind;
         self.kind = kind;
         if was_pending != self.pending() {
             self.editing = None;
@@ -3128,9 +3135,8 @@ impl InfoPopup {
             self.notice = None;
             self.rows_changed(&before);
             self.reveal = true;
-            return true;
         }
-        false
+        another && (was_pending || self.pending())
     }
 
     /// Whether the viewer can edit `setting` given cached details and power levels.
@@ -3794,6 +3800,11 @@ mod tests {
         assert!(!popup.question_stands(&question));
         popup.set_details(space_details(&["!new", "!a", "!b"], true));
         assert!(popup.question_stands(&question));
+        // Not known (any more), it goes by the defaults, and is as good as none.
+        let mut pending = space_details(&["!new", "!a", "!b"], true);
+        pending.permissions_pending = true;
+        popup.set_details(pending);
+        assert!(!popup.question_stands(&question));
         popup.set_details(space_details(&["!new", "!a"], true));
         assert!(!popup.question_stands(&question));
 
@@ -3976,7 +3987,12 @@ mod tests {
     fn an_accepted_invitation_becomes_a_room() {
         let mut popup = InfoPopup::new("!r:example.org", "Rats", RoomKind::Invite);
         assert!(!popup.set_kind(RoomKind::Invite));
+        // ("Withdraw request" is something else than "Decline".)
+        assert!(popup.set_kind(RoomKind::Knock));
+        assert!(!popup.set_kind(RoomKind::Knock));
         assert!(popup.set_kind(RoomKind::Room));
+        // One room or another, it is left in the same way.
+        assert!(!popup.set_kind(RoomKind::Favourite));
         assert_eq!(
             popup.rows(),
             [
@@ -4209,20 +4225,33 @@ mod tests {
             explicit_power_levels_rule: false,
             ..RoomPermissions::default()
         };
-        let mut too_high = perm_details.permissions;
-        too_high.ban = 100;
+        let mut too_high = PermissionsEdit::of(perm_details.permissions);
+        too_high.next.ban = 100;
         assert!(validate_permissions_draft(&perm_details, &too_high).is_err());
 
         // Without permission, validation refuses.
         perm_details.settings_power.can_permissions = false;
-        assert!(validate_permissions_draft(&perm_details, &perm_details.permissions).is_err());
+        let unchanged = PermissionsEdit::of(perm_details.permissions);
+        assert!(validate_permissions_draft(&perm_details, &unchanged).is_err());
 
         // Self-lockout when raising `change_settings` above own level even with lower PL cap check.
         perm_details.settings_power.can_permissions = true;
         perm_details.own_power_level = 75;
-        let mut ok_mod = perm_details.permissions;
-        ok_mod.ban = 50;
+        let mut ok_mod = PermissionsEdit::of(perm_details.permissions);
+        ok_mod.next.ban = 50;
         assert!(validate_permissions_draft(&perm_details, &ok_mod).is_ok());
+
+        // Another admin lowered one while the window was open: it was not raised here.
+        let mut left_alone = PermissionsEdit::of(RoomPermissions {
+            ban: 100,
+            change_settings: 100,
+            ..perm_details.permissions
+        });
+        left_alone.next.invite = 50;
+        assert_eq!(
+            validate_permissions_draft(&perm_details, &left_alone),
+            Ok(())
+        );
 
         // Creator bypasses numeric limits.
         perm_details.own_is_creator = true;
@@ -4496,7 +4525,7 @@ mod tests {
                 notice: Some("SECRET_NOTE".into()),
             },
             SettingSubview::Permissions {
-                draft: RoomPermissions::default(),
+                draft: PermissionsEdit::default(),
                 selected: 0,
                 error: Some("SECRET_ERR".into()),
             },

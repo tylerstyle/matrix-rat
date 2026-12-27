@@ -1268,6 +1268,7 @@ mod tests {
             }
             press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
             assert_eq!(begun(&app), "hello", "the first one asks");
+            app.is_seen();
             press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
             assert!(app.modal.is_none());
             if !made {
@@ -1290,6 +1291,7 @@ mod tests {
         let older = app.manage.requests_for_test();
         type_in(&mut app, "for bob");
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        app.is_seen();
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         chat_asked_for(&mut app, &mut commands);
         type_in(&mut app, "for cat");
@@ -1435,6 +1437,7 @@ mod tests {
         for upgrade in [false, true] {
             let (mut app, mut commands) = next_room_and_chat(upgrade, false);
             press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+            app.is_seen();
             press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
             assert!(app.modal.is_none(), "{:?}", app.modal);
             lists(&mut app, true, true);

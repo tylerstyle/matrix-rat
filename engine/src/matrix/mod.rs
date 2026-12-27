@@ -38,6 +38,7 @@ mod late_devices;
 mod late_members;
 mod latest;
 mod left;
+mod levels;
 mod manage;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod many_rooms;
@@ -120,7 +121,7 @@ pub use devices::{
     BackupUpload, DevicesCmd, DevicesEvent, ServerBackup, Session, SessionList, SessionTrust,
     SignOutOutcome,
 };
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzzing"))]
 pub use directory::PreviewJoinRule;
 pub use directory::{DirectoryPage, PreviewMembership, PublicRoom, RoomPreview};
 pub(crate) use drafts::below_stored;
@@ -128,7 +129,7 @@ pub(crate) use drafts::below_stored;
 pub use emotes::EmotePack;
 pub(crate) use emotes::clean_shortcode;
 pub use emotes::{CustomEmoji, EmoteCatalog, MAX_SHORTCODE_LEN, StickerItem, is_valid_mxc};
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzzing"))]
 pub use grant::CodeData;
 pub use grant::{GrantEnd, GrantStep, GrantSupport};
 pub use identity::{IdentityCmd, IdentityEvent, OWN_REPLACED, Watch as IdentityWatch};
@@ -143,8 +144,9 @@ pub use keywords::{KeywordsCmd, KeywordsEvent, MAX_KEYWORDS, shown_keywords};
 #[cfg(any(test, feature = "fuzzing"))]
 pub use manage::RoomSettingsPower;
 pub use manage::{
-    Change, ManageCmd, ManageEvent, MemberRole, NotifyLevel, RoomDetails, RoomHistory,
-    RoomImagePackInfo, RoomJoinRule, RoomKnockRequest, RoomMember, RoomPermissions, RoomRetention,
+    Change, ManageCmd, ManageEvent, MemberRole, NotifyLevel, PermissionsEdit, RoomDetails,
+    RoomHistory, RoomImagePackInfo, RoomJoinRule, RoomKnockRequest, RoomMember, RoomPermissions,
+    RoomRetention,
 };
 pub use notify::{FRESH as NOTICE_FRESH, Notice};
 pub use push::{PushCmd, PushEvent};
@@ -167,7 +169,7 @@ pub use search_history::HistoryRun;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use session::PlainHttp;
 pub use session::{ReauthKind, ReauthTarget};
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzzing"))]
 pub use source::EditVersion;
 pub use source::{
     EDIT_HISTORY_BUDGET, EditHistory, EditHistoryStop, EventSource, MAX_EDIT_PAGES,

@@ -248,6 +248,15 @@ impl PreviewStore {
     }
 }
 
+#[cfg(all(test, not(target_family = "wasm")))]
+crate::app::fresh::fields!(PreviewStore {
+    slots,
+    order,
+    queue,
+    loading,
+    rev,
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -73,13 +73,14 @@ impl App {
     /// After the user's `input`; `asked`: the window asked before it whether the message goes.
     /// Whatever else is done than leaving again takes that back.
     pub(super) fn message_used(&mut self, input: Input, asked: bool) {
+        let pressed = std::mem::take(&mut self.asking.was_pressed);
         if input == Input::Other {
             return;
         }
         if input != Input::Click {
             self.manage.leaving.anyway = false;
         }
-        if asked && self.asks_to_drop() && !self.asking.was_pressed {
+        if asked && self.asks_to_drop() && !pressed {
             self.asking.withdraw();
         }
     }
@@ -369,6 +370,7 @@ mod tests {
             }
             press(&mut app, KeyCode::Esc);
             assert_eq!(message(&app), "see you", "{fails}");
+            app.is_seen();
             press(&mut app, KeyCode::Esc);
             assert!(app.modal.is_none(), "{fails}: {:?}", app.modal);
             assert!(app.composer.is_empty(), "{fails}");
@@ -399,11 +401,13 @@ mod tests {
         for (what, does) in does {
             let (mut app, _commands) = begun("see you");
             press(&mut app, KeyCode::Esc);
+            app.is_seen();
             assert!(app.asks_to_drop(), "{what}");
             does(&mut app);
             assert!(!app.asks_to_drop(), "{what}");
             press(&mut app, KeyCode::Esc);
             assert!(message(&app).starts_with("see you"), "{what}");
+            app.is_seen();
             press(&mut app, KeyCode::Esc);
             assert!(app.modal.is_none(), "{what}");
         }
@@ -418,12 +422,38 @@ mod tests {
         assert!(app.asks_to_drop());
     }
 
+    /// The window has no room at all: nobody can read what the next Esc would do, so it does
+    /// not do it, and the status line says why. In a larger one it asks, and goes.
+    #[test]
+    fn a_message_does_not_go_from_a_window_that_cannot_ask() {
+        let (mut app, _commands) = begun("see you");
+        let mut screen = |app: &mut App, width, height| {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+            // (What was told shows with the next frame.)
+            terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+            terminal.backend().to_string()
+        };
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Esc);
+            let text = screen(&mut app, 21, 6);
+            assert!(text.contains("No room to ask"), "{text}");
+            assert_eq!(message(&app), "see you");
+        }
+        press(&mut app, KeyCode::Esc);
+        let text = screen(&mut app, 22, 7);
+        assert!(text.contains("Esc again drops"), "{text}");
+        press(&mut app, KeyCode::Esc);
+        assert!(app.modal.is_none(), "{text}");
+    }
+
     /// A key that is held down comes again and again: that is one Esc.
     #[test]
     fn esc_held_down_only_asks() {
         let (mut app, _commands) = begun("see you");
         press(&mut app, KeyCode::Esc);
         for _ in 0..5 {
+            app.is_seen();
             held(&mut app, KeyCode::Esc);
             assert_eq!(message(&app), "see you");
             assert!(app.asks_to_drop());
@@ -695,6 +725,7 @@ mod tests {
             assert_eq!(app.composer_text(), "see you");
             press(&mut app, KeyCode::Esc);
             assert!(app.reload_held(), "it is still there");
+            app.is_seen();
             press(&mut app, KeyCode::Esc);
             assert!(!app.reload_held());
         }

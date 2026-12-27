@@ -26,8 +26,9 @@ use crate::manage::{
 use crate::matrix::{
     BackupStatus, DeviceTrust, DevicesCmd, DevicesEvent, EmoteCatalog, EmotePack, Identity,
     ManageCmd, ManageEvent, MatrixCmd, MatrixEvent, MatrixHandle, PastMessages, PreviewJoinRule,
-    PreviewMembership, RecoveryStatus, RoomDetails, RoomKnockRequest, RoomMember, RoomPreview,
-    Security, SpaceChild, SpaceDetails, StickerItem, SyncTrouble,
+    PreviewMembership, RecoveryStatus, RoomCategory, RoomDetails, RoomKnockRequest, RoomMember,
+    RoomPreview, RoomSummary, Security, SpaceChild, SpaceDetails, StickerItem, SyncTrouble,
+    UserProfile,
 };
 use crate::menu::Anchor;
 use crate::modal::{Modal, Setting, SettingsMenu};
@@ -2878,31 +2879,406 @@ fn the_row_that_asks_stays_where_it_is_when_a_line_comes_above_it() {
     }
 }
 
-/// In a window of any size it is asked with all of its words, or not at all.
+/// Whatever asks by a row, a button or an entry: highlighted in its window, with the key that
+/// asks and answers.
+fn everything_that_asks() -> Vec<(&'static str, Screen, KeyEvent)> {
+    const SIZE: (u16, u16) = (80, 24);
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    // The rows of a request with its reason and its buttons fill a low window.
+    let (_, mut request, del) = asking_rows()
+        .into_iter()
+        .find(|(what, ..)| *what == "a request")
+        .unwrap();
+    let Some(Modal::RoomInfo(info)) = &mut request.app.modal else {
+        panic!("room info");
+    };
+    let mut details = info.details.clone().unwrap();
+    details.knock_requests[0].reason = Some("I would like to come in, please. ".repeat(6));
+    info.set_details(details);
+    request.draw();
+    let mut menu = with_a_menu(SIZE);
+    let Some(Modal::Menu(entries)) = &mut menu.app.modal else {
+        panic!("a menu");
+    };
+    let asks = |item: &crate::menu::Item| item.confirm.is_some();
+    entries.select(entries.items.iter().position(asks).unwrap());
+    menu.draw();
+    let mut all = asking_about_people();
+    let keyword = |it: &(&str, Screen, KeyEvent)| it.0 == "a keyword";
+    all.extend(asking_rows().into_iter().filter(keyword));
+    all.push(("a request with its reason", request, del));
+    all.push(("an entry of a menu", menu, enter));
+    let log_out = |loses| with_losses(SIZE, false, Setting::Logout, loses);
+    all.push(("log out, with one loss", log_out(LOSES[0]), enter));
+    all.push(("log out, with all losses", log_out(LOSES[4]), enter));
+    all
+}
+
+/// The words in the open menu: it has no last line to go back by.
+fn words_where_it_asks(screen: &Screen) -> String {
+    if !matches!(screen.app.modal, Some(Modal::Menu(_))) {
+        return words_in_window(screen);
+    }
+    let rows = screen.text();
+    let words: Vec<&str> = rows.split_whitespace().collect();
+    words.join(" ")
+}
+
+/// In a window of any size it is asked with all of its words, or not at all: whether it was
+/// asked there, or in a larger one. Whoever is to choose the same role again sees it.
 #[test]
-fn a_question_about_people_is_asked_only_where_it_can_be_read() {
+fn a_question_is_open_only_where_it_can_be_read() {
     let mut asked = std::collections::BTreeMap::new();
+    let mut look = |what: &'static str, screen: &Screen, size: (u16, u16)| {
+        let text = format!("{what}, {size:?}\n{}", screen.text());
+        let words = words_where_it_asks(screen);
+        let (yes, no) = asked.entry(what).or_insert((0, 0));
+        let Some(question) = ui::question_words(&screen.app) else {
+            *no += 1;
+            for of_one in ["again to", "Again to", "again logs out", "again removes"] {
+                assert!(!words.contains(of_one), "{text}");
+            }
+            return;
+        };
+        *yes += 1;
+        assert!(words.contains(&question), "{question}: {text}");
+        let chooser = match &screen.app.modal {
+            Some(Modal::RoomInfo(info)) => info.role_chooser.as_ref(),
+            Some(Modal::UserInfo(popup)) => popup.role_chooser.as_ref(),
+            _ => None,
+        };
+        if let Some((level, role)) = chooser.and_then(RoleChooser::chosen) {
+            let role = format!("{role} ({level})");
+            assert!(words.contains(&role), "{role}: {text}");
+        }
+    };
     for size in [18, 22, 26, 30, 36, 41, 60, 80]
         .into_iter()
         .flat_map(|width| (5..=16).map(move |height| (width, height)))
     {
-        for (what, mut screen, key) in asking_about_people() {
+        for (what, mut screen, key) in everything_that_asks() {
             screen.resize(size);
             press_and_see(&mut screen, key);
-            let text = format!("{what}, {size:?}\n{}", screen.text());
-            let asks = ui::question_words(&screen.app);
-            let (yes, no) = asked.entry(what).or_insert((0, 0));
-            if let Some(words) = asks {
-                *yes += 1;
-                assert!(words_in_window(&screen).contains(&words), "{words}: {text}");
-            } else {
-                *no += 1;
-                assert!(!words_in_window(&screen).contains("again to"), "{text}");
+            look(what, &screen, size);
+            screen.resize((80, 24));
+            if ui::question_words(&screen.app).is_none() {
+                press_and_see(&mut screen, key);
             }
+            assert!(ui::question_words(&screen.app).is_some(), "{what}");
+            screen.resize(size);
+            look(what, &screen, size);
         }
     }
     let both = |(yes, no): &(i32, i32)| *yes > 0 && *no > 0;
     assert!(asked.values().all(both), "{asked:?}");
+}
+
+/// The window gets so low that the rows of the request fill it: no line is left to ask on, and
+/// what cannot be read any more is not answered by the next press.
+#[test]
+fn a_request_that_fills_the_window_is_not_declined_unseen() {
+    let mut asked = everything_that_asks().into_iter();
+    let (_, mut screen, del) = asked
+        .find(|(what, ..)| *what == "a request with its reason")
+        .unwrap();
+    for size in [(41, 8), (80, 8)] {
+        screen.resize((80, 24));
+        if ui::question_words(&screen.app).is_none() {
+            press_and_see(&mut screen, del);
+        }
+        assert!(ui::question_words(&screen.app).is_some(), "{size:?}");
+        screen.resize(size);
+        let text = screen.text();
+        assert!(text.contains("› Dave"), "{size:?}\n{text}");
+        assert_eq!(ui::question_words(&screen.app), None, "{size:?}\n{text}");
+        screen.sent();
+        press_and_see(&mut screen, del);
+        let sent = screen.sent();
+        assert!(sent.is_empty(), "{size:?}: {sent:?}");
+    }
+}
+
+/// What the server says of the person takes away what is asked: they are ignored now, or not
+/// any more, or a direct chat has come, which may be the one with them.
+#[test]
+fn news_of_somebody_end_what_is_asked_about_them() {
+    let ignored =
+        |ids: &[&str]| MatrixEvent::IgnoredUsers(ids.iter().map(|id| (*id).to_owned()).collect());
+    let bob: &[&str] = &["@bob:example.org"];
+    let eve: &[&str] = &["@eve:example.org"];
+    for (what, was, is) in [
+        ("ignored", eve, bob),
+        ("ignored in user info", eve, bob),
+        ("ignored", bob, eve),
+        ("ignored in user info", bob, eve),
+    ] {
+        let asking = asking_about_people().into_iter();
+        let (_, mut screen, key) = asking.into_iter().find(|it| it.0 == what).unwrap();
+        screen.app.on_matrix(ignored(was));
+        screen.draw();
+        press_and_see(&mut screen, key);
+        let asked = ui::question_words(&screen.app);
+        assert!(asked.is_some(), "{what}");
+        // The same list once more is no news.
+        screen.app.on_matrix(ignored(was));
+        screen.draw();
+        assert_eq!(ui::question_words(&screen.app), asked, "{what}");
+        screen.app.on_matrix(ignored(is));
+        screen.draw();
+        assert_eq!(ui::question_words(&screen.app), None, "{what}");
+        screen.sent();
+        press_and_see(&mut screen, key);
+        let sent = screen.sent();
+        assert!(sent.is_empty(), "{what}: {sent:?}");
+        assert!(ui::question_words(&screen.app).is_some(), "{what}");
+    }
+    for (window, mut screen, ask, _) in no_chat_yet() {
+        let room = |id: &str, direct| RoomSummary {
+            id: id.into(),
+            name: id.into(),
+            category: RoomCategory::Person,
+            direct,
+            encrypted: true,
+            notifications: 0,
+            server_notifications: 0,
+            mention: false,
+            mentions: 0,
+            unread: false,
+            marked_unread: false,
+            preview: None,
+            avatar: None,
+            alias: None,
+            muted: false,
+            call_participants: 0,
+            lineage: Default::default(),
+        };
+        let listed = |rooms: &[(&str, bool)]| {
+            let rooms = rooms.iter().map(|(id, direct)| room(id, *direct));
+            MatrixEvent::Rooms(rooms.collect())
+        };
+        let info = match &screen.app.modal {
+            Some(Modal::RoomInfo(info)) => info.room_id.clone(),
+            _ => "!cats:example.org".to_owned(),
+        };
+        let info = info.as_str();
+        let known = [(info, false), ("!carol:example.org", true)];
+        screen.app.on_matrix(listed(&known));
+        for (rooms, stays) in [
+            // One that was there, and one that is not a direct chat.
+            (vec![known[0], known[1]], true),
+            (vec![known[0], known[1], ("!new:example.org", false)], true),
+            (vec![known[0], known[1], ("!new:example.org", true)], false),
+        ] {
+            screen.draw();
+            if ui::question_words(&screen.app).is_none() {
+                screen.sent();
+                ask(&mut screen);
+                there_is_no_chat(&mut screen);
+            }
+            assert!(ui::question_words(&screen.app).is_some(), "{window}");
+            screen.app.on_matrix(listed(&rooms));
+            screen.draw();
+            let asks = ui::question_words(&screen.app).is_some();
+            assert_eq!(asks, stays, "{window}: {}", screen.text());
+        }
+    }
+}
+
+/// Somebody else has become an admin meanwhile: whoever gives it up is not the last one.
+#[test]
+fn the_last_admin_is_not_asked_any_more_once_there_is_another_one() {
+    for what in ["the last admin", "the last admin in user info"] {
+        for admins in [1, 2] {
+            let asking = asking_about_people().into_iter();
+            let (_, mut screen, key) = asking.into_iter().find(|it| it.0 == what).unwrap();
+            press_and_see(&mut screen, key);
+            assert!(ui::question_words(&screen.app).is_some(), "{what}");
+            let news = match &mut screen.app.modal {
+                Some(Modal::RoomInfo(info)) => {
+                    let mut details = info.details.clone().unwrap();
+                    details.admin_count = admins;
+                    for member in &mut details.members {
+                        member.role_editable = true;
+                    }
+                    MatrixEvent::Manage(ManageEvent::Info {
+                        room_id: info.room_id.clone(),
+                        result: Ok(Box::new(details)),
+                    })
+                }
+                Some(Modal::UserInfo(popup)) => {
+                    popup.request = 7;
+                    popup.initial_member = Some(RoomMember {
+                        role_editable: true,
+                        ..RoomMember::default()
+                    });
+                    MatrixEvent::UserProfile {
+                        request: 7,
+                        result: Ok(Box::new(UserProfile {
+                            user_id: popup.user_id.clone(),
+                            own_power_level: 100,
+                            admin_count: admins,
+                            ..UserProfile::default()
+                        })),
+                    }
+                }
+                _ => panic!("{what}"),
+            };
+            screen.app.on_matrix(news);
+            screen.draw();
+            let asks = ui::question_words(&screen.app).is_some();
+            assert_eq!(asks, admins == 1, "{what}: {admins}\n{}", screen.text());
+        }
+    }
+}
+
+/// Something is under way in the window: the role that is chosen is not taken until it is done.
+#[test]
+fn a_role_is_not_chosen_while_something_is_under_way() {
+    for what in ["the last admin", "the last admin in user info"] {
+        for admins in [1, 2] {
+            let asking = asking_about_people().into_iter();
+            let (_, mut screen, key) = asking.into_iter().find(|it| it.0 == what).unwrap();
+            let has = |screen: &mut Screen, busy| match &mut screen.app.modal {
+                Some(Modal::RoomInfo(info)) => {
+                    info.busy = busy;
+                    info.role_chooser.as_mut().unwrap().admin_count = admins;
+                }
+                Some(Modal::UserInfo(popup)) => {
+                    popup.busy = busy;
+                    popup.role_chooser.as_mut().unwrap().admin_count = admins;
+                }
+                _ => panic!("{what}"),
+            };
+            has(&mut screen, Some("Saving…"));
+            screen.draw();
+            screen.sent();
+            let option = match &screen.app.modal {
+                Some(Modal::RoomInfo(_)) => HitId::Do(Action::Manage(Click::RoleOption(1))),
+                _ => HitId::UserInfoRoleOption(1),
+            };
+            for clicked in [false, false, true, true] {
+                if clicked {
+                    click_on(&mut screen, option);
+                } else {
+                    press_and_see(&mut screen, key);
+                }
+                let sent = screen.sent();
+                assert!(sent.is_empty(), "{what}: {sent:?}");
+                assert_eq!(ui::question_words(&screen.app), None, "{what}");
+            }
+            has(&mut screen, None);
+            screen.draw();
+            press_and_see(&mut screen, key);
+            let asks = ui::question_words(&screen.app).is_some();
+            assert_eq!(asks, admins == 1, "{what}");
+            assert_eq!(screen.sent().is_empty(), asks, "{what}");
+        }
+    }
+}
+
+/// The focus goes on to the field or another button: what comes next is not about the address.
+#[test]
+fn a_question_about_an_address_goes_with_the_focus() {
+    for (code, back) in [
+        (KeyCode::Tab, KeyCode::BackTab),
+        (KeyCode::BackTab, KeyCode::Tab),
+        (KeyCode::Right, KeyCode::Left),
+    ] {
+        let asking = asking_about_people().into_iter();
+        let (_, mut screen, del) = asking.into_iter().find(|it| it.0 == "an address").unwrap();
+        press_and_see(&mut screen, del);
+        assert!(ui::question_words(&screen.app).is_some(), "{code:?}");
+        screen.key(code);
+        assert_eq!(ui::question_words(&screen.app), None, "{code:?}");
+        screen.key(back);
+        assert_eq!(ui::question_words(&screen.app), None, "{code:?}");
+        screen.sent();
+        press_and_see(&mut screen, del);
+        let sent = screen.sent();
+        assert!(sent.is_empty(), "{code:?}: {sent:?}");
+        press_and_see(&mut screen, del);
+        assert_eq!(screen.sent().len(), 1, "{code:?}");
+    }
+}
+
+/// Only the address that is highlighted is asked about, and not where another one stood a
+/// moment ago.
+#[test]
+fn an_address_is_asked_about_where_it_is_highlighted_and_was_seen() {
+    let clock = GivenClock::start();
+    let asking = asking_about_people().into_iter();
+    let (_, mut screen, _) = asking.into_iter().find(|it| it.0 == "an address").unwrap();
+    let delete = |at| Action::Manage(Click::AddressDeleteLocal(at));
+    let addresses = |screen: &mut Screen, change: fn(&mut RoomDetails)| {
+        let Some(Modal::RoomInfo(info)) = &mut screen.app.modal else {
+            panic!("room info");
+        };
+        let mut details = info.details.clone().unwrap();
+        change(&mut details);
+        info.set_details(details);
+    };
+    addresses(&mut screen, |it| {
+        it.local_aliases.push("#z:example.org".into());
+        it.own_homeserver = None;
+    });
+    screen.draw();
+    clock.pass(GUARD);
+    let list = match &screen.app.modal {
+        Some(Modal::RoomInfo(info)) => {
+            crate::manage::address_entries(info.details.as_ref().unwrap())
+        }
+        _ => panic!("room info"),
+    };
+    let z = list.iter().position(|it| it.alias == "#z:example.org");
+    assert_ne!(z, Some(3));
+    screen.app.perform(delete(z.unwrap()));
+    screen.draw();
+    assert_eq!(ui::question_words(&screen.app), None, "{}", screen.text());
+    screen.app.perform(delete(3));
+    screen.draw();
+    assert!(
+        ui::question_words(&screen.app).is_some(),
+        "{}",
+        screen.text()
+    );
+    // The list has changed under the finger.
+    screen.app.on_event(InputEvent::Key(KeyEvent::new(
+        KeyCode::Esc,
+        KeyModifiers::NONE,
+    )));
+    addresses(&mut screen, |it| {
+        it.local_aliases.insert(0, "#a:example.org".into());
+    });
+    let Some(Modal::RoomInfo(info)) = &screen.app.modal else {
+        panic!("room info");
+    };
+    let Some(SettingSubview::Addresses { selected, .. }) = &info.setting_view else {
+        panic!("addresses");
+    };
+    let at = *selected;
+    screen.app.perform(delete(at));
+    screen.draw();
+    assert_eq!(ui::question_words(&screen.app), None, "{}", screen.text());
+}
+
+/// "c" copies who it is about: that is no answer, and what it says can be read.
+#[test]
+fn copying_an_id_takes_the_question_back() {
+    let asking = asking_about_people().into_iter();
+    let (_, mut screen, enter) = asking
+        .into_iter()
+        .find(|it| it.0 == "ignored in user info")
+        .unwrap();
+    press_and_see(&mut screen, enter);
+    assert!(ui::question_words(&screen.app).is_some());
+    screen.key(KeyCode::Char('c'));
+    assert_eq!(ui::question_words(&screen.app), None);
+    let words = words_in_window(&screen);
+    assert!(words.contains("Copied Matrix ID"), "{words}");
+    screen.sent();
+    press_and_see(&mut screen, enter);
+    let sent = screen.sent();
+    assert!(sent.is_empty(), "{sent:?}");
 }
 
 /// It is about somebody, not about a line of the list. News from the server that leave them
@@ -2977,25 +3353,29 @@ fn typing_takes_a_question_about_people_back() {
             if what.contains("user info") || what.contains("admin") {
                 continue;
             }
-            press(&mut screen, key);
-            screen.draw();
-            // Tab leads to the field of an address, and answers nothing.
-            for _ in 0..8 {
-                assert!(
-                    ui::question_words(&screen.app).is_some(),
-                    "{what}\n{}",
-                    screen.text()
-                );
-                match &screen.app.modal {
-                    Some(Modal::RoomInfo(info)) => match &info.setting_view {
-                        Some(SettingSubview::Addresses { focus: 1.., .. }) => {
-                            screen.key(KeyCode::Tab);
-                        }
-                        _ => break,
-                    },
-                    _ => panic!("room info"),
+            if what == "an address" {
+                // Del in the field for an address is for what is typed: the button asks there.
+                for _ in 0..8 {
+                    let Some(Modal::RoomInfo(info)) = &screen.app.modal else {
+                        panic!("room info");
+                    };
+                    let view = &info.setting_view;
+                    if matches!(view, Some(SettingSubview::Addresses { focus: 0, .. })) {
+                        break;
+                    }
+                    screen.key(KeyCode::Tab);
                 }
+                let delete = Action::Manage(Click::AddressDeleteLocal(3));
+                click_on(&mut screen, HitId::Do(delete));
+            } else {
+                press(&mut screen, key);
             }
+            screen.draw();
+            assert!(
+                ui::question_words(&screen.app).is_some(),
+                "{what}\n{}",
+                screen.text()
+            );
             screen.app.on_event(typed.clone());
             assert_eq!(ui::question_words(&screen.app), None, "{what}: {typed:?}");
             screen.key(KeyCode::Backspace);

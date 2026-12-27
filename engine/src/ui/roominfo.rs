@@ -1688,7 +1688,7 @@ pub(super) fn more_after(listed_to: usize, total: usize) -> &'static str {
 /// Where the row that asks stands, and the question `prompt` beside it, in a window of
 /// `height` rows of `room` columns. The row stays where it was (`stay`), or else is brought
 /// into view. Of the list: the line that row is, the line it goes from now, all its lines.
-/// `None` where the keys the question names cannot be read whole.
+/// `None` where the keys the question names cannot be read whole, or have no row at all.
 pub(super) fn ask(
     prompt: &str,
     room: usize,
@@ -2470,8 +2470,12 @@ fn wrap_words(text: &str, max: usize) -> Vec<String> {
 }
 
 /// Wraps a Room Info hint across up to `max_rows` rows of `room` columns while keeping
-/// `more` (`" ↓ more"` or `""`) right-aligned in its own slot on the final row.
+/// `more` (`" ↓ more"` or `""`) right-aligned in its own slot on the final row. Where there is
+/// no row for it, there is no line of it.
 fn wrap_hint_with_more(text: &str, room: usize, more: &str, max_rows: usize) -> Vec<String> {
+    if max_rows == 0 {
+        return Vec::new();
+    }
     let more_w = width(more);
     let last_space = room.saturating_sub(more_w);
     if text.is_empty() || max_rows <= 1 || room == 0 {
@@ -3786,7 +3790,8 @@ pub(super) fn last_admin(touch: bool) -> &'static str {
 /// Inline role picker drawn on the last `rows` rows of `area` in Room Info and User Info.
 /// In a low window the line above it goes first; then the options scroll, and the heading
 /// goes where the chosen one needs its row. What is asked about the last admin takes the
-/// heading's row, so that the option to choose again stays where it is.
+/// heading's row, so that the option to choose again stays where it is. Without that row it is
+/// not asked: whoever answers sees what they choose.
 pub(super) fn draw_role_chooser(
     frame: &mut Frame,
     app: &mut App,
@@ -3804,13 +3809,12 @@ pub(super) fn draw_role_chooser(
         .iter()
         .filter(|(index, _)| *index == chooser.selected)
         .count();
+    let heading = whole || rows > chosen;
     // Asked only where the words have room, but for the end of the line.
     let question = format!("{} to demote yourself.", last_admin(app.key_bar));
     let question = fit(&question, room);
-    let asks = rows > 0
-        && matches!(app.question(), Some(About::LastAdmin { .. }))
+    let asks = matches!(app.question(), Some(About::LastAdmin { .. }))
         && question.starts_with(last_admin(app.key_bar));
-    let heading = whole || asks || rows > chosen;
     let shown = rows.saturating_sub(usize::from(whole) + usize::from(heading));
     if whole {
         prompt_rule(frame, theme, area, rows as u16);
@@ -5444,7 +5448,7 @@ fn draw_permissions_subview(
     theme: &Theme,
     area: Rect,
     info: &InfoPopup,
-    draft: &crate::matrix::RoomPermissions,
+    draft: &crate::matrix::PermissionsEdit,
     selected: usize,
     error: Option<&str>,
 ) {
@@ -5530,7 +5534,7 @@ fn draw_permissions_subview(
     {
         let r = row(inner, list_y + offset as u16);
         let is_sel = selected == row_idx;
-        let val = action.get(draft);
+        let val = action.get(&draft.next);
         let mut x = r.x;
         let marker = if is_sel { "› " } else { "  " };
         let label = format!("{:<17}", action.label());
@@ -5683,8 +5687,67 @@ mod tests {
 
     use super::*;
     use crate::app::question::About;
-    use crate::matrix::RoomDetails;
+    use crate::matrix::{RoomDetails, RoomMember};
     use crate::modal::Modal;
+
+    /// However few rows the list of roles has: whoever is asked whether to give up the last
+    /// admin reads the whole of the role they choose.
+    #[test]
+    fn the_last_admin_is_asked_beside_the_whole_of_the_role_they_choose() {
+        const WIDTH: u16 = 30;
+        let me = RoomMember {
+            user_id: "@alice:example.org".into(),
+            name: "Alice".into(),
+            power_level: 100,
+            own: true,
+            ..RoomMember::default()
+        };
+        let mut chooser = RoleChooser::new(&me, true, 100, 1);
+        for (label, chosen) in [("Guard", 1), ("Guard of the house and all its rooms", 2)] {
+            chooser.options = vec![(100, "Admin"), (50, label), (0, "Member")];
+            chooser.selected = 1;
+            let lines = role_lines(&chooser, WIDTH.into());
+            let own: Vec<&String> = lines
+                .iter()
+                .filter(|it| it.0 == 1)
+                .map(|it| &it.1)
+                .collect();
+            assert_eq!(own.len(), chosen);
+            let mut asked = Vec::new();
+            for rows in 0..=8 {
+                let mut app = App::demo();
+                let mut info =
+                    InfoPopup::new("!room:example.org", "Room", crate::model::RoomKind::Room);
+                info.role_chooser = Some(chooser.clone());
+                app.modal = Some(Modal::RoomInfo(Box::new(info)));
+                app.set_window_asks(Some(About::LastAdmin {
+                    user_id: me.user_id.clone(),
+                    level: 50,
+                }));
+                let mut terminal = Terminal::new(TestBackend::new(WIDTH, 10)).unwrap();
+                let theme = app.theme.clone();
+                let mut list = chooser.clone();
+                let hit = HitId::UserInfoRoleOption;
+                terminal
+                    .draw(|frame| {
+                        let area = frame.area();
+                        draw_role_chooser(frame, &mut app, &theme, area, rows, &mut list, hit);
+                    })
+                    .unwrap();
+                app.question_frame_done();
+                if app.question().is_none() {
+                    continue;
+                }
+                asked.push(rows);
+                let text = terminal.backend().to_string();
+                assert!(text.contains(last_admin(false)), "{rows}\n{text}");
+                for line in &own {
+                    assert!(text.contains(line.as_str()), "{rows}\n{text}");
+                }
+            }
+            assert_eq!(asked, (chosen + 1..=8).collect::<Vec<_>>(), "{label}");
+        }
+    }
 
     /// A newline or a tab in a hint ends a word as a space does, and no blank line and no
     /// orphan comes of it.
@@ -6404,7 +6467,7 @@ mod tests {
     fn a_button_tab_reaches_in_a_room_setting_is_drawn_at_every_width_of_a_phone() {
         use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
         use crate::lineedit::LineEdit;
-        use crate::matrix::RoomPermissions;
+        use crate::matrix::PermissionsEdit;
         use crate::platform::Platform;
 
         let focused = |app: &App| -> Option<usize> {
@@ -6489,7 +6552,7 @@ mod tests {
                     "permissions",
                     2,
                     SettingSubview::Permissions {
-                        draft: RoomPermissions::default(),
+                        draft: PermissionsEdit::default(),
                         selected: 0,
                         error: None,
                     },
@@ -6620,7 +6683,7 @@ mod tests {
     #[test]
     fn every_room_setting_subview_stays_usable_in_short_windows() {
         use crate::lineedit::LineEdit;
-        use crate::matrix::{KnownRules, RoomPermissions};
+        use crate::matrix::{KnownRules, PermissionsEdit};
         use crate::platform::Platform;
 
         let sample_spaces = vec![
@@ -7182,7 +7245,7 @@ mod tests {
                     let (app, inner, lines) = render_setting_subview(
                         base.clone(),
                         SettingSubview::Permissions {
-                            draft: RoomPermissions::default(),
+                            draft: PermissionsEdit::default(),
                             selected: sel,
                             error: None,
                         },
@@ -7229,7 +7292,7 @@ mod tests {
                         let (app, inner, lines) = render_setting_subview(
                             ro.clone(),
                             SettingSubview::Permissions {
-                                draft: RoomPermissions::default(),
+                                draft: PermissionsEdit::default(),
                                 selected: sel,
                                 error: None,
                             },
@@ -7777,7 +7840,7 @@ mod tests {
                 notice: None,
             },
             SettingSubview::Permissions {
-                draft: crate::matrix::RoomPermissions::default(),
+                draft: crate::matrix::PermissionsEdit::default(),
                 selected: 0,
                 error: None,
             },

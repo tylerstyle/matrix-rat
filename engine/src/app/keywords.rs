@@ -523,6 +523,7 @@ mod tests {
         app.on_event(key(KeyCode::Delete));
         assert_eq!(app.window_asks(), Some(About::Keyword("gamma".into())));
         assert!(sent(&mut commands).is_empty());
+        app.is_seen();
         app.on_event(key(KeyCode::Delete));
         let asked = sent(&mut commands);
         let [KeywordsCmd::Remove { request, keyword }] = &asked[..] else {
@@ -636,6 +637,7 @@ mod tests {
         assert_eq!(keywords(&app), ["lunch", "Release", "sliding sync"]);
         app.on_event(key(KeyCode::Up));
         app.on_event(key(KeyCode::Delete));
+        app.is_seen();
         app.on_event(key(KeyCode::Delete));
         assert_eq!(keywords(&app), ["Release", "sliding sync"]);
         // It is still so when opened again.

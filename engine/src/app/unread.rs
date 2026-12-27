@@ -711,6 +711,16 @@ impl App {
     }
 }
 
+#[cfg(all(test, not(target_family = "wasm")))]
+crate::app::fresh::fields!(Unread {
+    line,
+    read,
+    wishes,
+    pending_mark,
+    catching_up,
+    caught_up_at,
+});
+
 #[cfg(test)]
 mod tests {
     use ratatui::Terminal;
