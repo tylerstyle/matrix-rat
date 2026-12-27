@@ -212,7 +212,7 @@ impl CryptoHandle {
             return;
         };
         if let Err(err) = inner.room_left(room).await {
-            tracing::warn!(why = %crate::logsafe::kind_any(&err.into()), "could not note that a room was left");
+            tracing::warn!(why = %crate::logsafe::kind(&err), "could not note that a room was left");
         }
     }
 
