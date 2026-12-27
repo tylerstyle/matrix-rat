@@ -162,15 +162,11 @@ impl CryptoHandle {
         true
     }
 
-    /// Tells the SDK how many one-time keys the server has of this device, as an answer to an
-    /// upload of its keys says: it makes new ones where there are too few, and sends them with
-    /// the encryption sync's next request. It believes the last number it heard, and a server
-    /// that forgot the device need not say by itself that there are none. `false` where there
-    /// is no way to.
-    pub(super) async fn one_time_keys_left(
-        &self,
-        left: &BTreeMap<OneTimeKeyAlgorithm, UInt>,
-    ) -> bool {
+    /// Tells the SDK that the server has no one-time keys of this device: it keeps that in its
+    /// store, makes new ones, and sends them with the encryption sync's next request. It
+    /// believes the last number it heard, and a server that forgot the device need not say by
+    /// itself that there are none. `false` where there is no way to.
+    pub(super) async fn no_one_time_keys_left(&self) -> bool {
         let Some(inner) = self.inner.as_ref().and_then(Weak::upgrade) else {
             return false;
         };
@@ -178,10 +174,12 @@ impl CryptoHandle {
         let Some(machine) = machine.as_ref() else {
             return false;
         };
+        // (Named: a kind that is not is no news to the SDK.)
+        let none = BTreeMap::from([(OneTimeKeyAlgorithm::SignedCurve25519, UInt::from(0u32))]);
         let changes = EncryptionSyncChanges {
             to_device_events: Vec::new(),
             changed_devices: &DeviceLists::new(),
-            one_time_keys_counts: left,
+            one_time_keys_counts: &none,
             unused_fallback_keys: None,
             next_batch_token: None,
         };

@@ -75,10 +75,12 @@ pub struct Trouble {
     pub old_keys: usize,
     /// It takes no signatures.
     pub no_signatures: bool,
-    /// It takes no device's own keys.
-    pub no_device_keys: bool,
-    /// It takes them, and does not give them out.
+    /// To a device's own keys it says no with this status.
+    pub refuses_device_keys: Option<u16>,
+    /// It says that it takes them, and does not have them.
     pub drops_device_keys: bool,
+    /// Whatever it does with them, it answers that it is in trouble.
+    pub unsure_of_device_keys: bool,
     /// Asked for the account's keys, it answers nothing at all.
     pub silent_keys: bool,
     /// It does not say which keys the account has.
@@ -103,6 +105,8 @@ pub struct State {
     queries: usize,
     /// The devices' own keys, each time that they were sent.
     pub sent_keys: Vec<Value>,
+    /// How often one-time keys were sent.
+    pub one_time_keys: usize,
     /// How many syncs of a whole app it answered.
     syncs: usize,
     /// `master_key`, `self_signing_key` and `user_signing_key`.
@@ -228,20 +232,30 @@ impl State {
             }));
         }
         if path.ends_with("/keys/upload") {
+            let one_time = body["one_time_keys"].as_object();
+            self.one_time_keys += usize::from(one_time.is_some_and(|keys| !keys.is_empty()));
             if let Some(id) = body["device_keys"]["device_id"].as_str() {
                 self.sent_keys.push(body["device_keys"].clone());
-                if self.trouble.no_device_keys {
-                    return Some(refused());
-                }
-                if self.trouble.drops_device_keys {
-                    return json(json!({ "one_time_key_counts": {} }));
+                if let Some(status) = self.trouble.refuses_device_keys {
+                    let why = match status {
+                        401 => "M_UNKNOWN_TOKEN",
+                        429 => "M_LIMIT_EXCEEDED",
+                        _ => "M_FORBIDDEN",
+                    };
+                    let why = json!({ "errcode": why, "error": "-" });
+                    return Some(Reply::Status(status, why.to_string()));
                 }
                 let there = if self.trouble.late_keys > 0 {
                     &mut self.coming
                 } else {
                     &mut self.devices
                 };
-                there.insert(id.to_owned(), body["device_keys"].clone());
+                if !self.trouble.drops_device_keys {
+                    there.insert(id.to_owned(), body["device_keys"].clone());
+                }
+                if self.trouble.unsure_of_device_keys {
+                    return Some(Reply::Status(502, String::new()));
+                }
             }
             return json(json!({ "one_time_key_counts": { "signed_curve25519": 50 } }));
         }

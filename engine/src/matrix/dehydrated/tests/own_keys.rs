@@ -5,7 +5,10 @@ use std::time::Duration;
 
 use super::house::{APP, House, Trouble};
 use super::start::{App, ends, goes_on};
-use crate::matrix::{MatrixEvent, MatrixEventRx, OwnKeys, SecretStoreMode, WorkerOptions};
+use crate::matrix::verify::tests::wait_for;
+use crate::matrix::{
+    MatrixEvent, MatrixEventRx, MatrixHandle, OwnKeys, SecretStoreMode, WorkerOptions,
+};
 
 /// Everything the app is told of its own keys while the server answers `syncs` more syncs, each
 /// thing once.
@@ -19,6 +22,14 @@ async fn told(house: &House, events: &mut MatrixEventRx, syncs: usize) -> Vec<Ow
     }
     all.dedup();
     all
+}
+
+/// The app, which does not wait between its questions whether the keys have arrived.
+fn quick(app: &App) -> (MatrixHandle, MatrixEventRx) {
+    app.starts_with(WorkerOptions {
+        sign_pauses: &[Duration::ZERO; 3],
+        ..WorkerOptions::agent(SecretStoreMode::File)
+    })
 }
 
 /// An app that has logged in at `house` and was closed again, and the keys it sent.
@@ -35,18 +46,20 @@ async fn closed(house: &House, name: &str) -> (App, serde_json::Value) {
 }
 
 /// The server forgot the device, and its login is taken: the next start sends the same keys
-/// once. After that nothing is sent, nor said.
+/// once, and new one-time keys. After that nothing is sent, nor said.
 #[tokio::test(flavor = "multi_thread")]
 async fn keys_that_the_server_lost_are_sent_again_once_at_the_next_start() {
     let house = House::open().await;
     let (app, own) = closed(&house, "keys-lost").await;
     house.state().devices.remove(APP);
+    let one_time_keys = house.state().one_time_keys;
     let (handle, mut events) = app.starts();
     let all = told(&house, &mut events, 12).await;
     assert_eq!(all.last(), Some(&OwnKeys::SentAgain), "{all:?}");
     ends(handle, events).await;
     {
         let state = house.state();
+        assert_eq!(state.one_time_keys, one_time_keys + 1);
         assert_eq!(state.sent_keys.len(), 1);
         assert_eq!(state.sent_keys[0]["keys"], own["keys"], "the same device");
         assert_eq!(state.devices[APP]["keys"], own["keys"]);
@@ -56,7 +69,28 @@ async fn keys_that_the_server_lost_are_sent_again_once_at_the_next_start() {
         assert_eq!(told(&house, &mut events, 8).await, [OwnKeys::There]);
         ends(handle, events).await;
     }
-    assert_eq!(house.state().sent_keys.len(), 1, "not again");
+    let state = house.state();
+    assert_eq!(state.sent_keys.len(), 1, "not again");
+    assert_eq!(state.one_time_keys, one_time_keys + 1, "nor these");
+}
+
+/// The server has taken the keys, and its answer is lost: they are found there all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn keys_that_arrived_without_an_answer_are_there_again() {
+    let house = House::open().await;
+    let (app, _) = closed(&house, "keys-unsure").await;
+    house.state().devices.remove(APP);
+    let one_time_keys = house.state().one_time_keys;
+    house.trouble(Trouble {
+        unsure_of_device_keys: true,
+        ..Trouble::default()
+    });
+    let (handle, mut events) = app.starts();
+    let all = told(&house, &mut events, 12).await;
+    assert_eq!(all.last(), Some(&OwnKeys::SentAgain), "{all:?}");
+    ends(handle, events).await;
+    let state = house.state();
+    assert_eq!(state.one_time_keys, one_time_keys + 1);
 }
 
 /// Of a first login the server can say for a moment that it has no keys, as they are on their
@@ -76,20 +110,59 @@ async fn a_first_login_is_not_taken_for_a_device_without_keys() {
     ends(handle, events).await;
 }
 
-/// The server says no: nothing more is sent, and the user is to be told.
+/// The server says no: nothing more is sent, and the user is to be told that only a new login
+/// helps. That is said for a clear no alone: a server in trouble, or one that wants to be asked
+/// later, gets them at the next start.
 #[tokio::test(flavor = "multi_thread")]
-async fn keys_that_the_server_does_not_take_again_are_lost() {
+async fn keys_are_called_lost_only_where_the_server_clearly_does_not_take_them() {
+    for (status, last) in [
+        (400, OwnKeys::Lost),
+        (403, OwnKeys::Lost),
+        (404, OwnKeys::Gone),
+        (429, OwnKeys::Gone),
+        (500, OwnKeys::Gone),
+    ] {
+        let house = House::open().await;
+        let (app, _) = closed(&house, &format!("keys-refused-{status}")).await;
+        house.state().devices.remove(APP);
+        house.trouble(Trouble {
+            refuses_device_keys: Some(status),
+            ..Trouble::default()
+        });
+        let (handle, mut events) = quick(&app);
+        let all = told(&house, &mut events, 12).await;
+        assert_eq!(all.last(), Some(&last), "{status}: {all:?}");
+        assert!(last == OwnKeys::Lost || !all.contains(&OwnKeys::Lost));
+        assert_eq!(house.state().sent_keys.len(), 1, "{status}: once");
+        ends(handle, events).await;
+    }
+}
+
+/// The session ends in the middle of it: the app says that, and nothing of its keys.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_end_of_the_session_is_no_word_about_the_keys() {
     let house = House::open().await;
-    let (app, _) = closed(&house, "keys-refused").await;
+    let (app, _) = closed(&house, "keys-ended").await;
     house.state().devices.remove(APP);
     house.trouble(Trouble {
-        no_device_keys: true,
+        refuses_device_keys: Some(401),
         ..Trouble::default()
     });
-    let (handle, mut events) = app.starts();
-    let all = told(&house, &mut events, 12).await;
-    assert_eq!(all.last(), Some(&OwnKeys::Lost), "{all:?}");
-    assert_eq!(house.state().sent_keys.len(), 1, "once");
+    let (handle, mut events) = quick(&app);
+    let mut all = Vec::new();
+    wait_for(&mut events, "the end of the session", |event| {
+        if let MatrixEvent::Security(now) = event {
+            all.push(now.own_keys);
+        }
+        matches!(
+            event,
+            MatrixEvent::NeedLogin { .. } | MatrixEvent::NeedReauth { .. }
+        )
+    })
+    .await;
+    let told = [OwnKeys::Lost, OwnKeys::SentAgain];
+    assert!(!all.iter().any(|own| told.contains(own)), "{all:?}");
+    assert_eq!(house.state().sent_keys.len(), 1);
     ends(handle, events).await;
 }
 
@@ -145,10 +218,10 @@ async fn without_an_answer_nothing_is_said_and_nothing_is_sent() {
     ends(handle, events).await;
 }
 
-/// The server takes the keys and does not show them (it may only be slow): that is not called
-/// mended, nor lost, and they are not sent twice.
+/// The server says that it has taken the keys, and clearly does not have them. They are not
+/// sent twice.
 #[tokio::test(flavor = "multi_thread")]
-async fn keys_that_do_not_show_up_are_neither_mended_nor_lost() {
+async fn keys_that_the_server_took_and_does_not_have_are_lost() {
     let house = House::open().await;
     let (app, _) = closed(&house, "keys-dropped").await;
     house.state().devices.remove(APP);
@@ -156,14 +229,34 @@ async fn keys_that_do_not_show_up_are_neither_mended_nor_lost() {
         drops_device_keys: true,
         ..Trouble::default()
     });
-    let (handle, mut events) = app.starts_with(WorkerOptions {
-        // (Over long before the last sync.)
-        sign_pauses: &[Duration::ZERO; 3],
-        ..WorkerOptions::agent(SecretStoreMode::File)
+    let (handle, mut events) = quick(&app);
+    let all = told(&house, &mut events, 12).await;
+    assert_eq!(all.last(), Some(&OwnKeys::Lost), "{all:?}");
+    assert_eq!(house.state().sent_keys.len(), 1);
+    ends(handle, events).await;
+}
+
+/// It was in trouble as they were sent, and does not have them: that is no clear word. The next
+/// start sends them again.
+#[tokio::test(flavor = "multi_thread")]
+async fn keys_that_a_server_in_trouble_did_not_take_go_with_the_next_start() {
+    let house = House::open().await;
+    let (app, _) = closed(&house, "keys-trouble").await;
+    house.state().devices.remove(APP);
+    house.trouble(Trouble {
+        drops_device_keys: true,
+        unsure_of_device_keys: true,
+        ..Trouble::default()
     });
+    let (handle, mut events) = quick(&app);
     let mut all = told(&house, &mut events, 12).await;
     all.retain(|own| *own != OwnKeys::There);
     assert_eq!(all, [OwnKeys::Gone]);
     assert_eq!(house.state().sent_keys.len(), 1);
+    ends(handle, events).await;
+    house.trouble(Trouble::default());
+    let (handle, mut events) = app.starts();
+    let all = told(&house, &mut events, 12).await;
+    assert_eq!(all.last(), Some(&OwnKeys::SentAgain), "{all:?}");
     ends(handle, events).await;
 }

@@ -11,15 +11,14 @@
 //! device they belong to, with a login that the server takes: one that was signed out and not
 //! logged in again gets no answer, and stays away.
 
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use matrix_sdk::ruma::api::client::keys::{get_keys, upload_keys};
-use matrix_sdk::ruma::{OneTimeKeyAlgorithm, UInt};
+use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::{Client, HttpError};
-use matrix_sdk_base::crypto::DeviceData;
+use matrix_sdk_base::crypto::CryptoStoreError;
 use matrix_sdk_base::crypto::types::DeviceKeys;
 use tokio::sync::Notify;
 
@@ -28,7 +27,10 @@ use super::recovery::sign_after_start;
 use crate::{logsafe, rt};
 
 /// All of it together, also when the server does not answer.
-const TIME: Duration = Duration::from_secs(20);
+const TIME: Duration = Duration::from_secs(30);
+
+/// For the keys to go up. They go once: whether they arrived is asked, not tried again.
+const UPLOAD: Duration = Duration::from_secs(10);
 
 /// Whether others can encrypt for this device, by what the server has of its keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -36,10 +38,11 @@ pub enum OwnKeys {
     /// It has them, or did not say that it does not.
     #[default]
     There,
-    /// It does not have them. (Being mended, or left to the next start.)
+    /// It said that it does not have them. (Being mended, or left to the next start.)
     Gone,
-    /// It does not have them, and does not take them again or has others in their place: this
-    /// device cannot be mended, only a login as a new one helps.
+    /// It said clearly that it does not take them again, or has something else in their place:
+    /// this device cannot be mended, only a login as a new one helps. (What is in no key backup
+    /// is lost with this one: never said for want of an answer.)
     Lost,
     /// It did not have them, and got them again in this session.
     SentAgain,
@@ -107,6 +110,7 @@ pub(super) async fn went_up_before(client: &Client, crypto: &CryptoHandle) -> bo
 enum OnServer {
     Ours,
     Nothing,
+    /// Something else, or something that nobody can read.
     Others,
 }
 
@@ -143,81 +147,124 @@ async fn look(
     found: &Found,
     pauses: &[Duration],
 ) {
-    let Some(own) = as_stored(client, crypto).await else {
+    // Another page has this device then, and looks for itself.
+    let fenced = || fenced.load(Ordering::SeqCst) || super::is_browser_write_fenced_any();
+    let Some(own) = stored(client, crypto).await else {
         return;
     };
     match on_server(client, &own).await {
         None | Some(OnServer::Ours) => return,
         Some(OnServer::Others) => {
             tracing::warn!(
-                "nobody can encrypt for this device: the server has other keys under its id. Log out and log in again"
+                "nobody can encrypt for this device: the server has other keys under its id. {ONLY_A_NEW_LOGIN}"
             );
             return found.set(OwnKeys::Lost);
         }
         Some(OnServer::Nothing) => found.set(OwnKeys::Gone),
     }
-    // Another page has this device now: it looks for itself.
-    if fenced.load(Ordering::SeqCst) {
+    if fenced() {
         return;
     }
-    let mut request = upload_keys::v3::Request::new();
-    request.device_keys = Some(own.as_device_keys().to_raw());
-    let left = match client.send(request).await {
-        Ok(answer) => answer.one_time_key_counts,
-        Err(err) if refused(&err) => {
-            tracing::warn!(
-                why = %logsafe::kind(&err),
-                "nobody can encrypt for this device: the server lost its keys and does not take them again. Log out and log in again"
-            );
-            return found.set(OwnKeys::Lost);
-        }
-        Err(err) => {
-            tracing::warn!(why = %logsafe::kind(&err), "the server lost this device's keys, and they could not be sent again");
-            return;
-        }
-    };
-    if !fenced.load(Ordering::SeqCst) && crypto.one_time_keys_left(&counted(left)).await {
+    // With the device its one-time keys went. Said before anything is sent: the SDK keeps it, so
+    // that they come back also if this ends between the upload and its answer.
+    if crypto.no_one_time_keys_left().await {
         found.hurry.notify_one();
     }
+    if fenced() {
+        return;
+    }
+    // The device's own keys and nothing else. (All others are the SDK's to send, which counts
+    // them.)
+    let mut request = upload_keys::v3::Request::new();
+    request.device_keys = Some(own.to_raw());
+    let once = client.request_config().disable_retry().timeout(UPLOAD);
+    let sent = client.send(request).with_request_config(once).await;
+    if let Err(err) = &sent {
+        tracing::warn!(why = %logsafe::kind(err), "the server lost this device's keys, and did not say that it has them again");
+    }
+    let taken = match sent.as_ref().map_err(refused) {
+        Ok(_) => true,
+        // The session ended, which is told in its own way.
+        Err(Some(401)) => return found.set(OwnKeys::There),
+        Err(Some(400 | 403)) => {
+            tracing::warn!("nobody can encrypt for this device. {ONLY_A_NEW_LOGIN}");
+            return found.set(OwnKeys::Lost);
+        }
+        // (They can have arrived all the same.)
+        Err(_) => false,
+    };
+    let mut there = None;
     for pause in pauses {
         rt::sleep(*pause).await;
-        match on_server(client, &own).await {
-            Some(OnServer::Ours) => {
-                tracing::warn!(
-                    "the server had lost this device's keys and has them again: what was sent meanwhile stays unreadable here, unless the key backup has its keys"
-                );
-                return found.set(OwnKeys::SentAgain);
-            }
-            // (Not `Lost`: it did take ours.)
-            Some(OnServer::Nothing | OnServer::Others) | None => {}
+        there = on_server(client, &own).await;
+        if there == Some(OnServer::Ours) {
+            tracing::warn!(
+                "the server had lost this device's keys and has them again: what was sent meanwhile stays unreadable here, unless the key backup has its keys"
+            );
+            return found.set(OwnKeys::SentAgain);
         }
     }
-    tracing::warn!("this device's keys were sent again, and the server does not show them yet");
+    if taken && there.is_some() {
+        tracing::warn!(
+            "nobody can encrypt for this device: the server took its keys and does not have them. {ONLY_A_NEW_LOGIN}"
+        );
+        return found.set(OwnKeys::Lost);
+    }
+    tracing::warn!(
+        "whether the server has this device's keys again is not known: the next start looks"
+    );
 }
 
-/// This device as its store has it: its keys with its own signature, and that of the account's
-/// identity if it has one.
-async fn as_stored(client: &Client, crypto: &CryptoHandle) -> Option<DeviceData> {
+/// For the log, where nobody is told in a window.
+const ONLY_A_NEW_LOGIN: &str = "Only a new login helps (log out, then log in); messages that are not in the key backup are lost with that";
+
+/// This device's keys as its stores have them, with its own signature, and that of the
+/// account's identity if it has one. They are what the account signs with, or they are not
+/// given.
+async fn stored(client: &Client, crypto: &CryptoHandle) -> Option<DeviceKeys> {
     let store = crypto.open(client)?;
-    match store
-        .get_device(client.user_id()?, client.device_id()?)
-        .await
-    {
-        Ok(own) => own,
+    let (user, device) = (client.user_id()?, client.device_id()?);
+    let both = async {
+        Ok((
+            store.load_account().await?,
+            store.get_device(user, device).await?,
+        ))
+    };
+    let both: Result<_, CryptoStoreError> = both.await;
+    let (account, known) = match both {
+        Ok((account, known)) => (account?, known),
         Err(err) => {
             tracing::warn!(why = %logsafe::kind_any(&err.into()), "could not read this device's own keys");
-            None
+            return None;
         }
+    };
+    let made = account.device_keys();
+    if made.user_id != user || made.device_id != device {
+        return None;
     }
+    // (As the account makes them, only its own signature is on them.)
+    let known = known.map(|known| known.as_device_keys().clone());
+    let own = known.filter(|known| is(known, &made)).unwrap_or(made);
+    own.check_self_signature().is_ok().then_some(own)
 }
 
-/// `None` where that cannot be told: the server did not answer, or not for itself.
-async fn on_server(client: &Client, own: &DeviceData) -> Option<OnServer> {
-    let (user, device) = (own.user_id(), own.device_id());
+/// `one` has the keys of the device `own`, and that device has signed them: without that nobody
+/// takes them.
+fn is(one: &DeviceKeys, own: &DeviceKeys) -> bool {
+    one.user_id == own.user_id
+        && one.device_id == own.device_id
+        && one.keys == own.keys
+        && one.check_self_signature().is_ok()
+}
+
+/// By the server's own words: the SDK keeps this device in its store as it is, whatever the
+/// server says of it. `None` where that cannot be told: there was no answer, or it was not the
+/// one for this account (the one server that is asked for is among those that failed).
+async fn on_server(client: &Client, own: &DeviceKeys) -> Option<OnServer> {
     let mut request = get_keys::v3::Request::new();
     request
         .device_keys
-        .insert(user.to_owned(), vec![device.to_owned()]);
+        .insert(own.user_id.clone(), vec![own.device_id.clone()]);
     let answer = match client.send(request).await {
         Ok(answer) => answer,
         Err(err) => {
@@ -228,73 +275,73 @@ async fn on_server(client: &Client, own: &DeviceData) -> Option<OnServer> {
     if !answer.failures.is_empty() {
         return None;
     }
-    let theirs = answer.device_keys.get(user).and_then(|all| all.get(device));
-    // (Nobody else can read what cannot be read here.)
-    let theirs = theirs.and_then(|keys| keys.deserialize_as_unchecked::<DeviceKeys>().ok());
-    Some(compare(own.as_device_keys(), theirs.as_ref()))
+    let theirs = answer.device_keys.get(&own.user_id);
+    let theirs = theirs.and_then(|all| all.get(&own.device_id));
+    Some(compare(own, theirs.map(Raw::cast_ref_unchecked)))
 }
 
-fn compare(own: &DeviceKeys, theirs: Option<&DeviceKeys>) -> OnServer {
-    let keys = |of: &DeviceKeys| (of.ed25519_key(), of.curve25519_key());
-    match theirs.map(keys) {
-        None | Some((None, _) | (_, None)) => OnServer::Nothing,
-        Some(theirs) if theirs == keys(own) => OnServer::Ours,
+fn compare(own: &DeviceKeys, theirs: Option<&Raw<DeviceKeys>>) -> OnServer {
+    match theirs.map(Raw::deserialize) {
+        None => OnServer::Nothing,
+        Some(Ok(theirs)) if is(&theirs, own) => OnServer::Ours,
         Some(_) => OnServer::Others,
     }
 }
 
-/// The server understood, and said no. Not where it is in trouble, wants to be asked later, or
-/// ended the session (which is told in its own way).
-fn refused(err: &HttpError) -> bool {
-    let status = err
-        .as_client_api_error()
-        .filter(|_| err.client_api_error_kind().is_some())
-        .map(|err| err.status_code.as_u16());
-    status.is_some_and(|status| (400..500).contains(&status) && !matches!(status, 401 | 408 | 429))
-}
-
-/// The one-time keys that the server says it has. A kind it does not name it has none of; the
-/// SDK takes that for no news.
-fn counted(mut left: BTreeMap<OneTimeKeyAlgorithm, UInt>) -> BTreeMap<OneTimeKeyAlgorithm, UInt> {
-    left.entry(OneTimeKeyAlgorithm::SignedCurve25519)
-        .or_default();
-    left
+/// The status with which the server said no; `None`: it was no word of a homeserver.
+fn refused(err: &HttpError) -> Option<u16> {
+    err.client_api_error_kind()?;
+    Some(err.as_client_api_error()?.status_code.as_u16())
 }
 
 #[cfg(test)]
 mod tests {
     use matrix_sdk::ruma::{device_id, user_id};
     use matrix_sdk_base::crypto::olm::Account;
+    use serde_json::json;
 
     use super::*;
 
-    fn device() -> DeviceData {
-        let account = Account::with_device_id(user_id!("@ann:x"), device_id!("ANN"));
-        DeviceData::from_account(&account)
+    fn device() -> DeviceKeys {
+        Account::with_device_id(user_id!("@ann:x"), device_id!("ANN")).device_keys()
     }
 
+    /// Missing is only what is not there at all: whatever else the server has under this
+    /// device's id is not to be written over.
     #[test]
-    fn only_both_keys_of_this_device_are_its_own() {
-        let (own, other) = (device(), device());
-        let own = own.as_device_keys();
-        assert_eq!(compare(own, None), OnServer::Nothing);
-        assert_eq!(compare(own, Some(own)), OnServer::Ours);
-        assert_eq!(compare(own, Some(other.as_device_keys())), OnServer::Others);
-        // The signatures do not count: another one may have come, or one gone.
-        let mut unsigned = own.clone();
-        unsigned.signatures.clear();
-        assert_eq!(compare(own, Some(&unsigned)), OnServer::Ours);
-        let mut empty = own.clone();
-        empty.keys.clear();
-        assert_eq!(compare(own, Some(&empty)), OnServer::Nothing);
-    }
+    fn only_what_this_device_has_signed_is_its_own() {
+        let own = device();
+        let on = |theirs: serde_json::Value| {
+            compare(&own, Some(&Raw::new(&theirs).unwrap().cast_unchecked()))
+        };
+        assert_eq!(compare(&own, None), OnServer::Nothing);
+        let ours = serde_json::to_value(&own).unwrap();
+        assert_eq!(on(ours.clone()), OnServer::Ours);
+        // What a server adds, and one more signature, change nothing.
+        let mut more = ours.clone();
+        more["unsigned"] = json!({ "device_display_name": "matrix-rat" });
+        more["signatures"]["@ann:x"]["ed25519:self-signing"] = json!("c2lnbmVk");
+        assert_eq!(on(more), OnServer::Ours);
 
-    #[test]
-    fn one_time_keys_that_are_not_named_are_none() {
-        let none = counted(BTreeMap::new());
-        let kind = OneTimeKeyAlgorithm::SignedCurve25519;
-        assert_eq!(none.get(&kind), Some(&UInt::from(0u32)));
-        let some = BTreeMap::from([(kind, UInt::from(7u32))]);
-        assert_eq!(counted(some.clone()), some);
+        assert_eq!(
+            on(serde_json::to_value(device()).unwrap()),
+            OnServer::Others
+        );
+        let without = |part: &str| {
+            let mut changed = ours.clone();
+            changed[part] = json!({});
+            changed
+        };
+        assert_eq!(on(without("keys")), OnServer::Others);
+        assert_eq!(on(without("signatures")), OnServer::Others);
+        for unread in [json!({}), json!(null), json!("ANN")] {
+            assert_eq!(on(unread), OnServer::Others);
+        }
+        let mut one = ours.clone();
+        one["keys"]
+            .as_object_mut()
+            .unwrap()
+            .remove("curve25519:ANN");
+        assert_eq!(on(one), OnServer::Others);
     }
 }

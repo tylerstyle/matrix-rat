@@ -401,11 +401,12 @@ pub const KEYS_SENT_AGAIN: &str = "This device had been signed out, and others c
                                    for it. That is mended now. Messages sent meanwhile stay \
                                    unreadable here unless your key backup has their keys.";
 
-/// Said when it does not take them again, or has others in their place.
-pub const KEYS_LOST: &str = "Others cannot encrypt for this device: your server does not have its \
-                             keys, and does not take them. New messages stay unreadable here. \
-                             Log out (Settings → Log out) and log in again: that makes a new \
-                             device.";
+/// Said when it does not take them again, or has others in their place. (A logout deletes the
+/// keys that this device has: what is in no backup cannot be read after it.)
+pub const KEYS_LOST: &str = "Others cannot encrypt for this device: your server does not give out \
+                             its keys. Only a new login helps: Settings → Log out, then log in. \
+                             Messages that are not in your key backup are lost with that, so have \
+                             your recovery key ready first.";
 
 /// What there is to say of keys that the server does not have, in the status popup.
 pub fn missing_keys_note(security: &Security) -> Option<&'static str> {

@@ -726,7 +726,8 @@ async fn a_device_that_lost_its_keys_earlier_is_mended_at_a_start_without_a_logi
     stage.syncs(6).await;
     let broken = stage.on_server(&device).await;
     println!("== without the mend: {broken:?}");
-    assert!(!broken.to_begin, "nobody can begin to talk to it");
+    // (With Tuwunel its own keys, with Continuwuity those to begin with.)
+    assert_ne!(broken, ALL_THERE, "it is broken");
     let _ = stage.known_to_bob(&device).await;
     stage.new_key().await;
     let meanwhile = stage.bob_writes("meanwhile").await;

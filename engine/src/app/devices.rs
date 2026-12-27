@@ -216,7 +216,9 @@ impl App {
     /// sense: one of the two has to be verified already. Two verified ones may verify
     /// each other again: that is how a session that lacks the signing keys gets them.
     fn verify_session(&mut self, device_id: String, current: bool, trust: SessionTrust) {
-        if current {
+        // (Or it says what is wrong with this device, which can vouch for none then.)
+        let own_keys = self.verify.security.unwrap_or_default().own_keys;
+        if current || own_keys.missing() {
             self.modal = None;
             return self.start_verification();
         }
@@ -1671,7 +1673,7 @@ pub(super) mod tests {
     /// The store has this device as verified, and the server has lost its keys.
     #[test]
     fn this_session_is_not_called_verified_while_the_server_lacks_its_keys() {
-        let (mut app, mut terminal, _commands) = with_sessions();
+        let (mut app, mut terminal, mut commands) = with_sessions();
         let this = |app: &mut App, terminal: &mut Terminal<TestBackend>| {
             let text = screen(app, terminal);
             let (_, row) = find(&text, "matrix-rat on laptop");
@@ -1689,6 +1691,15 @@ pub(super) mod tests {
         assert!(row.contains("no encryption keys"), "{row}");
         let text = screen(&mut app, &mut terminal);
         find(&text, "Others cannot encrypt for this device");
+        // It cannot vouch for another one either: the app says why, and asks nobody.
+        drain(&mut commands);
+        app.verify_session("PHONEDEVICE".to_owned(), false, SessionTrust::Unverified);
+        let text = screen(&mut app, &mut terminal);
+        find(&text, "Your server has lost this device's keys");
+        assert!(drain(&mut commands).is_empty());
+        app.modal = None;
+        app.perform(Action::Setting(Setting::Sessions));
+        app.on_matrix(listed(&app, Ok(sessions())));
         status.own_keys = OwnKeys::There;
         app.on_matrix(MatrixEvent::Security(status));
         assert!(!this(&mut app, &mut terminal).contains("no encryption keys"));
