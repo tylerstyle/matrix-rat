@@ -1124,7 +1124,10 @@ async fn fetch_user_profile(
     let now_fut = async {
         let room = resolve_room(client, room_id?).ok()?;
         let joined = room.state() == RoomState::Joined && !left.gone(&room);
-        Some(joined.then_some(member_on_server(&room, &parsed))?.await)
+        if !joined {
+            return None;
+        }
+        Some(member_on_server(&room, &parsed).await)
     };
     let (profile_res, (verify, identity), now) = tokio::join!(profile_fut, verify_fut, now_fut);
     let now = now.unwrap_or_default();
