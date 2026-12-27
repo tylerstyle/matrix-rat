@@ -509,7 +509,7 @@ fn flow_body(
             // Between two devices of the user, the one being verified should confirm
             // second: if it confirms first, its requests for the signing keys may
             // overtake its last step, and the other one refuses them for good (a narrow
-            // race in matrix-sdk 0.20). That matters only while the other one does not
+            // race in the SDK). That matters only while the other one does not
             // trust it yet.
             let unverified_here = state
                 .security

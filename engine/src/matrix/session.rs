@@ -671,9 +671,11 @@ const ASIDE: &str = "store.previous";
 const CRYPTO_DB: &str = "matrix-sdk-crypto.sqlite3";
 
 /// The store's caches, which the SDK fills again from the server: its event cache and
-/// its media store (matrix-sdk-sqlite 0.21.0's names too, but these it exports: they are
-/// `matrix_sdk`'s `EVENT_CACHE_STORE_DATABASE_NAME` and `MEDIA_STORE_DATABASE_NAME`).
-const CACHE_DBS: [&str; 2] = ["matrix-sdk-event-cache.sqlite3", "matrix-sdk-media.sqlite3"];
+/// its media store.
+const CACHE_DBS: [&str; 2] = [
+    matrix_sdk::EVENT_CACHE_STORE_DATABASE_NAME,
+    matrix_sdk::MEDIA_STORE_DATABASE_NAME,
+];
 
 /// Said when a restore set the caches aside: the session runs on.
 const CACHES_SET_ASIDE: &str = "The local message and media cache would not open, so it was \
@@ -4506,34 +4508,7 @@ mod tests {
     /// logs a line for each store it closes.
     #[tokio::test]
     async fn a_store_that_does_not_open_has_the_others_closed_before_the_open_fails() {
-        #[derive(Clone, Default)]
-        struct Written(std::sync::Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for Written {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        // As in the gateway's test of its log: with a second subscriber registered,
-        // tracing asks this one too at every call site, whatever another test's thread
-        // made of the call site before.
-        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
-        let written = Written::default();
-        let writer = written.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(move || writer.clone())
-            .with_ansi(false)
-            .without_time()
-            .with_env_filter(tracing_subscriber::EnvFilter::new(
-                "off,matrix_sdk_sqlite=info",
-            ))
-            .finish();
-        let _logging = tracing::subscriber::set_default(subscriber);
-        tracing::callsite::rebuild_interest_cache();
-
+        let log = crate::logging::ThreadLog::start("off,matrix_sdk_sqlite=info");
         let paths = temp_paths("closed-beside");
         std::fs::create_dir_all(paths.store_dir()).unwrap();
         std::fs::write(
@@ -4546,7 +4521,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        let log = String::from_utf8(written.0.lock().unwrap().clone()).unwrap();
+        let log = log.text();
         for store in ["Event cache store", "Media store", "Crypto store"] {
             let line = format!("{store} pause: pool closed");
             assert_eq!(log.matches(&line).count(), 1, "{store}: {log}");

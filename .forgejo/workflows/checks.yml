@@ -36,7 +36,7 @@ env:
 jobs:
   checks:
     name: fmt, deny, browser build, tools
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04  # its Node and Python are in scripts/image-tools.nix, too
     steps:
       - name: Source
         env:

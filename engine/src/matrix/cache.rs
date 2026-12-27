@@ -1,10 +1,10 @@
 //! The client's event cache, which every client of this program keeps on.
 //!
-//! Since matrix-sdk 0.20 a client can be built without one (`Client::event_cache` and
-//! `Client::latest_events` answer an `Option`), but no client here turns it off: the
-//! timelines, the latest messages of the room list, search and paging all need it, the
-//! agent's clients as much as the app's. A missing cache is therefore a failure, never a
-//! panic: it is logged by its kind and handled as the caller handles a failed load.
+//! A client can be built without one (`Client::event_cache` and `Client::latest_events`
+//! answer an `Option`), but no client here turns it off: the timelines, the latest messages
+//! of the room list, search and paging all need it, the agent's clients as much as the
+//! app's. A missing cache is therefore a failure, never a panic: it is logged by its kind
+//! and handled as the caller handles a failed load.
 
 use std::sync::Arc;
 
@@ -33,9 +33,8 @@ pub(super) fn changes(client: &Client) -> Option<Receiver<RoomEventCacheGenericU
     of(client).map(EventCache::subscribe_to_room_generic_updates)
 }
 
-/// The event cache of `room` (`Room::event_cache` before matrix-sdk 0.20), with the
-/// handles that keep the cache's tasks running while it is held. `None` if the client
-/// has no cache (logged) or the room's could not be had.
+/// The event cache of `room`, with the handles that keep the cache's tasks running while it
+/// is held. `None` if the client has no cache (logged) or the room's could not be had.
 pub(super) async fn room(room: &Room) -> Option<(RoomEventCache, Arc<EventCacheDropHandles>)> {
     let client = room.client();
     of(&client)?.room(room.room_id()).await.ok()

@@ -999,43 +999,12 @@ async fn a_server_that_fails_ends_the_gateway_with_an_error() {
     assert!(stopped(until_served(async { Ok(()) }, &stopping).await).is_ok());
 }
 
-/// What a subscriber of the log collects, kept in memory.
-#[derive(Clone, Default)]
-struct Written(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Written {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 /// Everything the gateway logs, at every level, while it handles every kind of
 /// notification and answer: counts, kinds and the push service's family, nothing of a
 /// notification, a browser, the key or the contact.
 #[tokio::test]
 async fn the_gateway_logs_counts_and_kinds_only() {
-    // tracing remembers for each call site whether anyone listens. While one subscriber
-    // is registered, it asks the thread that reaches a call site first: another test's
-    // thread, without a subscriber, would make a call site the tests share silent for
-    // good. With a second one registered (it takes nothing) it asks every registered
-    // subscriber, this one among them; and what was remembered before is asked anew.
-    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
-    let written = Written::default();
-    let writer = written.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(move || writer.clone())
-        .with_ansi(false)
-        .without_time()
-        .with_env_filter(tracing_subscriber::EnvFilter::new("off,matrix_rat=trace"))
-        .finish();
-    let _logging = tracing::subscriber::set_default(subscriber);
-    tracing::callsite::rebuild_interest_cache();
-
+    let log = crate::logging::ThreadLog::start("off,matrix_rat=trace");
     let service = PushService::start().await;
     let gateway = Running::start(Allowlist::Local(service.port)).await;
     let browsers: Vec<Browser> = (0..6).map(|_| Browser::new()).collect();
@@ -1085,7 +1054,7 @@ async fn the_gateway_logs_counts_and_kinds_only() {
     let key_text = std::fs::read_to_string(&key_file).unwrap();
     let _ = std::fs::remove_dir_all(&folder);
 
-    let log = String::from_utf8(written.0.lock().unwrap().clone()).unwrap();
+    let log = log.text();
     assert!(log.contains("push gateway: notified"), "{log}");
     assert!(
         log.contains("delivered=1") && log.contains("gone=1"),

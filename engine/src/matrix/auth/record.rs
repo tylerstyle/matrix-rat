@@ -873,8 +873,8 @@ pub(crate) fn crypto_database(store: &str) -> String {
 /// The browser's name for opening a database at a lower version than its own.
 pub(crate) const VERSION_ERROR: &str = "VersionError";
 
-/// What the SDK's (0.20) crypto store says when its database is of a schema newer than
-/// it knows (`IndexeddbCryptoStoreError::SchemaTooNewError`).
+/// What the SDK's crypto store says when its database is of a schema newer than it knows
+/// (`IndexeddbCryptoStoreError::SchemaTooNewError`).
 const CRYPTO_SCHEMA_TOO_NEW: &str = "The schema version of the crypto store is too new";
 
 /// Whether opening a store failed because one of its databases is of a newer version
@@ -976,7 +976,7 @@ pub(crate) fn unused_databases(names: &[String], keep: &[String]) -> Vec<String>
         .collect()
 }
 
-/// Exact IndexedDB suffix created by `matrix-sdk-indexeddb 0.20.0`'s
+/// Exact IndexedDB suffix created by `matrix-sdk-indexeddb`'s
 /// `IndexeddbEventCacheStoreBuilder::with_prefix(store)` (`DEFAULT_DATABASE_NAME = "event_cache"`).
 pub(crate) const EVENT_CACHE_SUFFIX: &str = "::event_cache";
 
@@ -2099,8 +2099,8 @@ mod tests {
         }
     }
 
-    /// Each store's words for a database of a newer version, as the SDK (0.20) writes
-    /// them: the state and crypto stores' `DomException`, the event cache and media
+    /// Each store's words for a database of a newer version, as the SDK writes them:
+    /// the state and crypto stores' `DomException`, the event cache and media
     /// stores' as a transaction's error, and the crypto store's own check.
     #[test]
     fn stores_of_a_newer_version_are_told_from_other_failures() {

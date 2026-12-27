@@ -406,7 +406,7 @@ async fn memory_client(homeserver: &str) -> Result<Client> {
 }
 
 /// Whether opening the stores failed because one of them was written by a newer
-/// matrix-rat. By the SDK's (0.20) error types where it has them: the crypto store's own
+/// matrix-rat. By the SDK's error types where it has them: the crypto store's own
 /// check of its version, and the browser's `VersionError` (a database of a higher
 /// version than this build opens it at) as the state, crypto, event cache and media
 /// stores pass it on. The event cache and media stores' errors of a transaction are of

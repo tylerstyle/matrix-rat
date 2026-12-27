@@ -2573,3 +2573,84 @@ fn an_enter_that_is_held_down_after_it_did_something_else_goes_on_with_new_lines
         }
     }
 }
+
+/// Enter was pressed for the shell or the editor, and is still down as the app has the terminal
+/// (again): what stands in the message box waits for the next one.
+#[test]
+fn an_enter_that_gave_the_app_the_terminal_sends_nothing_while_it_is_down() {
+    let started: fn(&mut App) = App::enter_may_be_down;
+    for (way, come) in [
+        ("started", started),
+        ("back from the shell or the editor", App::terminal_is_back),
+    ] {
+        for (draft, meant) in DRAFTS {
+            let clock = GivenClock::start();
+            let mut screen = moderated_on(Platform::Terminal, (80, 24));
+            screen.app.composer.set_text(draft);
+            come(&mut screen.app);
+            hold_enter(&mut screen, &clock, KeyEventKind::Press);
+            let sent = screen.sent();
+            assert!(!sent.iter().any(meant), "{way}, {draft}: {sent:?}");
+            assert_eq!(screen.app.composer.text(), draft, "{way}");
+            clock.pass(GUARD);
+            screen.key(KeyCode::Enter);
+            let sent = screen.sent();
+            assert!(sent.iter().any(meant), "{way}, {draft}: {sent:?}");
+        }
+    }
+}
+
+/// The file of an `/upload` is attached once it was looked at, which may take longer than Enter
+/// is down, or not: what sends it is another press.
+#[test]
+fn the_enter_that_runs_an_upload_does_not_send_the_file_while_it_is_down() {
+    let scratch = crate::upload::tests::Scratch::new("held-enter");
+    let file = scratch.file("notes.txt", b"notes");
+    let sends = |sent: &[MatrixCmd]| {
+        let files = |sent: &MatrixCmd| matches!(sent, MatrixCmd::SendFiles { .. });
+        sent.iter().any(files)
+    };
+    for (platform, kind) in HELD {
+        if platform.is_browser() {
+            continue;
+        }
+        for looks in [Duration::ZERO, Duration::from_millis(600)] {
+            let clock = GivenClock::start();
+            let mut screen = moderated_on(platform, (80, 24));
+            screen.app.set_async_fs_queries(true);
+            let command = format!("/upload {}", file.display());
+            screen.app.composer.set_text(&command);
+            screen.key(KeyCode::Enter);
+            let query = screen
+                .app
+                .take_fs_queries()
+                .pop()
+                .expect("a look at the file");
+            if !looks.is_zero() {
+                clock.pass(looks);
+                let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+                screen
+                    .app
+                    .on_event(InputEvent::Key(KeyEvent { kind, ..enter }));
+            }
+            screen.app.on_fs_reply(query.run());
+            assert_eq!(screen.app.attachments().len(), 1, "{}", screen.text());
+            hold_enter(&mut screen, &clock, kind);
+            // (Sending looks at the files again first.)
+            assert!(
+                screen.app.take_fs_queries().is_empty(),
+                "{kind:?} {looks:?}"
+            );
+            assert!(!sends(&screen.sent()), "{kind:?} {looks:?}");
+            clock.pass(GUARD);
+            screen.key(KeyCode::Enter);
+            let query = screen
+                .app
+                .take_fs_queries()
+                .pop()
+                .expect("a look at the file");
+            screen.app.on_fs_reply(query.run());
+            assert!(sends(&screen.sent()), "{kind:?} {looks:?}");
+        }
+    }
+}

@@ -434,8 +434,6 @@ impl App {
             return;
         };
         match (code, mods) {
-            // Keep App::binds in step with any Ctrl/Alt/F-key chord handled here.
-            (KeyCode::Char('f'), m) if m == KeyModifiers::CONTROL => self.close_search(),
             (KeyCode::Enter, m) if m.contains(KeyModifiers::SHIFT) => self.search_step(false),
             (KeyCode::Enter | KeyCode::Up, _) => self.search_step(true),
             (KeyCode::Down, _) => self.search_step(false),
@@ -447,12 +445,10 @@ impl App {
         }
     }
 
-    /// What a key opens in the find bar's place. The bar's own keys and those of its
-    /// text line come first.
+    /// What a key opens in the find bar's place. The key that closes the bar
+    /// ([`Self::closes_again`]) and those of its text line come first.
     pub(super) fn find_bar_way_out(&self, code: KeyCode, mods: KeyModifiers) -> Option<Action> {
-        if (code, mods) == (KeyCode::Char('f'), KeyModifiers::CONTROL)
-            || Self::is_line_edit_chord(code, mods)
-        {
+        if Self::is_line_edit_chord(code, mods) {
             return None;
         }
         self.keymap

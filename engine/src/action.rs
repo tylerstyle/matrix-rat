@@ -270,6 +270,12 @@ impl Action {
         matches!(self, Action::OpenPalette | Action::OpenSettings)
     }
 
+    /// Whether it opens or saves what a message has: once for each press, however long the key
+    /// is held.
+    pub fn opens_or_saves(self) -> bool {
+        matches!(self, Action::Open | Action::OpenExternal | Action::Save)
+    }
+
     /// Whether the action is about the open chat: its messages, its composer, or the
     /// room as the one that is open. With no chat open (see `App::close_chat`) there
     /// is nothing for it to act on, so it is not performed and the command palette
