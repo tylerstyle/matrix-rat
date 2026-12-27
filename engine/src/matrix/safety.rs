@@ -1325,6 +1325,20 @@ mod tests {
         }
     }
 
+    /// A client beside the worker's, without a sync.
+    async fn client_of(homeserver: &str, username: &str, password: &str) -> Client {
+        let client = Client::builder().homeserver_url(homeserver).build();
+        let client = client.await.unwrap();
+        client
+            .matrix_auth()
+            .login_username(username, password)
+            .initial_device_display_name("matrix-rat safety test")
+            .send()
+            .await
+            .unwrap();
+        client
+    }
+
     /// Alice's lists as the server has them: who is ignored, and the direct chats.
     async fn lists_of(alice: &Client) -> [serde_json::Value; 2] {
         let mut lists = [json!({}), json!({})];
@@ -1367,18 +1381,7 @@ mod tests {
             .unwrap_or_else(|_| "http://127.0.0.1:6167".to_owned());
         let username = std::env::var("MATRIX_RAT_TEST_USER").expect("MATRIX_RAT_TEST_USER");
         let password = std::env::var("MATRIX_RAT_TEST_PASSWORD").expect("MATRIX_RAT_TEST_PASSWORD");
-        let other = Client::builder()
-            .homeserver_url(&homeserver)
-            .build()
-            .await
-            .unwrap();
-        other
-            .matrix_auth()
-            .login_username(&username, &password)
-            .initial_device_display_name("matrix-rat safety test")
-            .send()
-            .await
-            .unwrap();
+        let other = client_of(&homeserver, &username, &password).await;
         let before = lists_of(&other).await;
         let server = other.user_id().unwrap().server_name().to_owned();
         let user = |name: &str| format!("@{name}-{}:{server}", std::process::id());
@@ -1474,6 +1477,142 @@ mod tests {
         );
         assert_eq!(chats(&there), [json!("!there:localhost")]);
         assert!(chats(&bob).contains(&json!(room_id)), "marked here");
+    }
+
+    /// Bob invites Alice to a direct chat, and with the sync hanging she accepts, and then leaves
+    /// another one. Both times another device of hers has just put a chat on the list. The SDK
+    /// makes both changes, in the list that the store has.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver"]
+    async fn server_direct_chats_accepted_and_left_while_the_sync_hangs_keep_the_others() {
+        use matrix_sdk::ruma::api::client::membership::{forget_room, leave_room};
+        use matrix_sdk::ruma::api::client::room::create_room;
+
+        use crate::matrix::RoomSummary;
+
+        let homeserver = std::env::var("MATRIX_RAT_TEST_HOMESERVER")
+            .unwrap_or_else(|_| "http://127.0.0.1:6167".to_owned());
+        let username = std::env::var("MATRIX_RAT_TEST_USER").expect("MATRIX_RAT_TEST_USER");
+        let password = std::env::var("MATRIX_RAT_TEST_PASSWORD").expect("MATRIX_RAT_TEST_PASSWORD");
+        let other = client_of(&homeserver, &username, &password).await;
+        let bob = client_of(&homeserver, "bob", "bobpass").await;
+        let alice_id = other.user_id().unwrap().to_owned();
+        let bob_id = bob.user_id().unwrap().to_string();
+        let before = lists_of(&other).await;
+
+        // One that Alice is in and that is on her list, and one that she is invited to.
+        let mut request = create_room::v3::Request::new();
+        request.name = Some("Safety old chat".to_owned());
+        let old = other.send(request).await.unwrap().room_id;
+        let [ignored, mut direct] = before.clone();
+        let mut add = |user: &str, room: &str| {
+            let chats = direct[user].as_array().cloned().unwrap_or_default();
+            direct[user] = chats.into_iter().chain([json!(room)]).collect();
+            direct.clone()
+        };
+        let list = add(&bob_id, old.as_str());
+        put_lists(&other, &[ignored.clone(), list]).await;
+        let mut request = create_room::v3::Request::new();
+        request.is_direct = true;
+        request.invite = vec![alice_id];
+        let new = bob.send(request).await.unwrap().room_id;
+
+        let proxy = crate::matrix::chaos::Proxy::start(&homeserver).await;
+        proxy.short_polls(Duration::from_secs(1));
+        let (root, handle, mut events, _) =
+            login_worker("safety-chats", &proxy.url, &username, &password).await;
+        let known = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                if let MatrixEvent::Rooms(rooms) = events.recv().await.expect("worker stopped") {
+                    let on_the_list = |r: &RoomSummary| r.id == old.as_str() && r.direct;
+                    let invited = |r: &RoomSummary| r.id == new.as_str() && r.is_pending();
+                    if rooms.iter().any(on_the_list) && rooms.iter().any(invited) {
+                        return;
+                    }
+                }
+            }
+        })
+        .await;
+        proxy.hold_sync().await;
+
+        let there = format!("@there-{}:localhost", std::process::id());
+        let list = add(&there, "!first:localhost");
+        put_lists(&other, &[ignored.clone(), list.clone()]).await;
+        handle.send(MatrixCmd::Join {
+            room_id: new.to_string(),
+        });
+        // Nothing tells of it but the list itself.
+        let accepted = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let [_, now] = lists_of(&other).await;
+                if now != list {
+                    return now;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+
+        // The next one, on what is to be there by now.
+        let list = add(&there, "!second:localhost");
+        let mut list = [ignored, list];
+        let bobs = list[1][&bob_id].as_array_mut().unwrap();
+        bobs.push(json!(new));
+        put_lists(&other, &list).await;
+        handle.send(MatrixCmd::Manage(ManageCmd::Leave {
+            room_id: old.to_string(),
+        }));
+        let left = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let event = events.recv().await.expect("worker stopped");
+                if let MatrixEvent::Manage(ManageEvent::Left { result, .. }) = event {
+                    return result;
+                }
+            }
+        })
+        .await;
+        let [_, last] = lists_of(&other).await;
+
+        // As it was, before anything can fail.
+        put_lists(&other, &before).await;
+        for (client, room) in [(&other, &old), (&other, &new), (&bob, &new)] {
+            let _ = client
+                .send(leave_room::v3::Request::new(room.clone()))
+                .await;
+            let _ = client
+                .send(forget_room::v3::Request::new(room.clone()))
+                .await;
+        }
+        handle.send(MatrixCmd::Shutdown);
+        let _ = tokio::time::timeout(Duration::from_secs(15), async {
+            while events.recv().await.is_some() {}
+        })
+        .await;
+        for client in [&other, &bob] {
+            let _ = client.matrix_auth().logout().await;
+        }
+        let _ = std::fs::remove_dir_all(root);
+
+        known.expect("both rooms are known here");
+        left.expect("the room was left").unwrap();
+        let has = |list: &serde_json::Value, user: &str, room: &str| {
+            let chats = list[user].as_array();
+            chats.is_some_and(|chats| chats.contains(&json!(room)))
+        };
+        let accepted = accepted.expect("the list changed after the invitation was accepted");
+        let of_both = [&accepted, &last].map(|list| {
+            let there = has(list, &there, "!first:localhost");
+            [
+                there,
+                has(list, &bob_id, new.as_str()),
+                has(list, &bob_id, old.as_str()),
+            ]
+        });
+        assert_eq!(
+            (of_both, has(&last, &there, "!second:localhost")),
+            ([[true, true, true], [true, true, false]], true),
+            "chats of the other device, the one accepted, and the one left"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

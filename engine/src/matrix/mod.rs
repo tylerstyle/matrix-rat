@@ -3875,6 +3875,7 @@ impl Worker {
         if !uploads.is_empty() || more > 0 {
             self.emit(MatrixEvent::BigUploadsInterrupted { uploads, more });
         }
+        let direct_chats = own_lists::DirectChats::default();
         let mut timelines = rooms::Timelines::new(
             client.clone(),
             self.events.clone(),
@@ -3883,6 +3884,7 @@ impl Worker {
             own_room_names.clone(),
             left.clone(),
         )
+        .with_direct_chats(direct_chats.clone())
         .with_write_fence(std::sync::Arc::clone(&self.fenced))
         .with_bridges(bridges.clone(), bridge_fetcher.clone())
         .with_late_members(late_members.clone())
@@ -3896,7 +3898,8 @@ impl Worker {
             left.clone(),
         );
         let mut previews = Previews::default();
-        let mut verifier = verify::Verifier::start(client, &active.crypto, self.events.clone());
+        let mut verifier = verify::Verifier::start(client, &active.crypto, self.events.clone())
+            .with_direct_chats(direct_chats.clone());
         if caught_up_at_start {
             verifier.caught_up();
         }
@@ -3944,7 +3947,8 @@ impl Worker {
             relist.clone(),
             space_service.clone(),
         )
-        .with_bridges(bridges.clone());
+        .with_bridges(bridges.clone())
+        .with_direct_chats(direct_chats);
         let mut devices = devices::Devices::new(client.clone(), self.events.clone());
         let mut identities = identity::Identities::new(client.clone(), self.events.clone());
         devices.offer_recovery_hint(&self.options);

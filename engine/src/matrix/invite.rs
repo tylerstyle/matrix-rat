@@ -38,6 +38,7 @@ use matrix_sdk_base::crypto::{CryptoStoreError, OlmError, SessionRecipientCollec
 
 use super::manage::{explain, failed, room};
 use super::on_server::{self, NoState};
+use super::own_lists::{DirectChats, NotChanged};
 use crate::rt;
 
 /// How long it may take to find out what a room shows of its past. Everything is in the
@@ -937,13 +938,19 @@ fn is_lapsed_verification(err: &matrix_sdk::Error) -> bool {
     )
 }
 
-/// Joins `room` (accepts its invitation).
-pub(super) async fn join(room: &Room) -> matrix_sdk::Result<()> {
+/// Joins `room` (accepts its invitation). `Err` if it was not even tried.
+pub(super) async fn join(
+    room: &Room,
+    direct: &DirectChats,
+) -> Result<matrix_sdk::Result<()>, NotChanged> {
     let before = room.state();
-    match room.join().await {
-        Err(err) if went_in(before, room, &err) => Ok(()),
-        joined => joined,
-    }
+    let join = async {
+        match room.join().await {
+            Err(err) if went_in(before, room, &err) => Ok(()),
+            joined => joined,
+        }
+    };
+    direct.joining(&room.client(), room.room_id(), join).await
 }
 
 /// Whether a join that failed with `err` put the account into `room` all the same;
@@ -2572,7 +2579,8 @@ pub(in crate::matrix) mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn an_invitation_accepted_is_no_failure_when_only_what_follows_fails() {
         let (server, _client, room) = invited_to_a_chat(None).await;
-        join(&room).await.unwrap();
+        let direct = DirectChats::default();
+        assert!(matches!(join(&room, &direct).await, Ok(Ok(()))));
         assert_eq!(room.state(), RoomState::Joined);
         // What followed did fail: else this test shows nothing.
         assert!(
@@ -2584,13 +2592,13 @@ pub(in crate::matrix) mod tests {
         let (_server, client, _room) = invited_to_a_chat(None).await;
         let left = crate::matrix::left::LeftRooms::default();
         assert_eq!(
-            crate::matrix::manage::join(&client, &left, ROOM, &[])
+            crate::matrix::manage::join(&client, &left, &direct, ROOM, &[])
                 .await
                 .map_err(crate::matrix::manage::Failed::could_not),
             Ok(ROOM.to_owned())
         );
         // One that is refused is a failure as before.
         let (_server, _client, room) = invited_to_a_chat(Some((403, "M_FORBIDDEN"))).await;
-        assert!(join(&room).await.is_err());
+        assert!(matches!(join(&room, &direct).await, Ok(Err(_))));
     }
 }

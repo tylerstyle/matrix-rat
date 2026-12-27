@@ -21,9 +21,7 @@ use matrix_sdk::ruma::events::room::join_rules::JoinRule;
 use matrix_sdk::ruma::events::room::member::{MembershipState, RoomMemberEvent};
 use matrix_sdk::ruma::events::room::power_levels::{RoomPowerLevels, UserPowerLevel};
 use matrix_sdk::ruma::events::room::tombstone::RoomTombstoneEventContent;
-use matrix_sdk::ruma::events::{
-    GlobalAccountDataEventType, MessageLikeEventType, StateEventType, TimelineEventType,
-};
+use matrix_sdk::ruma::events::{MessageLikeEventType, StateEventType, TimelineEventType};
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{
     Int, OwnedRoomAliasId, OwnedRoomOrAliasId, OwnedServerName, OwnedUserId, RoomAliasId, RoomId,
@@ -38,9 +36,10 @@ use tokio::sync::{Notify, watch};
 use super::MatrixEvent;
 use super::access::{KnownRules, RoomAllow, RoomGuestAccess};
 use super::invite::{Asked, Doubt, InviteFailed, PastMessages, PastShared};
+use super::on_server;
+use super::own_lists::DirectChats;
 use super::requests::{self, STEP};
 use super::spaces::{SpaceDetails, SpaceEdit};
-use super::{on_server, own_lists};
 use crate::model::RoomPower;
 use crate::picture_metadata::Metadata;
 use crate::rt::{self, JoinHandle};
@@ -1148,8 +1147,7 @@ pub struct Manager {
     left: super::left::LeftRooms,
     /// The session's view of the push rules, which knows a change made here at once.
     notify: NotificationSettings,
-    /// Changes to the list of direct chats, one at a time.
-    direct_turn: Arc<tokio::sync::Mutex<()>>,
+    direct_chats: DirectChats,
     /// Changes to a room's levels, one at a time.
     level_turns: super::levels::Turns,
     /// Has the session make the room list again.
@@ -1246,7 +1244,7 @@ impl Manager {
             own_refresh,
             left,
             notify,
-            direct_turn: Arc::default(),
+            direct_chats: DirectChats::default(),
             level_turns: super::levels::Turns::default(),
             relist,
             space_service,
@@ -1254,6 +1252,12 @@ impl Manager {
             tasks: rt::JoinSet::new(),
             task_budget: TASK_BUDGET,
         }
+    }
+
+    /// With what the whole session changes its direct chats by.
+    pub(super) fn with_direct_chats(mut self, direct_chats: DirectChats) -> Self {
+        self.direct_chats = direct_chats;
+        self
     }
 
     /// With the session's knowledge of bridges (the default knows only the store's).
@@ -1347,13 +1351,13 @@ impl Manager {
                 target,
                 via,
             } => {
-                let left = self.left.clone();
+                let (left, direct) = (self.left.clone(), self.direct_chats.clone());
                 let limit = Limit::changes(TASK_BUDGET, "you joined the room");
                 self.spawn_guarded_task(
                     "manage::join",
                     limit,
                     async move {
-                        let result = join(&client, &left, &target, &via).await;
+                        let result = join(&client, &left, &direct, &target, &via).await;
                         // Joined (again): no longer a room that was left.
                         if let Ok(room_id) = &result
                             && let Ok(room_id) = <&RoomId>::try_from(room_id.as_str())
@@ -1370,13 +1374,13 @@ impl Manager {
                 );
             }
             ManageCmd::FollowTombstone { request, room_id } => {
-                let left = self.left.clone();
+                let (left, direct) = (self.left.clone(), self.direct_chats.clone());
                 let limit = Limit::changes(TASK_BUDGET, "you joined the replacement room");
                 self.spawn_guarded_task(
                     "manage::follow_tombstone",
                     limit,
                     async move {
-                        let result = follow_tombstone(&client, &left, &room_id).await;
+                        let result = follow_tombstone(&client, &left, &direct, &room_id).await;
                         if let Ok(room_id) = &result
                             && let Ok(room_id) = <&RoomId>::try_from(room_id.as_str())
                         {
@@ -1413,7 +1417,7 @@ impl Manager {
                 user_id,
                 create,
             } => {
-                let left = self.left.clone();
+                let (left, direct) = (self.left.clone(), self.direct_chats.clone());
                 let limit = if create {
                     Limit::changes(TASK_BUDGET, "the chat was started")
                 } else {
@@ -1423,7 +1427,8 @@ impl Manager {
                     "manage::direct_chat",
                     limit,
                     async move {
-                        emit(match direct_chat(&client, &left, &user_id, create).await {
+                        let chat = direct_chat(&client, &left, &direct, &user_id, create);
+                        emit(match chat.await {
                             Ok(Some(room_id)) => ManageEvent::Opened {
                                 request,
                                 result: Ok(room_id),
@@ -1464,14 +1469,14 @@ impl Manager {
                 );
             }
             ManageCmd::Leave { room_id } => {
-                let left = self.left.clone();
+                let (left, direct) = (self.left.clone(), self.direct_chats.clone());
                 let room_fail = room_id.clone();
                 let limit = Limit::changes(TASK_BUDGET, "you left the room");
                 self.spawn_guarded_task(
                     "manage::leave",
                     limit,
                     async move {
-                        let result = leave(&client, &room_id).await;
+                        let result = leave(&client, &direct, &room_id).await;
                         // Remembered, so that a sync answer that was on its way cannot
                         // bring the room back as one the user is in.
                         if result.is_ok()
@@ -2066,15 +2071,15 @@ impl Manager {
                 );
             }
             ManageCmd::SetDirect { room_id, direct } => {
-                let turn = Arc::clone(&self.direct_turn);
+                let chats = self.direct_chats.clone();
                 self.spawn_setting(
                     room_id,
                     Change::Direct(direct),
                     Limit::changes(
-                        MEMBERS_TIMEOUT.saturating_add(STEP),
+                        MEMBERS_TIMEOUT.saturating_add(STEPS),
                         "the direct-chat setting was changed",
                     ),
-                    move |client, room| async move {
+                    move |_, room| async move {
                         const WHAT: &str = "update the direct-chat setting";
                         let people = if direct {
                             let members = room.members(RoomMemberships::ACTIVE).await;
@@ -2085,14 +2090,8 @@ impl Manager {
                         } else {
                             None
                         };
-                        let _turn = turn.lock().await;
-                        let edit = |list: &mut _| {
-                            own_lists::mark_direct(list, room.room_id(), people.as_deref())
-                        };
-                        own_lists::change(&client, GlobalAccountDataEventType::Direct, edit)
-                            .await
-                            .map(|_| ())
-                            .map_err(|not| not.failed(WHAT))
+                        let marked = chats.mark(&room, people.as_deref()).await;
+                        marked.map_err(|not| not.failed(WHAT))
                     },
                 );
             }
@@ -2571,6 +2570,7 @@ fn notify_step(err: &NotificationSettingsError) -> &'static str {
 pub(super) async fn join(
     client: &Client,
     left: &super::left::LeftRooms,
+    direct: &DirectChats,
     target: &str,
     via: &[String],
 ) -> Result<String, Failed> {
@@ -2609,7 +2609,9 @@ pub(super) async fn join(
     let before = client.get_room(&room_id).map(|room| room.state());
     // By its id: the address has been looked up once already.
     let target: OwnedRoomOrAliasId = room_id.clone().into();
-    match client.join_room_by_id_or_alias(&target, &via).await {
+    let join = client.join_room_by_id_or_alias(&target, &via);
+    let joined = direct.joining(client, &room_id, join).await;
+    match joined.map_err(|not| not.first("join"))? {
         Ok(joined) => Ok(joined.room_id().to_string()),
         Err(err) => {
             let before = before.unwrap_or(RoomState::Left);
@@ -2631,6 +2633,7 @@ pub(super) async fn join(
 async fn follow_tombstone(
     client: &Client,
     left: &super::left::LeftRooms,
+    direct: &DirectChats,
     room_id: &str,
 ) -> Result<String, Failed> {
     let room = room(client, room_id)?;
@@ -2661,7 +2664,7 @@ async fn follow_tombstone(
             via.push(server);
         }
     }
-    join(client, left, &target, &via).await
+    join(client, left, direct, &target, &via).await
 }
 
 /// Upgrades `room_id` to the server's default room version; the id of the new room.
@@ -2783,6 +2786,7 @@ fn via_names(via: &[String]) -> Vec<&str> {
 async fn direct_chat(
     client: &Client,
     left: &super::left::LeftRooms,
+    direct: &DirectChats,
     user_id: &str,
     create: bool,
 ) -> Result<Option<String>, Failed> {
@@ -2816,10 +2820,8 @@ async fn direct_chat(
         return Ok(None);
     }
     // Encrypted, marked as direct, and the other person is invited.
-    let created = client
-        .create_dm(&user)
-        .await
-        .map_err(|err| failed("start the chat", &err))?;
+    let created = direct.start(client, &user).await;
+    let created = created.map_err(|not| not.failed("start the chat"))?;
     // Or the first messages could go out without a key for them.
     super::verify::know_member(&created, &user).await;
     Ok(Some(created.room_id().to_string()))
@@ -2861,7 +2863,7 @@ async fn create(
     Ok(created.room_id().to_string())
 }
 
-async fn leave(client: &Client, room_id: &str) -> Result<(), Failed> {
+async fn leave(client: &Client, direct: &DirectChats, room_id: &str) -> Result<(), Failed> {
     let room = room(client, room_id)?;
     let before = room.state();
     let mut forget = true;
@@ -2869,7 +2871,9 @@ async fn leave(client: &Client, room_id: &str) -> Result<(), Failed> {
         before,
         RoomState::Joined | RoomState::Invited | RoomState::Knocked
     ) {
-        let answer = rt::timeout(STEPS, room.leave()).await;
+        let leave = async { rt::timeout(STEPS, room.leave()).await };
+        let answer = direct.leaving(&room, leave).await;
+        let answer = answer.map_err(|not| not.first("leave"))?;
         // Out all the same: then only something that comes after leaving got no answer, or the
         // sync has told of it.
         let out = matches!(room.state(), RoomState::Left | RoomState::Banned);
@@ -2883,12 +2887,12 @@ async fn leave(client: &Client, room_id: &str) -> Result<(), Failed> {
         // enough.
         forget = before != RoomState::Invited || matches!(answer, Ok(Err(_)));
     }
-    cleanup_left_room(client, &room, forget).await;
+    cleanup_left_room(client, direct, &room, forget).await;
     Ok(())
 }
 
 /// `forget`: ask the server to forget the room, too.
-async fn cleanup_left_room(client: &Client, room: &Room, forget: bool) {
+async fn cleanup_left_room(client: &Client, direct: &DirectChats, room: &Room, forget: bool) {
     // Forgetting does not remove the room's unsent text from the store. The UI asks
     // for that (with the threads it knows) when the room leaves its list; the room's
     // own draft goes here already, while there still is a room to ask.
@@ -2911,12 +2915,9 @@ async fn cleanup_left_room(client: &Client, room: &Room, forget: bool) {
         if !forget {
             return;
         }
-        let why = match rt::timeout(STEP, room.forget()).await {
-            Ok(Ok(())) => return,
-            Ok(Err(err)) => crate::logsafe::kind(&err),
-            Err(_) => crate::logsafe::TIMED_OUT,
-        };
-        tracing::warn!(%why, "could not forget the room after leaving");
+        if let Err(why) = direct.forget(room).await {
+            tracing::warn!(%why, "could not forget the room after leaving");
+        }
     }
 }
 
@@ -4688,7 +4689,7 @@ pub(super) mod tests {
                     room_id: room_id(),
                     direct: true,
                 },
-                90,
+                120,
                 "the direct-chat setting was changed",
             ),
             (
@@ -5327,13 +5328,16 @@ pub(super) mod tests {
         .await;
         let left = LeftRooms::default();
         assert_eq!(
-            direct_chat(&client, &left, BOB, false).await,
+            direct_chat(&client, &left, &DirectChats::default(), BOB, false).await,
             Ok(Some(chat.to_string()))
         );
         // Left, and looking joined still: there is no chat with Bob (and one would be
         // made, were it asked for).
         left.mark(chat);
-        assert_eq!(direct_chat(&client, &left, BOB, false).await, Ok(None));
+        assert_eq!(
+            direct_chat(&client, &left, &DirectChats::default(), BOB, false).await,
+            Ok(None)
+        );
     }
 
     /// The server tells of a new chat before the other person is invited, and the members
@@ -5368,7 +5372,7 @@ pub(super) mod tests {
         assert!(room.are_members_synced());
         let left = LeftRooms::default();
         assert_eq!(
-            direct_chat(&client, &left, BOB, true).await,
+            direct_chat(&client, &left, &DirectChats::default(), BOB, true).await,
             Ok(Some(inviting::ROOM.to_owned()))
         );
         inviting::say(&room, "hello Bob").await;
@@ -5473,7 +5477,7 @@ pub(super) mod tests {
         let left = LeftRooms::default();
         left.mark(chat);
         assert_eq!(
-            direct_chat(&client, &left, BOB, false).await,
+            direct_chat(&client, &left, &DirectChats::default(), BOB, false).await,
             Ok(Some(chat.to_string()))
         );
     }
@@ -5670,6 +5674,102 @@ pub(super) mod tests {
         }
     }
 
+    /// Has the worker leave [`CHAT`], a direct chat with Bob since the last sync, or an invitation to
+    /// that (`invited`), on a server whose list of direct chats is `now`.
+    async fn left_a_direct_chat(
+        invited: bool,
+        now: crate::matrix::spaces::fake::Reply,
+    ) -> (
+        crate::matrix::own_lists::testing::Account,
+        Client,
+        Result<(), String>,
+    ) {
+        use crate::matrix::own_lists::testing::{Account, invitations};
+        use crate::matrix::spaces::fake;
+
+        let rooms = if invited {
+            invitations(&[CHAT], true)
+        } else {
+            serde_json::json!({ "join": { CHAT: fake::joined(false, Vec::new()) } })
+        };
+        let account = Account::new("m.direct", rooms, Some(behind()), now).await;
+        let client = fake::impatient_client(&account.server, Duration::from_secs(1)).await;
+        let room = client.get_room(CHAT.try_into().unwrap()).unwrap();
+        assert_eq!(room.direct_targets_length(), 1);
+        let (mut manager, mut received) = commands(&client, &LeftRooms::default()).await;
+        manager.handle(ManageCmd::Leave {
+            room_id: CHAT.to_owned(),
+        });
+        let told = loop {
+            if let ManageEvent::Left { result, .. } = next_manage(&mut received).await {
+                break result;
+            }
+        };
+        manager.stop();
+        (account, client, told)
+    }
+
+    /// The direct chats that the last sync told of.
+    fn behind() -> serde_json::Value {
+        serde_json::json!({ "@bob:localhost": [CHAT], "@carol:localhost": ["!carol:localhost"] })
+    }
+
+    /// Those that the server has by now: another device has made one with Dave.
+    fn with_dave() -> serde_json::Value {
+        let mut now = behind();
+        now["@dave:localhost"] = serde_json::json!(["!dave:localhost"]);
+        now
+    }
+
+    fn asked(account: &crate::matrix::own_lists::testing::Account, what: &str) -> bool {
+        let mut requests = account.server.requests().into_iter();
+        requests.any(|request| request.method == "POST" && request.path.ends_with(what))
+    }
+
+    #[tokio::test]
+    async fn a_direct_chat_that_is_left_or_declined_goes_from_the_list_and_the_others_stay() {
+        use crate::matrix::spaces::fake::Reply;
+
+        for invited in [false, true] {
+            let now = Reply::Json(with_dave().to_string());
+            let (account, _client, told) = left_a_direct_chat(invited, now).await;
+            assert_eq!(told, Ok(()), "invited: {invited}");
+            let mut expected = with_dave();
+            expected.as_object_mut().unwrap().remove("@bob:localhost");
+            assert_eq!(account.sent(), [expected], "invited: {invited}");
+            assert!(asked(&account, "/forget"), "invited: {invited}");
+        }
+    }
+
+    /// The room is forgotten all the same, and nobody else goes from the list for it.
+    #[tokio::test]
+    async fn a_direct_chat_that_is_left_is_forgotten_also_without_the_list() {
+        use matrix_sdk_base::store::RoomLoadSettings;
+
+        for answer in crate::matrix::own_lists::testing::no_answer() {
+            let (account, client, told) = left_a_direct_chat(false, answer).await;
+            assert_eq!(told, Ok(()));
+            assert!(asked(&account, "/forget"));
+            assert_eq!(account.sent(), Vec::<serde_json::Value>::new());
+            let stored = client.state_store();
+            let stored = stored.get_room_infos(&RoomLoadSettings::default()).await;
+            assert_eq!(stored.unwrap().len(), 0, "rooms in the store");
+        }
+    }
+
+    /// The SDK forgets it in the same go, with the list of the last sync: so it is not declined.
+    #[tokio::test]
+    async fn an_invitation_to_a_chat_on_the_list_is_not_declined_without_the_list() {
+        for answer in crate::matrix::own_lists::testing::no_answer() {
+            let (account, _client, told) = left_a_direct_chat(true, answer).await;
+            let said = told.unwrap_err();
+            let words = "Could not leave: your list of direct chats could not be fetched: ";
+            assert!(said.starts_with(words), "{said}");
+            assert!(!asked(&account, "/leave"));
+            assert_eq!(account.sent(), Vec::<serde_json::Value>::new());
+        }
+    }
+
     const LEVELS: &str = "m.room.power_levels";
 
     /// A server whose sync told of `synced` as the levels of `!room:localhost`, and which now
@@ -5861,14 +5961,14 @@ pub(super) mod tests {
         let left = LeftRooms::default();
         // In it: simply shown.
         assert_eq!(
-            join(&client, &left, room.as_str(), &[]).await,
+            join(&client, &left, &DirectChats::default(), room.as_str(), &[]).await,
             Ok(room.to_string())
         );
         assert!(!asked_to_join());
         // Left here, though it looks joined: the server is asked.
         left.mark(room);
         assert_eq!(
-            join(&client, &left, room.as_str(), &[]).await,
+            join(&client, &left, &DirectChats::default(), room.as_str(), &[]).await,
             Ok(room.to_string())
         );
         assert!(asked_to_join());
@@ -5957,7 +6057,14 @@ pub(super) mod tests {
         for room_id in [ASKED, NEW] {
             // Joined as `ManageCmd::Join` joins, and no sync since.
             assert_eq!(
-                join(&client, &LeftRooms::default(), room_id, &[]).await,
+                join(
+                    &client,
+                    &LeftRooms::default(),
+                    &DirectChats::default(),
+                    room_id,
+                    &[]
+                )
+                .await,
                 Ok(room_id.to_owned())
             );
             let room = client
