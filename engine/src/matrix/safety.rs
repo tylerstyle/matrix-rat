@@ -1086,49 +1086,89 @@ mod tests {
         assert!(!requests.iter().any(|request| request.method == "PUT"));
     }
 
-    /// In the worker: another device has taken the change back at once, so the sync has nothing
-    /// to tell. None of the questions gets an answer, until the sync has had an outage and is back.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn who_is_ignored_is_asked_for_when_the_sync_is_back() {
-        use crate::matrix::verify::tests::worker_paths;
-        use crate::matrix::{SecretStoreMode, WorkerOptions, spawn_with};
+    /// The app's worker, where Bob was ignored and another device took that back at once: the sync
+    /// has nothing to tell, and none of the questions got an answer.
+    struct Unanswered {
+        worker: crate::matrix::MatrixHandle,
+        events: crate::matrix::MatrixEventRx,
+        /// How often the server was asked who is ignored, and how often for news.
+        asked: Arc<AtomicUsize>,
+        syncs: Arc<AtomicUsize>,
+        /// The sync fails.
+        down: Arc<AtomicBool>,
+        /// The server says who is ignored.
+        says: Arc<AtomicBool>,
+        root: std::path::PathBuf,
+        _server: fake::Server,
+    }
 
-        let sync = fake::syncing(|answer| (answer == 0).then(|| json!({})));
-        let asked = Arc::<AtomicUsize>::default();
-        let (down, is_back) = (Arc::<AtomicBool>::default(), Arc::<AtomicBool>::default());
-        let server = fake::Server::answering(json!({}), {
-            let (asked, down, is_back) = (asked.clone(), down.clone(), is_back.clone());
-            Box::new(move |request| {
-                if request.path.ends_with(LIST) {
-                    if request.method != "GET" {
-                        return None;
+    impl Unanswered {
+        async fn new(tag: &str) -> Self {
+            use crate::matrix::{SecretStoreMode, WorkerOptions, spawn_with};
+
+            let sync = fake::syncing(|answer| (answer == 0).then(|| json!({})));
+            let (asked, syncs) = (Arc::<AtomicUsize>::default(), Arc::<AtomicUsize>::default());
+            let (down, says) = (Arc::<AtomicBool>::default(), Arc::<AtomicBool>::default());
+            let answer = {
+                let (asked, syncs) = (asked.clone(), syncs.clone());
+                let (down, says) = (down.clone(), says.clone());
+                move |request: &fake::Request| {
+                    if request.path.ends_with(LIST) {
+                        if request.method != "GET" {
+                            return None;
+                        }
+                        // The first is for the change.
+                        let first = asked.fetch_add(1, Ordering::SeqCst) == 0;
+                        let list = || Reply::Json(ignoring(&[]).to_string());
+                        let says = first || says.load(Ordering::SeqCst);
+                        return Some(if says { list() } else { no(500) });
                     }
-                    // The first is for the change.
-                    let first = asked.fetch_add(1, Ordering::SeqCst) == 0;
-                    let says = first || is_back.load(Ordering::SeqCst);
-                    let list = || Reply::Json(ignoring(&[]).to_string());
-                    return Some(if says { list() } else { no(500) });
+                    if request.path.ends_with("/sync") {
+                        syncs.fetch_add(1, Ordering::SeqCst);
+                        if down.load(Ordering::SeqCst) {
+                            return Some(no(500));
+                        }
+                    }
+                    sync(request)
                 }
-                let fails = request.path.ends_with("/sync") && down.load(Ordering::SeqCst);
-                if fails { Some(no(500)) } else { sync(request) }
-            })
-        })
-        .await;
-        let root = crate::matrix::test_folder("ignored-back");
-        let options = WorkerOptions {
-            ignore_grace: Duration::from_millis(1),
-            ..WorkerOptions::agent(SecretStoreMode::File)
-        };
-        let (worker, mut events) = spawn_with(worker_paths(&root, "ignored"), options);
-        worker.send(MatrixCmd::LoginPassword {
-            homeserver: server.url.clone(),
-            username: "alice".into(),
-            password: String::from("pw").into(),
-        });
-        let mut until = async |wanted: &dyn Fn(&MatrixEvent) -> bool, what: &str| {
+            };
+            let server = fake::Server::answering(json!({}), Box::new(answer)).await;
+            let root = crate::matrix::test_folder(tag);
+            let options = WorkerOptions {
+                ignore_grace: Duration::from_millis(1),
+                ..WorkerOptions::agent(SecretStoreMode::File)
+            };
+            let paths = crate::matrix::verify::tests::worker_paths(&root, "ignored");
+            let (worker, events) = spawn_with(paths, options);
+            worker.send(MatrixCmd::LoginPassword {
+                homeserver: server.url.clone(),
+                username: "alice".into(),
+                password: String::from("pw").into(),
+            });
+            let mut this = Self {
+                worker,
+                events,
+                asked,
+                syncs,
+                down,
+                says,
+                root,
+                _server: server,
+            };
+            let caught_up = |event: &MatrixEvent| matches!(event, MatrixEvent::CaughtUp);
+            this.until(caught_up, "caught up").await;
+            let user_id = BOB.to_owned();
+            this.worker.send(MatrixCmd::IgnoreUser { user_id });
+            this.until(ignores(&[BOB]), "ignored").await;
+            let tries = usize::try_from(TRIES).unwrap();
+            rises_to(&this.asked, 1 + tries).await;
+            this
+        }
+
+        async fn until(&mut self, wanted: impl Fn(&MatrixEvent) -> bool, what: &str) {
             let there = async {
                 loop {
-                    let event = events.recv().await.expect("worker stopped");
+                    let event = self.events.recv().await.expect("worker stopped");
                     if let MatrixEvent::LoginFailed(e) | MatrixEvent::Error(e) = &event {
                         panic!("{e}");
                     }
@@ -1139,29 +1179,52 @@ mod tests {
             };
             let there = tokio::time::timeout(Duration::from_secs(30), there).await;
             there.unwrap_or_else(|_| panic!("not {what}"));
-        };
-        until(&|event| matches!(event, MatrixEvent::CaughtUp), "caught up").await;
-        let user_id = BOB.to_owned();
-        worker.send(MatrixCmd::IgnoreUser { user_id });
-        let ignores = |event: &MatrixEvent, who: &[&str]| matches!(event, MatrixEvent::IgnoredUsers(now) if now == who);
-        until(&|event| ignores(event, &[BOB]), "ignored").await;
-        let tries = usize::try_from(TRIES).unwrap();
-        let all = async {
-            while asked.load(Ordering::SeqCst) < 1 + tries {
+        }
+
+        async fn stop(mut self) {
+            self.worker.send(MatrixCmd::Shutdown);
+            while self.events.recv().await.is_some() {}
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn ignores(who: &'static [&'static str]) -> impl Fn(&MatrixEvent) -> bool {
+        move |event| matches!(event, MatrixEvent::IgnoredUsers(now) if now == who)
+    }
+
+    async fn rises_to(count: &AtomicUsize, wanted: usize) {
+        let there = async {
+            while count.load(Ordering::SeqCst) < wanted {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         };
-        let all = tokio::time::timeout(Duration::from_secs(20), all).await;
-        all.expect("not asked for so often");
-        down.store(true, Ordering::SeqCst);
+        let there = tokio::time::timeout(Duration::from_secs(20), there).await;
+        there.unwrap_or_else(|_| panic!("not {wanted}"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn who_is_ignored_is_asked_for_when_the_sync_is_back() {
+        let mut app = Unanswered::new("ignored-back").await;
+        app.down.store(true, Ordering::SeqCst);
         let trouble = |event: &MatrixEvent| matches!(event, MatrixEvent::SyncTrouble(_));
-        until(&trouble, "in trouble").await;
-        is_back.store(true, Ordering::SeqCst);
-        down.store(false, Ordering::SeqCst);
-        until(&|event| ignores(event, &[]), "asked for again").await;
-        worker.send(MatrixCmd::Shutdown);
-        while events.recv().await.is_some() {}
-        let _ = std::fs::remove_dir_all(&root);
+        app.until(trouble, "in trouble").await;
+        app.says.store(true, Ordering::SeqCst);
+        app.down.store(false, Ordering::SeqCst);
+        app.until(ignores(&[]), "asked for again").await;
+        app.stop().await;
+    }
+
+    /// The browser says that it has no network, and answers of the sync go on coming. The first of
+    /// them were on their way before; only after a while one says that there is a network after all.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn answers_from_before_the_network_went_bring_no_question_who_is_ignored() {
+        let app = Unanswered::new("ignored-network").await;
+        let asked = app.asked.load(Ordering::SeqCst);
+        app.worker.send(MatrixCmd::NetworkGone);
+        rises_to(&app.asked, asked + 1).await;
+        rises_to(&app.syncs, app.syncs.load(Ordering::SeqCst) + 20).await;
+        assert_eq!(app.asked.load(Ordering::SeqCst), asked + 1);
+        app.stop().await;
     }
 
     /// Sent all the same, it would be a list of one.
