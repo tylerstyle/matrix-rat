@@ -2897,8 +2897,7 @@ async fn leave(
 ) -> Result<(), Failed> {
     let room = room(client, room_id)?;
     let older = leaving::older_rooms(&room);
-    let left = direct.leaving(&room, leaving.leave(&room)).await;
-    left.map_err(|not| not.first("leave"))??;
+    leaving.leave(&room).await?;
     // The room that was asked for is left, and that is what the user is told: whatever becomes
     // of the rest gets a line in the log.
     let along = async {
@@ -5836,34 +5835,24 @@ pub(super) mod tests {
         }
     }
 
-    /// The room is forgotten all the same, and nobody else goes from the list for it.
+    /// The room is left and forgotten all the same, and nobody else goes from the list for it.
     #[tokio::test]
-    async fn a_direct_chat_that_is_left_is_forgotten_also_without_the_list() {
+    async fn a_direct_chat_is_left_or_declined_and_forgotten_also_without_the_list() {
         use matrix_sdk_base::store::RoomLoadSettings;
 
         let mut answers = crate::matrix::own_lists::testing::no_answer();
         answers.push(crate::matrix::own_lists::testing::too_long());
-        for answer in answers {
-            let (account, client, told) = left_a_direct_chat(Before::In, answer).await;
-            assert_eq!(told, Ok(()));
-            assert!(asked(&account, "/forget"));
-            assert_eq!(account.sent(), Vec::<serde_json::Value>::new());
-            let stored = client.state_store();
-            let stored = stored.get_room_infos(&RoomLoadSettings::default()).await;
-            assert_eq!(stored.unwrap().len(), 0, "rooms in the store");
-        }
-    }
-
-    /// The SDK forgets it in the same go, with the list of the last sync: so it is not declined.
-    #[tokio::test]
-    async fn an_invitation_to_a_chat_on_the_list_is_not_declined_without_the_list() {
-        for answer in crate::matrix::own_lists::testing::no_answer() {
-            let (account, _client, told) = left_a_direct_chat(Before::Invited, answer).await;
-            let said = told.unwrap_err();
-            let words = "Could not leave: your list of direct chats could not be fetched: ";
-            assert!(said.starts_with(words), "{said}");
-            assert!(!asked(&account, "/leave"));
-            assert_eq!(account.sent(), Vec::<serde_json::Value>::new());
+        for before in [Before::In, Before::Invited] {
+            for answer in answers.clone() {
+                let (account, client, told) = left_a_direct_chat(before, answer).await;
+                assert_eq!(told, Ok(()), "{before:?}");
+                assert!(asked(&account, "/leave"), "{before:?}");
+                assert!(asked(&account, "/forget"), "{before:?}");
+                assert_eq!(account.sent(), Vec::<serde_json::Value>::new());
+                let stored = client.state_store();
+                let stored = stored.get_room_infos(&RoomLoadSettings::default()).await;
+                assert_eq!(stored.unwrap().len(), 0, "{before:?}: rooms in the store");
+            }
         }
     }
 

@@ -12,7 +12,6 @@
 //! itself. Changes made here wait for each other: those of the ignored people in
 //! `super::safety`, those of the direct chats in [`DirectChats`].
 
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -38,8 +37,6 @@ const WAIT: Duration = STEP.saturating_sub(ASK);
 /// The longest list that is changed or stored here, in bytes. One of thousands of people or chats has a
 /// few hundred thousand.
 const MAX_JSON: usize = 4 * 1024 * 1024;
-/// How many rooms before a room are looked at when it is left.
-const ROOMS_BEFORE: usize = 100;
 
 /// What such an event holds, as it came.
 pub(super) type List = Map<String, Value>;
@@ -233,18 +230,6 @@ impl DirectChats {
         self.with_the_list(client, marks, join).await
     }
 
-    /// Does `leave`, with which the SDK leaves `room` and the rooms before it. An invitation that
-    /// is declined is forgotten in the same go: if one of them is to a chat on the list, the server
-    /// is asked for that first, and without an answer nothing is left or declined.
-    pub async fn leaving<T>(
-        &self,
-        room: &Room,
-        leave: impl Future<Output = T>,
-    ) -> Result<T, NotChanged> {
-        self.with_the_list(&room.client(), leaving_unmarks(room), leave)
-            .await
-    }
-
     /// Does `work`, in which the SDK changes the list if `changes`.
     async fn with_the_list<T>(
         &self,
@@ -300,30 +285,6 @@ async fn forget_apart(client: &Client, room: &RoomId) -> matrix_sdk::Result<()> 
 /// Whether the SDK takes `room` off the list when it is forgotten.
 fn is_on_the_list(room: &Room) -> bool {
     room.direct_targets_length() != 0
-}
-
-/// Whether the SDK takes a room off the list when `room` is left: it leaves the rooms before it,
-/// from which it was upgraded, in the same go, and forgets those that are invitations.
-fn leaving_unmarks(room: &Room) -> bool {
-    let client = room.client();
-    let mut seen = HashSet::new();
-    let mut next = Some(room.clone());
-    while let Some(room) = next {
-        // Longer than anybody looks: then it is as if there were one.
-        if seen.len() == ROOMS_BEFORE {
-            return true;
-        }
-        // Whoever invites says what came before a room, and it can be the room itself.
-        if !seen.insert(room.room_id().to_owned()) {
-            return false;
-        }
-        if room.state() == RoomState::Invited && is_on_the_list(&room) {
-            return true;
-        }
-        let before = room.predecessor_room();
-        next = before.and_then(|before| client.get_room(&before.room_id));
-    }
-    false
 }
 
 /// Gives the store the list of direct chats just as the server has it. The SDK changes only a list
@@ -479,16 +440,6 @@ pub(super) mod testing {
         json!({ "invite": Value::Object(invited.collect()) })
     }
 
-    /// Has the joined `room` of a sync, or the invitation, say that it is the upgrade of the
-    /// room `before`.
-    pub fn came_after(room: &mut Value, before: &str) {
-        let invited = room.get("invite_state").is_some();
-        let state = if invited { "invite_state" } else { "state" };
-        let made = &mut room[state]["events"][0];
-        assert_eq!(made["type"], "m.room.create");
-        made["content"]["predecessor"] = json!({ "room_id": before, "event_id": "$last" });
-    }
-
     /// Ways of the server not to hand a list out.
     pub fn no_answer() -> Vec<Reply> {
         let refused = r#"{"errcode":"M_FORBIDDEN","error":""}"#.to_owned();
@@ -539,7 +490,7 @@ mod tests {
     use serde_json::json;
 
     use super::testing::{
-        Account, MADE, OTHER, came_after, invitations, no_answer, none_there, too_long, unreadable,
+        Account, MADE, OTHER, invitations, no_answer, none_there, too_long, unreadable,
     };
     use super::*;
     use crate::matrix::left::LeftRooms;
@@ -643,40 +594,6 @@ mod tests {
         let stored = client.state_store();
         let stored = stored.get_account_data_event(GlobalAccountDataEventType::Direct);
         assert!(stored.await.unwrap().is_none());
-    }
-
-    /// The rooms before a room are looked at as far as anybody says there are some. (They are
-    /// invitations: of a room that was joined the SDK does not believe that it comes after itself.)
-    #[tokio::test]
-    async fn the_rooms_before_a_room_are_looked_at_once_each_and_not_for_ever() {
-        let name = |n: usize| format!("!r{n}:localhost");
-        // Each came after the one with the next number.
-        for (rooms, last_before, unmarks) in [
-            (1, None, false),
-            // The one before it is itself, or the first one again.
-            (1, Some(0), false),
-            (3, Some(0), false),
-            (ROOMS_BEFORE, None, false),
-            (ROOMS_BEFORE + 1, None, true),
-        ] {
-            let invited = (0..rooms).map(|n| {
-                let next = (n + 1 < rooms).then_some(n + 1).or(last_before);
-                let mut room = fake::invited(false);
-                if let Some(next) = next {
-                    came_after(&mut room, &name(next));
-                }
-                (name(n), room)
-            });
-            let invited = json!({ "invite": Value::Object(invited.collect()) });
-            let server = fake::Server::start(invited).await;
-            let client = fake::client(&server).await;
-            let first = client.get_room(name(0).as_str().try_into().unwrap());
-            assert_eq!(
-                leaving_unmarks(&first.unwrap()),
-                unmarks,
-                "{rooms} rooms, after the last {last_before:?}"
-            );
-        }
     }
 
     /// Each is marked by the SDK, in the list that the store has.
