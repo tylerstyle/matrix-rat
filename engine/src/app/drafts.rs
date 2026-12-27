@@ -2245,7 +2245,9 @@ impl App {
     fn take_untouched(&mut self, scope: &Scope, open: bool) -> String {
         let ours = self.drafts.sent_by_us.contains_key(scope) || (open && self.drafts.touched);
         let first = self.offline_drafts.first_told.get(scope);
-        let stored = match self.drafts.stored.get(scope) {
+        // (What the store was told to hold and has refused is not what it says of itself then.)
+        let refused = self.drafts.unsaved.contains_key(scope);
+        let stored = match self.drafts.stored.get(scope).filter(|_| !refused) {
             // (Or what they wrote is gone again.)
             Some(stored) if !ours || first == Some(stored) => stored.clone(),
             Some(_) => String::new(),

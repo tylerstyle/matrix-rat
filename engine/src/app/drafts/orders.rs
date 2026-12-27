@@ -1778,19 +1778,19 @@ fn what_waited_at_the_end_of_a_session_survives_whatever_order_things_happen_in(
 
 /// Orders that lost a word, doubled one or sent it unseen, at one time or another. (A change of
 /// what is done here makes other orders of the same numbers.)
-const FAILED_ONCE: [u64; 83] = [
+const FAILED_ONCE: [u64; 84] = [
     77, 109, 200, 206, 346, 376, 406, 530, 649, 901, 1_060, 1_835, 2_559, 2_951, 3_226, 3_258,
     3_391, 3_624, 4_007, 4_185, 4_925, 4_942, 5_095, 5_099, 5_140, 5_485, 5_584, 5_669, 6_360,
     6_375, 8_735, 10_102, 10_385, 10_443, 10_462, 10_871, 11_899, 12_052, 12_412, 12_685, 14_391,
     14_767, 17_060, 19_729, 20_379, 20_591, 22_214, 22_639, 23_095, 23_223, 25_488, 25_628, 25_960,
     26_190, 27_062, 28_239, 28_825, 29_489, 33_566, 36_823, 38_925, 44_690, 55_594, 75_699, 76_388,
     91_809, 97_162, 105_938, 107_921, 109_227, 118_362, 119_674, 129_812, 149_328, 154_876,
-    203_447, 232_329, 265_024, 271_673, 291_336, 700050601, 1100061764, 1400009310,
+    203_447, 232_329, 265_024, 271_673, 291_336, 2_093_948, 700050601, 1100061764, 1400009310,
 ];
 
 #[test]
 fn a_draft_survives_the_orders_that_lost_one_before() {
-    for field in [false, true] {
-        go_through(FAILED_ONCE.into_iter(), field, false);
+    for (field, waiting) in [(false, false), (false, true), (true, false), (true, true)] {
+        go_through(FAILED_ONCE.into_iter(), field, waiting);
     }
 }
