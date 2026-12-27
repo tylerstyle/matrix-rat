@@ -121,6 +121,7 @@ fn enter_in(modal: &Modal) -> Enter {
                             confirm_delete: Some(_),
                             ..
                         } | SettingSubview::EncryptConfirm { .. }
+                            | SettingSubview::ListConfirm { .. }
                             | SettingSubview::UpgradeConfirm { .. }
                     )
                 )

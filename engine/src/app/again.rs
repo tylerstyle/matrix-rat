@@ -1991,6 +1991,29 @@ fn del_that_is_held_down_in_the_address_field_deletes_on() {
     assert_eq!(input.as_str(), "ts");
 }
 
+/// The questions of the room settings open on Cancel. The second of two quick presses leaves
+/// them on the screen, as nobody has read them yet, and a later one closes them.
+#[test]
+fn a_second_enter_does_not_put_a_question_of_the_room_settings_away() {
+    let asks = |screen: &Screen| matches!(&screen.app.modal, Some(Modal::RoomInfo(info)) if info.setting_view.is_some());
+    for window in [
+        "room info listing question",
+        "extra: room info upgrade confirm",
+    ] {
+        for platform in [Platform::Browser, Platform::Terminal] {
+            let clock = GivenClock::start();
+            let mut screen = Screen::on(platform, (80, 24)).with(window, |_| ());
+            screen.app.note_enter(Place::Pane(screen.app.focus));
+            clock.pass(SOON);
+            screen.key(KeyCode::Enter);
+            assert!(asks(&screen), "{window}, {platform:?}");
+            clock.pass(GUARD);
+            screen.key(KeyCode::Enter);
+            assert!(!asks(&screen), "{window}, {platform:?}");
+        }
+    }
+}
+
 /// Whether a command is the one that is meant.
 type Meant = fn(&MatrixCmd) -> bool;
 
