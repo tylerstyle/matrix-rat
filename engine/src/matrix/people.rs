@@ -60,10 +60,13 @@ pub(super) const UPLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 ///   up to `SHARED_ROOM_CONCURRENCY` in flight and a shared `SHARED_ROOM_SYNC_TIMEOUT` deadline;
 ///   errored/timed-out rooms enter `SHARED_ROOM_COOLDOWN`. What the rooms without the person in
 ///   the store leave of that number goes to the rooms with them in it, which they may have left.
+/// - Nobody waits longer than `SHARED_ROOM_STORED_TIMEOUT` for what is asked about a room that the
+///   store has them in: what is not in by then goes by the store, and the next popup asks again.
 const SHARED_ROOM_MAX_MEMBERS: u64 = 250;
 const SHARED_ROOM_MAX_SYNCS: usize = 12;
 const SHARED_ROOM_CONCURRENCY: usize = 4;
 const SHARED_ROOM_SYNC_TIMEOUT: Duration = Duration::from_secs(5);
+const SHARED_ROOM_STORED_TIMEOUT: Duration = Duration::from_secs(1);
 const SHARED_ROOM_COOLDOWN: Duration = Duration::from_secs(300);
 const SHARED_ROOM_COOLDOWN_CAP: usize = 512;
 const SHARED_ROOM_CHECK_TTL: Duration = Duration::from_secs(300);
@@ -1306,6 +1309,7 @@ enum FallbackCheck {
         avatar: Option<String>,
     },
     NotMember,
+    /// Also where its time was up before the server said anything.
     Failed,
 }
 
@@ -1402,6 +1406,14 @@ async fn build_shared_room(room: &Room, state: RoomState) -> UserSharedRoom {
     }
 }
 
+/// How many are in `room` or invited, as far as that is known: 0 where it is not.
+fn known_members(room: &Room) -> u64 {
+    match room.joined_members_count() {
+        0 => 0,
+        joined => joined.saturating_add(room.invited_members_count()),
+    }
+}
+
 fn sort_shared_rooms(rooms: &mut [UserSharedRoom]) {
     rooms.sort_by(|a, b| {
         a.name
@@ -1440,6 +1452,13 @@ fn select_fallback_candidates(
 ) -> (Vec<FallbackCandidate>, bool) {
     let total = candidates.len();
     candidates.retain(|c| !cooldown.is_cooling_down(&c.room_id, now));
+    let candidates = first_candidates(candidates, most);
+    let left_unqueried = candidates.len() < total;
+    (candidates, left_unqueried)
+}
+
+/// The `most` rooms to ask about first.
+fn first_candidates(mut candidates: Vec<FallbackCandidate>, most: usize) -> Vec<FallbackCandidate> {
     let rank = |count: u64| (count == 0, count);
     candidates.sort_by(|a, b| {
         b.direct
@@ -1448,8 +1467,7 @@ fn select_fallback_candidates(
             .then_with(|| a.room_id.cmp(&b.room_id))
     });
     candidates.truncate(most);
-    let left_unqueried = candidates.len() < total;
-    (candidates, left_unqueried)
+    candidates
 }
 
 async fn context_room_info(
@@ -1639,11 +1657,15 @@ async fn fallback_check_room(room: &Room, target: &UserId, mode: FallbackMode) -
 ///
 /// 3. The store can have them in a room that they have left: a server may tell of that in the
 ///    timeline only, which nobody hears while the sync is down. What pass 2 left of
-///    [`SHARED_ROOM_MAX_SYNCS`] asks the server about these rooms, in the same order. Where it
-///    does not say, or nobody asked yet, the room is named as the store has it.
+///    [`SHARED_ROOM_MAX_SYNCS`] asks the server about these rooms, in the same order, and once
+///    all of pass 2 is asked: they take no place from it. Where the server does not say, not
+///    within [`SHARED_ROOM_STORED_TIMEOUT`], or nobody asked yet, the room is named as the store
+///    has it. That is no failure of the room's: the next popup asks again.
+///
+/// About ourselves nobody has to be asked: we share the rooms that we are in.
 ///
 /// Completed outcomes are recorded in [`SharedRoomChecks`] for [`SHARED_ROOM_CHECK_TTL`];
-/// rooms whose fallback errors or misses the deadline enter [`SHARED_ROOM_COOLDOWN`].
+/// rooms of pass 2 whose fallback errors or misses the deadline enter [`SHARED_ROOM_COOLDOWN`].
 /// Sets `incomplete = true` when fallback checks left candidates unqueried or failed/timed out.
 async fn collect_shared_rooms(
     client: &Client,
@@ -1657,8 +1679,9 @@ async fn collect_shared_rooms(
     let mut raw_candidates = Vec::new();
     let mut by_the_store = Vec::new();
     let mut candidate_rooms: HashMap<String, Room> = HashMap::new();
-    let mut member_name: Option<String> = None;
-    let mut member_avatar: Option<String> = None;
+    // What they are called in a room, and their picture there.
+    let mut looks: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+    let is_self = client.user_id() == Some(target);
     let now = Instant::now();
 
     for room in client.rooms() {
@@ -1671,6 +1694,7 @@ async fn collect_shared_rooms(
         let rid = room.room_id().to_string();
         let can_ask = state == RoomState::Joined
             && !room.is_space()
+            && !is_self
             && skip_room_id.is_none_or(|skip| skip != rid);
         if can_ask && let Some(cached) = checks.get(&rid, target.as_str(), now) {
             match cached {
@@ -1678,12 +1702,7 @@ async fn collect_shared_rooms(
                     display_name,
                     avatar,
                 } => {
-                    if member_name.is_none() {
-                        member_name = display_name;
-                    }
-                    if member_avatar.is_none() {
-                        member_avatar = avatar;
-                    }
+                    looks.push((rid, display_name, avatar));
                     rooms_out.push(build_shared_room(&room, state).await);
                 }
                 MembershipCheck::NotMember => {}
@@ -1695,20 +1714,15 @@ async fn collect_shared_rooms(
                 *member.membership(),
                 MembershipState::Join | MembershipState::Invite
             ) {
-                if member_name.is_none() {
-                    member_name = clean_name(member.display_name());
-                }
-                if member_avatar.is_none() {
-                    member_avatar = member.avatar_url().and_then(safety::safe_mxc);
-                }
+                let picture = member.avatar_url().and_then(safety::safe_mxc);
+                looks.push((rid.clone(), clean_name(member.display_name()), picture));
                 if !room.is_space() {
                     let shared = build_shared_room(&room, state).await;
                     if can_ask {
-                        let joined = room.joined_members_count();
                         by_the_store.push(FallbackCandidate {
                             room_id: rid.clone(),
                             direct: shared.direct,
-                            members_count: joined.saturating_add(room.invited_members_count()),
+                            members_count: known_members(&room),
                             mode: FallbackMode::SingleStateEvent,
                         });
                         candidate_rooms.insert(rid, room);
@@ -1719,6 +1733,9 @@ async fn collect_shared_rooms(
             continue;
         }
         if !can_ask {
+            if is_self && !room.is_space() {
+                rooms_out.push(build_shared_room(&room, state).await);
+            }
             continue;
         }
 
@@ -1740,15 +1757,10 @@ async fn collect_shared_rooms(
         };
 
         let direct = room.is_direct().await.unwrap_or(false);
-        let members_count = if joined_count == 0 {
-            0
-        } else {
-            joined_count.saturating_add(invited_count)
-        };
         raw_candidates.push(FallbackCandidate {
             room_id: rid.clone(),
             direct,
-            members_count,
+            members_count: known_members(&room),
             mode,
         });
         candidate_rooms.insert(rid, room);
@@ -1757,22 +1769,33 @@ async fn collect_shared_rooms(
     let (mut chosen, mut incomplete) =
         select_fallback_candidates(raw_candidates, cooldown, now, SHARED_ROOM_MAX_SYNCS);
     let most = SHARED_ROOM_MAX_SYNCS - chosen.len();
-    let (again, _) = select_fallback_candidates(by_the_store, cooldown, now, most);
+    let again = first_candidates(by_the_store, most);
     let named: HashSet<String> = again.iter().map(|it| it.room_id.clone()).collect();
     chosen.extend(again);
     if !chosen.is_empty() {
         let chosen_ids: Vec<String> = chosen.iter().map(|c| c.room_id.clone()).collect();
         let mut outcomes: HashMap<String, MembershipCheck> = HashMap::new();
+        let began = Instant::now();
+        let deadline = began + SHARED_ROOM_SYNC_TIMEOUT;
+        let stored_deadline = began + SHARED_ROOM_STORED_TIMEOUT;
         let mut stream = futures::stream::iter(chosen.into_iter().filter_map(|cand| {
             let room = candidate_rooms.get(&cand.room_id)?.clone();
+            let until = match named.contains(&cand.room_id) {
+                true => stored_deadline,
+                false => deadline,
+            };
             Some(async move {
-                let outcome = fallback_check_room(&room, target, cand.mode).await;
-                (cand.room_id, outcome)
+                // (A place that is free only after that is no use to it.)
+                if Instant::now() >= until {
+                    return (cand.room_id, FallbackCheck::Failed);
+                }
+                let check = fallback_check_room(&room, target, cand.mode);
+                let outcome = rt::timeout_at(until, check).await;
+                (cand.room_id, outcome.unwrap_or(FallbackCheck::Failed))
             })
         }))
         .buffer_unordered(SHARED_ROOM_CONCURRENCY);
 
-        let deadline = Instant::now() + SHARED_ROOM_SYNC_TIMEOUT;
         while let Ok(Some((rid, outcome))) = rt::timeout_at(deadline, stream.next()).await {
             match outcome {
                 FallbackCheck::Matched {
@@ -1780,25 +1803,22 @@ async fn collect_shared_rooms(
                     display_name,
                     avatar,
                 } => {
+                    looks.retain(|(room, ..)| *room != rid);
+                    looks.push((rid.clone(), display_name.clone(), avatar.clone()));
                     outcomes.insert(
                         rid,
                         MembershipCheck::Member {
-                            display_name: display_name.clone(),
-                            avatar: avatar.clone(),
+                            display_name,
+                            avatar,
                         },
                     );
-                    if member_name.is_none() {
-                        member_name = display_name;
-                    }
-                    if member_avatar.is_none() {
-                        member_avatar = avatar;
-                    }
                     if !named.contains(&shared.room_id) {
                         rooms_out.push(shared);
                     }
                 }
                 FallbackCheck::NotMember => {
                     rooms_out.retain(|room| room.room_id != rid);
+                    looks.retain(|(room, ..)| *room != rid);
                     outcomes.insert(rid, MembershipCheck::NotMember);
                 }
                 FallbackCheck::Failed => {}
@@ -1813,8 +1833,10 @@ async fn collect_shared_rooms(
                     cooldown.clear(&rid);
                     checks.record(rid, target.as_str().to_owned(), status, now, done_at);
                 }
+                // (The store's word stands, and the next look asks again.)
+                None if named.contains(&rid) => {}
                 None => {
-                    incomplete |= !named.contains(&rid);
+                    incomplete = true;
                     cooldown.record_failure(rid, done_at);
                 }
             }
@@ -1825,8 +1847,8 @@ async fn collect_shared_rooms(
     SharedRoomsResult {
         rooms: rooms_out,
         incomplete,
-        member_name,
-        member_avatar,
+        member_name: looks.iter().find_map(|(_, name, _)| name.clone()),
+        member_avatar: looks.iter().find_map(|(.., picture)| picture.clone()),
     }
 }
 
@@ -3731,7 +3753,8 @@ pub(super) mod tests {
         for (look, asked, named) in [
             (1, 12, &["left2", "opened", "silent", "still"][..]),
             (2, 15, &["opened", "silent", "still"]),
-            (3, 15, &["opened", "silent", "still"]),
+            // (Whatever is wrong there, other people's looks do not suffer from it.)
+            (3, 16, &["opened", "silent", "still"]),
         ] {
             let found =
                 collect_shared_rooms(&client, &left, target, opened, &cooldown, &checks).await;
@@ -3748,7 +3771,201 @@ pub(super) mod tests {
             let requests = server.requests();
             let of_state = requests.iter().filter(|it| it.path.contains("/state/"));
             assert_eq!(of_state.count(), asked, "look {look}");
+            for room in found.rooms {
+                assert!(!cooldown.is_cooling_down(&room.room_id, Instant::now()));
+            }
         }
+    }
+
+    /// Nobody asks the server in which rooms we are ourselves.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_rooms_shared_with_oneself_are_known() {
+        let ours = fake::state(
+            "m.room.member",
+            fake::ME,
+            serde_json::json!({ "membership": "join" }),
+        );
+        let rooms = serde_json::json!({
+            "!known:localhost": fake::joined(false, vec![ours]),
+            "!not_loaded:localhost": fake::joined(false, vec![]),
+            "!a_space:localhost": fake::joined(true, vec![]),
+        });
+        let server = fake::Server::start(serde_json::json!({ "join": rooms })).await;
+        let client = fake::client(&server).await;
+        let left = LeftRooms::default();
+        let cooldown = MemberSyncCooldown::default();
+        let checks = SharedRoomChecks::default();
+        let me = <&UserId>::try_from(fake::ME).unwrap();
+        let found = collect_shared_rooms(&client, &left, me, None, &cooldown, &checks).await;
+        let mut rooms: Vec<&str> = found.rooms.iter().map(|it| it.room_id.as_str()).collect();
+        rooms.sort_unstable();
+        assert_eq!(rooms, ["!known:localhost", "!not_loaded:localhost"]);
+        assert!(!found.incomplete);
+        let requests = server.requests();
+        assert!(!requests.iter().any(|it| it.path.contains("member")));
+    }
+
+    /// What somebody is called in a room that they have left is not what they are called.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_name_from_a_room_that_they_have_left_is_not_used() {
+        const BOB: &str = "@bob:localhost";
+        let member = |membership: &str, name: &str| serde_json::json!({ "membership": membership, "displayname": name });
+        let was_there = fake::state("m.room.member", BOB, member("join", "Old Bob"));
+        let is_there = fake::state("m.room.member", BOB, member("join", "Bob"));
+        let rooms = serde_json::json!({
+            "!a_left:localhost": fake::joined(false, vec![was_there]),
+            "!still:localhost": fake::joined(false, vec![is_there]),
+        });
+        for (still, name) in [("join", Some("New Bob")), ("leave", None)] {
+            let server = fake::Server::answering(
+                serde_json::json!({ "join": rooms }),
+                Box::new(move |request| {
+                    let (room, _) = request.path.split_once("/state/m.room.member/")?;
+                    let now = match room.rsplit('/').next()? {
+                        "!still:localhost" => still,
+                        _ => "leave",
+                    };
+                    Some(Reply::Json(member(now, "New Bob").to_string()))
+                }),
+            )
+            .await;
+            let client = fake::client(&server).await;
+            let left = LeftRooms::default();
+            let cooldown = MemberSyncCooldown::default();
+            let checks = SharedRoomChecks::default();
+            let target = <&UserId>::try_from(BOB).unwrap();
+            let found =
+                collect_shared_rooms(&client, &left, target, None, &cooldown, &checks).await;
+            assert_eq!(found.member_name.as_deref(), name, "{still}");
+        }
+    }
+
+    /// Whoever the store has in a room is shown there soon, however long the server takes to say
+    /// so, too. Being slow is no fault: the next look asks it again. Rooms that nobody knows
+    /// about are waited for longer, and come first.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_slow_server_does_not_hold_up_what_the_store_knows_of_shared_rooms() {
+        const BOB: &str = "@bob:localhost";
+        let member = |membership: &str| serde_json::json!({ "membership": membership });
+        let stored = || fake::state("m.room.member", BOB, member("join"));
+        let all: Vec<String> = (0..6).map(|n| format!("!stored{n}:localhost")).collect();
+        for unknown in [0, 4] {
+            let mut rooms = serde_json::Map::new();
+            for room in &all {
+                rooms.insert(room.clone(), fake::joined(false, vec![stored()]));
+            }
+            for n in 0..unknown {
+                rooms.insert(format!("!new{n}:localhost"), fake::joined(false, vec![]));
+            }
+            let of_stored = Arc::new(tokio::sync::Semaphore::new(0));
+            let held = of_stored.clone();
+            let server = fake::Server::answering(
+                serde_json::json!({ "join": rooms }),
+                Box::new(move |request| {
+                    let (room, _) = request.path.split_once("/state/m.room.member/")?;
+                    Some(match room.rsplit('/').next()? {
+                        // They have left this one, and are in the others.
+                        "!stored0:localhost" => {
+                            Reply::Held(held.clone(), member("leave").to_string())
+                        }
+                        room if room.starts_with("!stored") => {
+                            Reply::Held(held.clone(), member("join").to_string())
+                        }
+                        _ => Reply::Json(member("join").to_string()),
+                    })
+                }),
+            )
+            .await;
+            let client = fake::client(&server).await;
+            let left = LeftRooms::default();
+            let cooldown = MemberSyncCooldown::default();
+            let checks = SharedRoomChecks::default();
+            let target = <&UserId>::try_from(BOB).unwrap();
+            let asked = |room: &str| {
+                let requests = server.requests();
+                let of_room = |path: &str| path.contains("/state/") && path.contains(room);
+                requests.iter().filter(|it| of_room(&it.path)).count()
+            };
+            let look = || async {
+                let began = Instant::now();
+                let found =
+                    collect_shared_rooms(&client, &left, target, None, &cooldown, &checks).await;
+                let mut rooms: Vec<String> =
+                    found.rooms.into_iter().map(|room| room.room_id).collect();
+                rooms.sort_unstable();
+                assert!(!found.incomplete, "{unknown}");
+                rooms.retain(|room| room.starts_with("!stored"));
+                (rooms, began.elapsed())
+            };
+
+            let (rooms, took) = look().await;
+            assert_eq!(rooms, all, "{unknown}");
+            assert!(took < SHARED_ROOM_SYNC_TIMEOUT / 2, "{unknown}: {took:?}");
+            assert_eq!(asked("!new"), unknown);
+            // As many as are asked at a time; the others were not asked too late, for nobody.
+            assert_eq!(asked("!stored"), SHARED_ROOM_CONCURRENCY, "{unknown}");
+
+            // The server is quick again: the same rooms are asked about once more.
+            of_stored.add_permits(100);
+            let (rooms, _) = look().await;
+            assert_eq!(rooms, all[1..], "{unknown}");
+            assert_eq!(asked("!new"), unknown);
+            assert_eq!(asked("!stored"), SHARED_ROOM_CONCURRENCY + all.len());
+            // And now it is known.
+            let (rooms, _) = look().await;
+            assert_eq!(rooms, all[1..], "{unknown}");
+            assert_eq!(asked("!stored"), SHARED_ROOM_CONCURRENCY + all.len());
+        }
+    }
+
+    /// Rooms that nobody knows about may take all of the time that the others have. Those are not
+    /// asked about too late, and it is no failure of theirs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shared_room_that_was_not_asked_about_in_time_is_asked_about_at_the_next_look() {
+        const BOB: &str = "@bob:localhost";
+        let member = |membership: &str| serde_json::json!({ "membership": membership });
+        let mut rooms = serde_json::Map::new();
+        for n in 0..SHARED_ROOM_CONCURRENCY {
+            rooms.insert(format!("!new{n}:localhost"), fake::joined(false, vec![]));
+        }
+        let stored = fake::state("m.room.member", BOB, member("join"));
+        let room = fake::joined(false, vec![stored]);
+        rooms.insert("!stored:localhost".to_owned(), room);
+        let of_new = Arc::new(tokio::sync::Semaphore::new(0));
+        let held = of_new.clone();
+        let server = fake::Server::answering(
+            serde_json::json!({ "join": rooms }),
+            Box::new(move |request| {
+                let (room, _) = request.path.split_once("/state/m.room.member/")?;
+                Some(match room.rsplit('/').next()? {
+                    "!stored:localhost" => Reply::Json(member("leave").to_string()),
+                    _ => Reply::Held(held.clone(), member("join").to_string()),
+                })
+            }),
+        )
+        .await;
+        let client = fake::client(&server).await;
+        let left = LeftRooms::default();
+        let cooldown = MemberSyncCooldown::default();
+        let checks = SharedRoomChecks::default();
+        let target = <&UserId>::try_from(BOB).unwrap();
+        let answers = async {
+            tokio::time::sleep(SHARED_ROOM_STORED_TIMEOUT + Duration::from_millis(300)).await;
+            of_new.add_permits(100);
+        };
+        let look = || collect_shared_rooms(&client, &left, target, None, &cooldown, &checks);
+        let (first, ()) = tokio::join!(look(), answers);
+        let second = look().await;
+        for (found, named) in [(first, true), (second, false)] {
+            assert!(!found.incomplete, "{named}");
+            let rooms: Vec<&str> = found.rooms.iter().map(|it| it.room_id.as_str()).collect();
+            assert_eq!(rooms.contains(&"!stored:localhost"), named, "{rooms:?}");
+            let unknown = rooms.iter().filter(|it| it.starts_with("!new")).count();
+            assert_eq!(unknown, SHARED_ROOM_CONCURRENCY);
+        }
+        let requests = server.requests();
+        let of_stored = requests.iter().filter(|it| it.path.contains("!stored"));
+        assert_eq!(of_stored.count(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]
