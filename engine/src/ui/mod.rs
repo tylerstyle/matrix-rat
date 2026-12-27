@@ -1276,7 +1276,7 @@ mod tests {
         assert!(top.contains("▼"), "{top}");
         assert!(!top.contains("▲"), "{top}");
         let hint = match &app.modal {
-            Some(Modal::Settings(menu)) => menu.current().hint(),
+            Some(Modal::Settings(menu)) => menu.current().hint_with(app.platform, &app.keymap),
             _ => panic!("no settings"),
         };
         let first_words: String = hint
@@ -1527,9 +1527,9 @@ mod tests {
                     .filter(|row| !row.is_empty())
                     .collect::<Vec<_>>()
                     .join(" ");
-                let hint = setting.hint();
+                let hint = setting.hint_with(app.platform, &app.keymap);
                 assert!(
-                    inside.ends_with(hint),
+                    inside.ends_with(&*hint),
                     "{setting:?}: {hint}\n{}",
                     render(&mut app, width, height)
                 );
@@ -1578,9 +1578,9 @@ mod tests {
                 .filter(|row| !row.is_empty())
                 .collect::<Vec<_>>()
                 .join(" ");
-            let hint = setting.hint_for(crate::platform::Platform::Browser);
+            let hint = setting.hint_with(crate::platform::Platform::Browser, &app.keymap);
             assert!(
-                inside.ends_with(hint),
+                inside.ends_with(&*hint),
                 "browser {setting:?}: {hint}\n{}",
                 render(&mut app, width, height)
             );

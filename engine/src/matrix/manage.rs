@@ -5762,6 +5762,7 @@ pub(super) mod tests {
             change: Change::Invite,
             result: Err(InviteFailed {
                 text: "Not invited. bob is secret".into(),
+                look: false,
                 sharing: true,
                 doubt: Some(changed()),
                 to_be_read: true,
