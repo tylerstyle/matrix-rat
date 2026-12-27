@@ -58,6 +58,8 @@ mod rooms;
 mod rooms_bar;
 mod rowguard;
 mod safety;
+#[cfg(test)]
+mod samples;
 mod saved;
 pub mod search;
 mod selected;
