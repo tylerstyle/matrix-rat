@@ -430,6 +430,8 @@ async function openArchivePopup(page) {
   await page.waitFor((t) => t.includes("Archive this room"), "Archive this room in palette", 15000);
   await page.key("Enter", "Enter", 13);
   await page.waitFor((t) => t.includes("How far back?"), "Archive popup asking", 15000);
+  // For its first 0.7 s the question takes no Enter (`GUARD` in engine/src/verify.rs).
+  await sleep(1000);
 }
 
 async function runArchive(page, downloadDir, { spanSteps, rate, label, expectCount }) {

@@ -332,7 +332,7 @@ fn settings_hint(app: &App, menu: &SettingsMenu) -> std::borrow::Cow<'static, st
         return why.into();
     }
     if setting != Setting::Notifications || !app.platform.is_browser() {
-        return setting.hint_for(app.platform).into();
+        return setting.hint_with(app.platform, &app.keymap);
     }
     let hint = match app.notification_permission {
         NotificationPermission::Default => setting.hint_for(app.platform),
@@ -843,12 +843,19 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
         inner.height.saturating_sub(hint_lines) as usize
     };
     let max_scroll = lines.len().saturating_sub(visible);
+    // Seen in the last draw, the selected row stays in sight: in a window of another size, when
+    // the rows above it take more lines, and when it was clicked and says more at the bottom
+    // than the row before. (`drawn` is empty once the user has scrolled.)
+    let follow = menu.seen.contains(&menu.selected)
+        && menu.drawn.is_some_and(|last| {
+            last.inner != inner || !(menu.scroll..menu.scroll + visible).contains(&selected_first)
+        });
     let mut scroll = if fits {
         menu.scroll = 0;
         menu.reveal = false;
         0
     } else {
-        if menu.reveal || menu.editing.is_some() {
+        if menu.reveal || menu.editing.is_some() || follow {
             menu.reveal = false;
             if selected_first < menu.scroll {
                 menu.scroll = selected_first;
@@ -904,13 +911,16 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
     }
     // What the selected row does, at the bottom.
     let hint_top = if airy && fits { listed + 1 } else { listed };
-    let asked = asking.then(|| {
+    // It asks while a line of its row is in sight, and leaves those lines free.
+    let row_start = selected_first.max(scroll);
+    let row_end = (selected_last + 1).min(scroll + visible).min(lines.len());
+    let asked = (asking && row_start < row_end).then(|| {
         let words = logout_words(app, in_row, menu.logout_caught, hint_width);
         let rows = words.len() as u16;
         let at = if hint_top + rows <= inner.height {
             hint_top..hint_top + rows
         } else {
-            let pressed = blank + (selected_first - scroll) as u16..listed;
+            let pressed = blank + (row_start - scroll) as u16..blank + (row_end - scroll) as u16;
             scroll::question_rows(inner.height, pressed, words.len())
         };
         (words, at)
@@ -924,14 +934,20 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
     }
     let (words, words_at) = asked.unwrap_or((hint, hint_top..inner.height));
     menu.drawn = Some(drawn);
-    let first_line = |line: &&SettingVisual| {
-        matches!(
-            line,
-            SettingVisual::Inline { .. } | SettingVisual::WrappedLabel { .. }
-        )
+    let label = |line: &SettingVisual| match line {
+        SettingVisual::Inline { index, .. } | SettingVisual::WrappedLabel { index, .. } => {
+            Some(*index)
+        }
+        SettingVisual::Heading(_)
+        | SettingVisual::Blank
+        | SettingVisual::WrappedCycle { .. }
+        | SettingVisual::WrappedNotify { .. }
+        | SettingVisual::WrappedText { .. }
+        | SettingVisual::WrappedConnection { .. } => None,
     };
     let shown = lines.iter().skip(scroll).take(visible);
-    menu.page = shown.filter(first_line).count();
+    menu.seen = shown.filter_map(label).collect();
+    menu.page = menu.seen.len();
     // Where rows are out of sight, the edge they are beyond says so.
     let (above, below) = (scroll > 0, scroll + visible < lines.len());
     let mut y = blank;

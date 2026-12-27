@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use super::*;
 use crate::agent::proto::Trust;
 use crate::matrix::spaces::fake;
+use crate::model::UtdWhy;
 
 const ANN: &str = "@ann:localhost";
 const EVE: &str = "@eve:localhost";
@@ -84,19 +85,15 @@ fn event(
     }
 }
 
-/// An edit of `$1` that cannot be read.
-fn locked_edit(id: &str, sender: &str) -> TimelineEvent {
-    let mut event = raw(
-        id,
-        sender,
-        json!({
-            "algorithm": "m.megolm.v1.aes-sha2",
-            "ciphertext": "x",
-            "session_id": "s",
-            "m.relates_to": { "rel_type": "m.replace", "event_id": "$1" },
-        }),
-    );
+/// An encrypted message for which there is no key here, as the server has it.
+fn encrypted_event(id: &str, sender: &str) -> Value {
+    let mut event = raw(id, sender, fake::locked());
     event["type"] = "m.room.encrypted".into();
+    event
+}
+
+/// `event` as the SDK hands it over: it cannot be read.
+fn locked(event: &Value) -> TimelineEvent {
     TimelineEvent::from_utd(
         Raw::from_json_string(event.to_string()).unwrap(),
         UnableToDecryptInfo {
@@ -106,6 +103,13 @@ fn locked_edit(id: &str, sender: &str) -> TimelineEvent {
             },
         },
     )
+}
+
+/// An edit of `$1` that cannot be read.
+fn locked_edit(id: &str, sender: &str) -> TimelineEvent {
+    let mut event = encrypted_event(id, sender);
+    event["content"]["m.relates_to"] = json!({ "rel_type": "m.replace", "event_id": "$1" });
+    locked(&event)
 }
 
 /// A picture whose encrypted file goes by `file`.
@@ -174,6 +178,31 @@ async fn judged(events: Vec<TimelineEvent>) -> (Option<String>, Option<String>) 
             .doubt(Trust::Verified)
             .map(|_| found.message.untrusted.clone().unwrap_or_default()),
     )
+}
+
+/// A message that cannot be read says why in the words the chat has for it: one that is
+/// older than this device, in an account without a key backup, does not wait for a key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_that_cannot_be_read_says_what_the_chat_says() {
+    const ROOM: &str = "!locked:localhost";
+    let old = locked(&encrypted_event("$1", ANN));
+    let room = json!({ "join": { ROOM: fake::joined(false, vec![]) } });
+    let server = fake::Server::start(room).await;
+    let client = fake::client(&server).await;
+    let room = client.get_room(ROOM.try_into().unwrap()).unwrap();
+    let seen = sighted(
+        vec![old],
+        event_id!("$1"),
+        Some(&mut InRoom::new(&room).saying_why(Instant::now() + LOOK_TIMEOUT)),
+        user_id!("@alice:localhost"),
+        &RoomVersionRules::V11,
+        &IgnoredSet::default(),
+        true,
+    )
+    .await
+    .expect("the message is there");
+    assert_eq!(seen.message.kind, "undecryptable");
+    assert_eq!(seen.message.body, UtdWhy::HistoryNoBackup.text());
 }
 
 /// An edit can put another file into a message. The file and whose word it is come from
@@ -474,7 +503,10 @@ async fn server(
     fake::Server::answering(
         rooms,
         Box::new(move |request| {
-            if !request.path.contains("/rooms/") {
+            if !["/rooms/", "/room_keys/"]
+                .iter()
+                .any(|part| request.path.contains(part))
+            {
                 return None;
             }
             let none = || {
@@ -1076,6 +1108,114 @@ async fn a_page_without_messages_says_whether_the_room_begins_there() {
     let room = room_of(&server).await;
     let told = why(page(&room, "$200", 5, &ignored).await);
     assert!(told.contains("could not load older messages"), "{told}");
+}
+
+/// How often the server was asked whether the account has a key backup.
+fn backup_asked(server: &fake::Server) -> usize {
+    let asked = server.requests();
+    let backup = asked
+        .iter()
+        .filter(|r| r.path.ends_with("/room_keys/version"));
+    backup.count()
+}
+
+/// Before `$200` stands `locked`, and once more on every page before that, without end.
+fn locked_pages(
+    locked: impl Fn(&str) -> Value + Send + Sync + 'static,
+) -> impl Fn(&fake::Request) -> Option<fake::Reply> + Send + Sync + 'static {
+    move |request| {
+        if request.path.ends_with("/room_keys/version") {
+            return Some(fake::Reply::Status(400, "{}".to_owned()));
+        }
+        if request.path.ends_with("/context/$200") {
+            return json_of(json!({
+                "event": raw("$200", ANN, text("x")), "events_before": [locked("$l0")],
+                "start": "p1", "events_after": [], "state": [],
+            }));
+        }
+        let from = request
+            .query
+            .split('&')
+            .find_map(|part| part.strip_prefix("from=p"));
+        let at: usize = from?.parse().ok()?;
+        json_of(json!({
+            "chunk": [locked(&format!("$l{at}"))], "start": "p", "end": format!("p{}", at + 1),
+        }))
+    }
+}
+
+/// Whether the account has a key backup is part of why a message cannot be read, and only the
+/// server knows it. For a page it is asked once, however many of its messages cannot be read
+/// and even if it does not say.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_server_is_asked_about_the_key_backup_once_for_a_page() {
+    let ignored = IgnoredSet::default();
+    let server = server(locked_pages(|id| encrypted_event(id, ANN))).await;
+    let room = room_of(&server).await;
+    let all = page(&room, "$200", 1000, &ignored).await.unwrap();
+    let said: Vec<&str> = all.messages.iter().map(|m| m.body.as_str()).collect();
+    assert_eq!(said, [UtdWhy::HistoryNoBackup.text(); READ_PAGES + 1]);
+    assert_eq!(backup_asked(&server), 1);
+
+    // It has no part in why these cannot be read: no room encrypts its messages so.
+    let server = self::server(locked_pages(|id| {
+        let mut event = encrypted_event(id, ANN);
+        event["content"] = json!({
+            "algorithm": "m.olm.v1.curve25519-aes-sha2", "sender_key": "k", "ciphertext": {},
+        });
+        event
+    }))
+    .await;
+    let room = room_of(&server).await;
+    let all = page(&room, "$200", 1000, &ignored).await.unwrap();
+    let said: Vec<&str> = all.messages.iter().map(|m| m.body.as_str()).collect();
+    assert_eq!(said, [UtdWhy::Unsupported.text(); READ_PAGES + 1]);
+    assert_eq!(backup_asked(&server), 0);
+}
+
+/// Of one message, too, only somebody who is told why it cannot be read has the server asked
+/// about the key backup: not one who wants to change it or to react to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_server_is_asked_about_the_key_backup_only_to_say_why() {
+    let ignored = IgnoredSet::default();
+    let server = server(|request| {
+        if request.path.ends_with("/event/$1") {
+            return json_of(encrypted_event("$1", fake::ME));
+        }
+        let nothing = json!({ "chunk": [] });
+        let related = request.path.contains("/relations/$1/");
+        related.then(|| json_of(nothing)).flatten()
+    })
+    .await;
+    let room = room_of(&server).await;
+    let told = why(react(&room, "$1", "ok", &ignored).await);
+    assert!(told.contains("cannot be read here"), "{told}");
+    let told = why(edit(&room, "$1", "bot", "new", &ignored).await);
+    assert!(told.contains("cannot be read here"), "{told}");
+    assert_eq!(backup_asked(&server), 0);
+    let message = find(&room, "$1", &ignored).await.unwrap().message;
+    assert_eq!(message.body, UtdWhy::HistoryNoBackup.text());
+    assert_eq!(backup_asked(&server), 1);
+}
+
+/// No answer about the key backup is waited for when the time for the whole is over.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_does_not_wait_past_its_time_for_why_it_cannot_be_read() {
+    let server = server(|request| {
+        let backup = request.path.ends_with("/room_keys/version");
+        backup.then_some(fake::Reply::Never)
+    })
+    .await;
+    let room = room_of(&server).await;
+    let mut in_room = InRoom::new(&room).saying_why(Instant::now());
+    let events = vec![locked(&encrypted_event("$1", ANN))];
+    let rules = RoomVersionRules::V11;
+    let ignored = IgnoredSet::default();
+    let me = room.own_user_id();
+    let page = messages_in(events, Some(&mut in_room), me, &rules, &ignored, true);
+    let page = rt::timeout(Duration::from_secs(5), page).await;
+    let page = page.expect("it does not wait");
+    assert_eq!(page[0].body, UtdWhy::NoKey.text());
 }
 
 // ----- against a real homeserver -----------------------------------------------------------

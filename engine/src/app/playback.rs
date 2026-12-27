@@ -1776,7 +1776,6 @@ mod tests {
         app.on_viewer_key(
             crate::input::KeyCode::Char('z'),
             crate::input::KeyModifiers::CONTROL,
-            false,
         );
         assert!(app.suspend_requested);
         assert_eq!(request.control.try_recv(), Ok(Control::Stop));

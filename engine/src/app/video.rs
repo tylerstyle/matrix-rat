@@ -652,9 +652,8 @@ impl App {
         Some(video.origin)
     }
 
-    /// Handles a key press while the browser video overlay is topmost. `held`: the key is said
-    /// to be held down, and saves no second time.
-    pub(super) fn on_video_key(&mut self, code: KeyCode, mods: KeyModifiers, held: bool) {
+    /// Handles a key press while the browser video overlay is topmost.
+    pub(super) fn on_video_key(&mut self, code: KeyCode, mods: KeyModifiers) {
         if let Some(action) = self
             .keymap
             .lookup_popup_global(code, mods)
@@ -687,9 +686,7 @@ impl App {
             return;
         }
         if timeline_action == Some(Action::Save) {
-            if !held {
-                self.save_video_original();
-            }
+            self.save_video_original();
             return;
         }
         if matches!(
@@ -1834,6 +1831,35 @@ mod tests {
         let requests = app.take_os_requests();
         let saves = |req: &&OsRequest| matches!(req, OsRequest::DownloadVideo { .. });
         assert_eq!(requests.iter().filter(saves).count(), 1);
+    }
+
+    #[test]
+    fn a_held_key_that_opened_a_video_leaves_it_open_and_the_next_press_closes_it() {
+        let clip = video_msg("v1", "clip.mp4", Some(4096), Some("video/mp4"));
+        let (mut app, _cmds) = browser_app(vec![clip], false);
+        let q = KeyCode::Char('q');
+        app.keymap
+            .apply_rebind(Context::Timeline, Action::Open, q, KeyModifiers::NONE);
+        app.focus = Pane::Timeline;
+        app.timeline.selected = Some(0);
+        let press = KeyEvent::new(q, KeyModifiers::NONE);
+        let held = KeyEvent {
+            kind: KeyEventKind::Repeat,
+            ..press
+        };
+        let hold = |app: &mut App| {
+            for key in [press, held, held, held] {
+                app.on_event(InputEvent::Key(key));
+            }
+        };
+        hold(&mut app);
+        assert!(app.video_open());
+        hold(&mut app);
+        assert!(!app.video_open());
+        // One that is held says nothing to a video that something else opened, either.
+        assert!(app.open_video(0));
+        app.on_event(InputEvent::Key(held));
+        assert!(app.video_open());
     }
 
     #[test]

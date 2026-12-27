@@ -835,7 +835,6 @@ class Preflight(unittest.TestCase):
 
     def test_rust_installer_is_shared_by_both_workflows(self) -> None:
         import subprocess
-        import tomllib
 
         installer_path = HERE / "install-rust.sh"
         installer = installer_path.read_text(encoding="utf-8")
@@ -850,8 +849,11 @@ class Preflight(unittest.TestCase):
         self.assertIsNotNone(rust_ver)
         self.assertIsNotNone(rustup_ver)
         self.assertIsNotNone(rustup_sha)
-        cargo = tomllib.loads((HERE.parent / "Cargo.toml").read_text(encoding="utf-8"))
-        msrv = cargo["workspace"]["package"]["rust-version"]
+        # (tomllib is newer than the Python that these tests run with, too: scripts/image-tools.nix.)
+        cargo = (HERE.parent / "Cargo.toml").read_text(encoding="utf-8")
+        msrvs = re.findall(r'(?m)^rust-version = "([\d.]+)"$', cargo)
+        self.assertEqual(len(msrvs), 1, "Cargo.toml says rust-version once")
+        msrv = msrvs[0]
         self.assertTrue(
             rust_ver.group(1) == msrv or rust_ver.group(1).startswith(f"{msrv}."),
             f"install-rust.sh RUST_VERSION {rust_ver.group(1)!r} does not match Cargo.toml rust-version {msrv!r}",

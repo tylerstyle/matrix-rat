@@ -41,6 +41,7 @@ mod media;
 mod menu;
 mod moderation;
 mod notes;
+mod once;
 mod palette;
 mod paste_picture;
 mod people;
@@ -849,6 +850,9 @@ pub struct App {
     /// Until when an Enter is still the one that opened or closed a window, or moved the focus
     /// ([`held`]).
     enter_moved: Option<Instant>,
+    /// The key that opened or closed a window, or moved the focus, as it was pressed last
+    /// ([`Self::note_moved`]). (Of Enter, [`Self::enter_moved`] knows it.)
+    moved_by: Option<(KeyCode, KeyModifiers)>,
     /// What the last key or click asked, for the same to answer (see `held`).
     asked: Option<held::Asked>,
     /// What the user's clicks asked (see `twice`).
@@ -1536,6 +1540,7 @@ impl App {
             fs_queries: fs_query::FsQueryState::default(),
             modal_gen: 0,
             enter_moved: None,
+            moved_by: None,
             asked: None,
             clicks: twice::Clicks::default(),
             pending_pastes: std::collections::VecDeque::new(),
@@ -4615,6 +4620,7 @@ impl App {
             help_open: _,
             help_lines: _,
             enter_moved: _,
+            moved_by: _,
             asked: _,
             key_bar_latch: _,
             dragging_splitter: _,
@@ -7317,10 +7323,7 @@ impl App {
         // in Keybinds bypasses `on_modal_key` via `on_key`, and calls `close_modal()`
         // on plain Esc itself).
         if code == KeyCode::Esc {
-            // Held down, it does not drop a message that was written.
-            if key.kind != KeyEventKind::Repeat || !self.message_written() {
-                self.close_modal();
-            }
+            self.close_modal();
             return;
         }
         if self.closes_again(key) {
@@ -7487,9 +7490,7 @@ impl App {
             Some(Modal::Doctor(_)) => self.on_doctor_key(code, mods),
             Some(Modal::CrashNote(_)) => self.on_crash_note_key(code, mods),
             Some(Modal::Collect(_)) => self.on_collect_key(code, mods),
-            Some(Modal::Gallery(_)) => {
-                self.on_gallery_key(code, mods, key.kind == KeyEventKind::Repeat);
-            }
+            Some(Modal::Gallery(_)) => self.on_gallery_key(code, mods),
             Some(Modal::Toast(popup)) => match (code, mods) {
                 (KeyCode::Enter, KeyModifiers::NONE) => self.close_modal(),
                 // One that opened by itself can come between two words: what is typed
@@ -8591,7 +8592,7 @@ impl App {
         let before = self.keys_place();
         self.look_at_unseen_draft(input);
         self.look_at_files_back(input);
-        // (Esc held down asks nothing and answers nothing: `on_modal_key`.)
+        // (Esc held down asks nothing and answers nothing: `goes_on`.)
         let esc_held = matches!(
             &event,
             InputEvent::Key(key) if key.kind == KeyEventKind::Repeat && key.code == KeyCode::Esc
@@ -8845,16 +8846,7 @@ impl App {
             });
         }
         if self.images.viewer_open() {
-            let opens_or_saves = self.keymap.lookup(Context::Timeline, key).is_some_and(|a| {
-                matches!(
-                    a,
-                    Action::Save | Action::OpenExternal | Action::ToggleHelp | Action::OpenPalette
-                ) && a.available_on(self.platform)
-            });
-            if opens_or_saves {
-                return true;
-            }
-            return Self::is_plain_app_key(code, mods);
+            return self.viewer_action(key).is_some() || Self::is_plain_app_key(code, mods);
         }
         // Ctrl-C clears a non-empty draft (or reply/edit mode / waiting attachments),
         // and on the terminal shows a quit hint when the draft is empty.
@@ -8900,15 +8892,19 @@ impl App {
         if self.is_held(key) {
             return;
         }
-        let place = self.enter_place();
+        let before = self.keys_go();
         self.take_key(key, from);
         self.note_asked(key);
+        self.note_moved(key, before);
         if key.code == KeyCode::Enter {
-            self.note_enter(place);
+            self.note_enter(before.place);
         }
     }
 
     fn take_key(&mut self, key: KeyEvent, from: KeyFrom) {
+        if key.kind == KeyEventKind::Repeat && !self.goes_on(key) {
+            return;
+        }
         let (code, mods) = keymap::normalize(key);
 
         if self.is_keybinds_capturing() {
@@ -8924,7 +8920,7 @@ impl App {
                 .lookup_popup_global(code, mods)
                 .filter(|a| a.available_on(self.platform))
         {
-            self.perform(action);
+            self.perform_by(key, action);
             return;
         }
         if self.modal.is_some() {
@@ -8947,14 +8943,12 @@ impl App {
             }
             return;
         }
-        // Said to be held: what opens a picture or saves a file has done it as it was pressed.
-        let held = key.kind == KeyEventKind::Repeat;
         if self.video_open() {
-            self.on_video_key(code, mods, held);
+            self.on_video_key(code, mods);
             return;
         }
         if self.images.viewer_open() {
-            self.on_viewer_key(code, mods, held);
+            self.on_viewer_key(code, mods);
             return;
         }
 
@@ -9017,10 +9011,7 @@ impl App {
             if action == Action::Send && self.is_still_down(key) {
                 return;
             }
-            if held && action.opens_or_saves() {
-                return;
-            }
-            self.perform(action);
+            self.perform_by(key, action);
             return;
         }
         match self.focus {

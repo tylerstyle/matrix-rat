@@ -136,6 +136,13 @@ fn a_page_up_after_the_jump_to_the_oldest_under_the_room_list_stays_there() {
     replay_case("app_events", "page-up-from-the-oldest-under-the-room-list");
 }
 
+/// The settings did not follow their selected row into a narrower window: out of sight below
+/// it, "Log out" asked with words that stood over all the rows there were (ui/modal.rs).
+#[test]
+fn log_out_asks_on_its_row_also_when_the_window_gets_low() {
+    replay_case("app_events", "log-out-asks-and-the-window-gets-low");
+}
+
 /// A fuzzer that starts from files the decoder refuses would hardly find its way to a
 /// frame: its seeds are pictures that play, one for each format at least, and one that is
 /// made smaller to fit. (`fuzz/animation_seeds.py` writes them.)
