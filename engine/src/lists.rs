@@ -65,15 +65,13 @@ pub enum Letters {
     Typed,
 }
 
-/// Which keys move in a list, besides the arrows, a page up and down, and Ctrl-N down.
+/// Which keys move in a list, besides the arrows, a page up and down, Ctrl-N down and Ctrl-P up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Keys {
     pub letters: Letters,
     /// Tab and Shift-Tab step: there is nothing else to go to.
     pub tab: bool,
-    /// Ctrl-P goes up. In the palette it is the key that opened it.
-    pub ctrl_p: bool,
-    /// Alt-P goes up: instead of it, or because it was the only one once.
+    /// Alt-P goes up as Ctrl-P does, which closes the palette if it opens it.
     pub alt_p: bool,
 }
 
@@ -86,7 +84,6 @@ impl Keys {
         Self {
             letters,
             tab: false,
-            ctrl_p: true,
             alt_p: false,
         }
     }
@@ -115,7 +112,7 @@ impl Keys {
             KeyCode::Tab if plain && self.tab => Move::Down,
             KeyCode::Char('k') if letters => Move::Up,
             KeyCode::Char('j') if letters => Move::Down,
-            KeyCode::Char('p') if self.ctrl_p && mods == KeyModifiers::CONTROL => Move::Up,
+            KeyCode::Char('p') if mods == KeyModifiers::CONTROL => Move::Up,
             KeyCode::Char('p') if self.alt_p && mods == KeyModifiers::ALT => Move::Up,
             KeyCode::Char('n') if mods == KeyModifiers::CONTROL => Move::Down,
             _ => return None,

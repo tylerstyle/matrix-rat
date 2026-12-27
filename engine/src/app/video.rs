@@ -677,7 +677,7 @@ impl App {
         }
         let key_event = KeyEvent::new(code, mods);
         let timeline_action = self.keymap.lookup(Context::Timeline, key_event);
-        if code == KeyCode::F(1) || timeline_action == Some(Action::ToggleHelp) {
+        if timeline_action == Some(Action::ToggleHelp) {
             self.perform(Action::ToggleHelp);
             return;
         }
@@ -1821,5 +1821,22 @@ mod tests {
                 .iter()
                 .any(|req| matches!(req, OsRequest::DownloadVideo { .. }))
         );
+    }
+
+    #[test]
+    fn over_a_video_the_help_opens_by_the_key_it_is_bound_to() {
+        let clip = video_msg("v1", "clip.mp4", Some(4096), Some("video/mp4"));
+        let (mut app, _cmds) = browser_app(vec![clip], false);
+        assert!(app.open_video(0));
+        let key = |n| KeyEvent::new(KeyCode::F(n), KeyModifiers::NONE);
+        assert!(app.binds(key(1)));
+        let help = (Context::Global, Action::ToggleHelp);
+        app.keymap
+            .apply_rebind(help.0, help.1, KeyCode::F(5), KeyModifiers::NONE);
+        assert!(!app.binds(key(1)) && app.binds(key(5)));
+        app.on_event(InputEvent::Key(key(1)));
+        assert!(!app.help_open);
+        app.on_event(InputEvent::Key(key(5)));
+        assert!(app.help_open);
     }
 }

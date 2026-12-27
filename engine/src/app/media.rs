@@ -1231,7 +1231,7 @@ impl App {
         let timeline_action = self
             .keymap
             .lookup(crate::keymap::Context::Timeline, key_event);
-        if code == KeyCode::F(1) || timeline_action == Some(crate::action::Action::ToggleHelp) {
+        if timeline_action == Some(crate::action::Action::ToggleHelp) {
             self.perform(crate::action::Action::ToggleHelp);
             return;
         }

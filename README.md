@@ -297,7 +297,7 @@ list, and its title says which lines are in sight.
 | `Ctrl-↑` / `Ctrl-↓` | previous / next room |
 | `Alt-N` | open the room with the newest notifications (the first one in the rooms bar); again for the next one, round through all of them |
 | `Alt-P` | switch back to the last visited room |
-| `Ctrl-N` / `Ctrl-P` in a list | down / up, like the arrows, in every window that lists something (in the command palette `Alt-P` goes up: `Ctrl-P` closes it; most browsers keep `Ctrl-N` for a new window). Where the letters are free `j` / `k` do the same, and `Home` / `End` go to the first and the last row unless a text field has them |
+| `Ctrl-N` / `Ctrl-P` in a list | down / up, like the arrows, in every window that lists something (in the command palette `Alt-P` goes up: `Ctrl-P` closes it, unless you bound another key to it; most browsers keep `Ctrl-N` for a new window). Where the letters are free `j` / `k` do the same, and `Home` / `End` go to the first and the last row unless a text field has them |
 | `Esc` | one step back at a time: closes the help or a popup, clears the room list's filter, goes back to the composer, gives up a reply or an edit, leaves a thread. In the composer with nothing left to cancel it closes the chat: no room is open (nothing in it counts as read, and its messages notify you like any other room's), your draft waits there, and the room list has the focus; `Enter` or a click opens a room again. Set `esc_closes_chat = false` (or switch off "Esc closes the chat" in the settings) to have `Esc` stop at the composer |
 | `Alt-U` | jump to the first unread message (the "new" line) |
 | `Ctrl-K` · `Ctrl-F` · `Ctrl-G` · `Ctrl-P` | find a room · find in this room · search all rooms · command palette |
@@ -752,7 +752,7 @@ key. Or write it down:
 <details>
 <summary>Key bindings in <code>config.toml</code>, action names and the vim preset</summary>
 
-Open the interactive editor via **Settings → Key bindings** (`F2`) or edit `~/.config/matrix-rat/config.toml` directly (`F1` always opens the key overview):
+Open the interactive editor via **Settings → Key bindings** (`F2`) or edit `~/.config/matrix-rat/config.toml` directly (`F1` opens the key overview, unless you bind that to another key):
 
 ```toml
 # Optional preset: "default" (off by default) or "vim"
@@ -766,7 +766,7 @@ cycle_theme = "none" # or [] to unbind
 reply = ["enter", "R"]
 ```
 
-Entries placed directly under `[keys]` (outside `[keys.<context>]`) apply to each action's default context. Within one context, duplicate keys warn and the last declaration in the file wins; pane contexts (`sidebar`, `timeline`, `composer`) shadow `global`. Unbinding every `quit` key restores `ctrl-q` automatically so you cannot lock yourself out. Plain printable characters always type into the composer box regardless of global or preset bindings.
+Entries placed directly under `[keys]` (outside `[keys.<context>]`) apply to each action's default context. Within one context, duplicate keys warn and the last declaration in the file wins; pane contexts (`sidebar`, `timeline`, `composer`) shadow `global`. Unbinding every `quit` key restores `ctrl-q` automatically so you cannot lock yourself out. Plain printable characters always type into the composer box regardless of global or preset bindings. The settings, the command palette, the find bar, the search of all rooms, a room's info and a menu are closed by the key that opens them, whichever you choose (a plain character is typed where the window takes text).
 
 **Key syntax and terminal limits**
 

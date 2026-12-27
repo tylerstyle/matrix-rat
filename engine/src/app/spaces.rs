@@ -1131,8 +1131,15 @@ mod tests {
     }
 
     #[test]
-    fn a_click_beside_the_picker_goes_back_to_the_space_as_esc_does() {
+    fn a_click_beside_the_picker_or_its_key_goes_back_to_the_space_as_esc_does() {
         let (mut app, mut terminal, mut commands) = connected();
+        let own_key = (KeyCode::F(5), KeyModifiers::NONE);
+        app.keymap.apply_rebind(
+            crate::keymap::Context::Global,
+            Action::OpenPalette,
+            own_key.0,
+            own_key.1,
+        );
         with_space_info(&mut app, &mut commands, true);
         select(&mut app, InfoRow::AddChild);
         app.on_event(key(KeyCode::Enter));
@@ -1148,14 +1155,17 @@ mod tests {
         assert_eq!(info(&app).room_id, SPACE);
         assert_eq!(described(&mut commands), [format!("Info({SPACE})")]);
         // On the row it came from, once that is there.
-        answer(
-            &mut app,
-            ManageEvent::Info {
-                room_id: SPACE.into(),
-                result: Ok(Box::new(details(true))),
-            },
-        );
+        let there = ManageEvent::Info {
+            room_id: SPACE.into(),
+            result: Ok(Box::new(details(true))),
+        };
+        answer(&mut app, there);
         assert_eq!(info(&app).current(), Some(InfoRow::AddChild));
+
+        app.on_event(key(KeyCode::Enter));
+        assert!(matches!(app.modal, Some(Modal::Palette(_))));
+        app.on_event(key(own_key.0));
+        assert_eq!(info(&app).room_id, SPACE);
     }
 
     #[test]

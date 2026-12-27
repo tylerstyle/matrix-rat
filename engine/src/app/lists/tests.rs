@@ -2,13 +2,17 @@
 //! by the arrows, and seen on the screen.
 
 use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
 
 use super::super::inventory::{extra_sweep_fixtures, fixtures};
+use crate::action::{Action, Pane};
 use crate::app::App;
+use crate::config::Config;
 use crate::devices::SessionStage;
 use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
+use crate::keymap::{Context, Keymap, parse_key};
 use crate::matrix::MatrixHandle;
-use crate::modal::{Modal, PollVotePopup};
+use crate::modal::{Modal, PollVotePopup, Setting};
 use crate::model::{PollAnswer, PollInfo};
 use crate::platform::Platform;
 use crate::ui::rows_in_view::{LISTS, Seat, none, rat};
@@ -473,4 +477,145 @@ fn a_page_of_the_key_settings_does_not_count_its_headings() {
     };
     assert!(editor.selected > 0);
     assert_eq!(editor.scroll, 0);
+}
+
+/// The windows that the key closes which opened them: by the name of what opens them in
+/// `[keys]`, with the key that does it unless another one is set there.
+const OPENED_BY: [(&str, &str); 7] = [
+    ("settings", "f2"),
+    ("palette", "ctrl-p"),
+    ("search", "ctrl-f"),
+    ("search_all", "ctrl-g"),
+    ("room_info", "f4"),
+    ("context_menu", "menu"),
+    ("help", "f1"),
+];
+
+fn with_keys(platform: Platform, keys: &str) -> App {
+    let config = Config::parse(&format!("[keys]\n{keys}\n")).unwrap();
+    let (keymap, warnings) = Keymap::from_config(&config);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let mut app = App::demo();
+    app.set_platform(platform);
+    app.keymap = keymap;
+    // (The find bar opens where there is room for it.)
+    app.screen = Rect::new(0, 0, 80, 24);
+    app
+}
+
+fn named(key: &str) -> KeyEvent {
+    let (code, mods) = parse_key(Context::Global, key).unwrap();
+    KeyEvent::new(code, mods)
+}
+
+fn press_key(app: &mut App, key: &str) {
+    app.on_event(InputEvent::Key(named(key)));
+}
+
+#[test]
+fn a_window_is_closed_by_the_key_that_opens_it_whatever_that_is_and_by_no_other() {
+    let mut wrong = Vec::new();
+    for (name, preset) in OPENED_BY {
+        for platform in [Platform::Terminal, Platform::Browser] {
+            // A browser has no search of all rooms.
+            if platform.is_browser() && name == "search_all" {
+                continue;
+            }
+            for key in ["f5", "alt-y", "insert"] {
+                let mut app = with_keys(platform, &format!("{name} = \"{key}\""));
+                let mut check = |what: &str, ok: bool| {
+                    if !ok {
+                        wrong.push(format!("{name} = {key}, {platform:?}: {what}"));
+                    }
+                };
+                let open = |app: &App| app.modal.is_some() || app.help_open;
+                press_key(&mut app, key);
+                check("does not open", open(&app));
+                check("the browser keeps the key", app.binds(named(key)));
+                // (It goes up in the palette, as in every other list.)
+                let up = name == "palette";
+                check(
+                    "its former key is taken from the browser",
+                    app.binds(named(preset)) == up,
+                );
+                press_key(&mut app, preset);
+                check("its former key closes it", open(&app));
+                press_key(&mut app, key);
+                check("does not close", !open(&app));
+            }
+        }
+    }
+    none(&wrong);
+}
+
+#[test]
+fn the_key_editor_closes_by_the_key_of_the_settings() {
+    for platform in [Platform::Terminal, Platform::Browser] {
+        let mut app = with_keys(platform, "settings = \"f5\"");
+        app.perform(Action::Setting(Setting::Keys));
+        assert!(app.binds(named("f5")) && !app.binds(named("f2")));
+        press_key(&mut app, "f2");
+        assert!(matches!(app.modal, Some(Modal::Keybinds(_))));
+        press_key(&mut app, "f5");
+        assert!(app.modal.is_none());
+    }
+}
+
+#[test]
+fn a_letter_that_opens_a_window_is_typed_in_one_that_takes_letters() {
+    for name in ["palette", "search", "room_info", "settings", "context_menu"] {
+        let mut app = with_keys(Platform::Terminal, &format!("{name} = \";\""));
+        app.perform(Action::Focus(Pane::Timeline));
+        press_key(&mut app, ";");
+        assert!(app.modal.is_some(), "{name}");
+        press_key(&mut app, ";");
+        let typed = match &app.modal {
+            Some(Modal::Palette(popup)) => popup.query.as_str(),
+            Some(Modal::Search(bar)) => bar.query.as_str(),
+            Some(Modal::RoomInfo(info)) => info.filter.as_str(),
+            None => "closed",
+            other => panic!("{name}: {other:?}"),
+        };
+        let takes_letters = !["settings", "context_menu"].contains(&name);
+        assert_eq!(typed, if takes_letters { ";" } else { "closed" }, "{name}");
+    }
+}
+
+/// Ctrl-F is the find bar's only where it opens it.
+#[test]
+fn a_key_taken_from_the_find_bar_does_there_what_it_is_bound_to() {
+    let mut app = with_keys(Platform::Browser, "search = \"f5\"\npalette = \"ctrl-f\"");
+    press_key(&mut app, "f5");
+    assert!(matches!(app.modal, Some(Modal::Search(_))));
+    assert!(app.binds(named("ctrl-f")));
+    press_key(&mut app, "ctrl-f");
+    assert!(matches!(app.modal, Some(Modal::Palette(_))));
+}
+
+/// A picture has the keys of the messages, whatever has the focus below it: what opens there
+/// is closed by the same key, and the help has no key but its own.
+#[test]
+fn over_a_picture_the_help_and_the_palette_go_by_the_keymap() {
+    let keys = "help = \"f5\"\n[keys.timeline]\npalette = \"f6\"";
+    for platform in [Platform::Terminal, Platform::Browser] {
+        let mut app = with_keys(platform, keys);
+        let viewer = fixtures()
+            .into_iter()
+            .find(|it| it.name == "picture viewer");
+        (viewer.unwrap().setup)(&mut app);
+        app.focus = Pane::Composer;
+        assert!(!app.binds(named("f1")) && app.binds(named("f5")));
+        press_key(&mut app, "f1");
+        assert!(!app.help_open);
+        press_key(&mut app, "f5");
+        press_key(&mut app, "f1");
+        assert!(app.help_open && !app.binds(named("f1")));
+        press_key(&mut app, "f5");
+        assert!(!app.help_open);
+        press_key(&mut app, "f6");
+        assert!(matches!(app.modal, Some(Modal::Palette(_))));
+        assert!(app.binds(named("f6")));
+        press_key(&mut app, "f6");
+        assert!(app.modal.is_none() && app.images.viewer_open());
+    }
 }

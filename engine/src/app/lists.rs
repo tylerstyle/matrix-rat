@@ -29,23 +29,51 @@ impl App {
         self.list_keys()?.to(code, mods)
     }
 
-    /// This key opened the window, whatever it is bound to, and closes it again.
+    /// This key opens the window that is open, whatever it is bound to, and closes it again.
+    /// (Not every window has that: the ones named here do.)
     pub(super) fn closes_again(&self, key: KeyEvent) -> bool {
-        let (context, action) = match &self.modal {
-            Some(Modal::GlobalSearch(_)) => {
-                // Without one of these it is typed.
-                let (code, mods) = keymap::normalize(key);
-                if !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                    && !matches!(code, KeyCode::F(_))
-                {
-                    return false;
-                }
-                (Context::Global, Action::SearchEverywhere)
+        // With whether letters are typed there.
+        let (opened_by, typed): (&[Action], bool) = match &self.modal {
+            Some(Modal::GlobalSearch(_)) => (&[Action::SearchEverywhere], true),
+            Some(Modal::Palette(_)) => (&[Action::OpenPalette], true),
+            Some(Modal::Search(_)) => (&[Action::Search], true),
+            Some(Modal::RoomInfo(info)) if on_first_page(info) => {
+                (&[Action::RoomInfo, Action::SpaceInfo], true)
             }
-            Some(Modal::Menu(_)) => (self.focus_context(), Action::ContextMenu),
+            Some(Modal::Settings(menu)) if menu.editing.is_none() => {
+                (&[Action::OpenSettings], false)
+            }
+            // It belongs to the settings.
+            Some(Modal::Keybinds(editor)) if matches!(editor.stage, EditorStage::Browse) => {
+                (&[Action::OpenSettings], false)
+            }
+            Some(Modal::Menu(_)) => (&[Action::ContextMenu], false),
+            None if self.help_open => (&[Action::ToggleHelp], false),
             _ => return false,
         };
-        action.available_on(self.platform) && self.keymap.lookup(context, key) == Some(action)
+        let (code, mods) = keymap::normalize(key);
+        let never_typed = mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            || matches!(code, KeyCode::F(_) | KeyCode::Menu | KeyCode::Insert);
+        if typed && !never_typed {
+            return false;
+        }
+        // The keys of a picture or a video are the messages', whatever has the focus below.
+        let context = match self.images.viewer_open() || self.video_open() {
+            true => Context::Timeline,
+            false => self.focus_context(),
+        };
+        let action = self.keymap.lookup(context, key);
+        action.is_some_and(|it| opened_by.contains(&it) && it.available_on(self.platform))
+    }
+
+    /// Closes the window whose key was pressed again, and not only the page it shows.
+    pub(super) fn close_again(&mut self) {
+        match &self.modal {
+            Some(Modal::RoomInfo(_)) => self.close_manage(),
+            // (The palette goes back to the window that a room was picked for.)
+            Some(_) => self.close_modal(),
+            None => self.help_open = false,
+        }
     }
 
     /// Which keys move in what the open window lists. `None` where it lists nothing, and while
@@ -54,14 +82,8 @@ impl App {
         match self.modal.as_ref()? {
             Modal::Gallery(_) | Modal::Pinned(_) | Modal::Identities(_) => Some(Keys::FREE),
             Modal::Threads(_) | Modal::Keywords(_) | Modal::Stickers(_) => Some(Keys::TYPED),
-            // Alt-P was the only one of the two there once.
-            Modal::GlobalSearch(_) | Modal::IgnoredUsers(_) => Some(Keys {
-                alt_p: true,
-                ..Keys::TYPED
-            }),
-            // Ctrl-P is the key that opened it, and closes it.
-            Modal::Palette(_) => Some(Keys {
-                ctrl_p: false,
+            // (Where Ctrl-P opens the palette, it closes it: `closes_again`.)
+            Modal::Palette(_) | Modal::GlobalSearch(_) | Modal::IgnoredUsers(_) => Some(Keys {
                 alt_p: true,
                 ..Keys::TYPED
             }),
@@ -280,6 +302,14 @@ impl App {
         }
         true
     }
+}
+
+/// Whether a room's info shows the room itself: no page, question or field of its own is open.
+pub(super) fn on_first_page(info: &InfoPopup) -> bool {
+    info.setting_view.is_none()
+        && info.ban_prompt.is_none()
+        && info.role_chooser.is_none()
+        && info.editing.is_none()
 }
 
 fn room_info_keys(info: &InfoPopup) -> Option<Keys> {

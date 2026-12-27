@@ -7317,9 +7317,7 @@ impl App {
             return;
         }
         if self.closes_again(key) {
-            // A search still on its way ends with its window.
-            self.close_global_search();
-            self.modal = None;
+            self.close_again();
             return;
         }
         if let Some(to) = self.list_move(key) {
@@ -7436,8 +7434,6 @@ impl App {
                     reason = "input events stand in for the terminal's (crate::input)"
                 )]
                 match code {
-                    // Keep App::binds in step with any Ctrl/Alt/F-key chord handled here.
-                    KeyCode::F(2) => self.close_modal(),
                     KeyCode::Left | KeyCode::Right | KeyCode::Enter | KeyCode::Char(' ')
                         if !menu.selected_visible =>
                     {
@@ -8777,30 +8773,20 @@ impl App {
                 return true;
             }
             let modal_chord = match modal {
-                Modal::Settings(menu) => menu.editing.is_none() && code == KeyCode::F(2),
-                Modal::Keybinds(editor) => {
-                    matches!(editor.stage, crate::keymap::EditorStage::Browse)
-                        && code == KeyCode::F(2)
-                }
                 Modal::RoomInfo(info) => {
-                    info.setting_view.is_none()
-                        && info.ban_prompt.is_none()
-                        && info.role_chooser.is_none()
-                        && info.editing.is_none()
-                        && ((code == KeyCode::F(4) && mods.is_empty())
-                            || (mods == KeyModifiers::ALT
-                                && matches!(code, KeyCode::Char('i' | 'b' | 'r'))))
+                    lists::on_first_page(info)
+                        && mods == KeyModifiers::ALT
+                        && matches!(code, KeyCode::Char('i' | 'b' | 'r'))
                 }
-                Modal::Search(_) => {
-                    (code, mods) == (KeyCode::Char('f'), KeyModifiers::CONTROL)
-                        || self.find_bar_way_out(code, mods).is_some()
-                }
-                Modal::Palette(_) => (code, mods) == (KeyCode::Char('p'), KeyModifiers::CONTROL),
+                Modal::Search(_) => self.find_bar_way_out(code, mods).is_some(),
                 Modal::PollForm(_) => (code, mods) == (KeyCode::Delete, KeyModifiers::CONTROL),
                 Modal::Emoji(_) => {
                     mods == KeyModifiers::ALT && matches!(code, KeyCode::Left | KeyCode::Right)
                 }
-                Modal::QuickReact(_)
+                Modal::Settings(_)
+                | Modal::Keybinds(_)
+                | Modal::Palette(_)
+                | Modal::QuickReact(_)
                 | Modal::GlobalSearch(_)
                 | Modal::Threads(_)
                 | Modal::Keywords(_)
@@ -8838,39 +8824,25 @@ impl App {
             return Self::is_plain_app_key(code, mods);
         }
         if self.help_open {
-            if code == KeyCode::F(1)
-                || self
-                    .keymap
-                    .lookup(context, key)
-                    .is_some_and(|a| a == Action::ToggleHelp && a.available_on(self.platform))
-            {
-                return true;
-            }
-            return Self::is_plain_app_key(code, mods);
+            return self.closes_again(key) || Self::is_plain_app_key(code, mods);
         }
         if self.video_open() {
-            return code == KeyCode::F(1)
-                || matches!(
-                    (code, mods),
-                    (KeyCode::Esc | KeyCode::Char('q'), KeyModifiers::NONE)
-                )
-                || self.keymap.lookup(Context::Timeline, key).is_some_and(|a| {
-                    matches!(a, Action::Save | Action::ToggleHelp | Action::OpenPalette)
-                        && a.available_on(self.platform)
-                });
+            return matches!(
+                (code, mods),
+                (KeyCode::Esc | KeyCode::Char('q'), KeyModifiers::NONE)
+            ) || self.keymap.lookup(Context::Timeline, key).is_some_and(|a| {
+                matches!(a, Action::Save | Action::ToggleHelp | Action::OpenPalette)
+                    && a.available_on(self.platform)
+            });
         }
         if self.images.viewer_open() {
-            if code == KeyCode::F(1)
-                || self.keymap.lookup(Context::Timeline, key).is_some_and(|a| {
-                    matches!(
-                        a,
-                        Action::Save
-                            | Action::OpenExternal
-                            | Action::ToggleHelp
-                            | Action::OpenPalette
-                    ) && a.available_on(self.platform)
-                })
-            {
+            let opens_or_saves = self.keymap.lookup(Context::Timeline, key).is_some_and(|a| {
+                matches!(
+                    a,
+                    Action::Save | Action::OpenExternal | Action::ToggleHelp | Action::OpenPalette
+                ) && a.available_on(self.platform)
+            });
+            if opens_or_saves {
                 return true;
             }
             return Self::is_plain_app_key(code, mods);
@@ -8953,12 +8925,12 @@ impl App {
 
         let context = self.focus_context();
         if self.help_open {
-            if self.keymap.lookup(context, key) == Some(Action::ToggleHelp) {
-                self.help_open = false;
+            if self.closes_again(key) {
+                self.close_again();
                 return;
             }
             match (code, mods) {
-                (KeyCode::Esc | KeyCode::F(1) | KeyCode::Enter, _)
+                (KeyCode::Esc | KeyCode::Enter, _)
                 | (KeyCode::Char('?' | 'q'), KeyModifiers::NONE) => self.help_open = false,
                 _ => {
                     self.help_lines.key(code, mods);
