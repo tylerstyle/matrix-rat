@@ -23,8 +23,8 @@ use crate::manage::{
 };
 use crate::matrix::{
     Change, DirectoryPage, InviteFailed, ManageCmd, ManageEvent, MatrixCmd, MemberRole,
-    NotifyLevel, PAST_LOOK, PastMessages, PastShared, PreviewMembership, RoomDetails,
-    RoomGuestAccess, RoomHistory, RoomJoinRule, RoomMember,
+    NotifyLevel, PAST_LOOK, PastMessages, PastShared, PermissionsEdit, PreviewMembership,
+    RoomDetails, RoomGuestAccess, RoomHistory, RoomJoinRule, RoomMember,
 };
 use crate::modal::{Modal, ToastPopup};
 use crate::model::{MsgKind, RoomKind};
@@ -1776,7 +1776,7 @@ impl App {
                     }) = &mut info.setting_view
                 {
                     *selected = row_idx;
-                    action.set(draft, level);
+                    action.set(&mut draft.next, level);
                     *error = None;
                 }
             }
@@ -3511,7 +3511,7 @@ impl App {
             }
             RoomSetting::Permissions => {
                 info.setting_view = Some(SettingSubview::Permissions {
-                    draft: details.permissions,
+                    draft: PermissionsEdit::of(details.permissions),
                     selected: 0,
                     error: None,
                 });
@@ -3817,8 +3817,8 @@ impl App {
                     KeyCode::Left | KeyCode::Right if plain => {
                         let step = if code == KeyCode::Left { -1 } else { 1 };
                         if let Some(action) = PermAction::ALL.get(*selected).copied() {
-                            let next = step_perm_level(action.get(draft), step);
-                            action.set(draft, next);
+                            let next = step_perm_level(action.get(&draft.next), step);
+                            action.set(&mut draft.next, next);
                             *error = None;
                         } else if *selected >= rows {
                             *selected = if *selected == rows { rows + 1 } else { rows };
@@ -4576,13 +4576,10 @@ impl App {
             return;
         }
         let room_id = info.room_id.clone();
-        let permissions = *draft;
+        let edit = *draft;
         self.send_room_setting(
             Change::Permissions,
-            ManageCmd::SetPermissions {
-                room_id,
-                permissions,
-            },
+            ManageCmd::SetPermissions { room_id, edit },
             "Saving permissions…",
         );
     }
@@ -10924,13 +10921,28 @@ mod tests {
         app.on_event(key(KeyCode::Right));
         let text = screen(&mut app, &mut terminal);
         insta::assert_snapshot!("room_settings_permissions", text);
+        // Another admin changes one meanwhile: it was not changed in this window.
+        let mut meanwhile = base_details();
+        meanwhile.permissions.ban = 75;
+        app.on_matrix(MatrixEvent::Manage(ManageEvent::Info {
+            room_id: ROOM.into(),
+            result: Ok(Box::new(meanwhile)),
+        }));
+        let opened = base_details().permissions;
+        let edit = PermissionsEdit {
+            shown: opened,
+            next: RoomPermissions {
+                invite: 50,
+                ..opened
+            },
+        };
         later_enter(&mut app);
         assert!(matches!(
             sent(&mut commands).as_slice(),
             [ManageCmd::SetPermissions {
                 room_id,
-                permissions
-            }] if room_id == ROOM && permissions.invite == 50
+                edit: sent
+            }] if room_id == ROOM && *sent == edit
         ));
         app.on_matrix(MatrixEvent::Manage(ManageEvent::Done {
             room_id: ROOM.into(),
