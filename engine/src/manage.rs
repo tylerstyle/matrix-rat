@@ -2422,7 +2422,8 @@ impl InfoPopup {
                 row == InfoRow::RemoveFromSpace && self.in_space.as_ref().is_some_and(this)
             }
             Confirm::RemoveChild(room_id) => {
-                self.can_edit_children() && self.child(row).is_some_and(|it| it.room_id == *room_id)
+                let this = |it: &SpaceChild| it.room_id == *room_id;
+                known && self.can_edit_children() && self.child(row).is_some_and(this)
             }
         }
     }
@@ -2456,11 +2457,12 @@ impl InfoPopup {
         self.role_chooser = None;
     }
 
-    /// What is typed where typing goes while a row or an address may ask something.
-    pub fn typed(&self) -> &str {
+    /// What is typed where typing goes while a row or an address may ask something, and which
+    /// field or button of the page has the focus.
+    pub fn typed(&self) -> (&str, usize) {
         match &self.setting_view {
-            Some(SettingSubview::Addresses { input, .. }) => input.as_str(),
-            _ => self.filter.as_str(),
+            Some(SettingSubview::Addresses { input, focus, .. }) => (input.as_str(), *focus),
+            _ => (self.filter.as_str(), 0),
         }
     }
 
@@ -3118,11 +3120,12 @@ impl InfoPopup {
         self.reveal = true;
     }
 
-    /// The room list's view of the room changed (an invitation was accepted, say).
-    /// Returns whether the details have to be asked for again.
+    /// The room list's view of the room changed (an invitation was accepted, say). Returns
+    /// whether leaving it is something else now: "Decline", "Withdraw request" or "Leave".
     pub fn set_kind(&mut self, kind: RoomKind) -> bool {
         let was_pending = self.pending();
         let before = self.rows();
+        let another = self.kind != kind;
         self.kind = kind;
         if was_pending != self.pending() {
             self.editing = None;
@@ -3134,9 +3137,8 @@ impl InfoPopup {
             self.notice = None;
             self.rows_changed(&before);
             self.reveal = true;
-            return true;
         }
-        false
+        another && (was_pending || self.pending())
     }
 
     /// Whether the viewer can edit `setting` given cached details and power levels.
@@ -3800,6 +3802,11 @@ mod tests {
         assert!(!popup.question_stands(&question));
         popup.set_details(space_details(&["!new", "!a", "!b"], true));
         assert!(popup.question_stands(&question));
+        // Not known (any more), it goes by the defaults, and is as good as none.
+        let mut pending = space_details(&["!new", "!a", "!b"], true);
+        pending.permissions_pending = true;
+        popup.set_details(pending);
+        assert!(!popup.question_stands(&question));
         popup.set_details(space_details(&["!new", "!a"], true));
         assert!(!popup.question_stands(&question));
 
@@ -3982,7 +3989,12 @@ mod tests {
     fn an_accepted_invitation_becomes_a_room() {
         let mut popup = InfoPopup::new("!r:example.org", "Rats", RoomKind::Invite);
         assert!(!popup.set_kind(RoomKind::Invite));
+        // ("Withdraw request" is something else than "Decline".)
+        assert!(popup.set_kind(RoomKind::Knock));
+        assert!(!popup.set_kind(RoomKind::Knock));
         assert!(popup.set_kind(RoomKind::Room));
+        // One room or another, it is left in the same way.
+        assert!(!popup.set_kind(RoomKind::Favourite));
         assert_eq!(
             popup.rows(),
             [

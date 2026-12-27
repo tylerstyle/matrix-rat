@@ -66,23 +66,39 @@ impl About {
     fn stands_in(&self, app: &App) -> bool {
         let role = |chooser: &Option<RoleChooser>, user_id: &str, level: i64| {
             let chosen = |it: &RoleChooser| it.chosen().is_some_and(|(it, _)| it == level);
+            let last = |it: &RoleChooser| it.needs_last_admin_confirm(level);
             chooser
                 .as_ref()
-                .is_some_and(|it| it.user_id == user_id && chosen(it))
+                .is_some_and(|it| it.user_id == user_id && chosen(it) && last(it))
+        };
+        // Somebody who is ignored is not asked about being ignored, nor the other way round.
+        let holds = |question: &Confirm| match question {
+            Confirm::Ignore(user_id) => !app.ignored_users.contains(user_id),
+            Confirm::Unignore(user_id) => app.ignored_users.contains(user_id),
+            Confirm::Leave
+            | Confirm::NewChat(_)
+            | Confirm::Remove(_)
+            | Confirm::Unban(_)
+            | Confirm::DeclineKnock(_)
+            | Confirm::RemoveFromSpace(_)
+            | Confirm::RemoveChild(_) => true,
         };
         match (self, app.modal.as_ref()) {
             (Self::Entry(run), Some(Modal::Menu(menu))) => menu.run_at(menu.selected) == Some(*run),
             (Self::Logout, Some(Modal::Settings(menu))) => menu.current() == Setting::Logout,
-            (Self::Row(question), Some(Modal::RoomInfo(info))) => info.question_stands(question),
+            (Self::Row(question), Some(Modal::RoomInfo(info))) => {
+                holds(question) && info.question_stands(question)
+            }
             (Self::Row(question), Some(Modal::UserInfo(popup))) => {
-                popup.question_stands(question, &app.user_info_ctx(&popup.user_id))
+                let ctx = app.user_info_ctx(&popup.user_id);
+                holds(question) && popup.question_stands(question, &ctx)
             }
             (Self::Address(address), Some(Modal::RoomInfo(info))) => info.may_delete(address),
             (Self::LastAdmin { user_id, level }, Some(Modal::RoomInfo(info))) => {
-                role(&info.role_chooser, user_id, *level)
+                info.busy.is_none() && role(&info.role_chooser, user_id, *level)
             }
             (Self::LastAdmin { user_id, level }, Some(Modal::UserInfo(popup))) => {
-                role(&popup.role_chooser, user_id, *level)
+                popup.busy.is_none() && role(&popup.role_chooser, user_id, *level)
             }
             // The other windows keep their questions themselves.
             _ => false,
@@ -90,8 +106,9 @@ impl About {
     }
 }
 
-/// Where something is asked: the window, and what is typed there. Whoever types on has turned
-/// to something else than the question, by a key, the clipboard or the field of the page.
+/// Where something is asked: the window, and what is typed there and at what. Whoever types on
+/// has turned to something else than the question, by a key, the clipboard or the field of the
+/// page; and so has who goes on to another field or button.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Here {
     window: Window,
@@ -267,12 +284,10 @@ impl App {
     }
 
     pub(super) fn here(&self) -> Option<Here> {
-        let typed = match &self.modal {
-            Some(Modal::RoomInfo(info)) => info.typed(),
-            _ => "",
-        };
         let mut number = DefaultHasher::new();
-        typed.hash(&mut number);
+        if let Some(Modal::RoomInfo(info)) = &self.modal {
+            info.typed().hash(&mut number);
+        }
         Some(Here {
             window: self.window_open()?,
             typed: number.finish(),
@@ -330,6 +345,15 @@ impl App {
         self.pressed(About::LastAdmin { user_id, level }) == Pressed::Yes
     }
 
+    /// A direct chat has come to the list of rooms, or a room has become one. Whether to start
+    /// a chat is asked about somebody there is none with, and this one may be with them (whom
+    /// it is with is not known here): the next press looks for it first.
+    pub(super) fn direct_chat_came(&mut self) {
+        if matches!(self.row_question(), Some(Confirm::NewChat(_))) {
+            self.asking.withdraw();
+        }
+    }
+
     /// What was pressed at the highlighted row of Room info or user info cannot be done: the
     /// window says why, and asks nothing any more.
     pub(super) fn refuse(&mut self, why: impl Into<String>) {
@@ -343,7 +367,7 @@ impl App {
     }
 
     /// A question stands alone: what was open at the row to be chosen or typed closes.
-    fn clear_subprompts(&mut self) {
+    pub(super) fn clear_subprompts(&mut self) {
         match &mut self.modal {
             Some(Modal::RoomInfo(info)) => info.clear_subprompts(),
             Some(Modal::UserInfo(popup)) => popup.clear_subprompts(),
@@ -851,9 +875,11 @@ mod tests {
             assert_eq!(About::Logout.stands_in(&app), stands);
             assert!(!About::Entry(delete).stands_in(&app));
         }
-        // The role that is chosen, of whom it is to be chosen for.
+        // The role that is chosen, of whom it is to be chosen for, and who is the last admin.
         let member = RoomMember {
             user_id: "@alice:example.org".into(),
+            power_level: 100,
+            own: true,
             ..RoomMember::default()
         };
         let mut chooser = RoleChooser::new(&member, true, 100, 1);
@@ -875,6 +901,20 @@ mod tests {
             let user_id = user_id.to_owned();
             let about = About::LastAdmin { user_id, level };
             assert_eq!(about.stands_in(&app), stands);
+        }
+        let user_id = "@alice:example.org".to_owned();
+        let about = About::LastAdmin { user_id, level };
+        for (busy, admins, stands) in [
+            (None, 1, true),
+            (None, 2, false),
+            (Some("Saving…"), 1, false),
+        ] {
+            let Some(Modal::UserInfo(popup)) = &mut app.modal else {
+                panic!("user info");
+            };
+            popup.busy = busy;
+            popup.role_chooser.as_mut().unwrap().admin_count = admins;
+            assert_eq!(about.stands_in(&app), stands, "{busy:?}, {admins}");
         }
     }
 
