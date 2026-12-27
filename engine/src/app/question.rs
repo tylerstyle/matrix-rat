@@ -102,6 +102,7 @@ impl About {
             }
             (Self::Keyword(word), Some(Modal::Keywords(popup))) => popup.question_stands(word),
             (Self::Message, Some(Modal::New(_))) => app.message_written(),
+            (Self::LogoutAtLogin, Some(Modal::Login(_))) => app.login_has_logout(),
             // The other windows keep their questions themselves.
             _ => false,
         }
@@ -372,6 +373,7 @@ impl App {
         let error = match &mut self.modal {
             Some(Modal::RoomInfo(info)) => &mut info.error,
             Some(Modal::UserInfo(popup)) => &mut popup.error,
+            Some(Modal::Login(form)) => return form.set_attempt_error(why.into()),
             _ => return,
         };
         *error = Some(why.into());
@@ -416,10 +418,12 @@ impl App {
         };
         let (here, stands) = (self.here(), about.stands_in(self));
         self.asking.check(here, stands);
-        if self.question() == Some(&About::Logout) {
-            let losses = self.logout_losses();
-            self.asking.loses(losses);
-        }
+        let losses = match self.question() {
+            Some(About::Logout) => self.logout_losses(),
+            Some(About::LogoutAtLogin) => self.losses_at_login(),
+            _ => return,
+        };
+        self.asking.loses(losses);
     }
 
     /// For what draws the question: see [`Asking::is_shown`].
@@ -467,8 +471,8 @@ mod kept_by_windows {
                 | Modal::RoomInfo(_)
                 | Modal::UserInfo(_)
                 | Modal::Keywords(_)
+                | Modal::Login(_)
                 | Modal::New(_) => self.question().cloned(),
-                Modal::Login(form) => form.logout_offered.then_some(About::LogoutAtLogin),
                 other => panic!("{other:?} asks nothing"),
             }
         }
@@ -496,7 +500,8 @@ mod kept_by_windows {
                     Modal::Settings(_)
                     | Modal::RoomInfo(_)
                     | Modal::UserInfo(_)
-                    | Modal::Keywords(_),
+                    | Modal::Keywords(_)
+                    | Modal::Login(_),
                     None,
                 ) => self.asking.withdraw(),
                 (Modal::Menu(menu), Some(about @ About::Entry(run))) => {
@@ -509,8 +514,9 @@ mod kept_by_windows {
                     menu.selected = at.expect("it has that setting");
                     self.asks_and_is_read(about);
                 }
-                (Modal::Login(form), None) => form.logout_offered = false,
-                (Modal::Login(form), Some(About::LogoutAtLogin)) => form.logout_offered = true,
+                (Modal::Login(_), Some(about @ About::LogoutAtLogin)) => {
+                    self.asks_and_is_read(about);
+                }
                 (Modal::Keywords(popup), Some(About::Keyword(word))) => {
                     let at = popup.keywords().iter().position(|known| *known == word);
                     popup.select(at.expect("it has that keyword"));

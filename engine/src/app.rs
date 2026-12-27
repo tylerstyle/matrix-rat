@@ -139,7 +139,7 @@ use crate::theme::{ColorScheme, DEFAULT_LIGHT_THEME, DEFAULT_THEME, Theme};
 use crate::time::Instant;
 use crate::ui::hit::{Button, HitId, HitMap, InputTarget};
 use crate::ui::{SIDEBAR_MIN, max_sidebar};
-use question::{About, Pressed};
+use question::{About, By, Pressed};
 
 const TOAST_TIME: Duration = Duration::from_secs(3);
 /// Truncated toasts (`…`, tappable for full text) stay longer so mobile users have time
@@ -2712,7 +2712,7 @@ impl App {
     }
 
     /// Whether any overlay that `Esc` dismisses (modal other than an idle, unstoppable, or
-    /// non-logout-offer login screen; Help; browser video overlay; picture viewer; or
+    /// login screen that asks nothing; Help; browser video overlay; picture viewer; or
     /// composer completion popup) is currently open. Used by the browser shell to keep at
     /// most one history sentinel for Android Back dismissal.
     pub fn has_dismissible_overlay(&self) -> bool {
@@ -2720,7 +2720,7 @@ impl App {
             return !matches!(
                 modal,
                 Modal::Login(form)
-                    if form.cannot_stop() || (form.busy.is_none() && !form.logout_offered)
+                    if form.cannot_stop() || (form.busy.is_none() && self.question().is_none())
             );
         }
         self.help_open || self.video_open() || self.images.viewer_open() || self.completion_open()
@@ -3720,13 +3720,37 @@ impl App {
         )
     }
 
-    /// What the "Log out" of the login screen (of a session to log in to again) says:
-    /// what it loses, and the stores of earlier logins it deletes too.
+    /// What the "Log out" of the login screen (of a session to log in to again) asks: what
+    /// that always loses, and what else ([`App::losses_at_login`]).
     pub(crate) fn logout_offer(&self) -> String {
         let offer = LoginForm::LOGOUT_OFFER;
-        match self.earlier_stores_lost() {
-            Some(earlier) => format!("{offer} {earlier}"),
+        match self.losses_at_login() {
+            Some(losses) => format!("{offer} {losses}"),
             None => offer.to_owned(),
+        }
+    }
+
+    /// The same in few words, for where these have no room.
+    pub(crate) fn logout_offer_in_short(&self) -> String {
+        let offer = LoginForm::LOGOUT_OFFER_SHORT;
+        match self.old_stores_lost() {
+            Some(losses) => format!("{offer}, {losses}"),
+            None => offer.to_owned(),
+        }
+    }
+
+    /// What a logout at the login screen loses beside what it always says there: the
+    /// stores of earlier logins.
+    pub(crate) fn losses_at_login(&self) -> Option<String> {
+        self.earlier_stores_lost()
+    }
+
+    /// The stores that go with a logout, in few words.
+    fn old_stores_lost(&self) -> Option<String> {
+        match self.earlier_stores {
+            0 => None,
+            1 => Some("1 old store".to_owned()),
+            count => Some(format!("{count} old stores")),
         }
     }
 
@@ -3767,15 +3791,10 @@ impl App {
     /// sentences have no room.
     pub(crate) fn logout_losses_in_short(&self) -> Option<String> {
         let (unsent, no_backup) = self.lost_by_logout();
-        let stores = match self.earlier_stores {
-            0 => None,
-            1 => Some("1 old store".to_owned()),
-            count => Some(format!("{count} old stores")),
-        };
         let lost = [
             unsent.then(|| "unsent messages".to_owned()),
             no_backup.then(|| "keys (no backup)".to_owned()),
-            stores,
+            self.old_stores_lost(),
         ];
         let lost: Vec<String> = lost.into_iter().flatten().collect();
         (!lost.is_empty()).then(|| format!("Lost: {}", lost.join(", ")))
@@ -7111,7 +7130,6 @@ impl App {
         }
         form.clear_error();
         form.browser_url = None;
-        form.logout_offered = false;
         // In the browser the page itself goes to the account service.
         let waiting = if self.platform.is_browser() {
             "Going to the login page…"
@@ -7144,27 +7162,76 @@ impl App {
         self.send_matrix(command);
     }
 
-    /// "Log out" on the re-authenticate form: done once its offer (what it loses) is
-    /// shown, and the button pressed (`LoginForm::ask_logout`). The session waiting for a
-    /// login again goes, here only: its token no longer works, so the server cannot be
-    /// told.
-    fn logout_from_login(&mut self) {
-        let connected = self.worker_live();
-        let offline_reason = self.offline_or_demo_reason();
+    /// Whether the open window is the form to log in to a session again, and nothing is under
+    /// way there: that one has a "Log out".
+    fn login_has_logout(&self) -> bool {
+        matches!(&self.modal, Some(Modal::Login(form)) if form.is_reauth() && form.busy.is_none())
+    }
+
+    /// That form asks whether to log out, and says what is lost, though the button was not
+    /// pressed. Not where that could not be done.
+    fn login_asks_to_log_out(&mut self) {
+        if self.login_has_logout()
+            && self.worker_live()
+            && let Some(here) = self.here()
+        {
+            self.asking.ask(About::LogoutAtLogin, here, By::Press);
+        }
+    }
+
+    /// Esc on the login form: it asks whether to log out, or that is taken back. The focus
+    /// stays: confirming is an act of its own (Tab to "Log out" and Enter, or a tap on it),
+    /// never Enter right after Esc.
+    fn login_escaped(&mut self) {
+        if self.question().is_some() {
+            self.asking.withdraw();
+        } else if self.login_has_logout() && !self.worker_live() {
+            self.refuse(self.offline_or_demo_reason());
+        } else {
+            self.login_asks_to_log_out();
+        }
+    }
+
+    /// Moves the focus of the login form: it asks whether to log out once the focus is on
+    /// "Log out", and not any more once it goes on to anything else.
+    fn move_login_focus(&mut self, moves: impl FnOnce(&mut LoginForm)) {
         let Some(Modal::Login(form)) = &mut self.modal else {
             return;
         };
         if form.busy.is_some() {
             return;
         }
-        if !connected {
-            form.set_attempt_error(offline_reason.to_owned());
+        let before = form.focus;
+        moves(form);
+        if form.focus == before {
             return;
         }
-        if !form.ask_logout() {
+        if form.focus == LoginForm::LOGOUT_BUTTON {
+            self.login_asks_to_log_out();
+        } else {
+            self.asking.withdraw();
+        }
+    }
+
+    /// "Log out" on the form to log in to a session again (Enter on it, a tap or a click),
+    /// which asks first. The session goes, here only: its token no longer works, so the
+    /// server cannot be told.
+    fn logout_from_login(&mut self) {
+        if !self.login_has_logout() {
             return;
         }
-        form.logout_offered = false;
+        if !self.worker_live() {
+            return self.refuse(self.offline_or_demo_reason());
+        }
+        let pressed = self.pressed(About::LogoutAtLogin);
+        let Some(Modal::Login(form)) = &mut self.modal else {
+            return;
+        };
+        match pressed {
+            Pressed::Yes => {}
+            Pressed::Asks => return form.focus_slot(LoginForm::LOGOUT_BUTTON),
+            Pressed::Waits => return,
+        }
         form.clear_error();
         form.busy = Some("Logging out…".to_owned());
         self.send_matrix(MatrixCmd::Logout);
@@ -7236,7 +7303,7 @@ impl App {
                     form.browser_url = None;
                     self.send_matrix(MatrixCmd::CancelLogin);
                 } else {
-                    form.escape();
+                    self.login_escaped();
                 }
             }
             // The key was meant for the window before it.
@@ -7464,8 +7531,8 @@ impl App {
                     reason = "input events stand in for the terminal's (crate::input)"
                 )]
                 match code {
-                    KeyCode::Tab | KeyCode::Down => form.next(),
-                    KeyCode::BackTab | KeyCode::Up => form.previous(),
+                    KeyCode::Tab | KeyCode::Down => self.move_login_focus(LoginForm::next),
+                    KeyCode::BackTab | KeyCode::Up => self.move_login_focus(LoginForm::previous),
                     KeyCode::Enter => match form.focus {
                         LoginForm::TRY_AGAIN_BUTTON => self.retry_restore(),
                         LoginForm::BROWSER_BUTTON => self.submit_login(true),
@@ -9544,7 +9611,9 @@ impl App {
                         }
                     }
                     Some(HitId::Field(slot)) => match &mut self.modal {
-                        Some(Modal::Login(form)) if form.busy.is_none() => form.focus_slot(slot),
+                        Some(Modal::Login(_)) => {
+                            self.move_login_focus(|form| form.focus_slot(slot));
+                        }
                         Some(Modal::Verify(popup)) => {
                             popup.field_focused = true;
                             popup.focus = None;
@@ -9769,7 +9838,7 @@ impl App {
                                             Some(r) if r.kind == crate::matrix::ReauthKind::Browser
                                         ) =>
                                 {
-                                    form.focus_slot(2);
+                                    self.move_login_focus(|form| form.focus_slot(2));
                                     self.dirty = true;
                                 }
                                 Some(Modal::Verify(popup)) if popup.has_field(&self.verify) => {
@@ -9917,10 +9986,10 @@ impl App {
             InputTarget::Keyword => self.click_keywords_input(rel_col),
             InputTarget::Reminder => self.click_saved_input(rel_col),
             InputTarget::Login(slot) => {
+                self.move_login_focus(|form| form.focus_slot(slot));
                 if let Some(Modal::Login(form)) = &mut self.modal
                     && form.busy.is_none()
                 {
-                    form.focus_slot(slot);
                     if let Some(field) = form.field_at_mut(slot) {
                         field.place_at(rel_col, slot == 2);
                     }
@@ -18791,7 +18860,15 @@ mod tests {
         assert!(!app.has_dismissible_overlay());
 
         // Reauth logout offer or in-flight login IS dismissible so Back cancels it.
-        app.open_modal(Modal::Login(LoginForm::new(None)));
+        let target = crate::matrix::ReauthTarget {
+            homeserver: "https://example.org".into(),
+            user_id: "@me:example.org".into(),
+            device_id: "DEVICE".into(),
+            kind: crate::matrix::ReauthKind::Password,
+            client_id: None,
+        };
+        app.open_modal(Modal::Login(LoginForm::reauth(target, String::new())));
+        assert!(!app.has_dismissible_overlay());
         app.set_window_asks(Some(question::About::LogoutAtLogin));
         assert!(app.has_dismissible_overlay());
 

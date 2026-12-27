@@ -21,6 +21,16 @@ pub(crate) fn question_words(app: &App) -> Option<String> {
             app.question()?;
             menu.items[menu.selected].confirm.map(str::to_owned)
         }
+        Modal::Login(form) => {
+            // The room it has: the window stands on what covers everything else there. (The key
+            // bar under it comes after that.)
+            let mut targets = app.hits.entries().windows(2);
+            let area = targets.find_map(|pair| match pair {
+                [(area, HitId::Backdrop), (_, HitId::Overlay)] => Some(*area),
+                _ => None,
+            })?;
+            modal::logout_question(app, form, area)
+        }
         Modal::Settings(_) => {
             app.question()?;
             // (What it says in the narrowest window, and in every other one.)

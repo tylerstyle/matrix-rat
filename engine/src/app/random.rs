@@ -46,7 +46,7 @@ use super::inventory::{
     Fixture, extra_sweep_fixtures, fixtures, is_bordered_popup, modal_variant, popup_hits_slice,
     popup_state,
 };
-use super::question::About;
+use super::question::{About, NO_ROOM};
 use super::samples::{self, Asked as AskedOfWorker};
 use super::twice::Question;
 use crate::action::Action;
@@ -872,21 +872,18 @@ impl<'a> Run<'a> {
     }
 
     /// `Esc` until the main view is there. A message that is begun does not go from a window
-    /// that is too small to be drawn, and to ask: it waits for a larger one.
+    /// that has no room to ask, and says so: it waits for a larger one.
     fn home(&mut self) -> Result<(), Broken> {
-        let drawn = |run: &Self| {
-            let targets = run.app.hits.entries();
-            targets.iter().any(|(_, it)| *it == HitId::Overlay)
-        };
-        let gone = self.escapes()?;
-        if !gone && self.app.message_written() && !drawn(self) {
+        if self.escapes()? {
+            return Ok(());
+        }
+        let told = self.app.toast.as_ref().map(|(words, _)| words.as_str());
+        if self.app.message_written() && told == Some(NO_ROOM) {
             self.resize((80, 24));
             self.after()?;
             if self.escapes()? {
                 return Ok(());
             }
-        } else if gone {
-            return Ok(());
         }
         self.broken(
             Rule::EscLeadsHome,

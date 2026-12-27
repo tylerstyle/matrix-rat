@@ -76,8 +76,8 @@ impl App {
             // (Where Esc showed the offer, the focus is elsewhere, and Esc takes it back. What
             // it says moves the button away.)
             Modal::Login(form) => {
-                let asked = form.logout_offered && form.focus == LoginForm::LOGOUT_BUTTON;
-                asked.then_some(About::LogoutAtLogin)
+                let on_it = form.focus == LoginForm::LOGOUT_BUTTON;
+                self.question().filter(|_| on_it).cloned()
             }
             // What these ask has a window or a page of its own (see [`super::held`]).
             Modal::Recovery(_)

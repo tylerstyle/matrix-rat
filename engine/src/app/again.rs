@@ -31,7 +31,7 @@ use crate::matrix::{
     UserProfile,
 };
 use crate::menu::Anchor;
-use crate::modal::{Modal, Setting, SettingsMenu};
+use crate::modal::{LoginForm, Modal, Setting, SettingsMenu};
 use crate::model::{ItemRef, MsgKind, PollAnswer, PollInfo, Room, RoomKind, RoomPower, SendState};
 use crate::people::{UserAction, UserInfoRow};
 use crate::platform::Platform;
@@ -2286,7 +2286,7 @@ fn an_enter_that_is_held_down_on_log_out_at_the_login_only_asks() {
         let Some(Modal::Login(form)) = &mut app.modal else {
             panic!("login");
         };
-        form.focus = crate::modal::LoginForm::LOGOUT_BUTTON;
+        form.focus = LoginForm::LOGOUT_BUTTON;
         app.set_window_asks(None);
     });
     let offered = |screen: &Screen| screen.app.window_asks() == Some(About::LogoutAtLogin);
@@ -2911,7 +2911,33 @@ fn everything_that_asks() -> Vec<(&'static str, Screen, KeyEvent)> {
     let log_out = |loses| with_losses(SIZE, false, Setting::Logout, loses);
     all.push(("log out, with one loss", log_out(LOSES[0]), enter));
     all.push(("log out, with all losses", log_out(LOSES[4]), enter));
+    let again = |window, stores| {
+        let mut screen = login_again(window, stores);
+        let Some(Modal::Login(form)) = &mut screen.app.modal else {
+            panic!("the login");
+        };
+        form.focus = LoginForm::LOGOUT_BUTTON;
+        screen.draw();
+        screen
+    };
+    all.push(("log out at the login", again(LOGIN_AGAIN[0], 0), enter));
+    all.push(("log out, old stores too", again(LOGIN_AGAIN[1], 2), enter));
     all
+}
+
+/// The windows to log in to a session again: with its password, or in the browser.
+const LOGIN_AGAIN: [&str; 2] = [
+    "extra: login reauth password",
+    "extra: login reauth browser",
+];
+
+/// One of them, where so many stores of earlier logins go with a logout.
+fn login_again(window: &str, stores: usize) -> Screen {
+    let mut screen = Screen::open((80, 24), window, |_| {});
+    screen.app.on_matrix(MatrixEvent::EarlierStores(stores));
+    screen.draw();
+    screen.sent();
+    screen
 }
 
 /// The words in the open menu: it has no last line to go back by.
@@ -2935,7 +2961,13 @@ fn a_question_is_open_only_where_it_can_be_read() {
         let (yes, no) = asked.entry(what).or_insert((0, 0));
         let Some(question) = ui::question_words(&screen.app) else {
             *no += 1;
-            for of_one in ["again to", "Again to", "again logs out", "again removes"] {
+            for of_one in [
+                "again to",
+                "Again to",
+                "again logs out",
+                "again removes",
+                "Log out here?",
+            ] {
                 assert!(!words.contains(of_one), "{text}");
             }
             return;
@@ -2971,6 +3003,194 @@ fn a_question_is_open_only_where_it_can_be_read() {
     }
     let both = |(yes, no): &(i32, i32)| *yes > 0 && *no > 0;
     assert!(asked.values().all(both), "{asked:?}");
+}
+
+/// At the login it is asked by Esc, which leaves the focus where it is, by going on to "Log
+/// out" or by pressing it. Everywhere the words are there in full or in short, never cut, and
+/// "Log out" with them; one press on it is the answer then, and nowhere else.
+#[test]
+fn the_login_asks_with_all_that_is_lost_and_with_log_out_beside_it() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Asked {
+        ByEsc,
+        ByTab,
+        ByPress,
+    }
+    let button = HitId::Do(Action::LoginLogout);
+    let named = [((100, 8), false), ((100, 14), false), ((41, 12), true)];
+    let sizes = [22, 30, 41, 60, 80, 100]
+        .into_iter()
+        .flat_map(|width| (5..=16).map(move |height| (width, height)));
+    let (mut in_full, mut in_short, mut not) = (0, 0, 0);
+    for size in sizes {
+        for bar in [false, true] {
+            for window in LOGIN_AGAIN {
+                for stores in [0, 2] {
+                    for by in [Asked::ByEsc, Asked::ByTab, Asked::ByPress] {
+                        let mut screen = login_again(window, stores);
+                        turn_to(&mut screen, size, bar);
+                        match by {
+                            Asked::ByEsc => screen.key(KeyCode::Esc),
+                            Asked::ByTab => screen.key(KeyCode::BackTab),
+                            Asked::ByPress => {
+                                screen.app.perform(Action::LoginLogout);
+                                screen.draw();
+                            }
+                        }
+                        let what = format!(
+                            "{size:?}, key bar: {bar}, {window}, {stores}, {by:?}\n{}",
+                            screen.text()
+                        );
+                        let Some(Modal::Login(form)) = &screen.app.modal else {
+                            panic!("{what}");
+                        };
+                        let on_it = form.focus == LoginForm::LOGOUT_BUTTON;
+                        assert_eq!(on_it, by != Asked::ByEsc, "{what}");
+                        assert!(!logs_out(&screen.sent()), "{what}");
+                        let words = words_in_window(&screen);
+                        if screen.app.question().is_none() {
+                            not += 1;
+                            assert!(!words.contains("Log out here?"), "{what}");
+                            assert!(!named.contains(&(size, bar)), "{what}");
+                            screen.key(KeyCode::Enter);
+                            assert!(!logs_out(&screen.sent()), "{what}");
+                            continue;
+                        }
+                        let says = [
+                            screen.app.logout_offer(),
+                            screen.app.logout_offer_in_short(),
+                        ]
+                        .map(|offer| words.contains(&offer));
+                        match says {
+                            [true, false] => in_full += 1,
+                            [false, true] => in_short += 1,
+                            _ => panic!("{says:?} {what}"),
+                        }
+                        let old = words.contains("2 stores") || words.contains("2 old stores");
+                        assert_eq!(old, stores == 2, "{what}");
+                        let at = screen.app.hits.rect_of(button);
+                        let at = at.unwrap_or_else(|| panic!("no button: {what}"));
+                        let label: String = (at.left()..at.right())
+                            .map(|x| screen.terminal.backend().buffer()[(x, at.y)].symbol())
+                            .collect();
+                        assert_eq!(label, " Log out ", "{what}");
+                        match by {
+                            Asked::ByEsc => screen.tap((at.x + 1, at.y)),
+                            Asked::ByTab | Asked::ByPress => screen.key(KeyCode::Enter),
+                        }
+                        assert!(logs_out(&screen.sent()), "{what}");
+                    }
+                }
+            }
+        }
+    }
+    let counted = [in_full, in_short, not];
+    assert!(counted.iter().all(|count| *count > 50), "{counted:?}");
+}
+
+/// Esc asks and takes it back; going on from "Log out", or to a field by a click, ends it, too.
+/// What nobody has seen yet is not answered.
+#[test]
+fn the_login_s_question_goes_with_the_focus_and_waits_to_be_seen() {
+    let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+    let on = KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE);
+    let off = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    let asks = |screen: &Screen| screen.app.question().is_some();
+    let mut screen = login_again(LOGIN_AGAIN[0], 0);
+    press_and_see(&mut screen, esc);
+    assert!(asks(&screen));
+    press_and_see(&mut screen, esc);
+    assert!(!asks(&screen));
+    // Asked by Esc, it stays as the focus comes to the button.
+    press_and_see(&mut screen, esc);
+    press_and_see(&mut screen, on);
+    assert!(asks(&screen));
+    press_and_see(&mut screen, off);
+    assert!(!asks(&screen));
+    press_and_see(&mut screen, on);
+    assert!(asks(&screen));
+    click_on(&mut screen, HitId::Input(InputTarget::Login(2)));
+    assert!(!asks(&screen), "{}", screen.text());
+    // Three presses before the next frame.
+    press(&mut screen, on);
+    press(&mut screen, enter);
+    press(&mut screen, enter);
+    assert!(asks(&screen) && !logs_out(&screen.sent()));
+    // Another form for the same session: nobody asked anything there.
+    screen.draw();
+    let target = crate::matrix::ReauthTarget {
+        homeserver: "https://example.org".into(),
+        user_id: "@alice:example.org".into(),
+        device_id: "DEV1".into(),
+        kind: crate::matrix::ReauthKind::Password,
+        client_id: None,
+    };
+    screen.app.on_matrix(MatrixEvent::NeedReauth {
+        target,
+        reason: "Log in again.".into(),
+    });
+    screen.draw();
+    assert!(!asks(&screen), "{}", screen.text());
+    assert!(!logs_out(&screen.sent()));
+}
+
+/// The stores of earlier logins are counted while it is asked: what is lost now has to be read
+/// for a moment. Where nothing more is lost than it says, the next press is the answer.
+#[test]
+fn the_login_s_logout_that_comes_to_lose_more_has_to_be_read_again() {
+    let clock = GivenClock::start();
+    for (before, after, at_once) in [(0, 2, false), (1, 2, false), (2, 0, true), (2, 2, true)] {
+        let mut screen = login_again(LOGIN_AGAIN[0], before);
+        screen.key(KeyCode::BackTab);
+        clock.pass(GUARD);
+        screen.app.on_matrix(MatrixEvent::EarlierStores(after));
+        screen.draw();
+        let what = format!("{before} to {after}\n{}", screen.text());
+        assert!(screen.app.question().is_some(), "{what}");
+        screen.key(KeyCode::Enter);
+        assert_eq!(logs_out(&screen.sent()), at_once, "{what}");
+        if !at_once {
+            clock.pass(GUARD);
+            screen.key(KeyCode::Enter);
+            assert!(logs_out(&screen.sent()), "{what}");
+        }
+    }
+}
+
+/// It could not be done: that is said at once, and nothing is asked.
+#[test]
+fn the_login_does_not_ask_to_log_out_while_nothing_can_be_sent() {
+    type Tries = fn(&mut Screen);
+    let tries: [(&str, Tries); 2] = [
+        ("Esc", |screen| screen.key(KeyCode::Esc)),
+        ("the button", |screen| {
+            click_on(screen, HitId::Do(Action::LoginLogout));
+        }),
+    ];
+    for (what, tries) in tries {
+        let mut screen = login_again(LOGIN_AGAIN[0], 0);
+        screen.app.session_restarting = true;
+        for _ in 0..2 {
+            tries(&mut screen);
+            let text = screen.text();
+            assert!(!text.contains("Log out here?"), "{what}\n{text}");
+            let Some(Modal::Login(form)) = &screen.app.modal else {
+                panic!("the login");
+            };
+            assert!(form.error.is_some(), "{what}\n{text}");
+            assert_eq!(screen.app.question(), None, "{what}");
+        }
+        // It broke off while it was asked: the press says so, too.
+        screen.app.session_restarting = false;
+        screen.key(KeyCode::Esc);
+        assert!(screen.app.question().is_some(), "{what}");
+        screen.app.session_restarting = true;
+        click_on(&mut screen, HitId::Do(Action::LoginLogout));
+        assert_eq!(screen.app.question(), None, "{what}");
+        screen.app.session_restarting = false;
+        assert!(!logs_out(&screen.sent()), "{what}");
+    }
 }
 
 /// The window gets so low that the rows of the request fill it: no line is left to ask on, and

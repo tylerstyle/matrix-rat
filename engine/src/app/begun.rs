@@ -427,7 +427,7 @@ mod tests {
     #[test]
     fn a_message_does_not_go_from_a_window_that_cannot_ask() {
         let (mut app, _commands) = begun("see you");
-        let mut screen = |app: &mut App, width, height| {
+        let screen = |app: &mut App, width, height| {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
             // (What was told shows with the next frame.)
