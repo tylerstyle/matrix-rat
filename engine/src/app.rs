@@ -432,6 +432,67 @@ pub type RoomTest = Box<dyn Fn(&str) -> bool>;
 /// before the oldest entry is evicted.
 pub(super) const MAX_PENDING_PASTES: usize = 4;
 
+impl OsRequest {
+    /// Whether the shell still does it where the session ended before it came to it
+    /// ([`App::forget_os_requests`]). What the user asked to have, and what takes something
+    /// down, is done; what would begin something of a session that is over is not.
+    fn outlives_the_session(&self) -> bool {
+        match self {
+            // The user asked to have it, and it is whole without the session. A recovery key
+            // is needed most just then.
+            Self::DownloadSecret { .. } | Self::Download { .. } | Self::Open(_) => true,
+            // They take down what the session had, or stop it.
+            Self::ClearNoticeIcons
+            | Self::PushUnsubscribe { .. }
+            | Self::ReleaseImages(_)
+            | Self::ReleaseAudio
+            | Self::ReleaseVideo
+            | Self::CloseVideo
+            | Self::RecordControl { .. }
+            | Self::AudioControl {
+                control: crate::audio::Control::Stop,
+                ..
+            } => true,
+            // The app's or the page's, whoever is logged in; to `Navigate` is a login.
+            Self::ClearCrashNote
+            | Self::ApplyUpdate
+            | Self::Reload
+            | Self::Navigate(_)
+            | Self::RequestNotificationPermission
+            | Self::EstimateStorage { .. } => true,
+            // The notification that was clicked is of the session: its window has nothing to
+            // show for it.
+            Self::RaiseWindow(_) => false,
+            // It would tell this browser of the account's messages.
+            Self::PushSubscribe { .. } => false,
+            // They play, or would let the page play.
+            Self::UnlockAudio { .. }
+            | Self::PlayAudio { .. }
+            | Self::PlayVoicePreview { .. }
+            | Self::AudioControl {
+                control:
+                    crate::audio::Control::TogglePause
+                    | crate::audio::Control::Seek(_)
+                    | crate::audio::Control::SetSpeed(_),
+                ..
+            }
+            | Self::UnlockVideo
+            | Self::PlayVideo { .. } => false,
+            // It is of the video that closes.
+            Self::DownloadVideo { .. } => false,
+            // The microphone, files and the clipboard, for a chat or a window that is gone.
+            Self::StartRecording { .. } | Self::PickFiles { .. } | Self::ReadClipboard { .. } => {
+                false
+            }
+            // Pictures that nothing shows any more.
+            Self::DecodeImage { .. }
+            | Self::StoreAnimBlob { .. }
+            | Self::DownscaleAvatar { .. }
+            | Self::SampleBitmapRgba { .. } => false,
+        }
+    }
+}
+
 /// Hand-written: a link, a file's path or name, its bytes and a command line are the
 /// user's.
 impl std::fmt::Debug for OsRequest {
@@ -1976,6 +2037,21 @@ impl App {
         let mut requests = std::mem::take(&mut self.os_requests);
         requests.extend(self.images.take_os_requests());
         requests
+    }
+
+    /// The session ends: of what the shell was asked and has not taken yet, only what
+    /// [`OsRequest::outlives_the_session`] says is still done.
+    fn forget_os_requests(&mut self) {
+        // What the browser's sound and recorder are told is asked like the rest.
+        self.drain_audio_controls();
+        self.drain_record_controls();
+        let plays = |request: &OsRequest| matches!(request, OsRequest::PlayAudio { .. });
+        let was_to_play = self.os_requests.iter().any(plays);
+        self.os_requests.retain(OsRequest::outlives_the_session);
+        if was_to_play {
+            // The page's element was readied for that sound, and stops only what it plays.
+            self.release_browser_audio();
+        }
     }
 
     // ----- what the shell decides at start, and what it carries out each turn -------
@@ -4468,6 +4544,8 @@ impl App {
     /// Every field of the app is named here, so that a new one has to be placed: either it
     /// goes with the session, or it stays (`_`), in the group that says why.
     pub(crate) fn reset_session(&mut self) {
+        // First: what follows asks the shell to stop things.
+        self.forget_os_requests();
         // The sound and video belong to a room of the session, and so does a recording.
         self.stop_audio();
         self.drop_video();

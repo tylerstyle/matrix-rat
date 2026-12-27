@@ -1038,7 +1038,7 @@ impl App {
     /// will not come, so it lets its silent clip and the lock screen's words go. Each way
     /// a loading sound ends without `OsRequest::PlayAudio` comes here; the terminal has
     /// nothing to let go.
-    fn release_browser_audio(&mut self) {
+    pub(super) fn release_browser_audio(&mut self) {
         if self.audio.browser.is_some() {
             // An earlier sound's last word first.
             self.drain_audio_controls();
@@ -2491,6 +2491,38 @@ mod tests {
         app.reset_session();
         assert_eq!(page_asked(&mut app), [stop(id)]);
         assert!(!app.audio_caps().active);
+    }
+
+    /// The page may not have had its turn since it was last asked for something: it stops the
+    /// session's sound, and begins none of it.
+    #[test]
+    fn in_the_browser_a_session_that_ends_leaves_no_sound_to_play() {
+        type Asked = fn(&mut App);
+        let tapped: Asked = |_| {};
+        let come: Asked = |app| {
+            assert_eq!(page_asked(app), [unlock(true)]);
+            bytes_arrive(app, 1, opus());
+        };
+        let plays: Asked = |app| {
+            bytes_arrive(app, 1, opus());
+            page_asked(app);
+            update(app, 1, PlayerEvent::Controllable);
+            app.on_event(key(KeyCode::Char(' ')));
+        };
+        let let_go = OsRequest::ReleaseAudio;
+        for (asked, then) in [
+            (tapped, vec![let_go.clone()]),
+            // The element was readied for it and plays nothing that could be stopped.
+            (come, vec![let_go, stop(1)]),
+            (plays, vec![stop(1)]),
+        ] {
+            let (mut app, _commands) = browser_with(vec![voice("v1", true)], Formats::ALL);
+            select(&mut app, 0);
+            app.perform(Action::PlayAudio);
+            asked(&mut app);
+            app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+            assert_eq!(page_asked(&mut app), then);
+        }
     }
 
     #[test]

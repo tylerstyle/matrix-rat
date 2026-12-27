@@ -1730,10 +1730,15 @@ const STAYS: &[Stays] = &[
             "field_stale",
             "images.redraw",
             "images.released_bitmaps",
-            "os_requests",
             "pending_drafts_remove_requested",
             "repaint",
         ],
+    },
+    Stays {
+        when: When::UntilALogin,
+        why: "for the shell, too: what takes something down, and what the user has just asked \
+              to have (`OsRequest::outlives_the_session` says it of each kind)",
+        fields: &["os_requests"],
     },
     Stays {
         when: When::ForItsAccount,

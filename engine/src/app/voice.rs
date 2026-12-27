@@ -2866,6 +2866,31 @@ mod tests {
         assert!(!bar_off2.contains("Rec"), "{bar_off2}");
     }
 
+    /// Whether the page had its turn since, or not: then it does not ask for the microphone.
+    #[test]
+    fn in_the_browser_a_session_that_ends_gives_the_recording_up() {
+        use crate::audio::{Format, Formats};
+        for begun in [false, true] {
+            let mut app = App::demo();
+            app.set_platform(crate::platform::Platform::Browser);
+            app.set_audio_formats(Formats::default().with(Format::OggOpus, true));
+            app.set_voice_recording_supported(true);
+            app.record_voice = true;
+            app.perform(Action::RecordVoice);
+            let id = app.audio.next_id;
+            if begun {
+                app.take_os_requests();
+                let event = RecordEvent::Started;
+                app.on_recording(RecordUpdate { id, event });
+            }
+            app.on_matrix(crate::matrix::MatrixEvent::NeedLogin { reason: None });
+            let mut asked = app.take_os_requests();
+            asked.retain(|it| *it != OsRequest::ClearNoticeIcons);
+            let control = RecordControl::Cancel;
+            assert_eq!(asked, [OsRequest::RecordControl { id, control }]);
+        }
+    }
+
     #[test]
     fn browser_ten_minute_state_machine_warns_at_nine_thirty_and_stops_without_sending() {
         use crate::audio::Formats;
