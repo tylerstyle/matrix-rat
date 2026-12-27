@@ -2261,8 +2261,9 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
                     // The first row: show the description above it as well.
                     scroll = 0;
                 } else if line < scroll + 1 {
-                    // With the line above it, which may be the members' heading.
-                    scroll = line.saturating_sub(1);
+                    // With the line above it, which may be the members' heading, where there
+                    // is a row for it.
+                    scroll = line.saturating_sub(usize::from(cur_page > 1));
                 } else if selected_end >= scroll + cur_page {
                     scroll = (selected_end + 1).saturating_sub(cur_page).min(line);
                 }

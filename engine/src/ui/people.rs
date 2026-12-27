@@ -231,7 +231,7 @@ pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut U
             if info.selected == 0 && line < page {
                 info.scroll = 0;
             } else if line < info.scroll + 1 {
-                info.scroll = line.saturating_sub(1);
+                info.scroll = line.saturating_sub(usize::from(page > 1));
             } else if line >= info.scroll + page {
                 info.scroll = line + 1 - page;
             }

@@ -334,6 +334,33 @@ fn a_level_of_its_own_stands_among_the_roles_by_its_height() {
     }
 }
 
+/// The list behind the reason for a ban or the list of roles can have one row left: it shows
+/// the one that is highlighted.
+#[test]
+fn whoever_is_highlighted_stays_in_sight_where_the_list_has_one_row() {
+    for (place, row) in [
+        (Place::RoomInfo, "› Bob"),
+        (Place::UserInfo, "› Change role…"),
+    ] {
+        for size in [(100, 10), (100, 9), (41, 9)] {
+            let mut seat = Seat::at(place, size, &bob(0));
+            if place == Place::UserInfo {
+                seat.choose(UserAction::Role);
+            } else {
+                seat.open_roles();
+            }
+            for code in [None, Some(KeyCode::Up), Some(KeyCode::Down)] {
+                if let Some(code) = code {
+                    seat.key(code);
+                }
+                let text = seat.text();
+                assert!(seat.roles().is_some(), "{place:?} {size:?}\n{text}");
+                assert!(text.contains(row), "{place:?} {size:?} {code:?}\n{text}");
+            }
+        }
+    }
+}
+
 /// Whether the room is left without an admin goes by the level that is chosen: from 150 to
 /// 100 it is not, and from there to a moderator's it is.
 #[test]
