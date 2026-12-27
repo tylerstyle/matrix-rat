@@ -677,6 +677,32 @@ fn a_window_waits_for_the_answer_about_whom_it_ignores() {
     }
 }
 
+/// What the window said of the last thing makes way for what the keys do now.
+#[test]
+fn a_step_takes_away_what_was_said_of_the_last_one() {
+    for place in PLACES {
+        for (action, code, hint) in [
+            (UserAction::Ban, 'b', "Enter to ban, Esc to cancel"),
+            (UserAction::Role, 'r', "Enter apply · Esc cancel"),
+        ] {
+            let mut seat = Seat::at(place, (80, 24), &bob(0));
+            let old = Some("Guest access updated".to_owned());
+            match &mut seat.app.modal {
+                Some(Modal::RoomInfo(info)) => info.notice = old,
+                Some(Modal::UserInfo(popup)) => popup.notice = old,
+                other => panic!("no window about a person: {other:?}"),
+            }
+            match place {
+                Place::RoomInfo => seat.press(KeyCode::Char(code), KeyModifiers::ALT),
+                Place::UserInfo => seat.choose(action),
+            }
+            let text = seat.text();
+            assert!(!text.contains("Guest access"), "{place:?}\n{text}");
+            assert!(text.contains(hint), "{place:?}\n{text}");
+        }
+    }
+}
+
 /// Room info hands over what it knows of a member. It stands until they are looked up, and
 /// where that did not work; somebody who has left meanwhile is offered nothing any more.
 #[test]
