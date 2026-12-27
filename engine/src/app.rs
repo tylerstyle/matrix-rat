@@ -7125,8 +7125,7 @@ impl App {
             return;
         }
         if !connected {
-            form.set_attempt_error(offline_reason.to_owned());
-            return;
+            return self.refuse(offline_reason);
         }
         form.clear_error();
         form.browser_url = None;
@@ -7176,6 +7175,7 @@ impl App {
             && let Some(here) = self.here()
         {
             self.asking.ask(About::LogoutAtLogin, here, By::Press);
+            self.asking.stays = true;
         }
     }
 
@@ -7193,7 +7193,7 @@ impl App {
     }
 
     /// Moves the focus of the login form: it asks whether to log out once the focus is on
-    /// "Log out", and not any more once it goes on to anything else.
+    /// "Log out".
     fn move_login_focus(&mut self, moves: impl FnOnce(&mut LoginForm)) {
         let Some(Modal::Login(form)) = &mut self.modal else {
             return;
@@ -7203,13 +7203,8 @@ impl App {
         }
         let before = form.focus;
         moves(form);
-        if form.focus == before {
-            return;
-        }
-        if form.focus == LoginForm::LOGOUT_BUTTON {
+        if form.focus != before && form.focus == LoginForm::LOGOUT_BUTTON {
             self.login_asks_to_log_out();
-        } else {
-            self.asking.withdraw();
         }
     }
 
@@ -7251,8 +7246,7 @@ impl App {
             return;
         }
         if !connected {
-            form.set_attempt_error(offline_reason.to_owned());
-            return;
+            return self.refuse(offline_reason);
         }
         form.clear_error();
         form.busy = Some(LoginForm::TRYING_AGAIN.to_owned());
@@ -8788,18 +8782,12 @@ impl App {
         let before = self.keys_place();
         self.look_at_unseen_draft(input);
         self.look_at_files_back(input);
-        // (Esc held down asks nothing and answers nothing: `goes_on`.)
-        let esc_held = matches!(
-            &event,
-            InputEvent::Key(key) if key.kind == KeyEventKind::Repeat && key.code == KeyCode::Esc
-        );
-        let asked = !esc_held && self.asks_to_drop();
         self.show_open_field(&event);
         self.typing_from = Some(self.composer_mark());
         self.first_room_used(&event);
         self.asking.by_held_key =
             matches!(&event, InputEvent::Key(key) if key.kind == KeyEventKind::Repeat);
-        self.asking.was_pressed = false;
+        self.asking.stays = false;
         match event {
             _ if along == typed::Along::NewLine => {
                 self.perform(Action::Newline);
@@ -8921,7 +8909,8 @@ impl App {
         // opened it may still look rooms up by their place in the list.
         self.hide_left_replaced();
         self.typing_from = None;
-        self.message_used(input, asked);
+        self.message_used(input);
+        self.question_used(input);
         self.note_keys_went(input, &before);
         self.check_question();
     }
@@ -9091,6 +9080,7 @@ impl App {
         self.dirty = true;
         self.verify.last_key = Some(Instant::now());
         if self.is_held(key) {
+            self.asking.stays = true;
             return;
         }
         let before = self.keys_go();
@@ -9104,6 +9094,7 @@ impl App {
 
     fn take_key(&mut self, key: KeyEvent, from: KeyFrom) {
         if key.kind == KeyEventKind::Repeat && !self.goes_on(key) {
+            self.asking.stays = true;
             return;
         }
         let (code, mods) = keymap::normalize(key);

@@ -3118,12 +3118,10 @@ impl InfoPopup {
         self.reveal = true;
     }
 
-    /// The room list's view of the room changed (an invitation was accepted, say). Returns
-    /// whether leaving it is something else now: "Decline", "Withdraw request" or "Leave".
-    pub fn set_kind(&mut self, kind: RoomKind) -> bool {
+    /// The room list's view of the room changed (an invitation was accepted, say).
+    pub fn set_kind(&mut self, kind: RoomKind) {
         let was_pending = self.pending();
         let before = self.rows();
-        let another = self.kind != kind;
         self.kind = kind;
         if was_pending != self.pending() {
             self.editing = None;
@@ -3136,7 +3134,6 @@ impl InfoPopup {
             self.rows_changed(&before);
             self.reveal = true;
         }
-        another && (was_pending || self.pending())
     }
 
     /// Whether the viewer can edit `setting` given cached details and power levels.
@@ -3986,13 +3983,7 @@ mod tests {
     #[test]
     fn an_accepted_invitation_becomes_a_room() {
         let mut popup = InfoPopup::new("!r:example.org", "Rats", RoomKind::Invite);
-        assert!(!popup.set_kind(RoomKind::Invite));
-        // ("Withdraw request" is something else than "Decline".)
-        assert!(popup.set_kind(RoomKind::Knock));
-        assert!(!popup.set_kind(RoomKind::Knock));
-        assert!(popup.set_kind(RoomKind::Room));
-        // One room or another, it is left in the same way.
-        assert!(!popup.set_kind(RoomKind::Favourite));
+        popup.set_kind(RoomKind::Favourite);
         assert_eq!(
             popup.rows(),
             [
@@ -4637,7 +4628,7 @@ mod tests {
         assert_eq!(popup.rows_build_count(), before_details + 1);
 
         // Switching kind to pending invalidates and drops joined-only action rows.
-        assert!(popup.set_kind(RoomKind::Invite));
+        popup.set_kind(RoomKind::Invite);
         assert_eq!(
             popup.rows(),
             [

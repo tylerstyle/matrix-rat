@@ -3133,10 +3133,7 @@ impl App {
                 if info.details.is_none() {
                     info.name = name;
                 }
-                // "Decline" is another question than "Leave".
-                if info.set_kind(kind) {
-                    self.asking.withdraw();
-                }
+                info.set_kind(kind);
             }
             (Some(_), _) => {}
             // Our own leaving closes the view when its answer is there.

@@ -14,6 +14,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 use super::App;
 use super::held::Window;
+use super::typed::Input;
 use crate::manage::{Confirm, RoleChooser};
 use crate::menu::Run;
 use crate::modal::{Modal, Setting};
@@ -111,7 +112,8 @@ impl About {
 
 /// Where something is asked: the window, and what is typed there and at what. Whoever types on
 /// has turned to something else than the question, by a key, the clipboard or the field of the
-/// page; and so has who goes on to another field or button.
+/// page; and so has who goes on to another field or button. (What is typed at the login is a
+/// password, and in no number here: see [`App::question_used`].)
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Here {
     window: Window,
@@ -180,8 +182,9 @@ pub(super) struct Asking {
     in_frame: bool,
     /// The input that the app is at is of a key that is held down.
     pub(super) by_held_key: bool,
-    /// The input that the app is at was a press on what asks, whatever came of it.
-    pub(super) was_pressed: bool,
+    /// The input that the app is at leaves the question open: it asked it, or was a press on what
+    /// asks, whatever came of that; or it is a key that is held down and goes nowhere.
+    pub(super) stays: bool,
 }
 
 impl Asking {
@@ -194,7 +197,7 @@ impl Asking {
     /// and by nobody else.
     #[must_use]
     pub(super) fn press(&mut self, about: About, here: Here) -> Pressed {
-        self.was_pressed = true;
+        self.stays = true;
         if self.by_held_key {
             return Pressed::Waits;
         }
@@ -291,7 +294,10 @@ impl App {
     pub(super) fn here(&self) -> Option<Here> {
         let mut number = DefaultHasher::new();
         match &self.modal {
-            Some(Modal::RoomInfo(info)) => info.typed().hash(&mut number),
+            // ("Decline" is another question than "Leave", or "Withdraw request".)
+            Some(Modal::RoomInfo(info)) => {
+                (info.typed(), info.invited(), info.knocked()).hash(&mut number);
+            }
             Some(Modal::Keywords(popup)) => popup.input.as_str().hash(&mut number),
             // (Once no chat is being made any more, it is typed there for another try.)
             Some(Modal::New(popup)) => {
@@ -361,6 +367,18 @@ impl App {
     /// it is with is not known here): the next press looks for it first.
     pub(super) fn direct_chat_came(&mut self) {
         if matches!(self.row_question(), Some(Confirm::NewChat(_))) {
+            self.asking.withdraw();
+        }
+    }
+
+    /// After the user's `input`. "New chat" and the login ask beside a field, about what would be
+    /// gone for good: the message that is written there, or the session that its password opens
+    /// again. Whatever else is done there than what asks takes the question back, be it typing, a
+    /// paste, or a tap on the field that has the focus already.
+    pub(super) fn question_used(&mut self, input: Input) {
+        let stays = std::mem::take(&mut self.asking.stays);
+        let beside_a_field = matches!(self.question(), Some(About::Message | About::LogoutAtLogin));
+        if beside_a_field && input != Input::Other && !stays {
             self.asking.withdraw();
         }
     }
@@ -541,7 +559,7 @@ crate::app::fresh::fields!(Asking {
     open,
     in_frame,
     by_held_key,
-    was_pressed,
+    stays,
 });
 
 #[cfg(test)]

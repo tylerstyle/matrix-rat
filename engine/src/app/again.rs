@@ -2945,7 +2945,11 @@ const LOGIN_AGAIN: [&str; 2] = [
 
 /// One of them, where so many stores of earlier logins go with a logout.
 fn login_again(window: &str, stores: usize) -> Screen {
-    let mut screen = Screen::open((80, 24), window, |_| {});
+    login_again_on(Platform::Browser, window, stores)
+}
+
+fn login_again_on(platform: Platform, window: &str, stores: usize) -> Screen {
+    let mut screen = Screen::on(platform, (80, 24)).with(window, |_| {});
     screen.app.on_matrix(MatrixEvent::EarlierStores(stores));
     screen.draw();
     screen.sent();
@@ -3036,10 +3040,14 @@ fn the_login_asks_with_all_that_is_lost_and_with_log_out_beside_it() {
     let (mut in_full, mut in_short, mut not) = (0, 0, 0);
     for size in sizes {
         for bar in [false, true] {
-            for window in LOGIN_AGAIN {
+            // (In the browser it has a "Paste text", too.)
+            for (platform, window) in [Platform::Browser, Platform::Terminal]
+                .into_iter()
+                .flat_map(|platform| LOGIN_AGAIN.map(|window| (platform, window)))
+            {
                 for stores in [0, 2] {
                     for by in [By::Esc, By::Tab, By::Press] {
-                        let mut screen = login_again(window, stores);
+                        let mut screen = login_again_on(platform, window, stores);
                         turn_to(&mut screen, size, bar);
                         match by {
                             By::Esc => screen.key(KeyCode::Esc),
@@ -3050,7 +3058,7 @@ fn the_login_asks_with_all_that_is_lost_and_with_log_out_beside_it() {
                             }
                         }
                         let what = format!(
-                            "{size:?}, key bar: {bar}, {window}, {stores}, {by:?}\n{}",
+                            "{size:?}, key bar: {bar}, {platform:?}, {window}, {stores}, {by:?}\n{}",
                             screen.text()
                         );
                         let Some(Modal::Login(form)) = &screen.app.modal else {
@@ -3145,6 +3153,257 @@ fn the_login_s_question_goes_with_the_focus_and_waits_to_be_seen() {
     screen.draw();
     assert!(!asks(&screen), "{}", screen.text());
     assert!(!logs_out(&screen.sent()));
+}
+
+/// Esc asked whether to log out, and whoever turns to the form then, to log in after all, has
+/// answered that: one press on "Log out" asks again. Tried is every kind of input, every key that
+/// a field may know, and a click on everything on the screen. What counts is what became of the
+/// form, not which way it came about.
+#[test]
+fn whatever_turns_to_the_form_takes_the_question_of_the_login_back() {
+    #[derive(Clone, Debug)]
+    enum Way {
+        Input(InputEvent),
+        /// The page's own field over the password, which gets no other input of the tap.
+        PageField,
+    }
+    /// An input that is new is to be tried below.
+    fn is_tried(input: &InputEvent) -> bool {
+        match input {
+            InputEvent::Key(_)
+            | InputEvent::Mouse(_)
+            | InputEvent::Paste(_)
+            | InputEvent::Edit { .. }
+            | InputEvent::Scroll { .. }
+            | InputEvent::Resize(..)
+            | InputEvent::FocusGained
+            | InputEvent::FocusLost => true,
+            InputEvent::Shell(command) => match command {
+                ShellCommand::Submit
+                | ShellCommand::FocusText
+                | ShellCommand::Palette
+                | ShellCommand::Paste
+                | ShellCommand::SendComposer
+                | ShellCommand::Enter
+                | ShellCommand::RecordVoice
+                | ShellCommand::ViewerStep(_) => true,
+            },
+        }
+    }
+    let button = HitId::Do(Action::LoginLogout);
+    let form = |screen: &Screen| match &screen.app.modal {
+        Some(Modal::Login(form)) => Some((
+            form.password.as_str().to_owned(),
+            form.password.cursor(),
+            form.focus,
+        )),
+        _ => None,
+    };
+    let clock = GivenClock::start();
+    // Something is typed in the field, with the caret in it, and Esc has asked.
+    let asked = |platform, window, (size, bar)| {
+        let mut screen = login_again_on(platform, window, 0);
+        turn_to(&mut screen, size, bar);
+        for letter in "abc".chars() {
+            screen.key(KeyCode::Char(letter));
+        }
+        screen.key(KeyCode::Left);
+        screen.key(KeyCode::Esc);
+        clock.pass(GUARD);
+        assert!(screen.app.question().is_some(), "{}", screen.text());
+        screen.sent();
+        screen
+    };
+    let codes = [
+        KeyCode::Backspace,
+        KeyCode::Enter,
+        KeyCode::Left,
+        KeyCode::Right,
+        KeyCode::Up,
+        KeyCode::Down,
+        KeyCode::Home,
+        KeyCode::End,
+        KeyCode::PageUp,
+        KeyCode::PageDown,
+        KeyCode::Tab,
+        KeyCode::BackTab,
+        KeyCode::Delete,
+        KeyCode::Insert,
+        KeyCode::Esc,
+    ];
+    let codes = codes
+        .into_iter()
+        .chain("abdefhkuvwyz !?".chars().map(KeyCode::Char));
+    let mut inputs: Vec<InputEvent> = Vec::new();
+    for code in codes {
+        for mods in [
+            KeyModifiers::NONE,
+            KeyModifiers::SHIFT,
+            KeyModifiers::CONTROL,
+            KeyModifiers::ALT,
+        ] {
+            inputs.push(InputEvent::Key(KeyEvent::new(code, mods)));
+        }
+        let kind = KeyEventKind::Repeat;
+        let key = KeyEvent::new(code, KeyModifiers::NONE);
+        inputs.push(InputEvent::Key(KeyEvent { kind, ..key }));
+    }
+    // (That the caret of the page's field is elsewhere is no input here: a page may say so by
+    // itself, and a tap that puts it there is told apart.)
+    inputs.extend(["", "abcd", "abc secret"].map(|text| InputEvent::Edit {
+        text: text.to_owned(),
+        cursor: text.len(),
+    }));
+    inputs.extend(["", "x", "two words"].map(|text| InputEvent::Paste(text.to_owned())));
+    inputs.extend(
+        [
+            ShellCommand::Submit,
+            ShellCommand::FocusText,
+            ShellCommand::Palette,
+            ShellCommand::Paste,
+            ShellCommand::SendComposer,
+            ShellCommand::Enter,
+            ShellCommand::RecordVoice,
+            ShellCommand::ViewerStep(true),
+        ]
+        .map(InputEvent::Shell),
+    );
+    inputs.extend([InputEvent::FocusLost, InputEvent::FocusGained]);
+    assert!(inputs.iter().all(is_tried));
+
+    let (mut turned, mut stayed) = (0, 0);
+    for (platform, size) in [
+        (Platform::Terminal, ((80, 24), false)),
+        (Platform::Browser, ((80, 24), false)),
+        (Platform::Browser, ((41, 23), true)),
+    ] {
+        for window in LOGIN_AGAIN {
+            let screen = asked(platform, window, size);
+            let ((width, height), _) = size;
+            let mut ways: Vec<Way> = inputs.iter().cloned().map(Way::Input).collect();
+            ways.push(Way::PageField);
+            ways.push(Way::Input(InputEvent::Resize(width, height)));
+            // Everything there is on the screen, once.
+            let mut seen: Vec<Option<HitId>> = vec![Some(button)];
+            for (column, row) in (0..height).flat_map(|row| (0..width).map(move |x| (x, row))) {
+                let target = screen.app.hits.at(column, row);
+                if seen.contains(&target) {
+                    continue;
+                }
+                seen.push(target);
+                for kind in [
+                    MouseEventKind::Down(MouseButton::Left),
+                    MouseEventKind::Down(MouseButton::Right),
+                    MouseEventKind::Down(MouseButton::Middle),
+                    MouseEventKind::Drag(MouseButton::Left),
+                    MouseEventKind::Up(MouseButton::Left),
+                    MouseEventKind::Moved,
+                ] {
+                    ways.push(Way::Input(InputEvent::Mouse(MouseEvent {
+                        kind,
+                        ..click((column, row))
+                    })));
+                }
+                let lines = 1;
+                ways.push(Way::Input(InputEvent::Scroll { column, row, lines }));
+            }
+            assert!(seen.len() > 4, "{seen:?}\n{}", screen.text());
+            for way in ways {
+                let mut screen = asked(platform, window, size);
+                let before = form(&screen);
+                let clicked = match &way {
+                    Way::Input(InputEvent::Mouse(mouse)) => {
+                        let on = screen.app.hits.at(mouse.column, mouse.row);
+                        matches!(mouse.kind, MouseEventKind::Down(_))
+                            && !matches!(on, Some(HitId::KeyBar(_)))
+                    }
+                    Way::PageField => true,
+                    Way::Input(_) => false,
+                };
+                match way.clone() {
+                    Way::Input(input) => screen.app.on_event(input),
+                    Way::PageField => screen.app.field_tapped(),
+                }
+                screen.draw();
+                let what = format!("{platform:?}, {window}, {way:?}\n{}", screen.text());
+                assert!(!logs_out(&screen.sent()), "{what}");
+                let after = form(&screen);
+                let there = matches!(after, Some((.., LoginForm::LOGOUT_BUTTON)));
+                if !there && (clicked || after != before) {
+                    turned += 1;
+                    assert_eq!(screen.app.question(), None, "{what}");
+                }
+                if screen.app.question().is_some() {
+                    stayed += 1;
+                    continue;
+                }
+                // (Where a login is under way there is none.)
+                let at = screen.app.hits.rect_of(button);
+                let Some(at) = at.filter(|_| screen.app.login_has_logout()) else {
+                    continue;
+                };
+                let at = (at.x + 1, at.y);
+                clock.pass(GUARD);
+                screen.tap(at);
+                assert!(!logs_out(&screen.sent()), "{what}");
+                assert!(screen.app.question().is_some(), "{what}");
+                clock.pass(GUARD);
+                click_on(&mut screen, button);
+                assert!(logs_out(&screen.sent()), "{what}\n{}", screen.text());
+            }
+        }
+    }
+    assert!(turned > 300 && stayed > 50, "{turned}, {stayed}");
+}
+
+/// It broke off while Esc asked: Enter in the field, or on the button of the browser's login,
+/// says that, and the question is not in its way.
+#[test]
+fn a_login_that_cannot_be_sent_says_why_in_place_of_the_question() {
+    for window in LOGIN_AGAIN {
+        let mut screen = login_again(window, 0);
+        screen.key(KeyCode::Esc);
+        assert!(screen.app.question().is_some(), "{}", screen.text());
+        screen.app.session_restarting = true;
+        let why = screen.app.offline_or_demo_reason();
+        screen.key(KeyCode::Enter);
+        assert_eq!(screen.app.question(), None, "{window}");
+        let words = words_in_window(&screen);
+        assert!(words.contains(why), "{window}\n{}", screen.text());
+        assert!(!words.contains("Log out here?"), "{window}\n{words}");
+        assert!(screen.sent().is_empty(), "{window}");
+    }
+}
+
+/// "Decline", "Withdraw request" and "Leave" are three questions: what the room has become while
+/// one was asked has another. One room or another, it is left in the same way.
+#[test]
+fn a_question_whether_to_leave_goes_when_leaving_is_something_else() {
+    let kinds = [
+        (RoomKind::Room, RoomKind::Favourite, true),
+        (RoomKind::Room, RoomKind::Invite, false),
+        (RoomKind::Invite, RoomKind::Knock, false),
+        (RoomKind::Invite, RoomKind::Room, false),
+        (RoomKind::Knock, RoomKind::Knock, true),
+    ];
+    let set = |screen: &mut Screen, kind: RoomKind| {
+        let Some(Modal::RoomInfo(info)) = &mut screen.app.modal else {
+            panic!("room info");
+        };
+        info.set_kind(kind);
+        info.select(InfoRow::Leave);
+        info.reveal = true;
+        screen.draw();
+    };
+    for (before, after, stays) in kinds {
+        let mut screen = Screen::open((80, 24), "extra: room info populated", |_| {});
+        set(&mut screen, before);
+        screen.key(KeyCode::Enter);
+        let what = format!("{before:?} to {after:?}\n{}", screen.text());
+        assert_eq!(screen.app.row_question(), Some(&Confirm::Leave), "{what}");
+        set(&mut screen, after);
+        assert_eq!(screen.app.question().is_some(), stays, "{what}");
+    }
 }
 
 /// Enter in the field logs in, whatever Esc has asked: how that goes is said then, not what a
@@ -3612,17 +3871,34 @@ fn a_question_about_somebody_stays_with_them_when_the_list_changes() {
     }
 }
 
-/// Typing narrows the list or goes on with an address: that is something else than an answer,
-/// also when the same is there again.
+/// Typing narrows the list, or goes on with an address or a keyword: that is something else than
+/// an answer, also when the same is there again. (For "New chat" and the login:
+/// `whatever_else_is_done_takes_the_question_back` in [`super::begun`], and
+/// [`whatever_turns_to_the_form_takes_the_question_of_the_login_back`].)
 #[test]
-fn typing_takes_a_question_about_people_back() {
+fn typing_takes_a_question_beside_a_field_back() {
     let letter = InputEvent::Key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
-    for typed in [letter, InputEvent::Paste("b".into())] {
-        for (what, mut screen, key) in asking_about_people() {
+    // The page's own field.
+    let edit = InputEvent::Edit {
+        text: "b".into(),
+        cursor: 1,
+    };
+    let mut fields = std::collections::BTreeSet::new();
+    for typed in [letter, InputEvent::Paste("b".into()), edit] {
+        let keyword = asking_rows().into_iter();
+        let keyword = keyword.filter(|(what, ..)| *what == "a keyword");
+        for (what, mut screen, key) in asking_about_people().into_iter().chain(keyword) {
             // (There is no field in user info and in a list of roles.)
             if what.contains("user info") || what.contains("admin") {
                 continue;
             }
+            // (The page has a field of its own where the app draws one; a list that is scrolled
+            // to a request has its filter out of sight.)
+            let shown = ["a member", "an address", "a keyword"].contains(&what);
+            if matches!(typed, InputEvent::Edit { .. }) && !shown {
+                continue;
+            }
+            fields.insert(what);
             if what == "an address" {
                 // Del in the field for an address is for what is typed: the button asks there.
                 for _ in 0..8 {
@@ -3651,6 +3927,9 @@ fn typing_takes_a_question_about_people_back() {
             screen.key(KeyCode::Backspace);
             assert_eq!(ui::question_words(&screen.app), None, "{what}: {typed:?}");
         }
+    }
+    for what in ["a member", "an address", "a keyword"] {
+        assert!(fields.contains(what), "{what}");
     }
 }
 

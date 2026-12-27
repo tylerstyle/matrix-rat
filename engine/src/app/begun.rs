@@ -51,6 +51,7 @@ impl App {
     }
 
     /// The window asks whether that message goes, in its last line. Only leaving again drops it.
+    #[cfg(test)]
     pub(super) fn asks_to_drop(&self) -> bool {
         self.question() == Some(&About::Message)
     }
@@ -70,18 +71,10 @@ impl App {
         false
     }
 
-    /// After the user's `input`; `asked`: the window asked before it whether the message goes.
-    /// Whatever else is done than leaving again takes that back.
-    pub(super) fn message_used(&mut self, input: Input, asked: bool) {
-        let pressed = std::mem::take(&mut self.asking.was_pressed);
-        if input == Input::Other {
-            return;
-        }
-        if input != Input::Click {
+    /// After the user's `input`: who types on is asked anew before the app or the page goes.
+    pub(super) fn message_used(&mut self, input: Input) {
+        if !matches!(input, Input::Other | Input::Click) {
             self.manage.leaving.anyway = false;
-        }
-        if asked && self.asks_to_drop() && !pressed {
-            self.asking.withdraw();
         }
     }
 
@@ -382,7 +375,7 @@ mod tests {
     #[test]
     fn whatever_else_is_done_takes_the_question_back() {
         type Does = fn(&mut App);
-        let does: [(&str, Does); 7] = [
+        let does: [(&str, Does); 8] = [
             ("a letter", |app| type_in(app, "!")),
             ("a letter held down", |app| held(app, KeyCode::Char('!'))),
             ("a key", |app| press(app, KeyCode::Left)),
@@ -397,6 +390,7 @@ mod tests {
             ("a click", |app| {
                 click(app, HitId::Input(InputTarget::NewField(NewPopup::MESSAGE)));
             }),
+            ("a tap on the page's field", App::field_tapped),
         ];
         for (what, does) in does {
             let (mut app, _commands) = begun("see you");

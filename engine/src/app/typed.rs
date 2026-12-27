@@ -520,6 +520,7 @@ impl App {
     pub fn field_tapped(&mut self) {
         self.first_room_touched();
         self.keys_moved_by_user();
+        self.question_used(Input::Click);
     }
 
     /// Whether a shell with a text field of its own is to write it anew, asked each time it

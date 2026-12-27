@@ -173,8 +173,7 @@ impl App {
             return;
         }
         if !worker_live {
-            popup.error = Some("Not connected; try again once reconnected.".to_owned());
-            return;
+            return self.refuse("Not connected; try again once reconnected.");
         }
         popup.pending = Some((request, Pending::Remove(keyword.clone())));
         self.keywords.next_request = request;
@@ -206,7 +205,7 @@ impl App {
                     if popup.list.is_none() {
                         popup.set_list(Vec::new(), 0);
                     }
-                    popup.error = Some(reason);
+                    self.refuse(reason);
                     self.dirty = true;
                 }
             }
@@ -557,6 +556,24 @@ mod tests {
         let (col, row) = find(&screen(&mut app, &mut terminal), "alpha");
         app.on_event(click(col, row));
         assert_eq!(popup(&app).selected_keyword(), Some("alpha"));
+    }
+
+    /// The list cannot be followed any more: that is said, and the question is over.
+    #[test]
+    fn what_ends_the_list_is_said_in_place_of_the_question_of_a_keyword() {
+        let (mut app, mut terminal, _commands) = with_list(&["alpha"]);
+        app.on_event(key(KeyCode::Delete));
+        let asks = "“alpha” will no longer notify you";
+        find(&screen(&mut app, &mut terminal), asks);
+        app.on_matrix(MatrixEvent::Keywords(KeywordsEvent::WatchEnded {
+            watch: app.keywords.watch.unwrap(),
+            reason: "The list stopped.".into(),
+        }));
+        assert_eq!(app.window_asks(), None);
+        let text = screen(&mut app, &mut terminal);
+        find(&text, "The list stopped.");
+        assert!(!text.contains(asks), "{text}");
+        assert_eq!(keywords(&app), ["alpha"]);
     }
 
     /// Enter adds what is typed: why it cannot is said in place of the question.
