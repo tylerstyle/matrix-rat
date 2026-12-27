@@ -13,9 +13,8 @@ use matrix_sdk::deserialized_responses::TimelineEvent;
 use matrix_sdk::ruma::events::relation::RelationType;
 use matrix_sdk::ruma::events::room::MediaSource;
 use matrix_sdk::ruma::events::room::message::{
-    AudioMessageEventContent, FileMessageEventContent, FormattedBody, ImageMessageEventContent,
-    MessageType, RoomMessageEventContent, SyncRoomMessageEvent, TextMessageEventContent,
-    VideoMessageEventContent,
+    FormattedBody, MessageType, RoomMessageEventContent, SyncRoomMessageEvent,
+    TextMessageEventContent,
 };
 use matrix_sdk::ruma::events::sticker::{StickerEventContent, SyncStickerEvent};
 use matrix_sdk::ruma::events::{AnySyncMessageLikeEvent, AnySyncTimelineEvent};
@@ -818,19 +817,6 @@ async fn forward_media_reupload_within(
     let sending = to_room.send_attachment(&media.filename, &content_type, data, config);
     let (what, done) = ("forward that media", "it was forwarded");
     manage::changed(limits.rest, what, done, sending).await
-}
-
-/// Ensures `MediaSource` construction compiles cleanly when building `RoomMessageEventContent`
-/// in unit tests or future extensions.
-#[allow(dead_code)]
-fn _keep_imports_used(
-    _: (
-        ImageMessageEventContent,
-        FileMessageEventContent,
-        VideoMessageEventContent,
-        AudioMessageEventContent,
-    ),
-) {
 }
 
 #[cfg(test)]
