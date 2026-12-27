@@ -943,7 +943,7 @@ async fn failed_changes_can_be_retried_or_discarded() {
     );
     let back = messages.iter().find(is_mine).unwrap();
     // Its text is back (the risk: `abort_send` of a deletion of an event on the server
-    // must put the content back). With the edit or without, by matrix-sdk-ui 0.20.0:
+    // must put the content back). With the edit or without, by matrix-sdk-ui:
     // where the timeline applies the message's aggregations afresh (`apply_all`), it
     // applies our pending deletion before `resolve_edits`, so the copy the deletion
     // keeps (`unredacted_item`) is the text from before the edit; aborting the deletion

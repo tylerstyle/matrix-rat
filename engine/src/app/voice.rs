@@ -1850,7 +1850,7 @@ mod tests {
         let mut app = offered();
         app.perform(Action::RecordVoice);
         let mut request = recording(&mut app);
-        app.on_viewer_key(KeyCode::Char('z'), KeyModifiers::CONTROL);
+        app.on_viewer_key(KeyCode::Char('z'), KeyModifiers::CONTROL, false);
         assert!(app.suspend_requested);
         assert_eq!(told(&mut request), Some(RecordControl::Stop));
     }

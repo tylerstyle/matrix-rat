@@ -500,6 +500,8 @@ impl Agent {
                 event_id,
                 key,
             } => {
+                // Without `before_sending`: the SDK sends a reaction in the clear in an encrypted
+                // room, too, so there is no key that somebody could miss.
                 let work = async move |room: Room, ignored: IgnoredSet| {
                     single::react(&room, &event_id, &key, &ignored).await
                 };

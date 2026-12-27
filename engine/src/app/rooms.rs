@@ -1452,8 +1452,6 @@ impl App {
             reason = "input events stand in for the terminal's (crate::input)"
         )]
         match code {
-            // Keep App::binds in step with any Ctrl/Alt/F-key chord handled here.
-            KeyCode::F(4) if mods.is_empty() => self.close_manage(),
             KeyCode::Left | KeyCode::Right
                 if matches!(row, Some(InfoRow::Notify | InfoRow::ImagePack(_)))
                     && plain

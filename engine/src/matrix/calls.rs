@@ -424,6 +424,10 @@ impl Calls {
             events,
             async move {
                 match rt::timeout(CALL_CMD_TIMEOUT, async {
+                    // Not `before_sending`, which may wait 10 s for the room list right after
+                    // the start: it rings at the caller's until this is out. While that list
+                    // is not there, `look` has the room's members asked for, so who is in
+                    // the room gets the key all the same.
                     late_members.look(&room).await;
                     let content = room.make_decline_call_event(&eid).await.map_err(|_| ())?;
                     room.send(content).await.map_err(|_| ())?;

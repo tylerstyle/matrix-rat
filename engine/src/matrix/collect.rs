@@ -5839,7 +5839,7 @@ pub(super) mod tests {
 
         let normalize_legacy = |old_md: &str, new_md: &str| -> String {
             // Documented intentional difference #1: when a message receives a reaction
-            // and is later redacted, `matrix-sdk-ui` 0.20.0's backward pagination
+            // and is later redacted, `matrix-sdk-ui`'s backward pagination
             // processes the redaction event before the reaction and the already-
             // redacted target, so its pending-aggregation replay leaks the reaction
             // onto `*(message deleted)*`. Option A matches live redaction and omits it.

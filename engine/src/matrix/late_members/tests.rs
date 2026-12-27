@@ -10,12 +10,13 @@ use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
 use super::*;
-use crate::matrix::MatrixCmd;
+use crate::matrix::agent::{Agent, AgentCmd, AgentEvent};
 use crate::matrix::left::testing::BOB;
 use crate::matrix::rooms::tests::{
     fake_client_with_cache, in_memory, live_timelines_of, timeline_where,
 };
 use crate::matrix::spaces::fake;
+use crate::matrix::{MatrixCmd, MatrixEvent};
 
 mod server;
 mod worker;
@@ -40,6 +41,34 @@ fn list(people: &[(&str, &str)]) -> String {
         })
         .collect();
     json!({ "chunk": chunk }).to_string()
+}
+
+/// What bob sent to the room under this `id`: that he calls, or a text.
+fn from_bob(id: &str) -> Value {
+    let (kind, content) = match id {
+        "$ring" => (
+            "m.rtc.notification",
+            json!({ "sender_ts": 5, "lifetime": 30_000, "notification_type": "ring" }),
+        ),
+        _ => (
+            "m.room.message",
+            json!({ "msgtype": "m.text", "body": "ready?" }),
+        ),
+    };
+    json!({
+        "type": kind, "event_id": id, "room_id": ROOM, "sender": BOB,
+        "origin_server_ts": 5, "content": content,
+    })
+}
+
+/// How many events of this kind were sent.
+fn sent_as(server: &fake::Server, kind: &str) -> usize {
+    let part = format!("/send/{kind}/");
+    let asked = server.requests();
+    asked
+        .iter()
+        .filter(|request| request.path.contains(&part))
+        .count()
 }
 
 fn lists_asked_for(server: &fake::Server) -> usize {
@@ -81,6 +110,12 @@ async fn stage(
             if request.path.ends_with("/media/v3/upload") {
                 let uploaded = json!({ "content_uri": "mxc://localhost/uploaded" });
                 return Some(fake::Reply::Json(uploaded.to_string()));
+            }
+            if let Some((_, id)) = request.path.rsplit_once("/event/") {
+                return Some(fake::Reply::Json(from_bob(id).to_string()));
+            }
+            if request.path.contains("/relations/") {
+                return Some(fake::Reply::Json(json!({ "chunk": [] }).to_string()));
             }
             if !request.path.ends_with("/sync") {
                 return None;
@@ -482,6 +517,71 @@ async fn the_end_of_a_poll_asks_for_the_list_while_the_queue_is_held() {
     }
     assert!(sent(), "the end has to go out");
     assert_eq!(lists_asked_for(&server), asked_before + 1);
+}
+
+/// Somebody waits at the other end while it rings: a call that is declined right after the start
+/// does not wait for the room list, but has the list of members asked for.
+#[tokio::test]
+async fn a_call_is_declined_at_once_and_the_list_asked_for_while_the_room_list_is_not_there() {
+    let (server, room, mut late) =
+        stage(true, 1, |_| fake::Reply::Json(list(&[(fake::ME, "join")]))).await;
+    // One that is never started, and would be waited for longer than a decline may take.
+    let rooms = RoomListService::new(room.client()).await.unwrap();
+    late.list = Some((
+        Arc::new(rooms),
+        Instant::now() + Duration::from_secs(60 * 60),
+    ));
+    let (events, mut said) = crate::matrix::matrix_event_channel();
+    let (_nobody, ignored) = tokio::sync::watch::channel(Default::default());
+    let mut calls = crate::matrix::calls::Calls::new(
+        room.client(),
+        events,
+        ignored,
+        Default::default(),
+        true,
+        room.client().notification_settings().await,
+    )
+    .with_late_members(late);
+    calls.decline_call(ROOM.to_owned(), "$ring".to_owned());
+    match said.recv().await {
+        Some(MatrixEvent::CallDeclineResult { result, .. }) => assert_eq!(result, Ok(())),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(sent_as(&server, "m.room.encrypted"), 1);
+    assert_eq!(lists_asked_for(&server), 2);
+}
+
+/// A reaction is not encrypted, so an agent gives one without a look at the list. (Once the SDK
+/// encrypts them, it needs one, as whatever else is sent does.)
+#[tokio::test]
+async fn a_reaction_goes_out_in_the_clear_and_asks_for_no_list() {
+    let (server, room, _) =
+        stage(true, 1, |_| fake::Reply::Json(list(&[(fake::ME, "join")]))).await;
+    let (events, mut said) = crate::matrix::matrix_event_channel();
+    let (_nobody, ignored) = tokio::sync::watch::channel(Default::default());
+    let mut agent = Agent::new(
+        room.client(),
+        events,
+        ignored,
+        Default::default(),
+        crate::picture_metadata::Metadata::Keep,
+    );
+    room.mark_members_missing();
+    agent.handle(AgentCmd::React {
+        request: 1,
+        room_id: ROOM.to_owned(),
+        event_id: "$said".to_owned(),
+        key: "ok".to_owned(),
+    });
+    match said.recv().await {
+        Some(MatrixEvent::Agent(AgentEvent::Reacted { result, .. })) => {
+            assert_eq!(result, Ok(false));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(sent_as(&server, "m.reaction"), 1);
+    assert_eq!(sent_as(&server, "m.room.encrypted"), 0);
+    assert_eq!(lists_asked_for(&server), 1);
 }
 
 /// The sync is down, and the list was missing before that already. The one that is fetched then

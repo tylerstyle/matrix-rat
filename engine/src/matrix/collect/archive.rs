@@ -6,8 +6,8 @@
 //! Why not `TimelineFocus::Live` or `TimelineFocus::Event`?
 //! - `TimelineFocus::Live` shares `RoomEventCache` with the open room, so every archive
 //!   page lands in the open room's live timeline and triggers O(N^2) re-prepares.
-//! - In `matrix-sdk-ui 0.20.0`, `TimelineFocus::Event` with `Automatic` mode drops
-//!   `hide_threaded_events: false` (hiding all thread replies) and inserts into
+//! - `TimelineFocus::Event` with `Automatic` mode drops `hide_threaded_events: false`
+//!   (hiding all thread replies outside a thread) and inserts into the event cache's
 //!   `Caches.event_focused` with no eviction on drop.
 //! - `room.messages(MessagesOptions::backward())` already decrypts events (including
 //!   returning `UnableToDecrypt` for undecryptable events) while touching neither
@@ -277,7 +277,7 @@ async fn archive_with_name_at(
 
     // Always subscribe BEFORE paging so room keys arriving from ANY source (key backup
     // imports triggered by `room.messages`'s `AfterDecryptionFailure` AND to-device /
-    // forwarded room keys) are observed. Verified in `matrix-sdk =0.20.0`:
+    // forwarded room keys) are observed. In the SDK
     // `backups::handle_downloaded_room_keys` calls `olm_machine.store().import_room_keys`
     // -> `CryptoStoreWrapper::save_inbound_group_sessions` -> `room_keys_received_sender`,
     // and to-device keys go through `CryptoStoreWrapper::save_changes` -> the same sender.

@@ -59,10 +59,16 @@ impl App {
         u32::try_from(unread_count(&self.rooms)).unwrap_or(u32::MAX)
     }
 
-    /// The terminal was handed back and taken again (Ctrl-Z, the editor), and has the
-    /// title from before again: ours is written anew.
+    /// What was written is not the title any more: it is written anew.
     pub fn window_title_lost(&mut self) {
         self.title_written = None;
+    }
+
+    /// The terminal was handed back and taken again (Ctrl-Z, the editor). It has the title
+    /// from before again, and the Enter that brought it back (`fg`, `:wq`) may still be down.
+    pub fn terminal_is_back(&mut self) {
+        self.window_title_lost();
+        self.enter_may_be_down();
     }
 }
 
@@ -138,7 +144,7 @@ mod tests {
         app.do_not_disturb = true;
         assert_eq!(app.take_window_title(), None);
         // After Ctrl-Z or the editor the terminal shows the old title: written again.
-        app.window_title_lost();
+        app.terminal_is_back();
         assert_eq!(app.take_window_title().as_deref(), Some("matrix-rat (4)"));
         // Logged out: no rooms, nothing waits.
         app.rooms.clear();

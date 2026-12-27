@@ -1333,36 +1333,19 @@ fn browser_on_key_omits_ctrl_c_quit_hint_and_does_not_swallow_popup_global_chord
         "Ctrl-U bound to Suspend must reach the modal instead of being swallowed on Browser"
     );
 
-    // Behind the help overlay: Quit bound to `F1` (a popup-global F-key that also closes
-    // Help) quits on Terminal, and falls through to close Help on Browser.
-    let mut term_help = App::demo();
-    term_help.set_platform(Platform::Terminal);
-    term_help.keymap.apply_rebind(
-        Context::Global,
-        Action::Quit,
-        KeyCode::F(1),
-        KeyModifiers::NONE,
-    );
-    term_help.help_open = true;
-    key(&mut term_help, KeyCode::F(1));
-    assert!(term_help.should_quit());
-    assert!(term_help.help_open);
-
-    let mut web_help = App::demo();
-    web_help.set_platform(Platform::Browser);
-    web_help.keymap.apply_rebind(
-        Context::Global,
-        Action::Quit,
-        KeyCode::F(1),
-        KeyModifiers::NONE,
-    );
-    web_help.help_open = true;
-    key(&mut web_help, KeyCode::F(1));
-    assert!(!web_help.should_quit());
-    assert!(
-        !web_help.help_open,
-        "`F1` bound to Quit must fall through to close Help on Browser"
-    );
+    // Behind the help overlay: Quit bound to `Ctrl-Enter` (any Enter closes Help) quits on
+    // Terminal, and falls through to close Help on Browser.
+    let (code, mods) = (KeyCode::Enter, KeyModifiers::CONTROL);
+    for platform in [Platform::Terminal, Platform::Browser] {
+        let mut app = App::demo();
+        app.set_platform(platform);
+        app.keymap
+            .apply_rebind(Context::Global, Action::Quit, code, mods);
+        app.help_open = true;
+        app.on_event(InputEvent::Key(KeyEvent::new(code, mods)));
+        assert_eq!(app.should_quit(), !platform.is_browser());
+        assert_eq!(app.help_open, !platform.is_browser());
+    }
 }
 
 /// A login by the browser in the browser: the page goes to the account service

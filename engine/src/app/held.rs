@@ -387,7 +387,15 @@ impl App {
     /// Enter was done with, which went to `before`: whether the next one would go elsewhere.
     pub(super) fn note_enter(&mut self, before: Place) {
         if self.enter_place() != before {
-            self.enter_moved = Some(Instant::now() + GUARD);
+            self.enter_may_be_down();
         }
+    }
+
+    /// The last Enter did something else than what one does here now, and may still be down.
+    /// Also where it went to somebody else: it ran the app in the shell, or its `fg`, or ended
+    /// the editor. Or where what it did shows only now: the file of an `/upload` is attached
+    /// once it was looked at.
+    pub fn enter_may_be_down(&mut self) {
+        self.enter_moved = Some(Instant::now() + GUARD);
     }
 }

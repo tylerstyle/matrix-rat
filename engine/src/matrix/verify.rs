@@ -679,7 +679,7 @@ fn is_step_kind(kind: &MessageLikeEventType) -> bool {
 /// Some steps of a verification are answered by the SDK itself: our key after the other
 /// side's key, our "done" (and the upload of our signature) after their confirmation,
 /// a cancellation after a step that does not fit. It does not send these answers; it
-/// queues them (`VerificationMachine::queue_up_content` in matrix-sdk-crypto 0.19.1),
+/// queues them (`VerificationMachine::queue_up_content` in matrix-sdk-crypto),
 /// and the queue is only emptied by `Client::send_outgoing_requests`, which is private
 /// and which, under the `SyncService`, runs only when the encryption sync starts a new
 /// request (`SlidingSync::send_sync_request`, guarded by `is_e2ee_enabled`). The room
@@ -3206,7 +3206,7 @@ async fn security(client: &Client, user_id: &UserId, checks: &mut IdentityChecks
 /// it counts here after all (all the cross-signing keys, and the backup in use) is
 /// ready. The SDK works the state out with requests to the server and sets what it
 /// found when they end, so one begun before a recovery ended can land after the
-/// recovery's own and put back its stale "incomplete" (matrix-sdk 0.20,
+/// recovery's own and put back its stale "incomplete" (matrix-sdk's
 /// `Recovery::update_recovery_state`; a key query of this account, which the
 /// recovery's signing of this device sets off, begins one), and that stays until
 /// something else works it out again: the recovery key would be asked for again.

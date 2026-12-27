@@ -22851,6 +22851,35 @@ if (only?.has("crash-note-panic")) {
     ok("crash-note-panic: a panic with a phone's keyboard open leaves the crash window the whole screen once the keyboard is gone", it.ok, it.told);
   }
 
+  // 2d. A page without the loader's script, as `trunk serve` has it: the module empties it itself.
+  const alonePage = await Page.open("crash-note-panic-alone", pageUrl, 1280, 800);
+  try {
+    await alonePage.waitText("Log in to Matrix", 30000);
+    const alone = await alonePage.eval(`(() => {
+      const first = document.createElement('div');
+      document.body.prepend(first);
+      const box = document.createElement('div');
+      const [text, area, sound] = ['input', 'textarea', 'audio'].map((tag) => box.appendChild(document.createElement(tag)));
+      const loose = document.createElement('input');
+      document.body.append(box, loose);
+      for (const field of [text, area, loose]) field.value = 'CANARY_ALONE';
+      const seen = { blurredFirst: false, paused: false };
+      sound.pause = () => { seen.paused = true; };
+      area.focus();
+      area.addEventListener('blur', () => { seen.blurredFirst = first.isConnected && area.value !== ''; });
+      window.__mrCrashOverlay = undefined;
+      try { window.wasmBindings.test_crash_hook_panic(); } catch (_) { seen.trapped = true; }
+      const left = Array.from(document.body.childNodes, (node) => node.id);
+      return { ...seen, left, typed: [text, area, loose].map((field) => field.value).join('') };
+    })()`);
+    ok("crash-note-panic: without the loader's script the module takes the focus from the field, empties what was typed, stops what plays and takes it all off the page",
+      alone.trapped && alone.blurredFirst && alone.paused && alone.typed === "" &&
+      alone.left.length > 0 && alone.left.every((id) => ["bar", "overlay"].includes(id)),
+      JSON.stringify(alone));
+  } finally {
+    await alonePage.close().catch(() => {});
+  }
+
   // 3. Real Wasm panic when localStorage.setItem throws (quota / private mode, Finding #18):
   //    overlay still displays the sanitized note with honest "Not saved locally ... copy it now" hint.
   const quotaPage = await Page.open("crash-note-panic-quota", pageUrl, 1280, 800);
