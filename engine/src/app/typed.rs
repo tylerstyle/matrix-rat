@@ -915,7 +915,7 @@ mod tests {
         info.select(crate::manage::InfoRow::Topic);
         enter(&mut app);
         type_in(&mut app, " and ");
-        assert!(matches!(&app.modal, Some(Modal::RoomInfo(info)) if info.editing.is_some()));
+        assert!(matches!(&app.modal, Some(Modal::RoomInfo(info)) if info.on_top.field().is_some()));
         sent(&mut commands);
         (app, commands)
     }
@@ -929,7 +929,7 @@ mod tests {
         let Some(Modal::RoomInfo(info)) = &app.modal else {
             panic!("no room info: {:?}", app.modal);
         };
-        assert!(info.editing.is_none() && info.filter.is_empty());
+        assert!(info.on_top.field().is_none() && info.filter.is_empty());
         assert_eq!(sent(&mut commands), Vec::<String>::new());
     }
 

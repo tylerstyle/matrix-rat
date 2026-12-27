@@ -2785,6 +2785,8 @@ pub enum ReasonConfirmKind {
         item: crate::model::ItemRef,
         sender_name: String,
         preview: String,
+        /// It is our own message, which needs no permission.
+        own: bool,
     },
     Ban {
         room_id: String,
@@ -2823,6 +2825,8 @@ pub struct ReasonConfirmPopup {
     pub reason: LineEdit,
     /// Focus slot: `0` = reason input, `1` = confirm button, `2` = cancel button.
     pub focus: usize,
+    /// Why it could not be done just now.
+    pub error: Option<String>,
 }
 
 impl std::fmt::Debug for ReasonConfirmPopup {
@@ -2842,58 +2846,53 @@ impl ReasonConfirmPopup {
     pub const SLOTS: usize = 3;
     pub const REASON_MAX_BYTES: usize = 256;
 
+    fn new(kind: ReasonConfirmKind) -> Self {
+        Self {
+            kind,
+            reason: LineEdit::new().with_max_bytes(Self::REASON_MAX_BYTES),
+            focus: Self::REASON,
+            error: None,
+        }
+    }
+
     pub fn redact(
         room_id: String,
         item: crate::model::ItemRef,
         sender_name: String,
         preview: String,
+        own: bool,
     ) -> Self {
-        Self {
-            kind: ReasonConfirmKind::Redact {
-                room_id,
-                item,
-                sender_name,
-                preview,
-            },
-            reason: LineEdit::new().with_max_bytes(Self::REASON_MAX_BYTES),
-            focus: Self::REASON,
-        }
+        Self::new(ReasonConfirmKind::Redact {
+            room_id,
+            item,
+            sender_name,
+            preview,
+            own,
+        })
     }
 
     pub fn ban(room_id: String, user_id: String, user_name: String) -> Self {
-        Self {
-            kind: ReasonConfirmKind::Ban {
-                room_id,
-                user_id,
-                user_name,
-            },
-            reason: LineEdit::new().with_max_bytes(Self::REASON_MAX_BYTES),
-            focus: Self::REASON,
-        }
+        Self::new(ReasonConfirmKind::Ban {
+            room_id,
+            user_id,
+            user_name,
+        })
     }
 
     pub fn kick(room_id: String, user_id: String, user_name: String) -> Self {
-        Self {
-            kind: ReasonConfirmKind::Kick {
-                room_id,
-                user_id,
-                user_name,
-            },
-            reason: LineEdit::new().with_max_bytes(Self::REASON_MAX_BYTES),
-            focus: Self::REASON,
-        }
+        Self::new(ReasonConfirmKind::Kick {
+            room_id,
+            user_id,
+            user_name,
+        })
     }
 
     pub fn unban(room_id: String, user_id: String, user_name: String) -> Self {
-        Self {
-            kind: ReasonConfirmKind::Unban {
-                room_id,
-                user_id,
-                user_name,
-            },
-            reason: LineEdit::new().with_max_bytes(Self::REASON_MAX_BYTES),
-            focus: Self::REASON,
-        }
+        Self::new(ReasonConfirmKind::Unban {
+            room_id,
+            user_id,
+            user_name,
+        })
     }
 
     /// The same question with `reason` already filled in (typed after a command).
@@ -4777,6 +4776,7 @@ pub(crate) mod tests {
             crate::model::ItemRef::Event("$ev1:example.org".into()),
             "Alice".into(),
             "classified launch codes".into(),
+            false,
         );
         redact.reason.set("top secret reason");
         assert!(redact.on_reason());

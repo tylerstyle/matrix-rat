@@ -660,10 +660,12 @@ pub enum MatrixCmd {
     },
     /// Adds a user to `m.ignored_user_list`.
     IgnoreUser {
+        request: u64,
         user_id: String,
     },
     /// Removes a user from `m.ignored_user_list`.
     UnignoreUser {
+        request: u64,
         user_id: String,
     },
     /// Reports an offending message to the homeserver.
@@ -1610,8 +1612,9 @@ pub enum MatrixEvent {
     },
     /// Current sorted list of ignored Matrix user IDs from `m.ignored_user_list`.
     IgnoredUsers(Vec<String>),
-    /// Outcome of [`MatrixCmd::IgnoreUser`] or [`MatrixCmd::UnignoreUser`].
+    /// Outcome of [`MatrixCmd::IgnoreUser`] or [`MatrixCmd::UnignoreUser`], by its request.
     IgnoreResult {
+        request: u64,
         user_id: String,
         ignored: bool,
         result: Result<(), String>,
@@ -4877,9 +4880,11 @@ impl Worker {
                         self.options.search_history = enabled;
                         history.set_enabled(enabled);
                     }
-                    Some(MatrixCmd::IgnoreUser { user_id }) => ignore_tracker.set(user_id, true),
-                    Some(MatrixCmd::UnignoreUser { user_id }) => {
-                        ignore_tracker.set(user_id, false);
+                    Some(MatrixCmd::IgnoreUser { request, user_id }) => {
+                        ignore_tracker.set(request, user_id, true);
+                    }
+                    Some(MatrixCmd::UnignoreUser { request, user_id }) => {
+                        ignore_tracker.set(request, user_id, false);
                     }
                     Some(MatrixCmd::ReportContent {
                         room_id,
@@ -5280,15 +5285,17 @@ fn refuse_command_during_restart(command: MatrixCmd, events: &crate::matrix::Mat
                 RESTARTING.to_owned()
             )));
         }
-        MatrixCmd::IgnoreUser { user_id } => {
+        MatrixCmd::IgnoreUser { request, user_id } => {
             let _ = events.send(MatrixEvent::IgnoreResult {
+                request,
                 user_id,
                 ignored: true,
                 result: Err(RESTARTING.to_owned()),
             });
         }
-        MatrixCmd::UnignoreUser { user_id } => {
+        MatrixCmd::UnignoreUser { request, user_id } => {
             let _ = events.send(MatrixEvent::IgnoreResult {
+                request,
                 user_id,
                 ignored: false,
                 result: Err(RESTARTING.to_owned()),

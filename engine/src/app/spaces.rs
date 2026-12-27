@@ -251,7 +251,7 @@ impl App {
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
             return;
         };
-        if info.busy.is_some() || info.editing.is_some() {
+        if info.busy.is_some() || !info.on_top.leaves_the_rows() {
             return;
         }
         info.error = None;
@@ -283,7 +283,7 @@ impl App {
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
             return;
         };
-        if info.busy.is_some() || info.editing.is_some() {
+        if info.busy.is_some() || !info.on_top.leaves_the_rows() {
             return;
         }
         info.error = None;

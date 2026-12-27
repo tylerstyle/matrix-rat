@@ -21,19 +21,21 @@ use crate::input::{
     MouseEventKind, ShellCommand,
 };
 use crate::manage::{
-    Click, Confirm, InfoPopup, InfoRow, NewPopup, RoleChooser, RoomSetting, SettingSubview, Stage,
+    Click, Confirm, InfoPopup, InfoRow, NewPopup, OnTop, RoleChooser, RoomSetting, SettingSubview,
+    Stage,
 };
 use crate::matrix::{
     BackupStatus, DeviceTrust, DevicesCmd, DevicesEvent, EmoteCatalog, EmotePack, Identity,
-    ManageCmd, ManageEvent, MatrixCmd, MatrixEvent, MatrixHandle, PastMessages, PreviewJoinRule,
-    PreviewMembership, RecoveryStatus, RoomCategory, RoomDetails, RoomKnockRequest, RoomMember,
-    RoomPreview, RoomSummary, Security, SpaceChild, SpaceDetails, StickerItem, SyncTrouble,
-    UserProfile,
+    ManageCmd, ManageEvent, MatrixCmd, MatrixEvent, MatrixHandle, Membership, PastMessages,
+    PreviewJoinRule, PreviewMembership, RecoveryStatus, RoomCategory, RoomDetails,
+    RoomKnockRequest, RoomMember, RoomPreview, RoomSummary, Security, SpaceChild, SpaceDetails,
+    StickerItem, SyncTrouble, UserProfile,
 };
 use crate::menu::Anchor;
 use crate::modal::{LoginForm, Modal, Setting, SettingsMenu};
 use crate::model::{ItemRef, MsgKind, PollAnswer, PollInfo, Room, RoomKind, RoomPower, SendState};
 use crate::people::{UserAction, UserInfoRow};
+use crate::person::{Own, Person};
 use crate::platform::Platform;
 use crate::time::given::GivenClock;
 use crate::ui;
@@ -1226,6 +1228,15 @@ fn inner_window(screen: &Screen) -> Option<Rect> {
     Some(window.inner(Margin::new(2, 1)))
 }
 
+/// The first row of the open window: its frame, with the title.
+fn title_of_window(screen: &Screen) -> String {
+    let buffer = screen.terminal.backend().buffer();
+    let window = inner_window(screen).unwrap_or_default();
+    let columns = window.left()..window.right();
+    let above = window.y.saturating_sub(1);
+    columns.map(|x| buffer[(x, above)].symbol()).collect()
+}
+
 /// The words in the open window, one space between them.
 fn words_in_window(screen: &Screen) -> String {
     let buffer = screen.terminal.backend().buffer();
@@ -1701,14 +1712,17 @@ fn a_second_tap_on_the_same_role_gives_up_the_last_admins() {
                 panic!("room info");
             };
             info.select(InfoRow::Member(0));
-            let me = RoomMember {
-                user_id: "@alice:example.org".into(),
-                name: "Alice".into(),
-                power_level: 100,
-                own: true,
-                ..RoomMember::default()
-            };
-            info.role_chooser = Some(RoleChooser::new(&me, true, 100, 1));
+            let me = &mut info.details.as_mut().unwrap().members[0];
+            me.role_editable = true;
+            let me = me.clone();
+            info.on_top = OnTop::Roles(RoleChooser::new(
+                &Person::from_member(&me, true),
+                Own {
+                    creator: true,
+                    level: 100,
+                    admins: 1,
+                },
+            ));
         });
         for _ in 0..2 {
             screen.key(KeyCode::Down);
@@ -2429,16 +2443,40 @@ fn a_key_that_is_held_down_on_a_row_asks_and_does_not_answer() {
 fn asking_about_people() -> Vec<(&'static str, Screen, KeyEvent)> {
     const SIZE: (u16, u16) = (80, 24);
     let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    let me = || RoomMember {
+        user_id: "@alice:example.org".into(),
+        name: "Alice".into(),
+        power_level: 100,
+        own: true,
+        role_editable: true,
+        ..RoomMember::default()
+    };
     let gives_it_up = || {
-        let me = RoomMember {
-            user_id: "@alice:example.org".into(),
-            name: "Alice".into(),
-            power_level: 100,
-            own: true,
-            ..RoomMember::default()
-        };
-        let mut chooser = RoleChooser::new(&me, true, 100, 1);
+        let mut chooser = RoleChooser::new(
+            &Person::from_member(&me(), true),
+            Own {
+                creator: true,
+                level: 100,
+                admins: 1,
+            },
+        );
         assert!(chooser.select(1));
+        Some(chooser)
+    };
+    let bob = || RoomMember {
+        user_id: "@bob:example.org".into(),
+        name: "Bob".into(),
+        role_editable: true,
+        ..RoomMember::default()
+    };
+    let raises_him = || {
+        let own = Own {
+            creator: false,
+            level: 100,
+            admins: 1,
+        };
+        let mut chooser = RoleChooser::new(&Person::from_member(&bob(), true), own);
+        assert!(chooser.select(0));
         Some(chooser)
     };
     let room_info = |row: InfoRow, chooser: Option<RoleChooser>| {
@@ -2447,20 +2485,41 @@ fn asking_about_people() -> Vec<(&'static str, Screen, KeyEvent)> {
                 panic!("room info");
             };
             info.select(row);
-            info.role_chooser = chooser;
+            if let Some(chooser) = &chooser {
+                let details = info.details.as_mut().unwrap();
+                details.members[0] = me();
+                details.members[1] = bob();
+                details.own_is_creator = chooser.own.creator;
+                details.own_power_level = chooser.own.level;
+            }
+            info.on_top = chooser.map_or(OnTop::Nothing, OnTop::Roles);
             info.reveal = true;
         })
     };
     let user_info = |action: UserAction, chooser: Option<RoleChooser>| {
         Screen::open(SIZE, "user info idle", |app| {
-            let ctx = app.user_info_ctx("@bob:example.org");
+            // (Our own window, for what we would give up.)
+            let member = chooser
+                .as_ref()
+                .map(|it| if it.is_self { me() } else { bob() });
+            let whom = match &chooser {
+                Some(chooser) => chooser.user_id.as_str(),
+                None => "@bob:example.org",
+            };
+            let ctx = app.user_info_ctx(whom);
             let Some(Modal::UserInfo(popup)) = &mut app.modal else {
                 panic!("user info");
             };
+            popup.user_id = whom.to_owned();
+            popup.initial_member = member;
+            if let Some(chooser) = &chooser {
+                popup.own_is_creator = chooser.own.creator;
+                popup.own_power_level = chooser.own.level;
+            }
             let is_it = |row: &UserInfoRow| *row == UserInfoRow::Action(action);
             let at = popup.rows(&ctx).iter().position(is_it);
             popup.select(at.unwrap(), &ctx);
-            popup.role_chooser = chooser;
+            popup.on_top = chooser.map_or(OnTop::Nothing, OnTop::Roles);
             popup.reveal = true;
         })
     };
@@ -2480,7 +2539,17 @@ fn asking_about_people() -> Vec<(&'static str, Screen, KeyEvent)> {
         ),
         (
             "the last admin in user info",
-            user_info(UserAction::DirectChat, gives_it_up()),
+            user_info(UserAction::Role, gives_it_up()),
+            enter,
+        ),
+        (
+            "an admin to be",
+            room_info(InfoRow::Member(1), raises_him()),
+            enter,
+        ),
+        (
+            "an admin to be in user info",
+            user_info(UserAction::Role, raises_him()),
             enter,
         ),
     ]);
@@ -2666,7 +2735,9 @@ fn click_on(screen: &mut Screen, target: HitId) {
 #[test]
 fn a_question_about_a_member_closes_what_was_begun_at_their_row() {
     let begun = |screen: &Screen| match &screen.app.modal {
-        Some(Modal::RoomInfo(info)) => info.ban_prompt.is_some() || info.role_chooser.is_some(),
+        Some(Modal::RoomInfo(info)) => {
+            info.on_top.reason().is_some() || info.on_top.roles().is_some()
+        }
         _ => panic!("room info"),
     };
     let button = |click| HitId::Do(Action::Manage(click));
@@ -2744,7 +2815,7 @@ fn a_question_about_people_goes_when_something_else_is_pressed_there() {
             let Some(Modal::RoomInfo(info)) = &mut screen.app.modal else {
                 panic!("room info");
             };
-            if let Some(SettingSubview::Addresses { input, .. }) = &mut info.setting_view {
+            if let Some(SettingSubview::Addresses { input, .. }) = info.on_top.page_mut() {
                 input.clear();
             }
         }
@@ -2971,6 +3042,7 @@ fn words_where_it_asks(screen: &Screen) -> String {
 #[test]
 fn a_question_is_open_only_where_it_can_be_read() {
     let mut asked = std::collections::BTreeMap::new();
+    let mut named = std::collections::BTreeSet::new();
     let mut look = |what: &'static str, screen: &Screen, size: (u16, u16)| {
         let text = format!("{what}, {size:?}\n{}", screen.text());
         let words = words_where_it_asks(screen);
@@ -2990,9 +3062,23 @@ fn a_question_is_open_only_where_it_can_be_read() {
         };
         *yes += 1;
         assert!(words.contains(&question), "{question}: {text}");
+        // Nobody gets a role for good, is removed or not let in without being named.
+        if let Some(
+            About::Raise { user_id, .. }
+            | About::Row(Confirm::Remove(user_id) | Confirm::DeclineKnock(user_id)),
+        ) = screen.app.question()
+        {
+            let name = match user_id.starts_with("@dave:") {
+                true => "Dave",
+                false => "Bob",
+            };
+            let title = title_of_window(screen);
+            assert!(title.contains(name), "{title}: {text}");
+            named.insert(what);
+        }
         let chooser = match &screen.app.modal {
-            Some(Modal::RoomInfo(info)) => info.role_chooser.as_ref(),
-            Some(Modal::UserInfo(popup)) => popup.role_chooser.as_ref(),
+            Some(Modal::RoomInfo(info)) => info.on_top.roles(),
+            Some(Modal::UserInfo(popup)) => popup.on_top.roles(),
             _ => None,
         };
         if let Some((level, role)) = chooser.and_then(RoleChooser::chosen) {
@@ -3019,6 +3105,9 @@ fn a_question_is_open_only_where_it_can_be_read() {
     }
     let both = |(yes, no): &(i32, i32)| *yes > 0 && *no > 0;
     assert!(asked.values().all(both), "{asked:?}");
+    assert!(named.contains("an admin to be"), "{named:?}");
+    assert!(named.contains("an admin to be in user info"), "{named:?}");
+    assert!(named.contains("a request with its reason"), "{named:?}");
 }
 
 /// At the login it is asked by Esc, which leaves the focus where it is, by going on to "Log
@@ -3687,14 +3776,12 @@ fn the_last_admin_is_not_asked_any_more_once_there_is_another_one() {
                 }
                 Some(Modal::UserInfo(popup)) => {
                     popup.request = 7;
-                    popup.initial_member = Some(RoomMember {
-                        role_editable: true,
-                        ..RoomMember::default()
-                    });
+                    let member = popup.initial_member.clone().unwrap();
                     MatrixEvent::UserProfile {
                         request: 7,
                         result: Ok(Box::new(UserProfile {
                             user_id: popup.user_id.clone(),
+                            room_member: Membership::Member(member),
                             own_power_level: 100,
                             admin_count: admins,
                             ..UserProfile::default()
@@ -3721,30 +3808,43 @@ fn a_role_is_not_chosen_while_something_is_under_way() {
             let has = |screen: &mut Screen, busy| match &mut screen.app.modal {
                 Some(Modal::RoomInfo(info)) => {
                     info.busy = busy;
-                    info.role_chooser.as_mut().unwrap().admin_count = admins;
+                    info.on_top.roles_mut().unwrap().own.admins = admins;
                 }
                 Some(Modal::UserInfo(popup)) => {
                     popup.busy = busy;
-                    popup.role_chooser.as_mut().unwrap().admin_count = admins;
+                    popup.on_top.roles_mut().unwrap().own.admins = admins;
                 }
                 _ => panic!("{what}"),
             };
             has(&mut screen, Some("Saving…"));
             screen.draw();
             screen.sent();
-            let option = match &screen.app.modal {
-                Some(Modal::RoomInfo(_)) => HitId::Do(Action::Manage(Click::RoleOption(1))),
-                _ => HitId::UserInfoRoleOption(1),
+            let option = |index| match what {
+                "the last admin" => HitId::Do(Action::Manage(Click::RoleOption(index))),
+                _ => HitId::UserInfoRoleOption(index),
             };
-            for clicked in [false, false, true, true] {
-                if clicked {
-                    click_on(&mut screen, option);
-                } else {
-                    press_and_see(&mut screen, key);
+            let chosen = |screen: &Screen| match &screen.app.modal {
+                Some(Modal::RoomInfo(info)) => info.on_top.roles().map(|it| it.selected),
+                Some(Modal::UserInfo(popup)) => popup.on_top.roles().map(|it| it.selected),
+                _ => panic!("{what}"),
+            };
+            let before = chosen(&screen);
+            assert!(before.is_some(), "{what}");
+            // Nor does the highlight move meanwhile.
+            for arrow in [KeyCode::Down, KeyCode::Up] {
+                press_and_see(&mut screen, KeyEvent::new(arrow, KeyModifiers::NONE));
+                assert_eq!(chosen(&screen), before, "{what}: {arrow:?}");
+            }
+            // (The first one is the role they have.)
+            for clicked in [None, None, Some(1), Some(1), Some(2), Some(0)] {
+                match clicked {
+                    Some(index) => click_on(&mut screen, option(index)),
+                    None => press_and_see(&mut screen, key),
                 }
                 let sent = screen.sent();
                 assert!(sent.is_empty(), "{what}: {sent:?}");
                 assert_eq!(ui::question_words(&screen.app), None, "{what}");
+                assert_eq!(chosen(&screen), before, "{what}: {clicked:?}");
             }
             has(&mut screen, None);
             screen.draw();
@@ -3832,7 +3932,7 @@ fn an_address_is_asked_about_where_it_is_highlighted_and_was_seen() {
     let Some(Modal::RoomInfo(info)) = &screen.app.modal else {
         panic!("room info");
     };
-    let Some(SettingSubview::Addresses { selected, .. }) = &info.setting_view else {
+    let Some(SettingSubview::Addresses { selected, .. }) = info.on_top.page() else {
         panic!("addresses");
     };
     let at = *selected;
@@ -3956,7 +4056,7 @@ fn typing_takes_a_question_beside_a_field_back() {
                     let Some(Modal::RoomInfo(info)) = &screen.app.modal else {
                         panic!("room info");
                     };
-                    let view = &info.setting_view;
+                    let view = info.on_top.page();
                     if matches!(view, Some(SettingSubview::Addresses { focus: 0, .. })) {
                         break;
                     }
@@ -4526,7 +4626,7 @@ fn del_that_is_held_down_in_the_address_field_deletes_on() {
         let Some(Modal::RoomInfo(info)) = &mut app.modal else {
             panic!("room info");
         };
-        let Some(SettingSubview::Addresses { input, focus, .. }) = &mut info.setting_view else {
+        let Some(SettingSubview::Addresses { input, focus, .. }) = info.on_top.page_mut() else {
             panic!("addresses");
         };
         input.set("cats");
@@ -4544,7 +4644,7 @@ fn del_that_is_held_down_in_the_address_field_deletes_on() {
     let Some(Modal::RoomInfo(info)) = &screen.app.modal else {
         panic!("room info");
     };
-    let Some(SettingSubview::Addresses { input, .. }) = &info.setting_view else {
+    let Some(SettingSubview::Addresses { input, .. }) = info.on_top.page() else {
         panic!("addresses");
     };
     assert_eq!(input.as_str(), "ts");
@@ -4565,7 +4665,7 @@ fn at_setting(screen: &mut Screen, setting: RoomSetting) {
 /// them on the screen, as nobody has read them yet, and a later one closes them.
 #[test]
 fn a_second_enter_does_not_put_a_question_of_the_room_settings_away() {
-    let asks = |screen: &Screen| matches!(&screen.app.modal, Some(Modal::RoomInfo(info)) if info.setting_view.is_some());
+    let asks = |screen: &Screen| matches!(&screen.app.modal, Some(Modal::RoomInfo(info)) if info.on_top.page().is_some());
     for setting in [RoomSetting::Directory, RoomSetting::Upgrade] {
         for platform in [Platform::Browser, Platform::Terminal] {
             let clock = GivenClock::start();

@@ -15,7 +15,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use super::App;
 use super::held::Window;
 use super::typed::Input;
-use crate::manage::{Confirm, RoleChooser};
+use crate::manage::{Confirm, OnTop, RoleAsks, RoleChooser};
 use crate::menu::Run;
 use crate::modal::{Modal, Setting};
 use crate::time::Instant;
@@ -39,6 +39,12 @@ pub(crate) enum About {
     Address(String),
     /// The role that the last admin would get.
     LastAdmin { user_id: String, level: i64 },
+    /// A role for somebody else that makes them an admin, or that we cannot take back.
+    Raise {
+        user_id: String,
+        level: i64,
+        for_good: bool,
+    },
     /// A keyword to remove.
     Keyword(String),
     /// The message written in the "New chat" window, to drop.
@@ -55,6 +61,7 @@ impl std::fmt::Debug for About {
             Self::Row(row) => return write!(f, "About::Row({row:?})"),
             Self::Address(_) => "About::Address",
             Self::LastAdmin { .. } => "About::LastAdmin",
+            Self::Raise { .. } => "About::Raise",
             Self::Keyword(_) => "About::Keyword",
             Self::Message => "About::Message",
         })
@@ -62,15 +69,27 @@ impl std::fmt::Debug for About {
 }
 
 impl About {
+    /// What the list of roles asks before it gives the one that is chosen.
+    pub(super) fn of_role(list: &RoleChooser) -> Option<Self> {
+        let (level, _) = list.chosen()?;
+        let user_id = list.user_id.clone();
+        Some(match list.asks(level)? {
+            RoleAsks::LastAdmin => Self::LastAdmin { user_id, level },
+            RoleAsks::Raises { for_good } => Self::Raise {
+                user_id,
+                level,
+                for_good,
+            },
+        })
+    }
+
     /// Whether that is what the open window has highlighted: a question about anything else is
     /// not one that the next press there would be meant for.
     fn stands_in(&self, app: &App) -> bool {
-        let role = |chooser: &Option<RoleChooser>, user_id: &str, level: i64| {
-            let chosen = |it: &RoleChooser| it.chosen().is_some_and(|(it, _)| it == level);
-            let last = |it: &RoleChooser| it.needs_last_admin_confirm(level);
-            chooser
-                .as_ref()
-                .is_some_and(|it| it.user_id == user_id && chosen(it) && last(it))
+        // (Of a role: the same words, too, which say whether it is for good.)
+        let role = |on_top: &OnTop| {
+            let asks = on_top.roles().and_then(Self::of_role);
+            asks.as_ref() == Some(self)
         };
         // Somebody who is ignored is not asked about being ignored, nor the other way round.
         let holds = |question: &Confirm| match question {
@@ -95,11 +114,11 @@ impl About {
                 holds(question) && popup.question_stands(question, &ctx)
             }
             (Self::Address(address), Some(Modal::RoomInfo(info))) => info.may_delete(address),
-            (Self::LastAdmin { user_id, level }, Some(Modal::RoomInfo(info))) => {
-                info.busy.is_none() && role(&info.role_chooser, user_id, *level)
+            (Self::LastAdmin { .. } | Self::Raise { .. }, Some(Modal::RoomInfo(info))) => {
+                info.busy.is_none() && role(&info.on_top)
             }
-            (Self::LastAdmin { user_id, level }, Some(Modal::UserInfo(popup))) => {
-                popup.busy.is_none() && role(&popup.role_chooser, user_id, *level)
+            (Self::LastAdmin { .. } | Self::Raise { .. }, Some(Modal::UserInfo(popup))) => {
+                popup.busy.is_none() && role(&popup.on_top)
             }
             (Self::Keyword(word), Some(Modal::Keywords(popup))) => popup.question_stands(word),
             (Self::Message, Some(Modal::New(_))) => app.message_written(),
@@ -354,14 +373,6 @@ impl App {
         Some(question)
     }
 
-    /// The last admin of a room has chosen `level` for themselves. Whether they were asked and
-    /// that was the answer.
-    #[must_use]
-    pub(super) fn last_admin_pressed(&mut self, user_id: &str, level: i64) -> bool {
-        let user_id = user_id.to_owned();
-        self.pressed(About::LastAdmin { user_id, level }) == Pressed::Yes
-    }
-
     /// A direct chat has come to the list of rooms, or a room has become one. Whether to start
     /// a chat is asked about somebody there is none with, and this one may be with them (whom
     /// it is with is not known here): the next press looks for it first.
@@ -385,8 +396,16 @@ impl App {
         }
     }
 
-    /// What was pressed cannot be done: the window says why, and asks nothing any more.
+    /// What was pressed cannot be done: the window says why, and asks nothing any more. What was
+    /// chosen or typed there about somebody closes, as it does where something begins.
     pub(super) fn refuse(&mut self, why: impl Into<String>) {
+        self.clear_subprompts();
+        self.refuse_what_is_open(why);
+    }
+
+    /// What was chosen or typed cannot be done: the window says why, and that stays to be tried
+    /// again.
+    pub(super) fn refuse_what_is_open(&mut self, why: impl Into<String>) {
         self.asking.withdraw();
         let error = match &mut self.modal {
             Some(Modal::RoomInfo(info)) => &mut info.error,
@@ -542,7 +561,7 @@ mod asked_for_tests {
                 }
                 (Modal::RoomInfo(info), About::Address(address)) => {
                     let entries = address_entries(info.details.as_ref().expect("its details"));
-                    let Some(SettingSubview::Addresses { selected, .. }) = &mut info.setting_view
+                    let Some(SettingSubview::Addresses { selected, .. }) = info.on_top.page_mut()
                     else {
                         panic!("no addresses are shown");
                     };
@@ -587,6 +606,7 @@ mod tests {
     use crate::modal::SettingsMenu;
     use crate::model::ItemRef;
     use crate::people::{UserAction, UserInfoRow};
+    use crate::person::{Own, Person};
     use crate::platform::Platform;
     use crate::time::given::GivenClock;
     use crate::ui::hit::HitId;
@@ -908,7 +928,14 @@ mod tests {
             own: true,
             ..RoomMember::default()
         };
-        let mut chooser = RoleChooser::new(&member, true, 100, 1);
+        let mut chooser = RoleChooser::new(
+            &Person::from_member(&member, true),
+            Own {
+                creator: true,
+                level: 100,
+                admins: 1,
+            },
+        );
         assert!(chooser.select(1));
         let level = chooser.chosen().unwrap().0;
         let alice = "@alice:example.org";
@@ -924,14 +951,14 @@ mod tests {
                 (Some("Saving…"), 1, alice, level, false),
             ] {
                 let mut chooser = chooser.clone();
-                chooser.admin_count = admins;
+                chooser.own.admins = admins;
                 match &mut app.modal {
                     Some(Modal::UserInfo(popup)) => {
-                        popup.role_chooser = Some(chooser);
+                        popup.on_top = OnTop::Roles(chooser);
                         popup.busy = busy;
                     }
                     Some(Modal::RoomInfo(info)) => {
-                        info.role_chooser = Some(chooser);
+                        info.on_top = OnTop::Roles(chooser);
                         info.busy = busy;
                     }
                     _ => panic!("{window}"),
