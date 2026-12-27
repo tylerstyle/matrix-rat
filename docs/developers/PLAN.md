@@ -151,8 +151,8 @@ Made by the user or agreed with them, by topic.
 **The project**
 
 - Name and binary `matrix-rat`, licence Apache-2.0.
-- Written from scratch, not a fork of iamb: iamb's whole interface is bound to its modal key library,
-  and it knows the mouse only for scrolling. No code of it is in here.
+- Written from scratch, not a fork of iamb (November 2026): its whole interface was bound to its modal
+  key library, and it knew the mouse only for scrolling. No code of it is in here.
 - faro, another client we learned from, is AGPL-3.0: its ideas may be taken up, its code may not.
 - The home is the project's own Forgejo; GitHub is a mirror for issues and releases.
 - The three packages are not published on crates.io: the engine has no interface that others could
@@ -205,7 +205,7 @@ Made by the user or agreed with them, by topic.
 
 ## 6. What comes next
 
-Smaller things first, no dates.
+There are no dates.
 
 **For 2.0**
 
@@ -290,8 +290,8 @@ Smaller things first, no dates.
   #7488), and messages then stay on "sender not confirmed". `matrix::unwedge` repairs it. Two narrower
   gaps stay: a broken session younger than an hour waits until it is older, and a failed first message
   over an existing session is not noticed.
-- **A message twice in a timeline:** fixed in the SDK since 0.21.0 (#7284, #7468, #7570). What the
-  app collects still keeps each event once, at its first place, as a safety net.
+- **A message twice in a timeline:** the last known way to it was fixed in the SDK with 0.21.0 (#7570).
+  What the app shows and collects still keeps each event once, at its first place, as a safety net.
 - **Unmaintained crates** in the tree, with no known flaw, are listed with their reasons in
   `deny.toml`.
 
