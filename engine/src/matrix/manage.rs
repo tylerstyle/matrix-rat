@@ -6902,6 +6902,88 @@ pub(super) mod tests {
         assert!(levels_or_why(Ok(levels)).is_ok());
     }
 
+    /// The menu and the commands go by [`RoomPower`], the windows about a person by
+    /// [`build_member`]: about every step they say the same, whoever does it to whom.
+    #[test]
+    fn both_sources_of_what_is_allowed_agree_about_everybody() {
+        use matrix_sdk::ruma::events::room::power_levels::RoomPowerLevelsSource;
+        use matrix_sdk::ruma::room_version_rules::AuthorizationRules;
+
+        /// What somebody is in the room: `None` is not listed.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Rank {
+            Creator,
+            Level(i32),
+            NotListed,
+        }
+        const RANKS: [Rank; 6] = [
+            Rank::Creator,
+            Rank::Level(100),
+            Rank::Level(75),
+            Rank::Level(50),
+            Rank::Level(0),
+            Rank::NotListed,
+        ];
+
+        let me = UserId::parse("@me:example.org").unwrap();
+        let them = UserId::parse("@them:example.org").unwrap();
+        let mut wrong = Vec::new();
+        let mut allowed = 0;
+        for (version, rules) in [(11, AuthorizationRules::V11), (12, AuthorizationRules::V12)] {
+            for (kick, ban, default) in [
+                (50, 50, 0),
+                (50, 75, 0),
+                (100, 50, 0),
+                (0, 0, 0),
+                (50, 50, 50),
+            ] {
+                for (own, theirs) in RANKS
+                    .iter()
+                    .flat_map(|own| RANKS.map(|theirs| (*own, theirs)))
+                {
+                    let mut content = RoomPowerLevelsEventContent::new(&rules);
+                    (content.kick, content.ban) = (Int::from(kick), Int::from(ban));
+                    content.users_default = Int::from(default);
+                    let mut creators = Vec::new();
+                    for (user, rank) in [(&me, own), (&them, theirs)] {
+                        match rank {
+                            Rank::Creator => creators.push(user.clone()),
+                            Rank::Level(level) => {
+                                content.users.insert(user.clone(), Int::from(level));
+                            }
+                            Rank::NotListed => {}
+                        }
+                    }
+                    let source = RoomPowerLevelsSource::Original(content);
+                    let levels = RoomPowerLevels::new(source, &rules, creators);
+                    let power = room_power(&levels, &me);
+                    for target in [&them, &me] {
+                        let member =
+                            |status| build_member(target, "them", status, Some(&levels), &me);
+                        let (joined, banned) =
+                            (member(EntryStatus::Joined), member(EntryStatus::Banned));
+                        let (me, target) = (Some(me.as_str()), target.as_str());
+                        let by_power = [
+                            power.can_kick_user(me, target),
+                            power.can_ban_user(me, target),
+                            power.can_unban_user(me, target),
+                        ];
+                        let by_member = [joined.removable, joined.bannable, banned.unbannable];
+                        allowed += by_member.iter().filter(|may| **may).count();
+                        if by_power != by_member {
+                            wrong.push(format!(
+                                "version {version}, kick {kick}, ban {ban}, default {default}, \
+                                 {own:?} to {theirs:?}: {by_power:?} and {by_member:?}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        assert!(allowed > 0);
+    }
+
     #[test]
     fn knock_requests_sort_and_power_gates_per_action() {
         use matrix_sdk::ruma::events::room::power_levels::{
