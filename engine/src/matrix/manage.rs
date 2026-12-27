@@ -53,6 +53,8 @@ const LARGE_ROOM_REFETCH: Duration = Duration::from_secs(60);
 /// Rooms with more members than this are not asked for their complete list at all;
 /// the view shows the members known here and says so.
 const MAX_MEMBERS: u64 = 20_000;
+/// Why a room does not become a direct chat in which there is nobody else, not even invited.
+const ALONE: &str = "Nobody else is in this room: it cannot be a direct chat.";
 /// How long the server gets to send a member list.
 const MEMBERS_TIMEOUT: Duration = Duration::from_secs(60);
 /// The longest piece of a server's own words that is passed on to the user.
@@ -2086,7 +2088,11 @@ impl Manager {
                             let members = members.map_err(|err| failed(WHAT, &err).could_not())?;
                             let ids = members.iter().map(|member| member.user_id());
                             let others = ids.filter(|&id| id != room.own_user_id());
-                            Some(others.map(ToString::to_string).collect::<Vec<_>>())
+                            let others: Vec<_> = others.map(ToString::to_string).collect();
+                            if others.is_empty() {
+                                return Err(ALONE.into());
+                            }
+                            Some(others)
                         } else {
                             None
                         };
@@ -5672,6 +5678,32 @@ pub(super) mod tests {
             );
             assert_eq!(sent, Vec::<serde_json::Value>::new(), "{why}");
         }
+    }
+
+    /// A direct chat is one with somebody: with nobody else there is nothing to put on the list.
+    #[tokio::test]
+    async fn a_room_with_nobody_else_in_it_cannot_be_marked_as_a_direct_chat() {
+        use crate::matrix::own_lists::testing::{Account, none_there};
+        use crate::matrix::spaces::fake;
+
+        let left = serde_json::json!({ "membership": "leave" });
+        let left = fake::state("m.room.member", "@bob:localhost", left);
+        let alone = fake::joined(false, vec![left]);
+        let rooms = serde_json::json!({ "join": { CHAT: alone } });
+        let account = Account::new("m.direct", rooms, None, none_there()).await;
+        let client = fake::client(&account.server).await;
+        let (mut manager, mut received) = commands(&client, &LeftRooms::default()).await;
+        manager.handle(ManageCmd::SetDirect {
+            room_id: CHAT.to_owned(),
+            direct: true,
+        });
+        let event = next_manage(&mut received).await;
+        let ManageEvent::Done { result, .. } = event else {
+            panic!("no answer to the change");
+        };
+        assert_eq!(result, Err(ALONE.to_owned()));
+        assert_eq!(account.sent(), Vec::<serde_json::Value>::new());
+        manager.stop();
     }
 
     /// Has the worker leave [`CHAT`], a direct chat with Bob since the last sync, or an invitation to
