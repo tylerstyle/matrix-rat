@@ -144,8 +144,9 @@ pub use keywords::{KeywordsCmd, KeywordsEvent, MAX_KEYWORDS, shown_keywords};
 #[cfg(any(test, feature = "fuzzing"))]
 pub use manage::RoomSettingsPower;
 pub use manage::{
-    Change, ManageCmd, ManageEvent, MemberRole, NotifyLevel, RoomDetails, RoomHistory,
-    RoomImagePackInfo, RoomJoinRule, RoomKnockRequest, RoomMember, RoomPermissions, RoomRetention,
+    Change, ManageCmd, ManageEvent, MemberRole, NotifyLevel, PermissionsEdit, RoomDetails,
+    RoomHistory, RoomImagePackInfo, RoomJoinRule, RoomKnockRequest, RoomMember, RoomPermissions,
+    RoomRetention,
 };
 pub use notify::{FRESH as NOTICE_FRESH, Notice};
 pub use push::{PushCmd, PushEvent};

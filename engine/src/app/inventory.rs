@@ -2383,7 +2383,7 @@ pub(super) fn extra_sweep_fixtures() -> Vec<Fixture> {
             setup: |app| {
                 let mut info = populated_room_info();
                 info.setting_view = Some(SettingSubview::Permissions {
-                    draft: crate::matrix::RoomPermissions::default(),
+                    draft: crate::matrix::PermissionsEdit::default(),
                     selected: 0,
                     error: None,
                 });
@@ -2397,7 +2397,7 @@ pub(super) fn extra_sweep_fixtures() -> Vec<Fixture> {
             setup: |app| {
                 let mut info = room_info_base();
                 info.setting_view = Some(SettingSubview::Permissions {
-                    draft: crate::matrix::RoomPermissions::default(),
+                    draft: crate::matrix::PermissionsEdit::default(),
                     selected: 0,
                     error: None,
                 });

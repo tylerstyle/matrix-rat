@@ -823,7 +823,7 @@ async fn forward_media_reupload_within(
 mod tests {
     use super::super::{
         Change, ManageCmd, ManageEvent, MatrixCmd, MatrixEvent, MatrixHandle, MemberRole,
-        Membership, RoomDetails, spawn,
+        Membership, PermissionsEdit, RoomDetails, RoomPermissions, spawn,
     };
     use crate::format;
     use crate::model::{Message, RoomPower};
@@ -2528,6 +2528,30 @@ mod tests {
             wait_done(&mut self.events, Change::SetRole).await.unwrap();
         }
 
+        /// Makes Bob an admin, and waits until the store here has it: with the permissions that
+        /// it has then.
+        async fn bob_is_admin(&mut self) -> RoomPermissions {
+            let bob = self.bob_id.clone();
+            self.set_role(&bob, 100);
+            self.role_is_set().await;
+            let (handle, room_id) = (&self.handle, &self.room_id);
+            let details = wait_info(handle, &mut self.events, room_id, "bob-admin", |details| {
+                let mut members = details.members.iter();
+                members.any(|m| m.user_id == bob && m.power_level == 100)
+            });
+            details.await.permissions
+        }
+
+        /// Changes the levels as Bob's client.
+        async fn as_bob(&self, change: impl FnOnce(&mut serde_json::Value)) {
+            let mut levels = self.levels().await;
+            change(&mut levels);
+            self.bobs()
+                .send_state_event_raw("m.room.power_levels", "", levels)
+                .await
+                .unwrap();
+        }
+
         /// The room as Bob's client has it.
         fn bobs(&self) -> Room {
             let room_id = <&RoomId>::try_from(self.room_id.as_str()).unwrap();
@@ -2603,52 +2627,63 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs a local homeserver"]
     async fn server_a_role_set_while_the_sync_hangs_gives_nobody_their_rights_back() {
-        use crate::matrix::chaos::{Fault, Proxy, Rule};
-
-        let proxy = Proxy::start(&hs()).await;
+        let proxy = crate::matrix::chaos::Proxy::start(&hs()).await;
         proxy.short_polls(Duration::from_secs(1));
         let mut pair = Pair::start("levels-behind", &proxy.url).await;
         let outcome = AssertUnwindSafe(async {
             let (bob, carol) = (pair.bob_id.clone(), pair.carol_id.clone());
-            pair.set_role(&bob, 100);
-            pair.role_is_set().await;
-            // Until her store has it.
-            let (handle, room_id) = (&pair.handle, &pair.room_id);
-            wait_info(handle, &mut pair.events, room_id, "bob-admin", |details| {
-                let mut members = details.members.iter();
-                members.any(|m| m.user_id == bob && m.power_level == 100)
+            pair.bob_is_admin().await;
+            proxy.hold_sync().await;
+            pair.as_bob(|levels| {
+                levels["users"].as_object_mut().unwrap().remove(&bob);
             })
             .await;
-
-            // The room list asks again once it has taken an answer in: with the first question
-            // that hangs, no news is under way.
-            let asked = || {
-                let seen = proxy.seen("/sync").into_iter();
-                seen.filter(|sync| String::from_utf8_lossy(&sync.body).contains("\"room-list\""))
-                    .count()
-            };
-            proxy.add(Rule::on("/sync", Fault::Stall { after_head: false }).method("POST"));
-            let before = asked();
-            tokio::time::timeout(Duration::from_secs(30), async {
-                while asked() == before {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            })
-            .await
-            .expect("the room list asked again");
-
-            let mut levels = pair.levels().await;
-            levels["users"].as_object_mut().unwrap().remove(&bob);
-            let room = pair.bobs();
-            room.send_state_event_raw("m.room.power_levels", "", levels)
-                .await
-                .unwrap();
             pair.set_role(&carol, 50);
             pair.role_is_set().await;
 
             let users = &pair.levels().await["users"];
             assert_eq!(users[&carol].as_i64(), Some(50), "Carol's");
             assert!(users[&bob].is_null(), "Bob has rights: {}", users[&bob]);
+        })
+        .catch_unwind()
+        .await;
+        proxy.clear();
+        pair.end(outcome).await;
+    }
+
+    /// Alice has the window of the permissions open. Bob, an admin, changes one of them and
+    /// Carol's role meanwhile, and nothing of it reaches her. What she then saves is only what
+    /// she changed.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver"]
+    async fn server_permissions_saved_after_another_admin_changed_some_keep_theirs() {
+        let proxy = crate::matrix::chaos::Proxy::start(&hs()).await;
+        proxy.short_polls(Duration::from_secs(1));
+        let mut pair = Pair::start("levels-window", &proxy.url).await;
+        let outcome = AssertUnwindSafe(async {
+            let carol = pair.carol_id.clone();
+            let shown = pair.bob_is_admin().await;
+            assert_ne!((shown.ban, shown.kick), (75, 75));
+            proxy.hold_sync().await;
+            pair.as_bob(|levels| {
+                levels["ban"] = 75.into();
+                levels["users"][&carol] = 50.into();
+            })
+            .await;
+
+            let mut edit = PermissionsEdit::of(shown);
+            edit.next.kick = 75;
+            pair.handle
+                .send(MatrixCmd::Manage(ManageCmd::SetPermissions {
+                    room_id: pair.room_id.clone(),
+                    edit,
+                }));
+            let done = wait_done(&mut pair.events, Change::Permissions).await;
+            assert_eq!(done, Ok(()));
+            let levels = pair.levels().await;
+            let held = [&levels["kick"], &levels["ban"], &levels["users"][&carol]];
+            let held = held.map(serde_json::Value::as_i64);
+            assert_eq!(held, [Some(75), Some(75), Some(50)], "kick, ban, Carol's");
         })
         .catch_unwind()
         .await;

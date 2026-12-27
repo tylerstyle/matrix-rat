@@ -19,9 +19,7 @@ use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
 use matrix_sdk::ruma::events::room::history_visibility::HistoryVisibility;
 use matrix_sdk::ruma::events::room::join_rules::JoinRule;
 use matrix_sdk::ruma::events::room::member::{MembershipState, RoomMemberEvent};
-use matrix_sdk::ruma::events::room::power_levels::{
-    RoomPowerLevels, RoomPowerLevelsEventContent, UserPowerLevel,
-};
+use matrix_sdk::ruma::events::room::power_levels::{RoomPowerLevels, UserPowerLevel};
 use matrix_sdk::ruma::events::room::tombstone::RoomTombstoneEventContent;
 use matrix_sdk::ruma::events::{MessageLikeEventType, StateEventType, TimelineEventType};
 use matrix_sdk::ruma::serde::Raw;
@@ -325,7 +323,7 @@ pub enum ManageCmd {
     /// Update `m.room.power_levels` thresholds while protecting creator / self-lockout rules.
     SetPermissions {
         room_id: String,
-        permissions: RoomPermissions,
+        edit: PermissionsEdit,
     },
     /// Create a space. Answered with [`ManageEvent::SpaceCreated`].
     CreateSpace {
@@ -988,6 +986,23 @@ impl RoomPermissions {
                 .events
                 .contains_key(&TimelineEventType::RoomPowerLevels),
         }
+    }
+}
+
+/// A room's permissions as somebody edits them: only what `next` has otherwise than `shown` is
+/// changed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PermissionsEdit {
+    /// What they were when the window was opened.
+    pub shown: RoomPermissions,
+    /// What they are to be.
+    pub next: RoomPermissions,
+}
+
+impl PermissionsEdit {
+    /// Nothing changed yet.
+    pub fn of(shown: RoomPermissions) -> Self {
+        Self { shown, next: shown }
     }
 }
 
@@ -2060,22 +2075,21 @@ impl Manager {
                     },
                 );
             }
-            ManageCmd::SetPermissions {
-                room_id,
-                permissions,
-            } => {
+            ManageCmd::SetPermissions { room_id, edit } => {
                 let events = self.events.clone();
                 let refresh = self.refresh.clone();
                 let client = self.client.clone();
                 let room_fail = room_id.clone();
-                let limit = Limit::changes(STEP, "the permissions were changed");
+                let limit = Limit::changes(STEPS, "the permissions were changed");
+                let turns = self.level_turns.clone();
                 self.spawn_guarded_task(
                     "manage::set_permissions",
                     limit,
                     async move {
                         let result = match room(&client, &room_id) {
                             Ok(room) => {
-                                let res = set_room_permissions(&room, &permissions).await;
+                                let set = super::levels::set_permissions(&room, &turns, &edit);
+                                let res = set.await;
                                 if res.is_ok() {
                                     emit_room_power(&events, &room).await;
                                     bump_refresh(&refresh, &room_id);
@@ -3659,71 +3673,6 @@ async fn fetch_local_aliases(client: &Client, room: &Room) -> Result<Vec<String>
     Ok(aliases)
 }
 
-pub(super) fn prepare_permissions_update(
-    pl: &RoomPowerLevels,
-    own: &UserId,
-    next: &RoomPermissions,
-) -> Result<RoomPowerLevelsEventContent, String> {
-    if !pl.user_can_send_state(own, StateEventType::RoomPowerLevels) {
-        return Err("You do not have permission to change room permissions.".to_owned());
-    }
-    let current = RoomPermissions::from_levels(pl);
-    let own_pl = pl.for_user(own);
-    let own_is_creator = matches!(own_pl, UserPowerLevel::Infinite);
-    let own_level = numeric_level(own_pl);
-    let mut updated = pl.clone();
-    // Room v12+ forbids listing privileged creators in `m.room.power_levels`'s `users` map.
-    if let Some(creators) = &updated.rules.privileged_creators {
-        for creator in creators {
-            updated.users.remove(creator);
-        }
-    }
-    let convert = |value: i64| -> Result<Int, String> {
-        if !own_is_creator && value > own_level {
-            return Err(format!(
-                "You cannot set a permission above your own level ({own_level})."
-            ));
-        }
-        Int::try_from(value).map_err(|_| "That permission level is out of range.".to_owned())
-    };
-    if next.send_messages != current.send_messages {
-        updated.events_default = convert(next.send_messages)?;
-        updated.events.remove(&TimelineEventType::RoomMessage);
-    }
-    if next.invite != current.invite {
-        updated.invite = convert(next.invite)?;
-    }
-    if next.kick != current.kick {
-        updated.kick = convert(next.kick)?;
-    }
-    if next.ban != current.ban {
-        updated.ban = convert(next.ban)?;
-    }
-    if next.redact != current.redact {
-        updated.redact = convert(next.redact)?;
-    }
-    if next.change_settings != current.change_settings {
-        updated.state_default = convert(next.change_settings)?;
-    }
-    if !own_is_creator && !updated.user_can_send_state(own, StateEventType::RoomPowerLevels) {
-        return Err("That change would lock you out of editing room permissions.".to_owned());
-    }
-    RoomPowerLevelsEventContent::try_from(updated)
-        .map_err(|err| format!("Could not build room permissions: {err}"))
-}
-
-async fn set_room_permissions(room: &Room, next: &RoomPermissions) -> Result<(), Failed> {
-    let pl = room
-        .power_levels()
-        .await
-        .map_err(|err| failed("read room permissions", &err.into()).could_not())?;
-    let content = prepare_permissions_update(&pl, room.own_user_id(), next)?;
-    room.send_state_event(content)
-        .await
-        .map(|_| ())
-        .map_err(|err| failed("update room permissions", &err))
-}
-
 /// What to do about the member list, given the room's counts.
 #[derive(Debug, PartialEq, Eq)]
 enum Plan {
@@ -4442,10 +4391,8 @@ pub(super) mod tests {
         const OLD: &str = "!old:localhost";
         const NEW: &str = "!new:localhost";
         const BOB: &str = "@bob:localhost";
-        let levels = || {
-            let levels = serde_json::json!({ "users": { fake::ME: 100 } });
-            fake::state("m.room.power_levels", "", levels)
-        };
+        let content = || serde_json::json!({ "users": { fake::ME: 100 } });
+        let levels = || fake::state(LEVELS, "", content());
         let bob = fake::state(
             "m.room.member",
             BOB,
@@ -4482,6 +4429,8 @@ pub(super) mod tests {
                 }
                 let said = if path.contains("/state/m.room.member/") {
                     serde_json::json!({ "membership": "join" })
+                } else if path.contains("/state/m.room.power_levels") {
+                    content()
                 } else if path.ends_with("/members") {
                     serde_json::json!({ "chunk": [] })
                 } else if path.ends_with("/capabilities") {
@@ -4592,12 +4541,15 @@ pub(super) mod tests {
             (
                 ManageCmd::SetPermissions {
                     room_id: room_id(),
-                    permissions: RoomPermissions {
-                        invite: 50,
-                        ..RoomPermissions::default()
+                    edit: PermissionsEdit {
+                        next: RoomPermissions {
+                            invite: 50,
+                            ..RoomPermissions::default()
+                        },
+                        ..PermissionsEdit::default()
                     },
                 },
-                30,
+                60,
                 "the permissions were changed",
             ),
             (
@@ -5647,11 +5599,27 @@ pub(super) mod tests {
         }
     }
 
-    async fn role_answered(received: &mut crate::matrix::MatrixEventRx) -> Result<(), String> {
+    /// What came of a change to a role or to the permissions.
+    async fn answered(received: &mut crate::matrix::MatrixEventRx) -> Result<(), String> {
         loop {
-            if let ManageEvent::StepDone { result, .. } = next_manage(received).await {
+            if let ManageEvent::StepDone { result, .. } | ManageEvent::Done { result, .. } =
+                next_manage(received).await
+            {
                 return result;
             }
+        }
+    }
+
+    /// The window was opened with `shown`, and saved with `change` made in it.
+    fn set_permissions(
+        shown: RoomPermissions,
+        change: impl FnOnce(&mut RoomPermissions),
+    ) -> ManageCmd {
+        let mut edit = PermissionsEdit::of(shown);
+        change(&mut edit.next);
+        ManageCmd::SetPermissions {
+            room_id: "!room:localhost".to_owned(),
+            edit,
         }
     }
 
@@ -5675,7 +5643,7 @@ pub(super) mod tests {
         let (mut manager, mut received) = commands(&client, &LeftRooms::default()).await;
 
         manager.handle(set_role("@erin:localhost", 50));
-        assert_eq!(role_answered(&mut received).await, Ok(()));
+        assert_eq!(answered(&mut received).await, Ok(()));
         let mut expected = now.clone();
         expected["users"]["@erin:localhost"] = 50.into();
         let sent = server.sent_state("!room:localhost");
@@ -5683,14 +5651,62 @@ pub(super) mod tests {
 
         // The level that everybody has needs no entry.
         manager.handle(set_role("@erin:localhost", 10));
-        assert_eq!(role_answered(&mut received).await, Ok(()));
+        assert_eq!(answered(&mut received).await, Ok(()));
         let sent = server.sent_state("!room:localhost");
         assert_eq!(sent.last().unwrap().2, now);
         manager.stop();
     }
 
+    /// Another admin has changed one of them, and somebody's role, since the window was opened.
     #[tokio::test]
-    async fn roles_changed_at_once_in_a_room_all_hold() {
+    async fn only_the_permissions_that_were_changed_are_changed_in_what_the_server_has() {
+        use crate::matrix::spaces::fake;
+
+        let synced = serde_json::json!({ "users": { fake::ME: 100, "@bob:localhost": 100 } });
+        let now = serde_json::json!({
+            "users": { fake::ME: 100, "@carol:localhost": 75, "@dave:localhost": "50" },
+            "users_default": 10,
+            "ban": 75,
+            "redact": 25,
+            "events": { "m.room.message": 20, "m.room.name": 80 },
+            "org.example.kept": { "a": [1] },
+        });
+        let server = with_levels(synced, now.clone()).await;
+        let client = fake::client(&server).await;
+        let (mut manager, mut received) = commands(&client, &LeftRooms::default()).await;
+        let opened = RoomPermissions::default();
+
+        manager.handle(set_permissions(opened, |permissions| {
+            permissions.invite = 50;
+            // One that the other admin changed as well.
+            permissions.redact = 100;
+        }));
+        assert_eq!(answered(&mut received).await, Ok(()));
+        let mut expected = now;
+        expected["invite"] = 50.into();
+        expected["redact"] = 100.into();
+        let sent = server.sent_state("!room:localhost");
+        assert_eq!(sent, [(LEVELS.to_owned(), String::new(), expected.clone())]);
+
+        // Nothing is left to do for one that has the value already.
+        manager.handle(set_permissions(opened, |permissions| permissions.ban = 75));
+        assert_eq!(answered(&mut received).await, Ok(()));
+        assert_eq!(server.sent_state("!room:localhost").len(), 1);
+
+        // The level for messages is the one that everything sent has, and no longer their own.
+        manager.handle(set_permissions(opened, |permissions| {
+            permissions.send_messages = 50;
+        }));
+        assert_eq!(answered(&mut received).await, Ok(()));
+        expected["events_default"] = 50.into();
+        expected["events"] = serde_json::json!({ "m.room.name": 80 });
+        let sent = server.sent_state("!room:localhost");
+        assert_eq!(sent.last().unwrap().2, expected);
+        manager.stop();
+    }
+
+    #[tokio::test]
+    async fn roles_and_permissions_changed_at_once_in_a_room_all_hold() {
         use crate::matrix::spaces::fake;
 
         let levels = serde_json::json!({ "users": { fake::ME: 100 } });
@@ -5700,14 +5716,18 @@ pub(super) mod tests {
         for (who, level) in [("@bob:localhost", 50), ("@carol:localhost", 75)] {
             manager.handle(set_role(who, level));
         }
-        for _ in 0..2 {
-            assert_eq!(role_answered(&mut received).await, Ok(()));
+        let opened = RoomPermissions::default();
+        manager.handle(set_permissions(opened, |permissions| permissions.kick = 75));
+        for _ in 0..3 {
+            assert_eq!(answered(&mut received).await, Ok(()));
         }
         let sent = server.sent_state("!room:localhost");
         let expected = serde_json::json!({
             fake::ME: 100, "@bob:localhost": 50, "@carol:localhost": 75,
         });
-        assert_eq!(sent.last().unwrap().2["users"], expected);
+        let last = &sent.last().unwrap().2;
+        assert_eq!(last["users"], expected);
+        assert_eq!(last["kick"], 75);
         manager.stop();
     }
 
@@ -6756,7 +6776,9 @@ pub(super) mod tests {
     /// details watcher neither copies nor compares the people to tell it.
     #[test]
     fn the_member_list_is_made_again_only_for_other_power_levels() {
-        use matrix_sdk::ruma::events::room::power_levels::RoomPowerLevelsSource;
+        use matrix_sdk::ruma::events::room::power_levels::{
+            RoomPowerLevelsEventContent, RoomPowerLevelsSource,
+        };
         use matrix_sdk::ruma::room_version_rules::AuthorizationRules;
         use std::collections::BTreeMap;
 
@@ -7009,7 +7031,9 @@ pub(super) mod tests {
     /// [`build_member`]: about every step they say the same, whoever does it to whom.
     #[test]
     fn both_sources_of_what_is_allowed_agree_about_everybody() {
-        use matrix_sdk::ruma::events::room::power_levels::RoomPowerLevelsSource;
+        use matrix_sdk::ruma::events::room::power_levels::{
+            RoomPowerLevelsEventContent, RoomPowerLevelsSource,
+        };
         use matrix_sdk::ruma::room_version_rules::AuthorizationRules;
 
         /// What somebody is in the room: `None` is not listed.
@@ -7180,113 +7204,6 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn permissions_update_guards_v12_creators_lockout_and_level_cap() {
-        use matrix_sdk::ruma::events::room::power_levels::{
-            RoomPowerLevelsEventContent, RoomPowerLevelsSource,
-        };
-        use matrix_sdk::ruma::room_version_rules::AuthorizationRules;
-        use std::collections::BTreeMap;
-
-        let creator = UserId::parse("@creator:example.org").unwrap();
-        let admin = UserId::parse("@admin:example.org").unwrap();
-        let mod_user = UserId::parse("@mod:example.org").unwrap();
-
-        let mut content = RoomPowerLevelsEventContent::new(&AuthorizationRules::V11);
-        content.state_default = Int::from(50);
-        content.events = BTreeMap::from([
-            (TimelineEventType::RoomMessage, Int::from(25)),
-            (StateEventType::RoomTombstone.into(), Int::from(100)),
-        ]);
-        content.users = BTreeMap::from([
-            (admin.clone(), Int::from(100)),
-            (mod_user.clone(), Int::from(50)),
-        ]);
-        let v11_levels = RoomPowerLevels::new(
-            RoomPowerLevelsSource::Original(content.clone()),
-            &AuthorizationRules::V11,
-            [],
-        );
-
-        let cur = RoomPermissions::from_levels(&v11_levels);
-        assert_eq!(cur.send_messages, 25);
-        assert_eq!(cur.change_settings, 50);
-
-        // Moderator (50) cannot raise a permission above 50.
-        let mut too_high = cur;
-        too_high.ban = 100;
-        let err = prepare_permissions_update(&v11_levels, &mod_user, &too_high).unwrap_err();
-        assert!(err.contains("above your own level (50)"), "{err}");
-
-        // Moderator (50) raising change_settings (`state_default`) to 100 would lock themselves out.
-        let mut lockout_content = content.clone();
-        lockout_content.state_default = Int::from(0);
-        let mod_pl = RoomPowerLevels::new(
-            RoomPowerLevelsSource::Original(lockout_content),
-            &AuthorizationRules::V11,
-            [],
-        );
-        let mut lockout = RoomPermissions::from_levels(&mod_pl);
-        lockout.change_settings = 50;
-        let _ = prepare_permissions_update(&mod_pl, &mod_user, &lockout).unwrap();
-        let mut mod_drop = mod_pl.clone();
-        mod_drop.users.insert(mod_user.clone(), Int::from(40));
-        mod_drop.state_default = Int::from(40);
-        let mut mod_lock = RoomPermissions::from_levels(&mod_drop);
-        mod_lock.change_settings = 50;
-        // Trying to set 50 as 40 fails both cap and lockout; lowering events_default only clears override.
-        assert!(prepare_permissions_update(&mod_drop, &mod_user, &mod_lock).is_err());
-
-        // Admin updates send_messages -> clears explicit RoomMessage override and preserves RoomTombstone.
-        let mut lowered = cur;
-        lowered.send_messages = 0;
-        let out = prepare_permissions_update(&v11_levels, &admin, &lowered).unwrap();
-        assert_eq!(out.events_default, Int::from(0));
-        assert!(!out.events.contains_key(&TimelineEventType::RoomMessage));
-        assert_eq!(
-            out.events.get(&StateEventType::RoomTombstone.into()),
-            Some(&Int::from(100))
-        );
-
-        // Self-lockout when explicit admin sets state_default > own level? Allowed up to 100, fails > 100 if capped, or
-        // explicitly: non-creator user with explicit override cannot raise power_levels req above own level; wait:
-        // test non-creator with state_default == 50 and own == 50 cannot raise power_levels without self-lockout
-        // if explicit rule isn't lower (here own == 50 raising to 60 is capped; simulate own == 50 with state_default 50).
-        // Simulate admin (PL 100) where `events[RoomPowerLevels]` wasn't set and own level is artificially 50 via users check:
-        // Instead verify when `events` doesn't allow after state_default change:
-        let mut strict_v11 = content;
-        strict_v11.state_default = Int::from(50);
-        let strict_pl = RoomPowerLevels::new(
-            RoomPowerLevelsSource::Original(strict_v11),
-            &AuthorizationRules::V11,
-            [],
-        );
-        let mut raise_default = RoomPermissions::from_levels(&strict_pl);
-        raise_default.change_settings = 100;
-        assert!(prepare_permissions_update(&strict_pl, &mod_user, &raise_default).is_err());
-
-        // Room v12+: creator has infinite power, can set 100, never placed in `users`.
-        let mut v12_content = RoomPowerLevelsEventContent::new(&AuthorizationRules::V12);
-        v12_content
-            .events
-            .insert(StateEventType::RoomTombstone.into(), Int::from(100));
-        let mut v12_levels = RoomPowerLevels::new(
-            RoomPowerLevelsSource::Original(v12_content),
-            &AuthorizationRules::V12,
-            [creator.clone()],
-        );
-        v12_levels.users.insert(creator.clone(), Int::from(100));
-        let mut v12_next = RoomPermissions::from_levels(&v12_levels);
-        v12_next.change_settings = 100;
-        let v12_out = prepare_permissions_update(&v12_levels, &creator, &v12_next).unwrap();
-        assert_eq!(v12_out.state_default, Int::from(100));
-        assert!(!v12_out.users.contains_key(&creator));
-        assert_eq!(
-            v12_out.events.get(&StateEventType::RoomTombstone.into()),
-            Some(&Int::from(100))
-        );
-    }
-
-    #[test]
     fn room_join_rule_history_and_alias_parsers() {
         use matrix_sdk::ruma::ServerName;
         use matrix_sdk::ruma::events::room::join_rules::AllowRule;
@@ -7412,7 +7329,7 @@ pub(super) mod tests {
             },
             ManageCmd::SetPermissions {
                 room_id: "!secret_r:example.org".into(),
-                permissions: RoomPermissions::default(),
+                edit: PermissionsEdit::default(),
             },
         ];
         let details = RoomDetails {
