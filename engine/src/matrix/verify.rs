@@ -49,6 +49,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use super::crypto_handle::CryptoHandle;
 use super::on_server::{self, NoState};
 use super::own_keys::{self, OwnKeys};
+use super::own_lists::{DirectChats, NotChanged};
 use super::recovery::{NotPublished, publish};
 use super::{MatrixEvent, RecoveryStatus, Secret, recovery_status};
 use crate::logsafe::Why;
@@ -604,6 +605,7 @@ pub struct Verifier {
     looks: Looks,
     /// The requests that another device of ours has answered.
     elsewhere: Arc<Elsewhere>,
+    direct_chats: DirectChats,
     handlers: Vec<EventHandlerHandle>,
     next_flow: u64,
     running: Option<Running>,
@@ -926,6 +928,7 @@ impl Verifier {
             requests: tx,
             looks: Looks::default(),
             elsewhere,
+            direct_chats: DirectChats::default(),
             handlers: vec![from_device, in_room, steps, secrets, undecrypted],
             next_flow: 0,
             running: None,
@@ -942,6 +945,12 @@ impl Verifier {
     /// Where the look at this device's own keys tells what it found.
     pub(super) fn own_keys(&self) -> own_keys::Found {
         self.own_keys.clone()
+    }
+
+    /// With what the whole session changes its direct chats by.
+    pub(super) fn with_direct_chats(mut self, direct_chats: DirectChats) -> Self {
+        self.direct_chats = direct_chats;
+        self
     }
 
     /// The first sync of the session is through: from a little later on, new messages
@@ -1232,6 +1241,7 @@ impl Verifier {
             peer_verified: false,
             crypto: self.crypto.clone(),
             elsewhere: self.elsewhere.clone(),
+            direct_chats: self.direct_chats.clone(),
             early: None,
             begins: false,
             said_no: false,
@@ -1785,6 +1795,7 @@ struct Flow {
     crypto: CryptoHandle,
     /// The requests that another device of ours has answered.
     elsewhere: Arc<Elsewhere>,
+    direct_chats: DirectChats,
     /// The other side was done before the comparison was over here: how often it was
     /// looked at since our own confirmation.
     early: Option<u32>,
@@ -1905,11 +1916,17 @@ impl Flow {
             // Encrypted, marked as direct, and the other person is invited. Not given up
             // halfway when the user cancels: the chat would be there without its mark. The
             // popup is closed by then, and nothing more is done.
-            None => match rt::timeout(super::requests::STEP, client.create_dm(user_id)).await {
-                Ok(Ok(chat)) => (chat, true),
-                Ok(Err(err)) => return Err(could_not("start a chat with them", &err)),
-                Err(_) => return Err("Starting a chat with them timed out".to_owned()),
-            },
+            None => {
+                let start = self.direct_chats.start(client, user_id);
+                match rt::timeout(super::manage::STEPS, start).await {
+                    Ok(Ok(chat)) => (chat, true),
+                    Ok(Err(NotChanged::NotTaken(err))) => {
+                        return Err(could_not("start a chat with them", &err));
+                    }
+                    Ok(Err(not)) => return Err(not.failed("start a chat with them").could_not()),
+                    Err(_) => return Err("Starting a chat with them timed out".to_owned()),
+                }
+            }
         };
         if self
             .wait_for_join(client, &chat, user_id, made, answers)
@@ -1920,6 +1937,8 @@ impl Flow {
         }
         unless_cancelled(answers, know_member(&chat, user_id)).await?;
         self.show(VerifyStage::Waiting);
+        // (If the chat was forgotten or unmarked meanwhile, the SDK starts another, without its
+        // turn in `direct_chats`, but in the list that the server has.)
         identity
             .request_verification_with_methods(vec![VerificationMethod::SasV1])
             .await

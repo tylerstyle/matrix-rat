@@ -233,6 +233,17 @@ impl CryptoHandle {
         }
     }
 
+    /// Has the SDK take note that the user is out of `room`: the room counts as left from then
+    /// on, before the sync says so. (`Room::leave` of the SDK does it with this, too.)
+    pub(super) async fn room_left(&self, room: &RoomId) {
+        let Some(inner) = self.inner.as_ref().and_then(Weak::upgrade) else {
+            return;
+        };
+        if let Err(err) = inner.room_left(room).await {
+            tracing::warn!(why = %crate::logsafe::kind(&err), "could not note that a room was left");
+        }
+    }
+
     /// The requests of this device to `user` that are still open, by their ids.
     pub(super) async fn asked(&self, user: &UserId) -> Vec<String> {
         let Some(inner) = self.inner.as_ref().and_then(Weak::upgrade) else {
