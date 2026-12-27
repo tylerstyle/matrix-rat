@@ -2768,10 +2768,7 @@ impl App {
                 if info.details.is_none() {
                     info.name = name;
                 }
-                // "Decline" is another question than "Leave".
-                if info.set_kind(kind) {
-                    self.asking.withdraw();
-                }
+                info.set_kind(kind);
             }
             (Some(_), _) => {}
             // Our own leaving closes the view when its answer is there.
@@ -7085,6 +7082,7 @@ mod tests {
         assert!(new_popup(&app).single, "Esc closes the window");
         app.on_event(key(KeyCode::Esc));
         assert_eq!(&*new_popup(&app).message, "hello", "it asks first");
+        app.is_seen();
         app.on_event(key(KeyCode::Esc));
         assert!(app.modal.is_none());
         // An answer about someone who is no longer listed asks nothing.

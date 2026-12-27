@@ -586,7 +586,6 @@ fields!(LoginForm {
     browser_url,
     code,
     no_code,
-    logout_offered,
     no_browser,
     reauth,
     blocked,
@@ -1871,6 +1870,7 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
         &[
             "asking.by_held_key",
             "asking.in_frame",
+            "asking.stays",
             "dragging_splitter",
             "editor_request",
             "images.garbage",
@@ -1988,7 +1988,6 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
             "manage.demo_suggested",
             "manage.leaving",
             "modal.login.error_from_attempt",
-            "modal.login.logout_offered",
             "notes.notes.locked",
             "notes.notes.map",
             "notes.runs",

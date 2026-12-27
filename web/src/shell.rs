@@ -1734,10 +1734,15 @@ impl Shell {
 
     /// The user tapped the page's own text field.
     pub(crate) fn field_tapped(&self) {
-        if !self.stopped()
-            && let Ok(mut app) = self.app.try_borrow_mut()
-        {
+        if self.stopped() {
+            return;
+        }
+        if let Ok(mut app) = self.app.try_borrow_mut() {
             app.field_tapped();
+            if app.take_dirty() {
+                drop(app);
+                self.ask_frame();
+            }
         }
     }
 

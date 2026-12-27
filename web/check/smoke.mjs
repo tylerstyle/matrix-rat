@@ -28093,6 +28093,16 @@ if (sessionUrl && part("new-chat")) {
       await page.key("Escape", "Escape", 27);
       closed.escAsks = await asksAgain();
       closed.keptByEsc = await there();
+      // A tap on the page's own field, at the end of the line, where the caret is.
+      const over = await page.eval(`(() => { const el = document.getElementById("field-text");
+        const r = el.getBoundingClientRect();
+        const x = r.right - 8, y = r.top + r.height / 2;
+        return { x, y, itself: document.elementFromPoint(x, y) === el }; })()`);
+      if (over.itself) await page.tap(over.x, over.y, touchId++);
+      closed.tapGoesOn = over.itself && (await page.waitFor((t) => t.includes("not for") && !t.includes("your message"),
+        "a tap on the field takes the question back", 5000));
+      await page.key("Escape", "Escape", 27);
+      closed.escAsksAnew = await asksAgain();
       await insert(" anybody");
       closed.goesOn = await page.waitFor((t) => t.includes("not for anybody") && !t.includes("your message"),
         "typing on takes the question back", 5000);

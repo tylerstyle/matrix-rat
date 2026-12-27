@@ -10,6 +10,7 @@ use ratatui::text::{Line, Span};
 use super::hit::{HitId, InputTarget};
 use super::modal::{centered, field, popup, row};
 use crate::app::App;
+use crate::app::question::About;
 use crate::keywords::{KeywordsPopup, Pending, confirm_prompt};
 use crate::manage::confirm_keys;
 use crate::scroll;
@@ -40,7 +41,6 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Key
     let inner = popup(frame, app, area, rect, "Notification keywords", footer);
     let theme = app.theme.clone();
     if inner.width < 10 || inner.height < 3 {
-        state.confirm = None;
         return;
     }
     // Where the screen is low, the explanation makes way for the list. It stays when
@@ -88,47 +88,43 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Key
     state
         .place
         .show(rows, 1, state.list.as_ref().map_or(0, Vec::len));
-    let confirm_block: Option<(Vec<String>, Range<u16>)> =
-        state.confirm.as_ref().and_then(|keyword| {
-            let prompt = confirm_prompt(keyword, app.key_bar);
-            let lines = wrap_at_spaces(&prompt, inner.width as usize);
-            let keys_rows =
-                wrap_at_spaces(confirm_keys(&sanitize_line(&prompt)), inner.width as usize).len();
-            let pressed = state.list.as_ref().and_then(|keywords| {
-                let idx = keywords.iter().position(|k| k == keyword)?;
-                let offset = idx.checked_sub(state.place.scroll)?;
-                (offset < rows).then_some(list_top + offset as u16)
-            });
-            // Keep the Add input row (FocusShown) and the confirmed keyword row
-            // (AskedAgainInPlace) uncovered so neither focus nor repeat-tap shifts.
-            let free_start = input_y + 1;
-            let area_h = inner.height.saturating_sub(free_start);
-            let q_rows = match pressed.map(|p| p.saturating_sub(free_start)) {
-                Some(rel) => {
-                    let range = scroll::question_rows(area_h, rel..rel + 1, lines.len());
-                    (free_start + range.start)..(free_start + range.end)
-                }
-                None => {
-                    let take = u16::try_from(lines.len()).unwrap_or(u16::MAX).min(area_h);
-                    inner.height.saturating_sub(take)..inner.height
-                }
-            };
-            // A question stays open only while its key instruction can be read.
-            (q_rows.len() >= keys_rows).then_some((lines, q_rows))
+    let asked = match app.question() {
+        Some(About::Keyword(keyword)) => Some(keyword.clone()),
+        _ => None,
+    };
+    let confirm_block: Option<(Vec<String>, Range<u16>)> = asked.as_ref().and_then(|keyword| {
+        let prompt = confirm_prompt(keyword, app.key_bar);
+        let lines = wrap_at_spaces(&prompt, inner.width as usize);
+        let keys_rows =
+            wrap_at_spaces(confirm_keys(&sanitize_line(&prompt)), inner.width as usize).len();
+        let pressed = state.list.as_ref().and_then(|keywords| {
+            let idx = keywords.iter().position(|k| k == keyword)?;
+            let offset = idx.checked_sub(state.place.scroll)?;
+            (offset < rows).then_some(list_top + offset as u16)
         });
-    if state.confirm.is_some() && confirm_block.is_none() {
-        state.confirm = None;
+        // Keep the Add input row (FocusShown) and the confirmed keyword row
+        // (AskedAgainInPlace) uncovered so neither focus nor repeat-tap shifts.
+        let free_start = input_y + 1;
+        let area_h = inner.height.saturating_sub(free_start);
+        let q_rows = match pressed.map(|p| p.saturating_sub(free_start)) {
+            Some(rel) => {
+                let range = scroll::question_rows(area_h, rel..rel + 1, lines.len());
+                (free_start + range.start)..(free_start + range.end)
+            }
+            None => {
+                let take = u16::try_from(lines.len()).unwrap_or(u16::MAX).min(area_h);
+                inner.height.saturating_sub(take)..inner.height
+            }
+        };
+        // A question stays open only while its key instruction can be read.
+        (q_rows.len() >= keys_rows).then_some((lines, q_rows))
+    });
+    if confirm_block.is_some() {
+        app.question_is_shown();
     }
 
-    draw_list(
-        frame,
-        app,
-        &theme,
-        list,
-        state,
-        list_top,
-        confirm_block.as_ref().map(|(_, q_rows)| q_rows),
-    );
+    let question = (asked.as_deref()).zip(confirm_block.as_ref().map(|(_, q_rows)| q_rows));
+    draw_list(frame, app, &theme, list, state, list_top, question);
 
     if let Some((lines, q_rows)) = confirm_block {
         let style = theme.style(Role::Error);
@@ -141,7 +137,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Key
             );
         }
     } else {
-        let (text, role) = status_text(state, app.key_bar);
+        let (text, role) = status_text(state);
         frame.render_widget(
             Line::from(Span::styled(
                 truncate(&text, inner.width as usize),
@@ -162,8 +158,9 @@ fn draw_list(
     area: Rect,
     state: &mut KeywordsPopup,
     list_top: u16,
-    covered: Option<&Range<u16>>,
+    question: Option<(&str, &Range<u16>)>,
 ) {
+    let covered = question.map(|(_, q_rows)| q_rows);
     let rows = area.height as usize;
     if rows == 0 {
         return;
@@ -229,7 +226,7 @@ fn draw_list(
         app.hits.add(at, HitId::KeywordRow(index));
         if shows_mark {
             let mark = Rect::new(at.right() - mark_width, at.y, mark_width, 1);
-            let asked = state.confirm.as_ref() == Some(keyword);
+            let asked = question.is_some_and(|(about, _)| about == keyword);
             let role = if asked { Role::Error } else { Role::Pill };
             frame.render_widget(Line::from(Span::styled(REMOVE, theme.style(role))), mark);
             app.hits.add(mark, HitId::KeywordRemove(index));
@@ -237,12 +234,9 @@ fn draw_list(
     }
 }
 
-/// The bottom line: the question first, then what is under way, what went wrong, or
-/// how many there are.
-fn status_text(state: &KeywordsPopup, touch: bool) -> (String, Role) {
-    if let Some(keyword) = &state.confirm {
-        return (confirm_prompt(keyword, touch), Role::Error);
-    }
+/// The bottom line, where nothing is asked: what is under way, what went wrong, or how many
+/// there are.
+fn status_text(state: &KeywordsPopup) -> (String, Role) {
     match &state.pending {
         Some((_, Pending::Add(_))) => return ("Adding…".to_owned(), Role::Muted),
         Some((_, Pending::Remove(_))) => return ("Removing…".to_owned(), Role::Muted),
@@ -269,7 +263,6 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     use super::*;
-    use crate::app::question::About;
     use crate::modal::Modal;
 
     fn render_keywords(app: &mut App, w: u16, h: u16) -> String {
