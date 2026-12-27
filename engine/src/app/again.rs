@@ -1249,19 +1249,10 @@ fn log_out_asks_only_where_all_that_is_lost_can_be_read() {
 /// "Log out", highlighted for Enter or `tapped` at the end of the settings, asks with all that is
 /// lost, and logs out.
 fn asks_and_logs_out(size: (u16, u16), bar: bool, loses: Loses, tapped: bool) {
-    let from = match tapped {
-        true => Setting::Theme,
-        false => Setting::Logout,
+    let mut screen = match tapped {
+        true => scrolled_to_log_out(size, bar, loses),
+        false => with_losses(size, bar, Setting::Logout, loses),
     };
-    let mut screen = with_losses(size, bar, from, loses);
-    for _ in 0..80 * usize::from(tapped) {
-        screen.app.on_event(InputEvent::Scroll {
-            column: size.0 / 2,
-            row: 1,
-            lines: 1,
-        });
-        screen.draw();
-    }
     let at = screen.find("Log out");
     let press = |screen: &mut Screen| match tapped {
         true => screen.tap(at.unwrap()),
@@ -1378,6 +1369,106 @@ fn what_a_logout_loses_is_said_in_few_words_too() {
     ] {
         assert_eq!(loses.as_deref(), Some(says));
     }
+}
+
+/// The settings at their end, with the rows as they are for another setting.
+fn scrolled_to_log_out(size: (u16, u16), bar: bool, loses: Loses) -> Screen {
+    let mut screen = with_losses(size, bar, Setting::Theme, loses);
+    for _ in 0..80 {
+        screen.app.on_event(InputEvent::Scroll {
+            column: size.0 / 2,
+            row: 2,
+            lines: 1,
+        });
+        screen.draw();
+    }
+    screen
+}
+
+/// A tap on "Log out" asks wherever Enter on it does. The row keeps its place under the finger
+/// if the question has room there. Where it has to move, nothing else is hit at its old place.
+#[test]
+fn log_out_asks_by_a_tap_wherever_it_asks_by_enter() {
+    let (mut asked, mut moved, mut covered) = (0, 0, 0);
+    for (width, height) in [22, 30, 35, 37, 41, 60, 80]
+        .into_iter()
+        .flat_map(|width| (6..=16).map(move |height| (width, height)))
+    {
+        for loses in LOSES {
+            for bar in [false, true] {
+                let mut entered = with_losses((width, height), bar, Setting::Logout, loses);
+                entered.key(KeyCode::Enter);
+                let mut tapped = scrolled_to_log_out((width, height), bar, loses);
+                let Some(at) = tapped.find("Log out") else {
+                    continue;
+                };
+                tapped.tap(at);
+                let what = format!("{width}x{height}, {bar}, {loses:?}\n{}", tapped.text());
+                let asks = ui::question_words(&tapped.app).is_some();
+                let enter_asks = ui::question_words(&entered.app).is_some();
+                assert_eq!(asks, enter_asks, "{what}");
+                if !asks {
+                    continue;
+                }
+                asked += 1;
+                reads_all_that_is_lost(&tapped, &what);
+                if tapped.find("Log out") != Some(at) {
+                    moved += 1;
+                    covered += usize::from(tap_where_log_out_was(&mut tapped, at, &what));
+                }
+            }
+        }
+    }
+    let what = format!("{asked}, {moved} moved, {covered} of them away");
+    assert!(asked >= 300 && moved < asked / 4 && covered > 0, "{what}");
+}
+
+/// The question has room in the row, which stays, and another tap there answers it.
+#[test]
+fn log_out_stays_under_the_finger_where_its_question_has_room() {
+    for (size, bar) in [((35, 10), false), ((37, 11), false)] {
+        let mut screen = scrolled_to_log_out(size, bar, LOSES[3]);
+        let at = screen.find("Log out").unwrap();
+        screen.tap(at);
+        let what = format!("{size:?}\n{}", screen.text());
+        assert_eq!(screen.find("Log out"), Some(at), "{what}");
+        assert!(ui::question_words(&screen.app).is_some(), "{what}");
+        reads_all_that_is_lost(&screen, &what);
+        screen.sent();
+        screen.app.clicks_apart();
+        screen.tap(at);
+        assert!(logs_out(&screen.sent()), "{what}");
+    }
+}
+
+/// Where the row had to move for the question, words stand at its old place, or a line of the
+/// row does. Another tap there does nothing, or answers.
+fn tap_where_log_out_was(screen: &mut Screen, before: (u16, u16), what: &str) -> bool {
+    let after = screen.find("Log out").unwrap();
+    let its = screen.app.hits.at(after.0, after.1);
+    let there = screen.app.hits.at(before.0, before.1);
+    if there == its {
+        return false;
+    }
+    assert_eq!(there, Some(HitId::Overlay), "{what}");
+    screen.sent();
+    let text = screen.text();
+    for _ in 0..2 {
+        screen.app.clicks_apart();
+        screen.tap(before);
+        let sent = screen.sent();
+        assert!(sent.is_empty(), "{what}: {sent:?}");
+        assert_eq!(screen.text(), text);
+    }
+    // The question is still there, and the row answers it.
+    screen.app.clicks_apart();
+    screen.tap(after);
+    assert!(logs_out(&screen.sent()), "{what}");
+    true
+}
+
+fn logs_out(sent: &[MatrixCmd]) -> bool {
+    sent.iter().any(|cmd| matches!(cmd, MatrixCmd::Logout))
 }
 
 /// In a window of another size what is lost may stand there in short, or in full again: it is
