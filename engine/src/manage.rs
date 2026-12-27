@@ -1943,7 +1943,8 @@ impl std::fmt::Debug for BanPrompt {
     }
 }
 
-/// Inline role picker for a member row (`Admin` / `Moderator` / `Default`).
+/// Inline role picker for a member row (`Admin` / `Moderator` / `Default`, and the level they
+/// have where it is none of these).
 #[derive(Clone)]
 pub struct RoleChooser {
     pub user_id: String,
@@ -1974,14 +1975,26 @@ impl RoleChooser {
         own_level: i64,
         admin_count: usize,
     ) -> Self {
-        let options: Vec<(i64, &'static str)> = [(100, "Admin"), (50, "Moderator"), (0, "Default")]
+        let roles = [(100, "Admin"), (50, "Moderator"), (0, "Default")];
+        let mut options: Vec<(i64, &'static str)> = roles
             .into_iter()
             .filter(|(lvl, _)| own_is_creator || own_level >= *lvl)
             .collect();
-        let selected = options
-            .iter()
-            .position(|(lvl, _)| *lvl == member.power_level)
-            .unwrap_or(0);
+        // The level they have is always one of them, and highlighted: whoever opens the list
+        // and presses Enter changes nothing.
+        let current = member.power_level;
+        let selected = match options.iter().position(|(lvl, _)| *lvl == current) {
+            Some(at) => at,
+            None => {
+                let above = options.iter().filter(|(lvl, _)| *lvl > current).count();
+                let name = roles.iter().find(|(lvl, _)| *lvl == current);
+                // Without a role to give there is no list.
+                if !options.is_empty() {
+                    options.insert(above, (current, name.map_or("Custom", |(_, name)| *name)));
+                }
+                above
+            }
+        };
         Self {
             user_id: member.user_id.clone(),
             name: member.name.clone(),
@@ -2026,6 +2039,8 @@ pub enum Pending {
     /// A direct chat to open, by the number of the request.
     Chat(u64),
     Change(crate::matrix::Change),
+    /// A step on a person, by the number of the request.
+    Step(u64),
     /// Someone who asked to join to be let in, by the number of the request: the next one
     /// can be accepted while this answer is still to come.
     Accept(u64),
@@ -3996,13 +4011,14 @@ mod tests {
     fn only_the_awaited_answer_ends_the_wait() {
         use crate::matrix::Change;
         let mut popup = InfoPopup::new("!r:example.org", "Rats", RoomKind::Room);
-        popup.wait_for(Pending::Change(Change::Kick), "Removing…");
+        popup.wait_for(Pending::Step(2), "Removing…");
         assert!(!popup.answered(Pending::Change(Change::Name)));
+        assert!(!popup.answered(Pending::Step(1)));
         assert!(!popup.answered(Pending::Chat(1)));
         assert!(popup.busy.is_some());
-        assert!(popup.answered(Pending::Change(Change::Kick)));
+        assert!(popup.answered(Pending::Step(2)));
         assert!(popup.busy.is_none() && popup.pending.is_none());
-        assert!(!popup.answered(Pending::Change(Change::Kick)));
+        assert!(!popup.answered(Pending::Step(2)));
     }
 
     #[test]
@@ -4050,9 +4066,13 @@ mod tests {
             ..RoomMember::default()
         };
         let mut chooser = RoleChooser::new(&custom_mod, false, 80, 1);
-        assert_eq!(chooser.options, [(50, "Moderator"), (0, "Default")]);
+        assert_eq!(
+            chooser.options,
+            [(75, "Custom"), (50, "Moderator"), (0, "Default")]
+        );
+        assert_eq!(chooser.chosen(), Some((75, "Custom")));
         assert!(!chooser.needs_last_admin_confirm(50));
-        assert!(chooser.select(1));
+        assert!(chooser.select(2));
         assert_eq!(chooser.chosen(), Some((0, "Default")));
 
         let sole_admin = RoomMember {

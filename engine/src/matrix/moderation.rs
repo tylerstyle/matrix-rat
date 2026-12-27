@@ -823,7 +823,7 @@ async fn forward_media_reupload_within(
 mod tests {
     use super::super::{
         Change, ManageCmd, ManageEvent, MatrixCmd, MatrixEvent, MatrixHandle, MemberRole,
-        RoomDetails, spawn,
+        Membership, RoomDetails, spawn,
     };
     use crate::format;
     use crate::model::{Message, RoomPower};
@@ -1858,9 +1858,10 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 match events.recv().await.expect("worker stopped") {
-                    MatrixEvent::Manage(ManageEvent::Done { change, result, .. })
-                        if change == expected =>
-                    {
+                    MatrixEvent::Manage(
+                        ManageEvent::Done { change, result, .. }
+                        | ManageEvent::StepDone { change, result, .. },
+                    ) if change == expected => {
                         return result;
                     }
                     MatrixEvent::Manage(ManageEvent::Invited { change, result, .. })
@@ -2232,6 +2233,7 @@ mod tests {
 
             // Trying to ban Alice fails cleanly.
             h_b.send(MatrixCmd::Manage(ManageCmd::Ban {
+                request: 1,
                 room_id: room_id.clone(),
                 user_id: alice_id,
                 reason: None,
@@ -2313,6 +2315,7 @@ mod tests {
 
             // Promote Bob to Moderator (50), then reset to Default (0).
             h_a.send(MatrixCmd::Manage(ManageCmd::SetRole {
+                request: 1,
                 room_id: room_id.clone(),
                 user_id: bob_id.clone(),
                 level: 50,
@@ -2333,6 +2336,7 @@ mod tests {
 
             // Ban Bob with a reason.
             h_a.send(MatrixCmd::Manage(ManageCmd::Ban {
+                request: 1,
                 room_id: room_id.clone(),
                 user_id: bob_id.clone(),
                 reason: Some("server integration test".into()),
@@ -2351,6 +2355,7 @@ mod tests {
 
             // Unban Bob -> no longer listed among banned or joined members.
             h_a.send(MatrixCmd::Manage(ManageCmd::Unban {
+                request: 1,
                 room_id: room_id.clone(),
                 user_id: bob_id.clone(),
                 reason: None,
@@ -2369,6 +2374,105 @@ mod tests {
             Some(&bob),
             &cleanup_ids,
             vec![root_a],
+        )
+        .await;
+        if let Err(err) = outcome {
+            std::panic::resume_unwind(err);
+        }
+    }
+
+    /// User info asks for the person again as soon as a step on them is done: what it is told
+    /// is what the step made of them, though the sync may not have brought it yet.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver"]
+    async fn server_details_right_after_a_step_show_what_it_did() {
+        let hs = hs();
+        let alice_user = std::env::var("MATRIX_RAT_TEST_USER").expect("MATRIX_RAT_TEST_USER");
+        let alice_pass =
+            std::env::var("MATRIX_RAT_TEST_PASSWORD").expect("MATRIX_RAT_TEST_PASSWORD");
+        let (root, handle, mut events, _) =
+            login_worker("after-step", &hs, &alice_user, &alice_pass).await;
+        let (bob, bob_id) = login_bob(&hs).await;
+        let room_id = create_room(&handle, &mut events, "matrix-rat after a step", false).await;
+        let cleanup_ids = vec![room_id.clone()];
+
+        let outcome = AssertUnwindSafe(async {
+            invite_and_join_bob(&handle, &mut events, &bob, &room_id, &bob_id).await;
+            let role = |level| ManageCmd::SetRole {
+                request: 1,
+                room_id: room_id.clone(),
+                user_id: bob_id.clone(),
+                level,
+            };
+            let (room, user) = (|| room_id.clone(), || bob_id.clone());
+            let ban = ManageCmd::Ban {
+                request: 1,
+                room_id: room(),
+                user_id: user(),
+                reason: None,
+            };
+            let unban = ManageCmd::Unban {
+                request: 1,
+                room_id: room(),
+                user_id: user(),
+                reason: None,
+            };
+            let kick = ManageCmd::Kick {
+                request: 1,
+                room_id: room(),
+                user_id: user(),
+                reason: None,
+            };
+            // What they are after each: their level and whether they are banned, or nothing.
+            let steps = [
+                (Change::SetRole, role(50), Some((50, false))),
+                (Change::SetRole, role(75), Some((75, false))),
+                (Change::SetRole, role(0), Some((0, false))),
+                (Change::Ban, ban, Some((0, true))),
+                (Change::Unban, unban, None),
+                (Change::Kick, kick, None),
+            ];
+            let mut wrong = Vec::new();
+            for (request, (change, command, expected)) in (70..).zip(steps) {
+                if change == Change::Kick {
+                    invite_and_join_bob(&handle, &mut events, &bob, &room_id, &bob_id).await;
+                }
+                handle.send(MatrixCmd::Manage(command));
+                wait_done(&mut events, change).await.unwrap();
+                handle.send(MatrixCmd::FetchUserProfile {
+                    request,
+                    user_id: bob_id.clone(),
+                    room_id: Some(room_id.clone()),
+                });
+                let profile = tokio::time::timeout(Duration::from_secs(60), async {
+                    loop {
+                        if let MatrixEvent::UserProfile { request: r, result } =
+                            events.recv().await.expect("worker stopped")
+                            && r == request
+                        {
+                            return result.unwrap();
+                        }
+                    }
+                })
+                .await
+                .expect("timed out waiting for the details");
+                let member = profile.room_member.member();
+                let shown = member.map(|m| (m.power_level, m.banned));
+                let known = profile.room_member != Membership::Unknown;
+                if shown != expected || !known {
+                    wrong.push(format!("{change:?}: {shown:?} instead of {expected:?}"));
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:?}");
+        })
+        .catch_unwind()
+        .await;
+
+        cleanup_rooms(
+            vec![(&handle, &mut events, &cleanup_ids)],
+            Some(&bob),
+            &cleanup_ids,
+            vec![root],
         )
         .await;
         if let Err(err) = outcome {
