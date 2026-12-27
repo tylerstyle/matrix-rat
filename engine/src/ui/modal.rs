@@ -911,14 +911,16 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
     }
     // What the selected row does, at the bottom.
     let hint_top = if airy && fits { listed + 1 } else { listed };
-    let asked = asking.then(|| {
+    // It asks while a line of its row is in sight, and leaves those lines free.
+    let row_start = selected_first.max(scroll);
+    let row_end = (selected_last + 1).min(scroll + visible).min(lines.len());
+    let asked = (asking && row_start < row_end).then(|| {
         let words = logout_words(app, in_row, menu.logout_caught, hint_width);
         let rows = words.len() as u16;
         let at = if hint_top + rows <= inner.height {
             hint_top..hint_top + rows
         } else {
-            // (Its label may be above the upper edge.)
-            let pressed = blank + selected_first.saturating_sub(scroll) as u16..listed;
+            let pressed = blank + (row_start - scroll) as u16..blank + (row_end - scroll) as u16;
             scroll::question_rows(inner.height, pressed, words.len())
         };
         (words, at)
