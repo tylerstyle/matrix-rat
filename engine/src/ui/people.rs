@@ -124,6 +124,16 @@ pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut U
             Role::Text
         };
         entries.push(fact(&theme, "In room", parts.join(" · "), role_color, room));
+        // Why nothing is offered that could be done to them there.
+        if info.permissions_pending() {
+            let width = room.saturating_sub(FACT_LABEL).max(1);
+            let text = crate::manage::PERMISSIONS_NOT_YET;
+            let lines = crate::text::wrap_at_spaces(text, width);
+            for (n, line) in lines.into_iter().enumerate() {
+                let label = if n == 0 { "Permissions" } else { "" };
+                entries.push(fact(&theme, label, line, Role::Muted, room));
+            }
+        }
     }
 
     if info.loading && info.profile.is_none() {

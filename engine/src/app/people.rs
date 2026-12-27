@@ -151,9 +151,16 @@ impl App {
         let Some(Modal::RoomInfo(info)) = &self.modal else {
             return;
         };
-        let Some(member) = info.member(row).cloned() else {
+        let Some(mut member) = info.member(row).cloned() else {
             return;
         };
+        if info.details.as_ref().is_some_and(|d| d.permissions_pending) {
+            // What stands there goes by the defaults. User info looks for itself.
+            member.removable = false;
+            member.bannable = false;
+            member.unbannable = false;
+            member.role_editable = false;
+        }
         let room_id = info.room_id.clone();
         let own_is_creator = info.details.as_ref().is_some_and(|d| d.own_is_creator);
         let own_power_level = info.details.as_ref().map_or(0, |d| d.own_power_level);
@@ -337,6 +344,17 @@ impl App {
             self.ask_user_info_again(user_id, ctx_room);
         }
         true
+    }
+
+    /// The power levels of a room are here: who was looked up without them is looked up again.
+    pub(super) fn on_permissions_arrived(&mut self, room_id: &str) {
+        if let Some(Modal::UserInfo(popup)) = &self.modal
+            && popup.room_id.as_deref() == Some(room_id)
+            && popup.permissions_pending()
+        {
+            let user_id = popup.user_id.clone();
+            self.ask_user_info_again(user_id, Some(room_id.to_owned()));
+        }
     }
 
     /// The open details are out of date: what they show stays until the answer.

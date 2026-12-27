@@ -1295,6 +1295,7 @@ fn moderated_on(platform: Platform, size: (u16, u16)) -> Screen {
     screen.app.on_matrix(MatrixEvent::RoomPower {
         room_id: screen.app.rooms[screen.app.active].id.clone(),
         power: RoomPower {
+            levels_known: true,
             own_level: 100,
             can_ban: true,
             can_unban: true,

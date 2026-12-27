@@ -229,6 +229,9 @@ pub struct UserProfile {
     /// Member details & moderation permissions in the context room.
     pub room_member: Membership,
     pub room_name: Option<String>,
+    /// We are in the context room, and its power levels have not arrived yet: that no step on
+    /// them is offered does not mean that none is allowed.
+    pub permissions_pending: bool,
     pub own_is_creator: bool,
     pub own_power_level: i64,
     pub admin_count: usize,
@@ -247,6 +250,7 @@ impl fmt::Debug for UserProfile {
             .field("shared_rooms", &self.shared_rooms.len())
             .field("shared_rooms_incomplete", &self.shared_rooms_incomplete)
             .field("room_member", &self.room_member.kind())
+            .field("permissions_pending", &self.permissions_pending)
             .field("own", &self.own)
             .finish()
     }
@@ -1206,6 +1210,7 @@ async fn fetch_user_profile(
         shared_rooms_incomplete,
         room_member: ctx.member,
         room_name: ctx.room_name,
+        permissions_pending: ctx.permissions_pending,
         own_is_creator: ctx.own_is_creator,
         own_power_level: ctx.own_power_level,
         admin_count: ctx.admin_count,
@@ -1218,6 +1223,7 @@ async fn fetch_user_profile(
 struct ContextRoomInfo {
     member: Membership,
     room_name: Option<String>,
+    permissions_pending: bool,
     own_is_creator: bool,
     own_power_level: i64,
     admin_count: usize,
@@ -1454,10 +1460,11 @@ async fn context_room_info(
         };
     };
     let levels = if state == RoomState::Joined {
-        Some(room.power_levels_or_default().await)
+        room.power_levels().await.ok()
     } else {
         None
     };
+    let permissions_pending = state == RoomState::Joined && levels.is_none();
     let own_pl = levels.as_ref().map(|l| l.for_user(own));
     let own_is_creator = matches!(own_pl, Some(UserPowerLevel::Infinite));
     let own_power_level = own_pl.map_or(0, numeric_level);
@@ -1510,6 +1517,7 @@ async fn context_room_info(
     ContextRoomInfo {
         member: Membership::Member(info),
         room_name: Some(rname),
+        permissions_pending,
         own_is_creator,
         own_power_level,
         admin_count,
@@ -2079,7 +2087,7 @@ fn profile_error(err: &matrix_sdk::Error) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::matrix::left::testing::{BOB, BOB_PICTURE, ME, Server};
     use crate::matrix::spaces::fake::{self, Reply};
@@ -2531,8 +2539,13 @@ mod tests {
             identity: Some(IdentityKey([213; 32])),
             shared_rooms: vec![shared],
             shared_rooms_incomplete: false,
-            room_member: Membership::Unknown,
+            room_member: Membership::Member(RoomMember {
+                user_id: secret_uid.to_owned(),
+                name: secret_name.to_owned(),
+                ..RoomMember::default()
+            }),
             room_name: Some(secret_room.to_owned()),
+            permissions_pending: true,
             own_is_creator: false,
             own_power_level: 0,
             admin_count: 0,
@@ -3765,6 +3778,25 @@ mod tests {
         );
     }
 
+    /// What the details say of `user` in `room`.
+    pub(in crate::matrix) async fn profile_in(
+        client: &Client,
+        user: &str,
+        room: &str,
+    ) -> UserProfile {
+        fetch_user_profile(
+            client,
+            &LeftRooms::default(),
+            user,
+            Some(room),
+            &OwnRoomNames::default(),
+            &MemberSyncCooldown::default(),
+            &SharedRoomChecks::default(),
+        )
+        .await
+        .unwrap()
+    }
+
     /// The details of a person tell three things apart: what they are in the room, that they
     /// are not in it, and that nobody could say.
     #[tokio::test]
@@ -3806,18 +3838,8 @@ mod tests {
         .await;
         let client = fake::client(&server).await;
         let told = async |room: &str| {
-            fetch_user_profile(
-                &client,
-                &LeftRooms::default(),
-                "@bob:localhost",
-                Some(room),
-                &OwnRoomNames::default(),
-                &MemberSyncCooldown::default(),
-                &SharedRoomChecks::default(),
-            )
-            .await
-            .unwrap()
-            .room_member
+            let profile = profile_in(&client, "@bob:localhost", room).await;
+            profile.room_member
         };
         for (room, banned) in [("!joined:localhost", false), ("!banned:localhost", true)] {
             let membership = told(room).await;

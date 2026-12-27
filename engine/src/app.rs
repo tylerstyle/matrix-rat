@@ -8151,8 +8151,12 @@ impl App {
             MatrixEvent::Source { request, result } => self.on_event_source(request, result),
             MatrixEvent::EditHistory { request, result } => self.on_edit_history(request, result),
             MatrixEvent::RoomPower { room_id, power } => {
+                let known = power.levels_known;
                 if let Some(room) = self.rooms.iter_mut().find(|r| r.id == room_id) {
                     room.power = power;
+                }
+                if known {
+                    self.on_permissions_arrived(&room_id);
                 }
             }
             MatrixEvent::RoomBridges { room_id, networks } => {

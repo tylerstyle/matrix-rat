@@ -2054,8 +2054,33 @@ impl App {
         });
     }
 
+    /// While the room's permissions have not arrived, what the selected row says may be done
+    /// to somebody goes by the defaults: neither a step nor a refusal is right then, and that
+    /// is said instead.
+    fn permissions_awaited(&mut self, about: impl FnOnce(&RoomMember) -> bool) -> bool {
+        let Some(Modal::RoomInfo(info)) = &mut self.modal else {
+            return false;
+        };
+        let pending = info.details.as_ref().is_some_and(|d| d.permissions_pending);
+        let step = match info.selected_member() {
+            Some(member) => about(member),
+            None => info.selected_knock_request().is_some(),
+        };
+        if !pending || !step || info.busy.is_some() || info.editing.is_some() {
+            return false;
+        }
+        info.confirm = None;
+        info.ban_prompt = None;
+        info.role_chooser = None;
+        info.error = Some(crate::manage::PERMISSIONS_NOT_YET.to_owned());
+        true
+    }
+
     /// Del on a member: asks first, removes on the second press.
     fn remove_member(&mut self) {
+        if self.permissions_awaited(|member| !member.own) {
+            return;
+        }
         let connected = self.worker_live();
         let offline_reason = self.offline_or_demo_reason();
         let request = self.next_request();
@@ -2113,6 +2138,9 @@ impl App {
     }
 
     fn accept_knock(&mut self) {
+        if self.permissions_awaited(|member| !member.own) {
+            return;
+        }
         let connected = self.worker_live();
         let request = self.next_request();
         let offline_reason = self.offline_or_demo_reason();
@@ -2150,6 +2178,9 @@ impl App {
 
     /// Del on an incoming knock request: asks first, declines on the second press.
     fn decline_knock(&mut self) {
+        if self.permissions_awaited(|member| !member.own) {
+            return;
+        }
         let connected = self.worker_live();
         let offline_reason = self.offline_or_demo_reason();
         let request = self.next_request();
@@ -2190,6 +2221,9 @@ impl App {
     }
 
     fn open_ban_prompt(&mut self) {
+        if self.permissions_awaited(|member| !member.own && !member.banned) {
+            return;
+        }
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
             return;
         };
@@ -2263,6 +2297,9 @@ impl App {
     }
 
     fn unban_member(&mut self) {
+        if self.permissions_awaited(|member| !member.own) {
+            return;
+        }
         let connected = self.worker_live();
         let offline_reason = self.offline_or_demo_reason();
         let request = self.next_request();
@@ -2304,6 +2341,9 @@ impl App {
     }
 
     fn open_role_chooser(&mut self) {
+        if self.permissions_awaited(|_| true) {
+            return;
+        }
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
             return;
         };

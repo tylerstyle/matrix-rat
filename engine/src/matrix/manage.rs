@@ -3038,8 +3038,15 @@ pub(super) async fn power_for_room(room: &Room) -> RoomPower {
     if room.state() != RoomState::Joined {
         return RoomPower::default();
     }
-    let pl = room.power_levels_or_default().await;
-    let own = room.own_user_id();
+    // Not by the defaults, which hold only where the room says so.
+    match room.power_levels().await {
+        Ok(levels) => room_power(&levels, room.own_user_id()),
+        Err(_) => RoomPower::default(),
+    }
+}
+
+/// What `own` may do by these power levels.
+fn room_power(pl: &RoomPowerLevels, own: &UserId) -> RoomPower {
     let own_pl = pl.for_user(own);
     let own_is_creator = matches!(own_pl, UserPowerLevel::Infinite);
     let own_level = match own_pl {
@@ -3059,6 +3066,7 @@ pub(super) async fn power_for_room(room: &Room) -> RoomPower {
         .map(|(u, lvl)| (u.to_string(), i64::from(*lvl)))
         .collect();
     RoomPower {
+        levels_known: true,
         own_level,
         own_is_creator,
         can_redact_other: pl.user_can_redact_event_of_other(own),
@@ -3897,7 +3905,7 @@ async fn watch(
         let mut permissions_pending = false;
         let levels = if joined {
             let read = room.power_levels().await;
-            permissions_pending = matches!(read, Err(matrix_sdk_base::Error::InsufficientData));
+            permissions_pending = read.is_err();
             match read.ok() {
                 Some(levels) => Some(levels),
                 None => Some(room.power_levels_or_default().await),
@@ -5549,6 +5557,54 @@ pub(super) mod tests {
         );
         // Invited since: that is news, and shown.
         assert!(info(asked).await.is_ok());
+        manager.stop();
+    }
+
+    /// Whoever made a room may do everything in it by the defaults. Until its power levels are
+    /// here that is not taken for what holds: neither by the menu and the commands, nor in
+    /// what the two windows about a person are told.
+    #[tokio::test]
+    async fn what_may_be_done_is_not_known_before_the_power_levels_are_here() {
+        use crate::matrix::spaces::fake;
+
+        let bob = || {
+            let content = serde_json::json!({ "membership": "join" });
+            fake::state("m.room.member", "@bob:localhost", content)
+        };
+        let content = serde_json::json!({ "users": { fake::ME: 100 } });
+        let levels = fake::state("m.room.power_levels", "", content);
+        let server = fake::Server::start(serde_json::json!({ "join": {
+            "!new:localhost": fake::joined(false, vec![bob()]),
+            "!known:localhost": fake::joined(false, vec![bob(), levels]),
+        } }))
+        .await;
+        let client = fake::client(&server).await;
+        let (mut manager, mut received) = commands(&client, &LeftRooms::default()).await;
+        for (id, known) in [("!new:localhost", false), ("!known:localhost", true)] {
+            let room = client.get_room(&RoomId::parse(id).unwrap()).unwrap();
+            let power = power_for_room(&room).await;
+            assert_eq!(power.levels_known, known, "{id}");
+            let own = client.user_id().map(|own| own.as_str());
+            assert_eq!(power.can_kick_user(own, "@bob:localhost"), known, "{id}");
+
+            let profile =
+                crate::matrix::people::tests::profile_in(&client, "@bob:localhost", id).await;
+            assert_eq!(profile.permissions_pending, !known, "{id}");
+            let member = profile.room_member.member().expect("a member");
+            assert_eq!(member.removable && member.role_editable, known, "{id}");
+            assert_eq!(member.removable || member.bannable, known, "{id}");
+
+            manager.handle(ManageCmd::Info { room_id: id.into() });
+            let details = loop {
+                match next_manage(&mut received).await {
+                    ManageEvent::Info { room_id, result } if room_id == id => {
+                        break result.unwrap();
+                    }
+                    _ => {}
+                }
+            };
+            assert_eq!(details.permissions_pending, !known, "{id}");
+        }
         manager.stop();
     }
 

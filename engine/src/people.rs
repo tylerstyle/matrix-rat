@@ -201,6 +201,13 @@ impl UserInfoPopup {
         }
     }
 
+    /// They were looked up before the room's power levels arrived: what may be done to them
+    /// there is not known.
+    pub fn permissions_pending(&self) -> bool {
+        let pending = |profile: &UserProfile| profile.permissions_pending;
+        self.profile.as_ref().is_some_and(pending)
+    }
+
     pub fn display_name(&self) -> String {
         if let Some(name) = self
             .profile

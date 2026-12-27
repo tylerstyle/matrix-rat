@@ -71,7 +71,9 @@ impl App {
             return;
         }
         if !message.own && !room.power.can_redact_other {
-            self.show_toast("You do not have permission to delete other people's messages");
+            let why = "You do not have permission to delete other people's messages";
+            let why = room.refusal(why);
+            self.show_toast(why);
             return;
         }
         let Some(item) = message.item.clone().or_else(|| {
@@ -96,7 +98,13 @@ impl App {
             return;
         };
         let Some(user_id) = Self::can_ban_sender(room, message, self.user_id.as_deref()) else {
-            self.show_toast("You cannot ban that member");
+            let why = "You cannot ban that member";
+            // (That we cannot ban ourselves does not depend on the room.)
+            let why = match message.own {
+                true => why.to_owned(),
+                false => room.refusal(why),
+            };
+            self.show_toast(why);
             return;
         };
         let room_id = room.id.clone();
@@ -246,7 +254,8 @@ impl App {
             return;
         };
         if !room.power.can_pin {
-            self.show_toast("You do not have permission to pin messages");
+            let why = room.refusal("You do not have permission to pin messages");
+            self.show_toast(why);
             return;
         }
         let Some(message) = self.messages().get(index) else {
@@ -850,6 +859,7 @@ mod tests {
         member_levels.insert(BOB.into(), 0);
         member_levels.insert(CAROL.into(), 50);
         RoomPower {
+            levels_known: true,
             own_level: 100,
             own_is_creator: false,
             can_redact_other: redact,
