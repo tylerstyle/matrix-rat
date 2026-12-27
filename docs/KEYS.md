@@ -265,7 +265,7 @@ Three things change with it:
 
 ## In the browser
 
-Browsers keep some keys for themselves, most of them `Ctrl-N`. Use the command palette for those. Not
+Browsers keep some keys for themselves, `Ctrl-N` among them. Use the command palette for those. Not
 there at all: quitting and suspending, `Ctrl-G`, `Alt-V`, `Alt-I`, `O`, `W` and `L`. `Alt-M` and `Alt-L`
 work once **Record voice messages** is on in the settings. For phones, the key bar, and accents on a Mac
 see [BROWSER.md](BROWSER.md).

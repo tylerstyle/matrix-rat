@@ -227,9 +227,9 @@ goes nowhere until you pause for three seconds or click. That way it does not en
 
 If you are offline, messages wait and go out once you are back, even after a restart.
 
-On a `✕`, press `Enter` to try again or `Del` to throw it away. The text comes back into the message box.
-An edit, a deletion or a reaction can fail in the same way, also on somebody else's message. **Until you
-have dealt with it, what you send after it in that room waits.**
+On a `✕`, press `Enter` to try again or `Del` to throw it away. A text then comes back into the message
+box, a file or a poll does not. An edit, a deletion or a reaction can fail in the same way, also on
+somebody else's message. **Until you have dealt with it, what you send after it in that room waits.**
 
 If your session ends for good while messages wait, because you signed it out from another device, say, they
 are not sent. After the next login with the same account, each text is a draft in its room again. Files,
@@ -409,7 +409,7 @@ settings turns this off. Encrypted messages are found once their keys are there.
 **Remind me…** in a message's menu offers 20 minutes, 1 hour, 3 hours, tomorrow at 9:00 and a week. Or type a
 time: `45m`, `2h`, `3d`, `1w`, `17:30`, `tomorrow 8:00`, `2026-12-24 18:00`.
 
-A due reminder shows in the bottom line and as a notification. One that came due while matrix-rat was not
+A due reminder shows in the bottom line, and as a notification if you have those on. One that came due while matrix-rat was not
 running shows at the next start.
 
 The list is on this machine only and holds up to 500 messages. It notes which messages they are, not what they
