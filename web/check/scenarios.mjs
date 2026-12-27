@@ -17,6 +17,9 @@ const SCENARIOS = {
   "joins-a-lively-room": { parts: ["joins-a-lively-room"] },
   "written-while-offline": { parts: ["written-while-offline"] },
   "another-account-after-a-logout": { parts: ["logs-out", "logs-in-after"], forgets: true },
+  "waits-as-the-session-ends": {
+    parts: ["ends-as-two-wait", "another-in-between", "logs-in-again", "starts-once-more"],
+  },
 };
 
 const stopWith = (why) => {
