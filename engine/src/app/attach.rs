@@ -959,6 +959,8 @@ impl App {
                 // The command stays for fixing if not all of it could be attached.
                 if self.attach_files(files) == wanted {
                     self.restore_draft();
+                    // The Enter that ran the command does not send the file, too.
+                    self.enter_may_be_down();
                 }
             }
             Err(reason) => self.show_toast(reason),
@@ -2162,6 +2164,7 @@ mod tests {
 
     #[test]
     fn the_upload_command_with_tab_completion_keeps_the_draft() {
+        let clock = crate::time::given::GivenClock::start();
         let scratch = Scratch::new("app-command");
         let cat = scratch.file("photos/cat picture.png", b"12345");
         scratch.file("photos/car.png", b"1");
@@ -2199,6 +2202,8 @@ mod tests {
         assert_eq!(paths(&app), std::slice::from_ref(&cat));
         assert_eq!(app.composer.text(), "my caption");
         assert!(sent(&mut commands).is_empty());
+        // (Another press, and not the same one held down.)
+        clock.pass(crate::verify::GUARD);
         app.on_event(key(KeyCode::Enter));
         let commands_sent = sent(&mut commands);
         assert_eq!(commands_sent.len(), 1);

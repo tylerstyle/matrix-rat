@@ -365,7 +365,9 @@ terminal tells a held key from one that is pressed again, no question at all is 
 that asked it, be it `Enter`, `Del` or another, and a held `o`, `O` or `s` opens a picture or file,
 closes the picture, or saves, once. An `Enter` that closed a window, began a reply or
 opened a room does not send what stands in the message box, nor run a command there, while it is
-still down; the next one does, in the same way.
+still down; the next one does, in the same way. So it is in the terminal with the `Enter` that
+started the app, brought it back with `fg` or ended the editor, and with the one that ran
+`/upload`: the file waits to be sent by another.
 
 A double click, or a tap that lands twice, answers no question either: another click at the same
 place, or on the same button, counts 0.7 seconds after the one that asked. Elsewhere it counts at
