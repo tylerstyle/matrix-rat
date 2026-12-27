@@ -112,7 +112,7 @@ pub struct Limits {
 }
 
 impl Limits {
-    /// Bounds for browser voice recording (`PLAN.md` §6.1: 10-minute auto-stop, 16 MiB cap).
+    /// Bounds for browser voice recording (10-minute auto-stop, 16 MiB cap).
     pub const fn browser() -> Self {
         Self {
             start: Duration::from_secs(10),

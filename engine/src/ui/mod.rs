@@ -1967,7 +1967,7 @@ mod tests {
         insta::assert_snapshot!(render(&mut app, 70, 20));
     }
 
-    /// Several messages of one person in a row (PLAN §6.1): each further one starts with
+    /// Several messages of one person in a row: each further one starts with
     /// a muted dot under the header's `●`, on its first line only. A reaction row between
     /// two of them changes nothing, a reply in a run has the dot in front of its quote,
     /// and after the "new" line the sender's header comes again. Without colours

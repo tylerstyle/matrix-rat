@@ -1,4 +1,4 @@
-# Tools for the browser's build (docs/WEB-PHASE-2.md §5), all from nixpkgs. In web/:
+# Tools for the browser's build (docs/developers/WEB-PHASE-2.md §5), all from nixpkgs. In web/:
 #
 #   nix-shell --run 'trunk build --release --cargo-profile web'
 #   nix-shell --arg browser false ...     # without chromium and node (the headless check's)

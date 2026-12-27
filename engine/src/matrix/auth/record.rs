@@ -1,4 +1,4 @@
-//! The browser's saved session (docs/WEB-PHASE-2.md §2, "Stores, session and login"):
+//! The browser's saved session (docs/developers/WEB-PHASE-2.md §2, "Stores, session and login"):
 //! the record `mr.session` in `localStorage`, the passphrase of its stores in
 //! `mr.passphrase`, the names of the stores, and which IndexedDB databases are ours and
 //! no longer in use.

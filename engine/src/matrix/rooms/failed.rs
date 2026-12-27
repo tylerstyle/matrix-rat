@@ -949,7 +949,7 @@ async fn failed_changes_can_be_retried_or_discarded() {
     // keeps (`unredacted_item`) is the text from before the edit; aborting the deletion
     // (`unredact`) puts that copy back without resolving the edits again. The edit is
     // still on the server and in the event cache: reopening the room, or a restart,
-    // shows it again. Left as it is for 1.1 (matrix-agy's review of send-retry, §3).
+    // shows it again. Left as it is on the reviewer's advice.
     assert!(
         back.body == edited || back.body == original,
         "its text is back: {:?}",

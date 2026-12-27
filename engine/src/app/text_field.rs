@@ -1,4 +1,4 @@
-//! The engine's side of a shell's own text field (the browser's, docs/WEB-PHASE-2.md §3):
+//! The engine's side of a shell's own text field (the browser's, docs/developers/WEB-PHASE-2.md §3):
 //! the text target the field mirrors ([`App::text_focus`]), what is typed there
 //! ([`InputEvent::Edit`], a path of its own, not a paste's) and the shell's buttons
 //! ([`ShellCommand`]). The terminal has no such field: natively only the tests come here.

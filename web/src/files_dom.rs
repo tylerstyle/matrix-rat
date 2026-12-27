@@ -1,4 +1,4 @@
-//! Browser file I/O (docs/WEB-PHASE-2.md §4): the hidden `<input type="file">` picker,
+//! Browser file I/O (docs/developers/WEB-PHASE-2.md §4): the hidden `<input type="file">` picker,
 //! bounded sequential reading of picked/pasted/dropped `File` objects into
 //! `App::on_files_for`,
 //! and `Blob` + `<a download>` downloads with delayed object-URL revocation.

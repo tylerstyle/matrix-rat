@@ -2,7 +2,7 @@
 //! it replaces on a resize, ratzilla #192; and it has only `keydown` and the mouse).
 //! Keys and paste on the document, the pointer, touch and wheel on `#term`, which stays
 //! when ratzilla rebuilds the grid inside it; the window's size and focus; the colour
-//! scheme (docs/WEB-PHASE-2.md §2).
+//! scheme (docs/developers/WEB-PHASE-2.md §2).
 
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
@@ -366,7 +366,7 @@ impl ViewportWatch {
 
 /// Tracks `window.visualViewport` so `body` (and therefore `#term` and `#field`)
 /// follows mobile soft keyboards while keeping full layout size during pinch-zoom
-/// (docs/WEB-PHASE-2.md §3). Gives the [`ViewportWatch`] its listeners share, for the
+/// (docs/developers/WEB-PHASE-2.md §3). Gives the [`ViewportWatch`] its listeners share, for the
 /// checks without an event; `None` in a browser without a visual viewport.
 ///
 /// Installed BEFORE `DomBackend::new_by_id("term")` so:
@@ -787,7 +787,7 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
     shell.arm_dpr_watch();
 
     // Native text field (#field-text, #field-line, #field-secret) and Send button (#field-send)
-    // (step 15 / Task 129, docs/WEB-PHASE-2.md §3).
+    // (step 15 / Task 129, docs/developers/WEB-PHASE-2.md §3).
     let [secret, shown_secret] = shell.field().secrets();
     let field_targets: [EventTarget; 4] = [
         shell.field().textarea().clone().into(),

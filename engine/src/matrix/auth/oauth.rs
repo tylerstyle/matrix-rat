@@ -1,4 +1,4 @@
-//! Logging in by the browser with OAuth 2.0, by redirect (docs/WEB-PHASE-2.md §2): the
+//! Logging in by the browser with OAuth 2.0, by redirect (docs/developers/WEB-PHASE-2.md §2): the
 //! page goes to the account service, which sends the browser back to the page's own
 //! address with `?code=…&state=…` (or `?error=…`).
 //!
@@ -603,7 +603,7 @@ pub(crate) enum NotWhoAmI {
 
 /// Who the access token is for: the account and the device, from `/account/whoami`'s
 /// answer. The session's stores are made for this device, whichever the login asked
-/// for (a server may give another: docs/WEB-PHASE-2.md §2, a new device's fresh store).
+/// for (a server may give another: docs/developers/WEB-PHASE-2.md §2, a new device's fresh store).
 pub(crate) fn read_whoami(body: &str) -> Result<(OwnedUserId, String), NotWhoAmI> {
     #[derive(Deserialize)]
     struct WhoAmI {

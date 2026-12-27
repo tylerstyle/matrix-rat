@@ -13,7 +13,7 @@ Optionally also checks `--expect-wasm-opt <version>` against `web/Trunk.toml`'s
 binary in PATH reports that same version.
 
 Exits non-zero with a message naming every checked location on any mismatch, so a
-`cargo update` cannot quietly produce a broken page (docs/WEB-PHASE-2.md §5).
+`cargo update` cannot quietly produce a broken page (docs/developers/WEB-PHASE-2.md §5).
 """
 
 from __future__ import annotations

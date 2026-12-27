@@ -1,5 +1,5 @@
-//! Pure rules for the native HTML text field and Send button (docs/WEB-PHASE-2.md §3,
-//! "The composer as a native text field" and "The Send button").
+//! Pure rules for the native HTML text field and Send button (docs/developers/WEB-PHASE-2.md §3,
+//! "The Send button and the native text field").
 //!
 //! Built and tested natively in `cargo test --workspace`:
 //! - Visibility setting (`mr.text_field` = `"auto"` | `"always"` | `"never"`).
@@ -364,7 +364,7 @@ pub fn overlay_field_scale(font_px: u8) -> (u8, f64, f64) {
     }
 }
 
-/// When and how the native HTML text field is shown (docs/WEB-PHASE-2.md §3, Task 129).
+/// When and how the native HTML text field is shown (docs/developers/WEB-PHASE-2.md §3, Task 129).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FieldMode {
     /// An invisible field over the focused text cells: the phones' on coarse pointers and
@@ -835,7 +835,7 @@ fn is_native_field_editing_chord(event: KeyEvent) -> bool {
 }
 
 /// Routes a `keydown` that occurred while the native text field has focus
-/// (docs/WEB-PHASE-2.md §3).
+/// (docs/developers/WEB-PHASE-2.md §3).
 ///
 /// - While composing (IME) or when `keyCode == 229` / `"Unidentified"`, leaves the event
 ///   native without consuming the key bar's latch so `beforeinput` can intercept soft

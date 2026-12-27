@@ -1,4 +1,4 @@
-// matrix-rat's service worker (docs/WEB-PHASE-2.md §5, "The service worker"), written by
+// matrix-rat's service worker (docs/developers/WEB-PHASE-2.md §5, "The service worker"), written by
 // hand. It keeps the app's own files of one build in a cache named for that build and
 // answers the requests for exactly those files from it, so the app starts without the
 // network (Matrix itself needs it). Every other request (the homeserver's, another
@@ -427,7 +427,7 @@ self.addEventListener("pushsubscriptionchange", (event) => {
   );
 });
 
-// Notifications while the app is open (docs/WEB-PHASE-2.md §2): a click closes the
+// Notifications while the app is open (docs/developers/WEB-PHASE-2.md §2): a click closes the
 // notification, probes top-level in-scope windows to find the one owning the live session
 // (opening SCOPE if none owns it, with nothing of the room in the URL: for a push's
 // notification, its room's opaque tag in the fragment, which the page reads), focuses

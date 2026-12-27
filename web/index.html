@@ -2,10 +2,10 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <!-- First, so it covers everything after it. A meta element because GitHub Pages
-         sends no headers of ours (docs/WEB-PHASE-2.md §5); frame-ancestors cannot be set
-         this way, so the page refuses to run in a frame itself. Scripts: trunk's loader
-         is moved into a file of its own by tools/post_build.py; 'wasm-unsafe-eval' lets
+    <!-- First, so it covers everything after it. A meta element, so that it holds on a
+         server that sends no such header (docs/developers/WEB-PHASE-2.md §5); frame-ancestors
+         cannot be set this way, so the page refuses to run in a frame itself. Scripts:
+         trunk's loader is moved into a file of its own by tools/post_build.py; 'wasm-unsafe-eval' lets
          the page compile its wasm. Cell styles use CSSOM style.setProperty (no
          style-src-attr inline allowance). worker-src: the service worker, sw.js.
          media-src blob:: voice and audio messages play from a Blob of their bytes. -->

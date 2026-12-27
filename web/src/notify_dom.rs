@@ -1,5 +1,6 @@
 //! Showing browser notifications, clearing them when a room is opened, and receiving
-//! clicks / session-owner probes from the service worker (`sw.js`, docs/WEB-PHASE-2.md §2).
+//! clicks / session-owner probes from the service worker (`sw.js`,
+//! docs/developers/WEB-PHASE-2.md §2).
 //!
 //! Primary path: `ServiceWorkerRegistration.showNotification` (required by Android
 //! Chrome, which refuses `new Notification` in a page), passing the bundled 192 px app

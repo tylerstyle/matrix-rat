@@ -109,7 +109,7 @@ all of them, and older versions most.
 - **`--media-dir` and `--send-dir` refuse a folder of another user** of the machine (root is fine).
 - **What looks like a room's address** is only looked for among addresses, never among names.
 
-All of it is described in [docs/AUTOMATION.md](AUTOMATION.md).
+All of it is described in [docs/AUTOMATION.md](../AUTOMATION.md).
 
 ## Good to know
 

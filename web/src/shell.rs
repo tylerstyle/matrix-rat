@@ -1,4 +1,4 @@
-//! The loop: one thread, no runtime of our own (docs/WEB-PHASE-2.md §2, "The loop").
+//! The loop: one thread, no runtime of our own (docs/developers/WEB-PHASE-2.md §2, "The loop").
 //!
 //! [`Shell`] holds the app and the grid. Each thing that happens (a key, a click, the
 //! tick, a search timer, the colour scheme) is a [`Work`], handed to [`Shell::run`] by
@@ -837,7 +837,7 @@ impl Shell {
         // Pin `body` to `visualViewport` and apply initial `--mr-font-size` BEFORE
         // `DomBackend::new_by_id("term")`, so ratzilla measures `#term` at the right
         // visual-viewport, font size, and text-field height on startup and on every resize
-        // (docs/WEB-PHASE-2.md §3).
+        // (docs/developers/WEB-PHASE-2.md §3).
         let initial_text_size = app.text_size();
         dom::apply_text_size(initial_text_size);
         let viewport_watch =
@@ -2098,7 +2098,7 @@ impl Shell {
         self.sync_field(GestureFocus::None, true);
     }
 
-    /// Whether the app handles `key` in its current screen (docs/WEB-PHASE-2.md §2).
+    /// Whether the app handles `key` in its current screen (docs/developers/WEB-PHASE-2.md §2).
     pub(crate) fn binds(&self, key: KeyEvent) -> bool {
         self.app.try_borrow().is_ok_and(|app| app.binds(key))
     }

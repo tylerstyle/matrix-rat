@@ -168,7 +168,7 @@ impl App {
             let shown = files::safe_name(&file.name);
             let limit = files::browser_download_limit(self.coarse_pointer);
             // The page holds a browser download until it is saved (100 MB on phones,
-            // 250 MB on desktop; docs/WEB-PHASE-2.md §4): refuse above `limit` before
+            // 250 MB on desktop; docs/developers/WEB-PHASE-2.md §4): refuse above `limit` before
             // starting the fetch when the sender stated a size. Files without a stated
             // size are bounded while streaming in the worker and re-checked on arrival.
             if let Some(size) = file.size
@@ -256,7 +256,7 @@ impl App {
                     return;
                 }
                 // `open: true` downloads too: opening needs a gesture, and the finished
-                // download has none (docs/WEB-PHASE-2.md §4).
+                // download has none (docs/developers/WEB-PHASE-2.md §4).
                 self.show_toast(format!("Downloading {name}"));
                 self.os_requests.push(OsRequest::Download {
                     name,
