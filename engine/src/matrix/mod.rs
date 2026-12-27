@@ -38,6 +38,7 @@ mod late_devices;
 mod late_members;
 mod latest;
 mod left;
+mod levels;
 mod manage;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod many_rooms;
@@ -121,7 +122,7 @@ pub use devices::{
     BackupUpload, DevicesCmd, DevicesEvent, ServerBackup, Session, SessionList, SessionTrust,
     SignOutOutcome,
 };
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzzing"))]
 pub use directory::PreviewJoinRule;
 pub use directory::{DirectoryPage, PreviewMembership, PublicRoom, RoomPreview};
 pub(crate) use drafts::{below_stored, holds};
@@ -129,7 +130,7 @@ pub(crate) use drafts::{below_stored, holds};
 pub use emotes::EmotePack;
 pub(crate) use emotes::clean_shortcode;
 pub use emotes::{CustomEmoji, EmoteCatalog, MAX_SHORTCODE_LEN, StickerItem, is_valid_mxc};
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzzing"))]
 pub use grant::CodeData;
 pub use grant::{GrantEnd, GrantStep, GrantSupport};
 pub use identity::{IdentityCmd, IdentityEvent, OWN_REPLACED, Watch as IdentityWatch};
@@ -144,8 +145,9 @@ pub use keywords::{KeywordsCmd, KeywordsEvent, MAX_KEYWORDS, shown_keywords};
 #[cfg(any(test, feature = "fuzzing"))]
 pub use manage::RoomSettingsPower;
 pub use manage::{
-    Change, ManageCmd, ManageEvent, MemberRole, NotifyLevel, RoomDetails, RoomHistory,
-    RoomImagePackInfo, RoomJoinRule, RoomKnockRequest, RoomMember, RoomPermissions, RoomRetention,
+    Change, ManageCmd, ManageEvent, MemberRole, NotifyLevel, PermissionsEdit, RoomDetails,
+    RoomHistory, RoomImagePackInfo, RoomJoinRule, RoomKnockRequest, RoomMember, RoomPermissions,
+    RoomRetention,
 };
 pub use notify::{FRESH as NOTICE_FRESH, Notice};
 pub use push::{PushCmd, PushEvent};
@@ -155,7 +157,8 @@ pub(crate) use big_upload::noted_name;
 pub use big_upload::{BigUploadCmd, BigUploadState, BigUploadUpdate, Interrupted, WaitingFile};
 pub(crate) use paging::PageError;
 pub use people::{
-    OwnProfile, OwnProfileAction, UserProfile, UserSharedRoom, UserVerifyStatus, fallback_localpart,
+    Membership, OwnProfile, OwnProfileAction, UserProfile, UserSharedRoom, UserVerifyStatus,
+    fallback_localpart,
 };
 pub use saved::{MAX_FETCH as SAVED_MAX_FETCH, SavedCmd, SavedEvent};
 #[cfg(target_family = "wasm")]
@@ -167,7 +170,7 @@ pub use search_history::HistoryRun;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use session::PlainHttp;
 pub use session::{ReauthKind, ReauthTarget};
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzzing"))]
 pub use source::EditVersion;
 pub use source::{
     EDIT_HISTORY_BUDGET, EditHistory, EditHistoryStop, EventSource, MAX_EDIT_PAGES,
@@ -8774,6 +8777,16 @@ mod tests {
         assert_eq!(
             format!("{event:?}"),
             "Manage(Access(request 6, listed ok: false, guests ok: true))"
+        );
+        let event = MatrixEvent::Manage(ManageEvent::StepDone {
+            request: 7,
+            room_id: "!room:example.org".into(),
+            change: Change::Ban,
+            result: Err("refused by example.org".into()),
+        });
+        assert_eq!(
+            format!("{event:?}"),
+            "Manage(StepDone(request 7, Ban, ok: false))"
         );
         // Push while the browser app is closed: no key, no address, no server's words.
         let command = MatrixCmd::Push(PushCmd::Unregister {

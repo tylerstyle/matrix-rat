@@ -5442,7 +5442,7 @@ fn draw_permissions_subview(
     theme: &Theme,
     area: Rect,
     info: &InfoPopup,
-    draft: &crate::matrix::RoomPermissions,
+    draft: &crate::matrix::PermissionsEdit,
     selected: usize,
     error: Option<&str>,
 ) {
@@ -5528,7 +5528,7 @@ fn draw_permissions_subview(
     {
         let r = row(inner, list_y + offset as u16);
         let is_sel = selected == row_idx;
-        let val = action.get(draft);
+        let val = action.get(&draft.next);
         let mut x = r.x;
         let marker = if is_sel { "› " } else { "  " };
         let label = format!("{:<17}", action.label());
@@ -5680,6 +5680,7 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     use super::*;
+    use crate::app::question::About;
     use crate::matrix::RoomDetails;
     use crate::modal::Modal;
 
@@ -6274,7 +6275,7 @@ mod tests {
         details: RoomDetails,
         subview: SettingSubview,
         platform: crate::platform::Platform,
-        info_error: Option<&str>,
+        (info_error, asks_to_delete): (Option<&str>, Option<&str>),
         screen_w: u16,
         screen_h: u16,
     ) -> (App, Rect, Vec<String>) {
@@ -6286,6 +6287,9 @@ mod tests {
         info.setting_view = Some(subview);
         info.error = info_error.map(str::to_owned);
         app.modal = Some(Modal::RoomInfo(Box::new(info)));
+        if let Some(address) = asks_to_delete {
+            app.set_window_asks(Some(About::Address(address.to_owned())));
+        }
         let mut terminal = Terminal::new(TestBackend::new(screen_w, screen_h)).unwrap();
         terminal
             .draw(|frame| crate::ui::draw(frame, &mut app))
@@ -6318,7 +6322,8 @@ mod tests {
         screen_w: u16,
         screen_h: u16,
     ) -> (App, Rect, Vec<String>) {
-        render_setting_subview_with_info_error(details, subview, platform, None, screen_w, screen_h)
+        let says = (None, None);
+        render_setting_subview_with_info_error(details, subview, platform, says, screen_w, screen_h)
     }
 
     fn assert_subview_hits_inside(app: &App, inner: Rect, ctx: &str) {
@@ -6397,7 +6402,7 @@ mod tests {
     fn a_button_tab_reaches_in_a_room_setting_is_drawn_at_every_width_of_a_phone() {
         use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
         use crate::lineedit::LineEdit;
-        use crate::matrix::RoomPermissions;
+        use crate::matrix::PermissionsEdit;
         use crate::platform::Platform;
 
         let focused = |app: &App| -> Option<usize> {
@@ -6483,7 +6488,7 @@ mod tests {
                     "permissions",
                     2,
                     SettingSubview::Permissions {
-                        draft: RoomPermissions::default(),
+                        draft: PermissionsEdit::default(),
                         selected: 0,
                         error: None,
                     },
@@ -6614,7 +6619,7 @@ mod tests {
     #[test]
     fn every_room_setting_subview_stays_usable_in_short_windows() {
         use crate::lineedit::LineEdit;
-        use crate::matrix::{KnownRules, RoomPermissions};
+        use crate::matrix::{KnownRules, PermissionsEdit};
         use crate::platform::Platform;
 
         let sample_spaces = vec![
@@ -7044,17 +7049,18 @@ mod tests {
                     if with_local_err {
                         details.local_aliases_error = Some("Alias fetch failed".into());
                     }
-                    let (app, inner, lines) = render_setting_subview(
+                    let (app, inner, lines) = render_setting_subview_with_info_error(
                         details,
                         SettingSubview::Addresses {
                             input: LineEdit::default(),
                             focus: 0,
                             selected: 3,
-                            confirm_delete: Some("#local:example.org".into()),
+                            confirm_delete: None,
                             error: None,
                             notice: None,
                         },
                         Platform::Terminal,
+                        (None, Some("#local:example.org")),
                         w,
                         h,
                     );
@@ -7101,12 +7107,12 @@ mod tests {
                             input: LineEdit::default(),
                             focus: 0,
                             selected: 3,
-                            confirm_delete: Some("#local:example.org".into()),
+                            confirm_delete: None,
                             error: error.map(str::to_owned),
                             notice: None,
                         },
                         Platform::Terminal,
-                        Some("Old room error"),
+                        (Some("Old room error"), Some("#local:example.org")),
                         w,
                         h,
                     );
@@ -7180,7 +7186,7 @@ mod tests {
                     let (app, inner, lines) = render_setting_subview(
                         base.clone(),
                         SettingSubview::Permissions {
-                            draft: RoomPermissions::default(),
+                            draft: PermissionsEdit::default(),
                             selected: sel,
                             error: None,
                         },
@@ -7227,7 +7233,7 @@ mod tests {
                         let (app, inner, lines) = render_setting_subview(
                             ro.clone(),
                             SettingSubview::Permissions {
-                                draft: RoomPermissions::default(),
+                                draft: PermissionsEdit::default(),
                                 selected: sel,
                                 error: None,
                             },
@@ -7525,11 +7531,12 @@ mod tests {
                 input: LineEdit::default(),
                 focus: 0,
                 selected: 3,
-                confirm_delete: Some(long_alias.to_owned()),
+                confirm_delete: None,
                 error: None,
                 notice: None,
             });
             app.modal = Some(Modal::RoomInfo(Box::new(info)));
+            app.set_window_asks(Some(About::Address(long_alias.to_owned())));
             let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
             terminal
                 .draw(|frame| crate::ui::draw(frame, &mut app))
@@ -7579,14 +7586,7 @@ mod tests {
                     .rect_of(hit(Click::AddressDeleteLocal(3)))
                     .expect("delete button")
             });
-            let Some(Modal::RoomInfo(info)) = &mut app.modal else {
-                panic!("roominfo closed");
-            };
-            let Some(SettingSubview::Addresses { confirm_delete, .. }) = &mut info.setting_view
-            else {
-                panic!("addresses closed");
-            };
-            *confirm_delete = Some(long_alias.to_owned());
+            app.set_window_asks(Some(About::Address(long_alias.to_owned())));
             terminal
                 .draw(|frame| crate::ui::draw(frame, &mut app))
                 .unwrap();
@@ -7627,26 +7627,19 @@ mod tests {
                 input: LineEdit::default(),
                 focus: 0,
                 selected: 3,
-                confirm_delete: Some(long_alias.to_owned()),
+                confirm_delete: None,
                 error: None,
                 notice: None,
             });
             app.modal = Some(Modal::RoomInfo(Box::new(info)));
+            app.set_window_asks(Some(About::Address(long_alias.to_owned())));
             let mut terminal = Terminal::new(TestBackend::new(24, 16)).unwrap();
             terminal
                 .draw(|frame| crate::ui::draw(frame, &mut app))
                 .unwrap();
-            let Some(Modal::RoomInfo(info)) = &app.modal else {
-                panic!("roominfo closed");
-            };
-            assert!(
-                matches!(
-                    &info.setting_view,
-                    Some(SettingSubview::Addresses {
-                        confirm_delete: None,
-                        ..
-                    })
-                ),
+            assert_eq!(
+                app.window_asks(),
+                None,
                 "unreadable confirmation should be cleared at 24x16+key_bar"
             );
         }
@@ -7787,7 +7780,7 @@ mod tests {
                 notice: None,
             },
             SettingSubview::Permissions {
-                draft: crate::matrix::RoomPermissions::default(),
+                draft: crate::matrix::PermissionsEdit::default(),
                 selected: 0,
                 error: None,
             },
@@ -8156,7 +8149,7 @@ mod tests {
         while let Ok(cmd) = rx.try_recv() {
             if matches!(
                 cmd,
-                MatrixCmd::Manage(ManageCmd::DeclineKnock { room_id, user_id })
+                MatrixCmd::Manage(ManageCmd::DeclineKnock { room_id, user_id, .. })
                     if room_id == "!room:example.org" && user_id == "@carol:example.org"
             ) {
                 declined = true;
@@ -8293,8 +8286,8 @@ mod tests {
                 .position(|r| matches!(r, InfoRow::Member(0)))
                 .expect("member row");
             info.reveal = true;
-            info.confirm = Some(Confirm::Remove("@bob:example.org".into()));
             app.modal = Some(Modal::RoomInfo(Box::new(info)));
+            app.set_window_asks(Some(About::Row(Confirm::Remove("@bob:example.org".into()))));
             check_screen(
                 "Confirm::Remove",
                 &mut app,
@@ -8329,8 +8322,10 @@ mod tests {
                 .position(|r| matches!(r, InfoRow::Member(0)))
                 .expect("banned member row");
             info.reveal = true;
-            info.confirm = Some(Confirm::Unban("@mallory:example.org".into()));
             app.modal = Some(Modal::RoomInfo(Box::new(info)));
+            app.set_window_asks(Some(About::Row(Confirm::Unban(
+                "@mallory:example.org".into(),
+            ))));
             check_screen(
                 "Confirm::Unban",
                 &mut app,
@@ -8365,8 +8360,10 @@ mod tests {
                 .position(|r| matches!(r, InfoRow::Child(0)))
                 .expect("child row");
             info.reveal = true;
-            info.confirm = Some(Confirm::RemoveChild("!child:example.org".into()));
             app.modal = Some(Modal::RoomInfo(Box::new(info)));
+            app.set_window_asks(Some(About::Row(Confirm::RemoveChild(
+                "!child:example.org".into(),
+            ))));
             check_screen(
                 "Confirm::RemoveChild",
                 &mut app,
@@ -8396,8 +8393,10 @@ mod tests {
                 .position(|r| matches!(r, InfoRow::KnockRequest(0)))
                 .expect("knock row");
             info.reveal = true;
-            info.confirm = Some(Confirm::DeclineKnock("@carol:example.org".into()));
             app.modal = Some(Modal::RoomInfo(Box::new(info)));
+            app.set_window_asks(Some(About::Row(Confirm::DeclineKnock(
+                "@carol:example.org".into(),
+            ))));
             check_screen(
                 "Confirm::DeclineKnock",
                 &mut app,
@@ -8416,17 +8415,13 @@ mod tests {
                 input: LineEdit::default(),
                 focus: 0,
                 selected: 3,
-                confirm_delete: Some("#local:example.org".into()),
+                confirm_delete: None,
                 error: None,
                 notice: None,
             });
             app.modal = Some(Modal::RoomInfo(Box::new(info)));
-            check_screen(
-                "Addresses::confirm_delete",
-                &mut app,
-                "Tap again to confirm.",
-                true,
-            );
+            app.set_window_asks(Some(About::Address("#local:example.org".into())));
+            check_screen("About::Address", &mut app, "Tap again to confirm.", true);
         }
 
         // 6. Keywords removal confirmation
@@ -8434,10 +8429,10 @@ mod tests {
             let mut app = App::demo();
             let mut popup = KeywordsPopup::new(Some((vec!["alpha".into(), "beta".into()], 2)));
             popup.place.selected = 1;
-            popup.confirm = Some("beta".into());
             app.modal = Some(Modal::Keywords(popup));
+            app.set_window_asks(Some(About::Keyword("beta".into())));
             check_screen(
-                "Keywords::confirm",
+                "About::Keyword",
                 &mut app,
                 "Tap again to remove, Esc to keep",
                 false,

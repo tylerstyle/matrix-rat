@@ -750,6 +750,7 @@ fn the_question_before_a_logout_says_that_messages_are_caught() {
     let (mut app, _, mut commands) = settings();
     app.on_event(key(KeyCode::Enter));
     asked(&mut commands);
+    app.is_seen();
     app.on_event(key(KeyCode::Enter));
     let sent = super::drain(&mut commands);
     assert!(matches!(sent.as_slice(), [MatrixCmd::Logout]), "{sent:?}");

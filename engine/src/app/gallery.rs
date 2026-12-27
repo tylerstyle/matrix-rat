@@ -216,6 +216,7 @@ impl App {
             && !self.video_open()
             && let Some(list) = self.gallery_behind.take()
         {
+            self.bump_modal_gen();
             self.modal = Some(Modal::Gallery(list));
             // Also when a tick brings it back: nothing else may draw meanwhile.
             self.dirty = true;

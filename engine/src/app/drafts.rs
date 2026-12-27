@@ -3037,6 +3037,45 @@ pub(super) mod late;
 #[cfg(test)]
 mod orders;
 
+#[cfg(all(test, not(target_family = "wasm")))]
+crate::app::fresh::fields!(Drafts {
+    stored,
+    seen,
+    touched,
+    changed,
+    told,
+    edited,
+    late,
+    unseen,
+    unseen_elsewhere,
+    aside,
+    handed,
+    sends,
+    hands,
+    unsaved,
+    refusals,
+    told_unsaved,
+    discarded,
+    sent_by_us,
+});
+
+#[cfg(all(test, not(target_family = "wasm")))]
+crate::app::fresh::fields!(OfflineDrafts {
+    active_owner,
+    by_owner,
+    applied_file_owner,
+    file_waits,
+    file_changed,
+    file_due,
+    first_told,
+    file_is_last,
+    store_is_new,
+    new_stores,
+    file_locked,
+    unmerged_file,
+    kept_chats,
+});
+
 #[cfg(test)]
 mod tests {
     use tokio::sync::mpsc::UnboundedReceiver;

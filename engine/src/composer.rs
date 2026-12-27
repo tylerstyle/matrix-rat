@@ -356,6 +356,13 @@ impl Composer {
     }
 }
 
+#[cfg(all(test, not(target_family = "wasm")))]
+crate::app::fresh::fields!(Composer {
+    text,
+    cursor,
+    selection,
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -2808,6 +2808,33 @@ fn corner_pills(
     pills
 }
 
+#[cfg(all(test, not(target_family = "wasm")))]
+crate::app::fresh::fields!(RowCache {
+    key,
+    rows,
+    wants,
+    emote_wants,
+    memo,
+    anchor,
+});
+
+#[cfg(all(test, not(target_family = "wasm")))]
+crate::app::fresh::fields!(RowKey {
+    room,
+    messages,
+    width,
+    theme,
+    revealed,
+    images,
+    previews,
+    emotes,
+    emote_pictures,
+    notes,
+    way_back,
+    dates,
+    big,
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;

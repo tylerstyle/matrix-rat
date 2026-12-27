@@ -20,6 +20,8 @@ mod emotes;
 mod external_editor;
 mod files;
 mod first_room;
+#[cfg(all(test, not(target_family = "wasm")))]
+pub(crate) mod fresh;
 mod fs_query;
 mod gallery;
 pub mod global_search;
@@ -43,6 +45,8 @@ mod once;
 mod palette;
 mod paste_picture;
 mod people;
+#[cfg(test)]
+mod person;
 mod picked;
 #[cfg(test)]
 mod platform;
@@ -51,6 +55,7 @@ mod poll;
 mod previews;
 mod push;
 mod qr_login;
+pub(crate) mod question;
 #[cfg(all(any(test, feature = "fuzzing"), not(target_family = "wasm")))]
 pub(crate) mod random;
 mod recovery;
@@ -59,6 +64,8 @@ mod rooms;
 mod rooms_bar;
 mod rowguard;
 mod safety;
+#[cfg(all(any(test, feature = "fuzzing"), not(target_family = "wasm")))]
+mod samples;
 mod saved;
 pub mod search;
 mod selected;
@@ -133,6 +140,7 @@ use crate::theme::{ColorScheme, DEFAULT_LIGHT_THEME, DEFAULT_THEME, Theme};
 use crate::time::Instant;
 use crate::ui::hit::{Button, HitId, HitMap, InputTarget};
 use crate::ui::{SIDEBAR_MIN, max_sidebar};
+use question::{About, Pressed};
 
 const TOAST_TIME: Duration = Duration::from_secs(3);
 /// Truncated toasts (`…`, tappable for full text) stay longer so mobile users have time
@@ -426,6 +434,67 @@ pub type RoomTest = Box<dyn Fn(&str) -> bool>;
 /// Maximum number of concurrent in-flight `OsRequest::ReadClipboard` requests remembered
 /// before the oldest entry is evicted.
 pub(super) const MAX_PENDING_PASTES: usize = 4;
+
+impl OsRequest {
+    /// Whether the shell still does it where the session ended before it came to it
+    /// ([`App::forget_os_requests`]). What the user asked to have, and what takes something
+    /// down, is done; what would begin something of a session that is over is not.
+    fn outlives_the_session(&self) -> bool {
+        match self {
+            // The user asked to have it, and it is whole without the session. A recovery key
+            // is needed most just then.
+            Self::DownloadSecret { .. } | Self::Download { .. } | Self::Open(_) => true,
+            // They take down what the session had, or stop it.
+            Self::ClearNoticeIcons
+            | Self::PushUnsubscribe { .. }
+            | Self::ReleaseImages(_)
+            | Self::ReleaseAudio
+            | Self::ReleaseVideo
+            | Self::CloseVideo
+            | Self::RecordControl { .. }
+            | Self::AudioControl {
+                control: crate::audio::Control::Stop,
+                ..
+            } => true,
+            // The app's or the page's, whoever is logged in; to `Navigate` is a login.
+            Self::ClearCrashNote
+            | Self::ApplyUpdate
+            | Self::Reload
+            | Self::Navigate(_)
+            | Self::RequestNotificationPermission
+            | Self::EstimateStorage { .. } => true,
+            // The notification that was clicked is of the session: its window has nothing to
+            // show for it.
+            Self::RaiseWindow(_) => false,
+            // It would tell this browser of the account's messages.
+            Self::PushSubscribe { .. } => false,
+            // They play, or would let the page play.
+            Self::UnlockAudio { .. }
+            | Self::PlayAudio { .. }
+            | Self::PlayVoicePreview { .. }
+            | Self::AudioControl {
+                control:
+                    crate::audio::Control::TogglePause
+                    | crate::audio::Control::Seek(_)
+                    | crate::audio::Control::SetSpeed(_),
+                ..
+            }
+            | Self::UnlockVideo
+            | Self::PlayVideo { .. } => false,
+            // It is of the video that closes.
+            Self::DownloadVideo { .. } => false,
+            // The microphone, files and the clipboard, for a chat or a window that is gone.
+            Self::StartRecording { .. } | Self::PickFiles { .. } | Self::ReadClipboard { .. } => {
+                false
+            }
+            // Pictures that nothing shows any more.
+            Self::DecodeImage { .. }
+            | Self::StoreAnimBlob { .. }
+            | Self::DownscaleAvatar { .. }
+            | Self::SampleBitmapRgba { .. } => false,
+        }
+    }
+}
 
 /// Hand-written: a link, a file's path or name, its bytes and a command line are the
 /// user's.
@@ -842,7 +911,8 @@ pub struct App {
     /// Cancellable background filesystem queries (`/upload`, key export/import stat checks).
     fs_queries: fs_query::FsQueryState,
     /// Monotonic generation bumped whenever a modal opens, closes, or is replaced so late
-    /// modal-scoped background filesystem replies never apply to a reopened modal.
+    /// modal-scoped background filesystem replies never apply to a reopened modal, nor a
+    /// question to a window it was not asked in ([`question`]).
     modal_gen: u64,
     /// Until when an Enter is still the one that opened or closed a window, or moved the focus
     /// ([`held`]).
@@ -854,6 +924,8 @@ pub struct App {
     asked: Option<held::Asked>,
     /// What the user's clicks asked (see `twice`).
     clicks: twice::Clicks,
+    /// What the open window asks to be pressed again (see `question`).
+    asking: question::Asking,
     /// Bounded queue of `(request_id, active text target)` pairs recorded when async
     /// `OsRequest::ReadClipboard { id }` calls were issued, so late or out-of-order
     /// clipboard reads are matched by ID, never mis-paired after a dropped/hung read,
@@ -1238,6 +1310,7 @@ impl std::fmt::Debug for App {
             .field("compose_mode", &self.compose_mode)
             .field("help_open", &self.help_open)
             .field("modal", &self.modal)
+            .field("asking", &self.asking)
             .field("gallery_behind", &self.gallery_behind)
             .field("timeline_viewer", &self.timeline_viewer)
             .field("connected", &self.worker_live())
@@ -1543,6 +1616,7 @@ impl App {
             moved_by: None,
             asked: None,
             clicks: twice::Clicks::default(),
+            asking: question::Asking::default(),
             pending_pastes: std::collections::VecDeque::new(),
             next_paste_id: 1,
             rooms,
@@ -1970,6 +2044,21 @@ impl App {
         let mut requests = std::mem::take(&mut self.os_requests);
         requests.extend(self.images.take_os_requests());
         requests
+    }
+
+    /// The session ends: of what the shell was asked and has not taken yet, only what
+    /// [`OsRequest::outlives_the_session`] says is still done.
+    fn forget_os_requests(&mut self) {
+        // What the browser's sound and recorder are told is asked like the rest.
+        self.drain_audio_controls();
+        self.drain_record_controls();
+        let plays = |request: &OsRequest| matches!(request, OsRequest::PlayAudio { .. });
+        let was_to_play = self.os_requests.iter().any(plays);
+        self.os_requests.retain(OsRequest::outlives_the_session);
+        if was_to_play {
+            // The page's element was readied for that sound, and stops only what it plays.
+            self.release_browser_audio();
+        }
     }
 
     // ----- what the shell decides at start, and what it carries out each turn -------
@@ -3600,25 +3689,28 @@ impl App {
                     self.show_toast("Not connected; restart the connection before logging out");
                     return;
                 }
-                let request = self.devices.next_request + 1;
-                let Some(Modal::Settings(menu)) = &mut self.modal else {
-                    return;
-                };
-                if menu.confirm_logout {
-                    self.modal = None;
-                    self.send_matrix(MatrixCmd::Logout);
-                    // Nothing may be sent for the old session from here on.
-                    self.reset_session();
-                    // At once: a quit before the worker is done must not leave them.
-                    self.forget_what_the_account_kept();
-                    self.show_toast("Logging out…");
-                } else {
-                    // The question does not wait for the answer.
-                    menu.ask_logout(request);
-                    self.devices.next_request = request;
-                    self.send_matrix(MatrixCmd::Devices(
-                        crate::matrix::DevicesCmd::CatchesAfterLogout { request },
-                    ));
+                match self.pressed(About::Logout) {
+                    Pressed::Yes => {
+                        self.modal = None;
+                        self.send_matrix(MatrixCmd::Logout);
+                        // Nothing may be sent for the old session from here on.
+                        self.reset_session();
+                        // At once: a quit before the worker is done must not leave them.
+                        self.forget_what_the_account_kept();
+                        self.show_toast("Logging out…");
+                    }
+                    Pressed::Asks => {
+                        // The question does not wait for the answer.
+                        let request = self.devices.next_request + 1;
+                        self.devices.next_request = request;
+                        if let Some(Modal::Settings(menu)) = &mut self.modal {
+                            menu.logout_asks(request);
+                        }
+                        self.send_matrix(MatrixCmd::Devices(
+                            crate::matrix::DevicesCmd::CatchesAfterLogout { request },
+                        ));
+                    }
+                    Pressed::Waits => {}
                 }
             }
         }
@@ -3662,6 +3754,41 @@ impl App {
     /// set aside at earlier logins of the account. None when it loses only what the
     /// setting's hint says.
     pub(crate) fn logout_losses(&self) -> Option<String> {
+        let lost = match self.lost_by_logout() {
+            (false, false) => None,
+            (true, false) => Some(LOGOUT_UNSENT),
+            (false, true) => Some(LOGOUT_NO_BACKUP),
+            (true, true) => Some(LOGOUT_UNSENT_NO_BACKUP),
+        };
+        match (lost, self.earlier_stores_lost()) {
+            (None, None) => None,
+            (Some(lost), None) => Some(lost.to_owned()),
+            (None, Some(earlier)) => Some(earlier),
+            (Some(lost), Some(earlier)) => Some(format!("{lost} {earlier}")),
+        }
+    }
+
+    /// The same losses as [`App::logout_losses`] names, in few words, for where its
+    /// sentences have no room.
+    pub(crate) fn logout_losses_in_short(&self) -> Option<String> {
+        let (unsent, no_backup) = self.lost_by_logout();
+        let stores = match self.earlier_stores {
+            0 => None,
+            1 => Some("1 old store".to_owned()),
+            count => Some(format!("{count} old stores")),
+        };
+        let lost = [
+            unsent.then(|| "unsent messages".to_owned()),
+            no_backup.then(|| "keys (no backup)".to_owned()),
+            stores,
+        ];
+        let lost: Vec<String> = lost.into_iter().flatten().collect();
+        (!lost.is_empty()).then(|| format!("Lost: {}", lost.join(", ")))
+    }
+
+    /// Whether a logout loses messages not sent yet, and whether it loses the keys, since
+    /// key backup is known not to be on.
+    fn lost_by_logout(&self) -> (bool, bool) {
         let waiting = |messages: &[crate::model::Message]| {
             messages
                 .iter()
@@ -3681,18 +3808,7 @@ impl App {
                 crate::matrix::BackupStatus::Enabled | crate::matrix::BackupStatus::Downloading
             )
         });
-        let lost = match (unsent, no_backup) {
-            (false, false) => None,
-            (true, false) => Some(LOGOUT_UNSENT),
-            (false, true) => Some(LOGOUT_NO_BACKUP),
-            (true, true) => Some(LOGOUT_UNSENT_NO_BACKUP),
-        };
-        match (lost, self.earlier_stores_lost()) {
-            (None, None) => None,
-            (Some(lost), None) => Some(lost.to_owned()),
-            (None, Some(earlier)) => Some(earlier),
-            (Some(lost), Some(earlier)) => Some(format!("{lost} {earlier}")),
-        }
+        (unsent, no_backup)
     }
 
     /// The user logs out: what the account kept in the storage goes, with everything
@@ -4121,6 +4237,7 @@ impl App {
         self.is_demo = false;
         self.matrix = Some(handle);
         self.session_restarting = false;
+        self.worker_crashing = false;
         self.worker_state = WorkerState::Restarting;
         self.worker_restart_requested = false;
         self.sync = Some(SyncStatus::Connecting);
@@ -4434,6 +4551,8 @@ impl App {
     /// Every field of the app is named here, so that a new one has to be placed: either it
     /// goes with the session, or it stays (`_`), in the group that says why.
     pub(crate) fn reset_session(&mut self) {
+        // First: what follows asks the shell to stop things.
+        self.forget_os_requests();
         // The sound and video belong to a room of the session, and so does a recording.
         self.stop_audio();
         self.drop_video();
@@ -4458,6 +4577,7 @@ impl App {
             composer,
             compose_mode,
             modal,
+            asking,
             matrix,
             sync,
             sync_trouble,
@@ -4528,6 +4648,7 @@ impl App {
             gallery_behind,
             timeline_viewer,
             ringing_call,
+            clicks,
             os_requests,
             audio,
             video,
@@ -4614,14 +4735,14 @@ impl App {
 
             // Where the user's hands are: the login form, too, must know that somebody was
             // just typing. (`field_place` and `keys_went` may hold the ids of a room and of
-            // its open thread, until the next input.)
+            // its open thread, until the next input. They are the only ones that do: `asked`
+            // is a key, for 0.7 s.)
             focus: _,
             help_open: _,
             help_lines: _,
             enter_moved: _,
             moved_by: _,
             asked: _,
-            clicks: _,
             key_bar_latch: _,
             dragging_splitter: _,
             typing_from: _,
@@ -4649,8 +4770,8 @@ impl App {
             #[cfg(not(target_family = "wasm"))]
                 pending_drafts_remove_requested: _,
 
-            // Set by a logout and by the worker's end, and taken back by the next login or
-            // worker.
+            // Set by a logout and by the worker's end, and taken back by the next login
+            // (`explicit_logout`) or by the next worker ([`Self::attach_worker`]).
             explicit_logout: _,
             worker_crashing: _,
             worker_restart_requested: _,
@@ -4727,6 +4848,7 @@ impl App {
         saving.clear();
         saved.clear();
         *confirm_large = None;
+        *asking = Default::default();
         images.clear();
         previews.clear();
         attach.clear();
@@ -4737,7 +4859,7 @@ impl App {
         offline_drafts.clear_owner_if_empty();
         *unread = Default::default();
         *complete = Default::default();
-        *manage = Default::default();
+        manage.reset_session();
         *own_profile = None;
         pending_pastes.clear();
         *pending_jump = None;
@@ -4750,7 +4872,7 @@ impl App {
         ignored_users.clear();
         bump_search_gen(user_search_gen, user_search_debounce);
         bump_search_gen(dir_search_gen, dir_search_debounce);
-        *devices = Default::default();
+        devices.reset_session();
         // A copy not sent yet may be the account's recovery key: wiped as it goes.
         *pending_copy = None;
         keywords.reset_session();
@@ -4760,6 +4882,7 @@ impl App {
         *recent_emoji = Default::default();
         *emotes = Default::default();
         *ringing_call = None;
+        clicks.reset_session();
         if let Some(Modal::New(popup)) = modal {
             popup.clear_user_search();
             popup.clear_dir_search();
@@ -6955,6 +7078,8 @@ impl App {
         self.prune_pending_pastes();
     }
 
+    /// The window that is open from here on is another one, or none: what was asked in the one
+    /// before, or is looked up for it, has nothing to do with it.
     pub(super) fn bump_modal_gen(&mut self) {
         self.modal_gen = self.modal_gen.wrapping_add(1);
     }
@@ -8160,8 +8285,12 @@ impl App {
             MatrixEvent::Source { request, result } => self.on_event_source(request, result),
             MatrixEvent::EditHistory { request, result } => self.on_edit_history(request, result),
             MatrixEvent::RoomPower { room_id, power } => {
+                let known = power.levels_known;
                 if let Some(room) = self.rooms.iter_mut().find(|r| r.id == room_id) {
                     room.power = power;
+                }
+                if known {
+                    self.on_permissions_arrived(&room_id);
                 }
             }
             MatrixEvent::RoomBridges { room_id, networks } => {
@@ -8579,6 +8708,7 @@ impl App {
     // ----- input ---------------------------------------------------------------------
 
     pub fn on_event(&mut self, event: InputEvent) {
+        self.check_question();
         if let InputEvent::Mouse(mouse) = &event
             && self.is_second_click(mouse)
         {
@@ -8604,6 +8734,8 @@ impl App {
         self.show_open_field(&event);
         self.typing_from = Some(self.composer_mark());
         self.first_room_used(&event);
+        self.asking.by_held_key =
+            matches!(&event, InputEvent::Key(key) if key.kind == KeyEventKind::Repeat);
         match event {
             _ if along == typed::Along::NewLine => {
                 self.perform(Action::Newline);
@@ -8713,6 +8845,7 @@ impl App {
             // A key coming up: only presses (and their repeats) count.
             InputEvent::Key(_) => {}
         }
+        self.asking.by_held_key = false;
         // A window or the help that was over the gallery's viewer or video, gone
         // meanwhile, closed: the gallery shows again.
         self.gallery_back();
@@ -8726,6 +8859,7 @@ impl App {
         self.typing_from = None;
         self.message_used(input, asked);
         self.note_keys_went(input, &before);
+        self.check_question();
     }
 
     /// Whether what is typed goes into the message box: it has the focus, and nothing is over
@@ -9458,7 +9592,6 @@ impl App {
                         {
                             if menu.selected != index {
                                 menu.selected = index;
-                                menu.stay_logged_in();
                                 menu.editing = None;
                             }
                             if menu.editing.is_none() {
@@ -9608,6 +9741,7 @@ impl App {
                         {
                             self.composer.set_selection(None);
                             let text = text.clone();
+                            self.bump_modal_gen();
                             self.modal = Some(Modal::Toast(crate::modal::ToastPopup::new(text)));
                             self.dirty = true;
                         }
@@ -10319,8 +10453,10 @@ mod tests {
         );
         let _ = commands_sent(&mut commands);
         app.on_event(key(KeyCode::F(2)));
+        app.on_event(key(KeyCode::Up));
         app.change_setting(Setting::Logout, 0);
         let _ = commands_sent(&mut commands);
+        app.is_seen();
         app.change_setting(Setting::Logout, 0);
         assert_eq!(commands_sent(&mut commands), ["Logout"]);
         assert_eq!(storage.names(), ["config"]);
@@ -15697,6 +15833,7 @@ mod tests {
         app.on_event(key(KeyCode::Down));
         app.on_event(key(KeyCode::Enter));
         assert!(asked(&mut commands));
+        app.is_seen();
         app.on_event(key(KeyCode::Enter));
         assert_eq!(drain(&mut commands), ["Logout"]);
         assert!(app.modal.is_none());
@@ -18222,7 +18359,15 @@ mod tests {
             crate::matrix::Doubt::Changed(crate::matrix::IdentityKey::for_test("Hush")),
         );
         app.modal = Some(Modal::New(Box::new(invitation)));
-        shown.push(format!("{app:?} {:?}", app.text_focus()));
+        // (And a question about somebody, whichever window asks it.)
+        let window = app.window_open().unwrap();
+        let about = About::Row(crate::manage::Confirm::Remove(
+            "@bob:private.example".into(),
+        ));
+        app.asking.ask(about, window, question::By::Press);
+        let asks = format!("{app:?} {:?}", app.text_focus());
+        assert!(asks.contains("About::Row"), "{asks}");
+        shown.push(asks);
         // The first message to somebody, while the chat is made and after that failed.
         let mut chat = crate::manage::NewPopup::new(crate::manage::Stage::Direct);
         chat.user = LineEdit::from("@bob:private.example");
@@ -18440,7 +18585,7 @@ mod tests {
         app.on_event(key(KeyCode::Right));
         assert_ne!(app.theme.name, initial_theme);
 
-        // Log out offscreen: first Enter only reveals it, second arms confirm_logout, third logs out.
+        // Log out offscreen: first Enter only reveals it, second asks, third logs out.
         let (handle, mut rx) = MatrixHandle::for_test();
         let mut app = App::new(&Config::default(), PathBuf::new(), Some(handle));
         app.set_platform(crate::platform::Platform::Browser);
@@ -18466,31 +18611,23 @@ mod tests {
             Some(Modal::Settings(menu)) if !menu.selected_visible
         ));
         app.on_event(key(KeyCode::Enter));
-        assert!(matches!(
-            &app.modal,
-            Some(Modal::Settings(menu)) if !menu.confirm_logout
-        ));
+        assert_eq!(app.window_asks(), None);
         assert!(rx.try_recv().is_err());
         redraw(&mut app, &mut terminal);
         assert!(matches!(
             &app.modal,
-            Some(Modal::Settings(menu)) if menu.selected_visible && !menu.confirm_logout
+            Some(Modal::Settings(menu)) if menu.selected_visible
         ));
+        assert_eq!(app.window_asks(), None);
         app.on_event(key(KeyCode::Enter));
-        assert!(matches!(
-            &app.modal,
-            Some(Modal::Settings(menu)) if menu.confirm_logout
-        ));
+        assert_eq!(app.window_asks(), Some(question::About::Logout));
         let mut sent_logout = false;
         while let Ok(cmd) = rx.try_recv() {
             if matches!(cmd, MatrixCmd::Logout) {
                 sent_logout = true;
             }
         }
-        assert!(
-            !sent_logout,
-            "first visible Enter must only arm confirm_logout"
-        );
+        assert!(!sent_logout, "first visible Enter must only ask");
         redraw(&mut app, &mut terminal);
         app.on_event(key(KeyCode::Enter));
         while let Ok(cmd) = rx.try_recv() {
@@ -18646,9 +18783,8 @@ mod tests {
         assert!(!app.has_dismissible_overlay());
 
         // Reauth logout offer or in-flight login IS dismissible so Back cancels it.
-        let mut reauth = LoginForm::new(None);
-        reauth.logout_offered = true;
-        app.open_modal(Modal::Login(reauth));
+        app.open_modal(Modal::Login(LoginForm::new(None)));
+        app.set_window_asks(Some(question::About::LogoutAtLogin));
         assert!(app.has_dismissible_overlay());
 
         let mut busy = LoginForm::new(None);

@@ -446,6 +446,17 @@ impl IdentitiesPopup {
     }
 }
 
+#[cfg(all(test, not(target_family = "wasm")))]
+crate::app::fresh::fields!(Identities {
+    watch,
+    next_watch,
+    people,
+    total,
+    pending,
+    last_number,
+    changed_at,
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;

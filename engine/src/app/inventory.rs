@@ -32,6 +32,7 @@ use ratatui::backend::TestBackend;
 
 use super::App;
 use super::global_search::GlobalSearch;
+use super::question::About;
 use crate::action::{Action, Dir, Pane};
 use crate::details::DetailsPopup;
 use crate::devices::{
@@ -496,22 +497,14 @@ pub(super) fn popup_state(app: &App) -> String {
                 ),
                 Modal::New(p) => format!("stage={:?},busy={}", p.stage, p.busy.is_some()),
                 Modal::RoomInfo(i) => {
-                    let addr_confirm = matches!(
-                        &i.setting_view,
-                        Some(SettingSubview::Addresses {
-                            confirm_delete: Some(_),
-                            ..
-                        })
-                    );
                     format!(
-                        "editing={},ban={},role={},setting_view={},join_spaces={},addr_confirm={},confirm={},filter_empty={}",
+                        "editing={},ban={},role={},setting_view={},join_spaces={},confirm={},filter_empty={}",
                         i.editing.is_some(),
                         i.ban_prompt.is_some(),
                         i.role_chooser.is_some(),
                         i.setting_view.is_some(),
                         matches!(i.setting_view, Some(SettingSubview::JoinSpaces { .. })),
-                        addr_confirm,
-                        i.confirm.is_some(),
+                        app.window_asks().is_some(),
                         i.filter.is_empty()
                     )
                 }
@@ -520,7 +513,7 @@ pub(super) fn popup_state(app: &App) -> String {
                     u.busy.is_some(),
                     u.ban_prompt.is_some(),
                     u.role_chooser.is_some(),
-                    u.confirm.is_some()
+                    app.window_asks().is_some()
                 ),
                 Modal::OwnProfile(p) => format!("busy={}", p.busy.is_some()),
                 Modal::Details(d) => format!("view={:?}", d.view),
@@ -547,7 +540,7 @@ pub(super) fn popup_state(app: &App) -> String {
                         KeysStage::Catch(_) => "Catch",
                     }
                 ),
-                Modal::Keywords(k) => format!("confirm={}", k.confirm.is_some()),
+                Modal::Keywords(_) => format!("confirm={}", app.window_asks().is_some()),
                 Modal::Saved(s) => format!(
                     "stage={}",
                     match s.stage {
@@ -943,9 +936,8 @@ pub(super) fn fixtures() -> Vec<Fixture> {
         Fixture {
             name: "room info confirm",
             setup: |app| {
-                let mut info = room_info_base();
-                info.confirm = Some(Confirm::Leave);
-                app.modal = Some(Modal::RoomInfo(Box::new(info)));
+                app.modal = Some(Modal::RoomInfo(Box::new(room_info_base())));
+                app.set_window_asks(Some(About::Row(Confirm::Leave)));
             },
             has_esc_footer: true,
             backdrop_ignored: false,
@@ -968,11 +960,12 @@ pub(super) fn fixtures() -> Vec<Fixture> {
                     input: LineEdit::new(),
                     focus: 0,
                     selected: 0,
-                    confirm_delete: Some("#old:example.org".into()),
+                    confirm_delete: None,
                     error: None,
                     notice: None,
                 });
                 app.modal = Some(Modal::RoomInfo(Box::new(info)));
+                app.set_window_asks(Some(About::Address("#old:example.org".into())));
             },
             has_esc_footer: true,
             backdrop_ignored: false,
@@ -1008,9 +1001,8 @@ pub(super) fn fixtures() -> Vec<Fixture> {
         Fixture {
             name: "user info confirm",
             setup: |app| {
-                let mut popup = user_info_base();
-                popup.confirm = Some(Confirm::Leave);
-                app.modal = Some(Modal::UserInfo(Box::new(popup)));
+                app.modal = Some(Modal::UserInfo(Box::new(user_info_base())));
+                app.set_window_asks(Some(About::Row(Confirm::Leave)));
             },
             has_esc_footer: true,
             backdrop_ignored: false,
@@ -1535,9 +1527,9 @@ pub(super) fn fixtures() -> Vec<Fixture> {
         Fixture {
             name: "keywords confirm",
             setup: |app| {
-                let mut popup = KeywordsPopup::new(Some((vec!["lunch".into()], 1)));
-                popup.confirm = Some("lunch".into());
+                let popup = KeywordsPopup::new(Some((vec!["lunch".into()], 1)));
                 app.modal = Some(Modal::Keywords(popup));
+                app.set_window_asks(Some(About::Keyword("lunch".into())));
             },
             has_esc_footer: true,
             backdrop_ignored: false,
@@ -2391,7 +2383,7 @@ pub(super) fn extra_sweep_fixtures() -> Vec<Fixture> {
             setup: |app| {
                 let mut info = populated_room_info();
                 info.setting_view = Some(SettingSubview::Permissions {
-                    draft: crate::matrix::RoomPermissions::default(),
+                    draft: crate::matrix::PermissionsEdit::default(),
                     selected: 0,
                     error: None,
                 });
@@ -2405,7 +2397,7 @@ pub(super) fn extra_sweep_fixtures() -> Vec<Fixture> {
             setup: |app| {
                 let mut info = room_info_base();
                 info.setting_view = Some(SettingSubview::Permissions {
-                    draft: crate::matrix::RoomPermissions::default(),
+                    draft: crate::matrix::PermissionsEdit::default(),
                     selected: 0,
                     error: None,
                 });
@@ -2528,11 +2520,12 @@ pub(super) fn extra_sweep_fixtures() -> Vec<Fixture> {
                     input: LineEdit::new(),
                     focus: 0,
                     selected: 0,
-                    confirm_delete: Some("#local:example.org".into()),
+                    confirm_delete: None,
                     error: None,
                     notice: None,
                 });
                 app.modal = Some(Modal::RoomInfo(Box::new(info)));
+                app.set_window_asks(Some(About::Address("#local:example.org".into())));
             },
             has_esc_footer: true,
             backdrop_ignored: false,
@@ -2786,8 +2779,8 @@ pub(super) fn extra_sweep_fixtures() -> Vec<Fixture> {
             setup: |app| {
                 let mut popup = first_message("Hello Bob,\nare you there?");
                 popup.busy = Some("Starting the chat…");
-                popup.drop_asked = true;
                 app.modal = Some(Modal::New(Box::new(popup)));
+                app.set_window_asks(Some(About::Message));
             },
             has_esc_footer: true,
             backdrop_ignored: false,

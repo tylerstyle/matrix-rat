@@ -227,10 +227,17 @@ impl Notes {
         self.forget_oldest();
     }
 
-    /// Forgets every note (the account goes).
+    /// Forgets every note (the account goes), and that a file was not to be written over:
+    /// [`Self::load`] finds that out again, for whoever comes.
     pub fn clear(&mut self) {
         self.map.clear();
+        self.locked = false;
         self.rev += 1;
+    }
+
+    /// The file is removed: there is none any more that was not to be written over.
+    pub fn file_is_gone(&mut self) {
+        self.locked = false;
     }
 
     pub fn remove(&mut self, event: &str, kind: NoteKind) {
@@ -699,6 +706,14 @@ impl TranslateFound {
         }
     }
 }
+
+#[cfg(all(test, not(target_family = "wasm")))]
+crate::app::fresh::fields!(Notes {
+    map,
+    next_seq,
+    rev,
+    locked,
+});
 
 #[cfg(test)]
 mod tests {

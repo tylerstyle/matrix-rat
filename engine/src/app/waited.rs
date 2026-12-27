@@ -18,7 +18,7 @@ const NAME: usize = 40;
 const LISTED: Duration = Duration::from_secs(10);
 
 /// What was not told yet, and when it came.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 pub(crate) struct ToTell(pub(super) Option<(Waited, Instant)>);
 
 impl App {

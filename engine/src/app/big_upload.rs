@@ -1445,6 +1445,21 @@ impl App {
     }
 }
 
+#[cfg(all(test, not(target_family = "wasm")))]
+crate::app::fresh::fields!(BigUploads {
+    list,
+    deferred,
+    read_now,
+    not_lost,
+    next,
+    next_deferred,
+    order,
+    interrupted,
+    interrupted_more,
+    dispatched,
+    told,
+});
+
 #[cfg(test)]
 mod tests {
     use tokio::sync::mpsc::UnboundedReceiver;

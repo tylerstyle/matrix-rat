@@ -3,6 +3,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::*;
+use crate::app::question::About;
 use crate::config::Config;
 use crate::matrix::{Hold, MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
 use crate::modal::{Modal, Setting};
@@ -641,9 +642,7 @@ fn logging_out_drops_the_subscription_and_switches_the_setting_off() {
     // Log out, confirmed: the worker is told (it removes the pusher before it logs
     // out), the browser drops the subscription, and the setting is off.
     app.perform(crate::action::Action::OpenSettings);
-    if let Some(Modal::Settings(menu)) = &mut app.modal {
-        menu.confirm_logout = true;
-    }
+    app.set_window_asks(Some(About::Logout));
     app.change_setting(Setting::Logout, 0);
     let mut logout = false;
     while let Ok(command) = commands.try_recv() {
@@ -669,6 +668,32 @@ fn logging_out_drops_the_subscription_and_switches_the_setting_off() {
         [OsRequest::PushUnsubscribe { .. }]
     ));
     assert_eq!(app.setting_value(Setting::PushWhenClosed), "not available");
+}
+
+/// The browser may not have had its turn since the login: nobody is subscribed for a session
+/// that has ended meanwhile.
+#[test]
+fn a_session_that_ends_leaves_no_subscription_to_make() {
+    let config = Config::parse("push_when_closed = true").unwrap();
+    let ends = [
+        MatrixEvent::NeedLogin { reason: None },
+        MatrixEvent::Blocked {
+            hold: Hold::Keyring,
+            reason: "the keyring is locked".into(),
+        },
+    ];
+    for end in ends {
+        let (mut app, _storage, _commands) =
+            offered_session(&config, NotificationPermission::Granted);
+        app.on_matrix(end);
+        let left = os_push(&mut app);
+        assert!(
+            !left
+                .iter()
+                .any(|it| matches!(it, OsRequest::PushSubscribe { .. })),
+            "{left:?}"
+        );
+    }
 }
 
 #[test]

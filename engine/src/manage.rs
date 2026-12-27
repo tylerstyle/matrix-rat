@@ -11,8 +11,9 @@ use matrix_sdk::ruma::{EventId, MatrixToUri, MatrixUri, RoomAliasId, RoomId, Ser
 use crate::lineedit::{EditOutcome, LineEdit};
 use crate::lists::{Move, Place};
 use crate::matrix::{
-    AllowLock, Doubt, MemberRole, NotifyLevel, RoomAllow, RoomDetails, RoomGuestAccess,
-    RoomImagePackInfo, RoomJoinRule, RoomKnockRequest, RoomMember, RoomPermissions, SpaceChild,
+    AllowLock, Doubt, MemberRole, NotifyLevel, PermissionsEdit, RoomAllow, RoomDetails,
+    RoomGuestAccess, RoomImagePackInfo, RoomJoinRule, RoomKnockRequest, RoomMember,
+    RoomPermissions, SpaceChild,
 };
 use crate::model::RoomKind;
 use crate::rowguard::RowGuard;
@@ -1762,14 +1763,14 @@ impl PermAction {
 /// Checks power-level cap and non-creator self-lockout before sending permission updates.
 pub fn validate_permissions_draft(
     details: &RoomDetails,
-    draft: &RoomPermissions,
+    draft: &PermissionsEdit,
 ) -> Result<(), String> {
     if !details.settings_power.can_permissions {
         return Err("You do not have permission to edit room permissions.".to_owned());
     }
     for action in PermAction::ALL {
-        let value = action.get(draft);
-        if value != action.get(&details.permissions)
+        let value = action.get(&draft.next);
+        if value != action.get(&draft.shown)
             && !details.own_is_creator
             && value > details.own_power_level
         {
@@ -1781,8 +1782,11 @@ pub fn validate_permissions_draft(
     }
     let effective_pl_req = if details.permissions.explicit_power_levels_rule {
         details.permissions.power_levels_event_level
+    } else if draft.next.change_settings == draft.shown.change_settings {
+        // Left alone, it stays what it is by now.
+        details.permissions.change_settings
     } else {
-        draft.change_settings
+        draft.next.change_settings
     };
     if !details.own_is_creator && effective_pl_req > details.own_power_level {
         return Err("That change would lock you out of editing room permissions.".to_owned());
@@ -1841,7 +1845,7 @@ pub enum SettingSubview {
         notice: Option<String>,
     },
     Permissions {
-        draft: RoomPermissions,
+        draft: PermissionsEdit,
         selected: usize,
         error: Option<String>,
     },
@@ -1944,7 +1948,8 @@ impl std::fmt::Debug for BanPrompt {
     }
 }
 
-/// Inline role picker for a member row (`Admin` / `Moderator` / `Default`).
+/// Inline role picker for a member row (`Admin` / `Moderator` / `Default`, and the level they
+/// have where it is none of these).
 #[derive(Clone)]
 pub struct RoleChooser {
     pub user_id: String,
@@ -1976,14 +1981,26 @@ impl RoleChooser {
         own_level: i64,
         admin_count: usize,
     ) -> Self {
-        let options: Vec<(i64, &'static str)> = [(100, "Admin"), (50, "Moderator"), (0, "Default")]
+        let roles = [(100, "Admin"), (50, "Moderator"), (0, "Default")];
+        let mut options: Vec<(i64, &'static str)> = roles
             .into_iter()
             .filter(|(lvl, _)| own_is_creator || own_level >= *lvl)
             .collect();
-        let selected = options
-            .iter()
-            .position(|(lvl, _)| *lvl == member.power_level)
-            .unwrap_or(0);
+        // The level they have is always one of them, and highlighted: whoever opens the list
+        // and presses Enter changes nothing.
+        let current = member.power_level;
+        let selected = match options.iter().position(|(lvl, _)| *lvl == current) {
+            Some(at) => at,
+            None => {
+                let above = options.iter().filter(|(lvl, _)| *lvl > current).count();
+                let name = roles.iter().find(|(lvl, _)| *lvl == current);
+                // Without a role to give there is no list.
+                if !options.is_empty() {
+                    options.insert(above, (current, name.map_or("Custom", |(_, name)| *name)));
+                }
+                above
+            }
+        };
         Self {
             user_id: member.user_id.clone(),
             name: member.name.clone(),
@@ -2035,6 +2052,8 @@ pub enum Pending {
     /// A direct chat to open, by the number of the request.
     Chat(u64),
     Change(crate::matrix::Change),
+    /// A step on a person, by the number of the request.
+    Step(u64),
     /// Someone who asked to join to be let in, by the number of the request: the next one
     /// can be accepted while this answer is still to come.
     Accept(u64),
@@ -3049,7 +3068,7 @@ impl InfoPopup {
             Some(SettingSubview::Permissions { draft, .. })
                 if !details.settings_power.can_permissions =>
             {
-                *draft = details.permissions;
+                *draft = PermissionsEdit::of(details.permissions);
             }
             _ => {}
         }
@@ -3973,13 +3992,14 @@ mod tests {
     fn only_the_awaited_answer_ends_the_wait() {
         use crate::matrix::Change;
         let mut popup = InfoPopup::new("!r:example.org", "Rats", RoomKind::Room);
-        popup.wait_for(Pending::Change(Change::Kick), "Removing…");
+        popup.wait_for(Pending::Step(2), "Removing…");
         assert!(!popup.answered(Pending::Change(Change::Name)));
+        assert!(!popup.answered(Pending::Step(1)));
         assert!(!popup.answered(Pending::Chat(1)));
         assert!(popup.busy.is_some());
-        assert!(popup.answered(Pending::Change(Change::Kick)));
+        assert!(popup.answered(Pending::Step(2)));
         assert!(popup.busy.is_none() && popup.pending.is_none());
-        assert!(!popup.answered(Pending::Change(Change::Kick)));
+        assert!(!popup.answered(Pending::Step(2)));
     }
 
     #[test]
@@ -4027,9 +4047,13 @@ mod tests {
             ..RoomMember::default()
         };
         let mut chooser = RoleChooser::new(&custom_mod, false, 80, 1);
-        assert_eq!(chooser.options, [(50, "Moderator"), (0, "Default")]);
+        assert_eq!(
+            chooser.options,
+            [(75, "Custom"), (50, "Moderator"), (0, "Default")]
+        );
+        assert_eq!(chooser.chosen(), Some((75, "Custom")));
         assert!(!chooser.needs_last_admin_confirm(50));
-        assert!(chooser.select(1));
+        assert!(chooser.select(2));
         assert_eq!(chooser.chosen(), Some((0, "Default")));
 
         let sole_admin = RoomMember {
@@ -4172,20 +4196,33 @@ mod tests {
             explicit_power_levels_rule: false,
             ..RoomPermissions::default()
         };
-        let mut too_high = perm_details.permissions;
-        too_high.ban = 100;
+        let mut too_high = PermissionsEdit::of(perm_details.permissions);
+        too_high.next.ban = 100;
         assert!(validate_permissions_draft(&perm_details, &too_high).is_err());
 
         // Without permission, validation refuses.
         perm_details.settings_power.can_permissions = false;
-        assert!(validate_permissions_draft(&perm_details, &perm_details.permissions).is_err());
+        let unchanged = PermissionsEdit::of(perm_details.permissions);
+        assert!(validate_permissions_draft(&perm_details, &unchanged).is_err());
 
         // Self-lockout when raising `change_settings` above own level even with lower PL cap check.
         perm_details.settings_power.can_permissions = true;
         perm_details.own_power_level = 75;
-        let mut ok_mod = perm_details.permissions;
-        ok_mod.ban = 50;
+        let mut ok_mod = PermissionsEdit::of(perm_details.permissions);
+        ok_mod.next.ban = 50;
         assert!(validate_permissions_draft(&perm_details, &ok_mod).is_ok());
+
+        // Another admin lowered one while the window was open: it was not raised here.
+        let mut left_alone = PermissionsEdit::of(RoomPermissions {
+            ban: 100,
+            change_settings: 100,
+            ..perm_details.permissions
+        });
+        left_alone.next.invite = 50;
+        assert_eq!(
+            validate_permissions_draft(&perm_details, &left_alone),
+            Ok(())
+        );
 
         // Creator bypasses numeric limits.
         perm_details.own_is_creator = true;
@@ -4460,7 +4497,7 @@ mod tests {
                 notice: Some("SECRET_NOTE".into()),
             },
             SettingSubview::Permissions {
-                draft: RoomPermissions::default(),
+                draft: PermissionsEdit::default(),
                 selected: 0,
                 error: Some("SECRET_ERR".into()),
             },

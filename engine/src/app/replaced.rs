@@ -343,6 +343,16 @@ impl App {
     }
 }
 
+#[cfg(all(test, not(target_family = "wasm")))]
+crate::app::fresh::fields!(Replaced {
+    last,
+    hidden,
+    kept,
+    shown,
+    following,
+    upgrading,
+});
+
 #[cfg(test)]
 mod tests {
     use ratatui::Terminal;
@@ -531,9 +541,7 @@ mod tests {
         }
         fn log_out(app: &mut App) {
             app.perform(Action::OpenSettings);
-            if let Some(Modal::Settings(menu)) = &mut app.modal {
-                menu.confirm_logout = true;
-            }
+            app.set_window_asks(Some(crate::app::question::About::Logout));
             app.change_setting(crate::modal::Setting::Logout, 0);
         }
         type Step = (&'static str, fn(&mut App));

@@ -105,6 +105,10 @@ impl App {
             push_when_closed: self.push_shown().short,
             push_switchable: self.push_shown().enabled,
             no_summary: self.summary_command().err().map(|why| why.short()),
+            may_not_invite: self
+                .target_room()
+                .and_then(|index| self.rooms.get(index))
+                .is_some_and(|room| room.power.may_not_invite()),
             recording: self.recording().is_some(),
             can_play_voice_note: self.can_play_voice_note(),
             playing_voice_note: self.playing_voice_note_here(),
@@ -674,6 +678,7 @@ mod tests {
     use super::*;
     use crate::action::Pane;
     use crate::app::ComposeMode;
+    use crate::app::question::About;
     use crate::input::{InputEvent, MouseButton, MouseEvent, MouseEventKind};
     use crate::platform::Platform;
     use crate::ui;
@@ -964,8 +969,8 @@ mod tests {
         ));
 
         app.on_event(key(KeyCode::Esc));
-        // Log out selects the Settings row WITHOUT arming confirm_logout; first Enter
-        // arms it without logging out, second Enter dispatches MatrixCmd::Logout.
+        // Log out selects the Settings row WITHOUT asking; first Enter
+        // asks without logging out, second Enter dispatches MatrixCmd::Logout.
         let (handle, mut rx) = crate::matrix::MatrixHandle::for_test();
         app.matrix = Some(handle);
         app.user_id = Some("@alice:example.org".into());
@@ -974,18 +979,16 @@ mod tests {
         app.on_event(key(KeyCode::Enter));
         assert!(matches!(
             &app.modal,
-            Some(Modal::Settings(menu)) if menu.current() == Setting::Logout && !menu.confirm_logout
+            Some(Modal::Settings(menu)) if menu.current() == Setting::Logout
         ));
+        assert_eq!(app.window_asks(), None);
         assert!(rx.try_recv().is_err());
 
         // First Enter, a moment after the window opened, only arms confirmation; no Logout
         // command sent.
         app.after_a_pause();
         app.on_event(key(KeyCode::Enter));
-        assert!(matches!(
-            &app.modal,
-            Some(Modal::Settings(menu)) if menu.confirm_logout
-        ));
+        assert_eq!(app.window_asks(), Some(About::Logout));
         // (Only the question whether messages are caught meanwhile.)
         assert!(matches!(
             rx.try_recv(),
@@ -997,6 +1000,7 @@ mod tests {
 
         // Second Enter confirms and sends MatrixCmd::Logout, a moment after the window opened.
         app.after_a_pause();
+        app.is_seen();
         app.on_event(key(KeyCode::Enter));
         assert!(app.modal.is_none());
         assert!(matches!(
