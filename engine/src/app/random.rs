@@ -1693,7 +1693,8 @@ mod tests {
 
     /// A run with this window open from its start, in the terminal at 80x24, and drawn.
     fn with_window(name: &str) -> Run<'static> {
-        let mut run = Run::new(&[0, 4, 80 - 20, 24 - 6], KNOWN);
+        // (In an account: the demo asks nobody about what it cannot do.)
+        let mut run = Run::new(&[0, 4 | 8, 80 - 20, 24 - 6], KNOWN);
         let windows = extra_sweep_fixtures();
         let window = windows.iter().find(|window| window.name == name).unwrap();
         (window.setup)(&mut run.app);

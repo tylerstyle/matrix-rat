@@ -58,6 +58,11 @@ impl App {
         };
         self.forget_what_was_said();
         let first = match person::first(step, &seat.person, seat.own, LEAVE) {
+            // Nobody answers a question, types a reason or chooses a role for nothing.
+            Ok(_) if !self.worker_live() => Err(self.offline_or_demo_reason().to_owned()),
+            first => first,
+        };
+        let first = match first {
             Ok(first) => first,
             Err(why) => {
                 self.clear_subprompts();

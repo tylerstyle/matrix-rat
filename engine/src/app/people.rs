@@ -2097,7 +2097,7 @@ mod tests {
             popup.select(at.expect("it has that row"), &ctx);
             let act = |app: &mut App| {
                 app.activate_user_info_row(row);
-                if asks {
+                if asks && app.worker_live() {
                     assert!(app.window_asks().is_some(), "{what}: it did not ask");
                     app.is_seen();
                     app.activate_user_info_row(row);
@@ -2113,7 +2113,7 @@ mod tests {
                 wrong.push((what, popup.busy, popup.error.clone()));
                 continue;
             }
-            // The question was answered: it does not stay for the next press.
+            // Nobody is asked for nothing.
             assert_eq!(app.window_asks(), None, "{what}");
 
             // The connection is back: the same press does it.
