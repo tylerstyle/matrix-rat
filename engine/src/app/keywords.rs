@@ -515,6 +515,7 @@ mod tests {
         // Moving on drops the question too.
         app.on_event(key(KeyCode::Delete));
         app.on_event(key(KeyCode::Down));
+        assert_eq!(app.window_asks(), None);
         app.on_event(key(KeyCode::Delete));
         assert_eq!(app.window_asks(), Some(About::Keyword("gamma".into())));
         assert!(sent(&mut commands).is_empty());

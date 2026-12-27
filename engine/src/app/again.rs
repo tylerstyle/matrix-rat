@@ -2499,13 +2499,25 @@ fn press_and_see(screen: &mut Screen, key: KeyEvent) {
 
 /// Two presses in one go, before the app comes to draw anything.
 #[test]
-fn presses_before_the_next_frame_only_ask_about_people() {
-    for (what, mut screen, key) in asking_about_people() {
+fn presses_before_the_next_frame_only_ask() {
+    // (The settings also ask the server what a logout would lose.)
+    let asks = |it: &MatrixCmd| {
+        matches!(
+            it,
+            MatrixCmd::Devices(DevicesCmd::CatchesAfterLogout { .. })
+        )
+    };
+    let done = |screen: &mut Screen| {
+        let mut sent = screen.sent();
+        sent.retain(|it| !asks(it));
+        sent
+    };
+    for (what, mut screen, key) in everything_that_asks() {
         screen.sent();
         for _ in 0..3 {
             press(&mut screen, key);
         }
-        let sent = screen.sent();
+        let sent = done(&mut screen);
         assert!(sent.is_empty(), "{what}: {sent:?}");
         screen.draw();
         assert!(
@@ -2514,7 +2526,7 @@ fn presses_before_the_next_frame_only_ask_about_people() {
             screen.text()
         );
         press(&mut screen, key);
-        let sent = screen.sent();
+        let sent = done(&mut screen);
         assert_eq!(sent.len(), 1, "{what}: {sent:?}");
         assert_eq!(ui::question_words(&screen.app), None, "{what}");
     }
@@ -2674,11 +2686,11 @@ fn a_question_about_a_member_closes_what_was_begun_at_their_row() {
     }
 }
 
-/// While it asks, Enter counts for more than elsewhere in these windows: one that may still be
-/// down from before is no answer.
+/// While a window asks, Enter counts for more than elsewhere in it: one that may still be down
+/// from before is no answer.
 #[test]
-fn enter_settles_something_while_people_are_asked_about() {
-    for (what, mut screen, key) in asking_about_people() {
+fn enter_settles_something_while_a_window_asks() {
+    for (what, mut screen, key) in everything_that_asks() {
         assert!(!screen.app.enter_settles(), "{what}");
         press_and_see(&mut screen, key);
         assert!(screen.app.enter_settles(), "{what}");

@@ -420,6 +420,27 @@ mod tests {
         app.on_tick();
         rooms_come(&mut app);
         assert!(app.asks_to_drop());
+        // It is asked about this message, and about no other one that comes to stand there.
+        app.window_written_in().unwrap().message.paste("!");
+        app.check_question();
+        assert!(!app.asks_to_drop());
+    }
+
+    /// Several presses before the app comes to draw anything ask, and a key that is held down
+    /// asks on: the next press after that is the answer.
+    #[test]
+    fn presses_before_the_next_frame_only_ask_about_the_message() {
+        let (mut app, _commands) = begun("see you");
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Esc);
+            assert!(app.asks_to_drop());
+        }
+        app.is_seen();
+        held(&mut app, KeyCode::Esc);
+        assert!(app.asks_to_drop());
+        assert_eq!(message(&app), "see you");
+        press(&mut app, KeyCode::Esc);
+        assert!(app.modal.is_none());
     }
 
     /// The window has no room at all: nobody can read what the next Esc would do, so it does
