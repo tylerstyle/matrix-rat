@@ -9,7 +9,7 @@ use crate::matrix::{
     Membership, OwnProfile, OwnProfileAction, RoomMember, UserProfile, UserSharedRoom,
     UserVerifyStatus, fallback_localpart,
 };
-use crate::person::{Own, Person, PersonStep};
+use crate::person::{self, Own, Person, PersonStep};
 use crate::scroll::Drawn;
 use crate::text::is_blank;
 
@@ -415,16 +415,15 @@ impl UserInfoPopup {
         self.role_chooser = None;
     }
 
-    /// What is open to ban them or to change their role closes where that is not among `rows`
-    /// any more.
-    pub fn close_what_is_not_offered(&mut self, rows: &[UserInfoRow]) {
-        let offered = |action| rows.contains(&UserInfoRow::Action(action));
-        if !offered(UserAction::Ban) {
-            self.ban_prompt = None;
+    /// They are looked up: what is typed or chosen about them closes where that is for nothing
+    /// now, and the window says so.
+    pub fn follow_them(&mut self) {
+        let (mut ban, mut roles) = (self.ban_prompt.take(), self.role_chooser.take());
+        let who = |step, _: &str| self.person(step, false);
+        if let Some(why) = person::follow(&mut ban, &mut roles, self.own_rank(), who) {
+            self.error = Some(why);
         }
-        if !offered(UserAction::Role) {
-            self.role_chooser = None;
-        }
+        (self.ban_prompt, self.role_chooser) = (ban, roles);
     }
 
     pub fn step(&mut self, delta: isize, ctx: &UserInfoCtx) {

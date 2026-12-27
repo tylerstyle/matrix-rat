@@ -763,6 +763,32 @@ fn what_user_info_no_longer_offers_is_no_longer_open_there() {
     }
 }
 
+/// While a reason is typed or a role is chosen in Room info, the people around them come and
+/// go: it is done to whom it was about, whose row it stays at.
+#[test]
+fn a_reason_or_a_role_is_for_whom_it_was_opened_for() {
+    for (code, change) in [('b', Change::Ban), ('r', Change::SetRole)] {
+        let mut seat = Seat::at(Place::RoomInfo, (80, 24), &bob(0));
+        seat.press(KeyCode::Char(code), KeyModifiers::ALT);
+        let mut more = details(bob(0));
+        more.members.insert(
+            1,
+            RoomMember {
+                user_id: "@aaron:example.org".into(),
+                name: "Aaron".into(),
+                ..bob(0)
+            },
+        );
+        seat.told(more);
+        if change == Change::SetRole {
+            seat.key(KeyCode::Up);
+        }
+        seat.key(KeyCode::Enter);
+        // (That says whose step it was.)
+        seat.request();
+    }
+}
+
 /// Whether to ignore somebody has nothing to do with the room: no answer about them there takes
 /// that question back.
 #[test]
@@ -1298,7 +1324,7 @@ Ban
   Offline, ThenOffline: reason > Not connected; try again once reconnected.
   Demo: reason > The demo has no account to do this with.
   ThenNotAllowed, ThenGone: reason > You are no longer allowed to ban this member.
-  ThenNotKnown: reason > Banning… + Ban(reason: true)
+  ThenNotKnown: reason > This room's permissions have not arrived yet. Try again in a moment.
 Unban
   Allowed, Banned: asks > Unbanning… + Unban(reason: false)
   NotAllowed, Creator, Invited: You are not allowed to unban this user.
@@ -1317,7 +1343,7 @@ Role
   Offline, ThenOffline: roles > Not connected; try again once reconnected.
   Demo: roles > The demo has no account to do this with.
   ThenNotAllowed, ThenGone: roles > You are no longer allowed to change this role.
-  ThenNotKnown: roles > Updating role… + SetRole(50)
+  ThenNotKnown: roles > This room's permissions have not arrived yet. Try again in a moment.
 Ignore
   Allowed, NotAllowed, Banned, Invited, Creator, NotKnown: asks > IgnoreUser
   ThenNotAllowed, ThenNotKnown: asks > IgnoreUser
@@ -1354,7 +1380,7 @@ BanKnock
   Offline, ThenOffline: reason > Not connected; try again once reconnected.
   Demo: reason > The demo has no account to do this with.
   ThenNotAllowed, ThenGone: reason > You are no longer allowed to ban this user.
-  ThenNotKnown: reason > Banning… + BanKnock(reason: true)
+  ThenNotKnown: reason > This room's permissions have not arrived yet. Try again in a moment.
 ";
 
 /// What user info does otherwise, whichever way it was opened, and why.
@@ -1366,9 +1392,6 @@ Refused at once in the demo
   Role Demo: The demo has no account to do this with.
   Ignore Demo: The demo has no account to do this with.
   Unignore Demo: The demo has no account to do this with.
-Closed without a word
-  Ban ThenNotAllowed, ThenGone, ThenNotKnown: reason >
-  Role ThenNotAllowed, ThenGone, ThenNotKnown: roles >
 Says that it waits
   Ignore Allowed, NotAllowed, Banned, Invited, Creator, NotKnown: asks > Ignoring… + IgnoreUser
   Ignore ThenNotAllowed, ThenNotKnown: asks > Ignoring… + IgnoreUser

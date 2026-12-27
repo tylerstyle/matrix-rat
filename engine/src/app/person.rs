@@ -23,18 +23,21 @@ struct Seat {
 }
 
 impl App {
-    /// Whom `step` would be done to in the open window. `None` where there is nobody for it, and
-    /// while the window waits for an answer or a name is typed in it.
-    fn seat(&self, step: PersonStep) -> Option<Seat> {
+    /// Whom `step` would be done to in the open window: `user_id`, for whom something was typed
+    /// or chosen, or else whoever is highlighted. `None` where there is nobody for it, and while
+    /// the window waits for an answer or a name is typed in it.
+    fn seat(&self, step: PersonStep, user_id: Option<&str>) -> Option<Seat> {
         match &self.modal {
             Some(Modal::RoomInfo(info)) if info.busy.is_none() && info.editing.is_none() => {
                 Some(Seat {
                     room_id: info.room_id.clone(),
-                    person: info.person(step)?,
+                    person: info.person(step, user_id)?,
                     own: info.own_rank(),
                 })
             }
-            Some(Modal::UserInfo(popup)) if popup.busy.is_none() => {
+            Some(Modal::UserInfo(popup))
+                if popup.busy.is_none() && user_id.is_none_or(|id| id == popup.user_id) =>
+            {
                 let is_self = self.user_info_ctx(&popup.user_id).is_self;
                 Some(Seat {
                     // (Without a room there is only what is about our account.)
@@ -50,7 +53,7 @@ impl App {
     /// A key, a button or a row for `step` was pressed: it is asked first, the reason or the
     /// role is chosen first, or the window says why it cannot be done.
     pub(super) fn person_pressed(&mut self, step: PersonStep) {
-        let Some(seat) = self.seat(step) else {
+        let Some(seat) = self.seat(step, None) else {
             return;
         };
         self.forget_what_was_said();
@@ -90,7 +93,7 @@ impl App {
             true => (PersonStep::BanKnock, Doing::BanKnock),
             false => (PersonStep::Ban, Doing::Ban),
         };
-        let Some(seat) = self.seat(step) else {
+        let Some(seat) = self.seat(step, Some(&prompt.user_id)) else {
             return;
         };
         self.forget_what_was_said();
@@ -123,7 +126,7 @@ impl App {
         if asks && !self.last_admin_pressed(&user_id, level) {
             return;
         }
-        let Some(seat) = self.seat(PersonStep::Role) else {
+        let Some(seat) = self.seat(PersonStep::Role, Some(&user_id)) else {
             return;
         };
         self.clear_subprompts();

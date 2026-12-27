@@ -16,7 +16,7 @@ use crate::matrix::{
     RoomPermissions, SpaceChild,
 };
 use crate::model::RoomKind;
-use crate::person::{Own, Person, PersonStep};
+use crate::person::{self, Own, Person, PersonStep};
 use crate::rowguard::RowGuard;
 use crate::scroll::Drawn;
 use crate::time::Instant;
@@ -2811,21 +2811,27 @@ impl InfoPopup {
         self.member(self.current()?)
     }
 
-    /// Whom `step` would be about: who is highlighted, where the step is one for such a row.
-    pub fn person(&self, step: PersonStep) -> Option<Person> {
-        let known = !self.details.as_ref()?.permissions_pending;
+    /// Whom `step` would be about: `user_id`, or else who is highlighted, where the step is one
+    /// for such a row.
+    pub fn person(&self, step: PersonStep, user_id: Option<&str>) -> Option<Person> {
+        let details = self.details.as_ref()?;
+        let known = !details.permissions_pending;
         match step {
-            PersonStep::Accept | PersonStep::Decline | PersonStep::BanKnock => self
-                .selected_knock_request()
-                .map(|request| Person::from_knock(request, known)),
+            PersonStep::Accept | PersonStep::Decline | PersonStep::BanKnock => match user_id {
+                Some(id) => details.knock_requests.iter().find(|it| it.user_id == id),
+                None => self.selected_knock_request(),
+            }
+            .map(|request| Person::from_knock(request, known)),
             PersonStep::Remove
             | PersonStep::Ban
             | PersonStep::Unban
             | PersonStep::Role
             | PersonStep::Ignore
-            | PersonStep::Unignore => self
-                .selected_member()
-                .map(|member| Person::from_member(member, known)),
+            | PersonStep::Unignore => match user_id {
+                Some(id) => details.members.iter().find(|it| it.user_id == id),
+                None => self.selected_member(),
+            }
+            .map(|member| Person::from_member(member, known)),
         }
     }
 
@@ -2955,43 +2961,15 @@ impl InfoPopup {
         self.details_rev = self.details_rev.wrapping_add(1);
         // What we no longer have the right to do is withdrawn. (A question has a rule of its
         // own: [`Self::question_stands`].)
+        let (mut ban, mut roles) = (self.ban_prompt.take(), self.role_chooser.take());
+        let who = |step, user_id: &str| self.person(step, Some(user_id));
+        if let Some(why) = person::follow(&mut ban, &mut roles, self.own_rank(), who) {
+            self.error = Some(why);
+        }
+        (self.ban_prompt, self.role_chooser) = (ban, roles);
         let Some(details) = self.details.as_ref() else {
             return;
         };
-        if let Some(prompt) = &self.ban_prompt {
-            let is_knock = prompt.knock;
-            let valid = if is_knock {
-                details
-                    .knock_requests
-                    .iter()
-                    .any(|k| k.user_id == prompt.user_id && k.bannable)
-            } else {
-                details
-                    .members
-                    .iter()
-                    .any(|m| m.user_id == prompt.user_id && m.bannable)
-            };
-            if !valid {
-                self.ban_prompt = None;
-                self.error = Some(if is_knock {
-                    "You are no longer allowed to ban this user.".to_owned()
-                } else {
-                    "You are no longer allowed to ban this member.".to_owned()
-                });
-            }
-        }
-        if let Some(chooser) = &mut self.role_chooser {
-            if details
-                .members
-                .iter()
-                .any(|m| m.user_id == chooser.user_id && m.role_editable)
-            {
-                chooser.admin_count = details.admin_count;
-            } else {
-                self.role_chooser = None;
-                self.error = Some("You are no longer allowed to change this role.".to_owned());
-            }
-        }
         let allowed = match self.editing.as_ref().map(|(row, _)| *row) {
             Some(InfoRow::Name) => details.can_rename,
             Some(InfoRow::Topic) => details.can_set_topic,

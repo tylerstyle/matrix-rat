@@ -239,7 +239,7 @@ impl App {
                 } else {
                     popup.selected = popup.selected.min(rows.len().saturating_sub(1));
                 }
-                popup.close_what_is_not_offered(&rows);
+                popup.follow_them();
             }
             Err(err) => {
                 popup.error = Some(err);
