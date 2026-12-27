@@ -50,21 +50,25 @@ struct Account {
 /// Plays the scenario `name` with `cast` (a [`Cast`] in JSON). `Ok` if it went as it should; both
 /// say what was seen, in words of the scenario's own.
 pub async fn play(name: &str, cast: &str) -> Result<String, String> {
-    let cast = serde_json::from_str(cast).map_err(|_| "the cast cannot be read".to_owned())?;
-    match name {
-        "joins-a-lively-room" => joins_a_lively_room(cast).await,
+    let cast: Cast = serde_json::from_str(cast).map_err(|_| "the cast cannot be read")?;
+    let mut app = App::start();
+    let went = match name {
+        "joins-a-lively-room" => joins_a_lively_room(&cast, &mut app).await,
         _ => Err("there is no scenario of this name".to_owned()),
-    }
+    };
+    // Also when it went wrong: what the worker still did would stand in the console, too.
+    app.end().await;
+    went
 }
 
-/// The worker with ann logged in, as the page's shell starts it.
+/// The worker as the page's shell starts it.
 struct App {
     worker: MatrixHandle,
     events: MatrixEventRx,
 }
 
 impl App {
-    async fn log_in(cast: &Cast) -> Result<Self, String> {
+    fn start() -> Self {
         let paths = Paths {
             config_dir: PathBuf::new(),
             data_dir: PathBuf::new(),
@@ -74,19 +78,21 @@ impl App {
         };
         let options = WorkerOptions::app(SecretStoreMode::default(), false);
         let (worker, events) = spawn_with(paths, options);
-        let mut app = Self { worker, events };
-        app.worker.send(MatrixCmd::LoginPassword {
-            homeserver: cast.homeserver.clone(),
-            username: cast.ann.id.localpart().to_owned(),
-            password: cast.ann.password.clone().into(),
+        Self { worker, events }
+    }
+
+    async fn log_in(&mut self, homeserver: &str, account: &Account) -> Result<(), String> {
+        self.worker.send(MatrixCmd::LoginPassword {
+            homeserver: homeserver.to_owned(),
+            username: account.id.localpart().to_owned(),
+            password: account.password.clone().into(),
         });
-        let caught_up = app.until("the app to catch up", |event| match event {
+        let caught_up = self.until("the app to catch up", |event| match event {
             MatrixEvent::CaughtUp => Some(Ok(())),
             MatrixEvent::LoginFailed(_) => Some(Err("the login failed".to_owned())),
             _ => None,
         });
-        caught_up.await??;
-        Ok(app)
+        caught_up.await?
     }
 
     /// Waits for an event of which `look` makes something.
@@ -137,8 +143,15 @@ fn listed(event: MatrixEvent, id: &str) -> Option<RoomSummary> {
 async fn is_in(client: &Client, room: &matrix_sdk::Room, who: &UserId) -> bool {
     let member = StateEventType::RoomMember;
     let member = StateOf::new(room.room_id().to_owned(), member, who.to_string());
-    let answer = client.send(member).await;
-    answer.is_ok_and(|member| member.event_or_content.get().contains(r#""join""#))
+    let Ok(answer) = client.send(member).await else {
+        return false;
+    };
+    let member = serde_json::from_str(answer.event_or_content.get());
+    // (A server may answer with the whole event.)
+    member.is_ok_and(|member: serde_json::Value| {
+        let content = member.get("content").unwrap_or(&member);
+        content.get("membership").is_some_and(|is| is == "join")
+    })
 }
 
 /// Bob writes in a room, one message after the other, and ann joins it meanwhile, on his
@@ -146,11 +159,11 @@ async fn is_in(client: &Client, room: &matrix_sdk::Room, who: &UserId) -> bool {
 /// he wrote since the invitation, which comes with the join.
 ///
 /// (Natively: `what_was_written_before_we_joined_is_not_told_on_a_server`.)
-async fn joins_a_lively_room(cast: Cast) -> Result<String, String> {
+async fn joins_a_lively_room(cast: &Cast, app: &mut App) -> Result<String, String> {
     const BEFORE: usize = 12;
     const AFTER: [&str; 3] = ["after 0", "after 1", "after 2"];
     let bob = log_in_elsewhere(&cast.homeserver, &cast.bob).await?;
-    let mut app = App::log_in(&cast).await?;
+    app.log_in(&cast.homeserver, &cast.ann).await?;
 
     let mut create = CreateRoom::new();
     create.name = Some("Lively".to_owned());
@@ -207,7 +220,6 @@ async fn joins_a_lively_room(cast: Cast) -> Result<String, String> {
             end = Instant::now() + Duration::from_secs(2);
         }
     }
-    app.end().await;
     let seen = format!("told {told:?}, counted {counted}");
     if told == AFTER && counted == 3 {
         Ok(seen)

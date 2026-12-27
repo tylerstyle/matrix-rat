@@ -3,24 +3,26 @@
 //
 // Each round has a new browser with an empty profile (on the disk, as a user's is: a private
 // window keeps its databases in memory) and two new accounts (registration token `devtoken`, or
-// MATRIX_RAT_TEST_REG_TOKEN), which are deactivated after it. The browser is driven over its
-// debugging protocol, as by smoke.mjs, but through a pipe: that needs no port, and no WebSocket,
-// which Node 18 does not have.
-import { spawn } from "node:child_process";
+// MATRIX_RAT_TEST_REG_TOKEN), which are deactivated after it, also when this is told to stop.
 import { randomBytes } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Browser } from "./piped-browser.mjs";
 
-const SCENARIOS = ["joins-a-lively-room"];
-// More than any scenario takes, the start of the browser included.
-const LONGEST = 180000;
+// Each with its parts, between which the page is loaded anew.
+const SCENARIOS = {
+  "joins-a-lively-room": ["joins-a-lively-room"],
+};
 
-const usage = (why) => {
+const stopWith = (why) => {
   console.error(`scenarios.mjs: ${why}`);
-  console.error("usage: scenarios.mjs <built> <homeserver port> [--only name,name] [--rounds n] [--port n]");
   process.exit(2);
+};
+const usage = (why) => {
+  console.error("usage: scenarios.mjs <built> <homeserver port> [--only name,name] [--rounds n] [--port n] [--longest seconds]");
+  stopWith(why);
 };
 const number = (what, raw, most) => {
   if (!/^\d+$/.test(raw ?? "") || Number(raw) < 1 || Number(raw) > most) usage(`${what} is a number`);
@@ -28,22 +30,41 @@ const number = (what, raw, most) => {
 };
 let rounds = 1;
 let sitePort = 8691;
-let names = SCENARIOS;
+// More than any round takes, the start of the browser included.
+let longest = 240;
+let names = Object.keys(SCENARIOS);
 const positional = [];
 const argv = process.argv.slice(2);
 while (argv.length) {
   const arg = argv.shift();
   if (arg === "--rounds") rounds = number(arg, argv.shift(), 100);
   else if (arg === "--port") sitePort = number(arg, argv.shift(), 65535);
+  else if (arg === "--longest") longest = number(arg, argv.shift(), 3600);
   else if (arg === "--only") names = (argv.shift() ?? "").split(",").filter(Boolean);
   else if (arg.startsWith("-")) usage(`unknown option ${arg}`);
   else positional.push(arg);
 }
 if (positional.length !== 2) usage("expected <built> and <homeserver port>");
-const wrong = names.find((name) => !SCENARIOS.includes(name));
-if (wrong !== undefined || !names.length) usage(`the scenarios are ${SCENARIOS.join(", ")}`);
-const built = positional[0];
+const wrong = names.find((name) => !Object.hasOwn(SCENARIOS, name));
+if (wrong !== undefined || !names.length) usage(`the scenarios are ${Object.keys(SCENARIOS).join(", ")}`);
 const serverPort = number("the homeserver port", positional[1], 65535);
+const [module, wasm] = ["worker_scenarios.js", "worker_scenarios_bg.wasm"].map((file) => {
+  try {
+    return readFileSync(join(positional[0], file));
+  } catch {
+    return stopWith(`${file} is not there: build it first`);
+  }
+});
+
+// --- What must not come out ---
+
+// Who plays and where, and what the page logs in with.
+const secrets = new Set();
+const hide = (text) => [...secrets].reduce((out, secret) => out.split(secret).join("…"), text);
+// The rooms and messages that a text names.
+const noteIds = (text) => {
+  for (const [id] of text.matchAll(/[!$][\w-]{16,}(?::[\w.:-]+)?/g)) secrets.add(id);
+};
 
 // --- The homeserver, asked directly ---
 
@@ -51,7 +72,7 @@ async function api(path, token, body) {
   const answer = await fetch(`http://127.0.0.1:${serverPort}/_matrix/client/v3/${path}`, {
     method: "POST",
     headers: { "Content-Type": "application/json", ...(token && { Authorization: `Bearer ${token}` }) },
-    signal: AbortSignal.timeout(60000),
+    signal: AbortSignal.timeout(20000),
     body: JSON.stringify(body),
   });
   return { status: answer.status, json: await answer.json().catch(() => null) };
@@ -70,12 +91,14 @@ async function account(name) {
     token: process.env.MATRIX_RAT_TEST_REG_TOKEN || "devtoken",
   });
   if (made.status >= 300) throw new Error(`no account: the server said ${made.status}`);
-  return { id: made.json.user_id, password, token: made.json.access_token };
+  const { user_id: id, access_token: token } = made.json;
+  for (const secret of [id, username, password, token]) secrets.add(secret);
+  return { id, password, token };
 }
 async function deactivate({ id, password, token }) {
   const auth = { type: "m.login.password", identifier: { type: "m.id.user", user: id }, password };
   const gone = await proving("account/deactivate", token, {}, auth);
-  if (gone.status >= 300) console.log(`   an account is left: the server said ${gone.status}`);
+  if (gone.status >= 300) throw new Error(`the server said ${gone.status}`);
 }
 
 // --- The page's server: the module and its page, and the homeserver behind them ---
@@ -86,181 +109,149 @@ import init, { play_worker_scenario } from "/built/worker_scenarios.js";
 globalThis.ready = init().then(() => play_worker_scenario);
 `;
 const FILES = {
-  "/": ["text/html; charset=utf-8", () => PAGE],
-  "/scenario.js": ["text/javascript", () => SCRIPT],
-  "/built/worker_scenarios.js": ["text/javascript", () => readFileSync(join(built, "worker_scenarios.js"))],
-  "/built/worker_scenarios_bg.wasm": [
-    "application/wasm",
-    () => readFileSync(join(built, "worker_scenarios_bg.wasm")),
-  ],
+  "/": ["text/html; charset=utf-8", PAGE],
+  "/scenario.js": ["text/javascript", SCRIPT],
+  "/built/worker_scenarios.js": ["text/javascript", module],
+  "/built/worker_scenarios_bg.wasm": ["application/wasm", wasm],
 };
 // As the app's page has it, but for the homeserver, which is at the page's own address here.
 const origin = `http://127.0.0.1:${sitePort}`;
 const CSP = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'";
-// What must not come out: who plays, and what the page logs in with.
-const secrets = new Set();
 
-const site = http.createServer((ask, answer) => {
-  const path = ask.url.split("?")[0];
+function handOn(ask, answer) {
   const token = /^Bearer (.+)$/.exec(ask.headers.authorization ?? "")?.[1];
   if (token) secrets.add(token);
-  if (path.startsWith("/_matrix/") || path.startsWith("/.well-known/")) {
-    const headers = { ...ask.headers, host: `127.0.0.1:${serverPort}` };
-    const to = { host: "127.0.0.1", port: serverPort, path: ask.url, method: ask.method, headers };
-    const on = http.request(to, (said) => {
-      answer.writeHead(said.statusCode, said.headers);
-      said.pipe(answer);
-    });
-    on.on("error", () => answer.destroy());
-    answer.on("close", () => on.destroy());
-    ask.pipe(on);
-    return;
-  }
-  const file = FILES[path];
-  if (!file) {
-    answer.writeHead(404).end();
-    return;
-  }
-  answer.writeHead(200, { "Content-Type": file[0], "Content-Security-Policy": CSP, "Cache-Control": "no-store" });
-  answer.end(file[1]());
-});
-
-// --- The browser ---
-
-class Browser {
-  constructor(profile) {
-    const flags = ["--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage"];
-    flags.push("--remote-debugging-pipe", `--user-data-dir=${profile}`, "about:blank");
-    // (It reads what it is asked from descriptor 3, and answers on 4.)
-    this.process = spawn("chromium", flags, { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
-    this.asked = new Map();
-    this.next = 1;
-    // What the page's console says.
-    this.lines = [];
-    this.loaded = new Promise((done) => {
-      this.isLoaded = done;
-    });
-    // Rejects once nothing more is to be expected; never as long as all is well.
-    this.broken = new Promise((_, reject) => {
-      this.fail = (why) => reject(new Error(why));
-    });
-    this.broken.catch(() => {});
-    this.process.on("error", () => this.fail("no browser: chromium did not start"));
-    this.process.on("exit", () => this.fail("the browser ended"));
-    this.process.stdio[3].on("error", () => this.fail("the browser does not listen"));
-    let rest = Buffer.alloc(0);
-    this.process.stdio[4].on("data", (piece) => {
-      rest = Buffer.concat([rest, piece]);
-      for (let end = rest.indexOf(0); end >= 0; end = rest.indexOf(0)) {
-        this.hear(JSON.parse(rest.subarray(0, end).toString()));
-        rest = rest.subarray(end + 1);
-      }
-    });
-  }
-  hear({ id, method, params, result, error }) {
-    if (id) {
-      const asked = this.asked.get(id);
-      this.asked.delete(id);
-      if (error) asked.reject(new Error(`the browser refused: ${error.message}`));
-      else asked.resolve(result);
-    } else if (method === "Page.loadEventFired") {
-      this.isLoaded();
-    } else if (method === "Runtime.consoleAPICalled") {
-      this.lines.push(params.args.map((one) => one.value ?? one.description ?? "").join(" "));
-    } else if (method === "Log.entryAdded") {
-      this.lines.push(params.entry.text);
-    } else if (method === "Runtime.exceptionThrown") {
-      // (A panic ends the module: no promise of it settles any more.)
-      const thrown = params.exceptionDetails;
-      this.lines.push(thrown.exception?.description ?? thrown.text);
-      this.fail("the page failed, see its console");
-    }
-  }
-  ask(method, params = {}) {
-    const id = this.next++;
-    const answer = new Promise((resolve, reject) => this.asked.set(id, { resolve, reject }));
-    const { sessionId } = this;
-    this.process.stdio[3].write(`${JSON.stringify({ id, method, params, sessionId })}\0`);
-    return Promise.race([answer, this.broken]);
-  }
-  async open(url) {
-    const { targetId } = await this.ask("Target.createTarget", { url: "about:blank" });
-    this.sessionId = (await this.ask("Target.attachToTarget", { targetId, flatten: true })).sessionId;
-    for (const part of ["Page", "Runtime", "Log"]) await this.ask(`${part}.enable`);
-    await this.ask("Page.navigate", { url });
-    await Promise.race([this.loaded, this.broken]);
-  }
-  // What `expression` resolves to (`ok`), or rejects with.
-  async evaluate(expression) {
-    const how = { expression, awaitPromise: true, returnByValue: true };
-    const { result, exceptionDetails: thrown } = await this.ask("Runtime.evaluate", how);
-    const value = thrown ? (thrown.exception?.value ?? thrown.exception?.description) : result.value;
-    return { ok: !thrown, value };
-  }
-  async end() {
-    if (this.process.exitCode !== null || !this.process.kill()) return;
-    await new Promise((done) => this.process.once("exit", done));
-  }
+  noteIds(ask.url.replace(/%[0-9a-f]{2}/gi, (one) => String.fromCharCode(parseInt(one.slice(1), 16))));
+  const headers = { ...ask.headers, host: `127.0.0.1:${serverPort}` };
+  // (Its answers are looked through for ids.)
+  delete headers["accept-encoding"];
+  const to = { host: "127.0.0.1", port: serverPort, path: ask.url, method: ask.method, headers };
+  const on = http.request(to, (said) => {
+    const all = [];
+    said.on("data", (piece) => all.push(piece));
+    said.on("end", () => noteIds(Buffer.concat(all).toString()));
+    said.on("error", () => answer.destroy());
+    answer.writeHead(said.statusCode, said.headers);
+    said.pipe(answer);
+  });
+  on.on("error", () => answer.destroy());
+  answer.on("close", () => on.destroy());
+  ask.pipe(on);
 }
+const site = http.createServer((ask, answer) => {
+  const path = ask.url.split("?")[0];
+  if (path.startsWith("/_matrix/") || path.startsWith("/.well-known/")) return handOn(ask, answer);
+  const [type, body] = FILES[path] ?? [];
+  if (!body) return answer.writeHead(404).end();
+  const headers = { "Content-Type": type, "Content-Security-Policy": CSP, "Cache-Control": "no-store" };
+  return answer.writeHead(200, headers).end(body);
+});
 
 // --- A round ---
 
+// The browser makes a socket in its profile's folder, whose whole path has 107 characters at most.
+const temp = tmpdir().length > 40 ? "/tmp" : tmpdir();
+// What the page's browser keeps.
+const KEPT = "indexedDB.databases().then((all) => ({ databases: all.map(({ name }) => name) }))";
+async function look(browser) {
+  const { ok, value } = await browser.evaluate(KEPT);
+  if (!ok) throw new Error("the browser does not say what it keeps");
+  return value;
+}
+
+// The browser of the round that is played, and whether this was told to stop.
 let browser = null;
-async function inABrowser(name, cast) {
-  const profile = mkdtempSync(join(tmpdir(), "mr-scenario-"));
-  browser = new Browser(profile);
-  const late = setTimeout(() => browser.fail("it took too long"), LONGEST);
-  let said;
-  try {
+let stopped = false;
+const goOn = () => {
+  if (stopped) throw new Error("told to stop");
+};
+
+// What was seen in the end; it throws if that is not as it should be.
+async function play(name, cast) {
+  let seen;
+  for (const part of SCENARIOS[name]) {
     await browser.open(`${origin}/`);
-    const given = [name, JSON.stringify(cast)].map((one) => JSON.stringify(one)).join(", ");
+    const given = [part, cast].map((one) => JSON.stringify(one)).join(", ");
     const { ok, value } = await browser.evaluate(`ready.then((play) => play(${given}))`);
-    const kept = await browser.evaluate("indexedDB.databases().then((all) => all.length)");
-    said = { ok, seen: String(value), databases: kept.value };
+    if (!ok) throw new Error(String(value));
+    seen = value;
+  }
+  // (Everybody is still logged in at the end. Without its databases the worker was not on the
+  // stores that this is about.)
+  const { databases } = await look(browser);
+  if (!databases.length) throw new Error(`${seen}, and the browser keeps no database`);
+  return `${seen}, ${databases.length} databases`;
+}
+async function round(name) {
+  // What there is to clean up, the last first.
+  const cleaning = [];
+  let said;
+  let lines = [];
+  try {
+    const cast = { homeserver: origin };
+    for (const who of ["ann", "bob"]) {
+      goOn();
+      const made = await account(who);
+      cleaning.unshift([`the account of ${who}`, () => deactivate(made)]);
+      cast[who] = { id: made.id, password: made.password };
+    }
+    goOn();
+    const profile = mkdtempSync(join(temp, "mr-scenario-"));
+    // (What the browser had under way can still be written for a moment.)
+    const how = { recursive: true, force: true, maxRetries: 10, retryDelay: 200 };
+    cleaning.unshift(["the browser's profile", () => rmSync(profile, how)]);
+    browser = new Browser(profile);
+    ({ lines } = browser);
+    const late = setTimeout(() => browser.fail("it took too long"), longest * 1000);
+    try {
+      said = { ok: true, seen: await play(name, JSON.stringify(cast)) };
+    } finally {
+      clearTimeout(late);
+      await browser.end();
+      browser = null;
+    }
   } catch (err) {
     said = { ok: false, seen: err.message };
   }
-  clearTimeout(late);
-  await browser.end();
-  // (Its helpers write for a moment longer.)
-  rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
-  return { ...said, lines: browser.lines };
-}
-async function round(name) {
-  const [ann, bob] = [await account("ann"), await account("bob")];
-  for (const one of [ann, bob]) secrets.add(one.id).add(one.password).add(one.token);
-  const who = ({ id, password }) => ({ id, password });
-  try {
-    return await inABrowser(name, { homeserver: origin, ann: who(ann), bob: who(bob) });
-  } finally {
-    for (const one of [ann, bob]) await deactivate(one);
+  const left = [];
+  for (const [what, clean] of cleaning) {
+    try {
+      await clean();
+    } catch (err) {
+      left.push(`${what} is left: ${err.code ?? err.message}`);
+    }
   }
+  return { ...said, lines, left };
 }
 
-for (const signal of ["SIGINT", "SIGTERM"]) {
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
   process.on(signal, () => {
-    browser?.process.kill();
-    process.exit(1);
+    stopped = true;
+    browser?.fail("told to stop");
   });
 }
-await new Promise((done) => site.listen(sitePort, "127.0.0.1", done));
-const hide = (text) => [...secrets].reduce((out, secret) => out.split(secret).join("…"), text);
-let failures = 0;
+await new Promise((done) => {
+  site.on("error", (err) => stopWith(`no page on port ${sitePort}: ${err.code}`));
+  site.listen(sitePort, "127.0.0.1", done);
+});
+let [passed, failed] = [0, 0];
 const began = Date.now();
 for (const name of names) {
-  for (let n = 1; n <= rounds; n++) {
+  for (let n = 1; n <= rounds && !stopped; n++) {
     const start = Date.now();
-    const { ok, seen, databases, lines } = await round(name);
-    const clean = !lines.some((line) => hide(line) !== line);
+    const { ok, seen, lines, left } = await round(name);
     const took = ((Date.now() - start) / 1000).toFixed(1);
-    if (!ok || !clean) failures++;
-    console.log(`${ok ? "ok" : "FAILED"} ${name} ${n}/${rounds}: ${hide(seen)} [${took} s, ${databases ?? "?"} databases]`);
-    if (!clean) console.log("FAILED the console says who plays, or what the page logs in with");
+    console.log(`${ok ? "ok" : "FAILED"} ${name} ${n}/${rounds}: ${hide(seen)} [${took} s]`);
+    const clean = !lines.some((line) => hide(line) !== line);
+    if (!clean) console.log("FAILED the console says who plays, or where, or what the page logs in with");
+    for (const what of left) console.log(`FAILED ${hide(what)}`);
     if (!ok || !clean) for (const line of lines) console.log(`   console: ${hide(line).slice(0, 300)}`);
+    if (ok && clean && !left.length) passed++;
+    else failed++;
   }
 }
-const played = names.length * rounds;
-console.log(`${played - failures} passed, ${failures} failed, ${((Date.now() - began) / 1000).toFixed(0)} s`);
+const took = ((Date.now() - began) / 1000).toFixed(0);
+console.log(`${passed} passed, ${failed} failed, ${took} s${stopped ? ", told to stop" : ""}`);
 site.closeAllConnections?.();
 site.close();
-process.exit(failures ? 1 : 0);
+process.exit(failed || stopped ? 1 : 0);
