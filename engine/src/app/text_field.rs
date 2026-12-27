@@ -16,7 +16,7 @@ use crate::composer::clean_raw;
 use crate::devices::{KeysStage, SessionStage};
 use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers, ShellCommand};
 use crate::lineedit::{EditOutcome, LineEdit};
-use crate::manage::{NewPopup, OnTop, RoomSetting, SettingSubview, Stage as NewStage};
+use crate::manage::{NewPopup, RoomSetting, SettingSubview, Stage as NewStage};
 use crate::modal::{Modal, PollFormSlot, ReasonConfirmKind, ReportForm};
 use crate::palette::Pick;
 use crate::people::OwnProfilePopup;
@@ -1945,7 +1945,9 @@ mod tests {
     use crate::complete::{Member, MentionKind, MentionMark};
     use crate::devices::{ExportForm, ImportForm, KeysPopup, Rename, SessionsPopup, SignOut};
     use crate::grant::{Grant, Step};
-    use crate::manage::{BanPrompt, Confirm, InfoPopup, InfoRow, PreviewButton, RoleChooser};
+    use crate::manage::{
+        BanPrompt, Confirm, InfoPopup, InfoRow, OnTop, PreviewButton, RoleChooser,
+    };
     use crate::matrix::{
         EmoteCatalog, EmotePack, MatrixCmd, MatrixHandle, RoomDetails, RoomSettingsPower,
         StickerItem, UserMatch,

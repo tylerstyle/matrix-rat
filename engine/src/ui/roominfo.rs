@@ -4052,12 +4052,12 @@ fn other_conditions(others: usize) -> String {
 }
 
 fn draw_setting_subview(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPopup) {
-    let mut subview = match std::mem::take(&mut info.on_top) {
-        OnTop::Page(subview) => subview,
-        other => {
-            info.on_top = other;
-            return;
-        }
+    if info.on_top.page().is_none() {
+        return;
+    }
+    // (Out of the window while it is drawn, and back at the end.)
+    let OnTop::Page(mut subview) = std::mem::take(&mut info.on_top) else {
+        return;
     };
     let theme = app.theme.clone();
     match &mut subview {

@@ -4,7 +4,7 @@ use std::fmt;
 
 use crate::lineedit::LineEdit;
 use crate::lists::Move;
-use crate::manage::{BanPrompt, Confirm, OnTop, enter_or_tap};
+use crate::manage::{Confirm, OnTop, enter_or_tap};
 use crate::matrix::{
     Membership, OwnProfile, OwnProfileAction, RoomMember, UserProfile, UserSharedRoom,
     UserVerifyStatus, fallback_localpart,
@@ -610,6 +610,7 @@ impl OwnProfilePopup {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::manage::BanPrompt;
     use crate::matrix::MemberRole;
 
     fn sample_member(own: bool) -> RoomMember {
