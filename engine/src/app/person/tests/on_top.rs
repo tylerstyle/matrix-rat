@@ -2,7 +2,7 @@
 //! for that one.
 
 use super::*;
-use crate::manage::{InfoPopup, OnTop, RoomSetting};
+use crate::manage::{Confirm, InfoPopup, OnTop, RoomSetting};
 use crate::matrix::{RoomHistory, RoomJoinRule, RoomSettingsPower};
 use crate::ui::hit::InputTarget;
 
@@ -171,12 +171,13 @@ impl Seat {
             }
             other => panic!("no window about a person: {other:?}"),
         };
-        for line in 0..60 {
-            if line == 0 {
-                self.wheel(-60);
-            } else {
-                self.wheel(1);
-            }
+        self.click_on(target)
+    }
+
+    /// Clicks on `target`, with the list scrolled as far as need be. Whether that can be done.
+    fn click_on(&mut self, target: HitId) -> bool {
+        self.wheel(-60);
+        for _ in 0..60 {
             let hits = &self.app.hits;
             let can_be_clicked = |(at, _): &&(Rect, HitId)| hits.at(at.x, at.y) == Some(target);
             if let Some((at, _)) = hits.entries().iter().find(can_be_clicked) {
@@ -184,6 +185,7 @@ impl Seat {
                 self.click(column, row);
                 return true;
             }
+            self.wheel(1);
         }
         false
     }
@@ -315,6 +317,64 @@ fn esc_closes_what_is_open_and_not_the_window_below() {
     }
 }
 
+/// So does a click on a row that opens nothing: Enter is for that row then.
+#[test]
+fn a_click_on_another_row_closes_what_was_open_about_somebody() {
+    for thing in [Thing::Reason, Thing::Roles, Thing::Asks] {
+        let mut seat = Seat::where_all_can_be_changed(Place::RoomInfo);
+        seat.open_thing(thing);
+        let rows = seat.info().rows();
+        let row = rows.iter().position(|it| *it == InfoRow::Favourite);
+        let row = HitId::Do(Action::Manage(Click::Row(row.unwrap())));
+        assert!(seat.click_on(row), "{thing:?}\n{}", seat.text());
+        assert_eq!(seat.on_top(), None, "{thing:?}");
+        assert!(seat.app.question().is_none(), "{thing:?}");
+        seat.key(KeyCode::Enter);
+        assert_eq!(came_of(&seat.sent()), "", "{thing:?}");
+    }
+}
+
+/// Under a field or a page no step begins, whichever way it comes.
+#[test]
+fn no_step_on_a_person_begins_under_a_field_or_a_page() {
+    for thing in Thing::all(Place::RoomInfo) {
+        if !matches!(thing, Thing::Field(_) | Thing::Page(_)) {
+            continue;
+        }
+        for step in [PersonStep::Remove, PersonStep::Ban, PersonStep::Role] {
+            let mut seat = Seat::where_all_can_be_changed(Place::RoomInfo);
+            seat.open_thing(thing);
+            seat.info().select(InfoRow::Member(1));
+            seat.app.person_pressed(step);
+            seat.draw();
+            let info = seat.info();
+            let left = match matches!(thing, Thing::Field(_)) {
+                true => info.on_top.field().is_some(),
+                false => info.on_top.page().is_some(),
+            };
+            assert!(left, "{step:?} under {thing:?}\n{}", seat.text());
+            assert!(seat.app.question().is_none(), "{step:?} under {thing:?}");
+        }
+    }
+}
+
+/// Nor is anything asked there about a row that nobody sees.
+#[test]
+fn a_question_about_a_row_does_not_stand_under_a_page() {
+    for thing in Thing::all(Place::RoomInfo) {
+        let mut seat = Seat::where_all_can_be_changed(Place::RoomInfo);
+        let page = matches!(thing, Thing::Page(_));
+        if page {
+            seat.open_thing(thing);
+            seat.info().select(InfoRow::Member(1));
+        }
+        assert!(!seat.app.row_pressed(Confirm::Remove(BOB.into())));
+        seat.draw();
+        let stands = seat.app.question().is_some();
+        assert_eq!(stands, !page, "{thing:?}\n{}", seat.text());
+    }
+}
+
 /// Whoever taps the filter goes on to look for somebody: what stood on top closes, and what is
 /// typed then is typed there. Under a field or a page nothing can be tapped.
 #[test]
@@ -322,23 +382,12 @@ fn a_tap_on_the_filter_closes_what_was_open_about_somebody() {
     for thing in Thing::all(Place::RoomInfo) {
         let mut seat = Seat::where_all_can_be_changed(Place::RoomInfo);
         seat.open_thing(thing);
-        seat.wheel(-60);
-        let target = HitId::Input(InputTarget::InfoFilter);
-        let mut can_be_tapped = None;
-        for _ in 0..60 {
-            let at = |at: &Rect| seat.app.hits.at(at.x, at.y) == Some(target);
-            can_be_tapped = seat.app.hits.rect_of(target).filter(at);
-            if can_be_tapped.is_some() {
-                break;
-            }
-            seat.wheel(1);
-        }
+        let tapped = seat.click_on(HitId::Input(InputTarget::InfoFilter));
         let about_somebody = matches!(thing, Thing::Reason | Thing::Roles | Thing::Asks);
-        assert_eq!(can_be_tapped.is_some(), about_somebody, "{thing:?}");
-        let Some(at) = can_be_tapped else {
+        assert_eq!(tapped, about_somebody, "{thing:?}");
+        if !tapped {
             continue;
-        };
-        seat.click(at.x, at.y);
+        }
         assert_eq!(seat.on_top(), None, "{thing:?}");
         assert!(seat.app.question().is_none(), "{thing:?}");
         seat.key(KeyCode::Char('b'));
