@@ -2785,6 +2785,8 @@ pub enum ReasonConfirmKind {
         item: crate::model::ItemRef,
         sender_name: String,
         preview: String,
+        /// It is our own message, which needs no permission.
+        own: bool,
     },
     Ban {
         room_id: String,
@@ -2858,12 +2860,14 @@ impl ReasonConfirmPopup {
         item: crate::model::ItemRef,
         sender_name: String,
         preview: String,
+        own: bool,
     ) -> Self {
         Self::new(ReasonConfirmKind::Redact {
             room_id,
             item,
             sender_name,
             preview,
+            own,
         })
     }
 
@@ -4772,6 +4776,7 @@ pub(crate) mod tests {
             crate::model::ItemRef::Event("$ev1:example.org".into()),
             "Alice".into(),
             "classified launch codes".into(),
+            false,
         );
         redact.reason.set("top secret reason");
         assert!(redact.on_reason());

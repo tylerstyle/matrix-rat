@@ -1618,7 +1618,13 @@ impl App {
                 _ => Ignored,
             },
             InputTarget::ReasonConfirm => match modal {
-                Some(Modal::ReasonConfirm(popup)) => set(&mut popup.reason),
+                Some(Modal::ReasonConfirm(popup)) => {
+                    let outcome = set(&mut popup.reason);
+                    if outcome.changed() {
+                        popup.error = None;
+                    }
+                    outcome
+                }
                 _ => Ignored,
             },
             InputTarget::Devices(slot) => match modal {
@@ -2694,11 +2700,13 @@ mod tests {
             },
             Case {
                 setup: |app| {
-                    app.modal = Some(Modal::ReasonConfirm(ReasonConfirmPopup::ban(
+                    let mut popup = ReasonConfirmPopup::ban(
                         "!room:example.org".into(),
                         "@bob:example.org".into(),
                         "Bob".into(),
-                    )));
+                    );
+                    popup.error = Some("not allowed".into());
+                    app.modal = Some(Modal::ReasonConfirm(popup));
                 },
                 kind: PROSE,
                 label: "Reason",
@@ -2707,7 +2715,9 @@ mod tests {
                 submit: "Ban",
                 enter: EnterHint::Go,
                 typed: "spam",
-                hook: None,
+                hook: Some(
+                    |app| matches!(&app.modal, Some(Modal::ReasonConfirm(p)) if p.error.is_none()),
+                ),
             },
             Case {
                 setup: |app| {

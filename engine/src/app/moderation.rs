@@ -60,6 +60,12 @@ impl App {
         }
     }
 
+    /// Why the messages of others cannot be deleted in `room`, if that is so.
+    fn not_to_be_deleted(room: &Room) -> Option<String> {
+        let why = "You do not have permission to delete other people's messages";
+        (!room.power.can_redact_other).then(|| room.refusal(why))
+    }
+
     pub(super) fn open_redact_confirm(&mut self, index: usize) {
         let Some(room) = self.room() else {
             return;
@@ -73,11 +79,10 @@ impl App {
         {
             return;
         }
-        if !message.own && !room.power.can_redact_other {
-            let why = "You do not have permission to delete other people's messages";
-            let why = room.refusal(why);
-            self.show_toast(why);
-            return;
+        if !message.own
+            && let Some(why) = Self::not_to_be_deleted(room)
+        {
+            return self.show_toast(why);
         }
         let Some(item) = message.item.clone().or_else(|| {
             (!message.id.is_empty() && self.is_demo()).then(|| ItemRef::Event(message.id.clone()))
@@ -89,7 +94,11 @@ impl App {
         let sender = sanitize_line(&message.sender_name());
         let preview = sanitize_line(&message.body);
         self.open_modal(Modal::ReasonConfirm(ReasonConfirmPopup::redact(
-            room_id, item, sender, preview,
+            room_id,
+            item,
+            sender,
+            preview,
+            message.own,
         )));
     }
 
@@ -160,9 +169,11 @@ impl App {
             return;
         };
         let (doing, room_id, user_id, name) = match popup.kind.clone() {
-            ReasonConfirmKind::Redact { room_id, item, .. } => {
+            ReasonConfirmKind::Redact {
+                room_id, item, own, ..
+            } => {
                 let reason = person::reason(popup.reason.as_str());
-                return self.delete_for_a_reason(room_id, item, reason);
+                return self.delete_for_a_reason(room_id, item, own, reason);
             }
             ReasonConfirmKind::Ban {
                 room_id,
@@ -206,7 +217,14 @@ impl App {
         }
     }
 
-    fn delete_for_a_reason(&mut self, room_id: String, item: ItemRef, reason: Option<String>) {
+    /// `own`: it is our own message, which needs no permission.
+    fn delete_for_a_reason(
+        &mut self,
+        room_id: String,
+        item: ItemRef,
+        own: bool,
+        reason: Option<String>,
+    ) {
         if self.is_demo() {
             self.modal = None;
             if self.room_id().as_deref() == Some(room_id.as_str())
@@ -219,6 +237,10 @@ impl App {
                 self.show_toast("Message deleted");
             }
             return;
+        }
+        let room = self.rooms.iter().find(|room| room.id == room_id);
+        if !own && let Some(why) = room.and_then(Self::not_to_be_deleted) {
+            return self.reason_refused(why);
         }
         if !self.worker_live() {
             return self.reason_refused(self.offline_or_demo_reason().to_owned());
@@ -719,6 +741,7 @@ mod tests {
     };
     use crate::model::{MsgKind, RoomPower, SendState};
     use crate::ui;
+    use crate::ui::hit::HitId;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use tokio::sync::mpsc::UnboundedReceiver;
@@ -1065,6 +1088,22 @@ mod tests {
         assert_eq!(form.sender_name, "bob (@bob:elsewhere.org)");
     }
 
+    /// One window of each kind, about bob or a message of his.
+    fn reason_windows() -> [ReasonConfirmPopup; 4] {
+        let (room, id, name) = (ROOM_A.to_owned(), BOB.to_owned(), "bob".to_owned());
+        [
+            ReasonConfirmPopup::kick(room.clone(), id.clone(), name.clone()),
+            ReasonConfirmPopup::ban(room.clone(), id.clone(), name.clone()),
+            ReasonConfirmPopup::unban(room.clone(), id, name.clone()),
+            deletion(room, false),
+        ]
+    }
+
+    fn deletion(room_id: String, own: bool) -> ReasonConfirmPopup {
+        let item = ItemRef::Event("$e1:example.org".into());
+        ReasonConfirmPopup::redact(room_id, item, "bob".into(), "hello".into(), own)
+    }
+
     /// What the reason window asks about somebody, or about a message, is not lost where it
     /// cannot be done: it stays open with what was typed, says why, and does it later.
     #[test]
@@ -1079,34 +1118,41 @@ mod tests {
             room_id: ROOM_A.into(),
             power,
         };
-        type Popup = fn(String, String, String) -> ReasonConfirmPopup;
-        let steps: [(&str, Popup, &str); 3] = [
-            ("remove", ReasonConfirmPopup::kick, "Kick"),
-            ("ban", ReasonConfirmPopup::ban, "Ban"),
-            ("unban", ReasonConfirmPopup::unban, "Unban"),
-        ];
         for size in [(100, 30), (80, 24), (41, 23), (36, 23), (41, 12)] {
-            for (what, popup, sends) in steps {
-                let mut cases = vec![
+            for popup in reason_windows() {
+                // (Every kind has its line here, and its window above.)
+                let (may_not, sends) = match &popup.kind {
+                    ReasonConfirmKind::Kick { .. } => {
+                        ("You are not allowed to remove bob here.", "Kick")
+                    }
+                    ReasonConfirmKind::Ban { .. } => {
+                        ("You are not allowed to ban bob here.", "Ban")
+                    }
+                    ReasonConfirmKind::Unban { .. } => {
+                        ("You are not allowed to unban bob here.", "Unban")
+                    }
+                    ReasonConfirmKind::Redact { .. } => (
+                        "You do not have permission to delete other people's messages",
+                        "Redact",
+                    ),
+                };
+                for (event, why) in [
                     (
                         MatrixEvent::SessionRestarting,
                         "Not connected; try again once reconnected.",
                     ),
                     (room_a(not_yet.clone()), crate::manage::PERMISSIONS_NOT_YET),
-                ];
-                let may_not = format!("You are not allowed to {what} bob here.");
-                cases.push((room_a(nothing.clone()), &may_not));
-                for (event, why) in cases {
+                    (room_a(nothing.clone()), may_not),
+                ] {
                     let (mut app, _, mut commands) = connected();
                     let mut terminal = Terminal::new(TestBackend::new(size.0, size.1)).unwrap();
                     app.on_matrix(room_a(all.clone()));
-                    let popup = popup(ROOM_A.into(), BOB.into(), "bob".into());
-                    app.open_modal(Modal::ReasonConfirm(popup));
+                    app.open_modal(Modal::ReasonConfirm(popup.clone()));
                     type_text(&mut app, "spam");
                     app.on_matrix(event);
                     drain_cmds(&mut commands);
                     app.on_event(key(KeyCode::Enter));
-                    let what = format!("{size:?} {what}: {why}");
+                    let what = format!("{size:?} {sends}: {why}");
                     assert!(drain_cmds(&mut commands).is_empty(), "{what}");
                     let text = screen(&mut app, &mut terminal);
                     let Some(Modal::ReasonConfirm(popup)) = &app.modal else {
@@ -1128,20 +1174,110 @@ mod tests {
                     app.on_event(key(KeyCode::Enter));
                     assert!(app.modal.is_none(), "{what}");
                     let sent = drain_cmds(&mut commands);
-                    let [MatrixCmd::Manage(command)] = sent.as_slice() else {
-                        panic!("{what}: {sent:?}");
+                    let sent = match sent.as_slice() {
+                        [MatrixCmd::Manage(command)] => format!("{command:?}"),
+                        [
+                            MatrixCmd::Redact {
+                                reason: Some(reason),
+                                ..
+                            },
+                        ] => format!("Redact(reason: {})", reason == "spam"),
+                        _ => panic!("{what}: {sent:?}"),
                     };
-                    assert_eq!(
-                        format!("{command:?}"),
-                        format!("{sends}(reason: true)"),
-                        "{what}"
-                    );
+                    assert_eq!(sent, format!("{sends}(reason: true)"), "{what}");
                 }
             }
         }
     }
 
-    /// So with a message to be deleted. What it says is gone with the next key.
+    /// Our own message can be deleted without any right in the room.
+    #[test]
+    fn a_reason_for_deleting_our_own_message_needs_no_permission() {
+        for levels_known in [false, true] {
+            let (mut app, _, mut commands) = connected();
+            app.on_matrix(MatrixEvent::RoomPower {
+                room_id: ROOM_A.into(),
+                power: RoomPower {
+                    levels_known,
+                    ..power(false, false, false, false, false)
+                },
+            });
+            app.open_modal(Modal::ReasonConfirm(deletion(ROOM_A.into(), true)));
+            drain_cmds(&mut commands);
+            app.on_event(key(KeyCode::Enter));
+            assert!(app.modal.is_none(), "{levels_known}");
+            let sent = drain_cmds(&mut commands);
+            assert!(
+                matches!(sent[..], [MatrixCmd::Redact { .. }]),
+                "{levels_known}: {sent:?}"
+            );
+        }
+    }
+
+    /// A refusal that is longer than the room for it is shown where there is more of it, below
+    /// the field or above, and "…" says that it goes on. Nothing is left beside it of what
+    /// stood there.
+    #[test]
+    fn a_long_refusal_is_shown_as_far_as_there_is_room() {
+        let long = ["Bob Baumeister"; 24].join(" ");
+        let accents = ["Bo\u{301}b\u{301} Ba\u{301}u\u{301}me\u{301}i\u{301}ster"; 24].join(" ");
+        for name in ["bob", &long, &accents] {
+            // How many lines there are for it where it is cut.
+            for (size, room) in [
+                ((80, 24), 4),
+                ((41, 12), 3),
+                ((41, 11), 3),
+                ((41, 10), 2),
+                ((36, 9), 2),
+                ((30, 7), 2),
+            ] {
+                let (mut app, _, _commands) = connected();
+                let mut terminal = Terminal::new(TestBackend::new(size.0, size.1)).unwrap();
+                app.on_matrix(MatrixEvent::RoomPower {
+                    room_id: ROOM_A.into(),
+                    power: power(false, false, false, false, false),
+                });
+                let popup = ReasonConfirmPopup::ban(ROOM_A.into(), BOB.into(), name.into());
+                app.open_modal(Modal::ReasonConfirm(popup));
+                type_text(&mut app, "spam");
+                app.on_event(key(KeyCode::Enter));
+                let text = screen(&mut app, &mut terminal);
+                let Some(Modal::ReasonConfirm(popup)) = &app.modal else {
+                    panic!("{size:?}\n{text}");
+                };
+                let why = popup.error.clone().expect("it is refused");
+
+                // Inside the window, from its first line down to the buttons.
+                let field = HitId::Field(ReasonConfirmPopup::REASON);
+                let field = app.hits.rect_of(field).expect("the field is drawn");
+                let lines = field.y.saturating_sub(3)..find(&text, "[Cancel]").1;
+                let error = app.theme.style(crate::theme::Role::Error).fg;
+                let buffer = terminal.backend().buffer();
+                let rows: Vec<Vec<&str>> = lines
+                    .map(|y| (field.x..field.right()).map(move |x| &buffer[(x, y)]))
+                    .map(|row| row.filter(|cell| Some(cell.fg) == error))
+                    .map(|row| row.map(|cell| cell.symbol()).collect())
+                    .filter(|row: &Vec<&str>| !row.is_empty())
+                    .collect();
+                let what = format!("{size:?} {}\n{text}", name.len());
+                let whole = |row: &Vec<&str>| row.len() == field.width as usize;
+                assert!(rows.iter().all(whole), "{what}");
+                let shown = rows.concat().concat().replace(' ', "");
+                let why = why.replace(' ', "");
+                match shown.strip_suffix('…') {
+                    Some(start) => {
+                        assert!(why.starts_with(start) && start != why, "{what}");
+                        assert_eq!(rows.len(), room, "{what}");
+                        assert_ne!(name, "bob", "{what}");
+                    }
+                    None => assert_eq!(shown, why, "{what}"),
+                }
+                find(&text, "spam");
+            }
+        }
+    }
+
+    /// What the window says is gone with the next key.
     #[test]
     fn a_reason_for_a_deletion_waits_for_the_connection() {
         let (mut app, mut terminal, mut commands) = connected();

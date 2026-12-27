@@ -2760,6 +2760,7 @@ mod tests {
                     crate::model::ItemRef::Event("$p1:example.org".into()),
                     "carol".into(),
                     "Off-topic preview text".into(),
+                    false,
                 ),
             )),
             Some(Modal::ReasonConfirm(crate::modal::ReasonConfirmPopup::ban(
@@ -3093,6 +3094,7 @@ mod tests {
             crate::model::ItemRef::Event("$1".into()),
             "carol".into(),
             "Morning! Is the sliding sync proxy still needed?".into(),
+            false,
         );
         redact_modal.reason.set("duplicate question");
         redact_app.modal = Some(Modal::ReasonConfirm(redact_modal));

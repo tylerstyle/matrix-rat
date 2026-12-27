@@ -3265,17 +3265,25 @@ fn reason_confirm(frame: &mut Frame, app: &mut App, area: Rect, form: &mut Reaso
         1
     };
     if let Some(error) = &form.error {
-        // Between the field and the buttons; in a low window it takes the place of what stands
-        // above the field.
-        let lines = crate::text::wrap_at_spaces(&sanitize_line(error), inner.width as usize);
-        let below = inner.height.saturating_sub(reason_y + 2) as usize;
-        let (top, room) = match lines.len() <= below {
+        // Between the field and the buttons. Where it does not fit there and there is more room
+        // above the field, it takes the place of what stands there.
+        let width = inner.width as usize;
+        let mut lines = crate::text::wrap_at_spaces(&sanitize_line(error), width);
+        let (above, below) = (reason_y, inner.height.saturating_sub(reason_y + 2));
+        let (top, room) = match lines.len() <= below as usize || below >= above {
             true => (reason_y + 1, below),
-            false => (0, reason_y as usize),
+            false => (0, above),
         };
-        for y in top..top + room as u16 {
-            let text = lines.get((y - top) as usize).cloned().unwrap_or_default();
-            let line = format!("{text:<width$}", width = inner.width as usize);
+        let cut = lines.len() > room as usize;
+        lines.truncate(room as usize);
+        if let Some(last) = lines.last_mut()
+            && cut
+        {
+            *last = truncate(&format!("{last}…"), width);
+        }
+        for y in top..top + room {
+            let text = lines.get((y - top) as usize).map_or("", String::as_str);
+            let line = super::roominfo::fit(text, width);
             frame.render_widget(
                 Line::from(Span::styled(line, theme.style(Role::Error))),
                 row(inner, y),
