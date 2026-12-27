@@ -629,28 +629,6 @@ async fn open(room: &Room) -> Result<Timeline> {
 
 type Items = Vector<Arc<TimelineItem>>;
 
-#[cfg(test)]
-fn event_count(items: &Items) -> usize {
-    items
-        .iter()
-        .filter(|item| item.as_event().is_some())
-        .count()
-}
-
-/// Whether what is loaded reaches back beyond `since` (milliseconds since 1970): the
-/// oldest few events were all sent before it. One event alone does not say so: the
-/// time is the sender's server's word, and a forged old one must not end an archive
-/// of the last days early.
-#[cfg(test)]
-fn reaches_before(items: &Items, since: u64) -> bool {
-    let mut oldest = items
-        .iter()
-        .filter_map(|item| item.as_event())
-        .take(OLDEST)
-        .peekable();
-    oldest.peek().is_some() && oldest.all(|event| u64::from(event.timestamp().get()) < since)
-}
-
 trait LoadItem: Clone {
     type Key: Clone + PartialEq;
 
@@ -2582,7 +2560,8 @@ pub(super) mod tests {
             (exact.as_slice(), exact_count, exact_cut),
             (full.as_slice(), 20, None)
         );
-        for cap in [full.len() - 1, full.len() / 2] {
+        // Any smaller limit that has room for the newest message.
+        for cap in newest(1, &many).len()..full.len() {
             let (capped, capped_count, capped_cut) = bytes_of(cap, &many).unwrap();
             assert!(capped.len() <= cap, "{} over {cap}", capped.len());
             assert!(capped.capacity() <= cap, "{} over {cap}", capped.capacity());
@@ -4735,363 +4714,143 @@ pub(super) mod tests {
         }
     }
 
-    // ----- Pre-change writers (verbatim from c176815) for differential verification -----
-
-    #[allow(clippy::too_many_arguments)]
-    fn legacy_write_to<W: std::io::Write, I: Iterator<Item = Message>>(
-        out: W,
-        messages: impl Fn() -> I,
-        members: &[(String, String)],
-        since: Option<u64>,
-        cut: Option<Cut>,
-        room_name: &str,
-        now: &Stamp,
-        stop: &AtomicBool,
-    ) -> std::io::Result<(W, usize)> {
-        legacy_write_marked(
-            out,
-            messages,
-            members,
-            since,
-            cut,
-            room_name,
-            now,
-            stop,
-            |_| {},
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn legacy_write_marked<W: std::io::Write, I: Iterator<Item = Message>>(
-        out: W,
-        messages: impl Fn() -> I,
-        members: &[(String, String)],
-        since: Option<u64>,
-        cut: Option<Cut>,
-        room_name: &str,
-        now: &Stamp,
-        stop: &AtomicBool,
-        mut before: impl FnMut(usize),
-    ) -> std::io::Result<(W, usize)> {
-        let too_old = |message: &Message| {
-            since.is_some_and(|since| message.sent_at.is_none_or(|at| at < since))
-        };
-        let kept = || messages().skip_while(|message| too_old(message));
-        let (mut first, mut last) = (None, None);
-        let mut namesakes = Namesakes::default();
-        for message in kept() {
-            namesakes.learn(&message);
-            if let Some(at) = collect::entry(&message).and_then(|entry| entry.at) {
-                first = Some(first.map_or(at, |first: u64| first.min(at)));
-                last = Some(last.map_or(at, |last: u64| last.max(at)));
-            }
-        }
-        namesakes.learn_members(pairs(members));
-        let entries = || {
-            kept().enumerate().filter_map(|(at, mut message)| {
-                namesakes.mark(&mut message);
-                collect::entry(&message).map(|entry| (at, entry))
-            })
-        };
-        let given_up = || std::io::Error::other("given up");
-        let mut writer = crate::archive::Writer::new(out, now.zone.clone());
-        writer.header(room_name, &now.at, first, last, cut)?;
-        for (at, entry) in entries() {
-            if stop.load(Ordering::Relaxed) {
-                return Err(given_up());
-            }
-            before(at);
-            writer.entry(&entry)?;
-        }
-        let (out, count) = writer.finish();
-        if stop.load(Ordering::Relaxed) {
-            return Err(given_up());
-        }
-        Ok((out, count))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn legacy_write<I: Iterator<Item = Message>>(
-        file: crate::files::NewFile,
-        messages: impl Fn() -> I,
-        members: &[(String, String)],
-        since: Option<u64>,
-        cut: Option<Cut>,
-        room_name: &str,
-        now: &Stamp,
-        stop: &AtomicBool,
-    ) -> std::io::Result<(std::path::PathBuf, usize)> {
-        let (file, count) =
-            legacy_write_to(file, messages, members, since, cut, room_name, now, stop)?;
-        Ok((file.finish()?, count))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn legacy_write_bytes<I: Iterator<Item = Message>>(
-        cap: usize,
-        messages: impl Fn() -> I,
-        members: &[(String, String)],
-        since: Option<u64>,
-        cut: Option<Cut>,
-        room_name: &str,
-        now: &Stamp,
-        stop: &AtomicBool,
-    ) -> std::io::Result<(Vec<u8>, usize, Option<Cut>)> {
-        use std::cell::Cell;
-
-        let mut overflowed = false;
-        let first_err = match legacy_write_to(
-            CappedVec {
-                buf: Vec::new(),
-                cap,
-                overflowed: &mut overflowed,
-            },
-            &messages,
-            members,
-            since,
-            cut,
-            room_name,
-            now,
-            stop,
-        ) {
-            Ok((out, count)) => {
-                let mut buf = out.buf;
-                buf.shrink_to_fit();
-                return Ok((buf, count, cut));
-            }
-            Err(err) => err,
-        };
-        if !overflowed {
-            return Err(first_err);
-        }
-
-        let too_old = |message: &Message| {
-            since.is_some_and(|since| message.sent_at.is_none_or(|at| at < since))
-        };
-        let kept = || messages().skip_while(|message| too_old(message));
-        let cut = Some(Cut::Size);
-        let counted = Cell::new(0usize);
-        let mut starts: Vec<(usize, usize)> = Vec::new();
-        legacy_write_marked(
-            CountWriter(&counted),
-            kept,
-            members,
-            None,
-            cut,
-            room_name,
-            now,
-            stop,
-            |at| starts.push((at, counted.get())),
-        )?;
-        let whole = counted.get();
-        let header = starts.first().map_or(whole, |&(_, offset)| offset);
-        let mut from = starts
-            .iter()
-            .skip(1)
-            .position(|&(_, offset)| header.saturating_add(whole - offset) <= cap)
-            .map_or(starts.len(), |position| position + 1);
-        let size_of = |skip: usize| -> std::io::Result<usize> {
-            let counted = Cell::new(0usize);
-            legacy_write_to(
-                CountWriter(&counted),
-                || kept().skip(skip),
-                members,
-                None,
-                cut,
-                room_name,
-                now,
-                stop,
-            )?;
-            Ok(counted.get())
-        };
-        loop {
-            let skip = starts.get(from).map_or(usize::MAX, |&(at, _)| at);
-            let size = size_of(skip)?;
-            if size <= cap {
-                let mut overflowed = false;
-                let (out, count) = legacy_write_to(
-                    CappedVec {
-                        buf: Vec::with_capacity(size),
-                        cap,
-                        overflowed: &mut overflowed,
-                    },
-                    || kept().skip(skip),
-                    members,
-                    None,
-                    cut,
-                    room_name,
-                    now,
-                    stop,
-                )?;
-                return Ok((out.buf, count, cut));
-            }
-            if from >= starts.len() {
-                return Err(std::io::Error::other("archive exceeds the browser limit"));
-            }
-            from += 1;
-        }
-    }
-
+    /// The whole text of an archive, word for word, and the same room cut at a size limit.
     #[test]
-    fn slice_writers_match_pre_change_writers_byte_for_byte() {
-        let now = crate::archive::Stamp::new(
+    fn an_archive_is_these_words() {
+        const DAY: u64 = 86_400_000;
+        /// 2026-04-12, 13:20 in UTC.
+        const NOON: u64 = 1_776_000_000_000;
+        let now = Stamp::new(
             Zone::UTC,
-            jiff::civil::date(2026, 4, 15)
-                .at(12, 0, 0, 0)
-                .to_zoned_datetime(jiff::tz::TimeZone::UTC)
-                .unwrap()
-                .timestamp(),
+            jiff::Timestamp::from_millisecond(i64::try_from(NOON + 3 * DAY).unwrap()).unwrap(),
         );
-        let day_ms = 86_400_000u64;
-        let base_ts = 1_776_000_000_000u64;
-        let members = vec![
-            ("Alice".to_owned(), "@alice1:example.org".to_owned()),
+        // Two people go by the name Alice, and a member who wrote nothing by Bob's.
+        let members = [
             ("Alice".to_owned(), "@alice2:example.org".to_owned()),
-            ("Bob".to_owned(), "@bob:example.org".to_owned()),
+            ("Bob".to_owned(), "@bob2:example.org".to_owned()),
         ];
-
-        let mut msgs: Vec<Message> = Vec::new();
-        // Leading older message dropped by `since`, plus a newer message followed by a
-        // forged old timestamp (which must stay!).
-        for i in 0..16u64 {
-            let (sender, sender_id) = match i % 3 {
-                0 => ("Alice", "@alice1:example.org"),
-                1 => ("Alice", "@alice2:example.org"),
-                _ => ("Bob", "@bob:example.org"),
-            };
-            let ts = match i {
-                0 | 1 => base_ts - 10 * day_ms + i * 1000,
-                5 => 10_000, // forged old timestamp after newer messages
-                _ => base_ts + (i / 4) * day_ms + i * 60_000,
-            };
-            let mut m = Message {
-                id: format!("$m{i}"),
-                sender: sender.to_owned(),
-                sender_id: Some(sender_id.to_owned()),
-                sent_at: Some(ts),
-                body: format!(
-                    "Message #{i}: verifying identical Markdown bytes across slice and pre-change writers."
-                ),
-                edited: i % 4 == 0,
+        let by = |sender: &str, id: &str, at: u64, body: &str| Message {
+            sender_id: Some(id.to_owned()),
+            sent_at: Some(at),
+            ..said(sender, body)
+        };
+        let messages = [
+            by("Dora", "@dora:example.org", NOON - 10 * DAY, "too old"),
+            by("Alice", "@alice1:example.org", NOON, "# one"),
+            Message {
+                edited: true,
+                ..by("Alice", "@alice2:example.org", NOON + 60_000, "two\nlines")
+            },
+            Message {
+                kind: crate::model::MsgKind::ReadMarker,
                 ..Message::default()
-            };
-            if i == 3 {
-                m.kind = crate::model::MsgKind::ReadMarker;
-            }
-            msgs.push(m);
-        }
-
+            },
+            Message {
+                reply_to: Some(("Alice".to_owned(), "# one".to_owned())),
+                reply_sender: Some("@alice1:example.org".to_owned()),
+                ..by("Bob", "@bob:example.org", NOON + DAY, "three")
+            },
+            // Its server claims another time: it stays where the room has it.
+            by("Cleo", "@cleo:example.org", 10_000, "four"),
+            by("Cleo", "@cleo:example.org", NOON + DAY + 120_000, "five"),
+        ];
+        let since = Some(NOON - DAY);
         let stop = AtomicBool::new(false);
-        let since = Some(base_ts - day_ms);
 
-        // 1. File writer (`write_slice` vs `legacy_write`) for multiple `Cut` values.
-        let dir = temp("writer-diff");
-        for (idx, cut) in [None, Some(Cut::Limit), Some(Cut::LoadFailed)]
-            .into_iter()
-            .enumerate()
-        {
-            let f_old = crate::files::NewFile::create(&dir, &format!("old-{idx}.md")).unwrap();
-            let f_new = crate::files::NewFile::create(&dir, &format!("new-{idx}.md")).unwrap();
-            let (p_old, c_old) = legacy_write(
-                f_old,
-                || msgs.iter().cloned(),
+        let head = "\
+# Fixed words
+
+Archive of a Matrix room, written by matrix-rat on 2026-04-15 at 13:20.
+Times are local time (UTC+00:00).
+";
+        let named = "
+Text only: pictures, files, voice messages and other attachments are named, not included.
+";
+        let first_day = "
+## 2026-04-12, Sunday
+
+**13:20 Alice (@alice1:example.org)**\\
+\\# one
+
+**13:21 Alice (@alice2:example.org)** (edited)\\
+two\\
+lines
+
+## 2026-04-13, Monday
+
+**13:20 Bob (@bob:example.org)**\\
+↪ Alice (@alice1:example.org): # one\\
+three
+";
+        let last = "
+## 1970-01-01, Thursday
+
+**00:00 Cleo**\\
+four
+
+## 2026-04-13, Monday
+
+**13:22 Cleo**\\
+five
+
+";
+        for (cut, why) in [
+            (None, ""),
+            (
+                Some(Cut::Limit),
+                "\nNot complete: the room has more messages than one archive takes; these are \
+                 the newest.\n",
+            ),
+            (
+                Some(Cut::LoadFailed),
+                "\nNot complete: older messages could not be loaded when this was written.\n",
+            ),
+        ] {
+            let days = "Messages from 1970-01-01 to 2026-04-13.\n";
+            let whole = format!("{head}{days}{named}{why}{first_day}{last}");
+            let dir = temp("archive-words");
+            let (path, count) = write(
+                NewFile::create(&dir, "Words.md").unwrap(),
+                || messages.iter().cloned(),
                 &members,
                 since,
                 cut,
-                "Writer Diff",
+                "Fixed words",
                 &now,
                 &stop,
             )
             .unwrap();
-            let (p_new, c_new) = write(
-                f_new,
-                || msgs.iter().cloned(),
-                &members,
-                since,
-                cut,
-                "Writer Diff",
-                &now,
-                &stop,
-            )
-            .unwrap();
-            assert_eq!(c_new, c_old, "count mismatch for cut={cut:?}");
+            let on_disk = std::fs::read_to_string(&path).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!((on_disk.as_str(), count), (whole.as_str(), 5));
+
+            let in_memory = |cap: usize| {
+                let (bytes, count, cut) = write_bytes(
+                    cap,
+                    || messages.iter().cloned(),
+                    &members,
+                    since,
+                    cut,
+                    "Fixed words",
+                    &now,
+                    &stop,
+                )
+                .unwrap();
+                (String::from_utf8(bytes).unwrap(), count, cut)
+            };
+            assert_eq!(in_memory(whole.len()), (whole.clone(), 5, cut));
+
+            // Room for the two newest, to the byte. Nobody else is called Alice or Bob in
+            // what is left, and the archive names its own reason for not being complete.
+            let newest = format!(
+                "{head}{days}{named}\nNot complete: an archive in the browser holds at most \
+                 100 MB; these are the newest.\n{last}"
+            );
             assert_eq!(
-                std::fs::read(&p_new).unwrap(),
-                std::fs::read(&p_old).unwrap(),
-                "file bytes mismatch for cut={cut:?}"
+                in_memory(newest.len()),
+                (newest.clone(), 2, Some(Cut::Size))
             );
         }
-        let _ = std::fs::remove_dir_all(&dir);
-
-        // 2. Bytes writer (`write_bytes_slice` vs `legacy_write_bytes`) both fitting and
-        //    under tight caps that trigger `Cut::Size` trimming across day boundaries.
-        let (full_old, full_c_old, full_cut_old) = legacy_write_bytes(
-            1_000_000,
-            || msgs.iter().cloned(),
-            &members,
-            since,
-            None,
-            "Writer Diff",
-            &now,
-            &stop,
-        )
-        .unwrap();
-        let (full_new, full_c_new, full_cut_new) = write_bytes(
-            1_000_000,
-            || msgs.iter().cloned(),
-            &members,
-            since,
-            None,
-            "Writer Diff",
-            &now,
-            &stop,
-        )
-        .unwrap();
-        assert_eq!((full_c_new, full_cut_new), (full_c_old, full_cut_old));
-        assert_eq!(full_new, full_old);
-
-        for cap in [
-            full_old.len() - 1,
-            full_old.len() * 2 / 3,
-            full_old.len() / 2,
-            550,
-        ] {
-            let old = legacy_write_bytes(
-                cap,
-                || msgs.iter().cloned(),
-                &members,
-                since,
-                None,
-                "Writer Diff",
-                &now,
-                &stop,
-            )
-            .unwrap();
-            let new = write_bytes(
-                cap,
-                || msgs.iter().cloned(),
-                &members,
-                since,
-                None,
-                "Writer Diff",
-                &now,
-                &stop,
-            )
-            .unwrap();
-            assert_eq!(old.2, Some(Cut::Size), "cap={cap} should trigger Cut::Size");
-            assert_eq!(new.1, old.1, "trimmed count mismatch at cap={cap}");
-            assert_eq!(new.2, old.2, "trimmed cut mismatch at cap={cap}");
-            assert_eq!(new.0, old.0, "trimmed bytes mismatch at cap={cap}");
-            assert!(new.0.len() <= cap);
-        }
-    }
-
-    /// Natively nobody would come back to a writer that waits: it is given up, not taken for
-    /// one that is through.
-    #[test]
-    fn a_writer_that_would_wait_is_an_error() {
-        assert!(archive::at_once(std::future::pending::<std::io::Result<()>>()).is_err());
-        assert!(archive::at_once(std::future::ready(Ok(()))).is_ok());
     }
 
     /// End-to-end M3 test through `archive::archive_at`: when `/messages` fails on the
@@ -5212,8 +4971,29 @@ pub(super) mod tests {
         server.abort();
     }
 
-    /// Legacy `TimelineFocus::Live` archive path kept ONLY in `cfg(test)` for the
-    /// differential fidelity test and the native 5K before/after measurement.
+    fn event_count(items: &Items) -> usize {
+        items
+            .iter()
+            .filter(|item| item.as_event().is_some())
+            .count()
+    }
+
+    /// Whether what is loaded reaches back beyond `since` (milliseconds since 1970): the
+    /// oldest few events were all sent before it. One event alone does not say so: the
+    /// time is the sender's server's word, and a forged old one must not end an archive
+    /// of the last days early.
+    fn reaches_before(items: &Items, since: u64) -> bool {
+        let mut oldest = items
+            .iter()
+            .filter_map(|item| item.as_event())
+            .take(OLDEST)
+            .peekable();
+        oldest.peek().is_some() && oldest.all(|event| u64::from(event.timestamp().get()) < since)
+    }
+
+    /// An archive by way of the SDK's own timeline (`TimelineFocus::Live`), written by the
+    /// same writer. `archive_option_a_matches_legacy_timeline_byte_for_byte` holds our own
+    /// reading of the events against it, so that a change of the SDK's rules shows.
     #[allow(clippy::too_many_arguments)]
     async fn archive_via_legacy_timeline(
         room: &Room,
@@ -5243,7 +5023,7 @@ pub(super) mod tests {
             crate::files::SaveTo::Dir(dir) => {
                 let name = crate::archive::file_name(&room_name, now.at.date());
                 let file = crate::files::NewFile::create(&dir, &name)?;
-                let (path, count) = legacy_write(
+                let (path, count) = write(
                     file,
                     || messages_of(&items, &own, &ignored),
                     &members,
@@ -5258,7 +5038,7 @@ pub(super) mod tests {
             crate::files::SaveTo::Download => {
                 let name = crate::archive::file_name_with_time(&room_name, now.at.datetime());
                 let cap = usize::try_from(crate::files::LARGE_FILE).unwrap_or(usize::MAX);
-                let (data, count, cut) = legacy_write_bytes(
+                let (data, count, cut) = write_bytes(
                     cap,
                     || messages_of(&items, &own, &ignored),
                     &members,
@@ -6565,13 +6345,11 @@ pub(super) mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// Native (terminal) 5,000-message archive measurement: compares Option A (AFTER)
-    /// against the legacy `TimelineFocus::Live` path (BEFORE) on the same 5,000-message
-    /// room with an open live timeline subscriber (time, live timeline diff count, and
-    /// open room item growth).
+    /// How long the terminal takes to archive a room of 5,000 messages whose timeline is
+    /// open, and that the open room neither grows by it nor hears of it.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs a local homeserver"]
-    async fn bench_native_5k_archive_before_and_after() {
+    async fn bench_native_5k_archive() {
         use futures::StreamExt;
         use matrix_sdk::config::SyncSettings;
         use matrix_sdk::ruma::api::client::room::create_room::v3::Request as CreateRoom;
@@ -6600,17 +6378,9 @@ pub(super) mod tests {
             false,
         )
         .await;
-        let alice_after = register_and_login_test_user(
+        let alice = register_and_login_test_user(
             &homeserver,
-            &format!("aa_{suffix}"),
-            "pass1234",
-            &reg_token,
-            true,
-        )
-        .await;
-        let alice_before = register_and_login_test_user(
-            &homeserver,
-            &format!("ab_{suffix}"),
+            &format!("a_{suffix}"),
             "pass1234",
             &reg_token,
             true,
@@ -6619,14 +6389,10 @@ pub(super) mod tests {
 
         let mut create = CreateRoom::new();
         create.name = Some("Native 5K Bench".to_owned());
-        create.invite = vec![
-            alice_after.user_id().unwrap().to_owned(),
-            alice_before.user_id().unwrap().to_owned(),
-        ];
+        create.invite = vec![alice.user_id().unwrap().to_owned()];
         let bob_room = bob.create_room(create).await.unwrap();
         let room_id = bob_room.room_id().to_owned();
-        alice_after.join_room_by_id(&room_id).await.unwrap();
-        alice_before.join_room_by_id(&room_id).await.unwrap();
+        alice.join_room_by_id(&room_id).await.unwrap();
 
         // Seed 5,000 messages concurrently.
         let t_seed = Instant::now();
@@ -6662,109 +6428,61 @@ pub(super) mod tests {
             t_seed.elapsed().as_secs_f64()
         );
 
-        let measure = |client: matrix_sdk::Client, use_new: bool, label: &'static str| {
-            let room_id = room_id.clone();
+        alice.sync_once(SyncSettings::default()).await.unwrap();
+        let room = alice.get_room(&room_id).unwrap();
+        // As in a room that is open: somebody listens to its live timeline.
+        let open_timeline = open(&room).await.unwrap();
+        let (mut items, mut changes) = open_timeline.subscribe().await;
+        let before = event_count(&items);
+        let updates = Arc::new(AtomicUsize::new(0));
+        let shown = Arc::new(AtomicUsize::new(before));
+        let watcher = tokio::spawn({
+            let (updates, shown) = (updates.clone(), shown.clone());
             async move {
-                client.sync_once(SyncSettings::default()).await.unwrap();
-                let room = client.get_room(&room_id).unwrap();
-                // Simulate an open room subscribed to its live timeline.
-                let open_tl = open(&room).await.unwrap();
-                let (mut live_items, mut live_stream) = open_tl.subscribe().await;
-                let before_live_events = event_count(&live_items);
-                let live_updates = Arc::new(AtomicUsize::new(0));
-                let live_final_events = Arc::new(AtomicUsize::new(before_live_events));
-                let live_updates_bg = live_updates.clone();
-                let live_final_bg = live_final_events.clone();
-                let watcher = tokio::spawn(async move {
-                    while let Some(diffs) = live_stream.next().await {
-                        apply_diffs(&mut live_items, diffs);
-                        live_updates_bg.fetch_add(1, Ordering::Relaxed);
-                        live_final_bg.store(event_count(&live_items), Ordering::Relaxed);
-                    }
-                });
-
-                let (_tx, ignored_rx) = watch::channel(IgnoredSet::default());
-                let (ev_tx, _ev_rx) = crate::matrix::matrix_event_channel();
-                let progress = Progress::new(&ev_tx, 1);
-                let now = crate::archive::Stamp::now();
-                let dir = temp(label);
-
-                let t0 = Instant::now();
-                let archived = if use_new {
-                    archive::archive_at(
-                        &room,
-                        Span::Everything,
-                        crate::files::SaveTo::Dir(dir.clone()),
-                        "Native 5K Bench".to_owned(),
-                        &ignored_rx,
-                        &progress,
-                        now.clone(),
-                    )
-                    .await
-                    .unwrap()
-                } else {
-                    archive_via_legacy_timeline(
-                        &room,
-                        Span::Everything,
-                        0,
-                        crate::files::SaveTo::Dir(dir.clone()),
-                        "Native 5K Bench".to_owned(),
-                        &ignored_rx,
-                        &progress,
-                        now.clone(),
-                    )
-                    .await
-                    .unwrap()
-                };
-                let elapsed = t0.elapsed();
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                watcher.abort();
-                let _ = std::fs::remove_dir_all(&dir);
-
-                let updates = live_updates.load(Ordering::Relaxed);
-                let after_live_events = live_final_events.load(Ordering::Relaxed);
-                eprintln!(
-                    "NATIVE_BENCH {label}: wall={:.2}s msgs={} cut={:?} open_room_events={}->{} live_updates={}",
-                    elapsed.as_secs_f64(),
-                    archived.messages,
-                    archived.cut,
-                    before_live_events,
-                    after_live_events,
-                    updates,
-                );
-                (
-                    elapsed,
-                    archived.messages,
-                    before_live_events,
-                    after_live_events,
-                    updates,
-                )
+                while let Some(diffs) = changes.next().await {
+                    apply_diffs(&mut items, diffs);
+                    updates.fetch_add(1, Ordering::Relaxed);
+                    shown.store(event_count(&items), Ordering::Relaxed);
+                }
             }
-        };
+        });
 
-        let (_t_after, msgs_after, open_before_after, open_after_after, updates_after) =
-            measure(alice_after.clone(), true, "after-option-a").await;
-        let (_t_before, msgs_before, open_before_before, open_after_before, updates_before) =
-            measure(alice_before.clone(), false, "before-legacy-live").await;
+        let (_tx, ignored) = watch::channel(IgnoredSet::default());
+        let (events, _events) = crate::matrix::matrix_event_channel();
+        let dir = temp("bench-5k");
+        let began = Instant::now();
+        let archived = archive::archive_at(
+            &room,
+            Span::Everything,
+            crate::files::SaveTo::Dir(dir.clone()),
+            "Native 5K Bench".to_owned(),
+            &ignored,
+            &Progress::new(&events, 1),
+            Stamp::now(),
+        )
+        .await
+        .unwrap();
+        let took = began.elapsed();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        watcher.abort();
+        let _ = std::fs::remove_dir_all(&dir);
 
-        assert!(msgs_after >= TOTAL, "after msgs={msgs_after}");
-        assert!(msgs_before >= TOTAL, "before msgs={msgs_before}");
-        assert_eq!(
-            updates_after, 0,
-            "Option A must emit 0 open-room live updates"
+        let (updates, after) = (
+            updates.load(Ordering::Relaxed),
+            shown.load(Ordering::Relaxed),
         );
-        assert_eq!(
-            open_after_after, open_before_after,
-            "Option A must not grow open room timeline"
+        eprintln!(
+            "NATIVE_BENCH archive: wall={:.2}s msgs={} cut={:?} open_room_events={before}->{after} \
+             live_updates={updates}",
+            took.as_secs_f64(),
+            archived.messages,
+            archived.cut,
         );
-        assert!(
-            open_after_before > open_before_before && updates_before > 0,
-            "Legacy path expected to grow open room ({open_before_before}->{open_after_before}, updates={updates_before})"
-        );
+        assert!(archived.messages >= TOTAL, "{}", archived.messages);
+        assert_eq!((updates, after), (0, before), "the open room heard of it");
 
         let _ = bob.matrix_auth().logout().await;
-        let _ = alice_after.matrix_auth().logout().await;
-        let _ = alice_before.matrix_auth().logout().await;
+        let _ = alice.matrix_auth().logout().await;
     }
 
     /// Initial sync with `timeline.limit = 0`, asserting no `m.room.encrypted` event was
