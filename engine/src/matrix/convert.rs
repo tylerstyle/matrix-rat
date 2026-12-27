@@ -762,9 +762,10 @@ pub(super) fn event_message(
 /// SDK's timeline ([`event_message`]); the archive, the gallery and an agent's older
 /// messages have it from the event alone, without a timeline (`collect::archive`).
 ///
-/// What only an open chat knows is not in here, and is put into the message by
-/// [`event_message`]: whether and how a message of ours was sent, a doubt about the sender
-/// (judged by keys as they are now), and what became of a request to verify.
+/// What only an open chat knows is not in here: whether and how a message of ours was sent
+/// and a doubt about the sender (judged by keys as they are now), which [`event_message`]
+/// puts into the message, and what became of a request to verify, which the open room adds
+/// once it is known (`asked::Requests`).
 pub(super) enum Says<'a> {
     Message {
         /// After an edit, what the edit says; so are the `mentions`.
