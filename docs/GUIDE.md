@@ -246,8 +246,8 @@ tells you how many there were. If the session had only expired and you log in ag
 usual.
 
 **Logging out drops what has not been sent**, in every room, and your drafts with it. The question before it
-warns you of messages that still wait, also in rooms you have not opened since the start. If matrix-rat
-cannot tell whether any do, it warns you as well.
+says how many messages wait, also in rooms you have not opened since the start. If matrix-rat cannot tell, it
+says that some may wait.
 
 Others see that you are typing only while you really type. Typing notices and read receipts can be turned
 off in the [settings](SETTINGS.md).
