@@ -7,10 +7,10 @@ use crate::files::Source;
 use crate::identity::{ChangedPerson, Warning};
 use crate::input::{KeyCode, KeyModifiers};
 use crate::lineedit::EditKeys;
-use crate::manage::{Confirm, InfoRow};
+use crate::manage::{Confirm, InfoRow, Pending};
 use crate::matrix::{
-    Change, ManageCmd, MatrixCmd, OwnProfile, OwnProfileAction, RoomMember, UserProfile,
-    UserVerifyStatus, VerifyCmd, fallback_localpart,
+    ManageCmd, MatrixCmd, OwnProfile, OwnProfileAction, RoomMember, UserProfile, UserVerifyStatus,
+    VerifyCmd, fallback_localpart,
 };
 use crate::modal::Modal;
 use crate::model::MsgKind;
@@ -151,9 +151,16 @@ impl App {
         let Some(Modal::RoomInfo(info)) = &self.modal else {
             return;
         };
-        let Some(member) = info.member(row).cloned() else {
+        let Some(mut member) = info.member(row).cloned() else {
             return;
         };
+        if info.details.as_ref().is_some_and(|d| d.permissions_pending) {
+            // What stands there goes by the defaults. User info looks for itself.
+            member.removable = false;
+            member.bannable = false;
+            member.unbannable = false;
+            member.role_editable = false;
+        }
         let room_id = info.room_id.clone();
         let own_is_creator = info.details.as_ref().is_some_and(|d| d.own_is_creator);
         let own_power_level = info.details.as_ref().map_or(0, |d| d.own_power_level);
@@ -228,12 +235,25 @@ impl App {
                 {
                     popup.selected = idx;
                 } else {
+                    // The row that asked is gone, and its question with it.
+                    popup.confirm = None;
                     popup.selected = popup.selected.min(rows.len().saturating_sub(1));
                 }
+                popup.close_what_is_not_offered(&rows);
             }
             Err(err) => {
                 popup.error = Some(err);
             }
+        }
+        // The permissions may have come while the answer was on its way: it does not know of
+        // them, and they do not come again. Once, whatever the next answer says.
+        let known = self.rooms.iter().any(|room| {
+            Some(room.id.as_str()) == popup.room_id.as_deref() && room.power.levels_known
+        });
+        if known && popup.permissions_pending() && !popup.overtaken {
+            popup.overtaken = true;
+            let (user_id, room_id) = (popup.user_id.clone(), popup.room_id.clone());
+            self.ask_user_info_again(user_id, room_id);
         }
     }
 
@@ -303,20 +323,20 @@ impl App {
         true
     }
 
-    pub(super) fn on_user_info_manage_done(
+    pub(super) fn on_user_info_step_done(
         &mut self,
-        room_id: &str,
-        change: Change,
+        answer: Pending,
         done_msg: &str,
         result: &Result<(), String>,
     ) -> bool {
+        let Pending::Step(request) = answer else {
+            return false;
+        };
         let refresh_args = {
             let Some(Modal::UserInfo(popup)) = &mut self.modal else {
                 return false;
             };
-            if popup.room_id.as_deref() != Some(room_id)
-                || !popup.answered(UserPending::Manage(change))
-            {
+            if !popup.answered(UserPending::Step(request)) {
                 return false;
             }
             match result {
@@ -337,6 +357,17 @@ impl App {
             self.ask_user_info_again(user_id, ctx_room);
         }
         true
+    }
+
+    /// The power levels of a room are here: who was looked up without them is looked up again.
+    pub(super) fn on_permissions_arrived(&mut self, room_id: &str) {
+        if let Some(Modal::UserInfo(popup)) = &self.modal
+            && popup.room_id.as_deref() == Some(room_id)
+            && popup.permissions_pending()
+        {
+            let user_id = popup.user_id.clone();
+            self.ask_user_info_again(user_id, Some(room_id.to_owned()));
+        }
     }
 
     /// The open details are out of date: what they show stays until the answer.
@@ -486,6 +517,7 @@ impl App {
     pub(super) fn submit_user_info_ban(&mut self) {
         let connected = self.worker_live();
         let offline_reason = self.offline_or_demo_reason();
+        let request = self.next_request();
         let Some(Modal::UserInfo(popup)) = &mut self.modal else {
             return;
         };
@@ -506,8 +538,9 @@ impl App {
         };
         popup.error = None;
         popup.notice = None;
-        popup.wait_for(UserPending::Manage(Change::Ban), "Banning…");
+        popup.wait_for(UserPending::Step(request), "Banning…");
         self.manage(ManageCmd::Ban {
+            request,
             room_id,
             user_id: prompt.user_id,
             reason,
@@ -517,6 +550,7 @@ impl App {
     fn submit_user_info_role(&mut self) {
         let connected = self.worker_live();
         let offline_reason = self.offline_or_demo_reason();
+        let request = self.next_request();
         let Some(Modal::UserInfo(popup)) = &mut self.modal else {
             return;
         };
@@ -546,8 +580,9 @@ impl App {
         };
         popup.error = None;
         popup.notice = None;
-        popup.wait_for(UserPending::Manage(Change::SetRole), "Updating role…");
+        popup.wait_for(UserPending::Step(request), "Updating role…");
         self.manage(ManageCmd::SetRole {
+            request,
             room_id,
             user_id,
             level,
@@ -776,8 +811,9 @@ impl App {
                                 return;
                             };
                             let user_id = popup.user_id.clone();
-                            popup.wait_for(UserPending::Manage(Change::Kick), "Removing…");
+                            popup.wait_for(UserPending::Step(request), "Removing…");
                             ManageCmd::Kick {
+                                request,
                                 room_id,
                                 user_id,
                                 reason: None,
@@ -830,8 +866,9 @@ impl App {
                                 return;
                             };
                             let user_id = popup.user_id.clone();
-                            popup.wait_for(UserPending::Manage(Change::Unban), "Unbanning…");
+                            popup.wait_for(UserPending::Step(request), "Unbanning…");
                             ManageCmd::Unban {
+                                request,
                                 room_id,
                                 user_id,
                                 reason: None,
@@ -1542,8 +1579,9 @@ mod tests {
     use crate::input::{InputEvent, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
     use crate::manage::InfoRow;
     use crate::matrix::{
-        ManageEvent, MatrixEvent, MatrixHandle, MemberRole, NotifyLevel, RoomCategory, RoomDetails,
-        RoomSummary, UserMatch, UserSharedRoom, UserVerifyStatus, VerifyStage, VerifyUpdate,
+        Change, ManageEvent, MatrixEvent, MatrixHandle, MemberRole, Membership, NotifyLevel,
+        RoomCategory, RoomDetails, RoomSummary, UserMatch, UserSharedRoom, UserVerifyStatus,
+        VerifyStage, VerifyUpdate,
     };
     use crate::modal::Setting;
     use crate::model::{ItemRef, Message};
@@ -1767,6 +1805,10 @@ mod tests {
         }
     }
 
+    fn known(member: Option<RoomMember>) -> Membership {
+        member.map_or(Membership::Gone, Membership::Member)
+    }
+
     fn user_info(app: &App) -> &UserInfoPopup {
         match &app.modal {
             Some(Modal::UserInfo(popup)) => popup,
@@ -1889,7 +1931,7 @@ mod tests {
                         invited: false,
                     },
                 ],
-                room_member: sample_details().members.into_iter().nth(1),
+                room_member: known(sample_details().members.into_iter().nth(1)),
                 room_name: Some("Rats".into()),
                 own_power_level: 100,
                 admin_count: 2,
@@ -2100,7 +2142,7 @@ mod tests {
                     direct: false,
                     invited: false,
                 }],
-                room_member: sample_details().members.into_iter().nth(1),
+                room_member: known(sample_details().members.into_iter().nth(1)),
                 room_name: Some("Rats".into()),
                 own_power_level: 100,
                 admin_count: 1,
@@ -2116,10 +2158,11 @@ mod tests {
         click_on(&mut app, &mut terminal, "Moderator");
         assert!(matches!(
             drain_cmds(&mut commands).as_slice(),
-            [MatrixCmd::Manage(ManageCmd::SetRole { room_id, user_id, level: 50 })]
+            [MatrixCmd::Manage(ManageCmd::SetRole { room_id, user_id, level: 50, .. })]
                 if room_id == ROOM && user_id == BOB
         ));
-        app.on_matrix(MatrixEvent::Manage(ManageEvent::Done {
+        app.on_matrix(MatrixEvent::Manage(ManageEvent::StepDone {
+            request: app.manage.requests_for_test(),
             room_id: ROOM.into(),
             change: Change::SetRole,
             result: Ok(()),
@@ -2142,7 +2185,7 @@ mod tests {
                 user_id: "@alice:example.org".into(),
                 display_name: Some("alice".into()),
                 verify: UserVerifyStatus::Verified,
-                room_member: sample_details().members.into_iter().next(),
+                room_member: known(sample_details().members.into_iter().next()),
                 room_name: Some("Rats".into()),
                 own_power_level: 100,
                 admin_count: 1,
@@ -2175,7 +2218,7 @@ mod tests {
             result: Ok(Box::new(UserProfile {
                 user_id: BOB.into(),
                 display_name: Some("Bob".into()),
-                room_member: sample_details().members.into_iter().nth(1),
+                room_member: known(sample_details().members.into_iter().nth(1)),
                 room_name: Some("Rats".into()),
                 own_power_level: 100,
                 admin_count: 2,
@@ -2189,7 +2232,8 @@ mod tests {
             drain_cmds(&mut commands).as_slice(),
             [MatrixCmd::Manage(ManageCmd::Kick { user_id, .. })] if user_id == BOB
         ));
-        app.on_matrix(MatrixEvent::Manage(ManageEvent::Done {
+        app.on_matrix(MatrixEvent::Manage(ManageEvent::StepDone {
+            request: app.manage.requests_for_test(),
             room_id: ROOM.into(),
             change: Change::Kick,
             result: Ok(()),
@@ -2230,7 +2274,7 @@ mod tests {
                 result: Ok(Box::new(UserProfile {
                     user_id: BOB.into(),
                     display_name: Some("Bob".into()),
-                    room_member: Some(member(banned)),
+                    room_member: Membership::Member(member(banned)),
                     room_name: Some("Rats".into()),
                     own_power_level: 100,
                     admin_count: 2,

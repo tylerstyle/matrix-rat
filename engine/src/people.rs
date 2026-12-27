@@ -6,7 +6,7 @@ use crate::lineedit::LineEdit;
 use crate::lists::Move;
 use crate::manage::{BanPrompt, Confirm, RoleChooser, enter_or_tap};
 use crate::matrix::{
-    Change, OwnProfile, OwnProfileAction, RoomMember, UserProfile, UserSharedRoom,
+    Membership, OwnProfile, OwnProfileAction, RoomMember, UserProfile, UserSharedRoom,
     UserVerifyStatus, fallback_localpart,
 };
 use crate::scroll::Drawn;
@@ -90,7 +90,8 @@ pub enum UserPending {
     Chat(u64),
     /// Accepting a new identity or withdrawing a verification: the request.
     Identity(u64),
-    Manage(Change),
+    /// A step on them in the room, by the number of the request.
+    Step(u64),
     Ignore(bool),
 }
 
@@ -106,6 +107,8 @@ pub struct UserInfoPopup {
     pub admin_count: usize,
     pub loading: bool,
     pub request: u64,
+    /// They were looked up once more, because the room's permissions overtook the answer.
+    pub overtaken: bool,
     pub profile: Option<UserProfile>,
     pub error: Option<String>,
     pub notice: Option<String>,
@@ -159,6 +162,7 @@ impl UserInfoPopup {
             admin_count,
             loading,
             request,
+            overtaken: false,
             profile: None,
             error: None,
             notice: None,
@@ -190,12 +194,21 @@ impl UserInfoPopup {
         true
     }
 
-    /// Context-room membership details, preferring the refreshed remote snapshot.
+    /// The person as a member of the room, as last looked up. What the window was opened with
+    /// stands only until then, and where it could not be looked up.
     pub fn effective_member(&self) -> Option<&RoomMember> {
-        self.profile
-            .as_ref()
-            .and_then(|p| p.room_member.as_ref())
-            .or(self.initial_member.as_ref())
+        match self.profile.as_ref().map(|profile| &profile.room_member) {
+            Some(Membership::Member(member)) => Some(member),
+            Some(Membership::Gone) => None,
+            Some(Membership::Unknown) | None => self.initial_member.as_ref(),
+        }
+    }
+
+    /// They were looked up before the room's power levels arrived: what may be done to them
+    /// there is not known.
+    pub fn permissions_pending(&self) -> bool {
+        let pending = |profile: &UserProfile| profile.permissions_pending;
+        self.profile.as_ref().is_some_and(pending)
     }
 
     pub fn display_name(&self) -> String {
@@ -275,7 +288,9 @@ impl UserInfoPopup {
             }
             rows.push(UserInfoRow::Action(UserAction::IgnoreToggle));
         }
-        if let Some(member) = self.effective_member() {
+        if let Some(member) = self.effective_member()
+            && !self.permissions_pending()
+        {
             if member.role_editable {
                 rows.push(UserInfoRow::Action(UserAction::Role));
             }
@@ -352,6 +367,18 @@ impl UserInfoPopup {
         self.confirm = None;
         self.ban_prompt = None;
         self.role_chooser = None;
+    }
+
+    /// What is open to ban them or to change their role closes where that is not among `rows`
+    /// any more.
+    pub fn close_what_is_not_offered(&mut self, rows: &[UserInfoRow]) {
+        let offered = |action| rows.contains(&UserInfoRow::Action(action));
+        if !offered(UserAction::Ban) {
+            self.ban_prompt = None;
+        }
+        if !offered(UserAction::Role) {
+            self.role_chooser = None;
+        }
     }
 
     pub fn step(&mut self, delta: isize, ctx: &UserInfoCtx) {
