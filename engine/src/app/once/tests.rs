@@ -8,12 +8,14 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use super::super::inventory::{extra_sweep_fixtures, fixtures};
 use crate::action::{Action, Pane};
 use crate::app::App;
+use crate::devices::{KeysPopup, KeysStage};
 use crate::files::{Picked, Source};
 use crate::input::{InputEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crate::keymap::{Context, EditorStage, Keymap, Preset, parse_key};
-use crate::matrix::{MatrixCmd, MatrixHandle};
-use crate::modal::{Modal, Setting, SettingsMenu};
+use crate::matrix::{MatrixCmd, MatrixHandle, RecoveryKey};
+use crate::modal::{Modal, Setting, SettingKind, SettingsMenu};
 use crate::platform::Platform;
+use crate::recovery::ShownKey;
 use crate::time::given::GivenClock;
 use crate::ui;
 use crate::ui::rows_in_view::none;
@@ -78,11 +80,15 @@ impl Browser {
     /// The key is pressed, and comes again so many times.
     fn hold(&mut self, key: KeyEvent, times: usize) {
         self.app.on_event(InputEvent::Key(key));
-        let kind = KeyEventKind::Repeat;
         for _ in 0..times {
-            self.shown();
-            self.app.on_event(InputEvent::Key(KeyEvent { kind, ..key }));
+            self.again(key);
         }
+    }
+
+    fn again(&mut self, key: KeyEvent) {
+        let kind = KeyEventKind::Repeat;
+        self.shown();
+        self.app.on_event(InputEvent::Key(KeyEvent { kind, ..key }));
     }
 
     /// What there is to see, and what the worker was asked for.
@@ -357,4 +363,58 @@ fn the_key_editor_takes_a_key_that_is_pressed_and_not_one_that_is_still_down() {
     assert_eq!(stage(&browser), capture);
     browser.app.on_event(InputEvent::Key(key));
     assert_ne!(stage(&browser), capture);
+}
+
+/// The key that opens a field of the window it is in writes nothing there while it stays down.
+/// (What it opens elsewhere: `a_held_key_does_once_what_a_window_has_it_for`.)
+#[test]
+fn a_held_key_that_opens_a_field_in_its_window_is_not_typed_there() {
+    let terminal = || {
+        let mut browser = Browser::new();
+        browser.app.set_platform(Platform::Terminal);
+        browser
+    };
+    let typed = Setting::ALL
+        .into_iter()
+        .filter(|setting| matches!(setting.kind(), SettingKind::Text(_)))
+        .map(|setting| ("space", format!("{setting:?}"), Some(setting)));
+    let key = ("s", "a recovery key".to_owned(), None);
+    for (key, what, setting) in typed.chain([key]) {
+        let start = || {
+            let mut browser = terminal();
+            browser.app.modal = Some(match setting {
+                Some(setting) => {
+                    let menu = SettingsMenu::select_on(setting, false, Platform::Terminal);
+                    Modal::Settings(menu)
+                }
+                None => {
+                    let key = RecoveryKey::new("EsTc abcd".to_owned());
+                    Modal::Keys(Box::new(KeysPopup {
+                        stage: KeysStage::Key(ShownKey::new(key, false, false)),
+                        focus: None,
+                    }))
+                }
+            });
+            browser.shown();
+            browser
+        };
+        let field = |browser: &Browser| {
+            let text = browser.app.target_text().map(|it| it.1.to_owned());
+            text.unwrap_or_else(|| panic!("{what}: no field"))
+        };
+        assert!(start().app.target_text().is_none(), "{what}");
+        let mut pressed = start();
+        pressed.hold(named(key), 0);
+        let mut held = start();
+        held.hold(named(key), TIMES);
+        assert_eq!(field(&held), field(&pressed), "{what}");
+        // Pressed again, it is meant for the field.
+        held.hold(named(key), 1);
+        let letter = if key == "space" { " " } else { key };
+        assert_eq!(
+            field(&held),
+            format!("{}{}", field(&pressed), letter.repeat(2)),
+            "{what}"
+        );
+    }
 }

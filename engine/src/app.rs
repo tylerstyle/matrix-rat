@@ -8885,12 +8885,12 @@ impl App {
         if self.is_held(key) {
             return;
         }
-        let place = (self.enter_place(), self.video_open());
+        let before = self.keys_go();
         self.take_key(key, from);
         self.note_asked(key);
-        self.note_moved(key, place);
+        self.note_moved(key, before);
         if key.code == KeyCode::Enter {
-            self.note_enter(place.0);
+            self.note_enter(before.place);
         }
     }
 

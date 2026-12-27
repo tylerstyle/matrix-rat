@@ -11,13 +11,31 @@
 //! ([`Platform::tells_held_keys`]) presses it again and again, and so it does more there.
 
 use super::held::Place;
+use super::text_field::Target;
 use super::*;
 use crate::devices::KeysStage;
 use crate::modal::SettingKind;
 #[cfg(doc)]
 use crate::platform::Platform;
 
+/// Where keys go: the window that is open or the pane with the focus, whether a video is over
+/// it, and the text that is typed into there.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Goes {
+    pub(super) place: Place,
+    video: bool,
+    text: Option<Target>,
+}
+
 impl App {
+    pub(super) fn keys_go(&self) -> Goes {
+        Goes {
+            place: self.enter_place(),
+            video: self.video_open(),
+            text: self.target_text().map(|(target, _)| target),
+        }
+    }
+
     /// Does what `key` is bound to.
     pub(super) fn perform_by(&mut self, key: KeyEvent, action: Action) {
         if key.kind != KeyEventKind::Repeat || action.goes_on_while_held() {
@@ -26,9 +44,16 @@ impl App {
     }
 
     /// `key` was done with, which went to `before`: whether it goes elsewhere now.
-    pub(super) fn note_moved(&mut self, key: KeyEvent, before: (Place, bool)) {
+    pub(super) fn note_moved(&mut self, key: KeyEvent, before: Goes) {
         if key.kind != KeyEventKind::Repeat {
-            let moved = (self.enter_place(), self.video_open()) != before;
+            let now = self.keys_go();
+            // From one field of a window to the next an arrow goes on. What writes does not.
+            let writes = matches!(
+                key.code,
+                KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete
+            );
+            let moved = (now.place, now.video) != (before.place, before.video)
+                || (writes && now.text != before.text);
             let by_enter = key.code == KeyCode::Enter;
             self.moved_by = (moved && !by_enter).then_some((key.code, key.modifiers));
         }
