@@ -8457,6 +8457,7 @@ impl App {
         let had_rooms = !self.rooms.is_empty();
         let mut risen = Vec::new();
         let mut ended_calls = Vec::new();
+        let mut chat_came = false;
         let mut old: std::collections::HashMap<String, Room> = self
             .rooms
             .drain(..)
@@ -8497,6 +8498,7 @@ impl App {
                     });
                 }
                 let had_call = known.as_ref().is_some_and(|r| r.call_participants > 0);
+                chat_came |= summary.direct && !known.as_ref().is_some_and(|r| r.direct);
                 let mut room = known.unwrap_or_else(|| Room::new(&summary.id, &summary.name, kind));
                 room.server_count = summary.server_notifications;
                 room.name = summary.name;
@@ -8520,6 +8522,10 @@ impl App {
                 room
             })
             .collect();
+
+        if chat_came {
+            self.direct_chat_came();
+        }
 
         // What is left over is gone from the list, and its drafts with it. An old room
         // left out as replaced is not gone: it keeps its drafts. The gallery of either
@@ -9536,7 +9542,7 @@ impl App {
                                 Some(Modal::OwnProfile(p)) if p.busy.is_some()
                             ) || matches!(
                                 &self.modal,
-                                Some(Modal::RoomInfo(p)) if p.just_asked()
+                                Some(Modal::RoomInfo(_)) if self.asking.opened_the_window()
                             ) || self.grant_running();
                             if !stray_ignored {
                                 self.close_modal();
@@ -9994,7 +10000,7 @@ impl App {
                     && popup.editing.is_none()
                 {
                     popup.filter.place_at(rel_col, false);
-                    popup.confirm = None;
+                    self.asking.withdraw();
                     // Keep the Members filter header in view if the viewport shrinks
                     // (e.g. a phone soft keyboard opening after tapping the filter).
                     // Use `select` so any open confirmation/chooser on another row is cleared.
@@ -18363,11 +18369,11 @@ mod tests {
         );
         app.modal = Some(Modal::New(Box::new(invitation)));
         // (And a question about somebody, whichever window asks it.)
-        let window = app.window_open().unwrap();
+        let here = app.here().unwrap();
         let about = About::Row(crate::manage::Confirm::Remove(
             "@bob:private.example".into(),
         ));
-        app.asking.ask(about, window, question::By::Press);
+        app.asking.ask(about, here, question::By::Press);
         let asks = format!("{app:?} {:?}", app.text_focus());
         assert!(asks.contains("About::Row"), "{asks}");
         shown.push(asks);

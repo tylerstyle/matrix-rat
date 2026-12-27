@@ -13,6 +13,7 @@ use super::roominfo::{
     role_chooser_rows,
 };
 use crate::app::App;
+use crate::app::question::About;
 use crate::manage::member_role_display;
 use crate::matrix::UserVerifyStatus;
 use crate::people::{OwnProfilePopup, UserInfoCtx, UserInfoPopup, UserInfoRow};
@@ -42,12 +43,15 @@ pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut U
     let rows = info.rows(&ctx);
     info.selected = info.selected.min(rows.len().saturating_sub(1));
     let current = rows.get(info.selected).copied();
-    let footer =
-        if info.ban_prompt.is_some() || info.role_chooser.is_some() || info.confirm.is_some() {
-            "Enter apply · Esc cancel"
-        } else {
-            "↑↓ select · Enter · c copy ID · Esc close"
-        };
+    let question = match app.question() {
+        Some(About::Row(question)) => info.confirm_prompt(question, app.key_bar),
+        _ => None,
+    };
+    let footer = if info.ban_prompt.is_some() || info.role_chooser.is_some() || question.is_some() {
+        "Enter apply · Esc cancel"
+    } else {
+        "↑↓ select · Enter · c copy ID · Esc close"
+    };
     let inner = popup(frame, app, area, rect, "User info", footer);
     let theme = app.theme.clone();
     if inner.width < 10 || inner.height == 0 {
@@ -197,16 +201,18 @@ pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut U
         .position(|e| matches!(e, Entry::Row(index, _) if *index == info.selected));
     // The row that asks stays where it was. Where the question cannot be read, the second
     // press must not count.
-    let asked = info.confirm_prompt(app.key_bar).and_then(|prompt| {
+    let asked = question.as_ref().and_then(|prompt| {
         let line = selected_line.unwrap_or(info.scroll);
         let stay = Drawn::stay(info.drawn, inner, Some(line));
         let list = (line, info.scroll, entries.len());
-        ask(&sanitize_line(&prompt), room, inner.height, stay, list)
+        ask(&sanitize_line(prompt), room, inner.height, stay, list)
     });
-    if asked.is_none() {
-        info.confirm = None;
+    let asks = asked.is_some();
+    if asks {
+        app.question_is_shown();
     }
-    let (status_text, status_role) = user_status_text(info, current, &ctx, app.key_bar);
+    let question = question.filter(|_| asks);
+    let (status_text, status_role) = user_status_text(info, question.as_deref(), current, &ctx);
 
     let turned = info.drawn.is_some_and(|drawn| drawn.inner != inner);
     // Another height brings the row back only where it was in sight.
@@ -251,7 +257,7 @@ pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut U
         rows: words.listed,
         asked: None,
     };
-    if info.confirm.is_some() {
+    if asks {
         drawn.asked = selected_line.and_then(|line| drawn.row_of(line));
     }
     info.drawn = Some(drawn);
@@ -411,12 +417,12 @@ pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut U
 
 fn user_status_text(
     info: &UserInfoPopup,
+    question: Option<&str>,
     current: Option<UserInfoRow>,
     ctx: &UserInfoCtx,
-    touch: bool,
 ) -> (String, Role) {
-    if let Some(prompt) = info.confirm_prompt(touch) {
-        return (sanitize_line(&prompt), Role::Error);
+    if let Some(question) = question {
+        return (sanitize_line(question), Role::Error);
     }
     if let Some(busy) = info.busy {
         return (busy.to_owned(), Role::Muted);
