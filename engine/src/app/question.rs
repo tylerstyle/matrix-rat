@@ -103,7 +103,7 @@ impl About {
             (Self::Keyword(word), Some(Modal::Keywords(popup))) => popup.question_stands(word),
             (Self::Message, Some(Modal::New(_))) => app.message_written(),
             (Self::LogoutAtLogin, Some(Modal::Login(_))) => app.login_has_logout(),
-            // The other windows keep their questions themselves.
+            // Not in the window that is open.
             _ => false,
         }
     }
@@ -283,8 +283,7 @@ impl Asking {
 }
 
 impl App {
-    /// What the open window asks to be pressed again. (Not of those that keep their questions
-    /// themselves.)
+    /// What the open window asks to be pressed again.
     pub(crate) fn question(&self) -> Option<&About> {
         self.asking.about()
     }
@@ -452,10 +451,9 @@ impl App {
     }
 }
 
-/// What the tests and the fuzzers ask of the windows that keep their questions themselves, each
-/// in a field of its own.
+/// For the tests and the fuzzers: a question without the presses that lead to it.
 #[cfg(any(test, feature = "fuzzing"))]
-mod kept_by_windows {
+mod asked_for_tests {
     use super::About;
     use crate::app::App;
     use crate::manage::{InfoRow, SettingSubview, address_entries};
@@ -465,20 +463,17 @@ mod kept_by_windows {
         /// What the open window asks. (It is an error to ask this where none is open: there a
         /// question has gone with its window.)
         pub(crate) fn window_asks(&self) -> Option<About> {
-            match self.modal.as_ref().expect("a window is open") {
-                Modal::Menu(_)
-                | Modal::Settings(_)
-                | Modal::RoomInfo(_)
-                | Modal::UserInfo(_)
-                | Modal::Keywords(_)
-                | Modal::Login(_)
-                | Modal::New(_) => self.question().cloned(),
-                other => panic!("{other:?} asks nothing"),
-            }
+            assert!(self.modal.is_some(), "a window is open");
+            self.question().cloned()
         }
 
-        /// The user has pressed there once, and seen what it asks.
-        fn asks_and_is_read(&mut self, about: About) {
+        /// The open window asks this, where it stands, as if the user had pressed there once
+        /// and seen it; or nothing any more, whatever asked it or answered.
+        pub(crate) fn set_window_asks(&mut self, about: Option<About>) {
+            let Some(about) = about else {
+                return self.asking.withdraw();
+            };
+            self.highlight(&about);
             assert!(about.stands_in(self), "{about:?} is not highlighted");
             let here = self.here().expect("a window is open");
             self.asking.ask(about, here, super::By::Press);
@@ -487,78 +482,55 @@ mod kept_by_windows {
             self.question_frame_done();
         }
 
-        /// The open window asks this, where it stands, or nothing any more, whatever asked it
-        /// or answered.
-        pub(crate) fn set_window_asks(&mut self, about: Option<About>) {
+        /// The row or the entry that is asked about.
+        fn highlight(&mut self, about: &About) {
             let ctx = match &self.modal {
                 Some(Modal::UserInfo(popup)) => Some(self.user_info_ctx(&popup.user_id)),
                 _ => None,
             };
-            let modal = self.modal.as_mut().expect("a window is open");
-            match (modal, about) {
-                (
-                    Modal::Settings(_)
-                    | Modal::RoomInfo(_)
-                    | Modal::UserInfo(_)
-                    | Modal::Keywords(_)
-                    | Modal::Login(_),
-                    None,
-                ) => self.asking.withdraw(),
-                (Modal::Menu(menu), Some(about @ About::Entry(run))) => {
-                    let at = menu.items.iter().position(|item| item.run == Some(run));
+            match (self.modal.as_mut().expect("a window is open"), about) {
+                (Modal::Menu(menu), About::Entry(run)) => {
+                    let at = menu.items.iter().position(|item| item.run == Some(*run));
                     menu.select(at.expect("it has that entry"));
-                    self.asks_and_is_read(about);
                 }
-                (Modal::Settings(menu), Some(about @ About::Logout)) => {
+                (Modal::Settings(menu), About::Logout) => {
                     let at = Setting::ALL.iter().position(|it| *it == Setting::Logout);
                     menu.selected = at.expect("it has that setting");
-                    self.asks_and_is_read(about);
                 }
-                (Modal::Login(_), Some(about @ About::LogoutAtLogin)) => {
-                    self.asks_and_is_read(about);
-                }
-                (Modal::Keywords(popup), Some(About::Keyword(word))) => {
-                    let at = popup.keywords().iter().position(|known| *known == word);
+                (Modal::Keywords(popup), About::Keyword(word)) => {
+                    let at = popup.keywords().iter().position(|known| known == word);
                     popup.select(at.expect("it has that keyword"));
-                    self.asks_and_is_read(About::Keyword(word));
                 }
-                (Modal::New(_), Some(About::Message)) => self.asks_and_is_read(About::Message),
-                (
-                    Modal::RoomInfo(_) | Modal::UserInfo(_),
-                    Some(about @ About::LastAdmin { .. }),
-                ) => self.asks_and_is_read(about),
-                (Modal::UserInfo(popup), Some(About::Row(question))) => {
+                (Modal::UserInfo(popup), About::Row(question)) => {
                     let ctx = ctx.expect("it has a context");
                     let rows = popup.rows(&ctx).len();
                     let stands = |at: &usize| {
                         popup.select(*at, &ctx);
-                        popup.question_stands(&question, &ctx)
+                        popup.question_stands(question, &ctx)
                     };
                     (0..rows).find(stands).expect("it has a row for that");
-                    self.asks_and_is_read(About::Row(question));
                 }
-                (Modal::RoomInfo(info), Some(About::Row(question))) => {
+                (Modal::RoomInfo(info), About::Row(question)) => {
                     let rows = info.rows();
                     let mut stands = |row: &InfoRow| {
                         info.select(*row);
-                        info.question_stands(&question)
+                        info.question_stands(question)
                     };
                     rows.iter()
                         .find(|row| stands(row))
                         .expect("it has a row for that");
-                    self.asks_and_is_read(About::Row(question));
                 }
-                (Modal::RoomInfo(info), Some(About::Address(address))) => {
+                (Modal::RoomInfo(info), About::Address(address)) => {
                     let entries = address_entries(info.details.as_ref().expect("its details"));
                     let Some(SettingSubview::Addresses { selected, .. }) = &mut info.setting_view
                     else {
                         panic!("no addresses are shown");
                     };
-                    let at = entries.iter().position(|entry| entry.alias == address);
+                    let at = entries.iter().position(|entry| entry.alias == *address);
                     *selected = at.expect("it has that address");
-                    self.asks_and_is_read(About::Address(address));
                 }
-                (modal, about) => panic!("{modal:?} does not ask {about:?}"),
+                // No row, or one that is chosen in a list of its own.
+                _ => {}
             }
         }
     }
