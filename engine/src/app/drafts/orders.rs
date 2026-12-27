@@ -6,9 +6,12 @@
 //! files that are attached, a drafts file that cannot be read, and a process that is killed
 //! (but for what an earlier one has left).
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
+use anyhow::{Result, anyhow};
+use futures::FutureExt as _;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::late::{ME, listed};
@@ -19,6 +22,7 @@ use super::{
 use crate::action::{Action, Pane};
 use crate::format::Outgoing;
 use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
+use crate::matrix::waited::{Found, Look, Note, Place, Stores, bring_back};
 use crate::matrix::{
     ManageEvent, MatrixCmd, MatrixEvent, MatrixHandle, ReauthKind, ReauthTarget, below_stored,
 };
@@ -84,6 +88,114 @@ struct First {
     asked: bool,
 }
 
+/// The store of a session that has ended for good, set aside at the next login.
+struct Aside {
+    name: String,
+    /// What waited in it to be sent.
+    waited: Vec<(Scope, String)>,
+    /// Its drafts.
+    store: HashMap<Scope, String>,
+    note: Note,
+    marked: bool,
+}
+
+impl Aside {
+    /// The drafts it has of what it had taken over itself.
+    fn drafts(&self) -> impl Iterator<Item = (Scope, String)> {
+        let places = self.note.places.iter();
+        places.filter_map(|place| Some((place.clone(), self.store.get(place)?.clone())))
+    }
+
+    /// Everything that comes back from it.
+    fn texts(&self) -> Vec<(Scope, String)> {
+        self.waited.iter().cloned().chain(self.drafts()).collect()
+    }
+}
+
+/// What the start of a session works on (`matrix::waited`). Each part of that may fail.
+struct Shelf<'a> {
+    dice: RefCell<&'a mut Dice>,
+    calm: bool,
+    full: bool,
+    asides: RefCell<&'a mut Vec<Aside>>,
+    note: RefCell<&'a mut Note>,
+    store: RefCell<&'a mut HashMap<Scope, String>>,
+}
+
+impl Shelf<'_> {
+    fn fails(&self, one_in: usize) -> bool {
+        !self.calm && self.dice.borrow_mut().one_in(one_in)
+    }
+}
+
+impl Stores for Shelf<'_> {
+    type Aside = (usize, String);
+
+    async fn asides(&self) -> Vec<(usize, String)> {
+        let asides = self.asides.borrow();
+        let left = asides.iter().enumerate().filter(|(_, aside)| !aside.marked);
+        left.map(|(at, aside)| (at, aside.name.clone())).collect()
+    }
+
+    fn name<'a>(&self, (_, name): &'a (usize, String)) -> &'a str {
+        name
+    }
+
+    async fn look_into(&self, (at, _): &(usize, String)) -> Look {
+        if self.fails(12) {
+            return Look::TookTooLong;
+        }
+        if self.fails(12) {
+            return Look::Unreadable;
+        }
+        let aside = &self.asides.borrow()[*at];
+        Look::Found(Box::new(Found {
+            texts: aside.waited.clone(),
+            drafts: aside.drafts().collect(),
+            untold: aside.note.untold.clone(),
+            taken: aside.note.taken.clone(),
+            ..Found::default()
+        }))
+    }
+
+    async fn mark(&self, (at, _): &(usize, String)) {
+        if !self.fails(5) {
+            self.asides.borrow_mut()[*at].marked = true;
+        }
+    }
+
+    async fn note(&self) -> Result<Note> {
+        match self.fails(20) {
+            true => Err(anyhow!("no")),
+            false => Ok(self.note.borrow().clone()),
+        }
+    }
+
+    async fn write_note(&self, note: &Note) -> Result<()> {
+        if self.fails(5) {
+            return Err(anyhow!("no"));
+        }
+        **self.note.borrow_mut() = note.clone();
+        Ok(())
+    }
+
+    async fn draft(&self, place: &Place) -> Result<String> {
+        Ok(self.store.borrow().get(place).cloned().unwrap_or_default())
+    }
+
+    async fn write_draft(&self, place: &Place, text: String) -> Result<()> {
+        if self.full || self.fails(12) {
+            return Err(anyhow!("no"));
+        }
+        self.store.borrow_mut().insert(place.clone(), text);
+        Ok(())
+    }
+
+    fn fenced(&self) -> bool {
+        false
+    }
+}
+
 struct World {
     dice: Dice,
     /// The worker is quick: mostly all it was told is done before anything else happens.
@@ -92,9 +204,16 @@ struct World {
     field: bool,
     /// The user begins with a command more often than others do.
     commands_often: bool,
-    /// As a session ends for good, messages wait to be sent, which are drafts in the store of
-    /// the next one (`matrix::waited`). With dice of their own.
+    /// As a session ends for good, messages wait to be sent. They become drafts in the store of
+    /// the next one, by `matrix::waited` itself, as soon as that finds nothing in its way. With
+    /// dice of their own.
     waiting: Option<Dice>,
+    /// The stores of the sessions that ended for good, the oldest first.
+    asides: Vec<Aside>,
+    /// What the store says of what it has from those.
+    note: Note,
+    /// The messages of this session that went into the send queue.
+    sent: Vec<(Scope, Vec<String>)>,
     /// What the store holds is in the drafts file as well. That is read soon, and the store
     /// tells its draft late, and takes nothing at first.
     from_both: bool,
@@ -188,13 +307,17 @@ fn new_app() -> (App, UnboundedReceiver<MatrixCmd>) {
 }
 
 impl World {
-    fn new(seed: u64, tell: bool) -> Self {
+    fn new(seed: u64, tell: bool, field: bool, waiting: bool) -> Self {
         let (app, commands) = new_app();
         let mut dice = Dice(seed);
         let mut world = Self {
+            // (By dice of their own, `field` and `waiting` change nothing else.)
             quick: dice.one_in(2),
-            field: false,
-            waiting: None,
+            field,
+            waiting: waiting.then_some(Dice(!seed)),
+            asides: Vec::new(),
+            note: Note::default(),
+            sent: Vec::new(),
             commands_often: false,
             from_both: false,
             dice,
@@ -230,6 +353,10 @@ impl World {
         world.commands_often = world.from_both || world.dice.one_in(3);
         world.full = world.dice.one_in(if world.from_both { 2 } else { 8 });
         world.earlier_runs();
+        // A session of a build that knew nothing of this, or a store that did not open yet.
+        if world.waiting_rolls(3) {
+            world.set_aside(HashMap::new());
+        }
         world.log_in(false);
         world
     }
@@ -277,6 +404,11 @@ impl World {
         self.steps.push(format!("the file: {file:?}"));
     }
 
+    /// Whether one in `n` times; never without [`Self::waiting`].
+    fn waiting_rolls(&mut self, n: usize) -> bool {
+        self.waiting.as_mut().is_some_and(|dice| dice.one_in(n))
+    }
+
     /// A new word that is written in `scope`.
     fn word(&mut self, scope: &Scope) -> String {
         let word = format!("w{}", self.words.len());
@@ -303,10 +435,170 @@ impl World {
                 self.known.push(room);
             }
         }
+        self.what_waited_comes_back(calm);
         self.events.push_back(MatrixEvent::LoggedIn {
             user_id: ME.to_owned(),
         });
         self.tell_rooms();
+    }
+
+    /// The store of a session that has ended for good is set aside, and messages wait in it.
+    fn set_aside(&mut self, store: HashMap<Scope, String>) {
+        let mut waited = Vec::new();
+        for scope in Self::scopes() {
+            while self.waiting_rolls(2) {
+                waited.push((scope.clone(), self.word(&scope)));
+            }
+        }
+        // Some of those the user has sent do, too.
+        for (scope, words) in std::mem::take(&mut self.sent) {
+            let sent = |word: &String| self.words[word].1 == Fate::Sent;
+            if words.iter().all(sent) && self.waiting_rolls(2) {
+                let there = self.texts_of(&scope).join(" ");
+                for word in &words {
+                    self.words.get_mut(word).expect("a word").1 = Fate::Written;
+                    if !words_of(&there).any(|it| it == word) {
+                        // (Nobody has seen it where it comes back.)
+                        self.in_view.remove(word);
+                    }
+                    if self.may_return.contains(word) {
+                        self.may_double.insert(word.clone());
+                    }
+                }
+                waited.push((scope, words.join(" ")));
+            }
+        }
+        let aside = Aside {
+            name: format!("aside {}", self.asides.len()),
+            waited,
+            store,
+            note: std::mem::take(&mut self.note),
+            marked: false,
+        };
+        // It was sent, and is in the draft as well, which was to be stored without it.
+        let drafts: Vec<(Scope, String)> = aside.drafts().collect();
+        for (_, text) in &aside.waited {
+            for word in words_of(text) {
+                if drafts
+                    .iter()
+                    .any(|(_, draft)| words_of(draft).any(|it| it == word))
+                {
+                    self.may_double.insert(word.to_owned());
+                    self.may_return.insert(word.to_owned());
+                }
+            }
+        }
+        self.steps
+            .push(format!("  waited: {}", listing(&aside.waited)));
+        self.steps
+            .push(format!("  drafts set aside: {}", listing(&drafts)));
+        self.asides.push(aside);
+    }
+
+    /// The start of a session, before the app hears of it.
+    fn what_waited_comes_back(&mut self, calm: bool) {
+        let Some(mut dice) = self.waiting.take() else {
+            return;
+        };
+        // The user has seen the notice of it since, or not.
+        if calm || dice.one_in(2) {
+            self.note.untold = None;
+        }
+        let shelf = Shelf {
+            dice: RefCell::new(&mut dice),
+            calm,
+            full: self.full,
+            asides: RefCell::new(&mut self.asides),
+            note: RefCell::new(&mut self.note),
+            store: RefCell::new(&mut self.store),
+        };
+        let taken = bring_back(&shelf).now_or_never();
+        let came_back = taken.expect("nothing here waits").came_back;
+        self.waiting = Some(dice);
+        if !came_back.is_empty() {
+            self.come_above_what_is_kept(&came_back);
+            let event = MatrixEvent::DraftsCameBack(came_back.clone());
+            self.events.push_back(event);
+        }
+        self.come_again();
+        let left: Vec<_> = self.left_aside().map(|aside| &aside.name).collect();
+        let said = format!(
+            "  drafts came back: {came_back:?}, taken {:?}, left {left:?}, the store {:?}",
+            self.note.taken, self.store
+        );
+        self.steps.push(said);
+    }
+
+    /// The stores that a start still looks into, if nothing is in its way.
+    fn left_aside(&self) -> impl Iterator<Item = &Aside> {
+        let taken = |by: &Note, aside: &Aside| by.taken.contains(&aside.name);
+        self.asides.iter().filter(move |aside| {
+            let others = self.asides.iter();
+            let mut others = others.filter(|other| !other.marked && !taken(&self.note, other));
+            !aside.marked && !taken(&self.note, aside) && !others.any(|it| taken(&it.note, aside))
+        })
+    }
+
+    /// Everything that is kept for `places` goes below what the store has now. Where it is
+    /// another version of what is there (it was not stored any more as the session ended, or
+    /// the drafts file has it), both stay.
+    fn come_above_what_is_kept(&mut self, places: &[Place]) {
+        for scope in places {
+            let stored = self.store.get(scope).cloned().unwrap_or_default();
+            let read = match &self.read {
+                Some((_, PendingDraftsLoad::Ready(drafts))) => &drafts[..],
+                _ => &[],
+            };
+            let unmerged = &self.app.offline_drafts.unmerged_file;
+            let files = self.file.iter().chain(&self.change);
+            let files = files.flat_map(|file| &file.drafts).chain(read);
+            let files = files.chain(unmerged.iter().flat_map(|(_, drafts)| drafts));
+            let files = files.filter(|it| (&it.room_id, &it.thread) == (&scope.0, &scope.1));
+            let files: Vec<String> = files.map(|it| it.text.clone()).collect();
+            let kept = self.texts_of(scope).into_iter().chain(files);
+            let others = kept.filter(|text| below_stored(&stored, text) != stored);
+            let others: Vec<String> = others.collect();
+            for word in words_of(&stored) {
+                let gone =
+                    [Fate::Sent, Fate::Deleted, Fate::Replaced].contains(&self.words[word].1);
+                let twice = others
+                    .iter()
+                    .any(|text| words_of(text).any(|it| it == word));
+                if gone || twice {
+                    self.may_return.insert(word.to_owned());
+                }
+                if twice {
+                    self.may_double.insert(word.to_owned());
+                }
+            }
+        }
+    }
+
+    /// What a start could not finish the next one does again: until then the user has some of
+    /// it here already, to change it, to send it or to delete it.
+    fn come_again(&mut self) {
+        let mut again: Vec<String> = Vec::new();
+        let left = |aside: &&Aside| !aside.marked && !self.note.taken.contains(&aside.name);
+        for aside in self.asides.iter().filter(left) {
+            for (scope, text) in aside.texts() {
+                let mut here = self.texts_of(&scope);
+                here.extend(self.store.get(&scope).cloned());
+                let files = self.file.iter().chain(&self.change);
+                here.extend(files.flat_map(|it| &it.drafts).map(|it| it.text.clone()));
+                let here: HashSet<&str> = here.iter().flat_map(|text| words_of(text)).collect();
+                let here = words_of(&text).filter(|word| here.contains(word));
+                again.extend(here.map(str::to_owned));
+            }
+            // Only this one knew that those were done with, and it cannot be read.
+            let others = self.asides.iter();
+            for other in others.filter(|other| aside.note.taken.contains(&other.name)) {
+                let texts = other.texts();
+                let words = texts.iter().flat_map(|(_, text)| words_of(text));
+                again.extend(words.map(str::to_owned));
+            }
+        }
+        self.may_return.extend(again.iter().cloned());
+        self.may_double.extend(again);
     }
 
     fn tell_rooms(&mut self) {
@@ -452,6 +744,12 @@ impl World {
                 sent = self.out.remove(send).unwrap_or_default();
                 for word in &sent {
                     self.words.get_mut(word).expect("a word").1 = Fate::Sent;
+                }
+                if self.waiting.is_some()
+                    && let Some(word) = sent.first()
+                {
+                    let scope = self.words[word].0.clone();
+                    self.sent.push((scope, sent.clone()));
                 }
             }
             _ => {}
@@ -637,7 +935,7 @@ impl World {
             let scope = (draft.room_id.clone(), draft.thread.clone());
             // (Then it is what became of it that stays.)
             let kept = &self.app.offline_drafts;
-            if kept.was_stored_before(&scope, &draft.text) {
+            if kept.was_stored_before(ME, &scope, &draft.text) {
                 continue;
             }
             if !draft.below_stored {
@@ -748,7 +1046,10 @@ impl World {
                 .chain(stored)
                 .flat_map(|text| words_of(text))
                 .collect();
-            for text in self.store.values() {
+            // (The places where something came back go on to the next session.)
+            let goes_on =
+                |scope: &Scope| self.waiting.is_some() && self.note.places.contains(scope);
+            for (_, text) in self.store.iter().filter(|(scope, _)| !goes_on(scope)) {
                 for word in words_of(text).filter(|word| !has.contains(word)) {
                     // The app was never told of it.
                     let fate = &mut self.words.get_mut(word).expect("a word").1;
@@ -757,8 +1058,10 @@ impl World {
                     }
                 }
             }
-            self.store.clear();
-            self.what_waited_is_there();
+            let store = std::mem::take(&mut self.store);
+            if self.waiting.is_some() {
+                self.set_aside(store);
+            }
         }
         self.told(match end {
             End::ForGood => MatrixEvent::NeedLogin {
@@ -785,21 +1088,6 @@ impl World {
         self.session = false;
         // The rooms come anew.
         self.listed.clear();
-    }
-
-    /// The new store has drafts the app knows nothing of.
-    fn what_waited_is_there(&mut self) {
-        let Some(mut dice) = self.waiting.take() else {
-            return;
-        };
-        for scope in Self::scopes() {
-            if dice.one_in(2) {
-                let word = self.word(&scope);
-                self.steps.push(format!("  {word} waited in {scope:?}"));
-                self.store.insert(scope, word);
-            }
-        }
-        self.waiting = Some(dice);
     }
 
     /// The app is closed (`finish_drafts_and_worker_at_quit`), and started again.
@@ -1217,6 +1505,48 @@ impl World {
         }
     }
 
+    /// The user writes, and does not send, what waits there and they have not seen yet, or the
+    /// last of it: they had written it before the session ended, and miss it.
+    fn write_again(&mut self) {
+        let Some(scope) = self.app.attach_scope() else {
+            return;
+        };
+        let there = self.store.get(&scope).cloned().unwrap_or_default();
+        let unseen = |word: &str| !self.in_view.contains(word) && !self.twice.contains(word);
+        let normal = self.app.compose_mode == ComposeMode::Normal;
+        let empty = self.app.composer.text().is_empty() && self.app.draft_text(&scope).is_empty();
+        if !normal || !empty || there.is_empty() || !words_of(&there).all(unseen) {
+            return;
+        }
+        let last = there.rsplit("\n\n").next().unwrap_or_default().to_owned();
+        let text = if self.waiting_rolls(2) { there } else { last };
+        self.perform(Action::Focus(Pane::Composer));
+        self.app.on_event(InputEvent::Paste(text.clone()));
+        self.drain();
+        self.steps.push(format!("  {text:?}"));
+        if !self.app.composer.text().contains(&text) {
+            return;
+        }
+        for word in words_of(&text) {
+            let fate = &mut self.words.get_mut(word).expect("a word").1;
+            if *fate == Fate::Replaced {
+                *fate = Fate::Open;
+            }
+            for words in [
+                &mut self.may_double,
+                &mut self.may_return,
+                &mut self.in_view,
+                &mut self.twice,
+            ] {
+                words.insert(word.to_owned());
+            }
+        }
+        if self.waiting_rolls(2) {
+            self.app.save_idle_draft(Duration::ZERO);
+            self.drain();
+        }
+    }
+
     /// The chat with somebody is there already: it opens with what was begun.
     fn begin_a_chat(&mut self) {
         let at = self.dice.below(ROOMS.len());
@@ -1278,6 +1608,7 @@ impl World {
     fn user(&mut self) {
         let empty = self.app.composer.text().is_empty();
         let step = match empty && self.commands_often && self.dice.one_in(3) {
+            _ if self.waiting_rolls(6) => 30,
             true => 15,
             false => self.dice.below(30),
         };
@@ -1296,6 +1627,7 @@ impl World {
             23 | 24 => "paste",
             25 | 26 => "take the last word back, or the command",
             27 | 28 => "send what is there already",
+            30 => "write what waits there",
             _ => "stored after a second",
         };
         self.steps.push(said.to_owned());
@@ -1358,6 +1690,7 @@ impl World {
             23 | 24 => self.paste(),
             25 | 26 => self.take_back(),
             27 | 28 => self.send_again(),
+            30 => self.write_again(),
             _ => {
                 self.app.save_idle_draft(Duration::ZERO);
                 self.drain();
@@ -1507,6 +1840,8 @@ impl World {
         places.extend(self.queue.iter().filter_map(saved));
         let out = self.app.drafts.handed.values();
         places.extend(out.map(|it| it.text.as_str()));
+        let aside: Vec<_> = self.left_aside().flat_map(Aside::texts).collect();
+        places.extend(aside.iter().map(|(_, text)| text.as_str()));
         let there: HashSet<&str> = places.into_iter().flat_map(words_of).collect();
         let mut words = self.words.iter();
         let only_here =
@@ -1609,6 +1944,8 @@ impl World {
         places.extend(drafts.chain(unmerged).map(|draft| draft.text.clone()));
         places.extend(self.store.values().cloned());
         places.extend(self.queue.iter().filter_map(saved).map(str::to_owned));
+        let aside = self.left_aside().flat_map(Aside::texts);
+        places.extend(aside.map(|(_, text)| text));
         let there: HashSet<&str> = places.iter().flat_map(|text| words_of(text)).collect();
         let lost = self
             .words
@@ -1676,6 +2013,9 @@ impl World {
         if self.file.is_some() {
             self.fail("the drafts file stays");
         }
+        if let Some(aside) = self.left_aside().next() {
+            self.fail(&format!("{} was not looked into", aside.name));
+        }
         // (A command that is written beside a draft is not kept.)
         let again = self.found_at_a_calm_start();
         let words = |found: &[(Scope, String)]| -> Vec<Vec<String>> {
@@ -1699,7 +2039,7 @@ impl World {
 
 /// Goes through an order of up to 60 steps for each number. `field`: typed in the browser.
 /// (Nothing else is another then: each number stands for the same order as ever.) `waiting`:
-/// see [`World::waiting`].
+/// see [`World::waiting`]; each number is another order then.
 fn go_through(seeds: impl ExactSizeIterator<Item = u64>, field: bool, waiting: bool) {
     let orders = seeds.len();
     let begun = Instant::now();
@@ -1707,9 +2047,7 @@ fn go_through(seeds: impl ExactSizeIterator<Item = u64>, field: bool, waiting: b
     let mut failed: BTreeMap<String, (usize, u64, String)> = BTreeMap::new();
     let go = |seed: u64, tell: bool| {
         std::panic::catch_unwind(|| {
-            let mut world = World::new(seed, tell);
-            world.field = field;
-            world.waiting = waiting.then_some(Dice(!seed));
+            let mut world = World::new(seed, tell, field, waiting);
             for _ in 0..10 + world.dice.below(50) {
                 world.step();
             }
@@ -1768,7 +2106,8 @@ fn a_draft_survives_whatever_order_things_happen_in() {
 }
 
 /// Nor is what waited to be sent as a session ended for good, which is a draft in the store of
-/// the next one before the app hears of that.
+/// a later one before the app hears of that: whatever fails of what brings it there, and also
+/// should that session end for good as well.
 #[test]
 fn what_waited_at_the_end_of_a_session_survives_whatever_order_things_happen_in() {
     for field in [false, true] {
