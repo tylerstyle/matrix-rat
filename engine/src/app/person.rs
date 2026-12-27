@@ -13,7 +13,7 @@ use crate::config::Config;
 use crate::input::{
     InputEvent, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use crate::manage::{InfoRow, PERMISSIONS_NOT_YET, RoleChooser};
+use crate::manage::{Click, InfoRow, PERMISSIONS_NOT_YET, RoleChooser};
 use crate::matrix::{
     Change, ManageCmd, ManageEvent, MatrixCmd, MatrixEvent, MatrixHandle, MemberRole, Membership,
     RoomCategory, RoomDetails, RoomKnockRequest, RoomMember, RoomSummary, UserProfile,
@@ -670,6 +670,47 @@ fn until_the_permissions_arrive_room_info_does_nothing_to_anybody() {
     }
     seat.key(KeyCode::Delete);
     assert_eq!(seat.error(), Some("To go yourself, use “Leave”."));
+}
+
+/// What is not for the highlighted row has nothing to wait for: a request to join has no role,
+/// and nobody declines a member.
+#[test]
+fn only_what_is_for_the_row_waits_for_the_permissions() {
+    let mut waiting = details(bob(0));
+    waiting.knock_requests = vec![RoomKnockRequest {
+        user_id: "@carol:example.org".into(),
+        name: "Carol".into(),
+        ..RoomKnockRequest::default()
+    }];
+    waiting.permissions_pending = true;
+    let mut seat = Seat::at(Place::RoomInfo, (100, 30), &bob(0));
+    seat.app.on_matrix(MatrixEvent::Manage(ManageEvent::Info {
+        room_id: ROOM.into(),
+        result: Ok(Box::new(waiting)),
+    }));
+    let (member, request) = (InfoRow::Member(1), InfoRow::KnockRequest(0));
+    let steps = [
+        (Click::MemberRole, member),
+        (Click::MemberRemove, member),
+        (Click::MemberUnban, member),
+        (Click::KnockDecline, request),
+    ];
+    let mut wrong = Vec::new();
+    for (step, its) in steps {
+        for row in [member, request] {
+            if let Some(Modal::RoomInfo(info)) = &mut seat.app.modal {
+                info.select(row);
+                info.error = None;
+            }
+            seat.app.clicks_apart();
+            seat.app.perform(Action::Manage(step));
+            let waits = seat.error() == Some(PERMISSIONS_NOT_YET);
+            if waits != (row == its) {
+                wrong.push(format!("{step:?} on {row:?}: waits: {waits}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// What somebody was about to do in User info when its answer came: that closes if the answer

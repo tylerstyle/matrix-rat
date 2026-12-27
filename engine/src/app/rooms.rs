@@ -2062,15 +2062,20 @@ impl App {
 
     /// While the room's permissions have not arrived, what the selected row says may be done
     /// to somebody goes by the defaults: neither a step nor a refusal is right then, and that
-    /// is said instead.
-    fn permissions_awaited(&mut self, about: impl FnOnce(&RoomMember) -> bool) -> bool {
+    /// is said instead. Only of a step that is for such a row: `members` says of which it is
+    /// for, `requests` whether it is for requests to join.
+    fn permissions_awaited(
+        &mut self,
+        members: impl FnOnce(&RoomMember) -> bool,
+        requests: bool,
+    ) -> bool {
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
             return false;
         };
         let pending = info.details.as_ref().is_some_and(|d| d.permissions_pending);
         let step = match info.selected_member() {
-            Some(member) => about(member),
-            None => info.selected_knock_request().is_some(),
+            Some(member) => members(member),
+            None => requests && info.selected_knock_request().is_some(),
         };
         if !pending || !step || info.busy.is_some() || info.editing.is_some() {
             return false;
@@ -2084,7 +2089,7 @@ impl App {
 
     /// Del on a member: asks first, removes on the second press.
     fn remove_member(&mut self) {
-        if self.permissions_awaited(|member| !member.own) {
+        if self.permissions_awaited(|member| !member.own, false) {
             return;
         }
         let connected = self.worker_live();
@@ -2144,7 +2149,7 @@ impl App {
     }
 
     fn accept_knock(&mut self) {
-        if self.permissions_awaited(|member| !member.own) {
+        if self.permissions_awaited(|_| false, true) {
             return;
         }
         let connected = self.worker_live();
@@ -2184,7 +2189,7 @@ impl App {
 
     /// Del on an incoming knock request: asks first, declines on the second press.
     fn decline_knock(&mut self) {
-        if self.permissions_awaited(|member| !member.own) {
+        if self.permissions_awaited(|_| false, true) {
             return;
         }
         let connected = self.worker_live();
@@ -2227,7 +2232,7 @@ impl App {
     }
 
     fn open_ban_prompt(&mut self) {
-        if self.permissions_awaited(|member| !member.own && !member.banned) {
+        if self.permissions_awaited(|member| !member.own && !member.banned, true) {
             return;
         }
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
@@ -2303,7 +2308,7 @@ impl App {
     }
 
     fn unban_member(&mut self) {
-        if self.permissions_awaited(|member| !member.own) {
+        if self.permissions_awaited(|member| !member.own, false) {
             return;
         }
         let connected = self.worker_live();
@@ -2347,7 +2352,7 @@ impl App {
     }
 
     fn open_role_chooser(&mut self) {
-        if self.permissions_awaited(|_| true) {
+        if self.permissions_awaited(|_| true, false) {
             return;
         }
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
