@@ -3,6 +3,7 @@
 //! same checks and the same questions; nothing here talks to the server by itself.
 
 use super::App;
+use super::moderation::LEAVE;
 use super::people::checked_display_name;
 use super::rooms::{NO_ACCOUNT, room_text_change};
 use crate::action::Action;
@@ -12,6 +13,7 @@ use crate::manage::{Address, InfoRow, Stage, clean_input, parse_address, parse_u
 use crate::matrix::{MatrixCmd, fallback_localpart};
 use crate::modal::{Modal, ReasonConfirmPopup};
 use crate::people::UserAction;
+use crate::person::{self, Person, PersonStep};
 use crate::text::{sanitize_line, truncate};
 
 /// The commands, by what is typed after the slash.
@@ -423,8 +425,14 @@ impl App {
                 }
                 Ok(false)
             }
-            RoomCommand::Kick | RoomCommand::Ban | RoomCommand::Unban => {
-                self.moderation_command(typed).map(|()| false)
+            RoomCommand::Kick => {
+                self.moderation_command(typed, PersonStep::Remove, ReasonConfirmPopup::kick)
+            }
+            RoomCommand::Ban => {
+                self.moderation_command(typed, PersonStep::Ban, ReasonConfirmPopup::ban)
+            }
+            RoomCommand::Unban => {
+                self.moderation_command(typed, PersonStep::Unban, ReasonConfirmPopup::unban)
             }
             RoomCommand::Ignore | RoomCommand::Unignore => {
                 let (person, _) = self.named(typed)?;
@@ -565,8 +573,13 @@ impl App {
     }
 
     /// `/kick`, `/ban` and `/unban`: the question the message menu asks before a ban,
-    /// with the reason typed after the name already in it.
-    fn moderation_command(&mut self, typed: &Typed<'_>) -> Result<(), String> {
+    /// with the reason typed after the name already in it. `popup`: the window that asks.
+    fn moderation_command(
+        &mut self,
+        typed: &Typed<'_>,
+        step: PersonStep,
+        popup: fn(String, String, String) -> ReasonConfirmPopup,
+    ) -> Result<bool, String> {
         let room_id = self.open_room_or_say()?;
         if self.is_demo() {
             return Err(NO_ACCOUNT.into());
@@ -574,90 +587,17 @@ impl App {
         if !self.worker_live() {
             return Err("Not connected; try again once reconnected".into());
         }
-        let (person, reason) = self.named(typed)?;
-        let own = self.user_id.as_deref();
-        if own == Some(person.user_id.as_str()) {
-            return Err(match typed.command {
-                RoomCommand::Kick => "To go yourself, use /leave",
-                RoomCommand::Ban
-                | RoomCommand::Unban
-                | RoomCommand::Join
-                | RoomCommand::Leave
-                | RoomCommand::Invite
-                | RoomCommand::Ignore
-                | RoomCommand::Unignore
-                | RoomCommand::Nick
-                | RoomCommand::RoomNick
-                | RoomCommand::Topic
-                | RoomCommand::RoomName
-                | RoomCommand::DirectChat
-                | RoomCommand::Whois
-                | RoomCommand::Goto
-                | RoomCommand::Archive
-                | RoomCommand::CatchUp
-                | RoomCommand::Help => "That is you",
-            }
-            .into());
-        }
+        let (named, reason) = self.named(typed)?;
         let room = self.room().ok_or("No room is open")?;
-        let power = &room.power;
-        let label = person.label();
-        let (allowed, popup): (bool, fn(String, String, String) -> ReasonConfirmPopup) =
-            match typed.command {
-                RoomCommand::Kick => (
-                    power.can_kick_user(own, &person.user_id),
-                    ReasonConfirmPopup::kick,
-                ),
-                RoomCommand::Ban => (
-                    power.can_ban_user(own, &person.user_id),
-                    ReasonConfirmPopup::ban,
-                ),
-                RoomCommand::Unban
-                | RoomCommand::Join
-                | RoomCommand::Leave
-                | RoomCommand::Invite
-                | RoomCommand::Ignore
-                | RoomCommand::Unignore
-                | RoomCommand::Nick
-                | RoomCommand::RoomNick
-                | RoomCommand::Topic
-                | RoomCommand::RoomName
-                | RoomCommand::DirectChat
-                | RoomCommand::Whois
-                | RoomCommand::Goto
-                | RoomCommand::Archive
-                | RoomCommand::CatchUp
-                | RoomCommand::Help => (
-                    power.can_unban_user(own, &person.user_id),
-                    ReasonConfirmPopup::unban,
-                ),
-            };
-        if !allowed {
-            let what = match typed.command {
-                RoomCommand::Kick => "remove",
-                RoomCommand::Ban => "ban",
-                RoomCommand::Unban
-                | RoomCommand::Join
-                | RoomCommand::Leave
-                | RoomCommand::Invite
-                | RoomCommand::Ignore
-                | RoomCommand::Unignore
-                | RoomCommand::Nick
-                | RoomCommand::RoomNick
-                | RoomCommand::Topic
-                | RoomCommand::RoomName
-                | RoomCommand::DirectChat
-                | RoomCommand::Whois
-                | RoomCommand::Goto
-                | RoomCommand::Archive
-                | RoomCommand::CatchUp
-                | RoomCommand::Help => "unban",
-            };
-            return Err(room.refusal(format!("You are not allowed to {what} {label} here")));
+        let own = self.user_id.as_deref();
+        let label = named.label_with_id();
+        let who = Person::in_room(room, own, &named.user_id, label);
+        if let Some(why) = person::refusal(step, &who, LEAVE) {
+            return Err(person::as_notice(why));
         }
-        let popup = popup(room_id, person.user_id.clone(), person.label_with_id());
+        let popup = popup(room_id, who.user_id, who.name);
         self.open_modal(Modal::ReasonConfirm(popup.with_reason(reason)));
-        Ok(())
+        Ok(false)
     }
 
     /// `/roomnick`, `/topic` and `/roomname`: sent as from room info, where the room's
@@ -1124,9 +1064,20 @@ mod tests {
         fn without_the_right_to_moderate_nothing_is_asked() {
             let (mut app, mut commands) = connected(false);
             run(&mut app, "/kick bob");
-            assert_eq!(toast(&app), "You are not allowed to remove Bob here");
+            assert_eq!(
+                toast(&app),
+                "You are not allowed to remove Bob (@bob:example.org) here"
+            );
             run(&mut app, "/ban bob");
-            assert_eq!(toast(&app), "You are not allowed to ban Bob here");
+            assert_eq!(
+                toast(&app),
+                "You are not allowed to ban Bob (@bob:example.org) here"
+            );
+            run(&mut app, "/unban bob");
+            assert_eq!(
+                toast(&app),
+                "You are not allowed to unban Bob (@bob:example.org) here"
+            );
             run(&mut app, "/topic New topic");
             assert_eq!(toast(&app), "You are not allowed to change the topic here");
             run(&mut app, "/roomname Rodents");
@@ -1316,7 +1267,7 @@ mod tests {
             app.is_seen();
             app.on_event(key(KeyCode::Enter));
             assert!(sent(&mut commands).iter().any(
-                |command| matches!(command, MatrixCmd::IgnoreUser { user_id } if user_id == BOB)
+                |command| matches!(command, MatrixCmd::IgnoreUser { user_id, .. } if user_id == BOB)
             ));
             app.modal = None;
             run(&mut app, "/ignore @me:example.org");

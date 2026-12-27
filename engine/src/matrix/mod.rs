@@ -51,6 +51,7 @@ mod media_store;
 mod moderation;
 mod notify;
 mod on_server;
+mod own_keys;
 mod own_lists;
 mod paging;
 mod people;
@@ -59,6 +60,8 @@ mod push;
 mod qr_login;
 mod receipts;
 mod recovery;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod relogin;
 mod requests;
 mod rooms;
 mod safety;
@@ -156,6 +159,7 @@ pub use qr_login::{Left, QrLoginEnd, QrLoginStep};
 // For `crate::logsafe` too.
 pub(crate) use big_upload::noted_name;
 pub use big_upload::{BigUploadCmd, BigUploadState, BigUploadUpdate, Interrupted, WaitingFile};
+pub use own_keys::OwnKeys;
 pub(crate) use paging::PageError;
 pub use people::{
     Membership, OwnProfile, OwnProfileAction, UserProfile, UserSharedRoom, UserVerifyStatus,
@@ -664,10 +668,12 @@ pub enum MatrixCmd {
     },
     /// Adds a user to `m.ignored_user_list`.
     IgnoreUser {
+        request: u64,
         user_id: String,
     },
     /// Removes a user from `m.ignored_user_list`.
     UnignoreUser {
+        request: u64,
         user_id: String,
     },
     /// Reports an offending message to the homeserver.
@@ -1622,8 +1628,9 @@ pub enum MatrixEvent {
     },
     /// Current sorted list of ignored Matrix user IDs from `m.ignored_user_list`.
     IgnoredUsers(Vec<String>),
-    /// Outcome of [`MatrixCmd::IgnoreUser`] or [`MatrixCmd::UnignoreUser`].
+    /// Outcome of [`MatrixCmd::IgnoreUser`] or [`MatrixCmd::UnignoreUser`], by its request.
     IgnoreResult {
+        request: u64,
         user_id: String,
         ignored: bool,
         result: Result<(), String>,
@@ -2446,7 +2453,8 @@ pub struct WorkerOptions {
     /// The pauses before a send queue that a passing failure stopped is started again
     /// ([`send_retry::PAUSES`]; shorter in tests).
     pub send_retry_pauses: &'static [Duration],
-    /// The pauses before each try to get this device signed after the start
+    /// The pauses before each try to get this device signed after the start, and before each
+    /// question whether its keys, which the server had lost, have arrived
     /// ([`recovery::SIGN_PAUSES`]; shorter in tests).
     pub sign_pauses: &'static [Duration],
     /// How long the sync gets to tell of a change to the ignore list made here before the server
@@ -3851,6 +3859,8 @@ impl Worker {
             notices.told(),
         ));
 
+        // Before the start: with the first sync of a new login they go up.
+        let keys_went_up = own_keys::went_up_before(client, &active.crypto).await;
         start_sync(&sync, &sync_started).await;
         send_ops.enqueue(send_starter.clone().every_queue());
         #[cfg(test)]
@@ -4179,9 +4189,9 @@ impl Worker {
                 session_tasks.spawn(waited::tell(client.clone(), untold, events));
             }
         }
-        // Once a session: whether this device is signed ([`recovery::sign_after_start`]), and
-        // in the browser the old logins (`auth::old_logins`).
-        let mut looked_at_signature = false;
+        // Once a session: whether the server has this device's keys, and they are signed
+        // ([`own_keys::after_start`]), and in the browser the old logins (`auth::old_logins`).
+        let mut looked_at_keys = false;
         // The doctor's measuring of the stores, which a newer request replaces.
         let mut measuring: Option<rt::AbortHandle> = None;
         // When the room list's summary is due.
@@ -4388,11 +4398,15 @@ impl Worker {
                         }
                         // The server has this device's own keys by now, or is just getting
                         // them.
-                        if !looked_at_signature && !sync_paused && !self.is_fenced() {
-                            looked_at_signature = true;
-                            session_tasks.spawn(recovery::sign_after_start(
+                        if !looked_at_keys && !sync_paused && !self.is_fenced() {
+                            looked_at_keys = true;
+                            session_tasks.spawn(own_keys::after_start(
                                 client.clone(),
-                                self.options.sign_pauses,
+                                active.crypto.clone(),
+                                keys_went_up,
+                                std::sync::Arc::clone(&self.fenced),
+                                verifier.own_keys(),
+                                own_keys::Waits::new(self.options.sign_pauses),
                             ));
                             // The session works, and the clock is right enough for a server's
                             // certificate: old logins kept beside it may go.
@@ -4923,9 +4937,11 @@ impl Worker {
                         self.options.search_history = enabled;
                         history.set_enabled(enabled);
                     }
-                    Some(MatrixCmd::IgnoreUser { user_id }) => ignore_tracker.set(user_id, true),
-                    Some(MatrixCmd::UnignoreUser { user_id }) => {
-                        ignore_tracker.set(user_id, false);
+                    Some(MatrixCmd::IgnoreUser { request, user_id }) => {
+                        ignore_tracker.set(request, user_id, true);
+                    }
+                    Some(MatrixCmd::UnignoreUser { request, user_id }) => {
+                        ignore_tracker.set(request, user_id, false);
                     }
                     Some(MatrixCmd::ReportContent {
                         room_id,
@@ -5326,15 +5342,17 @@ fn refuse_command_during_restart(command: MatrixCmd, events: &crate::matrix::Mat
                 RESTARTING.to_owned()
             )));
         }
-        MatrixCmd::IgnoreUser { user_id } => {
+        MatrixCmd::IgnoreUser { request, user_id } => {
             let _ = events.send(MatrixEvent::IgnoreResult {
+                request,
                 user_id,
                 ignored: true,
                 result: Err(RESTARTING.to_owned()),
             });
         }
-        MatrixCmd::UnignoreUser { user_id } => {
+        MatrixCmd::UnignoreUser { request, user_id } => {
             let _ = events.send(MatrixEvent::IgnoreResult {
+                request,
                 user_id,
                 ignored: false,
                 result: Err(RESTARTING.to_owned()),

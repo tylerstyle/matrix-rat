@@ -457,14 +457,17 @@ which cannot be a draft: how many files, changes, deletions, reactions, votes, p
 and other things, and how many messages there was no room for in the drafts (64 KB from one
 session for a room or thread, 256 KB in one draft, 500 rooms and threads). Another account
 that logs in before learns nothing of it. After a login again of the same session (it had only
-expired; with a Tuwunel server also if you signed it out) they go out as usual. Others see
+expired; with Tuwunel up to 2.1.1 also if you signed it out) they go out as usual. Others see
 that you are typing only while you type: not for text that comes back into the composer (a
 discarded message, the editor's, a draft), nor while you scroll or click with a draft waiting.
 To ignore or report someone, use the message menu (`m` or right-click) or Room info (`F4`, `Alt-I`);
 you can manage ignored users under **Settings → Ignored users** (`F2`). Where your room
 permissions allow, the message menu and Room info also let you pin or delete other members'
-messages with a reason, ban users (`Alt-B`; `Del` on a banned member lifts the ban), and change roles (`Alt-R`; the list opens at the level they have, whatever it is); `P` opens
-pinned messages, and `Forward…` copies a message to another room without its reply or thread context.
+messages with a reason, ban users (`Alt-B`; `Del` on a banned member lifts the ban), and change
+roles (`Alt-R`; the list opens at the level they have, whatever it is). Before somebody becomes an
+admin, or gets a role that you could not take back from them, it asks once more, and says when it
+is for good; giving up your own role as the last admin asks, too. `P` opens pinned messages, and
+`Forward…` copies a message to another room without its reply or thread context.
 `Del` deletes a message of yours at once; **Delete with a reason…** in its menu (or the command
 palette) asks for a reason first. A deleted message says why, when a reason was given, and who
 deleted it when that was not the sender: "Deleted by carol: spam link", or "Deleted by you";
@@ -1578,6 +1581,20 @@ There is no command that lists or removes profiles; a profile is its two folders
   device again with another one, or enter your recovery key. Starting a verification of
   this session from the other device works too. matrix-rat waits 30 seconds after a
   verification before it says so: the keys normally come within seconds.
+- **"This device had been signed out, and others could not encrypt for it. That is mended now."**
+  Once at each start matrix-rat asks your server whether it still has this device's own keys,
+  which others need to encrypt messages for it. A server that signed the device out has deleted
+  them, and some (Tuwunel up to 2.1.1) let the app log in on the same device again after that.
+  matrix-rat then sends the same keys again, once, and says so. The device stays verified. What
+  was sent to you while they were missing stays unreadable here, unless your key backup has its
+  keys. If the server clearly refuses them, takes them and still does not give them out, or has
+  another device's keys in their place, the app says that others cannot encrypt for this device,
+  and that only a new login helps: Settings → Log out, then log in. That deletes the keys this
+  device has, so messages that are not in your key backup are lost with it: have your recovery key
+  ready first. Until it is mended the status line ("⚠ this device's keys are gone"), the settings,
+  the encryption status and the list of sessions say so, too, this device cannot verify people or
+  vouch for your other devices, and `matrix-rat serve` has a line in its log. If the server does
+  not answer the question, nothing is said and nothing is sent; the next start asks again.
 - **Passwords, passphrases and the recovery key** are wiped from matrix-rat's own
   memory when they have been sent or their field is closed. A paste goes in as it is,
   spaces included; only its first line that is not empty is taken (a recovery key that

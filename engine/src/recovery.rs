@@ -553,6 +553,7 @@ mod tests {
             devices: 2,
             recovery,
             backup: BackupStatus::Inactive,
+            own_keys: crate::matrix::OwnKeys::There,
         }
     }
 
