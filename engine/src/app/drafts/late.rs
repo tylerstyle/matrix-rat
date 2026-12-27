@@ -3238,7 +3238,7 @@ fn what_comes_back_at_a_later_start_of_the_worker_is_not_written_over() {
         run.store.first.clear();
         run.store.held.insert(run.scope.clone(), above(OLD));
         run.app
-            .on_matrix(MatrixEvent::DraftsCameBack(vec![run.scope.clone()]));
+            .on_matrix(MatrixEvent::DraftsCameBack(Some(vec![run.scope.clone()])));
         if asked_again {
             run.log_in();
         } else {
@@ -3263,15 +3263,16 @@ fn what_comes_back_at_a_later_start_of_the_worker_is_not_written_over() {
 /// view, but without what came back since.
 #[test]
 fn a_drafts_file_from_before_drafts_came_back_replaces_nothing() {
-    for answered_first in [false, true] {
+    for (answered_first, known) in [(false, false), (false, true), (true, false), (true, true)] {
         let store = Store {
             held: [(("!a:x".to_owned(), None), WAITED.to_owned())].into(),
             ..Store::default()
         };
         let mut run = Run::on(store, ("!a:x".to_owned(), None));
         run.must_log_in_again();
-        run.app
-            .on_matrix(MatrixEvent::DraftsCameBack(vec![run.scope.clone()]));
+        // (Or the store cannot tell where.)
+        let places = known.then(|| vec![run.scope.clone()]);
+        run.app.on_matrix(MatrixEvent::DraftsCameBack(places));
         run.log_in();
         if answered_first {
             run.answer();
@@ -3286,7 +3287,7 @@ fn a_drafts_file_from_before_drafts_came_back_replaces_nothing() {
         assert_eq!(
             (run.composer(), run.held()),
             (&*both, &*both),
-            "{answered_first}"
+            "{answered_first} {known}"
         );
     }
 }

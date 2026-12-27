@@ -1863,6 +1863,7 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
             "offline_drafts.applied_file_owner",
             "offline_drafts.file_changed",
             "offline_drafts.file_is_last",
+            "offline_drafts.file_is_written",
             "offline_drafts.file_locked",
             "offline_drafts.file_waits",
             "offline_drafts.unmerged_file",

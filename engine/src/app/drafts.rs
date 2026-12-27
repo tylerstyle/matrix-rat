@@ -202,6 +202,9 @@ pub struct OfflineDrafts {
     file_waits: HashMap<Scope, OfflineDraft>,
     /// The store has taken drafts of that file: it is to hold `file_waits` only, or to go.
     file_changed: bool,
+    /// The shell has got what the file is to hold and has not asked again, so it may still be
+    /// writing it.
+    file_is_written: bool,
     /// The account whose file may still be read in this run.
     file_due: Option<String>,
     /// While that is so: what the store this run began with held for the conversations the user
@@ -252,6 +255,7 @@ impl std::fmt::Debug for OfflineDrafts {
             .field("file_applied", &self.applied_file_owner.is_some())
             .field("file_waits", &self.file_waits.len())
             .field("file_changed", &self.file_changed)
+            .field("file_is_written", &self.file_is_written)
             .field("file_due", &self.file_due.is_some())
             .field("first_told", &self.first_told.len())
             .field("file_is_last", &self.file_is_last)
@@ -275,6 +279,7 @@ impl OfflineDrafts {
         self.applied_file_owner = None;
         self.file_waits.clear();
         self.file_changed = false;
+        self.file_is_written = false;
         self.file_is_last = false;
         self.store_is_new = false;
         self.came_back.clear();
@@ -310,6 +315,13 @@ impl OfflineDrafts {
     fn no_file_due(&mut self) {
         self.file_due = None;
         self.first_told = HashMap::new();
+    }
+
+    /// Whether nothing on the disk takes the place of what came back into the store: no file is
+    /// left that this run has not read, and what it changes in one is written. (One that cannot
+    /// be read may be at the next start.)
+    pub(super) fn file_is_settled(&self) -> bool {
+        self.file_due.is_none() && !self.file_changed && !self.file_is_written
     }
 
     /// Whether `text` of the file was in the store as it told its draft: the user was shown it,
@@ -2454,14 +2466,17 @@ impl App {
     /// What `pending-drafts.json` is to hold from now on, once for each change: the drafts of
     /// it that the store has not said it holds, as they are now. Without any it can go. (One
     /// that stayed there though it is stored would be put over what became of it, if this run
-    /// is killed.) Never while the file there is one that is left alone.
+    /// is killed.) Never while the file there is one that is left alone. It is asked for once
+    /// the change before is done.
     #[cfg(not(target_family = "wasm"))]
     pub fn take_pending_drafts_left(&mut self) -> Option<PendingDraftsFile> {
+        self.offline_drafts.file_is_written = false;
         let changed = std::mem::take(&mut self.offline_drafts.file_changed);
         if !changed || self.offline_drafts.file_locked {
             return None;
         }
         let owner = self.offline_drafts.applied_file_owner.clone()?;
+        self.offline_drafts.file_is_written = true;
         let left = self.offline_drafts.file_waits.clone();
         Some(PendingDraftsFile::new(owner, left))
     }
@@ -2760,9 +2775,15 @@ impl App {
     /// The store has got drafts for `places` that nobody knows of, before the session that begins
     /// with it says anything ([`MatrixEvent::DraftsCameBack`]). What it told before is not all it
     /// has there any more: it tells again, and until then whatever is written goes below it.
+    /// (None: nobody knows where, so it is as with a new store.)
     ///
     /// [`MatrixEvent::DraftsCameBack`]: crate::matrix::MatrixEvent::DraftsCameBack
-    pub(super) fn on_drafts_came_back(&mut self, places: Vec<Scope>) {
+    pub(super) fn on_drafts_came_back(&mut self, places: Option<Vec<Scope>>) {
+        let Some(places) = places else {
+            self.drafts.told.clear();
+            self.offline_drafts.a_new_store_comes();
+            return;
+        };
         for scope in &places {
             self.drafts.told.remove(scope);
         }
@@ -3122,6 +3143,7 @@ crate::app::fresh::fields!(OfflineDrafts {
     applied_file_owner,
     file_waits,
     file_changed,
+    file_is_written,
     file_due,
     first_told,
     file_is_last,

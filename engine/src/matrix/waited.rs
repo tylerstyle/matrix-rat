@@ -266,10 +266,10 @@ pub(crate) enum Look {
 }
 
 /// What the start of a session has brought back.
-#[derive(Default)]
 pub(crate) struct Taken {
-    /// Where the store has drafts that nobody knows of ([`MatrixEvent::DraftsCameBack`]).
-    pub(crate) came_back: Vec<Place>,
+    /// Where the store has drafts that nobody knows of ([`MatrixEvent::DraftsCameBack`]). None
+    /// if that cannot be told: there may be some anywhere.
+    pub(crate) came_back: Option<Vec<Place>>,
     /// What the user is to be told ([`tell`]).
     pub(crate) untold: Option<Untold>,
 }
@@ -296,15 +296,18 @@ pub(super) async fn take(
 
 /// See [`take`].
 pub(crate) async fn bring_back(stores: &impl Stores) -> Taken {
-    let mut taken = Taken::default();
     let mut note = match stores.note().await {
         Ok(note) => note,
-        // Without it nobody knows what was taken already.
+        // Without it nobody knows what was taken already, nor whether anybody saw it.
         Err(err) => {
             tracing::warn!(why = %logsafe::kind_any(&err), "could not read the note of what waited");
-            return taken;
+            return Taken {
+                came_back: None,
+                untold: None,
+            };
         }
     };
+    let mut came_back = Vec::new();
     // From the newest to the oldest, each above what is there: so the texts stand in the order
     // they were written, and what the user has begun since stands below them.
     for aside in stores.asides().await.into_iter().rev() {
@@ -321,7 +324,7 @@ pub(crate) async fn bring_back(stores: &impl Stores) -> Taken {
             };
             // Until the note is written the store counts as not looked into: the next start
             // does all of it again.
-            let next = match put_all(stores, &note, name, found, &mut taken.came_back).await {
+            let next = match put_all(stores, &note, name, found, &mut came_back).await {
                 Ok(next) => next,
                 Err(err) => {
                     tracing::warn!(why = %logsafe::kind_any(&err), "could not store what waited as drafts");
@@ -342,17 +345,18 @@ pub(crate) async fn bring_back(stores: &impl Stores) -> Taken {
         }
         stores.mark(&aside).await;
     }
-    if !stores.fenced() {
-        taken.untold = note.untold.filter(|untold| !untold.is_empty());
-    }
+    let untold = note
+        .untold
+        .filter(|untold| !untold.is_empty() && !stores.fenced());
     // (Also where an earlier start has put them there, and ended before anybody saw them.)
-    let untold = taken.untold.iter().flat_map(|untold| &untold.texts);
-    taken
-        .came_back
-        .extend(untold.map(|(place, _)| place.clone()));
-    taken.came_back.sort_unstable();
-    taken.came_back.dedup();
-    taken
+    let earlier = untold.iter().flat_map(|untold| &untold.texts);
+    came_back.extend(earlier.map(|(place, _)| place.clone()));
+    came_back.sort_unstable();
+    came_back.dedup();
+    Taken {
+        came_back: Some(came_back),
+        untold,
+    }
 }
 
 /// Puts what `found` has into the session's store, each text above what is there. The note as

@@ -229,7 +229,9 @@ impl Person {
     async fn told(&mut self) -> String {
         self.until("the notice", |app| said(app).contains("waiting"))
             .await;
-        // It counts as told once it was on the screen, which the next tick notices.
+        // It counts as told once it was on the screen, which the next tick notices, and once the
+        // shell has said that there is no drafts file.
+        self.app.no_pending_drafts_file();
         self.screen();
         self.app.on_tick();
         said(&self.app).to_owned()

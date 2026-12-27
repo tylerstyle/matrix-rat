@@ -95,15 +95,19 @@ impl App {
     }
 
     /// Every tick. Once the user could see it, no start says it again. (Is it not shown in this
-    /// run, for the app ends before its turn has come, the next one says it.)
+    /// run, for the app ends before its turn has come, the next one says it.) From then on no
+    /// start knows either where drafts came back, so the drafts file has to be done with: a text
+    /// in there may be older than what came back, and would take its place.
     pub(super) fn waited_tick(&mut self) {
         self.tell_waited();
         let Some(said) = &self.waited.said else {
             return;
         };
         if said.drawn {
-            self.waited.said = None;
-            self.send_matrix(MatrixCmd::WaitedTold);
+            if self.offline_drafts.file_is_settled() {
+                self.waited.said = None;
+                self.send_matrix(MatrixCmd::WaitedTold);
+            }
         } else if !said.until_read
             && self
                 .toast
@@ -226,6 +230,7 @@ mod tests {
     use tokio::sync::mpsc::UnboundedReceiver;
 
     use super::*;
+    use crate::app::drafts::PendingDraft;
     use crate::matrix::{MatrixEvent, MatrixHandle, RoomSummary};
 
     fn app() -> (App, UnboundedReceiver<MatrixCmd>) {
@@ -241,6 +246,7 @@ mod tests {
         app.on_matrix(MatrixEvent::LoggedIn {
             user_id: "@alice:x".into(),
         });
+        app.no_pending_drafts_file();
         app.toast = None;
         (app, commands)
     }
@@ -311,6 +317,53 @@ mod tests {
         app.on_matrix(MatrixEvent::Rooms(rooms()));
         frame(&mut app);
         assert_eq!((toast(&app), told(&mut commands)), ("", 0));
+    }
+
+    /// A start that does not hear of it any more goes by the drafts file as it is then. So as long
+    /// as that is not read, or its text would take the place of what came back, the next start
+    /// has to hear of it.
+    #[test]
+    fn what_waited_is_not_told_before_the_drafts_file_is_done_with() {
+        for in_file in [None, Some(false), Some(true)] {
+            let (mut app, mut commands) = app();
+            app.offline_drafts.file_due_for("@alice:x");
+            app.on_matrix(MatrixEvent::DraftsCameBack(Some(vec![(
+                "!a".to_owned(),
+                None,
+            )])));
+            app.on_matrix(MatrixEvent::Rooms(vec![room("!a", "Ann")]));
+            app.on_matrix(MatrixEvent::Waited(in_rooms(&[("!a", 1)])));
+            frame(&mut app);
+            frame(&mut app);
+            assert_eq!(told(&mut commands), 0, "{in_file:?}: it is not read");
+            match in_file {
+                None => app.no_pending_drafts_file(),
+                Some(below_stored) => {
+                    let draft = PendingDraft {
+                        room_id: "!a".to_owned(),
+                        thread: None,
+                        text: "of the file".to_owned(),
+                        below_stored,
+                    };
+                    assert!(app.restore_and_flush_pending_drafts("@alice:x", vec![draft]));
+                }
+            }
+            if in_file == Some(false) {
+                frame(&mut app);
+                assert_eq!(told(&mut commands), 0, "it says that it replaces the draft");
+                let left = app.take_pending_drafts_left().unwrap();
+                assert!(left.drafts.iter().all(|draft| draft.below_stored));
+                frame(&mut app);
+                assert_eq!(told(&mut commands), 0, "that is being written");
+                // (The shell asks again once it is.)
+                assert!(app.take_pending_drafts_left().is_none());
+            }
+            assert!(toast(&app).starts_with("A message"));
+            app.toast = None;
+            app.on_tick();
+            assert_eq!(told(&mut commands), 1, "{in_file:?}");
+            assert_eq!(toast(&app), "", "{in_file:?}: it is not shown again");
+        }
     }
 
     /// It does not wait for ever for one that is not listed.

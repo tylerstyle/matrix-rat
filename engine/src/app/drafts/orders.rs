@@ -500,10 +500,6 @@ impl World {
         let Some(mut dice) = self.waiting.take() else {
             return;
         };
-        // The user has seen the notice of it since, or not.
-        if calm || dice.one_in(2) {
-            self.note.untold = None;
-        }
         let shelf = Shelf {
             dice: RefCell::new(&mut dice),
             calm,
@@ -515,8 +511,10 @@ impl World {
         let taken = bring_back(&shelf).now_or_never();
         let came_back = taken.expect("nothing here waits").came_back;
         self.waiting = Some(dice);
-        if !came_back.is_empty() {
-            self.come_above_what_is_kept(&came_back);
+        // (None: it cannot say where.)
+        let places = came_back.clone().unwrap_or_else(|| Self::scopes().into());
+        if !places.is_empty() {
+            self.come_above_what_is_kept(&places);
             let event = MatrixEvent::DraftsCameBack(came_back.clone());
             self.events.push_back(event);
         }
@@ -527,6 +525,16 @@ impl World {
             self.note.taken, self.store
         );
         self.steps.push(said);
+    }
+
+    /// The notice of what waited is on the screen, some time after the app has its rooms, and no
+    /// start says it again (`app::waited`).
+    fn notice(&mut self, calm: bool) {
+        let listed = !self.app.rooms.is_empty() && self.events.is_empty();
+        let may = self.up && self.session && listed && self.app.offline_drafts.file_is_settled();
+        if may && (calm || self.waiting_rolls(3)) {
+            self.note.untold = None;
+        }
     }
 
     /// The stores that a start still looks into, if nothing is in its way.
@@ -796,8 +804,18 @@ impl World {
         }
         let at = self.dice.below(self.on_the_way.len());
         let event = self.on_the_way.swap_remove(at);
-        self.hear(event);
+        self.hear_a_draft(event);
         true
+    }
+
+    /// The session that has read it is told of first. (Without anything that waited it makes no
+    /// difference.)
+    fn hear_a_draft(&mut self, event: MatrixEvent) {
+        let begins = |event: &MatrixEvent| matches!(event, MatrixEvent::LoggedIn { .. });
+        while self.waiting.is_some() && self.events.iter().any(begins) {
+            self.hear_next();
+        }
+        self.hear(event);
     }
 
     /// A tick, for the stored drafts that wait for a pause in the typing.
@@ -809,6 +827,7 @@ impl World {
 
     /// What the terminal's loop does each time around (`PendingDraftsIo::start_requested`).
     fn turn(&mut self) {
+        self.notice(false);
         self.late_ones_come();
         if self.change.is_none() {
             self.change = self.app.take_pending_drafts_left();
@@ -869,7 +888,7 @@ impl World {
         }
         while !self.on_the_way.is_empty() && self.dice.one_in(2) {
             let event = self.on_the_way.swap_remove(0);
-            self.hear(event);
+            self.hear_a_draft(event);
         }
         while self.hear_next() {}
         if store_stays {
@@ -950,6 +969,7 @@ impl World {
                 self.may_return.extend(twice.iter().cloned());
                 self.may_double.extend(twice);
             }
+            self.beside_what_came_back(&scope, &draft.text);
             let aside = self.app.drafts.aside.contains_key(&scope);
             let stashed = !self.app.attach.stashed(&scope).is_empty();
             let editing = self.editing() && self.app.attach_scope().as_ref() == Some(&scope);
@@ -974,6 +994,30 @@ impl World {
                 }
             }
         }
+    }
+
+    /// What the app has for `scope` is changed, by the user or by the drafts file (`other`),
+    /// while the store's draft, where something came back, is not told yet. An earlier version
+    /// of it may be a part of that, and the app cannot know: both stay.
+    fn beside_what_came_back(&mut self, scope: &Scope, other: &str) {
+        let app = &self.app;
+        if self.waiting.is_none()
+            || app.drafts.told.contains(scope)
+            || !app.offline_drafts.is_new(scope)
+        {
+            return;
+        }
+        let Some(stored) = self.store.get(scope) else {
+            return;
+        };
+        let stored: HashSet<&str> = words_of(stored).collect();
+        let here = self.texts_of(scope);
+        let here = here.iter().flat_map(|text| words_of(text));
+        let twice = here.chain(words_of(other));
+        let twice = twice.filter(|word| stored.contains(word));
+        let twice: Vec<String> = twice.map(str::to_owned).collect();
+        self.may_return.extend(twice.iter().cloned());
+        self.may_double.extend(twice);
     }
 
     /// The file takes the place of the stored draft at the top of the composer. With that goes
@@ -1196,7 +1240,7 @@ impl World {
             self.file_is_read();
             let told = self.on_the_way.pop();
             let quiet = told.is_none();
-            told.into_iter().for_each(|event| self.hear(event));
+            told.into_iter().for_each(|event| self.hear_a_draft(event));
             if !self.work() && !self.hear_next() && quiet && self.change.is_none() {
                 return;
             }
@@ -1315,6 +1359,7 @@ impl World {
         }
         if self.app.composer.text() != before {
             self.see();
+            self.beside_what_came_back(scope, "");
         }
         self.part_of_a_command();
     }
@@ -1428,6 +1473,9 @@ impl World {
                 self.fail(&format!("{word} was deleted and never in view"));
             }
             self.words.get_mut(word).expect("a word").1 = fate;
+        }
+        if let Some(scope) = self.app.attach_scope() {
+            self.beside_what_came_back(&scope, &words.join(" "));
         }
         self.one_of_two(words);
     }
@@ -1575,6 +1623,7 @@ impl World {
         self.app.modal = None;
         self.steps.push(format!("  {word} in {}", ROOMS[at]));
         self.in_view.insert(word);
+        self.beside_what_came_back(&(ROOMS[at].to_owned(), None), "");
         // An Enter within a second is still for the window.
         self.app.time_passes(Duration::from_secs(1));
     }
@@ -1962,6 +2011,7 @@ impl World {
         self.steps.push("quit, and a calm start".to_owned());
         self.quit(true);
         self.settle();
+        self.notice(true);
         let mut found = Vec::new();
         for scope in Self::scopes() {
             if !self.open(&scope) {

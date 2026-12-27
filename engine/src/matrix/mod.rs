@@ -1326,8 +1326,8 @@ pub enum MatrixEvent {
     /// Before `LoggedIn`: the store has got drafts for these rooms and threads, of texts that
     /// waited when an earlier session ended ([`Waited`]). Whatever is kept for them, here or in
     /// the drafts file, was written before anybody knew of that: it goes below, and takes the
-    /// place of nothing there.
-    DraftsCameBack(Vec<(String, Option<String>)>),
+    /// place of nothing there. None: there may be some anywhere, the store could not tell.
+    DraftsCameBack(Option<Vec<(String, Option<String>)>>),
     /// After `LoggedIn`: how many stores set aside at earlier logins of the same account
     /// are kept here. A logout deletes them with the session, so its confirmation says
     /// so; those of other accounts stay.
@@ -3807,7 +3807,11 @@ impl Worker {
         if self.options.take_waited {
             let fenced = || waited::fenced(&self.fenced);
             let taken = Box::pin(waited::take(client, &self.paths, &user_id, &fenced)).await;
-            if !taken.came_back.is_empty() {
+            if taken
+                .came_back
+                .as_ref()
+                .is_none_or(|places| !places.is_empty())
+            {
                 self.emit(MatrixEvent::DraftsCameBack(taken.came_back));
             }
             waited = taken.untold;

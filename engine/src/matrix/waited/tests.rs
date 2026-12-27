@@ -608,7 +608,8 @@ async fn without_the_note_the_old_store_is_not_marked() {
     let taken = bring_back(&stores).await;
     assert!(taken.untold.is_none());
     let there = [place(ROOM, None)];
-    assert_eq!(taken.came_back, there, "the app hears of it all the same");
+    let came_back = taken.came_back.unwrap();
+    assert_eq!(came_back, there, "the app hears of it all the same");
     assert_eq!(folder.session(2).get("queue_taken"), None);
     assert_eq!(folder.session(1).get("queue_taken"), None);
     assert_eq!(
@@ -663,7 +664,7 @@ async fn the_older_stores_wait_for_one_that_took_too_long_and_for_no_other() {
         stores.looks = vec![(2, look)];
         let taken = bring_back(&stores).await;
         assert_eq!(draft(&client, ROOM, None).await, at_once);
-        assert_eq!(taken.came_back.is_empty(), at_once.is_empty());
+        assert_eq!(taken.came_back.unwrap().is_empty(), at_once.is_empty());
         assert_eq!(folder.session(2).get("queue_taken"), None);
         if at_once.is_empty() {
             takes(&client, &folder).await;
@@ -673,20 +674,29 @@ async fn the_older_stores_wait_for_one_that_took_too_long_and_for_no_other() {
 }
 
 /// The app is told where there are drafts it knows nothing of, as long as nobody was told what
-/// waited, and not any more after that.
+/// waited, and not any more after that. A store that cannot say so may have some anywhere.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_app_hears_where_drafts_came_back() {
     let folder = Folder::new("came");
     let client = session_in(&[ROOM, OTHER]).await;
     keeps_draft(&client, OTHER, "nothing waited here").await;
     let start = || async { take(&client, &folder.paths, ME, &|| false).await.came_back };
-    assert_eq!(start().await, [], "there are none");
+    assert_eq!(start().await.unwrap(), [], "there are none");
     folder.old(1, ME).await.text(ROOM, "hello").await;
     let there = [place(ROOM, None)];
-    assert_eq!(start().await, there);
-    assert_eq!(start().await, there);
+    assert_eq!(start().await.unwrap(), there);
+    assert_eq!(start().await.unwrap(), there);
+    let store = client.state_store();
+    let note = store.get_custom_value(NOTE).await.unwrap().unwrap();
+    store
+        .set_custom_value(NOTE, b"no note".to_vec())
+        .await
+        .unwrap();
+    assert!(start().await.is_none());
+    store.set_custom_value(NOTE, note).await.unwrap();
+    assert_eq!(start().await.unwrap(), there);
     told(&client, &AtomicBool::new(false)).await;
-    assert_eq!(start().await, []);
+    assert_eq!(start().await.unwrap(), []);
 }
 
 /// Another account's texts are neither shown nor counted, and stay.
@@ -896,7 +906,8 @@ async fn wherever_a_start_ends_the_next_one_leaves_the_same() {
         let all = asked.load(Ordering::SeqCst) <= writes;
         // (Another page has the session: that one says it.)
         assert_eq!(taken.untold.is_some(), all, "after {writes}");
-        assert_eq!(taken.came_back.len(), writes.min(2), "after {writes}");
+        let came_back = taken.came_back.unwrap();
+        assert_eq!(came_back.len(), writes.min(2), "after {writes}");
 
         let untold = takes(&client, &folder).await;
         assert_eq!(
