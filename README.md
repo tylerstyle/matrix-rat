@@ -454,9 +454,9 @@ room or thread again, the oldest on top and above a draft you have there. Send i
 or delete it. You are told once how many there were and in which rooms, and how many files,
 changes, deletions, reactions and votes also waited, which cannot be drafts. Another account
 that logs in before learns nothing of it. After a login again of the same session (it had only
-expired) they go out as usual. Others see that you are typing only while you type: not for
-text that comes back into the composer (a discarded message, the editor's, a draft), nor
-while you scroll or click with a draft waiting.
+expired; with a Tuwunel server also if you signed it out) they go out as usual. Others see
+that you are typing only while you type: not for text that comes back into the composer (a
+discarded message, the editor's, a draft), nor while you scroll or click with a draft waiting.
 To ignore or report someone, use the message menu (`m` or right-click) or Room info (`F4`, `Alt-I`);
 you can manage ignored users under **Settings → Ignored users** (`F2`). Where your room
 permissions allow, the message menu and Room info also let you pin or delete other members'
