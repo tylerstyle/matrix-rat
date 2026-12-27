@@ -34,9 +34,10 @@ Whatever you want to do, there are three ways:
 **In a narrow window** (below 60 columns) one pane fills it: the room list, or the chat. `Ctrl-B` hides
 the room list in a window of any size.
 
-**The rooms bar** is the line above the chat while the room list is out of sight: `☰ Rooms R ³ D ¹²`. A
-click on **Rooms** brings the list back. The letters are rooms with new notifications, the newest first, and
-the small numbers say how many. Click one, or press `Alt-N`. **Rooms bar** in the settings turns the line off.
+**The rooms bar** is the line above the chat while the room list is out of sight: `☰ Rooms R ³ D ¹²`
+(`‹ Rooms` in the browser). A click on **Rooms** brings the list back. The letters are rooms with new
+notifications, the newest first, and the small numbers say how many. Click one, or press `Alt-N`. **Rooms
+bar** in the settings turns the line off.
 
 ## Logging in
 
@@ -66,7 +67,8 @@ works in the terminal app, and only if your server offers it. If not, matrix-rat
 4. Approve the login on the other device. If it asks for a code, or shows one to compare, matrix-rat
    shows it as well.
 
-You are then logged in, verified, and have your keys. `Esc` stops at any step.
+You are then logged in, verified, and have your keys. `Esc` stops at any step. While your keys are being
+fetched, it asks first.
 
 **Let only a device of your own scan the code.** Whoever scans it logs this app in to *their* account.
 
@@ -75,6 +77,7 @@ You are then logged in, verified, and have your keys. `Esc` stops at any step.
 - **A server address that begins with `http://` is not safe.** Others on the network can read your
   password, your login, and who you write to and when. Encrypted messages stay unreadable. The login
   screen warns you. Without `http://` typed, matrix-rat goes over `https://` only.
+  A session that you began on `http://` stays on it. The browser app does not take such addresses.
 - **If your session expires**, log in again with the same account. For another account, choose
   **Log out** first, or [use a second profile](SETTINGS.md#several-accounts). **Log out** drops
   [what has not been sent](#when-a-message-does-not-go-out).
@@ -105,10 +108,11 @@ read, and new messages in that room notify you again. What you had begun to writ
 `Ctrl-N` offers four things:
 
 - **Join a room.** Search the public rooms of your server or another one by name. Or paste an address
-  (`#room:server`) or a link. You see a preview before you join or ask to join. If your server finds
-  nothing, matrix.org's list is searched as well.
+  (`#room:server`) or a link. You see a preview before you join or ask to join. If your own
+  server finds nothing, matrix.org's list is searched as well.
 - **Start a direct chat.** Search a person by name, or type the full ID (`@name:server`). While the
   server makes the chat, you can begin to write. The text goes into the message box, for you to send.
+  Until the chat opens, it is stored nowhere.
 - **Create a room.**
 - **Create a space.**
 
@@ -210,33 +214,36 @@ back in the message box, not sent yet.
 What you have not sent stays with its room or thread, also after a restart. A reply comes back as its text
 alone, without what it answered. `Ctrl-C` clears the box.
 
-Drafts are kept in the encrypted store. **There is one exception:** if matrix-rat ends while it cannot
-reach that store, because the connection had stopped, the session had ended or the disk was full, it
-writes them to `pending-drafts.json` in the profile's data folder. That is **plain text**, readable by your
-user only. The next start with the same account puts the drafts back and removes the file. Logging out
-removes it, too.
+Drafts are kept in the encrypted store. **There is one exception:** if the terminal app ends while it cannot
+reach that store, because the connection had stopped, the session had ended or the disk was full, it writes
+them to `pending-drafts.json` in the profile's data folder. That is **plain text**, readable by your user
+only. The next start with the same account puts the drafts back and removes the file. Logging out removes
+it, too. The file holds one account: if another one has to write it first, the drafts in it are lost.
 
 If the screen changes by itself while you type, because your session ended, say, the rest of what you type
-goes nowhere until you pause for three seconds or click. That way it does not end up in the wrong place.
+goes nowhere until you pause for two seconds or click. That way it does not end up in the wrong place.
 
 ### When a message does not go out
 
 | Behind the message | Means |
 |---|---|
 | `◌ sending`, `◌ waiting` | It is on its way, or waits for one before it |
-| `trying again` | The network or the server had trouble. It goes out by itself |
-| `✕ not sent` | It failed, with the reason. You decide |
+| `✕ not sent: … · trying again` | The network or the server had trouble. It goes out by itself |
+| `✕ not sent: …` | It failed, for the reason that stands there. You decide |
 
 If you are offline, messages wait and go out once you are back, even after a restart.
 
-On a `✕`, press `Enter` to try again or `Del` to throw it away. A text then comes back into the message
-box, a file or a poll does not. An edit, a deletion or a reaction can fail in the same way, also on
-somebody else's message. **Until you have dealt with it, what you send after it in that room waits.**
+On a `✕`, press `Enter` to try again or `Del` to throw it away. `Del` puts the text of a message back into
+the message box, but not a file, a sticker, a poll or an edit. **Until you have dealt with it, what you
+send after it in that room waits.**
+
+An edit, a deletion or a reaction can fail in the same way, also on somebody else's message.
 
 If your session ends for good while messages wait, because you signed it out from another device, say, they
-are not sent. After the next login with the same account, each text is a draft in its room again. Files,
-reactions, edits and the like cannot come back, nor more text than fits into a draft. matrix-rat tells you
-how many there were. If the session had only expired and you log in again, everything goes out as usual.
+are not sent. After the next login with the same account, each text is a draft in its room or thread again.
+Files, reactions, edits and the like cannot come back, nor more text than fits into a draft. matrix-rat
+tells you how many there were. If the session had only expired and you log in again, everything goes out as
+usual.
 
 **Logging out drops what has not been sent**, in every room, and your drafts with it. The question before it
 warns you of messages that still wait, also in rooms you have not opened since the start. If matrix-rat
@@ -388,8 +395,9 @@ sends it, `✕` throws it away. `Esc` while you record throws it away, too.
 - The terminal app records with a program that you have. [INSTALL.md](INSTALL.md#programs-it-can-use) names
   those it knows. The browser needs **Record voice messages** switched on in the settings.
 
-**Over SSH** neither playing nor recording is offered, because the sound would be that of the other machine.
-Save a message with `s` instead.
+**Over SSH** neither playing nor recording is offered, because speakers and microphone would be those of the
+other machine. Save a message with `s` instead. A recorder that you name in the
+[settings](SETTINGS.md#programs-for-sound) is used all the same.
 
 ### As text
 
@@ -496,8 +504,9 @@ In an encrypted room whose history is open to new members, there is a switch: **
 The keys to older messages then go out with the invitation. **Keys that were sent cannot be taken back.** Turn the
 switch off if the person is to read only what comes from now on.
 
-If the switch went off by itself, the window says why. Most often the person's encryption identity has changed.
-Ask them about it before you turn it on again. [ENCRYPTION.md](ENCRYPTION.md) has more.
+If the switch went off by itself, the window says why. Most often the person's encryption identity has
+changed. Ask them about it before you turn it on again. If you had verified them, verify them again or
+withdraw the verification first. [ENCRYPTION.md](ENCRYPTION.md) has more.
 
 Accepting a join request shares in the same way. A line above the requests says so.
 
@@ -550,5 +559,6 @@ says when it is for good. It also asks when you give up your own role as the las
 | `/archive`, `/catchup [N]` | [archives](#archive-a-room), [summarises](#catch-up) the room |
 | `/help` | shows the keys |
 
-A `<user>` is a full ID (`@name:server`), a link, or the name of somebody in the room if only one person has it.
-Picking them with `@` always works. Commands that remove, ban or leave ask before they do it.
+A `<user>` is a full ID (`@name:server`), a link, or the name of somebody in the room if only one person has
+it. Picking them with `@` always works. `/leave`, `/kick`, `/ban`, `/unban`, `/ignore` and `/unignore` ask
+before they do it.

@@ -141,7 +141,7 @@ The line at the bottom of each window names its keys. These hold in all that lis
 |---|---|
 | Picture viewer | `←` `→` or `h` `l` older, newer picture · `s` save · `O` open in another program · `Esc` back |
 | Quick reactions (`r`) | `1` to `7` react · `+`, `Space` or a letter for all emoji |
-| Emoji picker | type to search · `Alt-←` `Alt-→` previous, next section · `Shift-Enter` insert and stay · `Tab` use this pack in all rooms |
+| Emoji picker | type to search · `Alt-←` `Alt-→` (or with `Shift`) previous, next section · `Shift-Enter` insert and stay · `Tab` use this pack in all rooms |
 | Message details (`i`) | `v` the event as the server sent it · `c` copy |
 | Saved messages (`B`) | `Enter` go there · `r` reminder · `Del` remove |
 | Pinned messages (`P`) | `Enter` go there · `Del` unpin |
@@ -149,7 +149,7 @@ The line at the bottom of each window names its keys. These hold in all that lis
 | Media and files | `Enter` open · `s` save |
 | Members, in room info (`F4`) | type to filter · `Enter` user info · `Alt-R` role · `Alt-B` ban · `Alt-I` ignore or stop ignoring · `Del` remove, or lift a ban |
 | Join requests, in room info | `Enter` accept · `Del` decline · `Alt-B` decline and ban |
-| Rooms of a space, in its info | `Enter` open · `Space` suggest or not · `Del` twice: take out of the space |
+| Rooms of a space, in its info | `Enter` open · `Space` suggest or not, while the filter is empty · `Del` twice: take out of the space |
 
 **A question wants a key of its own.** The `Enter` that led to a question does not answer it, however long
 you hold it down. Let go, and press again a moment later. A double click does not answer it either.
@@ -201,7 +201,8 @@ You reach these from a menu or with `Ctrl-P`. Give any of them a key if you use 
 ## Changing keys
 
 **In the program:** `F2`, then **Key bindings**. `Enter` on an action, then press the new key. `Del`
-takes the key away, `r` brings the default back, `R` brings all defaults back.
+takes the key away, and `r` brings the default back. `R` puts all keys back to the default preset, also
+if you use the vim one.
 
 **In the file** `~/.config/matrix-rat/config.toml`:
 
@@ -220,8 +221,8 @@ edit_last = "f8"
 ```
 
 There are four places: `[keys.global]` for everywhere, `[keys.sidebar]` for the room list,
-`[keys.timeline]` for the messages, `[keys.composer]` for the message box. An action goes under the
-place whose table it stands in above.
+`[keys.timeline]` for the messages, `[keys.composer]` for the message box. An action usually goes under
+the place whose table it stands in above. Under another place, its key counts there.
 
 - A key set for one place wins there over the same key in `global`.
 - If you give one key to two actions in the same place, the later one in the file gets it, and
@@ -256,11 +257,13 @@ Terminals cannot tell some keys apart, so matrix-rat refuses these:
 | Messages | `j` `k` newer, older message · `g` `G` oldest, newest · `h` to the room list · `l` or `i` to the message box · `/` find in this room |
 | Message box | `Esc` to the messages |
 
-Three things change with it:
+Some things change with it:
 
-- `Esc` goes back and forth between the message box and the messages. It no longer closes the chat. For
-  that, give `back` a key under `[keys.composer]`, for example `back = "alt-q"`.
-- `Esc` does not give up an edit or a reply either. `Ctrl-C` does.
+- `Esc` goes back and forth between the message box and the messages. It no longer gives up a reply or an
+  edit, leaves a thread, or closes the chat. For that, give `back` a key under `[keys.composer]`, for
+  example `back = "alt-q"`.
+- `Ctrl-C` gives up a reply or an edit, too. With a reply, it also clears what you typed and attached.
+- In the room list, the letters in the table do what it says. You cannot type them into the filter.
 - `i` no longer opens the message details. Give `message_details` another key if you want one.
 
 ## In the browser
