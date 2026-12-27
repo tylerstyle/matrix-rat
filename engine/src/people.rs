@@ -179,7 +179,10 @@ impl UserInfoPopup {
         }
     }
 
+    /// Locks the window until the answer `pending` is there. What was chosen or typed about
+    /// them closes, whatever it is that begins.
     pub fn wait_for(&mut self, pending: UserPending, label: &'static str) {
+        self.clear_subprompts();
         self.busy = Some(label);
         self.pending = Some(pending);
     }

@@ -396,8 +396,16 @@ impl App {
         }
     }
 
-    /// What was pressed cannot be done: the window says why, and asks nothing any more.
+    /// What was pressed cannot be done: the window says why, and asks nothing any more. What was
+    /// chosen or typed there about somebody closes, as it does where something begins.
     pub(super) fn refuse(&mut self, why: impl Into<String>) {
+        self.clear_subprompts();
+        self.refuse_what_is_open(why);
+    }
+
+    /// What was chosen or typed cannot be done: the window says why, and that stays to be tried
+    /// again.
+    pub(super) fn refuse_what_is_open(&mut self, why: impl Into<String>) {
         self.asking.withdraw();
         let error = match &mut self.modal {
             Some(Modal::RoomInfo(info)) => &mut info.error,

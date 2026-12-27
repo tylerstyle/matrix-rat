@@ -2521,8 +2521,10 @@ impl InfoPopup {
         self.selected = self.guard.changed(&ids, &now, self.selected);
     }
 
-    /// Locks the view until the answer `pending` is there.
+    /// Locks the view until the answer `pending` is there. What was chosen or typed about
+    /// somebody closes, whatever it is that begins.
     pub fn wait_for(&mut self, pending: Pending, label: &'static str) {
+        self.clear_subprompts();
         self.busy = Some(label);
         self.pending = Some(pending);
     }

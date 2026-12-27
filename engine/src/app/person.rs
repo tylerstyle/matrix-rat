@@ -65,10 +65,7 @@ impl App {
         };
         let first = match first {
             Ok(first) => first,
-            Err(why) => {
-                self.clear_subprompts();
-                return self.refuse(why);
-            }
+            Err(why) => return self.refuse(why),
         };
         match first {
             First::Asks(question, doing) => {
@@ -78,10 +75,7 @@ impl App {
             }
             First::Reason(prompt) => self.open_on_top(OnTop::Reason(prompt)),
             First::Roles(chooser) => self.open_on_top(OnTop::Roles(chooser)),
-            First::Does(doing) => {
-                self.clear_subprompts();
-                self.person_does(doing, seat, "");
-            }
+            First::Does(doing) => self.person_does(doing, seat, ""),
         }
     }
 
@@ -100,7 +94,6 @@ impl App {
             false => (PersonStep::Ban, Doing::Ban),
         };
         if let Some(seat) = self.still(step, &prompt.user_id) {
-            self.clear_subprompts();
             self.person_does(doing, seat, prompt.reason.as_str());
         }
     }
@@ -115,7 +108,7 @@ impl App {
             .or_else(|| (!self.worker_live()).then(offline));
         match why {
             Some(why) => {
-                self.refuse(why);
+                self.refuse_what_is_open(why);
                 None
             }
             None => Some(seat),
@@ -148,7 +141,6 @@ impl App {
         // (The list follows what changes. Nobody is asked, and nothing is sent, for more than
         // can be given all the same.)
         if !RoleChooser::new(&seat.person, seat.own).offers(level) {
-            self.clear_subprompts();
             return self.refuse(OTHER_ROLES);
         }
         if let Some(about) = asks
@@ -156,7 +148,6 @@ impl App {
         {
             return;
         }
-        self.clear_subprompts();
         self.person_does(Doing::Role(level), seat, "");
     }
 

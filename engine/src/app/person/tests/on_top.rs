@@ -355,23 +355,113 @@ fn no_step_on_a_person_begins_under_a_field_or_a_page() {
             assert!(left, "{step:?} under {thing:?}\n{}", seat.text());
             assert!(seat.app.question().is_none(), "{step:?} under {thing:?}");
         }
+        let mut seat = Seat::where_all_can_be_changed(Place::RoomInfo);
+        seat.open_thing(thing);
+        seat.info().select(InfoRow::Member(1));
+        seat.app.perform(Action::Manage(Click::MemberChat));
+        assert!(!seat.busy(), "a chat under {thing:?}");
+        assert!(seat.info().on_top.is_open(), "a chat under {thing:?}");
     }
 }
 
 /// Nor is anything asked there about a row that nobody sees.
 #[test]
 fn a_question_about_a_row_does_not_stand_under_a_page() {
-    for thing in Thing::all(Place::RoomInfo) {
-        let mut seat = Seat::where_all_can_be_changed(Place::RoomInfo);
-        let page = matches!(thing, Thing::Page(_));
-        if page {
-            seat.open_thing(thing);
-            seat.info().select(InfoRow::Member(1));
-        }
+    let asks = |seat: &mut Seat| {
         assert!(!seat.app.row_pressed(Confirm::Remove(BOB.into())));
         seat.draw();
-        let stands = seat.app.question().is_some();
-        assert_eq!(stands, !page, "{thing:?}\n{}", seat.text());
+        seat.app.question().is_some()
+    };
+    let mut seat = Seat::where_all_can_be_changed(Place::RoomInfo);
+    assert!(asks(&mut seat), "{}", seat.text());
+    let pages = Thing::all(Place::RoomInfo).into_iter();
+    let pages: Vec<Thing> = pages.filter(|it| matches!(it, Thing::Page(_))).collect();
+    assert!(!pages.is_empty());
+    for page in pages {
+        let mut seat = Seat::where_all_can_be_changed(Place::RoomInfo);
+        seat.open_thing(page);
+        seat.info().select(InfoRow::Member(1));
+        assert!(!asks(&mut seat), "{page:?}\n{}", seat.text());
+    }
+}
+
+/// Whatever else begins in the window, or cannot be done now, closes what was open about
+/// somebody: every button and every row there is clicked, with the connection and without.
+/// (What is open refuses for itself, and stays with what was typed.)
+#[test]
+fn what_begins_or_is_refused_closes_what_was_open_about_somebody() {
+    let of_what_is_open = |target: &HitId| {
+        matches!(
+            target,
+            HitId::UserInfoBanSubmit
+                | HitId::UserInfoRoleOption(_)
+                | HitId::Do(Action::Manage(Click::Submit | Click::RoleOption(_)))
+        )
+    };
+    let seat_with = |place, thing, live: bool| {
+        let mut seat = Seat::where_all_can_be_changed(place);
+        seat.open_thing(thing);
+        seat.app.session_restarting = !live;
+        seat.draw();
+        seat
+    };
+    let mut wrong = Vec::new();
+    let (mut begun, mut refused) = (Vec::new(), Vec::new());
+    for place in PLACES {
+        for thing in [Thing::Reason, Thing::Roles, Thing::Asks] {
+            for live in [true, false] {
+                let mut targets: Vec<HitId> = Vec::new();
+                let mut seat = seat_with(place, thing, live);
+                for lines in [-60, 60] {
+                    seat.wheel(lines);
+                    let hits = &seat.app.hits;
+                    let seen = hits
+                        .entries()
+                        .iter()
+                        .filter_map(|(at, _)| hits.at(at.x, at.y));
+                    let new = seen.filter(|it| !of_what_is_open(it));
+                    targets.extend(new.collect::<Vec<_>>());
+                }
+                targets.sort_by_key(|it| format!("{it:?}"));
+                targets.dedup();
+                for target in targets {
+                    let mut seat = seat_with(place, thing, live);
+                    if !seat.click_on(target) {
+                        continue;
+                    }
+                    // (What leads to another window leaves nothing open here.)
+                    if !matches!(
+                        seat.app.modal,
+                        Some(Modal::RoomInfo(_) | Modal::UserInfo(_))
+                    ) {
+                        continue;
+                    }
+                    let what = format!("{place:?}, {thing:?}, live: {live}: {target:?}");
+                    let begins = seat.busy() || !seat.sent().is_empty();
+                    let refuses = seat.error().is_some();
+                    if (begins || refuses) && seat.on_top().is_some() {
+                        wrong.push(what);
+                    }
+                    if begins {
+                        begun.push((place, target));
+                    }
+                    if refuses {
+                        refused.push((place, target));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+    let chat = (
+        Place::RoomInfo,
+        HitId::Do(Action::Manage(Click::MemberChat)),
+    );
+    assert!(begun.contains(&chat), "{begun:?}");
+    assert!(refused.contains(&chat), "{refused:?}");
+    for place in PLACES {
+        assert!(begun.iter().any(|it| it.0 == place), "{begun:?}");
+        assert!(refused.iter().any(|it| it.0 == place), "{refused:?}");
     }
 }
 

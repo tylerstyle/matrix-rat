@@ -499,7 +499,6 @@ impl App {
                 };
                 if let Some(reason) = disabled_reason {
                     if let Some(Modal::UserInfo(popup)) = &mut self.modal {
-                        popup.clear_subprompts();
                         popup.notice = None;
                     }
                     return self.refuse(reason);
@@ -595,7 +594,6 @@ impl App {
                             active.then_some("Finish the active verification first.")
                         };
                         if let Some(reason) = refusal {
-                            self.clear_subprompts();
                             return self.refuse(reason);
                         }
                         let user_id = {
