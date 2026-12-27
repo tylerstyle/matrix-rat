@@ -276,6 +276,7 @@ pub struct Timelines {
     lookups: rt::JoinSet<()>,
     /// Rooms left in this session (see [`super::left`]).
     left: super::left::LeftRooms,
+    direct_chats: super::own_lists::DirectChats,
     /// Looks at a room's list of members before something is sent there.
     late_members: super::late_members::LateMembers,
     /// How far the user has read, for what is announced late.
@@ -338,6 +339,7 @@ impl Timelines {
             actions: rt::JoinSet::new(),
             lookups: rt::JoinSet::new(),
             left,
+            direct_chats: Default::default(),
             late_members: Default::default(),
             read_here: Default::default(),
             // (Nobody listens before `with_queues`.)
@@ -358,6 +360,12 @@ impl Timelines {
     /// Where it says how far the user has read.
     pub(super) fn with_read_here(mut self, read_here: super::notify::ReadHere) -> Self {
         self.read_here = read_here;
+        self
+    }
+
+    /// With what the whole session changes its direct chats by.
+    pub(super) fn with_direct_chats(mut self, chats: super::own_lists::DirectChats) -> Self {
+        self.direct_chats = chats;
         self
     }
 
@@ -2502,13 +2510,19 @@ impl Timelines {
             MatrixCmd::Join { room_id } => match self.room(&room_id) {
                 Ok(room) => {
                     let left = self.left.clone();
+                    let direct = self.direct_chats.clone();
                     let events = self.events.clone();
                     self.spawn("Could not join", async move {
-                        let joined =
-                            rt::timeout(super::manage::TASK_BUDGET, super::invite::join(&room));
+                        let join = super::invite::join(&room, &direct);
+                        let joined = rt::timeout(super::manage::TASK_BUDGET, join);
                         let late = match joined.await {
-                            Ok(Err(err)) if logsafe::kind(&err).timed_out() => true,
-                            Ok(joined) => {
+                            Ok(Err(not)) => {
+                                let told = not.first("join").could_not();
+                                let _ = events.send(MatrixEvent::ActionFailed(told));
+                                return Ok(());
+                            }
+                            Ok(Ok(Err(err))) if logsafe::kind(&err).timed_out() => true,
+                            Ok(Ok(joined)) => {
                                 joined.sdk()?;
                                 false
                             }
