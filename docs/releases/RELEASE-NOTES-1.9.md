@@ -105,7 +105,7 @@ used it.
 - **Replies, edits, reactions and reading back.** Agents can answer a certain message, correct
   their own messages, react, and read older ones. A reaction never counts as your answer,
   because reactions are not encrypted in Matrix. Answer in words.
-- **[docs/AUTOMATION.md](AUTOMATION.md)** describes the tools, their limits and what a
+- **[docs/AUTOMATION.md](../AUTOMATION.md)** describes the tools, their limits and what a
   homeserver could still do to mislead an agent.
 
 ## Fixed
@@ -157,7 +157,7 @@ used it.
 - **Only in the terminal app:** search across all rooms (`Ctrl-G`), logging matrix-rat itself in
   with a QR code, converting HEVC videos, local transcripts, translations and summaries, your own
   theme files, exporting and importing room keys, and the agent commands. The
-  [browser guide](BROWSER.md) has the full list.
+  [browser guide](../BROWSER.md) has the full list.
 - **Not yet:** calls.
 - **Limits for GIFs:** on phones up to 4 MiB each, in desktop browsers 10 MiB, in the terminal
   20 MiB. In terminals such as WezTerm, and inside tmux, zellij or screen, they stand still.
