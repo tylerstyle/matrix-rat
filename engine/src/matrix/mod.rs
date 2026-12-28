@@ -62,6 +62,7 @@ mod push;
 mod qr_login;
 mod receipts;
 mod recovery;
+mod refused_token;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod relogin;
 mod requests;
@@ -3936,6 +3937,9 @@ impl Worker {
             }
             waited = taken.untold;
         }
+
+        // Before the app opens a room, and before a queue goes on.
+        Box::pin(refused_token::take_marks_off(client, &self.fenced)).await;
 
         // Emit `LoggedIn` only after `SyncService::build()` and `all_rooms()` both
         // succeeded so an early setup failure never falsely tells `App` it logged in
