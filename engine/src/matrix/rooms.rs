@@ -9543,7 +9543,7 @@ pub(super) mod tests {
 
     /// A message of the stand-in server's rooms: `sender` said `body` in `room`;
     /// `thread`: as a reply in the thread that starts at that event.
-    pub(super) fn said(
+    pub(in crate::matrix) fn said(
         room: &str,
         id: &str,
         sender: &str,
