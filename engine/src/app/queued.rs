@@ -33,7 +33,15 @@ impl Seen {
 }
 
 impl App {
-    /// Until the answer is there, the one before it holds.
+    /// As the settings open. What was said when they were open last may be long ago, and
+    /// something may wait since: until the answer is there, nobody knows.
+    pub(super) fn ask_queued_anew(&mut self) {
+        self.queued.said = Queued::Unknown;
+        self.ask_queued();
+    }
+
+    /// While they are open nothing new is written. Until the answer is there, the one before
+    /// it holds.
     pub(super) fn ask_queued(&mut self) {
         if self.is_demo() || !self.worker_live() {
             return;
@@ -193,6 +201,36 @@ mod tests {
         };
         answer(&mut app, request, Queued::Something(1));
         assert!(warns(&app));
+    }
+
+    /// Nothing waited when the settings were open last. A message has got stuck since, in a room
+    /// that is not open any more: before the new answer is there nobody says that nothing is lost.
+    #[test]
+    fn what_was_said_at_the_settings_last_time_does_not_hold_the_next_time() {
+        let (mut app, mut commands) = connected();
+        let mut opens = |app: &mut App| {
+            app.modal = None;
+            app.perform(Action::OpenSettings);
+            asked(&mut commands)[0]
+        };
+        let request = opens(&mut app);
+        answer(&mut app, request, Queued::Nothing);
+        assert_eq!(app.logout_losses(), None);
+        // As "Log out" is pressed, or stands, it is asked again, and nothing flickers.
+        app.ask_queued();
+        assert_eq!(app.logout_losses(), None);
+
+        opens(&mut app);
+        assert!(may_warn(&app));
+        let other = (0..app.rooms.len()).find(|room| *room != app.active);
+        app.rooms[other.unwrap()].messages.push(Message {
+            state: SendState::Sending,
+            ..Message::default()
+        });
+        let request = opens(&mut app);
+        assert!(warns(&app));
+        answer(&mut app, request, Queued::Nothing);
+        assert_eq!(app.logout_losses(), None);
     }
 
     /// In full and in short, at the settings and at the login.

@@ -1655,7 +1655,8 @@ async fn open_state_store_of(
     store: &str,
     passphrase: anyhow::Result<zeroize::Zeroizing<String>>,
 ) -> anyhow::Result<Option<std::sync::Arc<matrix_sdk_base::store::DynStateStore>>> {
-    // (Opened all the same, it would be made.)
+    // (Opened all the same, it would be made. Where one of the two is gone nobody can read the
+    // other: nothing is there any more.)
     let names = page::database_names().await;
     for database in record::state_databases(store) {
         let there = match &names {

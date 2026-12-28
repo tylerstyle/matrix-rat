@@ -600,7 +600,7 @@ mod tests {
         MouseEventKind,
     };
     use crate::matrix::{
-        DevicesCmd, DevicesEvent, MatrixCmd, MatrixEvent, MatrixHandle, RoomMember,
+        DevicesCmd, DevicesEvent, MatrixCmd, MatrixEvent, MatrixHandle, Queued, RoomMember,
     };
     use crate::menu::{Anchor, Item, Menu, Target};
     use crate::modal::SettingsMenu;
@@ -1031,10 +1031,6 @@ mod tests {
             app.is_demo = false;
             app.matrix = Some(handle);
             app.user_id = Some("@alice:example.org".into());
-            app.on_matrix(MatrixEvent::Queued {
-                request: None,
-                queued: crate::matrix::Queued::Nothing,
-            });
             match setting {
                 Some(setting) => app.open_modal(Modal::Settings(settings(setting))),
                 None => {
@@ -1054,9 +1050,13 @@ mod tests {
                     menu.select(at.unwrap_or_else(|| panic!("{:?}", menu.items)));
                 }
             }
+            // (The settings ask as they open whether something waits to be sent.)
+            app.on_matrix(MatrixEvent::Queued {
+                request: None,
+                queued: Queued::Nothing,
+            });
             app.after_a_pause();
             app.is_seen();
-            // (The settings ask as they open whether something waits to be sent.)
             while commands.try_recv().is_ok() {}
             (app, commands)
         };
@@ -1192,6 +1192,33 @@ mod tests {
             assert!(!done(&mut commands), "{says}");
         }
         clock.pass(GUARD / 2);
+        enter(&mut app);
+        assert!(done(&mut commands));
+    }
+
+    /// Another number is another sentence, also a lower one. Once all is out nothing is left to
+    /// be read.
+    #[test]
+    fn a_logout_whose_number_of_messages_changes_has_to_be_read_again() {
+        let clock = GivenClock::start();
+        let [_, (words, mut app, mut commands)] = asking_windows();
+        let request = None;
+        let hears = |app: &mut App, queued| {
+            app.on_matrix(MatrixEvent::Queued { request, queued });
+            on_screen(app, SIZE)
+        };
+        hears(&mut app, Queued::Something(2));
+        enter(&mut app);
+        assert!(on_screen(&mut app, SIZE).contains(words));
+        clock.pass(GUARD);
+        for (n, says) in [(3, "3 messages are not"), (1, "1 message is not")] {
+            let screen = hears(&mut app, Queued::Something(n));
+            assert!(screen.contains(words) && screen.contains(says), "{screen}");
+            enter(&mut app);
+            assert!(!done(&mut commands), "{says}");
+        }
+        clock.pass(GUARD);
+        hears(&mut app, Queued::Nothing);
         enter(&mut app);
         assert!(done(&mut commands));
     }

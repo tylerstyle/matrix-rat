@@ -568,10 +568,9 @@ impl Queued {
         for room in store.load_rooms_with_unsent_requests().await? {
             let requests = store.load_send_queue_requests(&room).await?;
             let dependents = store.load_dependent_queued_requests(&room).await?;
-            // (Also where the user has deleted all of it since: it may be on its way.)
-            something |= !requests.is_empty();
-            let all = waiting(requests, dependents);
-            messages += all.iter().filter(|one| one.is_message()).count();
+            let (is_some, so_many) = Self::found(requests, dependents);
+            something |= is_some;
+            messages += so_many;
         }
         Ok(match something {
             true => Self::Something(messages),
@@ -579,13 +578,29 @@ impl Queued {
         })
     }
 
+    /// Whether something of a room waits, and how many messages. The two are read one after the
+    /// other: what goes out meanwhile can leave what the user did to it alone.
+    fn found(
+        requests: Vec<QueuedRequest>,
+        dependents: Vec<DependentQueuedRequest>,
+    ) -> (bool, usize) {
+        // (Also where the user has deleted all of it since: it may be on its way.)
+        let something = !requests.is_empty() || !dependents.is_empty();
+        let all = waiting(requests, dependents);
+        (something, all.iter().filter(|one| one.is_message()).count())
+    }
+
     /// What the running session has.
     pub(super) async fn of_session(client: &Client) -> Self {
         Self::in_time(Self::of(client.state_store())).await
     }
 
-    /// What a session has that waits for a login again: it has no client.
-    pub(super) async fn of_ended(paths: &Paths, passphrase: &str) -> Self {
+    /// What a session has that waits for a login again: it has no client. A tab that may not
+    /// write (`fenced`) opens no store, and does not know.
+    pub(super) async fn of_ended(paths: &Paths, passphrase: &str, fenced: bool) -> Self {
+        if fenced {
+            return Self::Unknown;
+        }
         let look = async {
             let Some(store) = session::open_state_store(paths, passphrase).await? else {
                 return Ok(Self::Nothing);
