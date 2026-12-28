@@ -246,9 +246,22 @@ impl Play {
         self.model.is_on(room)
     }
 
+    /// Now and then the next thing happens at the very moment that the owner would be woken for, and
+    /// before it is.
+    fn is_too_late(&mut self) -> bool {
+        let next = self.next().filter(|_| self.dice.one_in(6));
+        if let Some(next) = next {
+            let long = (next - self.now).as_millis();
+            self.steps
+                .push(format!("{long} ms go by, and nobody looks"));
+            self.now = next;
+        }
+        next.is_some()
+    }
+
     fn hear(&mut self, name: &str, input: Input) {
         // Now and then two things happen at the very same moment.
-        if !self.dice.one_in(4) {
+        if !self.is_too_late() && !self.dice.one_in(4) {
             self.now += MOMENT;
         }
         self.steps.push(name.to_owned());
@@ -295,6 +308,7 @@ impl Play {
             39 => self.hear("list old", Input::List(false)),
             40 => self.hear("members unsure", Input::MembersUnsure),
             41 => {
+                self.is_too_late();
                 self.fenced = !self.fenced && self.dice.one_in(2);
                 self.steps.push(format!("fenced: {}", self.fenced));
                 self.turn();

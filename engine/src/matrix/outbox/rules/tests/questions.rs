@@ -786,3 +786,32 @@ fn a_message_at_the_moment_when_the_time_of_an_older_question_is_up_has_one_of_i
     assert_eq!(world.says(), "people");
     assert_eq!(world.asked_for_members().len(), 1);
 }
+
+/// The time of the question is up at the very moment when nothing waits for it any more.
+#[test]
+fn a_refusal_at_the_moment_when_the_time_of_the_question_is_up_leaves_no_answer_behind() {
+    let mut world = World::calm();
+    world.hear(Input::MembersUnsure);
+    world.now += ANSWER;
+    world.hear_at_once(Input::Refused(here()));
+    assert!(matches!(world.hold(), Some(Hold::People { .. })));
+}
+
+#[test]
+fn a_room_that_is_empty_at_the_moment_when_the_time_of_its_question_is_up_is_forgotten() {
+    let mut world = World::calm();
+    world.hear(Input::NetworkGone);
+    world.wait(LIST_PATIENCE);
+    let asked = world.now;
+    assert!(world.asks_for_devices());
+    world.hear(Input::Changed(here()));
+    let (number, _) = world.asked_what_waits().remove(0);
+    world.now = asked + ANSWER;
+    world.hear_at_once(Input::Waiting {
+        number,
+        found: Some(BTreeMap::new()),
+        still: vec![],
+    });
+    assert!(world.rules.rooms.is_empty());
+    assert!(matches!(world.hold(), Some(Hold::People { .. })));
+}

@@ -382,6 +382,7 @@ impl Rules {
             let may = ready && hold.is_none();
             // What would hold it, however long it has waited.
             let lacks_something = self.held_for_news(room, now, None).is_some();
+            let mut goes_off = false;
             if may && room.on.is_none() {
                 let on = On {
                     number: self.news,
@@ -392,8 +393,7 @@ impl Rules {
                 go_on.push((id.clone(), true));
             } else if !may && room.on.take().is_some() {
                 go_off.push((id.clone(), false));
-                // The messages have gone that the answers were for.
-                room.answers_are_used_up(matches!(self.sync, Sync::Up));
+                goes_off = true;
             }
             if let Some(on) = &mut room.on {
                 // Once all is well again, the next outage is waited for like any other.
@@ -408,6 +408,11 @@ impl Rules {
                 }
             };
             room.waits_since = waits.then(|| room.waits_since.unwrap_or(now));
+            // The messages have gone that the answers were for, also if the next one waits already. Or
+            // nothing waits for them from now on, as in `gives_up`.
+            if goes_off || !room.is_on_its_way() {
+                room.answers_are_used_up(matches!(self.sync, Sync::Up));
+            }
         }
         rooms.retain(|_, room| self.is_kept(room, now));
         self.rooms = rooms;
