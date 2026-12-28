@@ -72,8 +72,8 @@ that, turn off **Esc closes the chat** in the settings.
 | any letter | filters the list by name (`Esc` clears it) | |
 | `?` | all keys | `help` |
 
-Once the filter has text, or after `Ctrl-K`, every letter and character goes into it, also those that
-are keys in the list.
+Once the filter has text, or after `Ctrl-K`, `Alt-R` or a click on it, every letter and character goes into
+it, also those that are keys in the list. When you empty the filter, they are keys again.
 
 ## Messages
 

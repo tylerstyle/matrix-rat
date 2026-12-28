@@ -11263,7 +11263,7 @@ mod tests {
 
     #[test]
     fn a_letter_is_text_while_the_room_filter_is_typed_into_whatever_it_is_bound_to() {
-        const LETTERS: &str = "jkgGli/?";
+        const LETTERS: &str = "jkgGGli/??";
         let vim = "preset = \"vim\"\n";
         let own = "[keys.global]\nfocus_composer = \"j\"\n[keys.sidebar]\nsidebar_up = \"k\"\n";
         let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
@@ -11290,8 +11290,14 @@ mod tests {
             for (before, open) in open {
                 list(&mut app);
                 open(&mut app, &mut terminal);
+                // (With Shift and without, as a terminal and a browser hand them over.)
+                let mut shift = false;
                 for letter in LETTERS.chars() {
-                    let letter = press(KeyCode::Char(letter));
+                    shift = "G?".contains(letter) && !shift;
+                    let mut letter = press(KeyCode::Char(letter));
+                    if shift {
+                        letter.modifiers = KeyModifiers::SHIFT;
+                    }
                     // (A browser hands it over all the same.)
                     assert!(app.binds(letter), "{letter:?}");
                     app.on_event(InputEvent::Key(letter));
