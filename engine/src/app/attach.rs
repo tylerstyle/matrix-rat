@@ -3366,6 +3366,39 @@ mod tests {
         assert!(told.starts_with("3 files were not sent"), "{told}");
     }
 
+    /// The rescue gives everything back at once. Of what was being written at that moment nobody
+    /// knows whether it went, and the user hears it then, too, once.
+    #[test]
+    fn what_may_have_gone_as_the_worker_crashed_is_not_called_unsent() {
+        let scratch = Scratch::new("app-crash-unsure");
+        let words = "It is not known whether your last message was sent";
+        for (with_file, restarts) in [(true, true), (true, false), (false, true), (false, false)] {
+            let (mut app, mut commands) = signed_in();
+            let unsure = if with_file {
+                let send = send_files(&mut app, &scratch, &["1.txt"], "the caption");
+                MatrixEvent::FilesUnsure { send, from: 0 }
+            } else {
+                type_text(&mut app, "the caption");
+                app.on_event(key(KeyCode::Enter));
+                let mut asked = std::iter::from_fn(|| commands.try_recv().ok());
+                let send = asked.find_map(|command| match command {
+                    MatrixCmd::Send { send, .. } => Some(send),
+                    _ => None,
+                });
+                MatrixEvent::TextUnsure(send.unwrap())
+            };
+            app.on_matrix(MatrixEvent::WorkerCrashing);
+            app.on_matrix(unsure);
+            app.on_worker_crashed(restarts);
+            assert!(toast(&app).contains(words), "{}", toast(&app));
+            assert_eq!(app.composer.text(), "the caption");
+            assert_eq!(names(&app).len(), usize::from(with_file));
+            app.on_worker_crashed(restarts);
+            let said = app.toast.as_ref().map(|(said, _)| said.clone());
+            assert!(!said.unwrap_or_default().contains(words));
+        }
+    }
+
     /// The worker crashes in the moment in which a file that had waited went, and its note is
     /// being taken from the store. The file went: it is not back, and the next start, which
     /// may find the note, does not tell of it as lost.

@@ -18,7 +18,9 @@ use crate::app::App;
 use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
 use crate::matrix::lanes::Limits;
 use crate::matrix::spaces::fake;
-use crate::matrix::{MatrixCmd, MatrixEvent, MatrixEventRx};
+use crate::matrix::{
+    MatrixCmd, MatrixEvent, MatrixEventRx, SUPERVISOR_CLOSE_MOST, until_answers_given,
+};
 
 const ROOM: &str = "!stopped:localhost";
 const WRITTEN: &str = "meet me at eight";
@@ -87,6 +89,9 @@ enum End {
     Refused,
     /// The user quits: what is on its way has [`super::ACTIONS_WAIT`].
     Quit,
+    /// The worker crashes: nobody can wait for anything, and the app is told of the crash once
+    /// all answers are there (`run_worker` sees to that).
+    Crash,
 }
 
 /// What came of it.
@@ -147,24 +152,22 @@ type Watches = (
     tokio::sync::watch::Sender<u64>,
 );
 
-impl Stage {
-    /// Whether there is something in the composer.
-    fn holds(&self) -> bool {
-        !self.app.composer.text().is_empty() || !self.app.attachments().is_empty()
-    }
+/// Whether there is something in the composer.
+fn holds(app: &App) -> bool {
+    !app.composer.text().is_empty() || !app.attachments().is_empty()
+}
 
-    /// The app hears what the worker says. Whether something is in the send queue, says that.
-    fn hears(&mut self) -> bool {
-        let mut queued = false;
-        while let Ok(event) = self.events.try_recv() {
-            queued |= matches!(
-                event,
-                MatrixEvent::TextQueued(_) | MatrixEvent::FilesSent(_)
-            );
-            self.app.on_matrix(event);
-        }
-        queued
+/// The app hears what the worker says. Whether something is in the send queue, says that.
+fn hears(events: &mut MatrixEventRx, app: &mut App) -> bool {
+    let mut queued = false;
+    while let Ok(event) = events.try_recv() {
+        queued |= matches!(
+            event,
+            MatrixEvent::TextQueued(_) | MatrixEvent::FilesSent(_)
+        );
+        app.on_matrix(event);
     }
+    queued
 }
 
 /// `what` is sent, and the store, which is in `root`, has done nothing for it yet.
@@ -208,7 +211,7 @@ async fn sent(what: What, root: &Path, limits: Limits) -> (Stage, Held) {
         _watches: watches,
         app,
     };
-    assert!(!stage.holds(), "it is out");
+    assert!(!holds(&stage.app), "it is out");
 
     let store = Held::begin().await;
     while let Ok(command) = asked.try_recv() {
@@ -229,7 +232,7 @@ async fn stopped_after(pieces: usize, what: What, end: End, root: &Path) -> Came
     for _ in 0..pieces {
         store.one().await;
     }
-    let queued = stage.hears();
+    let queued = hears(&mut stage.events, &mut stage.app);
     if matches!(end, End::Quit) {
         let wait = Duration::from_secs(1);
         stage.timelines.finish_uploads(wait).await;
@@ -239,10 +242,23 @@ async fn stopped_after(pieces: usize, what: What, end: End, root: &Path) -> Came
         others_go_on().await;
         store.end().await;
     };
-    futures::join!(stage.timelines.stop(), goes_on);
+    if matches!(end, End::Crash) {
+        stage.app.on_matrix(MatrixEvent::WorkerCrashing);
+        let answers = stage.timelines.events.clone();
+        drop(stage.timelines);
+        let answered = until_answers_given(&answers);
+        let answered = tokio::time::timeout(SUPERVISOR_CLOSE_MOST, answered);
+        let (answered, ()) = futures::join!(answered, goes_on);
+        answered.expect("all that was sent is answered");
+    } else {
+        futures::join!(stage.timelines.stop(), goes_on);
+    }
     others_go_on().await;
-    stage.hears();
-    let back = stage.holds();
+    hears(&mut stage.events, &mut stage.app);
+    if matches!(end, End::Crash) {
+        stage.app.on_worker_crashed(true);
+    }
+    let back = holds(&stage.app);
     let Stage { server, taken, .. } = stage;
 
     // The next session, with the same store.
@@ -318,8 +334,23 @@ fn a_text_is_sent_or_given_back_whenever_the_user_quits() {
 }
 
 #[test]
+fn a_text_is_sent_or_given_back_whenever_the_worker_crashes() {
+    assert_eq!(wrong_after(What::Text, End::Crash), []);
+}
+
+#[test]
 fn a_file_is_sent_or_given_back_whenever_the_session_is_refused() {
     assert_eq!(wrong_after(What::File, End::Refused), []);
+}
+
+#[test]
+fn a_file_is_sent_or_given_back_whenever_the_user_quits() {
+    assert_eq!(wrong_after(What::File, End::Quit), []);
+}
+
+#[test]
+fn a_file_is_sent_or_given_back_whenever_the_worker_crashes() {
+    assert_eq!(wrong_after(What::File, End::Crash), []);
 }
 
 /// The store is stuck, as with a full or broken disk, and the end of the session does not wait
@@ -339,13 +370,13 @@ fn a_text_the_store_is_not_done_with_is_back_and_may_have_been_sent() {
             for _ in 0..pieces {
                 store.one().await;
             }
-            if stage.hears() {
+            if hears(&mut stage.events, &mut stage.app) {
                 return None;
             }
             let started = std::time::Instant::now();
             stage.timelines.stop().await;
             let took = started.elapsed();
-            stage.hears();
+            hears(&mut stage.events, &mut stage.app);
             assert_eq!(stage.app.composer.text(), WRITTEN);
             store.end().await;
             let said = stage.app.toast.as_ref().map(|(said, _)| said.clone());

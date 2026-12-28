@@ -423,6 +423,9 @@ pub(crate) const LOGOUT_CAUGHT: &str = "Messages sent while you are logged out a
 /// Said when the store was not done with something that was being sent before the end came: that of
 /// the session, or a panic.
 const MAYBE_SENT: &str = "It is not known whether this was sent. Look before you send it again";
+/// The same after the worker crashed, when everything that was not sent is back at once.
+const CRASH_UNSURE: &str =
+    "It is not known whether your last message was sent: look before you send it again";
 /// The status line's note while the session's refreshed tokens are not saved.
 const SESSION_UNSAVED: &str = "session not saved: trying again";
 /// What a toast says when that starts.
@@ -903,6 +906,8 @@ pub struct App {
     /// answers that sends were not sent are left to the crash's rescue, which gives all
     /// back at once, until the crash is told.
     worker_crashing: bool,
+    /// Of something that the crashing worker was sending it is not known whether it went.
+    crash_unsure: bool,
     /// Current lifecycle state of the background Matrix worker (`A4-1`).
     pub(crate) worker_state: WorkerState,
     /// Set once a worker crash occurs so the next `LoggedIn` always runs restart recovery.
@@ -1613,6 +1618,7 @@ impl App {
             is_demo: true,
             session_restarting: false,
             worker_crashing: false,
+            crash_unsure: false,
             worker_state: WorkerState::Running,
             worker_restarted: false,
             worker_restart_requested: false,
@@ -4195,6 +4201,7 @@ impl App {
         self.stash_sent_drafts_for_restart();
         let rescue = self.by_itself(Self::clear_in_flight_for_restart);
         self.worker_crashing = false;
+        let unsure = std::mem::take(&mut self.crash_unsure);
         self.worker_restarted = true;
         self.worker_restart_requested = false;
         if auto_restarting {
@@ -4212,11 +4219,18 @@ impl App {
                 }
                 (false, false) => "Connection stopped unexpectedly; restarting…",
             };
-            self.show_toast(msg);
+            if unsure {
+                self.show_toast(format!(
+                    "Connection stopped unexpectedly; restarting. {CRASH_UNSURE}"
+                ));
+            } else {
+                self.show_toast(msg);
+            }
         } else {
             self.worker_state = WorkerState::Stopped;
             self.sync = Some(SyncStatus::Stopped);
             match (rescue.returned_files, rescue.restored_text) {
+                _ if unsure => self.show_toast(format!("Connection stopped. {CRASH_UNSURE}")),
                 (true, true) => {
                     self.show_toast("Connection stopped; attached files and unsent message kept");
                 }
@@ -4242,11 +4256,16 @@ impl App {
         self.stash_sent_drafts_for_restart();
         let _ = self.by_itself(Self::clear_in_flight_for_restart);
         self.worker_crashing = false;
+        let unsure = std::mem::take(&mut self.crash_unsure);
         self.worker_restarted = true;
         self.worker_restart_requested = false;
         self.worker_state = WorkerState::Stopped;
         self.sync = Some(SyncStatus::Stopped);
-        self.show_toast(toast);
+        if unsure {
+            self.show_toast(format!("{toast} {CRASH_UNSURE}"));
+        } else {
+            self.show_toast(toast);
+        }
         self.dirty = true;
     }
 
@@ -4259,6 +4278,7 @@ impl App {
         self.matrix = Some(handle);
         self.session_restarting = false;
         self.worker_crashing = false;
+        self.crash_unsure = false;
         self.worker_state = WorkerState::Restarting;
         self.worker_restart_requested = false;
         self.sync = Some(SyncStatus::Connecting);
@@ -4798,6 +4818,7 @@ impl App {
             // (`explicit_logout`) or by the next worker ([`Self::attach_worker`]).
             explicit_logout: _,
             worker_crashing: _,
+            crash_unsure,
             worker_restart_requested: _,
 
             // For the login to come: what the user named at the start of the program.
@@ -4880,6 +4901,7 @@ impl App {
         big_uploads.clear();
         *waited = Default::default();
         *queued = Default::default();
+        *crash_unsure = false;
         sends_wait.clear();
         drafts.clear();
         offline_drafts.clear_owner_if_empty();
@@ -8298,11 +8320,14 @@ impl App {
             MatrixEvent::FilesPartlySent { send, from, reason } => {
                 self.on_files_partly_sent(send, from, &reason);
             }
-            MatrixEvent::FilesUnsure { send, from } => self.on_files_unsure(send, from),
+            MatrixEvent::FilesUnsure { send, from } => {
+                self.crash_unsure |= self.worker_crashing;
+                self.on_files_unsure(send, from);
+            }
             MatrixEvent::TextQueued(send) => self.draft_queued(drafts::Hand::Text(send)),
             // While the worker crashes, the crash's rescue gives it back with the others.
-            MatrixEvent::TextNotSent { .. } | MatrixEvent::TextUnsure(_)
-                if self.worker_crashing => {}
+            MatrixEvent::TextNotSent { .. } if self.worker_crashing => {}
+            MatrixEvent::TextUnsure(_) if self.worker_crashing => self.crash_unsure = true,
             MatrixEvent::TextNotSent { send, reason } => {
                 self.draft_not_sent(drafts::Hand::Text(send), &reason);
             }

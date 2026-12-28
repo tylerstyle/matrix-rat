@@ -100,8 +100,8 @@ pub(super) async fn end(
 }
 
 /// Waits until the server has our votes in the poll `poll` and our edits of it: first until those
-/// given before the end are in the send queue (`before`), then for those in it. One that the server refused for
-/// good stays in the queue, and is not waited for.
+/// given before the end are in the send queue (`before`), then for those in it. One that the
+/// server refused for good stays in the queue, and is not waited for.
 async fn until_sent(
     room: &Room,
     poll: &EventId,

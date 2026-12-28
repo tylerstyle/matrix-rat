@@ -230,6 +230,16 @@ goes nowhere until you pause for two seconds or click. That way it does not end 
 
 ### When a message does not go out
 
+What you send in a room goes out in the order you sent it, whatever it is: a text behind a picture waits until
+the picture is read. Other rooms do not wait for it. If something takes longer than a second before it is in the
+chat, the lower edge of the message box says so, and why: `2 messages wait: reading holiday.jpg`.
+
+It does not wait forever. A file that cannot be read any further for 15 seconds, and an answer whose original does
+not come from the server within 10 seconds, are given back to you, and what is behind them goes on.
+
+If the connection stops while something is being sent, matrix-rat may not know whether it went. It gives you the
+text or the file back and says so: look in the chat before you send it again.
+
 | Behind the message | Means |
 |---|---|
 | `◌ sending`, `◌ waiting` | It is on its way, or waits for one before it |

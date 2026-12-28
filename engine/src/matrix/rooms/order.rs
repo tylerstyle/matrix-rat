@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use tokio::sync::Semaphore;
 
 use super::tests::{fake_client_with_cache, live_timelines_of, timeline_where};
 use crate::format::Outgoing;
@@ -16,6 +17,7 @@ use crate::matrix::{MatrixCmd, MatrixEvent, MatrixEventRx};
 use crate::model::ItemRef;
 
 mod alone;
+mod deletion;
 mod files;
 
 const ROOM: &str = "!order:localhost";
@@ -40,6 +42,8 @@ const ROUNDS: usize = 20;
 /// How long the first of two texts is held right before the send queue: long enough for the second
 /// to get there, if it can. (By itself it does so once in some ten or twenty times.)
 const HELD: Duration = Duration::from_millis(50);
+/// What a message says that the server takes and does not answer until it is let.
+const HELD_BACK: &str = "held back";
 /// What the second message of a pair says.
 const THEN: &str = "and then this";
 
@@ -53,6 +57,8 @@ struct Stage {
     ),
     /// The messages the server took, in order.
     taken: Arc<Mutex<Vec<String>>>,
+    /// Each lets the server answer one message that has [`HELD_BACK`] in it.
+    permits: Arc<Semaphore>,
 }
 
 impl Stage {
@@ -64,6 +70,8 @@ impl Stage {
     async fn with(signs_in: impl AsyncFnOnce(&fake::Server) -> matrix_sdk::Client) -> Self {
         let taken = Arc::new(Mutex::new(Vec::new()));
         let log = taken.clone();
+        let permits = Arc::new(Semaphore::new(0));
+        let held = permits.clone();
         let uploads = AtomicUsize::new(0);
         let answer = move |request: &fake::Request| {
             let path = request.path.as_str();
@@ -116,12 +124,18 @@ impl Stage {
                 let kept = json!({ "content_uri": format!("mxc://localhost/picture{n}") });
                 return Some(fake::Reply::Json(kept.to_string()));
             }
+            if path.contains("/redact/") {
+                return Some(fake::Reply::Never);
+            }
             if request.method != "PUT" || !path.contains("/send/") {
                 return None;
             }
             let mut log = log.lock().unwrap();
             log.push(request.body.clone());
             let sent = json!({ "event_id": format!("$sent{}:localhost", log.len()) });
+            if request.body.contains(HELD_BACK) {
+                return Some(fake::Reply::Held(held.clone(), sent.to_string()));
+            }
             Some(fake::Reply::Json(sent.to_string()))
         };
         let mut here = fake::joined(false, vec![]);
@@ -145,6 +159,7 @@ impl Stage {
             events,
             _watches: watches,
             taken,
+            permits,
         }
     }
 
