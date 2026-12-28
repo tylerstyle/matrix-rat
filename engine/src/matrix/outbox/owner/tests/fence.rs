@@ -80,24 +80,26 @@ async fn turns_until(
 async fn a_blink_in_the_middle_of_a_turn_leaves_no_room_behind() {
     let stage = Stage::new().await;
     let ByHand {
-        owner,
+        mut owner,
         fence,
         at_the_gate,
         mut told,
     } = ByHand::new(&stage).await;
+    // The members of the second room are only known when the test says so.
+    let known = Arc::new(Semaphore::new(1));
+    owner.people.answers = Some(known.clone());
     let mut helpers = JoinSet::new();
     let (run, told) = (&mut Run::new(&owner, &mut helpers), &mut told);
     let answers = stage.holds("on its way");
     stage.write(HERE, "on its way").await;
     turns_until(run, told, "one is on", || stage.has_come("on its way")).await;
     stage.write(THERE, "hello").await;
-    // Next the owner hears what it asked, and the other one is to go on, too.
-    let are_asked_for = || owner.people.devices.lock().unwrap().len() == 2;
     let are_looked_at = || owner.people.members.lock().unwrap().len() == 2;
-    let are_known = || are_asked_for() && are_looked_at();
-    turns_until(run, told, "its people are known", are_known).await;
+    turns_until(run, told, "its members are looked at", are_looked_at).await;
     assert!(stage.is_on(HERE) && !stage.is_on(THERE));
+    // As the owner hears of them, the room is to go on.
     at_the_gate.send_replace(true);
+    known.add_permits(1);
     turns_until(run, told, "all is off", || !stage.is_on(HERE)).await;
     assert!(stage.asked(THERE).is_empty());
 
