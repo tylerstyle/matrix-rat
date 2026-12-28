@@ -1,0 +1,9 @@
+//! The door on its own, and with the real worker each thing that asks there before it goes out.
+
+mod door;
+mod fence;
+mod offline;
+mod pause;
+mod people;
+mod second_try;
+mod stage;

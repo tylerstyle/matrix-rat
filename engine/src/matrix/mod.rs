@@ -22,10 +22,12 @@ mod dehydrated;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod dehydrated_sdk;
 mod devices;
+mod direct;
 mod directory;
 mod drafts;
 mod emotes;
 mod ended;
+mod fence;
 #[cfg(any(test, feature = "fuzzing"))]
 pub(crate) mod fuzzing;
 mod grant;
@@ -54,8 +56,6 @@ mod moderation;
 mod names;
 mod notify;
 mod on_server;
-#[cfg(all(test, not(target_family = "wasm")))]
-mod one_door_tests;
 mod own_keys;
 mod own_lists;
 mod paging;
@@ -90,7 +90,6 @@ mod still_joined;
 mod stores;
 mod sync_retry;
 mod threads;
-mod unfenced;
 mod unwedge;
 mod upload;
 mod verify;
@@ -142,6 +141,7 @@ pub use emotes::EmotePack;
 pub(crate) use emotes::clean_shortcode;
 pub use emotes::{CustomEmoji, EmoteCatalog, MAX_SHORTCODE_LEN, StickerItem, is_valid_mxc};
 use ended::Ended;
+use fence::Unfenced;
 #[cfg(any(test, feature = "fuzzing"))]
 pub use grant::CodeData;
 pub use grant::{GrantEnd, GrantStep, GrantSupport};
@@ -181,7 +181,6 @@ pub(crate) use sdk_error::CopiedError;
 use sdk_error::SdkResult;
 pub use search::SearchHit;
 pub use search_history::HistoryRun;
-use unfenced::Unfenced;
 // For the log's word for it (`crate::logsafe`).
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use session::PlainHttp;
@@ -2457,8 +2456,8 @@ pub struct MatrixHandle {
     /// `UnknownToken`, and shutdown cannot write to shared stores or `mr.session`.
     fenced: std::sync::Arc<std::sync::atomic::AtomicBool>,
     fence_notify: std::sync::Arc<tokio::sync::Notify>,
-    /// The fence came down ([`Self::disarm_write_fence`]): for everyone with an [`Unfenced`].
-    unfenced: tokio::sync::watch::Sender<()>,
+    /// Whether the fence is up, for everyone who waits for it with an [`Unfenced`].
+    fence_is_up: tokio::sync::watch::Sender<bool>,
     #[cfg(not(target_family = "wasm"))]
     client_slot: ActiveClientSlot,
 }
@@ -2473,7 +2472,7 @@ impl MatrixHandle {
                 commands,
                 fenced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
-                unfenced: tokio::sync::watch::Sender::new(()),
+                fence_is_up: tokio::sync::watch::Sender::new(false),
                 #[cfg(not(target_family = "wasm"))]
                 client_slot: ActiveClientSlot::default(),
             },
@@ -2510,6 +2509,8 @@ impl MatrixHandle {
         self.fence_notify.notify_waiters();
         #[cfg(target_family = "wasm")]
         session::set_browser_write_fenced(true);
+        // After both flags, as in `disarm_write_fence`: whoever hears it finds them so.
+        self.fence_is_up.send_replace(true);
     }
 
     /// Disarms the session write fence after this tab cleanly re-acquires `mr.worker`: the
@@ -2521,7 +2522,7 @@ impl MatrixHandle {
             .store(false, std::sync::atomic::Ordering::SeqCst);
         #[cfg(target_family = "wasm")]
         session::set_browser_write_fenced(false);
-        self.unfenced.send_replace(());
+        self.fence_is_up.send_replace(false);
     }
 
     /// Whether this handle's write fence is currently armed.
@@ -2761,8 +2762,8 @@ pub fn spawn_with(paths: Paths, options: WorkerOptions) -> (MatrixHandle, Matrix
     let fence_notify = std::sync::Arc::new(tokio::sync::Notify::new());
     let worker_fenced = std::sync::Arc::clone(&fenced);
     let worker_notify = std::sync::Arc::clone(&fence_notify);
-    let unfenced = tokio::sync::watch::Sender::new(());
-    let worker_unfenced = Unfenced::of(&unfenced);
+    let fence_is_up = tokio::sync::watch::Sender::new(false);
+    let worker_unfenced = Unfenced::of(&fence_is_up);
     let active_guard = WorkerActiveGuard::enter();
     #[cfg(not(target_family = "wasm"))]
     let client_slot = ActiveClientSlot::default();
@@ -2819,7 +2820,7 @@ pub fn spawn_with(paths: Paths, options: WorkerOptions) -> (MatrixHandle, Matrix
             commands,
             fenced,
             fence_notify,
-            unfenced,
+            fence_is_up,
             #[cfg(not(target_family = "wasm"))]
             client_slot,
         },
@@ -3944,11 +3945,21 @@ impl Worker {
             sync.room_list_service(),
             self.options.list_patience,
         );
+        let late_devices =
+            late_devices::LateDevices::new(active.crypto.clone(), self.fenced.clone());
+        // What does not go through the send queue asks here before it goes out.
+        let door = direct::Door::new(
+            Some((sync.room_list_service(), self.options.list_patience)),
+            late_members.clone(),
+            late_devices.clone(),
+            left.clone(),
+            self.unfenced.clone(),
+        );
         let send_starter = send_retry::Starter::new(
             client.clone(),
             sync.room_list_service(),
             late_members.clone(),
-            late_devices::LateDevices::new(active.crypto.clone(), self.fenced.clone()),
+            late_devices,
             self.options.list_patience,
         );
         // Nothing goes out before the room list is up to date: not what waited from before,
@@ -4381,11 +4392,13 @@ impl Worker {
                 paused_commands.clear();
                 break SessionEnd::Abandoned;
             }
+            door.sync_is(retry.has_answered());
             // If the write fence was armed synchronously (freeze / trap / abandon),
             // pause sync and disable the send queue before polling anything else.
             if self.is_fenced() && !sync_paused {
                 sync_paused = true;
                 invitations.pause();
+                door.pause();
                 // A start or send-queue enable still on its way would write after the fence.
                 sync_ops.end().await;
                 hold_queues(client, &mut send_ops).await;
@@ -4416,6 +4429,7 @@ impl Worker {
                             if self.is_fenced() {
                                 sync_paused = true;
                                 invitations.pause();
+                                door.pause();
                                 sync_ops.end().await;
                                 hold_queues(client, &mut send_ops).await;
                                 stop_for_pause(stop_sync(&sync, &sync_started), "fence").await;
@@ -4879,6 +4893,7 @@ impl Worker {
                         if !sync_paused {
                             sync_paused = true;
                             invitations.pause();
+                            door.pause();
                             // A start or send-queue enable still on its way would undo the pause.
                             sync_ops.end().await;
                             hold_queues(client, &mut send_ops).await;
@@ -4890,6 +4905,7 @@ impl Worker {
                             let was_paused = std::mem::replace(&mut sync_paused, false);
                             if was_paused {
                                 invitations.resume();
+                                door.resume();
                             }
                             let current = sync.state().get();
                             // Off the loop like a nudge (`A4-8`): a stalled start must not
@@ -4986,6 +5002,7 @@ impl Worker {
                                 if self.is_fenced() && !sync_paused {
                                     sync_paused = true;
                                     invitations.pause();
+                                    door.pause();
                                     sync_ops.end().await;
                                     hold_queues(client, &mut send_ops).await;
                                     stop_for_pause(stop_sync(&sync, &sync_started), "fence").await;
@@ -5225,6 +5242,9 @@ impl Worker {
                 }
             }
         };
+        if !matches!(end, SessionEnd::Shutdown) {
+            door.end();
+        }
         sync_ops.end().await;
         send_ops.end().await;
         spaces_summarizer.cancel();
@@ -5274,6 +5294,8 @@ impl Worker {
             // Give files sent right before quitting a moment to reach the send queue's
             // persistent store before tearing timelines down.
             timelines.finish_uploads(upload::SHUTDOWN_WAIT).await;
+            // (Until here, for a message forwarded right before quitting.)
+            door.end();
         }
         // (Nothing is stored any more: this loop did it.)
         self.ended.firsts = timelines.first_drafts();
@@ -11184,7 +11206,7 @@ mod tests {
         fenced: std::sync::Arc<std::sync::atomic::AtomicBool>,
         saves: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         told: std::sync::Arc<std::sync::Mutex<Vec<bool>>>,
-        again: tokio::sync::watch::Sender<()>,
+        again: tokio::sync::watch::Sender<bool>,
         saver: tokio::task::JoinHandle<()>,
     }
 
@@ -11197,7 +11219,7 @@ mod tests {
             let fenced = Arc::new(AtomicBool::new(true));
             let saves = Arc::new(AtomicUsize::new(0));
             let told = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let again = tokio::sync::watch::Sender::new(());
+            let again = tokio::sync::watch::Sender::new(true);
             let saver = tokio::spawn(keep_tokens_saved_with_initial(
                 changes,
                 false,
@@ -11262,7 +11284,7 @@ mod tests {
 
             saver.fence_down();
             if asked {
-                saver.again.send_replace(());
+                saver.again.send_replace(false);
                 tokio::time::sleep(Duration::from_millis(1)).await;
             } else {
                 tokio::time::sleep(TOKENS_RETRY).await;
@@ -11283,7 +11305,7 @@ mod tests {
             let saver = FencedSaver::start();
             tokio::time::sleep(TOKENS_RETRY * 5).await;
             saver.fence_down();
-            saver.again.send_replace(());
+            saver.again.send_replace(false);
             tokio::time::sleep(TOKENS_RETRY * 5).await;
             assert_eq!(saver.saves(), 1);
             saver.end().await;
@@ -11298,7 +11320,7 @@ mod tests {
         saver.fence_down();
         tokio::time::sleep(TOKENS_RETRY * 2).await;
         assert_eq!(saver.saves(), 1, "the refreshed tokens");
-        saver.again.send_replace(());
+        saver.again.send_replace(false);
         tokio::time::sleep(TOKENS_RETRY * 5).await;
         assert_eq!(saver.saves(), 1, "nothing was put off");
         // The next news is saved as ever.
