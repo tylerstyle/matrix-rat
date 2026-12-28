@@ -241,8 +241,8 @@ pub struct LocalUpload {
     /// Deferred file waiting in pick order behind an earlier big upload, or for its turn to
     /// be read from the disk (`"◌ waiting"`, cancellable with Del).
     pub waiting: bool,
-    /// Its turn has come: the worker reads it (`"◌ sending"`). Nothing can be done with it
-    /// until its message is in the send queue.
+    /// It is with the worker, which reads it once its turn has come (`"◌ sending"`). Until then
+    /// Del still takes it out.
     pub reading: bool,
     /// Its message may have been sent, or not: which is not known.
     pub unsure: bool,

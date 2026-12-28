@@ -2041,7 +2041,7 @@ impl App {
         }
     }
 
-    fn messages(&self) -> &[Message] {
+    pub(crate) fn messages(&self) -> &[Message] {
         self.room().map_or(&[], |room| room.messages.as_slice())
     }
 
@@ -8364,6 +8364,9 @@ impl App {
             MatrixEvent::FilesNotSent { send, reason } => self.on_files_not_sent(send, &reason),
             MatrixEvent::FileOfSend { send, at, result } => {
                 self.on_file_of_send(send, at, result);
+            }
+            MatrixEvent::FileTakenOut { send, at, taken } => {
+                self.on_file_taken_out(send, at, taken);
             }
             MatrixEvent::FilesSent(send) => self.on_files_sent(send),
             MatrixEvent::FilesPartlySent { send, from, reason } => {

@@ -638,6 +638,12 @@ pub enum MatrixCmd {
         /// where the session ends first: what the app said back then would come too late.
         noted: Vec<u64>,
     },
+    /// The user takes the file at `at` out of the [`MatrixCmd::SendFiles`] `send`; answered
+    /// with [`MatrixEvent::FileTakenOut`].
+    TakeFileOut {
+        send: u64,
+        at: usize,
+    },
     /// A file larger than `files::BIG_FILE` that the browser holds: sent in slices,
     /// around the send queue (`big_upload`). In a thread when it comes in an
     /// [`MatrixCmd::InThread`].
@@ -996,6 +1002,7 @@ impl MatrixCmd {
                     ],
                 )
             }
+            Self::TakeFileOut { at, .. } => ("TakeFileOut", vec![Some(format!("file {at}"))]),
             // The room only with ids; the file's name and the caption never.
             Self::BigUpload(command) => (
                 "BigUpload",
@@ -1608,6 +1615,14 @@ pub enum MatrixEvent {
         at: usize,
         result: Result<(), String>,
     },
+    /// The answer to [`MatrixCmd::TakeFileOut`]. `taken`: the file does not go; nothing is said of
+    /// it any more, and nothing of its send if none is left. Otherwise it is being read, or
+    /// went.
+    FileTakenOut {
+        send: u64,
+        at: usize,
+        taken: bool,
+    },
     /// The files of a [`MatrixCmd::SendFiles`] were read and handed to the send queue,
     /// which keeps its own copy (a later file that could not be was told of by
     /// [`MatrixEvent::FileOfSend`]): none of them is needed on disk any more. Every
@@ -2134,6 +2149,9 @@ impl MatrixEvent {
                 "FileOfSend",
                 vec![Some(format!("file {at}")), ok(result.is_ok())],
             ),
+            Self::FileTakenOut { at, taken, .. } => {
+                ("FileTakenOut", vec![Some(format!("file {at}")), ok(*taken)])
+            }
             Self::FilesSent(_) => ("FilesSent", vec![]),
             Self::FilesPartlySent { from, .. } => {
                 ("FilesPartlySent", vec![Some(format!("from {from}"))])
@@ -5473,6 +5491,8 @@ fn refuse_command_during_restart(command: MatrixCmd, events: &crate::matrix::Mat
             | BigUploadCmd::Told
             | BigUploadCmd::Keep { .. },
         ) => {}
+        // The whole message came back when the worker before went.
+        MatrixCmd::TakeFileOut { .. } => {}
         MatrixCmd::SaveFile { file, open, .. } => {
             let _ = events.send(MatrixEvent::FileSaved {
                 key: file.key,
@@ -9118,6 +9138,16 @@ mod tests {
             };
             for said in [format!("{event:?}"), event.describe()] {
                 assert_eq!(said, format!("FileOfSend(file 1, {told})"));
+            }
+        }
+        for (taken, told) in [(true, "ok: true"), (false, "ok: false")] {
+            let event = MatrixEvent::FileTakenOut {
+                send: 3,
+                at: 1,
+                taken,
+            };
+            for said in [format!("{event:?}"), event.describe()] {
+                assert_eq!(said, format!("FileTakenOut(file 1, {told})"));
             }
         }
         // Big uploads cut off: how many, never the room or the name.

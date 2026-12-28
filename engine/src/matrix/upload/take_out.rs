@@ -1,0 +1,207 @@
+//! The user takes a file out of a send that is still on its way: one that waits for the files before
+//! it, or for its room's turn. Not one that is begun: that is read, and in the send queue soon.
+//!
+//! The user's word and the reading may come at the same moment. Which was first is decided here,
+//! once ([`Files`]): either the file is out and never begun, or it is begun and stays.
+
+use std::sync::Arc;
+
+use tokio::sync::watch;
+
+use super::Uploads;
+use crate::matrix::MatrixEvent;
+use crate::matrix::big_upload::SentNotes;
+use crate::matrix::lanes::{Lanes, Rest};
+
+/// A send that is on its way, for as long as a file can be taken out of it.
+pub(super) struct OnWay {
+    pub(super) send: u64,
+    pub(super) files: Files,
+    /// What is left of it in its lane.
+    pub(super) rest: Rest,
+    pub(super) noted: Option<SentNotes>,
+}
+
+impl Uploads {
+    /// The user takes the file at `at` out of `send` (`MatrixCmd::TakeFileOut`), if that is still
+    /// on its way and the file is not begun. The others go on in their order.
+    pub(in crate::matrix) async fn take_out(&self, send: u64, at: usize, lanes: &Lanes) {
+        let mut all = self.on_way.iter();
+        let on_way = all.find(|it| it.send == send && !it.files.is_over());
+        let on_way = on_way.filter(|it| it.files.take_out(at));
+        // Its note for the next start goes before the app hears of it. So a file that the app knows
+        // to be out never comes back, also if the worker crashes right then.
+        if let Some(noted) = on_way.and_then(|on_way| on_way.noted.as_ref()) {
+            noted.forget(at).await;
+        }
+        let taken = on_way.is_some();
+        let told = MatrixEvent::FileTakenOut { send, at, taken };
+        let _ = self.events.send(told);
+        if let Some(on_way) = on_way {
+            on_way.files.told();
+            lanes.take_out(&on_way.rest);
+        }
+    }
+}
+
+/// The files of one send, by their places in it.
+#[derive(Clone)]
+pub(super) struct Files(Arc<watch::Sender<Now>>);
+
+#[derive(Default)]
+struct Now {
+    /// The first that is not begun.
+    next: usize,
+    /// Whether each is out.
+    out: Vec<bool>,
+    /// How many of these the app does not know of yet.
+    untold: usize,
+}
+
+impl Files {
+    pub(super) fn of(count: usize) -> Self {
+        let out = vec![false; count];
+        Self(Arc::new(watch::Sender::new(Now {
+            out,
+            ..Now::default()
+        })))
+    }
+
+    /// Takes out the file at `at`, unless that is begun. The app is to be [told](Self::told).
+    fn take_out(&self, at: usize) -> bool {
+        self.0.send_if_modified(|now| {
+            let taken = at >= now.next && now.out.get(at) == Some(&false);
+            if taken {
+                now.out[at] = true;
+                now.untold += 1;
+            }
+            taken
+        })
+    }
+
+    /// The file at `at` cannot be taken out any more from here on. False if it is out.
+    pub(super) fn begin(&self, at: usize) -> bool {
+        self.0.send_if_modified(|now| {
+            let stays = !now.is_out(at);
+            if stays {
+                now.next = at + 1;
+            }
+            stays
+        })
+    }
+
+    /// The app was told of one that is out.
+    fn told(&self) {
+        self.0.send_modify(|now| now.untold -= 1);
+    }
+
+    /// Waits until the app knows of all that are out. What comes after them it is told later.
+    pub(super) async fn all_told(&self) {
+        let _ = self.0.subscribe().wait_for(|now| now.untold == 0).await;
+    }
+
+    /// Its send is over: nothing else asks here any more.
+    pub(super) fn is_over(&self) -> bool {
+        Arc::strong_count(&self.0) == 1
+    }
+
+    pub(super) fn is_out(&self, at: usize) -> bool {
+        self.0.borrow().is_out(at)
+    }
+
+    /// `work` for the file at `at`, given up if that is taken out: `None` then.
+    pub(super) async fn unless_out<T>(
+        &self,
+        at: usize,
+        work: impl Future<Output = T>,
+    ) -> Option<T> {
+        let mut now = self.0.subscribe();
+        tokio::select! {
+            biased;
+            _ = now.wait_for(|now| now.is_out(at)) => None,
+            made = work => Some(made),
+        }
+    }
+
+    /// What `look` at the file at `at` has against sending any of them: nothing if that one is
+    /// taken out, also in the same moment. The one that is to blame stays.
+    pub(super) async fn against(
+        &self,
+        at: usize,
+        look: impl Future<Output = Option<String>>,
+    ) -> Option<String> {
+        let why = self.unless_out(at, look).await.flatten();
+        why.filter(|_| self.begin(at))
+    }
+}
+
+impl Now {
+    fn is_out(&self, at: usize) -> bool {
+        self.out.get(at) == Some(&true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Barrier;
+    use std::time::Duration;
+
+    use super::*;
+
+    /// Both words come at the same moment, many times: one of them is first, and only one.
+    #[test]
+    fn a_file_is_taken_out_or_begun_and_never_both() {
+        for _ in 0..2_000 {
+            let files = Files::of(3);
+            let together = Barrier::new(2);
+            let (taken, begun) = std::thread::scope(|scope| {
+                let takes = scope.spawn(|| {
+                    together.wait();
+                    files.take_out(1)
+                });
+                together.wait();
+                let begun = files.begin(1);
+                (takes.join().unwrap(), begun)
+            });
+            assert_ne!(taken, begun);
+            assert_eq!(taken, files.is_out(1));
+        }
+    }
+
+    #[test]
+    fn only_a_file_that_is_there_and_not_begun_is_taken_out_and_once() {
+        let files = Files::of(3);
+        assert!(files.begin(0));
+        let taken = [0, 1, 1, 2, 3].map(|at| files.take_out(at));
+        assert_eq!(taken, [false, true, false, true, false]);
+        assert_eq!([0, 1, 2].map(|at| files.begin(at)), [true, false, false]);
+    }
+
+    #[tokio::test]
+    async fn work_for_a_file_that_is_taken_out_is_given_up() {
+        let files = Files::of(2);
+        let read = async { "read" };
+        assert_eq!(files.unless_out(0, read).await, Some("read"));
+        let never = files.unless_out(1, std::future::pending::<()>());
+        let never = tokio::time::timeout(Duration::from_secs(5), never);
+        let takes = async { assert!(files.take_out(1)) };
+        assert_eq!(futures::join!(never, takes).0, Ok(None));
+        let read = async { "read" };
+        assert_eq!(files.unless_out(1, read).await, None);
+    }
+
+    /// The user takes out a picture in the moment in which its metadata turns out to stay: that
+    /// one is no reason any more to send none of the others.
+    #[tokio::test]
+    async fn a_file_that_is_taken_out_has_nothing_against_the_others() {
+        let files = Files::of(2);
+        let look = async {
+            assert!(files.take_out(0));
+            Some("why".to_owned())
+        };
+        assert_eq!(files.against(0, look).await, None);
+        let look = async { Some("why".to_owned()) };
+        assert_eq!(files.against(1, look).await.as_deref(), Some("why"));
+        assert!(!files.take_out(1), "what is to blame is not taken out");
+    }
+}

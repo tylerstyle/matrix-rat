@@ -575,6 +575,7 @@ samples! {
         at: 0,
         result: Err(text("The file is gone")),
     }];
+    FileTakenOut => |asked| vec![MatrixEvent::FileTakenOut { send: files(asked), at: 0, taken: true }];
     FilesSent => |asked| vec![MatrixEvent::FilesSent(files(asked))];
     FilesPartlySent => |asked| vec![MatrixEvent::FilesPartlySent {
         send: files(asked),
