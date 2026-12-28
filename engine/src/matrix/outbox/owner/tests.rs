@@ -26,10 +26,12 @@ struct Clocks {
     /// How much further than the real ones they are.
     measured: Mutex<Duration>,
     on_the_wall: Mutex<Duration>,
-    /// The owner reads them once in each turn, after it has taken what it was told. It stands still
-    /// there for as long as this is so, and hears nothing.
-    stopped: AtomicBool,
+    /// How often the owner has read them. It does so once in each turn, when it has taken what it was
+    /// told, and before it does anything with that.
     turns: AtomicUsize,
+    /// It is held up there for as long as this is so, and hears nothing.
+    holds: AtomicBool,
+    is_held: AtomicBool,
 }
 
 impl Clocks {
@@ -37,25 +39,28 @@ impl Clocks {
         self.turns.fetch_add(1, Ordering::SeqCst);
         // (Not for ever: a test that fails meanwhile is to end.)
         let since = Instant::now();
-        while self.stopped.load(Ordering::SeqCst) && since.elapsed() < LONG {
+        while self.holds.load(Ordering::SeqCst) && since.elapsed() < LONG {
+            self.is_held.store(true, Ordering::SeqCst);
             std::thread::sleep(Duration::from_millis(1));
         }
+        self.is_held.store(false, Ordering::SeqCst);
         let measured = Instant::now() + *self.measured.lock().unwrap();
         let on_the_wall = SystemTime::now() + *self.on_the_wall.lock().unwrap();
         (measured, on_the_wall)
     }
 }
 
-/// Knows the devices of everybody at once, and notes for which rooms it was asked. `answers`: what a question for
-/// members takes, if it does not come at once.
+/// Knows the devices of everybody at once, and notes for which rooms it was asked.
 #[derive(Clone, Default)]
 struct People {
     looks: Arc<Looks>,
     devices: Arc<Mutex<Vec<Rooms>>>,
     members: Arc<Mutex<Vec<Members>>>,
-    outbox: Arc<OnceLock<Outbox>>,
-    given_up: Arc<Mutex<Vec<Option<Shut>>>>,
+    /// What an answer about members takes, if it does not come at once.
     answers: Option<Arc<Semaphore>>,
+    /// How the gate was each time a look was given up.
+    given_up: Arc<Mutex<Vec<Option<Shut>>>>,
+    outbox: Arc<OnceLock<Outbox>>,
 }
 
 type Rooms = Vec<OwnedRoomId>;
@@ -68,7 +73,7 @@ struct Members {
     blind: bool,
 }
 
-/// One that somebody is about to answer. If that is given up, it notes how the gate is then.
+/// A look that is not done yet. If it is given up, that is noted.
 struct UnderWay<'a> {
     people: &'a People,
     is_done: bool,
@@ -280,15 +285,14 @@ impl World {
 
     /// The owner stands still from now on, in the middle of a turn. It hears of nothing that comes.
     async fn stands_still(&self) {
-        let before = self.clocks.turns.load(Ordering::SeqCst);
-        self.clocks.stopped.store(true, Ordering::SeqCst);
+        self.clocks.holds.store(true, Ordering::SeqCst);
         self.outbox.tell(Input::Answered);
-        let stands = || self.clocks.turns.load(Ordering::SeqCst) > before;
-        until("the owner stands still", stands).await;
+        let is_held = || self.clocks.is_held.load(Ordering::SeqCst);
+        until("the owner stands still", is_held).await;
     }
 
     fn goes_on(&self) {
-        self.clocks.stopped.store(false, Ordering::SeqCst);
+        self.clocks.holds.store(false, Ordering::SeqCst);
     }
 
     /// The clock that measures goes on by this much, and the one on the wall by that much.
