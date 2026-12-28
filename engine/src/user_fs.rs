@@ -808,19 +808,26 @@ impl WorkerFsRunner {
         bounds: ReadBounds,
         work: impl FnOnce(ReadProgress) -> T + Send + 'static,
     ) -> Result<T, UserPathError> {
-        self.run(path, bounds, WhenFull::Refuse, work).await
+        self.run(path, bounds, WhenFull::Refuse, || true, work)
+            .await
     }
 
+    /// `begins` is asked once it has a slot. If it says no, nothing is read.
     async fn run<T: Send + 'static>(
         &self,
         path: PathBuf,
         bounds: ReadBounds,
         when_full: WhenFull,
+        begins: impl FnOnce() -> bool,
         work: impl FnOnce(ReadProgress) -> T + Send + 'static,
     ) -> Result<T, UserPathError> {
         let (token, open_deadline, cancel) = self
             .take_slot(&path, bounds.open_timeout, when_full)
             .await?;
+        if !begins() {
+            lock_or_recover(&self.state).free_slot(token);
+            return Err(UserPathError::Failed);
+        }
         let total_deadline = Instant::now() + bounds.max_total;
 
         struct WorkerSlot {
@@ -1055,17 +1062,19 @@ pub(crate) async fn run_user_path_read_progress<T: Send + 'static>(
 }
 
 /// [`run_user_path_read_progress`] for a file of a message: where every slot is taken it waits
-/// for its turn, the first in the line first. The app shows such a send as waiting, and hands
-/// the worker no more of them than there are slots (`app::attach::SENDS_READ`): this is for a
-/// slot that something else holds, a picture for a profile or a read given up on.
+/// for its turn, the first in the line first. The files of several messages may wait here, one of
+/// each room. `begins` is asked once its turn has come: if it says no, nothing is read (and what
+/// this gives then means nothing).
 pub(crate) async fn run_user_path_read_in_turn<T: Send + 'static>(
     path: PathBuf,
     bounds: ReadBounds,
+    begins: impl FnOnce() -> bool,
     work: impl FnOnce(ReadProgress) -> T + Send + 'static,
 ) -> Result<T, UserPathError> {
-    shared_worker_runner()
-        .run(path, bounds, WhenFull::Wait, work)
-        .await
+    let runner = shared_worker_runner();
+    #[cfg(test)]
+    let runner = tests::OwnSlots::of(&path).unwrap_or(runner);
+    runner.run(path, bounds, WhenFull::Wait, begins, work).await
 }
 
 #[cfg(test)]
@@ -1688,7 +1697,9 @@ pub(crate) mod tests {
                     progress.opened();
                     order.lock().unwrap().push(n);
                 };
-                for_task.run(path, bounds, WhenFull::Wait, work).await
+                for_task
+                    .run(path, bounds, WhenFull::Wait, || true, work)
+                    .await
             }));
             wait_for_line(&runner, n).await;
         }
@@ -1710,6 +1721,92 @@ pub(crate) mod tests {
         assert_eq!(*order.lock().unwrap(), [1, 3]);
         wait_until_idle(&runner).await;
         assert!(lock_or_recover(&runner.state).line.is_empty());
+    }
+
+    /// The user has taken out a file by the time its turn comes: it is not read, and the slot is
+    /// for the next.
+    #[tokio::test]
+    async fn a_read_that_does_not_begin_leaves_its_slot_to_the_next() {
+        let runner = WorkerFsRunner::new(1);
+        let read = Arc::new(AtomicBool::new(false));
+        for begins in [false, true] {
+            let path = PathBuf::from("/mnt/turns/taken-out.bin");
+            let was = Arc::clone(&read);
+            let work = move |_: ReadProgress| was.store(true, Ordering::SeqCst);
+            let ended = runner.run(path, roomy_bounds(), WhenFull::Wait, || begins, work);
+            // (One that waits in the line does so without a limit.)
+            let ended = tokio::time::timeout(Duration::from_secs(5), ended).await;
+            let ended = ended.expect("the slot is free");
+            assert_eq!(ended.is_ok(), begins);
+            assert_eq!(read.load(Ordering::SeqCst), begins);
+        }
+        wait_until_idle(&runner).await;
+    }
+
+    /// Slots of its own for what a test reads in turn from one folder: the others are shared by
+    /// all tests.
+    pub(crate) struct OwnSlots {
+        runner: &'static WorkerFsRunner,
+        folder: PathBuf,
+    }
+
+    static OWN: Mutex<Vec<(PathBuf, &'static WorkerFsRunner)>> = Mutex::new(Vec::new());
+
+    impl OwnSlots {
+        pub(crate) fn new(folder: &Path, slots: usize) -> Self {
+            let runner: &'static WorkerFsRunner = Box::leak(Box::new(WorkerFsRunner::new(slots)));
+            let folder = folder.to_owned();
+            lock_or_recover(&OWN).push((folder.clone(), runner));
+            Self { runner, folder }
+        }
+
+        pub(super) fn of(path: &Path) -> Option<&'static WorkerFsRunner> {
+            let own = lock_or_recover(&OWN);
+            let mut own = own.iter().rev();
+            own.find_map(|(folder, runner)| path.starts_with(folder).then_some(*runner))
+        }
+
+        /// The file `name` is read until the sender is dropped, once its turn comes. Aborted, the
+        /// read is given up on, and goes on for as long.
+        pub(crate) fn reads(
+            &self,
+            name: &str,
+        ) -> (std::sync::mpsc::Sender<()>, tokio::task::JoinHandle<()>) {
+            let (let_go, held) = std::sync::mpsc::channel::<()>();
+            let (runner, path) = (self.runner, self.folder.join(name));
+            let work = move |progress: ReadProgress| {
+                progress.opened();
+                // (Longer than any test waits for something: it is not to go on because of this.)
+                let _ = held.recv_timeout(Duration::from_secs(120));
+            };
+            let reading = tokio::spawn(async move {
+                let read = runner.run(path, roomy_bounds(), WhenFull::Wait, || true, work);
+                let _ = read.await;
+            });
+            (let_go, reading)
+        }
+
+        /// Waits until so many are being read, and so many wait for that.
+        pub(crate) async fn wait_for(&self, read: usize, waiting: usize) {
+            for _ in 0..4_000 {
+                let now = {
+                    let state = lock_or_recover(&self.runner.state);
+                    let opened = state.active.values().filter(|entry| entry.opened);
+                    (opened.count(), state.line.len())
+                };
+                if now == (read, waiting) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            panic!("{read} are to be read, and {waiting} to wait");
+        }
+    }
+
+    impl Drop for OwnSlots {
+        fn drop(&mut self) {
+            lock_or_recover(&OWN).retain(|(folder, _)| *folder != self.folder);
+        }
     }
 
     /// A slot is free, and the one that waits for it has not been woken up yet: a picture for
@@ -1750,7 +1847,7 @@ pub(crate) mod tests {
                 let path = PathBuf::from("/mnt/fine/b.bin");
                 let work = |progress: ReadProgress| progress.opened();
                 for_task
-                    .run(path, roomy_bounds(), WhenFull::Wait, work)
+                    .run(path, roomy_bounds(), WhenFull::Wait, || true, work)
                     .await
             });
             wait_for_line(&runner, 1).await;
@@ -1776,13 +1873,13 @@ pub(crate) mod tests {
             waiting.spawn(async move {
                 let path = PathBuf::from(format!("/mnt/line/{n}.bin"));
                 for_task
-                    .run(path, roomy_bounds(), WhenFull::Wait, |_| ())
+                    .run(path, roomy_bounds(), WhenFull::Wait, || true, |_| ())
                     .await
             });
             wait_for_line(&runner, n).await;
         }
         let path = PathBuf::from("/mnt/line/more.bin");
-        let more = runner.run(path, quick_bounds(), WhenFull::Wait, |_| ());
+        let more = runner.run(path, quick_bounds(), WhenFull::Wait, || true, |_| ());
         assert_eq!(more.await, Err(UserPathError::Busy));
         drop(let_go);
         assert_eq!(holder.await.unwrap(), Ok(()));

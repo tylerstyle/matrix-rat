@@ -19,7 +19,7 @@ use tokio::sync::watch;
 
 use super::MatrixEvent;
 use super::big_upload::SentNotes;
-use super::lanes::{Answer, Limits, Step, Turn, Why};
+use super::lanes::{Answer, Limits, Rest, Step, Turn, Why};
 use super::rooms::to_send::relation;
 use crate::files::Source;
 use crate::format::Outgoing;
@@ -31,6 +31,8 @@ use crate::text::{sanitize_line, truncate};
 use crate::upload::{self, NotReady, Prepared};
 #[cfg(not(target_family = "wasm"))]
 use crate::user_fs::UserPathError;
+
+mod take_out;
 
 /// How long sending waits to learn the server's size limit before going without.
 const LIMIT_WAIT: Duration = Duration::from_secs(5);
@@ -192,10 +194,11 @@ async fn refused_for_metadata(
     files: &[OutgoingFile],
     limit: Option<u64>,
     limits: Limits,
+    begins: impl Fn() -> bool,
 ) -> Option<String> {
     // The browser has no files on a disk, and reads none past the limit.
     #[cfg(target_family = "wasm")]
-    let _ = (limit, limits);
+    let _ = (limit, limits, begins);
     for file in files {
         #[cfg(not(target_family = "wasm"))]
         let too_long = || Err(UserPathError::SlowDecode.of_file(&told_of(file, VOICE_TOLD)));
@@ -206,6 +209,7 @@ async fn refused_for_metadata(
                 let looks = crate::user_fs::run_user_path_read_in_turn(
                     path.clone(),
                     crate::user_fs::ReadBounds::for_upload(limits.reading, limits.decoding),
+                    &begins,
                     move |progress| {
                         upload::can_be_cleaned(
                             &file,
@@ -261,6 +265,8 @@ pub struct Uploads {
     /// rooms. On shutdown we wait briefly for these to finish so voice notes sent right
     /// before quitting reach the store.
     under_way: watch::Sender<usize>,
+    /// Those sends.
+    on_way: Vec<take_out::OnWay>,
     /// The notes of files of sends under way that waited their turn behind a big upload:
     /// what is left of them goes when a send is stopped.
     noted: Vec<SentNotes>,
@@ -285,6 +291,12 @@ pub(super) struct Batch {
     client: Client,
     events: crate::matrix::MatrixEventTx,
     prepare: Prepare,
+    /// Which of its files the user has taken out.
+    on_way: take_out::Files,
+    /// How many messages it is until its end.
+    pub(super) rest: Rest,
+    /// Its first file that the app was not told of yet. While that is 0, nothing was sent.
+    next: usize,
     _under_way: UnderWay,
 }
 
@@ -337,6 +349,7 @@ impl Uploads {
             prepare: Arc::new(prepare),
             limit_task,
             under_way: watch::Sender::new(0),
+            on_way: Vec::new(),
             noted: Vec::new(),
         }
     }
@@ -370,11 +383,23 @@ impl Uploads {
         if let Some(noted) = &sent.noted {
             self.noted.push(noted.clone());
         }
+        self.on_way.retain(|on_way| !on_way.files.is_over());
+        let count = sent.files.len();
+        let (on_way, rest) = (take_out::Files::of(count), Rest::of(count));
+        self.on_way.push(take_out::OnWay {
+            send: sent.send,
+            files: on_way.clone(),
+            rest: rest.clone(),
+            noted: sent.noted.clone(),
+        });
         Batch {
             sent,
             client: self.client.clone(),
             events: self.events.clone(),
             prepare: Arc::clone(&self.prepare),
+            on_way,
+            rest,
+            next: 0,
             _under_way: UnderWay::new(&self.under_way),
         }
     }
@@ -415,13 +440,15 @@ impl Batch {
     /// not sent ([`MatrixEvent::FilesPartlySent`]). The note of a file that waited its
     /// turn (`noted`, [`SentNotes`]) goes as the file reaches the send queue or is
     /// refused, and those left go with the answer. With [`Metadata::Remove`] none is sent
-    /// if any of them is a picture whose metadata cannot be removed.
+    /// if any of them is a picture whose metadata cannot be removed. A file that the user takes
+    /// out meanwhile ([`Uploads::take_out`]) is as if it had never been among them.
     pub(super) async fn run(
         mut self,
         mut turn: Turn,
         timeline: Result<Arc<Timeline>, String>,
         mut answer: Answer,
     ) {
+        let count = self.sent.files.len();
         if self.goes(&mut turn, timeline, &mut answer).await.is_none()
             && let Some(noted) = &self.sent.noted
         {
@@ -430,7 +457,15 @@ impl Batch {
             // [`Uploads::stop`] sees to that.)
             let _ = turn.ready(noted.forget_all()).await;
         }
-        drop(answer);
+        let _ = turn.ready(self.on_way.all_told()).await;
+        if (self.next..count).any(|n| !self.on_way.is_out(n)) {
+            drop(answer);
+        } else if self.next == 0 {
+            // The user has taken out all of them, and the app knows it.
+            answer.done();
+        } else {
+            answer.give(MatrixEvent::FilesSent(self.sent.send));
+        }
     }
 
     /// `None` if it ends early, as `answer` says then.
@@ -456,15 +491,34 @@ impl Batch {
         if self.sent.metadata == Metadata::Remove && count > 1 {
             let limits = turn.limits();
             turn.at(Step::Metadata);
-            let looked = turn.ready(refused_for_metadata(&files, limit, limits));
+            let looked = turn.ready(async {
+                for (n, file) in files.chunks(1).enumerate() {
+                    let begins = || !self.on_way.is_out(n);
+                    let looks = refused_for_metadata(file, limit, limits, begins);
+                    if let Some(reason) = self.on_way.against(n, looks).await {
+                        return Some(reason);
+                    }
+                }
+                None
+            });
             if let Some(reason) = looked.await? {
                 tracing::warn!("a picture's metadata could not be removed; nothing was sent");
                 return none_sent(answer, reason);
             }
         }
         for (n, file) in files.into_iter().enumerate() {
-            let result = match self.file(turn, &timeline, answer, file, limit).await? {
-                Err(reason) if n == 0 => return none_sent(answer, reason),
+            turn.ready(self.on_way.all_told()).await?;
+            turn.at(Step::Reading(told_of(&file, VOICE_TOLD_WITHIN)));
+            let ready = self.make_ready(n, file, limit, turn.limits());
+            let ready = turn.ready(self.on_way.unless_out(n, ready)).await?;
+            // (It may have been refused before it was begun. It is dealt with all the same.)
+            let result = match ready.filter(|_| self.on_way.begin(n)) {
+                Some(Ok(ready)) => self.file(turn, &timeline, answer, ready).await?,
+                Some(Err(reason)) => Err(reason),
+                None => continue,
+            };
+            let result = match result {
+                Err(reason) if self.next == 0 => return none_sent(answer, reason),
                 result => result,
             };
             // What was sent is not sent again, and what comes next was not sent yet.
@@ -496,6 +550,7 @@ impl Batch {
                 result,
             };
             let _ = self.events.send(told);
+            self.next = n + 1;
             if !queued {
                 after_it(answer);
             }
@@ -504,23 +559,15 @@ impl Batch {
         Some(())
     }
 
-    /// Puts `file` into the send queue, with what belongs to the first of them, if it is that:
+    /// Puts a file into the send queue, with what belongs to the first of them, if it is that:
     /// or says why it cannot be sent. `None` if the session stops, or the room was left.
     async fn file(
         &mut self,
         turn: &mut Turn,
         timeline: &Timeline,
         answer: &mut Answer,
-        file: OutgoingFile,
-        limit: Option<u64>,
+        (told, source, mime, config): Ready,
     ) -> Option<Result<(), String>> {
-        let limits = turn.limits();
-        turn.at(Step::Reading(told_of(&file, VOICE_TOLD_WITHIN)));
-        let ready = turn.ready(self.make_ready(file, limit, limits)).await?;
-        let (told, source, mime, config) = match ready {
-            Ok(ready) => ready,
-            Err(reason) => return Some(Err(reason)),
-        };
         // Only ever with the first file, also if that cannot be sent.
         let (caption, mentions) = self.sent.caption.take().map(caption_content).unzip();
         let reply_to = self.sent.reply_to.take();
@@ -557,13 +604,20 @@ impl Batch {
         }))
     }
 
-    /// Reads `file` and makes it ready, off the worker's loop; or why it cannot be sent.
+    /// Reads the file at `n` and makes it ready, off the worker's loop; or why it cannot be sent.
+    /// It is begun as soon as nothing else has to be waited for.
     async fn make_ready(
         &self,
+        n: usize,
         file: OutgoingFile,
         limit: Option<u64>,
         limits: Limits,
     ) -> Result<Ready, String> {
+        let waits = matches!(file.source, Source::Path(_));
+        if !waits && !self.on_way.begin(n) {
+            // (It is out, and nobody hears this.)
+            return Err(String::new());
+        }
         let metadata = self.sent.metadata;
         let prepare = Arc::clone(&self.prepare);
         #[cfg(not(target_family = "wasm"))]
@@ -573,6 +627,7 @@ impl Batch {
                 Source::Path(path) => crate::user_fs::run_user_path_read_in_turn(
                     path.clone(),
                     crate::user_fs::ReadBounds::for_upload(limits.reading, limits.decoding),
+                    || self.on_way.begin(n),
                     move |progress| prepare(file, metadata, limit, Some(progress)),
                 )
                 .await

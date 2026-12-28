@@ -151,9 +151,9 @@ impl Timelines {
 
     /// Files, and the text that goes with them.
     pub(super) async fn send_files(&mut self, room_id: &str, sent: upload::Sent) {
-        let (rest, noted) = (Rest::of(sent.files.len()), sent.noted.clone());
+        let noted = sent.noted.clone();
         let batch = self.uploads.batch(sent);
-        let answer = batch.answer();
+        let (rest, answer) = (batch.rest.clone(), batch.answer());
         let work = |turn, timeline, answer| batch.run(turn, timeline, answer);
         if let Some(refused) = self.enter_lane(None, room_id, rest, answer, work) {
             // The app is told once their notes are gone.

@@ -658,6 +658,7 @@ impl App {
                 | MatrixCmd::OpenThread { .. }
                 | MatrixCmd::InThread { .. }
                 | MatrixCmd::SendFiles { .. }
+                | MatrixCmd::TakeFileOut { .. }
                 | MatrixCmd::BigUpload(_)
                 | MatrixCmd::FetchMembers { .. }
                 | MatrixCmd::Manage(_)

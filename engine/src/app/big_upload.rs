@@ -195,7 +195,8 @@ pub(crate) struct BigUploads {
     /// Files that waited behind a big upload and went to the worker: the numbers they
     /// are noted under, by send, until it answers (`App::on_big_upload_send_finished`).
     /// The worker forgets those notes itself; these stay kept on resume until then
-    /// (`App::renote_big_uploads`).
+    /// (`App::renote_big_uploads`). Also that of a file that the user took out meanwhile, which
+    /// does no harm: to keep a note that is gone brings nothing back (`BigUploadCmd::Keep`).
     dispatched: HashMap<u64, Vec<u64>>,
     /// The uploads a page cut off were told of in this session: the worker is told so
     /// again on every resume (`App::renote_big_uploads`), as it may have dropped the word.
@@ -327,6 +328,32 @@ impl BigUploads {
         let before = read.files.len();
         read.files.retain(|(place, ..)| *place != at);
         read.files.len() < before
+    }
+
+    /// The send, and the place in it, of the file with the worker that has the stand-in `id`.
+    fn place_of(&self, id: u64) -> Option<(u64, usize)> {
+        let is_it = |shown: &Message| shown.local.is_some_and(|local| local.id == id);
+        self.read_now.iter().find_map(|read| {
+            let (at, ..) = read.files.iter().find(|(.., shown)| is_it(shown))?;
+            Some((read.send_id, *at))
+        })
+    }
+
+    /// The user took out the file at `at` of `send`. The caption, if it was shown with that, goes
+    /// with the next.
+    pub(super) fn take_out(&mut self, send: u64, at: usize) {
+        let Some(read) = self.read_now.iter_mut().find(|read| read.send_id == send) else {
+            return;
+        };
+        if let Some(place) = read.files.iter().position(|(n, ..)| *n == at) {
+            let (.., gone) = read.files.remove(place);
+            if let Some((_, caption)) = gone.body.split_once('\n')
+                && let Some((.., next)) = read.files.get_mut(place)
+            {
+                next.body.push('\n');
+                next.body.push_str(caption);
+            }
+        }
     }
 
     /// `file` of `send`, which was handed to `scope`, is back in the composer after a restart,
@@ -1099,27 +1126,27 @@ impl App {
     }
 
     /// The selected message is the stand-in of an upload that waits or is on its way: Del
-    /// cancels it. Not that of a file being read ([`LocalUpload::reading`]).
+    /// cancels it.
     pub(crate) fn selected_big_upload_running(&self) -> bool {
         self.timeline
             .selected
             .and_then(|index| self.messages().get(index))
-            .is_some_and(|message| {
-                message.local.is_some_and(|local| !local.reading)
-                    && message.state == SendState::Sending
-            })
+            .is_some_and(|message| message.local.is_some() && message.state == SendState::Sending)
     }
 
     /// Del on the stand-in at `index`: a running upload is cancelled (its stand-in
     /// goes; the worker's answer says whether anything was sent), a waiting deferred file
     /// is removed without stalling subsequent uploads (`uploads N3`), and a failed one is
-    /// discarded. One that is being read stays. False if it is no stand-in.
+    /// discarded. One that is with the worker goes if that has not begun to read it, which it
+    /// says ([`Self::on_file_taken_out`]). False if it is no stand-in.
     pub(super) fn drop_big_upload_at(&mut self, index: usize) -> bool {
         let Some(local) = self.big_upload_at(index) else {
             return false;
         };
         if local.reading {
-            self.show_toast("This file is being read; it can be cancelled after that");
+            if let Some((send, at)) = self.big_uploads.place_of(local.id) {
+                self.send_matrix(MatrixCmd::TakeFileOut { send, at });
+            }
             return true;
         }
         if local.waiting {
@@ -1143,19 +1170,8 @@ impl App {
             }
             if let Some((id, name)) = removed_name {
                 self.forget_waiting(vec![WAITING_FILE + id]);
-                // The last of its send: the caption it had (held as the draft) comes back.
-                let said = format!("{name}: upload cancelled, nothing was sent");
-                let back =
-                    emptied_send.is_some_and(|send| self.give_draft_back(Hand::Files(send), &said));
-                if !back {
-                    self.show_toast(said);
-                }
+                self.file_taken_out(&name, emptied_send, true);
             }
-            self.sweep_attachments();
-            if let Some(send_id) = emptied_send {
-                self.on_big_upload_send_finished(send_id);
-            }
-            self.show_big_uploads();
             return true;
         }
         let Some(at) = self.big_uploads.list.iter().position(|u| u.id == local.id) else {
@@ -1195,6 +1211,24 @@ impl App {
         }
         self.show_big_uploads();
         true
+    }
+
+    /// The user took out the file `name`, and if it was the last of its send, that is `emptied`:
+    /// the caption (held as the draft) comes back. With `tell` off there is nobody to tell of it,
+    /// and no conversation for the caption.
+    pub(super) fn file_taken_out(&mut self, name: &str, emptied: Option<u64>, tell: bool) {
+        let said = format!("{name}: upload cancelled, nothing was sent");
+        let hand = emptied.map(Hand::Files);
+        if !tell {
+            hand.into_iter().for_each(|hand| self.forget_hand(hand));
+        } else if !hand.is_some_and(|hand| self.give_draft_back(hand, &said)) {
+            self.show_toast(said);
+        }
+        self.sweep_attachments();
+        if let Some(send) = emptied {
+            self.on_big_upload_send_finished(send);
+        }
+        self.show_big_uploads();
     }
 
     /// The reply key on the stand-in at `index` of a failed upload: it is tried again,
