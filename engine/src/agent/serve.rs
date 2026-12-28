@@ -783,7 +783,9 @@ impl Hub {
             | MatrixEvent::TextQueued(_)
             | MatrixEvent::TextNotSent { .. }
             | MatrixEvent::TextUnsure(_)
+            | MatrixEvent::FilesUnsure { .. }
             | MatrixEvent::NotSent(_)
+            | MatrixEvent::SendsWait { .. }
             | MatrixEvent::BigUpload(_)
             | MatrixEvent::BigUploadsInterrupted { .. }
             | MatrixEvent::Waited(_)

@@ -5,7 +5,7 @@ use matrix_sdk::Client;
 use matrix_sdk::ruma::RoomId;
 use tokio::sync::{mpsc, oneshot};
 
-use super::{Answer, Lanes, Limits, Turn, Why};
+use super::{Answer, Lanes, Limits, Step, Turn, Waiting, Why};
 use crate::matrix::late_members::LateMembers;
 use crate::matrix::left::{LeftRooms, testing::Server};
 use crate::matrix::{
@@ -18,6 +18,8 @@ const THERE: &str = "!there:localhost";
 
 /// What a stopped write has in these tests.
 const STOP: Duration = Duration::from_millis(200);
+/// How long something waits in these tests before the user is told.
+const MOMENT: Duration = Duration::from_millis(100);
 
 struct Stage {
     client: Client,
@@ -48,13 +50,14 @@ impl Stage {
         };
         let client = server.client().await;
         let left = LeftRooms::default();
-        let mut lanes = Lanes::new(late_members, left.clone());
+        let (events, told) = matrix_event_channel();
+        let mut lanes = Lanes::new(events.clone(), late_members, left.clone());
         lanes.set_limits(Limits {
             stop: STOP,
             pieces: 3,
+            moment: MOMENT,
             ..Limits::default()
         });
-        let (events, told) = matrix_event_channel();
         Self {
             client,
             lanes,
@@ -81,17 +84,19 @@ impl Stage {
                 answer.give(MatrixEvent::TextQueued(send));
             }
         };
-        self.lanes.push(room, self.answer(send), work);
+        self.lanes.push(room, None, 1, self.answer(send), work);
     }
 
     /// The next `n` answers.
     async fn hears(&mut self, n: usize) -> Vec<String> {
         let mut all = Vec::new();
-        for _ in 0..n {
+        while all.len() < n {
             let next = tokio::time::timeout(Duration::from_secs(10), self.told.recv()).await;
             all.push(match next.expect("an answer").expect("the lanes go on") {
                 MatrixEvent::TextQueued(send) => format!("{send} sent"),
                 MatrixEvent::TextUnsure(send) => format!("{send} unsure"),
+                // (Of its own tests.)
+                MatrixEvent::SendsWait { .. } => continue,
                 MatrixEvent::TextNotSent { send, reason } => format!("{send} {reason}"),
                 other => panic!("{other:?}"),
             });
@@ -100,7 +105,23 @@ impl Stage {
     }
 
     fn hears_nothing(&mut self) {
-        assert!(self.told.try_recv().is_err());
+        while let Ok(event) = self.told.try_recv() {
+            assert!(matches!(event, MatrixEvent::SendsWait { .. }), "{event:?}");
+        }
+    }
+
+    /// What waits in the room `HERE`, once that is told.
+    async fn waits(&mut self) -> Option<Waiting> {
+        let next = async {
+            loop {
+                if let Some(MatrixEvent::SendsWait { room_id, waiting }) = self.told.recv().await {
+                    assert_eq!(room_id, HERE);
+                    return waiting;
+                }
+            }
+        };
+        let next = tokio::time::timeout(Duration::from_secs(10), next).await;
+        next.expect("the app is told")
     }
 }
 
@@ -174,7 +195,7 @@ async fn a_piece_that_panics_is_answered_and_the_next_goes_on() {
             .await
             .unwrap_or(())
     };
-    stage.lanes.push(id(HERE), stage.answer(1), work);
+    stage.lanes.push(id(HERE), None, 1, stage.answer(1), work);
     stage.writes(2, HERE, async { panic!("synthetic panic in the write") });
     stage.writes(3, HERE, async {});
     // Of the second it is not known what the queue has.
@@ -192,7 +213,7 @@ async fn a_stop_gives_up_what_is_made_ready_at_once_and_what_waits_behind_it_fir
         let made = turn.ready(std::future::pending::<()>()).await;
         assert!(made.is_none());
     };
-    stage.lanes.push(id(HERE), stage.answer(1), work);
+    stage.lanes.push(id(HERE), None, 1, stage.answer(1), work);
     stage.writes(2, HERE, async {});
     stage.writes(3, HERE, async {});
     begun.await.unwrap();
@@ -360,4 +381,106 @@ async fn measure_the_wait_for_the_store() {
         println!("{waiting} waiting: {}", Times(all));
     }
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// What goes out within a moment tells nothing: the box would flicker with every message.
+#[tokio::test]
+async fn what_waits_for_a_moment_is_told_with_its_number_and_its_reason() {
+    let mut stage = Stage::new().await;
+    // (Longer than a busy machine can take for them.)
+    let limits = stage.lanes.limits;
+    stage.lanes.set_limits(Limits {
+        moment: Duration::from_secs(60),
+        ..limits
+    });
+    for send in 1..=3 {
+        stage.writes(send, HERE, tokio::time::sleep(MOMENT / 10));
+        let first = stage.told.recv().await;
+        assert!(
+            matches!(first, Some(MatrixEvent::TextQueued(_))),
+            "{first:?}"
+        );
+    }
+    stage.lanes.empty().await;
+    assert!(stage.told.try_recv().is_err());
+    stage.lanes.set_limits(limits);
+
+    const THREAD: &str = "$thread";
+    let (read, _begun, reads) = held();
+    let (looked, _begun, looks) = held();
+    let files = move |mut turn: Turn, answer: Answer| async move {
+        turn.at(Step::Reading("holiday.jpg".to_owned()));
+        turn.ready(reads).await;
+        turn.one_done();
+        let loads = async {
+            looks.await;
+            Ok(())
+        };
+        turn.load("the message you answer", loads).await;
+        answer.done();
+    };
+    let root = Some(THREAD.to_owned());
+    stage
+        .lanes
+        .push(id(HERE), root.clone(), 3, stage.answer(4), files);
+    let waiting = |messages: &[(Option<&str>, usize)], first: &Option<String>, step| Waiting {
+        messages: messages
+            .iter()
+            .map(|(root, n)| (root.map(ToOwned::to_owned), *n))
+            .collect(),
+        first: first.clone(),
+        step,
+    };
+    let reading = || Step::Reading("holiday.jpg".to_owned());
+    let alone = waiting(&[(Some(THREAD), 3)], &root, reading());
+    assert_eq!(stage.waits().await, Some(alone));
+    let (go, _begun, last) = held();
+    stage.writes(5, HERE, last);
+    let two = waiting(&[(Some(THREAD), 3), (None, 1)], &root, reading());
+    assert_eq!(stage.waits().await, Some(two));
+    read.send(()).unwrap();
+    let loading = Step::Loading("the message you answer");
+    let one_less = waiting(&[(Some(THREAD), 2), (None, 1)], &root, loading);
+    assert_eq!(stage.waits().await, Some(one_less));
+    looked.send(()).unwrap();
+    // What is first now has not waited for a moment itself, perhaps.
+    let written = waiting(&[(None, 1)], &None, Step::Writing);
+    loop {
+        match stage.waits().await {
+            Some(now) if now == written => break,
+            Some(now) => assert_eq!(now.messages, [(None, 1)]),
+            None => {}
+        }
+    }
+    go.send(()).unwrap();
+    assert_eq!(stage.waits().await, None);
+}
+
+/// A change that starts over, as its message went out in the meantime, gets no more time than one
+/// that does not.
+#[tokio::test]
+async fn all_that_one_piece_loads_has_one_limit_together() {
+    let mut stage = Stage::new().await;
+    stage.lanes.set_limits(Limits {
+        original: Duration::from_millis(1000),
+        ..Limits::default()
+    });
+    let (tell, told) = oneshot::channel();
+    let answer = stage.answer(1);
+    let work = |mut turn: Turn, answer: Answer| async move {
+        let slow = |long| async move {
+            tokio::time::sleep(Duration::from_millis(long)).await;
+            Ok(())
+        };
+        // Each alone is within the limit.
+        let first = turn.load("it", slow(500)).await;
+        let second = turn.load("it", slow(800)).await;
+        let _ = tell.send((first, second));
+        answer.done();
+    };
+    stage.lanes.push(id(HERE), None, 1, answer, work);
+    let (first, second) = told.await.unwrap();
+    assert!(first.unwrap().is_ok());
+    let why = second.unwrap().unwrap_err().to_string();
+    assert_eq!(why, "it could not be loaded in time");
 }

@@ -1,6 +1,7 @@
 //! What is written in a room goes out in the order it was written in, whatever each piece needs
 //! on its way into the send queue: at a stand-in server that notes what comes when.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -9,17 +10,27 @@ use serde_json::{Value, json};
 use super::tests::{fake_client_with_cache, live_timelines_of, timeline_where};
 use crate::format::Outgoing;
 use crate::matrix::lanes::Limits;
+use crate::matrix::left::testing::BOB;
 use crate::matrix::spaces::fake;
 use crate::matrix::{MatrixCmd, MatrixEvent, MatrixEventRx};
 use crate::model::ItemRef;
 
+mod files;
+
 const ROOM: &str = "!order:localhost";
 /// Another room.
 const THERE: &str = "!there:localhost";
+/// A room that we are invited to, and have not joined.
+const ASKED: &str = "!asked:localhost";
+/// A room in which messages are encrypted.
+const CLOSED: &str = "!closed:localhost";
 /// A message of ours that is not at hand: the user jumps to it. A thread starts there, too.
 const OLD: &str = "$old:localhost";
 /// The last message in that thread.
 const LAST: &str = "$last:localhost";
+/// What bob said, in the room and in that thread.
+const BOBS: &str = "$bobs:localhost";
+const BOBS_THERE: &str = "$there-bob:localhost";
 /// A message that the server is asked for and never sends.
 const NEVER: &str = "$never:localhost";
 /// A message of ours that has come back from the server, and its number in the send queue.
@@ -45,8 +56,14 @@ struct Stage {
 
 impl Stage {
     async fn new() -> Self {
+        Self::with(async |server| fake_client_with_cache(&server.url).await).await
+    }
+
+    /// At the server, with the client that `signs_in` makes there.
+    async fn with(signs_in: impl AsyncFnOnce(&fake::Server) -> matrix_sdk::Client) -> Self {
         let taken = Arc::new(Mutex::new(Vec::new()));
         let log = taken.clone();
+        let uploads = AtomicUsize::new(0);
         let answer = move |request: &fake::Request| {
             let path = request.path.as_str();
             if request.method == "GET" && path.contains("/state/m.room.encryption") {
@@ -63,6 +80,10 @@ impl Stage {
                 return Some(fake::Reply::Json(around.to_string()));
             }
             let last = super::tests::said(ROOM, LAST, fake::ME, "the last there", Some(OLD));
+            if path.ends_with("/members") {
+                let me = fake::state("m.room.member", fake::ME, json!({ "membership": "join" }));
+                return Some(fake::Reply::Json(json!({ "chunk": [me] }).to_string()));
+            }
             if path.contains("/relations/") {
                 return Some(fake::Reply::Json(json!({ "chunk": [last] }).to_string()));
             }
@@ -75,6 +96,12 @@ impl Stage {
                     _ if path.contains("last") => last,
                     _ if path.contains("sent1") => sent("$sent1:localhost"),
                     _ if path.contains("came") => sent(CAME.0),
+                    _ if path.contains("bobs") => {
+                        super::tests::said(ROOM, BOBS, BOB, "what bob said", None)
+                    }
+                    _ if path.contains("there-bob") => {
+                        super::tests::said(ROOM, BOBS_THERE, BOB, "bob too", Some(OLD))
+                    }
                     _ => old,
                 };
                 return Some(fake::Reply::Late(event.to_string()));
@@ -83,7 +110,9 @@ impl Stage {
                 return Some(fake::Reply::Json(fake::UPLOADS.to_owned()));
             }
             if path.ends_with("/upload") {
-                let kept = json!({ "content_uri": "mxc://localhost/picture" });
+                // (Each has an address of its own, as the store of the pictures asks for.)
+                let n = uploads.fetch_add(1, Ordering::Relaxed);
+                let kept = json!({ "content_uri": format!("mxc://localhost/picture{n}") });
                 return Some(fake::Reply::Json(kept.to_string()));
             }
             if request.method != "PUT" || !path.contains("/send/") {
@@ -98,9 +127,15 @@ impl Stage {
         let mut came = super::tests::said(ROOM, CAME.0, fake::ME, "came back", None);
         came["unsigned"] = json!({ "transaction_id": CAME.1 });
         here["timeline"]["events"] = json!([came]);
-        let rooms = json!({ "join": { ROOM: here, THERE: fake::joined(false, vec![]) } });
+        let encryption = json!({ "algorithm": "m.megolm.v1.aes-sha2" });
+        let encryption = fake::state("m.room.encryption", "", encryption);
+        let rooms = json!({ "join": {
+            ROOM: here,
+            THERE: fake::joined(false, vec![]),
+            CLOSED: fake::joined(false, vec![encryption]),
+        }, "invite": { ASKED: fake::invited(false) } });
         let server = fake::Server::answering(rooms, Box::new(answer)).await;
-        let client = fake_client_with_cache(&server.url).await;
+        let client = signs_in(&server).await;
         let (timelines, events, watches) =
             live_timelines_of(client, &crate::matrix::left::LeftRooms::default());
         Self {
@@ -136,14 +171,6 @@ impl Stage {
         taken[0].contains(THEN)
     }
 
-    /// Every room and thread that something was sent in is open.
-    async fn settle_builds(&mut self) {
-        while !self.timelines.pending_builds.is_empty() {
-            let opened = self.timelines.next_opened().await.unwrap();
-            self.timelines.on_opened(opened).await;
-        }
-    }
-
     /// The messages the server took, which are `n` at least.
     async fn took(&mut self, n: usize) -> Vec<Value> {
         let all = async {
@@ -175,14 +202,17 @@ impl Stage {
         parsed.collect()
     }
 
-    /// The next answers on `n` messages: the number, and why it was not sent.
+    /// The next answers on `n` texts and files: the number, and why it was not sent.
     async fn answers(&mut self, n: usize) -> Vec<(u64, Option<String>)> {
         let mut answers = Vec::new();
         while answers.len() < n {
             let next = tokio::time::timeout(Duration::from_secs(20), self.events.recv()).await;
             match next.expect("an answer").expect("the lanes go on") {
-                MatrixEvent::TextQueued(send) => answers.push((send, None)),
-                MatrixEvent::TextNotSent { send, reason } => answers.push((send, Some(reason))),
+                MatrixEvent::TextQueued(send) | MatrixEvent::FilesSent(send) => {
+                    answers.push((send, None));
+                }
+                MatrixEvent::TextNotSent { send, reason }
+                | MatrixEvent::FilesNotSent { send, reason } => answers.push((send, Some(reason))),
                 _ => {}
             }
         }
@@ -235,6 +265,14 @@ fn changes(item: ItemRef) -> MatrixCmd {
         room_id: ROOM.to_owned(),
         item,
         message: text("better"),
+    }
+}
+
+fn deletes(item: ItemRef) -> MatrixCmd {
+    MatrixCmd::Redact {
+        room_id: ROOM.to_owned(),
+        item,
+        reason: None,
     }
 }
 
@@ -376,7 +414,7 @@ async fn an_answer_to_a_message_that_does_not_come_is_given_back_in_time() {
     for command in [answers(7, NEVER, "yes"), says(THEN), there] {
         stage.timelines.handle_in_session(command).await;
     }
-    stage.settle_builds().await;
+    stage.timelines.settle_builds().await;
     let why = "Could not send: the message you answer could not be loaded in time";
     let heard = [(9, None), (7, Some(why.to_owned())), (0, None)];
     assert_eq!(stage.answers(3).await, heard);
@@ -385,8 +423,37 @@ async fn an_answer_to_a_message_that_does_not_come_is_given_back_in_time() {
     assert_eq!(taken.len(), 2);
 }
 
-/// What is not sent opens no timeline for it either, neither in a room that was left nor in one in
-/// which too much waits.
+/// The same for a change of a message that the server never sends.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_of_a_message_that_does_not_come_is_given_up_in_time() {
+    let mut stage = Stage::open().await;
+    stage.timelines.lanes.set_limits(Limits {
+        original: Duration::from_millis(700),
+        ..Limits::default()
+    });
+    let changes = changes(ItemRef::Event(NEVER.to_owned()));
+    for command in [changes, says(THEN)] {
+        stage.timelines.handle_in_session(command).await;
+    }
+    stage.timelines.settle_builds().await;
+    let mut told = Vec::new();
+    while told.len() < 2 {
+        let next = tokio::time::timeout(Duration::from_secs(20), stage.events.recv()).await;
+        match next.expect("an answer").expect("the lanes go on") {
+            MatrixEvent::ActionFailed(why) => told.push(why),
+            MatrixEvent::TextQueued(0) => told.push("the next one went".to_owned()),
+            _ => {}
+        }
+    }
+    let why = "Could not edit: the message you changed could not be loaded in time";
+    assert_eq!(told, [why, "the next one went"]);
+    let taken = stage.took(1).await;
+    assert_eq!(taken[0]["body"], THEN);
+    assert_eq!(taken.len(), 1);
+}
+
+/// What is not sent opens no timeline for it either, neither in a room that was left, or that we
+/// are only invited to, nor in one in which too much waits.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_message_that_is_refused_begins_nothing() {
     let mut stage = Stage::open().await;
@@ -414,6 +481,15 @@ async fn a_message_that_is_refused_begins_nothing() {
         .await;
     let left = "Could not send: you are not in this room any more";
     assert_eq!(stage.answers(1).await, [(0, Some(left.to_owned()))]);
+    assert!(stage.timelines.pending_builds.is_empty());
+    let asked = MatrixCmd::Send {
+        send: 2,
+        room_id: ASKED.to_owned(),
+        message: text("in there"),
+        reply_to: None,
+    };
+    stage.timelines.handle_in_session(asked).await;
+    assert_eq!(stage.answers(1).await, [(2, Some(left.to_owned()))]);
     assert!(stage.timelines.pending_builds.is_empty());
 }
 
@@ -452,7 +528,7 @@ async fn a_message_that_waits_is_changed_where_it_waits() {
         };
         stage.sends(false).await;
         stage.timelines.handle_in_session(at(sends)).await;
-        stage.settle_builds().await;
+        stage.timelines.settle_builds().await;
         let item = stage.waits(thread).await;
         stage.timelines.handle_in_session(at(changes(item))).await;
         stage.timelines.lanes.empty().await;
@@ -478,7 +554,7 @@ async fn a_poll_that_waits_in_a_thread_is_changed_there() {
         max_selections: 1,
     };
     stage.timelines.handle_in_session(in_thread(sends)).await;
-    stage.settle_builds().await;
+    stage.timelines.settle_builds().await;
     let item = stage.waits(Some(OLD)).await;
     let changes = MatrixCmd::EditPoll {
         room_id: ROOM.to_owned(),

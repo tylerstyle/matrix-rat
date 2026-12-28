@@ -10,7 +10,6 @@ use anyhow::{Result, anyhow, bail};
 use matrix_sdk::Client;
 use matrix_sdk::room::edit::EditedContent;
 use matrix_sdk::room::reply::{EnforceThread, Reply};
-use matrix_sdk::ruma::events::AnyMessageLikeEventContent;
 use matrix_sdk::ruma::events::poll::unstable_start::{
     NewUnstablePollStartEventContent, UnstablePollStartContentBlock, UnstablePollStartEventContent,
 };
@@ -19,12 +18,13 @@ use matrix_sdk::ruma::events::room::message::{
     AddMentions, Relation, RelationWithoutReplacement, ReplyWithinThread, RoomMessageEventContent,
     RoomMessageEventContentWithoutRelation,
 };
+use matrix_sdk::ruma::events::{AnyMessageLikeEventContent, Mentions};
 use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedTransactionId};
 use matrix_sdk::send_queue::{RoomSendQueueUpdate, SendHandle, SendQueueUpdate};
 use matrix_sdk_ui::timeline::{EventTimelineItem, Timeline, TimelineItemContent};
 use tokio::sync::broadcast::error::RecvError;
 
-use super::{content, content_without_relation};
+use super::content_without_relation;
 use crate::format::Outgoing;
 use crate::locks::lock_or_recover;
 use crate::matrix::SdkResult;
@@ -36,6 +36,8 @@ const HEARD_LOOK: Duration = Duration::from_millis(50);
 /// How often at most, for one that is not there any more. It leaves the send queue a moment before
 /// that is heard.
 const HEARD_LOOKS: usize = 20;
+/// Where the content of a message says which other one it belongs to.
+const RELATES_TO: &str = "m.relates_to";
 /// Of how many messages that went out it is kept what became of them.
 const WENT: usize = 500;
 
@@ -46,12 +48,12 @@ const WENT: usize = 500;
 pub(super) struct Went(Arc<Mutex<VecDeque<(OwnedTransactionId, OwnedEventId)>>>);
 
 impl Went {
-    /// Listens to the send queue of `client`, for as long as there is one.
-    pub(super) fn listen(client: &Client) -> Self {
+    /// Listens to the send queue of `client`, until the task it does that in is stopped.
+    pub(super) fn listen(client: &Client) -> (Self, rt::JoinHandle<()>) {
         let went = Self::default();
         let mut news = client.send_queue().subscribe();
         let keeps = went.clone();
-        drop(rt::spawn(async move {
+        let listens = rt::spawn(async move {
             loop {
                 match news.recv().await {
                     Ok(SendQueueUpdate {
@@ -67,8 +69,8 @@ impl Went {
                     Err(RecvError::Closed) => break,
                 }
             }
-        }));
-        went
+        });
+        (went, listens)
     }
 
     fn keep(&self, number: OwnedTransactionId, sent: OwnedEventId) {
@@ -94,13 +96,29 @@ pub(super) async fn message(
     message: &Outgoing,
     reply_to: Option<&str>,
 ) -> Result<RoomMessageEventContent> {
+    placed(
+        timeline,
+        thread,
+        content_without_relation(message)?,
+        reply_to,
+    )
+    .await
+}
+
+/// [`message`], for one that is written down already.
+pub(in crate::matrix) async fn placed(
+    timeline: &Timeline,
+    thread: Option<&str>,
+    content: RoomMessageEventContentWithoutRelation,
+    reply_to: Option<&str>,
+) -> Result<RoomMessageEventContent> {
     let thread = thread.map(event_id).transpose()?;
     let Some(reply_to) = reply_to else {
-        let mut content = content(message)?;
-        if let Some(root) = thread {
-            content.relates_to = Some(Relation::Thread(in_thread(timeline, root).await));
-        }
-        return Ok(content);
+        let relation = match thread {
+            Some(root) => Some(Relation::Thread(in_thread(timeline, root).await)),
+            None => None,
+        };
+        return Ok(content.with_relation(relation));
     };
     let reply = Reply {
         event_id: event_id(reply_to)?,
@@ -110,11 +128,31 @@ pub(super) async fn message(
         },
         add_mentions: AddMentions::Yes,
     };
-    timeline
-        .room()
-        .make_reply_event(content_without_relation(message)?, reply)
-        .await
-        .sdk()
+    let answer = timeline.room().make_reply_event(content, reply);
+    answer.await.sdk()
+}
+
+/// What a file that is sent like a [`message`] says of that conversation, and whom it mentions:
+/// those in `mentions`, and whoever is answered. For the content of its message as a whole
+/// (`extra_content`), as the send queue would load what is answered again for it.
+pub(in crate::matrix) async fn relation(
+    timeline: &Timeline,
+    thread: Option<&str>,
+    mentions: Option<Mentions>,
+    reply_to: Option<&str>,
+) -> Result<(
+    Option<serde_json::Map<String, serde_json::Value>>,
+    Option<Mentions>,
+)> {
+    let mut nothing = RoomMessageEventContentWithoutRelation::text_plain("");
+    nothing.mentions = mentions;
+    let mut message = placed(timeline, thread, nothing, reply_to).await?;
+    let mentions = message.mentions.take();
+    let serde_json::Value::Object(mut said) = serde_json::to_value(&message)? else {
+        bail!("it could not be written down");
+    };
+    said.retain(|key, _| key == RELATES_TO);
+    Ok(((!said.is_empty()).then_some(said), mentions))
 }
 
 fn event_id(id: &str) -> Result<OwnedEventId> {
@@ -228,6 +266,11 @@ async fn queued_as(timeline: &Timeline, id: &OwnedTransactionId) -> Option<Event
 
 /// `new` in the place of a message that waits to be sent and says `old`: it stays in its thread,
 /// and the answer to what it answered.
+///
+/// What only stands in a thread is not taken for an answer to the message before it: the timeline
+/// of a thread leaves out what such a one points to, the timeline of a room shows no messages of
+/// threads, and one opened around an older message shows none that wait (matrix-sdk-ui 0.21.0).
+/// As with the SDK's own way to do this, whoever is answered is not mentioned any more.
 async fn in_place_of(
     timeline: &Timeline,
     old: &TimelineItemContent,

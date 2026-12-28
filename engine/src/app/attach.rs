@@ -1650,7 +1650,12 @@ impl App {
     /// The worker could not send the first of a send's files, the one the caption (and a
     /// reply) belonged to, and so sent none: they wait again, and so does the caption,
     /// above anything written since (`App::draft_not_sent`).
-    pub(super) fn on_files_not_sent(&mut self, send: u64, reason: String) {
+    pub(super) fn on_files_not_sent(&mut self, send: u64, reason: &str) {
+        self.files_back(send, &format!("{reason}. Nothing was sent"));
+    }
+
+    /// The files of `send` wait again, with their caption. The user is told `said`.
+    fn files_back(&mut self, send: u64, said: &str) {
         // While the worker crashes, the crash's rescue gives them back with the others.
         if self.worker_crashing && self.attach.handed.contains_key(&send) {
             return;
@@ -1665,7 +1670,7 @@ impl App {
         if self.logged_out {
             self.sweep_attachments();
             // Forgets the caption too, quietly.
-            self.draft_not_sent(hand, &reason);
+            self.give_draft_back(hand, said);
             return;
         }
         // A room that was left meanwhile has no composer for them to wait in.
@@ -1680,8 +1685,8 @@ impl App {
         }
         // After the files are back: a pasted picture among them stays.
         self.sweep_attachments();
-        if !self.draft_not_sent(hand, &reason) {
-            self.show_toast(format!("{reason}. Nothing was sent"));
+        if !self.give_draft_back(hand, said) {
+            self.show_toast(said);
         }
         self.on_big_upload_send_finished(send);
     }
@@ -1760,6 +1765,45 @@ impl App {
     /// (signed out, or the session expired) clears the composer right after. The user is
     /// told how many, to attach them again.
     pub(super) fn on_files_partly_sent(&mut self, send: u64, from: usize, reason: &str) {
+        self.files_partly_back(send, from, |unsent, count| {
+            if unsent == 1 {
+                format!("{reason}: 1 of {count} files was not sent. Attach it again")
+            } else {
+                format!("{reason}: {unsent} of {count} files were not sent. Attach them again")
+            }
+        });
+    }
+
+    /// The end came while the file at `from` was put into the send queue: whether it is there is
+    /// not known, and those after it are not. All of them are dealt with as not sent, and the
+    /// user is told to look first.
+    pub(super) fn on_files_unsure(&mut self, send: u64, from: usize) {
+        if from == 0 {
+            return self.files_back(send, super::MAYBE_SENT);
+        }
+        self.files_partly_back(send, from, |unsent, count| {
+            if unsent == 1 {
+                format!(
+                    "It is not known whether the last of {count} files was sent. Look before you \
+                     attach it again"
+                )
+            } else {
+                format!(
+                    "{unsent} of {count} files were not sent, but the first of them may have been. \
+                     Look before you attach them again"
+                )
+            }
+        });
+    }
+
+    /// The files of `send` from `from` on were not sent, those before were. `said` tells of so
+    /// many out of all.
+    fn files_partly_back(
+        &mut self,
+        send: u64,
+        from: usize,
+        said: impl FnOnce(usize, usize) -> String,
+    ) {
         // The worker crashes: the crash's rescue gives back the files that were not
         // sent, and keeps them on disk. The caption went with the first file.
         if self.worker_crashing
@@ -1785,11 +1829,7 @@ impl App {
         // sent was told of on its own, and is back in the composer already.
         let unsent = count.saturating_sub(from);
         if tell {
-            self.show_toast(if unsent == 1 {
-                format!("{reason}: 1 of {count} files was not sent. Attach it again")
-            } else {
-                format!("{reason}: {unsent} of {count} files were not sent. Attach them again")
-            });
+            self.show_toast(said(unsent, count));
         }
         // The send is settled: a big upload picked after its files may start.
         self.on_big_upload_send_finished(send);
@@ -2666,6 +2706,52 @@ mod tests {
             "The connection stopped before it was sent: 1 of 3 files was not sent. Attach it \
              again"
         );
+    }
+
+    /// The session ended while a file was put into the send queue: what is not known is not
+    /// claimed, and the user is told to look before it is sent again.
+    #[test]
+    fn a_file_that_may_have_been_sent_is_not_said_to_be_lost() {
+        let scratch = Scratch::new("app-unsure");
+        let names = ["one.txt", "two.txt", "three.txt"];
+        let files = names.map(|name| scratch.file(name, b"hello"));
+        let (mut app, mut commands) = connected();
+        let mut send = |app: &mut App| {
+            let all = files.each_ref().map(|path| path.display().to_string());
+            app.on_event(InputEvent::Paste(all.join("\n")));
+            type_text(app, "the caption");
+            app.on_event(key(KeyCode::Enter));
+            assert_eq!(sent(&mut commands).len(), 1);
+            app.attach.last_send()
+        };
+        for (from, says) in [
+            (
+                1,
+                "2 of 3 files were not sent, but the first of them may have been. Look before \
+                 you attach them again",
+            ),
+            (
+                2,
+                "It is not known whether the last of 3 files was sent. Look before you attach \
+                 it again",
+            ),
+        ] {
+            let send = send(&mut app);
+            app.on_matrix(MatrixEvent::FilesUnsure { send, from });
+            assert_eq!(toast(&app), says);
+            assert!(paths(&app).is_empty() && app.composer.is_empty());
+            assert!(!app.sends_out());
+        }
+        let send = send(&mut app);
+        app.on_matrix(MatrixEvent::FilesUnsure { send, from: 0 });
+        assert_eq!(
+            toast(&app),
+            "It is not known whether this was sent. Look before you send it again: the text is \
+             back in the composer"
+        );
+        assert_eq!(app.composer.text(), "the caption");
+        assert_eq!(paths(&app).len(), 3);
+        assert!(!app.sends_out());
     }
 
     /// Files sent before a logout are numbered apart from those sent after it: a late

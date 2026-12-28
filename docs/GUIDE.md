@@ -333,6 +333,9 @@ says so at its end.
 The files wait above the message box. Add a caption if you like, then press `Enter`. The `✕` on a file, or
 `Backspace` in an empty box, takes it off again.
 
+You can go on writing at once: what you send next goes out after the files, in the
+[order you sent it](#when-a-message-does-not-go-out).
+
 A file can be as large as your server allows, and up to 100 MiB in the browser. If you close the
 browser page during a large upload, you have to attach the file again. The caption is kept, and the next start
 tells you.

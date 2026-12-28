@@ -74,6 +74,12 @@ async fn others_go_on() {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum What {
+    Text,
+    File,
+}
+
 /// How the session ends.
 #[derive(Clone, Copy, Debug)]
 enum End {
@@ -161,8 +167,8 @@ impl Stage {
     }
 }
 
-/// A text is sent, and the store, which is in `root`, has done nothing for it yet.
-async fn sent(root: &Path, limits: Limits) -> (Stage, Held) {
+/// `what` is sent, and the store, which is in `root`, has done nothing for it yet.
+async fn sent(what: What, root: &Path, limits: Limits) -> (Stage, Held) {
     let (server, taken) = server().await;
     let client = fake::client_with_databases(&server, &root.join("stores")).await;
     // As after an outage: what is queued waits, so that it is seen what the queue holds.
@@ -178,9 +184,19 @@ async fn sent(root: &Path, limits: Limits) -> (Stage, Held) {
     timeline_where(&mut events, ROOM, 1, |_| true).await;
 
     let (mut app, mut asked) = app_in(ROOM);
-    for c in WRITTEN.chars() {
-        let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
-        app.on_event(InputEvent::Key(key));
+    match what {
+        What::Text => {
+            for c in WRITTEN.chars() {
+                let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+                app.on_event(InputEvent::Key(key));
+            }
+        }
+        What::File => {
+            let file = root.join("notes.txt");
+            std::fs::write(&file, b"notes").unwrap();
+            app.on_event(InputEvent::Paste(file.display().to_string()));
+            assert_eq!(app.attachments().len(), 1);
+        }
     }
     let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
     app.on_event(InputEvent::Key(enter));
@@ -207,9 +223,9 @@ async fn sent(root: &Path, limits: Limits) -> (Stage, Held) {
     (stage, store)
 }
 
-/// A text is sent, and the session ends after `pieces` pieces of work of the store.
-async fn stopped_after(pieces: usize, end: End, root: &Path) -> Came {
-    let (mut stage, mut store) = sent(root, Limits::default()).await;
+/// `what` is sent, and the session ends after `pieces` pieces of work of the store.
+async fn stopped_after(pieces: usize, what: What, end: End, root: &Path) -> Came {
+    let (mut stage, mut store) = sent(what, root, Limits::default()).await;
     for _ in 0..pieces {
         store.one().await;
     }
@@ -247,7 +263,10 @@ async fn stopped_after(pieces: usize, end: End, root: &Path) -> Came {
         there.is_ok(),
         "the next session does not send, stopped after {pieces} pieces of work, back {back}"
     );
-    let sent = is_there(WRITTEN);
+    let sent = match what {
+        What::Text => is_there(WRITTEN),
+        What::File => is_there("notes.txt"),
+    };
     Came { queued, back, sent }
 }
 
@@ -269,19 +288,19 @@ fn folder(name: &str) -> PathBuf {
     root
 }
 
-/// Stops the session after each piece of work there is, and says after which of them the text was
+/// Stops the session after each piece of work there is, and says after which of them `what` was
 /// not where it should be: in one place.
-fn wrong_after(end: End) -> Vec<(usize, Came)> {
+fn wrong_after(what: What, end: End) -> Vec<(usize, Came)> {
     let mut wrong = Vec::new();
     for pieces in 0..MOST {
-        let root = folder(&format!("{end:?}"));
-        let came = with_a_slow_store(stopped_after(pieces, end, &root));
+        let root = folder(&format!("{what:?}-{end:?}"));
+        let came = with_a_slow_store(stopped_after(pieces, what, end, &root));
         if came.back == came.sent {
             wrong.push((pieces, came));
         }
         if came.queued {
             let _ = std::fs::remove_dir_all(&root);
-            eprintln!("{end:?}: queued after {pieces} pieces of work; wrong: {wrong:?}");
+            eprintln!("{what:?}, {end:?}: queued after {pieces} pieces of work; wrong: {wrong:?}");
             return wrong;
         }
     }
@@ -290,12 +309,17 @@ fn wrong_after(end: End) -> Vec<(usize, Came)> {
 
 #[test]
 fn a_text_is_sent_or_given_back_whenever_the_session_is_refused() {
-    assert_eq!(wrong_after(End::Refused), []);
+    assert_eq!(wrong_after(What::Text, End::Refused), []);
 }
 
 #[test]
 fn a_text_is_sent_or_given_back_whenever_the_user_quits() {
-    assert_eq!(wrong_after(End::Quit), []);
+    assert_eq!(wrong_after(What::Text, End::Quit), []);
+}
+
+#[test]
+fn a_file_is_sent_or_given_back_whenever_the_session_is_refused() {
+    assert_eq!(wrong_after(What::File, End::Refused), []);
 }
 
 /// The store is stuck, as with a full or broken disk, and the end of the session does not wait
@@ -311,7 +335,7 @@ fn a_text_the_store_is_not_done_with_is_back_and_may_have_been_sent() {
     for pieces in 0..MOST {
         let root = folder("stuck");
         let ended = with_a_slow_store(async {
-            let (mut stage, mut store) = sent(&root, limits).await;
+            let (mut stage, mut store) = sent(What::Text, &root, limits).await;
             for _ in 0..pieces {
                 store.one().await;
             }

@@ -32,14 +32,17 @@ use matrix_sdk::Client;
 use matrix_sdk::encryption::MediaEncryptionInfo;
 use matrix_sdk::ruma::events::room::message::{
     AudioInfo, AudioMessageEventContent, FileInfo, FileMessageEventContent,
-    ImageMessageEventContent, MessageType, RoomMessageEventContent, TextMessageEventContent,
-    VideoInfo, VideoMessageEventContent,
+    ImageMessageEventContent, MessageType, RoomMessageEventContentWithoutRelation,
+    TextMessageEventContent, VideoInfo, VideoMessageEventContent,
 };
 use matrix_sdk::ruma::events::room::{EncryptedFile, ImageInfo, MediaSource, ThumbnailInfo};
-use matrix_sdk::ruma::{EventId, OwnedMxcUri, UInt};
+use matrix_sdk::ruma::{OwnedMxcUri, UInt};
 use matrix_sdk_base::crypto::AttachmentEncryptor;
 use matrix_sdk_ui::timeline::Timeline;
+use tokio::sync::oneshot;
 
+use super::lanes::{Answer, Lanes, Turn};
+use super::rooms::to_send::placed;
 use super::{MatrixEvent, on_server};
 use crate::files::PickedFile;
 use crate::format::Outgoing;
@@ -208,8 +211,6 @@ pub struct BigUploads {
     /// is in the send queue is kept after its task ended, for a cancel that crossed the
     /// news of it on its way to the app.
     running: HashMap<u64, Running>,
-    /// Looks at a room's list of members before the message about a file is queued there.
-    late_members: super::late_members::LateMembers,
 }
 
 /// An upload of the session.
@@ -227,31 +228,28 @@ impl BigUploads {
             events,
             tasks: JoinSet::new(),
             running: HashMap::new(),
-            late_members: Default::default(),
         }
-    }
-
-    pub(super) fn set_late_members(&mut self, late_members: super::late_members::LateMembers) {
-        self.late_members = late_members;
     }
 
     /// Starts an upload into `timeline` (the room's, or the thread's the command was
     /// for). Another attempt at the same one stops what may be left of the last. It is
     /// noted as under way before this returns: a cancel, which the worker takes after
     /// it, then always finds the note to remove (noted by the upload's task, the note
-    /// could come after the cancel, and stay).
-    pub async fn start(&mut self, command: Started, timeline: Arc<Timeline>) {
+    /// could come after the cancel, and stay). In `lanes` the message about the file waits for what
+    /// was sent in its room before.
+    pub(super) async fn start(&mut self, command: Started, timeline: Arc<Timeline>, lanes: Lanes) {
         while self.tasks.try_join_next().is_some() {}
         self.running.retain(|_, running| {
             !running.task.is_finished() || running.control.step() == Step::Queued
         });
         if let Some(earlier) = self.running.remove(&command.upload) {
+            // Also what may wait in the lane of its room.
+            earlier.control.cancel();
             earlier.task.abort();
         }
         let client = self.client.clone();
         let events = self.events.clone();
         let under_way = self.under_way.clone();
-        let late_members = self.late_members.clone();
         let (upload, attempt) = (command.upload, command.attempt);
         under_way
             .note(Noted {
@@ -273,8 +271,15 @@ impl BigUploads {
                         state,
                     }));
                 };
-                let ready = || late_members.before_queueing(timeline.room());
-                let outcome = send(&client, &timeline, command, &tell, &control, ready).await;
+                let outcome = send(
+                    &client,
+                    &timeline,
+                    command,
+                    &tell,
+                    &control,
+                    (&lanes, &events),
+                )
+                .await;
                 if let Some(state) = control.end(outcome) {
                     // Sent or cancelled: nothing is left to tell at the next start. One
                     // that failed stays noted: its page may still go before it is tried
@@ -933,29 +938,26 @@ pub struct Started {
     pub attempt: u32,
     pub file: PickedFile,
     pub caption: Option<Outgoing>,
+    /// The thread it goes to, if it is not the room itself.
+    pub thread: Option<String>,
     pub reply_to: Option<String>,
     pub metadata: Metadata,
 }
 
-/// Uploads the file and hands the message about it to the send queue, after `ready`; or why not.
+/// Uploads the file and hands the message about it to the send queue, in the lane of its room;
+/// or why not.
 async fn send(
     client: &Client,
-    timeline: &Timeline,
+    timeline: &Arc<Timeline>,
     command: Started,
     tell: &impl Fn(BigUploadState),
-    control: &Control,
-    ready: impl AsyncFnOnce(),
+    control: &Arc<Control>,
+    (lanes, events): (&Lanes, &crate::matrix::MatrixEventTx),
 ) -> Result<(), String> {
     let room = timeline.room();
     if room.state() != matrix_sdk::RoomState::Joined {
         return Err("you are not in this room".to_owned());
     }
-    let reply_to = command
-        .reply_to
-        .as_deref()
-        .map(EventId::parse)
-        .transpose()
-        .map_err(|_| "the message it answers is not known".to_owned())?;
     // (Asked of a room that was joined just now. The file stays, to be sent again.)
     let encrypted = on_server::encrypted(room)
         .await
@@ -1008,7 +1010,7 @@ async fn send(
         .caption
         .map(super::upload::caption_content)
         .unwrap_or((None, None));
-    let mut content = RoomMessageEventContent::new(message_type(
+    let mut content = RoomMessageEventContentWithoutRelation::new(message_type(
         &gathered.big,
         gathered.size,
         source,
@@ -1018,23 +1020,47 @@ async fn send(
     if let Some(mentions) = mentions {
         content = content.add_mentions(mentions);
     }
-    ready().await;
-    // From here it goes: a cancel that comes now is answered once it is in the queue.
-    if !control.begin_queueing() {
-        return Err("cancelled".to_owned());
-    }
-    let queued = match reply_to {
-        Some(event_id) => timeline
-            .send_reply(content.into(), event_id)
-            .await
-            .map(drop),
-        None => timeline.send(content.into()).await.map(drop),
+    let (queued, was_queued) = oneshot::channel();
+    let piece = {
+        let (timeline, control) = (Arc::clone(timeline), Arc::clone(control));
+        let (thread, reply_to) = (command.thread.clone(), command.reply_to);
+        move |mut turn: Turn, mut answer: Answer| async move {
+            let content = placed(&timeline, thread.as_deref(), content, reply_to.as_deref());
+            let content = match turn.load("the message you answer", content).await {
+                Some(Ok(content)) => content,
+                Some(Err(err)) => {
+                    let _ = queued.send(Err(format!("{err:#}")));
+                    return;
+                }
+                None => return,
+            };
+            let queue = async {
+                // From here it goes: a cancel that comes now is answered once it is in the
+                // queue.
+                if !control.begin_queueing() {
+                    return Err("cancelled".to_owned());
+                }
+                let queued = timeline.send(content.into()).await;
+                queued.map(drop).map_err(|err| {
+                    tracing::warn!(why = %logsafe::kind(&err), "could not queue the message about a big file");
+                    NOT_QUEUED.to_owned()
+                })
+            };
+            if let Some(outcome) = turn.write(timeline.room(), &mut answer, queue).await {
+                let _ = queued.send(outcome);
+            }
+        }
     };
-    queued.map_err(|err| {
-        tracing::warn!(why = %logsafe::kind(&err), "could not queue the message about a big file");
-        "the message about it could not be queued".to_owned()
-    })
+    let answer = Answer::elsewhere(events.clone());
+    lanes.push(room.room_id(), command.thread, 1, answer, piece);
+    // (An error is that the session stopped, or that the room was left.)
+    was_queued
+        .await
+        .unwrap_or_else(|_| Err(NOT_QUEUED.to_owned()))
 }
+
+/// Why a file that was uploaded was not sent all the same.
+const NOT_QUEUED: &str = "the message about it could not be queued";
 
 /// Uploads what `io` gathered; a session the server does not accept is renewed once
 /// (where it can be: `refresh_access_token`) and the upload tried again.
@@ -1580,6 +1606,7 @@ mod tests {
     use std::io::Cursor;
 
     use futures::executor::block_on;
+    use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
     use matrix_sdk_base::crypto::AttachmentDecryptor;
 
     use super::*;
@@ -2400,16 +2427,18 @@ mod tests {
                 requests.iter().filter(|r| r.path.contains(what)).count()
             };
             let (events, mut told) = crate::matrix::matrix_event_channel();
+            let lanes = Lanes::new(events.clone(), Default::default(), Default::default());
             let mut uploads = BigUploads::new(client, events);
             let file = Started {
                 upload: 1,
                 attempt: 1,
                 file: picked("a.bin", "", &noise(5_000)),
                 caption: None,
+                thread: None,
                 reply_to: None,
                 metadata: Metadata::Keep,
             };
-            uploads.start(file, timeline).await;
+            uploads.start(file, timeline, lanes).await;
             let end = async {
                 loop {
                     let event = told.recv().await.expect("the worker goes on");

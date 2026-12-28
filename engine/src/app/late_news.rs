@@ -316,7 +316,16 @@ fn late(generation: u64) -> Vec<MatrixEvent> {
             reason: "the session ended".into(),
         },
         MatrixEvent::TextUnsure(1),
+        MatrixEvent::FilesUnsure { send: 1, from: 0 },
         MatrixEvent::NotSent("Could not vote: the connection stopped before it was sent".into()),
+        MatrixEvent::SendsWait {
+            room_id: a(),
+            waiting: Some(crate::matrix::Waiting {
+                messages: vec![(None, 2)],
+                first: None,
+                step: crate::matrix::LaneStep::Members,
+            }),
+        },
         MatrixEvent::BigUpload(BigUploadUpdate {
             upload: 1,
             attempt: 1,

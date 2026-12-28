@@ -35,7 +35,7 @@ use crate::rt::{self, JoinHandle};
 use crate::time::Instant;
 
 mod polls;
-mod to_send;
+pub(super) mod to_send;
 
 /// Returns `(max_timelines, idle_expiry)` for the worker's room-timeline cache. Tighter
 /// on wasm32 so a phone tab keeps fewer SDK room event caches resident at once (`A1-3`).
@@ -291,6 +291,8 @@ pub struct Timelines {
     lanes: Lanes,
     /// What became of the messages that went out lately.
     went: to_send::Went,
+    /// Has [`Self::went`] told.
+    went_listens: rt::JoinHandle<()>,
     /// How far the user has read, for what is announced late.
     read_here: super::notify::ReadHere,
     /// Has a room's send queue started once more, by the session loop.
@@ -312,12 +314,15 @@ impl Timelines {
     ) -> Self {
         let (open_tx, open_rx) = unbounded_channel();
         let late_members = super::late_members::LateMembers::default();
+        let lanes = Lanes::new(events.clone(), late_members.clone(), left.clone());
+        let (went, went_listens) = to_send::Went::listen(&client);
         Self {
             media: super::media::Media::new(client.clone(), events.clone()),
             previews: super::previews::Previews::new(client.clone(), events.clone()),
             member_fetches: rt::JoinSet::new(),
             uploads: super::upload::Uploads::new(client.clone(), events.clone()),
-            went: to_send::Went::listen(&client),
+            went,
+            went_listens,
             big_uploads: super::big_upload::BigUploads::new(client.clone(), events.clone()),
             client,
             cache: VecDeque::new(),
@@ -352,7 +357,7 @@ impl Timelines {
             edit_history: None,
             actions: rt::JoinSet::new(),
             lookups: rt::JoinSet::new(),
-            lanes: Lanes::new(late_members.clone(), left.clone()),
+            lanes,
             left,
             direct_chats: Default::default(),
             late_members,
@@ -388,8 +393,6 @@ impl Timelines {
         mut self,
         late_members: super::late_members::LateMembers,
     ) -> Self {
-        self.uploads.set_late_members(late_members.clone());
-        self.big_uploads.set_late_members(late_members.clone());
         self.lanes.set_late_members(late_members.clone());
         self.late_members = late_members;
         self
@@ -509,6 +512,15 @@ impl Timelines {
             } else {
                 break;
             }
+        }
+    }
+
+    /// Opens every room and thread that something was sent in and that is not open yet.
+    #[cfg(test)]
+    pub(super) async fn settle_builds(&mut self) {
+        while !self.pending_builds.is_empty() {
+            let opened = self.next_opened().await.expect("it is told");
+            self.on_opened(opened).await;
         }
     }
 
@@ -713,6 +725,7 @@ impl Timelines {
         }
         self.actions.abort_all();
         self.lookups.abort_all();
+        self.went_listens.abort();
         self.unread_flags.stop();
     }
 }
@@ -783,7 +796,7 @@ impl Timelines {
         // Left here, and brought back looking joined by a sync answer that was on its
         // way (see `super::left`): as gone as it was before that answer came.
         if room.state() == matrix_sdk::RoomState::Joined && self.left.gone(&room) {
-            bail!("you are not in this room any more");
+            bail!(NOT_IN_THIS_ROOM);
         }
         Ok(room)
     }
@@ -1069,30 +1082,6 @@ impl Timelines {
         }
     }
 
-    /// A [`MatrixCmd::SendFiles`] that could not even start is answered like one whose
-    /// first file could not be sent: the files go back to the composer, and the app
-    /// knows that they are not being read. Those that waited their turn are no longer
-    /// noted as waiting.
-    /// Only the events are held over the wait: the timelines may hold work that is not
-    /// to be shared between threads (`PendingTimelineWork`).
-    fn files_not_sent(
-        &self,
-        send: u64,
-        err: &str,
-        noted: Option<super::big_upload::SentNotes>,
-    ) -> impl Future<Output = ()> + use<> {
-        tracing::warn!("files could not be sent");
-        let _ = self.events.send(MatrixEvent::FilesNotSent {
-            send,
-            reason: format!("Could not send: {err}"),
-        });
-        async move {
-            if let Some(noted) = noted {
-                noted.forget_all().await;
-            }
-        }
-    }
-
     /// Runs `work` in the background and reports a failure to the user.
     fn spawn<F>(&mut self, what: &'static str, work: F)
     where
@@ -1181,7 +1170,7 @@ impl Timelines {
         F: FnOnce(Turn, Arc<Timeline>, Answer) -> Fut + SendOutsideWasm + 'static,
         Fut: Future<Output = ()> + SendOutsideWasm + 'static,
     {
-        self.in_lane_with(None, room_id, answer, work);
+        self.in_lane_through(None, room_id, answer, work);
     }
 
     /// [`Self::in_lane`], through the timeline the user looks at (see [`Self::shown_detached`]).
@@ -1190,28 +1179,69 @@ impl Timelines {
         F: FnOnce(Turn, Arc<Timeline>, Answer) -> Fut + SendOutsideWasm + 'static,
         Fut: Future<Output = ()> + SendOutsideWasm + 'static,
     {
-        self.in_lane_with(self.shown_detached(room_id), room_id, answer, work);
+        self.in_lane_through(self.shown_detached(room_id), room_id, answer, work);
     }
 
-    fn in_lane_with<F, Fut>(
+    fn in_lane_through<F, Fut>(
         &mut self,
         detached: Option<Arc<Timeline>>,
         room_id: &str,
-        mut answer: Answer,
+        answer: Answer,
         work: F,
     ) where
         F: FnOnce(Turn, Arc<Timeline>, Answer) -> Fut + SendOutsideWasm + 'static,
         Fut: Future<Output = ()> + SendOutsideWasm + 'static,
     {
-        // Both asked before a timeline is opened for something that is not sent then.
+        let refused = self.enter_lane(
+            detached,
+            room_id,
+            1,
+            answer,
+            move |turn, timeline, answer| async move {
+                match timeline {
+                    Ok(timeline) => work(turn, timeline, answer).await,
+                    Err(why) => answer.refuse(why),
+                }
+            },
+        );
+        // It says why, as it goes.
+        drop(refused);
+    }
+
+    /// Puts `work` into the lane of the room `room_id`. It gets the timeline `detached`, or the
+    /// live one (or the thread's, see [`Self::in_lane`]) once that is there, or why it is not.
+    /// `answer` comes back at once if the room takes nothing, and says why. (`messages` is how many
+    /// it is to the user.)
+    fn enter_lane<F, Fut>(
+        &mut self,
+        detached: Option<Arc<Timeline>>,
+        room_id: &str,
+        messages: usize,
+        mut answer: Answer,
+        work: F,
+    ) -> Option<Answer>
+    where
+        F: FnOnce(Turn, Result<Arc<Timeline>, String>, Answer) -> Fut + SendOutsideWasm + 'static,
+        Fut: Future<Output = ()> + SendOutsideWasm + 'static,
+    {
+        // All asked before a timeline is opened for something that is not sent then.
         let room = match self.room(room_id) {
-            Ok(room) => room.room_id().to_owned(),
-            Err(err) => return answer.refuse(format!("{err:#}")),
+            Ok(room) if is_joined(&room, &self.left) => room.room_id().to_owned(),
+            Ok(_) => {
+                answer.not_sent(Why::Because(NOT_IN_THIS_ROOM.to_owned()));
+                return Some(answer);
+            }
+            Err(err) => {
+                answer.not_sent(Why::Because(format!("{err:#}")));
+                return Some(answer);
+            }
         };
-        if let Some(why) = self.lanes.is_closed(&room) {
-            return answer.owe(why);
+        if let Some(why) = self.lanes.refuses(&room) {
+            answer.not_sent(why);
+            return Some(answer);
         }
-        let key = threads::key(room_id, self.thread.as_deref());
+        let root = self.thread.clone();
+        let key = threads::key(room_id, root.as_deref());
         let timeline = match detached.or_else(|| self.cached(&key)) {
             Some(timeline) => Wanted::Here(timeline),
             None => {
@@ -1220,19 +1250,24 @@ impl Timelines {
                 Wanted::Opening(opened)
             }
         };
-        self.lanes
-            .push(&room, answer, move |mut turn, answer| async move {
+        self.lanes.push(
+            &room,
+            root,
+            messages,
+            answer,
+            move |mut turn, answer| async move {
                 let timeline = match timeline {
-                    Wanted::Here(timeline) => Some(Ok(timeline)),
-                    Wanted::Opening(opened) => turn.ready(opened).await.and_then(Result::ok),
+                    Wanted::Here(timeline) => Ok(timeline),
+                    Wanted::Opening(opened) => match turn.ready(opened).await {
+                        Some(Ok(opened)) => opened,
+                        // The session stopped, which the answer says.
+                        Some(Err(_)) | None => return,
+                    },
                 };
-                match timeline {
-                    Some(Ok(timeline)) => work(turn, timeline, answer).await,
-                    Some(Err(why)) => answer.refuse(why),
-                    // The session stopped, which the answer says.
-                    None => {}
-                }
-            });
+                work(turn, timeline, answer).await;
+            },
+        );
+        None
     }
 
     /// The answer of something that has no text to give back. `failed` begins what is said if it
@@ -1242,7 +1277,9 @@ impl Timelines {
             Why::Stopped => MatrixEvent::NotSent(format!(
                 "{failed}: the connection stopped before it was sent"
             )),
-            Why::Unsure => MatrixEvent::NotSent(format!("It is not known whether {what} was sent")),
+            Why::Unsure => MatrixEvent::NotSent(format!(
+                "It is not known whether {what} was sent. Look before you send it again"
+            )),
             Why::Because(why) => MatrixEvent::ActionFailed(format!("{failed}: {why}")),
         })
     }
@@ -2937,16 +2974,24 @@ impl Timelines {
                 // Files that waited their turn: their notes go as they go on, or are
                 // refused.
                 let noted = (!noted.is_empty()).then(|| self.big_uploads.sent_notes(noted));
-                let reply_to = match reply_to.map(EventId::parse).transpose() {
-                    Ok(reply_to) => reply_to,
-                    Err(_) => return self.files_not_sent(send, "invalid event id", noted).await,
-                };
-                match self.timeline(&room_id).await {
-                    Ok(timeline) => {
-                        self.uploads
-                            .send(send, timeline, files, metadata, caption, reply_to, noted);
+                let messages = files.len();
+                let batch = self.uploads.batch(super::upload::Sent {
+                    send,
+                    files,
+                    metadata,
+                    caption,
+                    thread: self.thread.clone(),
+                    reply_to,
+                    noted: noted.clone(),
+                });
+                let answer = batch.answer();
+                let work = |turn, timeline, answer| batch.run(turn, timeline, answer);
+                if let Some(refused) = self.enter_lane(None, &room_id, messages, answer, work) {
+                    // The app is told once their notes are gone.
+                    if let Some(noted) = noted {
+                        noted.forget_all().await;
                     }
-                    Err(err) => self.files_not_sent(send, &format!("{err:#}"), noted).await,
+                    drop(refused);
                 }
             }
             MatrixCmd::BigUpload(BigUploadCmd::Start {
@@ -2964,10 +3009,12 @@ impl Timelines {
                         attempt,
                         file,
                         caption,
+                        thread: self.thread.clone(),
                         reply_to,
                         metadata,
                     };
-                    self.big_uploads.start(start, timeline).await;
+                    let lanes = self.lanes.clone();
+                    self.big_uploads.start(start, timeline, lanes).await;
                 }
                 Err(err) => {
                     tracing::warn!(why = %logsafe::kind_any(&err), "no timeline for a big upload");
@@ -3227,6 +3274,9 @@ where
 fn start_queue(queues: &super::send_retry::Asks, timeline: &Timeline) {
     let _ = queues.send(vec![timeline.room().room_id().to_owned()]);
 }
+
+/// Why nothing is sent in a room that was left, or that we are not in yet.
+pub(super) const NOT_IN_THIS_ROOM: &str = "you are not in this room any more";
 
 /// What `Retry` and `Discard` say when what failed has gone out or gone since.
 const NOTHING_WAITS: &str = "nothing waits to be sent here any more";
@@ -12949,6 +12999,7 @@ pub(super) mod tests {
                     noted: vec![101, 102, 103],
                 })
                 .await;
+            timelines.settle_builds().await;
             let reaches = |count: Arc<AtomicUsize>, most: usize| async move {
                 let there = async {
                     while count.load(Ordering::SeqCst) < most {
@@ -13101,6 +13152,7 @@ pub(super) mod tests {
                 timelines.handle(command).await;
             }
         }
+        timelines.settle_builds().await;
         typed(&mut app, "something new");
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {

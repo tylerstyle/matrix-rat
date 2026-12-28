@@ -147,6 +147,7 @@ pub use recovery::{Recovered, RecoveryKey, RecoveryOutcome};
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use keyring::KeyringError;
 pub use keywords::{KeywordsCmd, KeywordsEvent, MAX_KEYWORDS, shown_keywords};
+pub use lanes::{Step as LaneStep, Waiting};
 #[cfg(any(test, feature = "fuzzing"))]
 pub use manage::RoomSettingsPower;
 pub use manage::{
@@ -1564,7 +1565,8 @@ pub enum MatrixEvent {
     /// which keeps its own copy (a later file that could not be was told of by
     /// [`MatrixEvent::FileOfSend`]): none of them is needed on disk any more. Every
     /// `SendFiles` is answered by
-    /// this, by [`MatrixEvent::FilesNotSent`] or by [`MatrixEvent::FilesPartlySent`].
+    /// this, by [`MatrixEvent::FilesNotSent`], by [`MatrixEvent::FilesPartlySent`] or by
+    /// [`MatrixEvent::FilesUnsure`].
     FilesSent(u64),
     /// A [`MatrixCmd::SendFiles`] stopped part-way (the session ended) after its first
     /// file, with the caption and the reply, was in the send queue: what is there goes
@@ -1589,10 +1591,22 @@ pub enum MatrixEvent {
     /// queue, and that took too long to wait for: it may go out with the next session. Its text
     /// goes back to its conversation all the same.
     TextUnsure(u64),
+    /// The same for a [`MatrixCmd::SendFiles`]: its file at `from`, counted from the first, was
+    /// being put into the send queue. Those before it are there, and those after it are not.
+    FilesUnsure {
+        send: u64,
+        from: usize,
+    },
     /// The session ended before something was in the send queue that has no text to go back to a
     /// conversation (a vote, say), and this says so. What failed for another reason is an
     /// [`Self::ActionFailed`].
     NotSent(String),
+    /// What was sent in a room waits for longer than a moment before it is in the send queue,
+    /// and for what; or (`None`) no longer. The last one counts.
+    SendsWait {
+        room_id: String,
+        waiting: Option<Waiting>,
+    },
     /// How a [`MatrixCmd::BigUpload`] goes.
     BigUpload(BigUploadUpdate),
     /// At the start of a session: big uploads that were under way when the last page of
@@ -2057,7 +2071,11 @@ impl MatrixEvent {
                 vec![Some(format!("send {send}")), text(reason)],
             ),
             Self::TextUnsure(send) => ("TextUnsure", vec![Some(format!("send {send}"))]),
+            Self::FilesUnsure { from, .. } => ("FilesUnsure", vec![Some(format!("from {from}"))]),
             Self::NotSent(said) => ("NotSent", vec![text(said)]),
+            Self::SendsWait { room_id, waiting } => {
+                ("SendsWait", vec![id(room_id), Some(format!("{waiting:?}"))])
+            }
             // A failure's reason may be the server's words: its `Debug` leaves it out.
             Self::BigUpload(update) => ("BigUpload", vec![Some(format!("{update:?}"))]),
             // The rooms and the names are the user's.
@@ -4012,7 +4030,7 @@ impl Worker {
             self.emit(MatrixEvent::BigUploadsInterrupted { uploads, more });
         }
         let direct_chats = own_lists::DirectChats::default();
-        let mut timelines = rooms::Timelines::new(
+        let timelines = rooms::Timelines::new(
             client.clone(),
             self.events.clone(),
             ignored.clone(),
@@ -4027,6 +4045,9 @@ impl Worker {
         .with_unfenced(self.unfenced.clone())
         .with_read_here(read_here)
         .with_queues(send_retries.asks());
+        // On the heap: whatever this loop holds itself is on the stack below every command it
+        // handles.
+        let mut timelines = Box::new(timelines);
         let mut people_mgr = people::People::start(
             client.clone(),
             self.events.clone(),
@@ -6463,9 +6484,10 @@ impl Owed {
         }
     }
 
-    fn give(mut self, answer: MatrixEvent) {
-        self.owed = None;
-        let _ = self.events.send(answer);
+    /// Of something that says by itself what becomes of it: it is only counted.
+    fn nothing(events: crate::matrix::MatrixEventTx) -> Self {
+        events.answer_owed();
+        Self { events, owed: None }
     }
 
     /// From here on, stopping the work answers nothing.
@@ -8830,6 +8852,19 @@ mod tests {
             reason: "notes.txt: stopped".into(),
         };
         assert_eq!(format!("{event:?}"), "FilesPartlySent(from 1)");
+        let event = MatrixEvent::FilesUnsure { send: 3, from: 1 };
+        assert_eq!(format!("{event:?}"), "FilesUnsure(from 1)");
+        let event = MatrixEvent::SendsWait {
+            room_id: "!secret:example.org".to_owned(),
+            waiting: Some(Waiting {
+                messages: vec![(None, 2), (Some("$secret".to_owned()), 1)],
+                first: Some("$secret".to_owned()),
+                step: LaneStep::Reading("secret.jpg".to_owned()),
+            }),
+        };
+        let shown = format!("{event:?}");
+        assert!(shown.contains("3 for Reading"), "{shown}");
+        assert!(!shown.contains("secret"), "{shown}");
         // One file of a send: which place, and whether it goes, never its name.
         for (result, told) in [
             (Ok(()), "ok: true"),

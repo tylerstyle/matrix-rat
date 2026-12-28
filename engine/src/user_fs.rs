@@ -61,7 +61,7 @@ const MAX_SYMLINK_HOPS: usize = 16;
 
 /// Size of one chunk a worker read asks for (`upload::prepare_as_with_progress`). One
 /// `read()` of a file on a network mount returns once the whole chunk has arrived (or the
-/// file ends), so the idle bound below is in effect "one 64 KiB chunk every 30 s".
+/// file ends), so the idle bound below is in effect "one 64 KiB chunk within that time".
 pub(crate) const READ_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Progress (4 KiB) that resets the chunk-read idle timer. Reads ask for
@@ -96,15 +96,15 @@ pub(crate) struct ReadBounds {
 
 impl ReadBounds {
     /// Bounds for uploading a user file from disk (`matrix/upload.rs`): 5 s open/stat
-    /// hang check; then one 64 KiB chunk every 30 s at least (about 2.2 KB/s), and the
-    /// whole file within 30 min (about 55 KB/s for a 100 MB file); 30 s to decode.
-    pub(crate) const fn for_upload() -> Self {
+    /// hang check; then one 64 KiB chunk every `idle_timeout` at least, and the whole file
+    /// within 30 min (about 55 KB/s for a 100 MB file); `decode_timeout` to decode.
+    pub(crate) const fn for_upload(idle_timeout: Duration, decode_timeout: Duration) -> Self {
         Self {
             open_timeout: Duration::from_secs(5),
-            idle_timeout: Duration::from_secs(30),
+            idle_timeout,
             min_progress_bytes: MIN_READ_PROGRESS_BYTES,
             max_total: Duration::from_secs(30 * 60),
-            decode_timeout: Duration::from_secs(30),
+            decode_timeout,
         }
     }
 

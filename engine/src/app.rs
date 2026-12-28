@@ -69,6 +69,7 @@ mod samples;
 mod saved;
 pub mod search;
 mod selected;
+mod sends_wait;
 mod spaces;
 mod text_field;
 mod thread;
@@ -1179,6 +1180,8 @@ pub struct App {
     pub(crate) waited: waited::ToTell,
     /// What waits to be sent now, in whichever room.
     pub(crate) queued: queued::Seen,
+    /// What waits before it is in the send queue, for longer than a moment.
+    pub(crate) sends_wait: sends_wait::SendsWait,
     /// What of the unsent text is in the store, to have it back after a restart.
     drafts: drafts::Drafts,
     /// Offline drafts held outside `Drafts` so session resets (`NeedReauth`, `NeedLogin`,
@@ -1754,6 +1757,7 @@ impl App {
             big_uploads: Default::default(),
             waited: Default::default(),
             queued: Default::default(),
+            sends_wait: Default::default(),
             drafts: Default::default(),
             offline_drafts: Default::default(),
             explicit_logout: false,
@@ -4314,6 +4318,7 @@ impl App {
     /// modals). Returns which unsent work (files and/or text) was rescued.
     pub(crate) fn clear_in_flight_for_restart(&mut self) -> RestartRescue {
         self.saving.clear();
+        self.sends_wait.clear();
         self.confirm_large = None;
         self.timeline.loading_older = false;
         self.timeline.loading_newer = false;
@@ -4639,6 +4644,7 @@ impl App {
             big_uploads,
             waited,
             queued,
+            sends_wait,
             drafts,
             offline_drafts,
             #[cfg(not(target_family = "wasm"))]
@@ -4874,6 +4880,7 @@ impl App {
         big_uploads.clear();
         *waited = Default::default();
         *queued = Default::default();
+        sends_wait.clear();
         drafts.clear();
         offline_drafts.clear_owner_if_empty();
         *unread = Default::default();
@@ -8283,7 +8290,7 @@ impl App {
             MatrixEvent::Verification(update) => self.on_verification(update),
             MatrixEvent::CrossSigningSetUp(result) => self.on_cross_signing_set_up(result),
             MatrixEvent::UploadLimit(bytes) => self.attach.limit = Some(bytes),
-            MatrixEvent::FilesNotSent { send, reason } => self.on_files_not_sent(send, reason),
+            MatrixEvent::FilesNotSent { send, reason } => self.on_files_not_sent(send, &reason),
             MatrixEvent::FileOfSend { send, at, result } => {
                 self.on_file_of_send(send, at, result);
             }
@@ -8291,6 +8298,7 @@ impl App {
             MatrixEvent::FilesPartlySent { send, from, reason } => {
                 self.on_files_partly_sent(send, from, &reason);
             }
+            MatrixEvent::FilesUnsure { send, from } => self.on_files_unsure(send, from),
             MatrixEvent::TextQueued(send) => self.draft_queued(drafts::Hand::Text(send)),
             // While the worker crashes, the crash's rescue gives it back with the others.
             MatrixEvent::TextNotSent { .. } | MatrixEvent::TextUnsure(_)
@@ -8304,6 +8312,7 @@ impl App {
             // Whoever logged out was asked before, and the login form is there by now.
             MatrixEvent::NotSent(_) if self.logged_out => {}
             MatrixEvent::NotSent(said) => self.show_toast(said),
+            MatrixEvent::SendsWait { room_id, waiting } => self.on_sends_wait(room_id, waiting),
             MatrixEvent::BigUpload(update) => self.on_big_upload(update),
             MatrixEvent::BigUploadsInterrupted { uploads, more } => {
                 self.on_big_uploads_interrupted(uploads, more);

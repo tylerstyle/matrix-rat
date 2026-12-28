@@ -581,7 +581,16 @@ samples! {
         reason: text("Could not send"),
     }];
     TextUnsure => |asked| vec![MatrixEvent::TextUnsure(sent(asked))];
+    FilesUnsure => |asked| vec![MatrixEvent::FilesUnsure { send: files(asked), from: 0 }];
     NotSent => |_| vec![MatrixEvent::NotSent(text("Could not vote"))];
+    SendsWait => |asked| vec![MatrixEvent::SendsWait {
+        room_id: draft_scope(asked).0,
+        waiting: Some(crate::matrix::Waiting {
+            messages: vec![(None, 2)],
+            first: None,
+            step: crate::matrix::LaneStep::Reading(text("holiday.jpg")),
+        }),
+    }];
     BigUpload => |asked| {
         let (upload, attempt) = asked
             .last(|command| match command {
