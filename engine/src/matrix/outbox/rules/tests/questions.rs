@@ -473,33 +473,23 @@ fn a_room_that_is_on_is_looked_at_every_minute() {
 #[test]
 fn a_store_that_cannot_be_read_is_asked_again_after_a_minute() {
     let mut world = World::calm();
-    for lost in [false, true] {
-        world.hear(Input::Changed(here()));
-        let (number, _) = world.asked_what_waits().remove(0);
-        if lost {
-            // Nothing comes back at all.
-            world.wait(LOOK_TAKES);
-        } else {
-            world.hear(Input::Waiting {
-                number,
-                found: None,
-                still: vec![],
-            });
-        }
-        assert!(world.is_on(&here()), "nothing says that it is empty");
-        world.wait(LOOK - MOMENT);
-        assert_eq!(world.asked, []);
-        world.wait(MOMENT);
-        world.is_looked_up(Queue::Ready);
-        assert_eq!(world.asked, []);
-        // Too late.
-        world.hear(Input::Waiting {
-            number,
-            found: Some(BTreeMap::new()),
-            still: vec![],
-        });
-        assert!(world.is_on(&here()));
-    }
+    world.hear(Input::Changed(here()));
+    let (number, _) = world.asked_what_waits().remove(0);
+    let look = |found| Input::Waiting {
+        number,
+        found,
+        still: vec![],
+    };
+    world.hear(look(None));
+    assert!(world.is_on(&here()), "nothing says that it is empty");
+    world.wait(LOOK - MOMENT);
+    assert_eq!(world.asked, []);
+    world.wait(MOMENT);
+    world.is_looked_up(Queue::Ready);
+    assert_eq!(world.asked, []);
+    // Too late.
+    world.hear(look(Some(BTreeMap::new())));
+    assert!(world.is_on(&here()));
 }
 
 /// The look for one room came to nothing, and was then no longer needed. Meanwhile another room was
@@ -523,18 +513,6 @@ fn somebody_is_woken_for_a_look_that_had_to_wait() {
     let looks = world.asked_what_waits();
     assert_eq!(looks.len(), 1);
     assert_eq!(looks[0].1, [here()]);
-}
-
-/// Nobody is woken in a pause, so it is noticed only afterwards that no answer came.
-#[test]
-fn a_look_without_an_answer_is_asked_again_a_minute_after_its_time_was_up() {
-    let mut world = World::calm();
-    world.hear(Input::Changed(here()));
-    assert_eq!(world.asked_what_waits().len(), 1);
-    world.hear(Input::Paused);
-    world.wait(LOOK_TAKES + LOOK);
-    world.hear(Input::Resumed);
-    assert_eq!(world.asked_what_waits().len(), 1);
 }
 
 #[test]
@@ -604,4 +582,23 @@ fn a_pause_that_never_was_has_no_end() {
     let mut world = World::calm();
     world.hear(Input::Resumed);
     assert_eq!(world.says(), "goes");
+}
+
+/// A big account, and a store that has a lot to write at the moment.
+#[test]
+fn a_look_into_the_queues_counts_however_long_it_takes() {
+    let mut world = World::new();
+    world.hear(Input::Began);
+    world.hear(Input::Answered);
+    world.hear(Input::List(true));
+    let (number, _) = world.asked_what_waits().remove(0);
+    world.wait(seconds(300));
+    assert_eq!(world.asked_what_waits(), [], "one after the other");
+    world.hear(Input::Waiting {
+        number,
+        found: Some(BTreeMap::from([(here(), Queue::Ready)])),
+        still: vec![],
+    });
+    world.people_are_known();
+    assert!(world.is_on(&here()));
 }

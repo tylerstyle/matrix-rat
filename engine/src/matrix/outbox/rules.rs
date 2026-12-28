@@ -43,8 +43,6 @@ const LONGEST_FOR_THE_LIST: Duration = LONGEST.saturating_sub(ANSWER);
 /// has already. More often would not do: with a store that fails, the same message would be sent
 /// again and again.
 const LOOK: Duration = Duration::from_secs(60);
-/// How long a look into the queues is waited for. It reads the store on this machine.
-const LOOK_TAKES: Duration = Duration::from_secs(30);
 
 /// How long a room waits for its people before the user is told. Most of the time it is over before
 /// anybody could read it.
@@ -114,11 +112,10 @@ struct Look {
     not_before: Option<Instant>,
 }
 
-/// A look that is under way.
+/// A look that is under way, for as long as it takes: a big store may take long, and asked a second
+/// time it would not be faster.
 struct LookAsked {
     number: u64,
-    /// It is not waited for any longer.
-    until: Instant,
     everywhere: bool,
 }
 
@@ -336,7 +333,6 @@ impl Rules {
         }
         self.look.asked = Some(LookAsked {
             number: self.news,
-            until: now + LOOK_TAKES,
             everywhere,
         });
         Some(Question::Waiting {
@@ -347,11 +343,9 @@ impl Rules {
         })
     }
 
-    /// Waits no longer for the answers whose time is up at `now`, whether or not they ever come.
+    /// Waits no longer for the answers about people whose time is up at `now`, whether or not they
+    /// ever come.
     fn gives_up(&mut self, now: Instant) {
-        if let Some(asked) = self.look.asked.take_if(|asked| asked.until <= now) {
-            self.looks_later(asked.everywhere, asked.until);
-        }
         for room in self.rooms.values_mut() {
             match room.devices.gives_up(now) {
                 Some(GivenUp::Silent(number)) => self.silent = self.silent.max(number),
@@ -359,12 +353,6 @@ impl Rules {
             }
             room.members.gives_up(now);
         }
-    }
-
-    /// A look came to nothing at `then`.
-    fn looks_later(&mut self, everywhere: bool, then: Instant) {
-        self.look.everywhere |= everywhere;
-        self.look.not_before = Some(then + LOOK);
     }
 
     /// Which switches the owner has to turn now: the rooms, and whether each goes on. It turns them
@@ -473,10 +461,6 @@ impl Rules {
         if self.held_with_all(fenced).is_some() {
             return None;
         }
-        let look = [
-            self.look.asked.as_ref().map(|asked| asked.until),
-            self.look.not_before,
-        ];
         let on = self.rooms.values().filter_map(|room| room.on.as_ref());
         let on = on.map(|on| Some(on.look_at));
         // Each question, whatever has become of its room: that a server is silent matters to all.
@@ -485,6 +469,7 @@ impl Rules {
             room.queue == Queue::Ready && (room.on.is_none() || room.has_waited_long_enough())
         });
         let waiting = waiting.flat_map(|room| self.next_in(room, now));
+        let look = [self.look.not_before];
         let times = look.into_iter().chain(on).chain(asked).chain(waiting);
         times.flatten().filter(|at| *at > now).min()
     }
@@ -719,7 +704,8 @@ impl Rules {
             return;
         };
         let Some(mut found) = found else {
-            self.looks_later(asked.everywhere, now);
+            self.look.everywhere |= asked.everywhere;
+            self.look.not_before = Some(now + LOOK);
             return;
         };
         // Nobody knows why, as the news were lost: these wait as after many failures.

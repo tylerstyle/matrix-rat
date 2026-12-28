@@ -215,8 +215,8 @@ pub(super) enum Input {
     /// What lies in the queues. A room that the user is not in is left out, and that is to be looked
     /// at last: [`Self::Left`] says nothing of a room that is not known here yet.
     ///
-    /// Only one such question is under way at a time, and what comes for an earlier one is not looked
-    /// at: a queue that was empty since would count as full again.
+    /// Only one such question is under way at a time, for as long as it takes. So it always has to be
+    /// answered, also when whoever looks breaks down: with `found: None`.
     Waiting {
         number: u64,
         /// `None`: the store could not be read.

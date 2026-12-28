@@ -179,21 +179,17 @@ impl Model {
         session
     }
 
-    /// The looks into the queues that were answered in time: where the question is, and where the
-    /// answer.
+    /// The looks into the queues that were answered: where the question is, and where the answer.
     fn looks(&self) -> Vec<(usize, usize)> {
         let mut looks = Vec::new();
-        let mut open: Option<(usize, Instant, u64)> = None;
-        for (index, at, event) in self.events() {
+        let mut open: Option<(usize, u64)> = None;
+        for (index, _, event) in self.events() {
             match event {
                 Event::Asked(Question::Waiting { number, .. }) => {
-                    open = Some((index, at, *number));
+                    open = Some((index, *number));
                 }
                 Event::Heard(Input::Waiting { number, .. }) => {
-                    let is_it = |(_, asked_at, asked): &mut (usize, Instant, u64)| {
-                        asked == number && at < *asked_at + LOOK_TAKES
-                    };
-                    if let Some((asked, ..)) = open.take_if(is_it) {
+                    if let Some((asked, _)) = open.take_if(|(_, asked)| asked == number) {
                         looks.push((asked, index));
                     }
                 }
@@ -207,14 +203,14 @@ impl Model {
     fn is_looking(&self, now: Instant) -> bool {
         let asked = |event: &Event| matches!(event, Event::Asked(Question::Waiting { .. }));
         let last = self.events().rev().find(|(_, _, event)| asked(event));
-        let Some((last, asked_at, _)) = last else {
+        let Some((last, ..)) = last else {
             return false;
         };
         let answered = self.looks().into_iter().find(|(asked, _)| *asked == last);
         match answered.map(|(_, heard)| &self.history[heard]) {
             Some((_, Event::Heard(Input::Waiting { found: Some(_), .. }))) => false,
             Some((at, _)) => now < *at + LOOK,
-            None => now < asked_at + LOOK_TAKES + LOOK,
+            None => true,
         }
     }
 
