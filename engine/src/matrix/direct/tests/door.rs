@@ -120,6 +120,7 @@ async fn what_may_not_go_out_is_refused_at_once() {
                 "{label}"
             );
             assert_eq!(stage.door.check_live(&room), Err(blocked), "{label}");
+            assert_eq!(stage.door.check_begin(&room), Err(blocked), "{label}");
             // (Which room it is does not matter to what is asked for the session alone.)
             let session = match blocked {
                 Blocked::NotJoined => Ok(()),
@@ -136,9 +137,19 @@ async fn after_the_end_of_the_session_nothing_opens_the_door_again() {
     let stage = Stage::quick().await;
     stage.door.pause();
     stage.door.end();
-    stage.door.resume();
-    stage.door.sync_is(true);
+    stage.door.resume(1);
+    stage.door.sync_is(true, 1);
     assert_eq!(stage.door.check_session(), Err(Blocked::Over));
+}
+
+/// What takes its time before it can be sent may begin while the page is paused.
+#[tokio::test]
+async fn a_pause_does_not_keep_anything_from_being_made_ready() {
+    let stage = Stage::quick().await;
+    let room = stage.room(SECRET);
+    stage.door.pause();
+    assert_eq!(stage.door.check_live(&room), Err(Blocked::Paused));
+    assert_eq!(stage.door.check_begin(&room), Ok(()));
 }
 
 /// When a page comes back, what it had under way goes on before the session does.
@@ -150,7 +161,7 @@ async fn the_end_of_a_pause_is_waited_for_but_not_for_ever() {
     {
         let mut waits = pin!(stage.door.before_direct(&room, LONG));
         assert!(now(waits.as_mut()).await.is_none(), "it went while paused");
-        stage.door.resume();
+        stage.door.resume(1);
         let goes = tokio::time::timeout(Duration::from_secs(5), waits).await;
         assert_eq!(goes.expect("the end of the pause was not heard"), Ok(()));
     }
@@ -181,7 +192,7 @@ async fn a_pause_that_begins_while_the_door_waits_holds_as_well() {
     assert!(!waits.is_finished(), "it went while paused");
     assert_eq!(stage.asked(from), 0, "somebody was asked for while paused");
     let resumed = Instant::now();
-    stage.door.resume();
+    stage.door.resume(1);
     assert_eq!(waits.await.unwrap(), Ok(()));
     assert_eq!(stage.asked(from), 1);
     let took = resumed.elapsed();
@@ -271,14 +282,14 @@ async fn the_list_is_waited_for_once_in_an_outage_and_once_when_it_ends() {
     assert!(took().await >= half, "at the start");
     assert!(took().await < half, "a second message waited again");
     for through in [true, false, true] {
-        stage.door.sync_is(through);
+        stage.door.sync_is(through, 0);
         assert!(took().await >= half, "through: {through}");
         // (The loop says so at each of its turns.)
-        stage.door.sync_is(through);
+        stage.door.sync_is(through, 0);
         assert!(took().await < half, "through: {through}, told again");
     }
     stage.door.pause();
-    stage.door.resume();
+    stage.door.resume(1);
     assert!(took().await >= half, "after a pause");
 }
 
@@ -294,14 +305,92 @@ async fn devices_are_asked_for_once_in_an_outage_and_once_when_it_ends() {
     };
     assert_eq!([asked().await, asked().await], [1, 0], "at the start");
     for through in [true, false, true] {
-        stage.door.sync_is(through);
+        stage.door.sync_is(through, 0);
         assert_eq!([asked().await, asked().await], [1, 0], "{through}");
-        stage.door.sync_is(through);
+        stage.door.sync_is(through, 0);
         assert_eq!(asked().await, 0, "{through}, told again");
     }
     stage.door.pause();
-    stage.door.resume();
+    stage.door.resume(1);
     assert_eq!([asked().await, asked().await], [1, 0], "after a pause");
+}
+
+/// A pause ends with a start of the sync. What the loop says of that at its next turn is no news,
+/// and what was asked for in between holds until the sync has answers.
+#[tokio::test]
+async fn a_pause_and_the_start_of_the_sync_after_it_are_one_outage() {
+    let stage = Stage::quick().await;
+    let room = stage.room(SECRET);
+    let asked = async || {
+        let from = stage.requests();
+        assert_eq!(stage.door.before_direct(&room, LONG).await, Ok(()));
+        stage.asked(from)
+    };
+    stage.door.sync_is(true, 0);
+    assert_eq!(asked().await, 1);
+    stage.door.pause();
+    stage.door.resume(1);
+    assert_eq!(asked().await, 1, "after the pause");
+    stage.door.sync_is(false, 1);
+    assert_eq!(asked().await, 0, "once more in the same outage");
+    stage.door.sync_is(true, 1);
+    assert_eq!([asked().await, asked().await], [1, 0], "after the outage");
+}
+
+/// The sync may be down for hours, and started again and again. Each start may be the one that
+/// ends the outage, so the devices are asked for once more. But not every start has messages wait
+/// for the room list.
+#[tokio::test]
+async fn a_start_of_the_sync_has_the_devices_asked_for_and_nobody_wait_for_the_list() {
+    let patience = Duration::from_millis(600);
+    let stage = Stage::new(patience, Box::new(|_| nobody_has_any())).await;
+    let room = stage.room(SECRET);
+    let goes = async || {
+        let (from, started) = (stage.requests(), Instant::now());
+        assert_eq!(stage.door.before_direct(&room, LONG).await, Ok(()));
+        let waited = started.elapsed() >= patience / 2;
+        (stage.asked(from), waited)
+    };
+    stage.door.sync_is(true, 0);
+    assert_eq!(goes().await, (1, true));
+    // It fails, and is started at the same turn of the loop.
+    stage.door.sync_is(false, 1);
+    assert_eq!([goes().await, goes().await], [(1, true), (0, false)]);
+    for starts in 2..4 {
+        stage.door.sync_is(false, starts);
+        assert_eq!([goes().await, goes().await], [(1, false), (0, false)]);
+    }
+}
+
+/// The session may end while the door is just about to find out for whom something is.
+#[tokio::test]
+async fn nobody_is_looked_for_once_the_session_is_over() {
+    let stage = Stage::quick().await;
+    let answer = |request: &fake::Request| {
+        let people = || fake::Reply::Json(json!({ "chunk": [] }).to_string());
+        request.path.ends_with("/members").then(people)
+    };
+    let rooms = json!({ "join": { SECRET: room_of(true, &[]) } });
+    let server = fake::Server::answering(rooms, Box::new(answer)).await;
+    let client = fake::impatient_client(&server, Duration::from_secs(5)).await;
+    let room = client.get_room(<&RoomId>::try_from(SECRET).unwrap());
+    let room = room.unwrap();
+    room.sync_members().await.unwrap();
+    assert!(room.are_members_synced());
+    // (Never started, so a look at the room gives its list of members up.)
+    let list = RoomListService::new(client).await.unwrap();
+    let door = Door::new(
+        None,
+        LateMembers::new(stage.handle.fenced.clone(), Arc::new(list)),
+        stage.devices.devices.clone(),
+        stage.left.clone(),
+        Unfenced::never(),
+    );
+    door.end();
+    for _ in 0..30 {
+        door.learn_whom_it_is_for(&room, LONG, true).await;
+        assert!(room.are_members_synced(), "the room was looked at");
+    }
 }
 
 /// A question without an answer has told nothing: the next message asks again.

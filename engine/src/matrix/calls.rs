@@ -425,15 +425,14 @@ impl Calls {
             events,
             async move {
                 match rt::timeout(CALL_CMD_TIMEOUT, async {
+                    let refused = |blocked| tracing::warn!(?blocked, "could not decline a call");
+                    door.check_begin(&room).map_err(refused)?;
                     let content = room.make_decline_call_event(&eid).await.map_err(|_| ())?;
                     // It rings at the caller's until this is out, so the room list is not
                     // waited for. While that is not there, the room's members are asked for,
                     // so who is in the room gets the key all the same.
                     let open = door.before_fast(&room, ASKS_FOR).await;
-                    if let Err(blocked) = open {
-                        tracing::warn!(?blocked, "could not decline a call");
-                        return Err(());
-                    }
+                    open.map_err(refused)?;
                     let sending = room.send(content).into_future();
                     let sent = door.send(CALL_CMD_TIMEOUT, sending).await;
                     sent.map_err(|_| ())?.map_err(|_| ())?;

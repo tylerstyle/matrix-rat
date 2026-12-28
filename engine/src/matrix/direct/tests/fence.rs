@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use super::stage::*;
 use crate::matrix::agent::{AgentCmd, AgentEvent};
+use crate::matrix::fence::Unfenced;
 use crate::matrix::{MatrixCmd, MatrixEvent};
 
 fn is_unsure_wording(why: &str) -> bool {
@@ -139,4 +140,18 @@ async fn forward_upload_held_when_fenced_sends_nothing() {
         is_unsure_wording(&why),
         "fenced forward upload answer must say it is not known whether it went, got: {why}"
     );
+}
+
+/// The page that has its place is told by the fence only: also where the worker is abandoned by
+/// something else than the handle.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_abandoned_worker_puts_up_the_fence() {
+    let stage = Stage::new("abandoned", false, false).await;
+    let (handle, mut events) = stage.log_in(false).await;
+    let fence = Unfenced::of(&handle.fence_is_up);
+    handle.send(MatrixCmd::Abandon);
+    let up = tokio::time::timeout(Duration::from_secs(10), fence.goes_up()).await;
+    assert!(up.is_ok(), "nobody was told");
+    assert!(handle.is_write_fenced());
+    while events.recv().await.is_some() {}
 }

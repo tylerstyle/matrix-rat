@@ -27,8 +27,11 @@
 //!   and message, so the message may go out after a pause that began during the upload.
 //! - Nor does the door look again after that upload. Who logs in on a new device meanwhile is told by
 //!   the sync, which runs then.
-//! - The devices of the people in a room are asked for once as an outage begins and once as it ends
-//!   ([`Session::outage`]), not for each message.
+//! - The devices of the people in a room are asked for once as an outage of the sync begins, once
+//!   as it ends and once after each start of the sync meanwhile ([`Session::outage`]), not for each
+//!   message.
+//! - For a reaction the door does not ask whether it has gone out yet: while nothing may go out, one
+//!   that waits in the send queue still is not taken back either.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -114,13 +117,17 @@ impl GivenUp {
 struct Session {
     over: bool,
     paused: bool,
-    /// Whether the sync has had an answer, and has not failed or been started anew since.
+    /// Whether the sync has answers: see [`super::sync_retry::Retry::is_through`].
     through: bool,
-    /// Goes up as an outage of the sync begins and as it ends, and after a pause: whatever was asked
-    /// for before that may be out of date. The start of the session is an outage, too.
+    /// How often the sync was started again.
+    starts: u64,
+    /// Goes up as an outage of the sync begins and as it ends, after a pause, and with every start of
+    /// the sync: whatever was asked for before that may be out of date. The start of the session is
+    /// an outage, too.
     outage: u64,
-    /// When that last went up. The room list is out of date from then on, until the next answer or
-    /// the one after it.
+    /// When an outage last began or ended. The room list is out of date from then on, until the
+    /// next answer or the one after it. (A start of the sync within an outage does not count here:
+    /// if the sync alone is down for hours, not every start of it may hold up messages.)
     since: Instant,
 }
 
@@ -130,6 +137,7 @@ impl Session {
             over: false,
             paused: false,
             through: false,
+            starts: 0,
             outage: 0,
             since: Instant::now(),
         }
@@ -235,16 +243,18 @@ impl Door {
         }))
     }
 
-    /// Whether the sync is `through` to the server: it has had an answer, and has not failed or been
-    /// started anew since. (Told at every turn of the session loop.)
-    pub(super) fn sync_is(&self, through: bool) {
+    /// Whether the sync is `through` to the server ([`super::sync_retry::Retry::is_through`]), and
+    /// how often it was started again. (Told at every turn of the session loop.)
+    pub(super) fn sync_is(&self, through: bool, starts: u64) {
         self.0.session.send_if_modified(|session| {
-            let changes = session.through != through;
+            let (changes, started) = (session.through != through, session.starts != starts);
+            (session.through, session.starts) = (through, starts);
             if changes {
-                session.through = through;
                 session.outage_begins_or_ends();
+            } else if started {
+                session.outage += 1;
             }
-            changes
+            changes || started
         });
     }
 
@@ -253,10 +263,12 @@ impl Door {
         self.0.session.send_modify(|session| session.paused = true);
     }
 
-    /// The session goes on after a pause, of which nobody knows how long it was.
-    pub(super) fn resume(&self) {
+    /// The session goes on after a pause, of which nobody knows how long it was. That is an outage
+    /// as well, and begins with the start of the sync that is the last of these `starts`.
+    pub(super) fn resume(&self, starts: u64) {
         self.0.session.send_modify(|session| {
             session.paused = false;
+            (session.through, session.starts) = (false, starts);
             session.outage_begins_or_ends();
         });
     }
@@ -288,6 +300,15 @@ impl Door {
             Ok(())
         } else {
             Err(Blocked::NotJoined)
+        }
+    }
+
+    /// Before something is fetched or prepared that is to go out in `room`: whether that is in vain,
+    /// as it could not go in the end. A pause may be over by then.
+    pub(super) fn check_begin(&self, room: &Room) -> Result<(), Blocked> {
+        match self.check_live(room) {
+            Err(Blocked::Paused) => Ok(()),
+            checked => checked,
         }
     }
 
@@ -363,8 +384,10 @@ impl Door {
             // A list that does not come may not take the time that the devices need.
             let for_devices = late_devices::ANSWER.min(limit / 3);
             tokio::select! {
-                () = self.until_the_list_is_there(limit.saturating_sub(for_devices)) => {}
+                // First: there may be no list to wait for.
+                biased;
                 () = self.stops() => return,
+                () = self.until_the_list_is_there(limit.saturating_sub(for_devices)) => {}
             }
         }
         self.0.late_members.look(room).await;

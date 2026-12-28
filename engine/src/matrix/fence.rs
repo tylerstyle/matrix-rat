@@ -9,7 +9,16 @@
 //! end, to make up for what they could not write, or for its beginning, to give up what they have
 //! under way.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use tokio::sync::watch;
+
+/// Puts the fence up for good or for now, wherever that happens: `fenced` is for those who ask,
+/// `is_up` wakes those who wait. In this order, so that whoever hears of it finds it up.
+pub(super) fn put_up(fenced: &AtomicBool, is_up: &watch::Sender<bool>) {
+    fenced.store(true, Ordering::SeqCst);
+    is_up.send_replace(true);
+}
 
 /// The word whether the write fence is up, for one of those who wait for it. Each hears it, and
 /// also one that was busy when it came: nobody takes it from another.
@@ -115,6 +124,18 @@ mod tests {
         assert!(now(pin!(waits.again())).await.is_none(), "it is up again");
         handle.disarm_write_fence();
         assert!(now(pin!(waits.again())).await.is_some());
+    }
+
+    /// The worker puts it up as well, when it is abandoned.
+    #[tokio::test]
+    async fn whoever_puts_the_fence_up_wakes_those_who_wait_for_that() {
+        let (fenced, is_up) = (AtomicBool::new(false), watch::Sender::new(false));
+        let waits = Unfenced::of(&is_up);
+        let mut waits = pin!(waits.goes_up());
+        assert!(now(waits.as_mut()).await.is_none());
+        put_up(&fenced, &is_up);
+        assert!(now(waits).await.is_some());
+        assert!(fenced.load(Ordering::SeqCst));
     }
 
     #[tokio::test]

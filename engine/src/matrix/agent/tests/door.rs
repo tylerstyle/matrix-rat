@@ -78,7 +78,7 @@ async fn a_message_waits_for_the_end_of_a_pause() {
     agent.handle(send(2, None));
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!server.requests().iter().any(sends));
-    door.resume();
+    door.resume(1);
     match next(&mut events).await {
         AgentEvent::Sent { request: 2, result } => assert_eq!(result.as_deref(), Ok("$sent")),
         other => panic!("not what became of it: {other:?}"),

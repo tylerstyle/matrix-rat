@@ -510,17 +510,21 @@ async fn a_reaction_is_not_taken_back_while_nothing_may_go_out() {
             fence.send_replace(true);
         }
         stage.handle(toggle()).await;
-        let said = loop {
-            if let MatrixEvent::ActionFailed(said) = stage.events.recv().await.unwrap() {
-                break said;
+        let refused = async {
+            loop {
+                if let MatrixEvent::ActionFailed(said) = stage.events.recv().await.unwrap() {
+                    break said;
+                }
             }
         };
+        let refused = tokio::time::timeout(std::time::Duration::from_secs(15), refused);
+        let said = refused.await.expect("nobody said that it stays");
         let why = match paused {
             true => "this tab is paused",
             false => "another tab is in use",
         };
         assert_eq!(said, format!("Could not remove the reaction: {why}"));
-        door.resume();
+        door.resume(1);
     }
     assert_eq!(stage.sent(Refused::Deletion), 0);
 

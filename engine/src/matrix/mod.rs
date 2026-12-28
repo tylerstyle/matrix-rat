@@ -386,7 +386,7 @@ pub enum MatrixCmd {
     EndPoll {
         room_id: String,
         poll_event_id: String,
-        /// Of an earlier try that may be at the server: [`MatrixEvent::MayBeThere`].
+        /// Of an earlier try that may be at the server: [`MatrixEvent::TryEnded`].
         number: Option<String>,
     },
     /// Lazily loads MSC2545 / Matrix 1.19 image packs for the session and `room_id`.
@@ -436,7 +436,7 @@ pub enum MatrixCmd {
         from_room_id: String,
         event_id: String,
         to_room_id: String,
-        /// Of an earlier try that may be at the server: [`MatrixEvent::MayBeThere`].
+        /// Of an earlier try that may be at the server: [`MatrixEvent::TryEnded`].
         number: Option<String>,
     },
     /// Try again to send whatever of the message failed: the message itself, our edit
@@ -1767,9 +1767,12 @@ pub enum MatrixEvent {
         to_room_name: String,
         result: Result<(), String>,
     },
-    /// Something that failed may be at the server all the same: a second try needs its number.
-    /// The words for the user come after it.
-    MayBeThere(Attempt),
+    /// Something that goes past the send queue went, or it did not. If it is `open` still, a second
+    /// try needs its number. The words for the user come after this.
+    TryEnded {
+        attempt: Attempt,
+        open: bool,
+    },
     /// An answer to a [`MatrixCmd::Devices`], or news for the sessions popup.
     Devices(DevicesEvent),
     /// An answer to a [`MatrixCmd::Keywords`], or the list for the keywords popup.
@@ -2280,7 +2283,13 @@ impl MatrixEvent {
             Self::ForwardResult {
                 to_room_id, result, ..
             } => ("ForwardResult", vec![id(to_room_id), ok(result.is_ok())]),
-            Self::MayBeThere(attempt) => ("MayBeThere", vec![Some(format!("{attempt:?}"))]),
+            Self::TryEnded { attempt, open } => (
+                "TryEnded",
+                vec![
+                    Some(format!("{attempt:?}")),
+                    open.then(|| "open".to_owned()),
+                ],
+            ),
             Self::Devices(event) => ("Devices", vec![Some(format!("{event:?}"))]),
             Self::Keywords(event) => ("Keywords", vec![Some(format!("{event:?}"))]),
             Self::Push(event) => ("Push", vec![Some(format!("{event:?}"))]),
@@ -2514,12 +2523,11 @@ impl MatrixHandle {
     /// Arms the session write fence synchronously (`H1` / `M1`): stops token saves, draft
     /// writes, sync retries, and `UnknownToken` session mutations immediately.
     pub fn arm_write_fence(&self) {
-        self.fenced.store(true, std::sync::atomic::Ordering::SeqCst);
-        self.fence_notify.notify_waiters();
+        // Before the word goes out, as in `disarm_write_fence`: whoever hears it finds it so.
         #[cfg(target_family = "wasm")]
         session::set_browser_write_fenced(true);
-        // After both flags, as in `disarm_write_fence`: whoever hears it finds them so.
-        self.fence_is_up.send_replace(true);
+        fence::put_up(&self.fenced, &self.fence_is_up);
+        self.fence_notify.notify_waiters();
     }
 
     /// Disarms the session write fence after this tab cleanly re-acquires `mr.worker`: the
@@ -2772,7 +2780,7 @@ pub fn spawn_with(paths: Paths, options: WorkerOptions) -> (MatrixHandle, Matrix
     let worker_fenced = std::sync::Arc::clone(&fenced);
     let worker_notify = std::sync::Arc::clone(&fence_notify);
     let fence_is_up = tokio::sync::watch::Sender::new(false);
-    let worker_unfenced = Unfenced::of(&fence_is_up);
+    let worker_fence_is_up = fence_is_up.clone();
     let active_guard = WorkerActiveGuard::enter();
     #[cfg(not(target_family = "wasm"))]
     let client_slot = ActiveClientSlot::default();
@@ -2790,7 +2798,7 @@ pub fn spawn_with(paths: Paths, options: WorkerOptions) -> (MatrixHandle, Matrix
                 events,
                 fenced: worker_fenced,
                 fence_notify: worker_notify,
-                unfenced: worker_unfenced,
+                fence_is_up: worker_fence_is_up,
                 ended: Ended::default(),
                 client_slot: worker_slot,
             }
@@ -2818,7 +2826,7 @@ pub fn spawn_with(paths: Paths, options: WorkerOptions) -> (MatrixHandle, Matrix
             events,
             fenced: worker_fenced,
             fence_notify: worker_notify,
-            unfenced: worker_unfenced,
+            fence_is_up: worker_fence_is_up,
             ended: Ended::default(),
         }
         .run()
@@ -3087,7 +3095,8 @@ struct Worker {
     events: crate::matrix::MatrixEventTx,
     fenced: std::sync::Arc<std::sync::atomic::AtomicBool>,
     fence_notify: std::sync::Arc<tokio::sync::Notify>,
-    unfenced: Unfenced,
+    /// Whether the fence is up, for everyone who waits for it with an [`Unfenced`].
+    fence_is_up: tokio::sync::watch::Sender<bool>,
     /// The session that the server ended last.
     ended: Ended,
     #[cfg(not(target_family = "wasm"))]
@@ -3097,6 +3106,11 @@ struct Worker {
 impl Worker {
     fn is_fenced(&self) -> bool {
         self.fenced.load(std::sync::atomic::Ordering::SeqCst) || is_browser_write_fenced_any()
+    }
+
+    /// The worker is abandoned: nothing of it may write any more, nor send.
+    fn put_fence_up(&self) {
+        fence::put_up(&self.fenced, &self.fence_is_up);
     }
 
     fn emit(&self, event: MatrixEvent) {
@@ -3865,7 +3879,7 @@ impl Worker {
             };
             let fenced = std::sync::Arc::clone(&self.fenced);
             let events = self.events.clone();
-            let again = self.unfenced.clone();
+            let again = Unfenced::of(&self.fence_is_up);
             crate::reply_guard::SupervisedTask::new("session::token_saver", move |set, save_now| {
                 let changes = client.subscribe_to_session_changes();
                 let saving = saving.clone();
@@ -3961,7 +3975,7 @@ impl Worker {
             late_members.clone(),
             late_devices.clone(),
             left.clone(),
-            self.unfenced.clone(),
+            Unfenced::of(&self.fence_is_up),
         );
         let send_starter = send_retry::Starter::new(
             client.clone(),
@@ -4131,7 +4145,7 @@ impl Worker {
         .with_bridges(bridges.clone(), bridge_fetcher.clone())
         .with_late_members(late_members.clone())
         .with_door(door.clone())
-        .with_unfenced(self.unfenced.clone())
+        .with_unfenced(Unfenced::of(&self.fence_is_up))
         .with_read_here(read_here)
         .with_queues(send_retries.asks());
         // On the heap: whatever this loop holds itself is on the stack below every command it
@@ -4398,11 +4412,11 @@ impl Worker {
             std::collections::VecDeque::new();
         let end = loop {
             if is_browser_panic_abandoned_any() {
-                self.fenced.store(true, std::sync::atomic::Ordering::SeqCst);
+                self.put_fence_up();
                 paused_commands.clear();
                 break SessionEnd::Abandoned;
             }
-            door.sync_is(retry.has_answered());
+            door.sync_is(retry.is_through(), retry.starts());
             // If the write fence was armed synchronously (freeze / trap / abandon),
             // pause sync and disable the send queue before polling anything else.
             if self.is_fenced() && !sync_paused {
@@ -4431,7 +4445,7 @@ impl Worker {
                 let stall_due = rt::until(Some(last_sync_response + self.options.sync_stall));
                 tokio::select! {
                         () = wait_panic_abandon() => {
-                            self.fenced.store(true, std::sync::atomic::Ordering::SeqCst);
+                            self.put_fence_up();
                             paused_commands.clear();
                             break SessionEnd::Abandoned;
                         }
@@ -4888,7 +4902,7 @@ impl Worker {
             if let Some(command) = incoming_cmd {
                 match command {
                     Some(MatrixCmd::Abandon) => {
-                        self.fenced.store(true, std::sync::atomic::Ordering::SeqCst);
+                        self.put_fence_up();
                         paused_commands.clear();
                         break SessionEnd::Abandoned;
                     }
@@ -4915,7 +4929,6 @@ impl Worker {
                             let was_paused = std::mem::replace(&mut sync_paused, false);
                             if was_paused {
                                 invitations.resume();
-                                door.resume();
                             }
                             let current = sync.state().get();
                             // Off the loop like a nudge (`A4-8`): a stalled start must not
@@ -4926,6 +4939,9 @@ impl Worker {
                             if start {
                                 retry.started();
                                 last_sync_response = crate::time::Instant::now();
+                            }
+                            if was_paused {
+                                door.resume(retry.starts());
                             }
                             let sync = sync.clone();
                             let started = sync_started.clone();
@@ -5006,7 +5022,7 @@ impl Worker {
                             let mut pusher_gone = false;
                             loop {
                                 if is_browser_panic_abandoned_any() {
-                                    self.fenced.store(true, std::sync::atomic::Ordering::SeqCst);
+                                    self.put_fence_up();
                                     break SessionEnd::Abandoned;
                                 }
                                 if self.is_fenced() && !sync_paused {
@@ -5027,8 +5043,7 @@ impl Worker {
                                     () = self.fence_notify.notified(), if !sync_paused => {}
                                     next = self.commands.recv() => match next {
                                         Some(MatrixCmd::Abandon) => {
-                                            self.fenced
-                                                .store(true, std::sync::atomic::Ordering::SeqCst);
+                                            self.put_fence_up();
                                             break SessionEnd::Abandoned;
                                         }
                                         Some(MatrixCmd::Shutdown) | None => {
@@ -5606,6 +5621,10 @@ fn refuse_command_during_restart(command: MatrixCmd, events: &crate::matrix::Mat
                 result: Err("Could not forward that message: the connection restarts".to_owned()),
             });
         }
+        MatrixCmd::EndPoll { .. } => {
+            let why = "Could not end poll: the connection restarts";
+            let _ = events.send(MatrixEvent::ActionFailed(why.to_owned()));
+        }
         MatrixCmd::DeclineCall { room_id, event_id } => {
             let _ = events.send(MatrixEvent::CallDeclineResult {
                 room_id,
@@ -5735,7 +5754,6 @@ fn refuse_command_during_restart(command: MatrixCmd, events: &crate::matrix::Mat
         | MatrixCmd::SendPoll { .. }
         | MatrixCmd::EditPoll { .. }
         | MatrixCmd::VotePoll { .. }
-        | MatrixCmd::EndPoll { .. }
         | MatrixCmd::Join { .. }
         | MatrixCmd::MarkRead { .. }
         | MatrixCmd::SetUnread { .. }
@@ -7537,7 +7555,7 @@ mod tests {
             events,
             fenced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
-            unfenced: Unfenced::never(),
+            fence_is_up: tokio::sync::watch::Sender::new(false),
             #[cfg(not(target_family = "wasm"))]
             client_slot: ActiveClientSlot::default(),
             ended: Ended::default(),
@@ -8954,11 +8972,14 @@ mod tests {
             event_id: "$event:example.org".into(),
             to_room_id: "!other:example.org".into(),
         };
-        let event = MatrixEvent::MayBeThere(Attempt {
-            send: forward,
-            number: "a number".into(),
-        });
-        assert_eq!(format!("{event:?}"), "MayBeThere(Attempt(Forward))");
+        let event = MatrixEvent::TryEnded {
+            attempt: Attempt {
+                send: forward,
+                number: "a number".into(),
+            },
+            open: true,
+        };
+        assert_eq!(format!("{event:?}"), "TryEnded(Attempt(Forward), open)");
         let event = MatrixEvent::DraftNotSaved {
             room_id: "!room:example.org".into(),
             thread: Some("$root:example.org".into()),
@@ -11748,6 +11769,24 @@ mod tests {
         assert!(answers.try_recv().is_err());
     }
 
+    /// It is not shown as ended before the server says so, and the app has said that it ends it.
+    #[test]
+    fn the_end_of_a_poll_is_refused_with_a_word_while_a_session_restarts() {
+        let (events, mut answers) = crate::matrix::matrix_event_channel();
+        let command = MatrixCmd::EndPoll {
+            room_id: "!room:localhost".into(),
+            poll_event_id: "$poll".into(),
+            number: None,
+        };
+        refuse_command_during_restart(command, &events);
+        match answers.try_recv() {
+            Ok(MatrixEvent::ActionFailed(why)) => {
+                assert_eq!(why, "Could not end poll: the connection restarts");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
     /// Whatever is refused while a session starts again gives the same reason, so the
     /// toasts read alike.
     #[test]
@@ -14113,7 +14152,7 @@ mod tests {
                 events,
                 fenced: fenced.clone(),
                 fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
-                unfenced: Unfenced::never(),
+                fence_is_up: tokio::sync::watch::Sender::new(false),
                 ended: Ended::default(),
                 client_slot: ActiveClientSlot::default(),
             };
@@ -14903,7 +14942,7 @@ mod tests {
             events: events_tx,
             fenced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
-            unfenced: Unfenced::never(),
+            fence_is_up: tokio::sync::watch::Sender::new(false),
             ended: Ended::default(),
             client_slot: slot.clone(),
         };
@@ -15067,7 +15106,7 @@ mod tests {
             events: events_tx,
             fenced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
-            unfenced: Unfenced::never(),
+            fence_is_up: tokio::sync::watch::Sender::new(false),
             #[cfg(not(target_family = "wasm"))]
             client_slot: ActiveClientSlot::default(),
             ended: Ended::default(),
@@ -15291,7 +15330,7 @@ mod tests {
             events: events_tx,
             fenced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
-            unfenced: Unfenced::never(),
+            fence_is_up: tokio::sync::watch::Sender::new(false),
             ended: Ended::default(),
             client_slot: ActiveClientSlot::default(),
         };
@@ -15484,7 +15523,7 @@ mod tests {
             events,
             fenced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
-            unfenced: Unfenced::never(),
+            fence_is_up: tokio::sync::watch::Sender::new(false),
             ended: Ended::default(),
             client_slot: ActiveClientSlot::default(),
         };

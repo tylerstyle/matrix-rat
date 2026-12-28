@@ -599,7 +599,7 @@ impl App {
             return;
         }
         // (Before the list of rooms: a choice there would be for nothing.)
-        if !self.can_forward_now() {
+        if !self.can_send_directly() {
             self.show_toast(CANNOT_FORWARD_NOW);
             return;
         }
@@ -618,14 +618,14 @@ impl App {
         self.open_modal(Modal::Palette(Palette::open_forward(&ctx.rooms, target)));
     }
 
-    /// It goes out directly, and nothing would keep it for later.
-    fn can_forward_now(&self) -> bool {
+    /// Whether something that goes past the send queue may be sent: nothing would keep it for later.
+    pub(super) fn can_send_directly(&self) -> bool {
         self.is_demo() || self.worker_live() && !self.connection_lost()
     }
 
     pub(super) fn forward_to_room(&mut self, target: ForwardTarget, to_room_id: String) {
         if !self.is_demo() {
-            if !self.can_forward_now() {
+            if !self.can_send_directly() {
                 self.show_toast(CANNOT_FORWARD_NOW);
                 return;
             }

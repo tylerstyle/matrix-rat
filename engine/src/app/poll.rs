@@ -125,7 +125,7 @@ impl App {
         )));
     }
 
-    pub(super) fn end_poll(&mut self, index: usize) {
+    pub(crate) fn end_poll(&mut self, index: usize) {
         let Some(room_id) = self.room_id() else {
             return;
         };
@@ -148,7 +148,7 @@ impl App {
         if poll_event_id.is_empty() {
             return;
         }
-        if !self.is_demo() && !self.worker_live() {
+        if !self.can_send_directly() {
             self.show_toast("Not connected; cannot end poll right now");
             return;
         }

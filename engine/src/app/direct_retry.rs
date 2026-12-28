@@ -2,9 +2,14 @@
 //!
 //! A message in the queue is tried again by the queue, with the number (the transaction id) that
 //! it had, and the server takes it once however often it comes. What goes out directly is tried
-//! again by the user. If no answer came to the first try, it may be there already, so the second
-//! has the same number. If the server answered, there is nothing left open: whoever forwards a
-//! message once more then wants it there twice, and gets a new number.
+//! again by the user. The first try may be at the server although it failed here, so the second has
+//! the same number, and so has every one after it, until the server has taken one or has clearly
+//! refused it. Then nothing is left open: whoever forwards a message once more wants it there
+//! twice, and gets a new number.
+//!
+//! A number stays here while it is used. So nothing has to be told of a second try that comes to an
+//! end on its way to the server, wherever that is. (Forwarded once more while the second try is
+//! still under way, the message is there only once.)
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -22,21 +27,26 @@ const KEPT: Duration = Duration::from_secs(10 * 60);
 pub(super) struct DirectRetries(VecDeque<(Attempt, Instant)>);
 
 impl DirectRetries {
-    /// The server may have `attempt`.
-    pub(super) fn remember(&mut self, attempt: Attempt) {
-        self.0.retain(|(kept, _)| kept.send != attempt.send);
+    /// `attempt` came to an end. While it is `open` the server may have it.
+    pub(super) fn ended(&mut self, attempt: Attempt, open: bool) {
+        if !open {
+            // (Another try of the same that is open still has another number.)
+            self.0.retain(|(kept, _)| kept.number != attempt.number);
+            return;
+        }
+        self.0
+            .retain(|(kept, at)| kept.send != attempt.send && at.elapsed() < KEPT);
         if self.0.len() >= MOST {
             self.0.pop_front();
         }
         self.0.push_back((attempt, Instant::now()));
     }
 
-    /// The number of the last try to `send` this, if that one is still open. It is forgotten with
-    /// that: the worker says so if it is open again.
-    pub(super) fn number_for(&mut self, send: &DirectSend) -> Option<String> {
-        self.0.retain(|(_, at)| at.elapsed() < KEPT);
-        let at = self.0.iter().position(|(kept, _)| kept.send == *send)?;
-        self.0.remove(at).map(|(attempt, _)| attempt.number)
+    /// The number of the last try to `send` this, if that one is still open.
+    pub(super) fn number_for(&self, send: &DirectSend) -> Option<String> {
+        let mut open = self.0.iter().filter(|(_, at)| at.elapsed() < KEPT);
+        let (attempt, _) = open.find(|(kept, _)| kept.send == *send)?;
+        Some(attempt.number.clone())
     }
 
     pub(super) fn clear(&mut self) {
@@ -73,12 +83,19 @@ mod tests {
     }
 
     #[test]
-    fn a_second_try_has_the_number_of_the_first_and_what_comes_after_it_has_none() {
+    fn every_further_try_has_the_number_of_the_first_until_one_is_over() {
         let mut open = DirectRetries::default();
-        open.remember(attempt("$1", "one"));
-        open.remember(attempt("$2", "two"));
+        open.ended(attempt("$1", "one"), true);
+        open.ended(attempt("$2", "two"), true);
         assert_eq!(open.number_for(&forward("$3")), None);
+        // A second try that comes to nothing on its way tells nobody.
+        for _ in 0..2 {
+            assert_eq!(open.number_for(&forward("$1")).as_deref(), Some("one"));
+        }
+        // Forwarded twice at once, and the other of the two is through.
+        open.ended(attempt("$1", "another"), false);
         assert_eq!(open.number_for(&forward("$1")).as_deref(), Some("one"));
+        open.ended(attempt("$1", "one"), false);
         assert_eq!(open.number_for(&forward("$1")), None);
         assert_eq!(open.number_for(&forward("$2")).as_deref(), Some("two"));
     }
@@ -87,9 +104,9 @@ mod tests {
     fn a_try_is_remembered_for_ten_minutes() {
         let clock = GivenClock::start();
         let mut open = DirectRetries::default();
-        open.remember(attempt("$1", "one"));
+        open.ended(attempt("$1", "one"), true);
         clock.pass(KEPT - Duration::from_secs(1));
-        open.remember(attempt("$2", "two"));
+        open.ended(attempt("$2", "two"), true);
         clock.pass(Duration::from_secs(1));
         assert_eq!(open.number_for(&forward("$1")), None);
         assert_eq!(open.number_for(&forward("$2")).as_deref(), Some("two"));
@@ -99,10 +116,10 @@ mod tests {
     fn of_too_many_open_tries_the_oldest_is_forgotten() {
         let mut open = DirectRetries::default();
         for n in 0..=MOST {
-            open.remember(attempt(&format!("${n}"), &n.to_string()));
+            open.ended(attempt(&format!("${n}"), &n.to_string()), true);
         }
         // The same once more takes the place of the first.
-        open.remember(attempt("$1", "again"));
+        open.ended(attempt("$1", "again"), true);
         assert_eq!(open.0.len(), MOST);
         assert_eq!(open.number_for(&forward("$0")), None);
         assert_eq!(open.number_for(&forward("$1")).as_deref(), Some("again"));

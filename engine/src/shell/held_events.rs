@@ -141,7 +141,7 @@ fn snapshot_of(event: &MatrixEvent) -> Option<Snapshot<'_>> {
         | MatrixEvent::RoomBridges { .. }
         | MatrixEvent::PinnedList { .. }
         | MatrixEvent::ForwardResult { .. }
-        | MatrixEvent::MayBeThere(_)
+        | MatrixEvent::TryEnded { .. }
         | MatrixEvent::Devices(_)
         | MatrixEvent::Keywords(_)
         | MatrixEvent::Push(_)

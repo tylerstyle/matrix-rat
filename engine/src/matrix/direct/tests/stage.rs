@@ -246,12 +246,15 @@ pub(super) fn send_txn(request: &fake::Request) -> Option<String> {
     })
 }
 
-pub(super) fn spawn_worker(root: &Path) -> (MatrixHandle, MatrixEventRx) {
-    let options = WorkerOptions {
+pub(super) fn options() -> WorkerOptions {
+    WorkerOptions {
         list_patience: Duration::from_millis(200),
         ..WorkerOptions::agent(SecretStoreMode::File)
-    };
-    spawn_with(worker_paths(root, "direct"), options)
+    }
+}
+
+pub(super) fn spawn_worker(root: &Path) -> (MatrixHandle, MatrixEventRx) {
+    spawn_with(worker_paths(root, "direct"), options())
 }
 
 pub(super) async fn stop(handle: MatrixHandle, mut events: MatrixEventRx) {
@@ -452,12 +455,12 @@ impl Stage {
                 {
                     return Some(fake::Reply::UntilClosed(now.held_syncs.clone()));
                 }
-                let answer = sync(request);
+                // (Before the sync is asked: it tells its news once.)
                 if path.ends_with("simplified_msc3575/sync") && now.down.load(Ordering::SeqCst) {
                     let down = json!({ "errcode": "M_UNKNOWN", "error": "down" });
                     return Some(fake::Reply::Status(502, down.to_string()));
                 }
-                answer
+                sync(request)
             }),
         )
         .await;
@@ -471,7 +474,15 @@ impl Stage {
     }
 
     pub(super) async fn log_in(&self, open_room: bool) -> (MatrixHandle, MatrixEventRx) {
-        let (handle, mut events) = spawn_worker(&self.root);
+        self.log_in_with(options(), open_room).await
+    }
+
+    pub(super) async fn log_in_with(
+        &self,
+        options: WorkerOptions,
+        open_room: bool,
+    ) -> (MatrixHandle, MatrixEventRx) {
+        let (handle, mut events) = spawn_with(worker_paths(&self.root, "direct"), options);
         handle.send(MatrixCmd::LoginPassword {
             homeserver: self.server.url.clone(),
             username: "alice".into(),

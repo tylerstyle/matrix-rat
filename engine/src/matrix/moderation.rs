@@ -585,6 +585,7 @@ pub(super) async fn forward_message(
     if to_room.state() != RoomState::Joined {
         return Err("Join the target room before forwarding to it.".into());
     }
+    way.begins(to_room, "forward that message")?;
     let eid = EventId::parse(event_id).map_err(|_| "That is not a valid message ID.".to_owned())?;
     let loading = search::load_event_with_replacements(from_room, &eid);
     let (event, edits) = rt::timeout(requests::STEP, loading)
@@ -609,7 +610,7 @@ pub(super) async fn forward_message(
             let msgtype = replaced.unwrap_or_else(|| orig.content.msgtype.clone());
 
             if let Some(media) = extract_media_forward(&msgtype) {
-                let to_encrypted = encrypts(to_room, "media").await?;
+                let to_encrypted = encrypts(&way, to_room, "forward that media").await?;
                 let src_encrypted = source_is_encrypted(&media.source);
                 let thumb_matches = media
                     .thumbnail_source
@@ -630,7 +631,7 @@ pub(super) async fn forward_message(
             let SyncStickerEvent::Original(orig) = sticker else {
                 return Err("Cannot forward a deleted sticker.".into());
             };
-            let to_encrypted = encrypts(to_room, "sticker").await?;
+            let to_encrypted = encrypts(&way, to_room, "forward that sticker").await?;
             #[expect(clippy::wildcard_enum_match_arm, reason = "foreign ruma MediaSource")]
             match MediaSource::from(orig.content.source.clone()) {
                 MediaSource::Plain(url) if !to_encrypted => {
@@ -675,14 +676,14 @@ pub(super) async fn forward_message(
     }
 }
 
-/// Whether the files in `to_room` are encrypted. While nobody can say so, that `what` does not go
-/// there: as it is, others than the people of the room might read it. (Of a text the SDK asks
-/// the same by itself before it sends it.)
-async fn encrypts(to_room: &Room, what: &str) -> Result<bool, String> {
-    on_server::encrypted(to_room).await.ok_or_else(|| {
-        format!(
-            "Could not forward that {what}: the server does not say whether that room is encrypted."
-        )
+/// Whether the files in `to_room` are encrypted. While nobody can say so, that does not go there
+/// which is to be sent (`what` could not be done): as it is, others than the people of the room
+/// might read it. (Of a text the SDK asks the same by itself before it sends it.)
+async fn encrypts(way: &Way, to_room: &Room, what: &'static str) -> Result<bool, String> {
+    let asking = on_server::encrypted(to_room);
+    let said = way.ask(to_room, requests::STEP, what, asking).await?;
+    said.ok_or_else(|| {
+        format!("Could not {what}: the server does not say whether that room is encrypted.")
     })
 }
 
@@ -1697,6 +1698,31 @@ mod tests {
             let says = format!("{says}: the server did not answer in time");
             assert_eq!(said, Err(says), "{command}");
         }
+    }
+
+    /// Of a big file that would be a lot.
+    #[tokio::test]
+    async fn nothing_is_fetched_for_a_forward_that_could_not_go_out() {
+        use super::super::spaces::fake;
+        use matrix_sdk::ruma::room_id;
+        use serde_json::json;
+
+        let rooms = json!({ "join": {
+            "!from:localhost": fake::joined(false, vec![]),
+            "!to:localhost": fake::joined(false, vec![]),
+        } });
+        let server = fake::Server::start(rooms).await;
+        let client = fake::impatient_client(&server, Duration::from_secs(5)).await;
+        let from = client.get_room(room_id!("!from:localhost")).unwrap();
+        let to = client.get_room(room_id!("!to:localhost")).unwrap();
+        let way = way();
+        way.door.end();
+        let asked = server.requests().len();
+        let not_sent = super::forward_message(&client, &from, &to, "$away", None, way);
+        let not_sent = not_sent.await.unwrap_err();
+        let why = "Could not forward that message: the session has ended";
+        assert_eq!(not_sent.text, why);
+        assert_eq!(server.requests().len(), asked, "something was fetched");
     }
 
     /// A picture or a sticker goes as it is into a room that is not encrypted, and nowhere while

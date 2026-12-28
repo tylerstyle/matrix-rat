@@ -2129,7 +2129,7 @@ impl Timelines {
                 };
                 let this_try = Try::new(send, number);
                 let way = this_try.way(&self.door);
-                let events_fail = events.clone();
+                let (events_fail, try_fail) = (events.clone(), this_try.clone());
                 let to_room_id_fail = to_room_id.clone();
                 self.spawn_action(async move {
                     crate::reply_guard::run_or_reply_on_panic(
@@ -2145,8 +2145,8 @@ impl Timelines {
                                 budget.as_ref(),
                                 way,
                             )
-                            .await
-                            .map_err(|not_sent| this_try.failed(not_sent, &events));
+                            .await;
+                            let result = this_try.ended(result, &events);
                             let _ = events.send(MatrixEvent::ForwardResult {
                                 to_room_id,
                                 to_room_name,
@@ -2154,10 +2154,12 @@ impl Timelines {
                             });
                         },
                         move || {
+                            let failed = Err("Could not forward that message.".into());
+                            let result = try_fail.ended(failed, &events_fail);
                             let _ = events_fail.send(MatrixEvent::ForwardResult {
                                 to_room_id: to_room_id_fail,
                                 to_room_name: String::new(),
-                                result: Err("Could not forward that message.".to_owned()),
+                                result,
                             });
                         },
                     )
@@ -2962,11 +2964,11 @@ impl Timelines {
                     move |timeline| async move {
                         let poll_id = EventId::parse(&poll_event_id)
                             .map_err(|_| anyhow!("invalid poll event id"))?;
-                        match polls::end(&timeline, &poll_id, before, way).await {
+                        let end = polls::end(&timeline, &poll_id, before, way).await;
+                        match this_try.ended(end, &events) {
                             Ok(()) => ended.add(poll_event_id),
                             // (Not as an error of this, which would be "could not" for all.)
-                            Err(not_sent) => {
-                                let text = this_try.failed(not_sent, &events);
+                            Err(text) => {
                                 let _ = events.send(MatrixEvent::ActionFailed(text));
                             }
                         }

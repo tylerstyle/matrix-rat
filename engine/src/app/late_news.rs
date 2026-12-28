@@ -425,13 +425,16 @@ fn late(generation: u64) -> Vec<MatrixEvent> {
             to_room_name: "Beta".into(),
             result: Ok(()),
         },
-        MatrixEvent::MayBeThere(Attempt {
-            send: DirectSend::PollEnd {
-                room_id: a(),
-                poll_event_id: event(),
+        MatrixEvent::TryEnded {
+            attempt: Attempt {
+                send: DirectSend::PollEnd {
+                    room_id: a(),
+                    poll_event_id: event(),
+                },
+                number: "1".into(),
             },
-            number: "1".into(),
-        }),
+            open: true,
+        },
         MatrixEvent::Devices(DevicesEvent::Renamed {
             request: 1,
             result: Ok(()),

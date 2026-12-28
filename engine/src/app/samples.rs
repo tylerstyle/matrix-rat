@@ -750,14 +750,17 @@ samples! {
         to_room_name: text("Other"),
         result: Ok(()),
     }];
-    MayBeThere => |_| vec![MatrixEvent::MayBeThere(Attempt {
-        send: DirectSend::Forward {
-            from_room_id: text(ROOM),
-            event_id: text("$went:localhost"),
-            to_room_id: text(OTHER_ROOM),
+    TryEnded => |_| vec![MatrixEvent::TryEnded {
+        attempt: Attempt {
+            send: DirectSend::Forward {
+                from_room_id: text(ROOM),
+                event_id: text("$went:localhost"),
+                to_room_id: text(OTHER_ROOM),
+            },
+            number: text("1"),
         },
-        number: text("1"),
-    })];
+        open: true,
+    }];
     Devices => |asked| all(DEVICES, asked)
         .into_iter()
         .map(MatrixEvent::Devices)

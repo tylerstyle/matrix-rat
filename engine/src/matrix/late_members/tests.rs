@@ -591,19 +591,24 @@ async fn calls_through(room: &Room, door: Door) -> (Calls, crate::matrix::Matrix
 async fn a_call_is_not_declined_while_nothing_may_go_out() {
     let (server, room, _late) =
         stage(true, 1, |_| fake::Reply::Json(list(&[(fake::ME, "join")]))).await;
-    for paused in [true, false] {
+    for paused in [false, true] {
         let door = Door::behind(&tokio::sync::watch::Sender::new(!paused));
         if paused {
             door.pause();
         }
         let (mut calls, mut said) = calls_through(&room, door).await;
-        let began = Instant::now();
+        let (began, from) = (Instant::now(), server.requests().len());
         calls.decline_call(ROOM.to_owned(), "$ring".to_owned());
         match said.recv().await {
             Some(MatrixEvent::CallDeclineResult { result, .. }) => assert!(result.is_err()),
             other => panic!("{other:?}"),
         }
         assert!(began.elapsed() < Duration::from_secs(5));
+        // The call itself is not looked up either where that is in vain.
+        let looked = server.requests()[from..]
+            .iter()
+            .any(|request| request.path.ends_with("/event/$ring"));
+        assert_eq!(looked, paused, "paused: {paused}");
     }
     assert_eq!(sent_as(&server, "m.room.encrypted"), 0);
 }

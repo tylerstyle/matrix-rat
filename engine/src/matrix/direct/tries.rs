@@ -2,9 +2,10 @@
 //! user is told if it fails, and what a second try needs then.
 //!
 //! No answer does not mean that nothing arrived. The server knows a message by its number (the
-//! transaction id) and takes a second one with the same number for the first. So if a try is left
-//! open, the app is given its number ([`MatrixEvent::MayBeThere`]) and hands it in with the next one
-//! (`app::direct_retry`). If the server said no, nothing is open, and the next try is a new message.
+//! transaction id) and takes a second one with the same number for the first. So the app keeps the
+//! number of a try until the server has taken it or has clearly refused it
+//! ([`MatrixEvent::TryEnded`]), and hands it in with the next one (`app::direct_retry`). Also where
+//! the message cannot have arrived: the number does no harm then.
 
 use std::fmt;
 use std::time::Duration;
@@ -12,9 +13,9 @@ use std::time::Duration;
 use matrix_sdk::Room;
 use matrix_sdk::ruma::{OwnedTransactionId, TransactionId};
 
-use super::{Door, PATIENCE};
+use super::{Blocked, Door, GivenUp, PATIENCE};
+use crate::logsafe;
 use crate::matrix::{MatrixEvent, MatrixEventTx, manage, requests};
-use crate::{logsafe, rt};
 
 /// What the user sends past the queue, and may try again.
 #[derive(Clone, PartialEq, Eq)]
@@ -56,42 +57,34 @@ impl fmt::Debug for Attempt {
 }
 
 /// One try as the worker makes it.
-pub(in crate::matrix) struct Try {
-    attempt: Attempt,
-    /// It is a second one: the server may have the first.
-    second: bool,
-}
+#[derive(Clone)]
+pub(in crate::matrix) struct Try(Attempt);
 
 impl Try {
     /// With the `number` of an earlier try that is still open, or else a new one.
     pub(in crate::matrix) fn new(send: DirectSend, number: Option<String>) -> Self {
-        let second = number.is_some();
         let number = number.unwrap_or_else(|| TransactionId::new().to_string());
-        Self {
-            attempt: Attempt { send, number },
-            second,
-        }
+        Self(Attempt { send, number })
     }
 
     pub(in crate::matrix) fn way(&self, door: &Door) -> Way {
         Way {
             door: door.clone(),
-            number: self.attempt.number.as_str().into(),
+            number: self.0.number.as_str().into(),
         }
     }
 
-    /// What the user is told of it as it failed. The app is told to keep the number if this try or
-    /// the one before it may be at the server all the same.
-    pub(in crate::matrix) fn failed(self, not_sent: NotSent, events: &MatrixEventTx) -> String {
-        let open = match not_sent.reached {
-            Reached::Perhaps => true,
-            Reached::Never => self.second,
-            Reached::Refused => false,
-        };
-        if open {
-            let _ = events.send(MatrixEvent::MayBeThere(self.attempt));
-        }
-        not_sent.text
+    /// Tells the app how it ended. If it failed: what the user is told, which goes out after that.
+    pub(in crate::matrix) fn ended(
+        self,
+        ended: Result<(), NotSent>,
+        events: &MatrixEventTx,
+    ) -> Result<(), String> {
+        let refused = |not_sent: &NotSent| not_sent.reached == Reached::Refused;
+        let open = ended.as_ref().is_err_and(|not_sent| !refused(not_sent));
+        let attempt = self.0;
+        let _ = events.send(MatrixEvent::TryEnded { attempt, open });
+        ended.map_err(|not_sent| not_sent.text)
     }
 }
 
@@ -117,8 +110,14 @@ impl NotSent {
     fn failed(what: &'static str, done: &'static str, err: &matrix_sdk::Error) -> Self {
         let why = logsafe::kind(err);
         let reached = match why {
-            logsafe::Why::Http { status, .. } if status < 500 => Reached::Refused,
-            logsafe::Why::Http { .. } => Reached::Perhaps,
+            // It wants to be asked later, and has not looked at what was sent.
+            logsafe::Why::Http { status: 429, .. } => Reached::Never,
+            // It waited for the rest of the request, or says so.
+            logsafe::Why::Http { status: 408, .. } => Reached::Perhaps,
+            logsafe::Why::Http {
+                status: 400..=499, ..
+            } => Reached::Refused,
+            logsafe::Why::Http { .. } | logsafe::UNREADABLE_ANSWER => Reached::Perhaps,
             logsafe::PLAIN_HTTP => Reached::Never,
             // Also where there was no connection: the SDK tries twice, and says only how the
             // second try failed.
@@ -126,11 +125,14 @@ impl NotSent {
             logsafe::Why::Io(_) | logsafe::Why::Word(_) if why.timed_out() => Reached::Perhaps,
             logsafe::Why::Io(_) | logsafe::Why::Word(_) => Reached::Never,
         };
-        let text = if reached == Reached::Perhaps && why != logsafe::NO_CONNECTION {
+        let text = if reached == Reached::Perhaps {
             tracing::warn!(%why, "it is not known whether {done}");
-            let why = match why.timed_out() {
-                true => requests::TOO_SLOW.to_owned(),
-                false => manage::explain(err),
+            let why = if why.timed_out() {
+                requests::TOO_SLOW.to_owned()
+            } else if why == logsafe::UNREADABLE_ANSWER {
+                "the answer of the server cannot be read".to_owned()
+            } else {
+                manage::explain(err)
             };
             format!("It is not known whether {done}: {why}")
         } else {
@@ -173,6 +175,30 @@ pub(in crate::matrix) struct Way {
 }
 
 impl Way {
+    /// Whether to begin with what comes before the sending: nothing is fetched or prepared for what
+    /// could not go to `room` in the end. (A pause may be over by then.) `what` could not be done.
+    pub(in crate::matrix) fn begins(&self, room: &Room, what: &'static str) -> Result<(), String> {
+        let begins = self.door.check_begin(room);
+        begins.map_err(|blocked| not_through(what, blocked))
+    }
+
+    /// Has `asking` answered, which has to be known before something is sent to `room`: within
+    /// `limit`, and not once the write fence is up. Nothing was sent if that comes to nothing.
+    pub(in crate::matrix) async fn ask<T>(
+        &self,
+        room: &Room,
+        limit: Duration,
+        what: &'static str,
+        asking: impl Future<Output = T>,
+    ) -> Result<T, String> {
+        self.begins(room, what)?;
+        let asked = self.door.send(limit, asking).await;
+        asked.map_err(|given_up| match given_up {
+            GivenUp::TimedOut => requests::late(what),
+            GivenUp::Fenced => not_through(what, Blocked::Fenced),
+        })
+    }
+
     /// Has `sending` go out in `room` once it may, within `limit` from then on. `what` is what could
     /// not be done otherwise, `done` what may have been.
     pub(in crate::matrix) async fn send<T>(
@@ -185,15 +211,11 @@ impl Way {
     ) -> Result<(), NotSent> {
         // Otherwise the SDK asks for it as it sends, and where it gets no answer to that, it could
         // not be told from a message that may be there.
-        match rt::timeout(requests::STEP, room.latest_encryption_state()).await {
-            Ok(Ok(_)) => {}
-            Ok(Err(err)) => return Err(manage::failed(what, &err).could_not().into()),
-            Err(_) => return Err(requests::late(what).into()),
-        }
-        if let Err(blocked) = self.door.before_direct(room, PATIENCE).await {
-            tracing::warn!(?blocked, "could not {what}");
-            return Err(format!("Could not {what}: {blocked}").into());
-        }
+        let encrypted = room.latest_encryption_state();
+        let encrypted = self.ask(room, requests::STEP, what, encrypted).await?;
+        encrypted.map_err(|err| manage::failed(what, &err).could_not())?;
+        let open = self.door.before_direct(room, PATIENCE).await;
+        open.map_err(|blocked| not_through(what, blocked))?;
         match self.door.send(limit, sending.into_future()).await {
             Ok(Ok(_)) => Ok(()),
             Ok(Err(err)) => Err(NotSent::failed(what, done, &err)),
@@ -203,4 +225,10 @@ impl Way {
             }),
         }
     }
+}
+
+/// For the user, of something that the door did not let out.
+fn not_through(what: &'static str, blocked: Blocked) -> String {
+    tracing::warn!(?blocked, "could not {what}");
+    format!("Could not {what}: {blocked}")
 }

@@ -6,8 +6,9 @@ use std::time::Duration;
 
 use super::stage::*;
 use crate::matrix::agent::AgentCmd;
+use crate::matrix::spaces::fake;
 use crate::matrix::verify::tests::wait_for;
-use crate::matrix::{MatrixCmd, MatrixEvent};
+use crate::matrix::{MatrixCmd, MatrixEvent, SyncStatus, WorkerOptions};
 
 /// After an outage, forwarding into an encrypted room asks for new devices first.
 #[tokio::test(flavor = "multi_thread")]
@@ -178,4 +179,72 @@ async fn forward_looks_at_members_after_media_download() {
         looked,
         "forward media did not check room members after download"
     );
+}
+
+/// A sync that has no answers any more is as good as one that failed: nobody hears who has a new
+/// device.
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_send_asks_for_new_devices_while_the_sync_has_no_answers() {
+    let stage = Stage::new("agent-silence", true, true).await;
+    let options = WorkerOptions {
+        sync_patience: Duration::from_secs(1),
+        ..options()
+    };
+    let (handle, mut events) = stage.log_in_with(options, true).await;
+    stage.settle_device_queries(&handle).await;
+    let asks_for_bob = async |request: u64| {
+        let from = stage.server.requests().len();
+        handle.send(MatrixCmd::Agent(AgentCmd::Send {
+            request,
+            room_id: ROOM.to_owned(),
+            text: "hello".to_owned(),
+            key: None,
+        }));
+        let sent = || {
+            let asked = stage.server.requests();
+            asked[from..].iter().any(is_encrypted_send)
+        };
+        stage.until("agent encrypted event", sent).await;
+        let asked = stage.server.requests();
+        asked[from..].iter().any(is_for_bobs_devices)
+    };
+    asks_for_bob(1).await;
+    assert!(!asks_for_bob(2).await, "asked before each message");
+    stage.turns.hold_sync.store(true, Ordering::SeqCst);
+    wait_for(&mut events, "no answer", |event| {
+        matches!(event, MatrixEvent::Sync(SyncStatus::NoAnswer))
+    })
+    .await;
+    let asked = asks_for_bob(3).await;
+    stop(handle, events).await;
+    assert!(asked, "sent in a silence without asking for Bob's devices");
+}
+
+/// The played server tells once that Bob came, and not while it is down.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_played_server_keeps_its_news_until_an_outage_is_over() {
+    let stage = Stage::new("news", true, false).await;
+    let (handle, mut events) = stage.log_in(false).await;
+    stage.turns.down.store(true, Ordering::SeqCst);
+    wait_for(&mut events, "sync failure", |event| {
+        matches!(event, MatrixEvent::SyncTrouble(_))
+    })
+    .await;
+    stage.turns.came.store(true, Ordering::SeqCst);
+    let syncs = || {
+        let asked = stage.server.requests();
+        let sync = |request: &&fake::Request| request.path.ends_with("simplified_msc3575/sync");
+        asked.iter().filter(sync).count()
+    };
+    // (Two loops ask, one of them for the rooms.)
+    let from = syncs();
+    stage.until("tries in vain", || syncs() >= from + 4).await;
+    assert!(
+        !stage.turns.told_bob.load(Ordering::SeqCst),
+        "told to nobody"
+    );
+    stage.turns.down.store(false, Ordering::SeqCst);
+    let told = || stage.turns.told_bob.load(Ordering::SeqCst);
+    stage.until("told", told).await;
+    stop(handle, events).await;
 }

@@ -8480,7 +8480,7 @@ impl App {
             } => {
                 self.on_forward_result(to_room_id, to_room_name, result);
             }
-            MatrixEvent::MayBeThere(attempt) => self.direct_retries.remember(attempt),
+            MatrixEvent::TryEnded { attempt, open } => self.direct_retries.ended(attempt, open),
             MatrixEvent::Devices(event) => self.on_devices_event(event),
             MatrixEvent::Keywords(event) => self.on_keywords_event(event),
             MatrixEvent::Push(event) => self.on_push_event(event),
