@@ -6,7 +6,6 @@
 //! here, a store that cannot be read or a panic, ends in an answer that says so.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 
 use matrix_sdk::ruma::{OwnedRoomId, RoomId};
 use matrix_sdk::{Client, RoomState, SendOutsideWasm, SyncOutsideWasm};
@@ -14,7 +13,6 @@ use matrix_sdk_base::store::{
     DependentQueuedRequest, DependentQueuedRequestKind, DynStateStore, StoreError,
 };
 
-use super::gate::Gate;
 use super::{Devices, Input, Question, Queue};
 use crate::crash::catch_unwind_future;
 
@@ -51,11 +49,11 @@ pub(in crate::matrix) trait AsksForPeople:
     ) -> impl Future<Output = ()> + SendOutsideWasm;
 }
 
-/// The answers to `question`.
+/// The answers to `question`. (Which of the rooms that are on went off, the owner sees for itself when
+/// it hears them.)
 pub(super) async fn answer(
     question: Question,
     client: Client,
-    gate: Arc<Gate>,
     people: impl AsksForPeople,
 ) -> Vec<Input> {
     match question {
@@ -65,21 +63,20 @@ pub(super) async fn answer(
             on,
             everywhere,
         } => {
-            let looks = catch_unwind_future(people.queues(client, rooms, everywhere));
-            let found = looks.await.ok().flatten();
+            let looks = async { people.queues(client, rooms, everywhere).await };
+            let found = catch_unwind_future(looks).await.ok().flatten();
             if found.is_none() {
                 tracing::warn!("what waits to be sent could not be looked up");
             }
-            let still = gate.went_off(&on);
             vec![Input::Waiting {
                 number,
                 found,
-                still,
+                still: on,
             }]
         }
         Question::Devices { number, rooms } => {
-            let asks = catch_unwind_future(people.devices(rooms.clone())).await;
-            let mut answers = asks.unwrap_or_default();
+            let asks = async { people.devices(rooms.clone()).await };
+            let mut answers = catch_unwind_future(asks).await.unwrap_or_default();
             // Whoever is not named was not asked for.
             let named: BTreeSet<_> = answers.iter().flat_map(|(rooms, _)| rooms).collect();
             let others = rooms.iter().filter(|room| !named.contains(room));
@@ -99,7 +96,8 @@ pub(super) async fn answer(
             blind,
         } => {
             // (The message goes all the same if that panics.)
-            let _panicked = catch_unwind_future(people.members(rooms.clone(), number, blind)).await;
+            let looks = async { people.members(rooms.clone(), number, blind).await };
+            let _panicked = catch_unwind_future(looks).await;
             vec![Input::Members { number, rooms }]
         }
     }
@@ -143,7 +141,9 @@ async fn queue_of(store: &DynStateStore, room: &RoomId) -> Result<Queue, StoreEr
     for _ in 0..AGAIN {
         let requests = store.load_send_queue_requests(room).await?;
         let first = requests.first();
-        // These go before anything else that waits, also before what was refused.
+        // These go before anything else that waits, also before what was refused. (If one was made
+        // ready between the two readings, the SDK tells right after it that the other was sent, and
+        // then it is looked again.)
         if dependents.iter().any(is_ready) || first.is_some_and(|first| !first.is_wedged()) {
             return Ok(Queue::Ready);
         }

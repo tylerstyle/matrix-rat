@@ -13,19 +13,6 @@ fn numbered(n: usize) -> Vec<String> {
 }
 
 impl World {
-    /// The owner stands still from now on, in the middle of a turn. It hears of nothing that comes.
-    async fn stands_still(&self) {
-        let before = self.clocks.turns.load(Ordering::SeqCst);
-        self.clocks.stopped.store(true, Ordering::SeqCst);
-        self.outbox.tell(Input::Answered);
-        let stands = || self.clocks.turns.load(Ordering::SeqCst) > before;
-        until("the owner stands still", stands).await;
-    }
-
-    fn goes_on(&self) {
-        self.clocks.stopped.store(false, Ordering::SeqCst);
-    }
-
     async fn writes_all(&self, room: &str, words: &[String]) {
         for words in words {
             self.stage.write(room, words).await;
@@ -38,14 +25,56 @@ impl World {
     }
 }
 
-/// A look begins only when the one before it is done, and only for something that was heard since that
-/// one began. So there are never more of them than there are news, and that is the number that can be
-/// relied on. How many there are in fact depends on the machine, and is printed.
+/// How many looks 200 messages take if each look lasts as long as what goes on beside it. One finds
+/// what waits everywhere, as news were lost. The next is for what was heard during that one, and then
+/// all is known. A third begins as the first message has gone, and a fourth sees that nothing is left.
+const LOOKS: usize = 4;
+
 #[tokio::test(flavor = "multi_thread")]
-async fn a_burst_in_five_rooms_goes_once_and_in_order_with_one_look_at_a_time() {
+async fn a_burst_in_five_rooms_is_as_many_looks_as_there_are_times_to_look() {
     let world = World::all_is_well().await;
     let looks = &world.people.looks;
     let before = looks.count();
+    let count = || {
+        let (all, everywhere) = looks.count();
+        (all - before.0, everywhere - before.1)
+    };
+    let hold = |is_held| looks.held.store(is_held, Ordering::SeqCst);
+    let words = numbered(MANY);
+    let answers = world.stage.holds("message 0");
+    hold(true);
+    world.stands_still().await;
+    for room in ROOMS {
+        world.writes_all(room, &words).await;
+    }
+    world.goes_on();
+    world.it_was_heard().await;
+    assert_eq!(
+        count(),
+        (1, 1),
+        "news were lost, or it would not look everywhere"
+    );
+    hold(false);
+    let is_on_its_way = |room| !world.stage.asked(room).is_empty();
+    until("every room is on", || ROOMS.into_iter().all(is_on_its_way)).await;
+    hold(true);
+    answers.add_permits(ROOMS.len());
+    let words: Vec<_> = words.iter().map(String::as_str).collect();
+    for room in ROOMS {
+        world.stage.only_these_go(room, &words).await;
+    }
+    hold(false);
+    world.nothing_is_on().await;
+    let (all, everywhere) = count();
+    println!("200 messages: {all} looks, {everywhere} of them everywhere");
+    assert!(all <= LOOKS, "{all}");
+    assert_eq!(looks.at_once.load(Ordering::SeqCst), 1);
+}
+
+/// With all of it at once, and the looks as fast as they are.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_burst_in_five_rooms_goes_once_and_in_order() {
+    let world = World::all_is_well().await;
     let words = numbered(MANY);
     let writes = ROOMS.map(|room| {
         let (queue, words) = (queue(&world.stage.client, room), words.clone());
@@ -60,11 +89,7 @@ async fn a_burst_in_five_rooms_goes_once_and_in_order_with_one_look_at_a_time() 
         world.all_go(room, &words).await;
     }
     world.nothing_is_on().await;
-    let (all, everywhere) = looks.count();
-    let (all, everywhere) = (all - before.0, everywhere - before.1);
-    println!("200 messages: {all} looks, {everywhere} of them everywhere");
-    assert_eq!(looks.at_once.load(Ordering::SeqCst), 1);
-    assert!(all <= 2 * ROOMS.len() * MANY, "{all}");
+    assert_eq!(world.people.looks.at_once.load(Ordering::SeqCst), 1);
 }
 
 /// Ten gaps while a look is under way: one more look for every room, and not ten.
@@ -107,11 +132,12 @@ async fn a_failure_is_heard_before_the_answer_that_came_after_it() {
     world.nothing_is_on().await;
 }
 
-/// The SDK has turned the room off, and the rules believe it is on. The look sees that, and the room
-/// waits like after any failure.
+/// The SDK has turned the room off, and the rules believe it is on. The look sees that. As nobody knows
+/// how often it has failed, the room waits as after many failures.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failure_that_nobody_heard_of_is_found_by_looking() {
-    let mut world = World::all_is_well().await;
+    const PAUSES: &[Duration] = &[Duration::from_millis(10), Duration::from_secs(4)];
+    let mut world = World::all_is_well_with(PAUSES).await;
     let tries = world
         .nobody_hears_what_becomes_of("busy", Does::Busy, What::Fails)
         .await;
@@ -121,10 +147,9 @@ async fn a_failure_that_nobody_heard_of_is_found_by_looking() {
     world.writes_all(ELSEWHERE, &many).await;
     world.goes_on();
     world.all_go(ELSEWHERE, &many).await;
-    // It needs the pause and an answer like any other that failed.
-    tokio::time::sleep(PAUSES[0]).await;
-    assert_eq!(world.stage.asked(HERE).len(), tries);
     world.outbox.tell(Input::Answered);
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(world.stage.asked(HERE).len(), tries);
     until("it went", || world.stage.asked(HERE).len() == tries + 1).await;
     world.nothing_is_on().await;
 }

@@ -5,12 +5,6 @@ use super::*;
 const A_MINUTE: Duration = Duration::from_secs(60);
 
 impl World {
-    /// The clock that measures goes on by this much, and the one on the wall by that much.
-    fn time_goes_on(&self, measured: Duration, on_the_wall: Duration) {
-        *self.clocks.measured.lock().unwrap() += measured;
-        *self.clocks.on_the_wall.lock().unwrap() += on_the_wall;
-    }
-
     /// The session loop has a timer that comes in `wait`.
     fn the_loop_waits(&self, wait: Duration) {
         let now = Instant::now() + *self.clocks.measured.lock().unwrap();
@@ -89,7 +83,6 @@ async fn a_long_pause_is_no_sleep() {
         let before = world.outage();
         world.the_loop_waits(Duration::from_secs(40));
         world.keeper.pause();
-        world.keeper.wakes_at(None);
         world.time_goes_on(how_long, how_long);
         world.keeper.resume();
         world.it_was_heard().await;
@@ -99,6 +92,26 @@ async fn a_long_pause_is_no_sleep() {
     assert_eq!(outages, [2, 2]);
 }
 
+/// The loop takes its timer back while the fence is up, but it may not have come to that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_time_behind_the_fence_is_no_sleep() {
+    let world = World::all_is_well().await;
+    let before = world.outage();
+    world.the_loop_waits(Duration::from_secs(40));
+    world.fence.send_replace(true);
+    world.it_was_heard().await;
+    world.time_goes_on(A_MINUTE, A_MINUTE);
+    world.it_was_heard().await;
+    world.fence.send_replace(false);
+    world.it_was_heard().await;
+    assert_eq!(world.outage(), before);
+    // It goes on from here.
+    world.the_loop_waits(Duration::from_secs(40));
+    world.time_goes_on(A_MINUTE, A_MINUTE);
+    world.it_was_heard().await;
+    assert_eq!(world.outage(), before + 1);
+}
+
 #[test]
 fn what_counts_as_a_sleep() {
     let (at, wall) = (Instant::now(), SystemTime::now());
@@ -106,13 +119,13 @@ fn what_counts_as_a_sleep() {
     // How far the two clocks went, in seconds, and in how many the loop's timer was due.
     for (measured, on_the_wall, timer, slept) in [
         (30, 30, None, false),
-        (30, 34, None, false),
+        (30, 35, None, false),
         (30, 36, None, true),
         // Somebody set the clock back.
         (30, 0, None, false),
         // The loop is a little late, as it may be when there is much to do.
-        (30, 30, Some(28), false),
-        (60, 60, Some(20), true),
+        (30, 30, Some(27), false),
+        (30, 30, Some(26), true),
         (30, 30, Some(31), false),
     ] {
         let mut nap = Nap::new(at, wall);

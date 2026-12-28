@@ -2,7 +2,6 @@
 
 use matrix_sdk::ruma::{MilliSecondsSinceUnixEpoch, OwnedTransactionId, TransactionId, event_id};
 use matrix_sdk_base::store::{ChildTransactionId, SentRequestKey};
-use tokio::sync::watch;
 
 use super::*;
 use crate::matrix::outbox::stage::{Does, ELSEWHERE, HERE, LEFT, Stage, THERE, text, until};
@@ -20,6 +19,17 @@ struct People {
 }
 
 impl AsksForPeople for People {
+    /// (Before there is anything to wait for.)
+    fn queues(
+        self,
+        client: Client,
+        rooms: Vec<OwnedRoomId>,
+        everywhere: bool,
+    ) -> impl Future<Output = Option<BTreeMap<OwnedRoomId, Queue>>> + Send {
+        assert!(!self.panics, "on purpose");
+        what_waits(client, rooms, everywhere)
+    }
+
     async fn devices(self, _: Vec<OwnedRoomId>) -> Vec<(Vec<OwnedRoomId>, Devices)> {
         assert!(!self.panics, "on purpose");
         vec![
@@ -34,14 +44,7 @@ impl AsksForPeople for People {
 }
 
 async fn asked(stage: &Stage, panics: bool, question: Question) -> Vec<Input> {
-    let gate = Gate::new(stage.client.clone(), watch::channel(false).1).await;
-    answer(
-        question,
-        stage.client.clone(),
-        Arc::new(gate),
-        People { panics },
-    )
-    .await
+    answer(question, stage.client.clone(), People { panics }).await
 }
 
 async fn queue_in(stage: &Stage, room: &str) -> Queue {
@@ -176,30 +179,36 @@ async fn an_edit_of_a_message_that_was_on_its_way_counts_once_that_is_sent() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_store_that_cannot_be_read_is_an_answer_too() {
+async fn that_a_look_came_to_nothing_is_an_answer_too() {
     let scratch = Scratch::new("closed-stores");
     let mut stage = Stage::new().await;
+    let looks = |on: &[OwnedRoomId]| Question::Waiting {
+        number: 7,
+        rooms: vec![id(HERE)],
+        on: on.to_vec(),
+        everywhere: true,
+    };
+    let is_nothing = |answers: &[Input]| {
+        let [
+            Input::Waiting {
+                number: 7,
+                found: None,
+                still,
+            },
+        ] = answers
+        else {
+            panic!("{answers:?}");
+        };
+        // What becomes of those the owner sees for itself.
+        assert!(*still == [id(HERE)]);
+    };
+    is_nothing(&asked(&stage, true, looks(&[id(HERE)])).await);
+
+    // The store cannot be read.
     let client = fake::client_with_databases(&stage.server, &scratch.0.join("stores")).await;
     client.pause().await.unwrap();
     stage.client = client;
-    let question = Question::Waiting {
-        number: 7,
-        rooms: vec![id(HERE)],
-        on: vec![],
-        everywhere: true,
-    };
-    let answers = asked(&stage, false, question).await;
-    assert!(
-        matches!(
-            answers.as_slice(),
-            [Input::Waiting {
-                number: 7,
-                found: None,
-                ..
-            }]
-        ),
-        "{answers:?}"
-    );
+    is_nothing(&asked(&stage, false, looks(&[id(HERE)])).await);
 }
 
 #[tokio::test]

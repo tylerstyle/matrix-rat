@@ -3,6 +3,7 @@
 //! about what lies between the rules and the SDK.
 
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use matrix_sdk::ruma::OwnedRoomId;
@@ -15,19 +16,18 @@ use crate::matrix::outbox::{Devices, Queue};
 use crate::matrix::{MatrixEvent, MatrixEventRx, matrix_event_channel};
 
 mod breaks;
+mod fence;
 mod news;
 mod sleeps;
 
-/// The two clocks, which a test can move, and which can panic.
+/// The two clocks, which a test can move.
 #[derive(Default)]
 struct Clocks {
     /// How much further than the real ones they are.
     measured: Mutex<Duration>,
     on_the_wall: Mutex<Duration>,
-    /// The owner reads them once in each turn, after it has taken what it was told. That is where a
-    /// mistake would hit it.
-    panics: AtomicBool,
-    /// The owner stands still there for as long as this is so, and hears nothing.
+    /// The owner reads them once in each turn, after it has taken what it was told. It stands still
+    /// there for as long as this is so, and hears nothing.
     stopped: AtomicBool,
     turns: AtomicUsize,
 }
@@ -35,7 +35,6 @@ struct Clocks {
 impl Clocks {
     fn read(&self) -> (Instant, SystemTime) {
         self.turns.fetch_add(1, Ordering::SeqCst);
-        assert!(!self.panics.load(Ordering::SeqCst), "on purpose");
         // (Not for ever: a test that fails meanwhile is to end.)
         let since = Instant::now();
         while self.stopped.load(Ordering::SeqCst) && since.elapsed() < LONG {
@@ -53,12 +52,38 @@ impl Clocks {
 struct People {
     looks: Arc<Looks>,
     devices: Arc<Mutex<Vec<Rooms>>>,
-    /// With whether what is known here proves nothing.
-    members: Arc<Mutex<Vec<(Rooms, bool)>>>,
+    members: Arc<Mutex<Vec<Members>>>,
+    outbox: Arc<OnceLock<Outbox>>,
+    given_up: Arc<Mutex<Vec<Option<Shut>>>>,
     answers: Option<Arc<Semaphore>>,
 }
 
 type Rooms = Vec<OwnedRoomId>;
+
+/// A question for the members of rooms.
+#[derive(Clone)]
+struct Members {
+    rooms: Rooms,
+    number: u64,
+    blind: bool,
+}
+
+/// One that somebody is about to answer. If that is given up, it notes how the gate is then.
+struct UnderWay<'a> {
+    people: &'a People,
+    is_done: bool,
+}
+
+impl Drop for UnderWay<'_> {
+    fn drop(&mut self) {
+        if !self.is_done
+            && let Some(outbox) = self.people.outbox.get()
+        {
+            let how = outbox.why_shut();
+            self.people.given_up.lock().unwrap().push(how);
+        }
+    }
+}
 
 /// The looks at what waits in the queues.
 #[derive(Default)]
@@ -95,9 +120,14 @@ impl AsksForPeople for People {
             .fetch_add(usize::from(everywhere), Ordering::SeqCst);
         let under_way = looks.under_way.fetch_add(1, Ordering::SeqCst) + 1;
         looks.at_once.fetch_max(under_way, Ordering::SeqCst);
+        let mut this = UnderWay {
+            people: &self,
+            is_done: false,
+        };
         let found = looks::what_waits(client, rooms, everywhere).await;
         until("the look may end", || !looks.held.load(Ordering::SeqCst)).await;
         looks.under_way.fetch_sub(1, Ordering::SeqCst);
+        this.is_done = true;
         found
     }
 
@@ -106,8 +136,12 @@ impl AsksForPeople for People {
         vec![(rooms, Devices::Known)]
     }
 
-    async fn members(self, rooms: Vec<OwnedRoomId>, _: u64, blind: bool) {
-        self.members.lock().unwrap().push((rooms, blind));
+    async fn members(self, rooms: Vec<OwnedRoomId>, number: u64, blind: bool) {
+        self.members.lock().unwrap().push(Members {
+            rooms,
+            number,
+            blind,
+        });
         if let Some(answers) = self.answers {
             answers.acquire().await.unwrap().forget();
         }
@@ -127,8 +161,10 @@ struct World {
     clocks: Arc<Clocks>,
     /// Whether the room list is up to date.
     list: watch::Sender<bool>,
-    /// How often the owner has begun to listen to that anew.
+    /// How often the owner has begun to listen to that anew: as it begins, and with each sync.
     listens: Arc<AtomicUsize>,
+    /// It panics whenever it does so.
+    panics: Arc<AtomicBool>,
     fence: watch::Sender<bool>,
     events: MatrixEventRx,
 }
@@ -155,14 +191,17 @@ impl World {
         let (events, tells) = matrix_event_channel();
         let (fence, is_up) = watch::channel(false);
         let keeper = Keeper::new(stage.client.clone(), is_up, events, manner).await;
+        let people = People::default();
+        assert!(people.outbox.set(keeper.outbox()).is_ok());
         Self {
             stage,
             outbox: keeper.outbox(),
             keeper,
-            people: People::default(),
+            people,
             clocks,
             list: watch::Sender::new(false),
             listens: Arc::default(),
+            panics: Arc::default(),
             fence,
             events: tells,
         }
@@ -170,8 +209,10 @@ impl World {
 
     fn begin(&mut self) {
         let (list, listens) = (self.list.clone(), self.listens.clone());
+        let panics = self.panics.clone();
         let lists = move || {
             listens.fetch_add(1, Ordering::SeqCst);
+            assert!(!panics.load(Ordering::SeqCst), "on purpose");
             Box::pin(says(list.subscribe()))
         };
         let client = self.stage.client.clone();
@@ -237,6 +278,25 @@ impl World {
         until("the owner has heard it", heard).await;
     }
 
+    /// The owner stands still from now on, in the middle of a turn. It hears of nothing that comes.
+    async fn stands_still(&self) {
+        let before = self.clocks.turns.load(Ordering::SeqCst);
+        self.clocks.stopped.store(true, Ordering::SeqCst);
+        self.outbox.tell(Input::Answered);
+        let stands = || self.clocks.turns.load(Ordering::SeqCst) > before;
+        until("the owner stands still", stands).await;
+    }
+
+    fn goes_on(&self) {
+        self.clocks.stopped.store(false, Ordering::SeqCst);
+    }
+
+    /// The clock that measures goes on by this much, and the one on the wall by that much.
+    fn time_goes_on(&self, measured: Duration, on_the_wall: Duration) {
+        *self.clocks.measured.lock().unwrap() += measured;
+        *self.clocks.on_the_wall.lock().unwrap() += on_the_wall;
+    }
+
     fn notices(&mut self) -> Vec<String> {
         let mut all = Vec::new();
         while let Ok(event) = self.events.try_recv() {
@@ -276,7 +336,7 @@ async fn what_waits_from_before_goes_once_its_people_are_asked_for() {
     world.nothing_is_on().await;
     assert_eq!(world.asked(), (1, 1), "one question for both rooms");
     let members = world.people.members.lock().unwrap().clone();
-    assert!(members[0].0.len() == 2 && !members[0].1);
+    assert!(members[0].rooms.len() == 2 && !members[0].blind);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -385,16 +445,20 @@ async fn paused_again_before_it_was_heard_that_it_goes_on_it_stays_paused() {
     let world = World::all_is_well().await;
     world.keeper.resume();
     assert_eq!(world.outbox.why_shut(), None, "it was not paused");
-    let before = world.outage();
+    let (before, asked) = (world.outage(), world.asked());
+    world.stands_still().await;
     for _ in 0..50 {
         world.keeper.pause();
         world.keeper.resume();
         world.keeper.pause();
     }
+    world.goes_on();
     world.outbox.tell(Input::Answered);
     world.stage.write(HERE, "hello").await;
     world.only_these_go(HERE, &[]).await;
     assert_eq!(world.outbox.why_shut(), Some(Shut::Paused));
+    // Nor has it begun to ask the server for anything.
+    assert_eq!((world.outage(), world.asked()), (before, asked));
     world.keeper.resume();
     world.it_was_heard().await;
     assert!(world.outage() > before, "that is an outage of its own");
@@ -485,7 +549,7 @@ async fn a_refused_message_holds_its_room_until_it_is_thrown_away() {
     world.nothing_is_on().await;
 }
 
-/// Neither where nothing waits nor where something does.
+/// Neither where nothing waits nor where something does, and not behind the fence.
 #[tokio::test(flavor = "multi_thread")]
 async fn while_nothing_happens_the_owner_sleeps() {
     let mut world = World::new(PATIENCE, PAUSES).await;
@@ -496,6 +560,13 @@ async fn while_nothing_happens_the_owner_sleeps() {
     tokio::time::sleep(QUIET).await;
     assert_eq!(turns(&world), before);
     world.stage.write(HERE, "waits for the sync").await;
+    tokio::time::sleep(QUIET).await;
+    let before = turns(&world);
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(turns(&world), before);
+    world.fence.send_replace(true);
+    world.sync_is_up();
+    world.it_knows_all().await;
     tokio::time::sleep(QUIET).await;
     let before = turns(&world);
     tokio::time::sleep(QUIET).await;
@@ -575,10 +646,10 @@ async fn one_round(seed: u64) {
             6 => world.outbox.tell(Input::Restarts),
             7 => world.sync_is_up(),
             8 if n % 3 == 0 => {
-                world.clocks.panics.store(true, Ordering::SeqCst);
-                world.outbox.tell(Input::Answered);
+                world.panics.store(true, Ordering::SeqCst);
+                world.outbox.tell(Input::Began);
                 tokio::time::sleep(Duration::from_millis(5)).await;
-                world.clocks.panics.store(false, Ordering::SeqCst);
+                world.panics.store(false, Ordering::SeqCst);
             }
             _ => {
                 let at = usize::try_from(below(2)).unwrap();

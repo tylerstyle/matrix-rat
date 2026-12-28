@@ -103,6 +103,11 @@ impl Rules {
         }
     }
 
+    /// These take the place of others that broke down. `before` is the last that is known of those.
+    pub(super) fn count_on_from(&mut self, before: &Session) {
+        self.session.counts_on_from(before);
+    }
+
     /// Takes in that `input` happened at `now`.
     pub(super) fn hear(&mut self, input: Input, now: Instant) {
         // (Whether somebody was woken for it or not, what is over before the input comes is over.)

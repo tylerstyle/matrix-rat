@@ -92,16 +92,23 @@ where
     /// Turns the switches until the session is over. Whatever is `told` stays in there while the owner
     /// is broken.
     pub(super) async fn run(self, mut told: UnboundedReceiver<Told>) -> Ended {
+        let mut helpers = JoinSet::new();
         let mut restarts = 0;
         loop {
-            let began = Instant::now();
-            let ended = catch_unwind_future(self.turns(&mut told)).await;
-            if matches!(ended, Ok(Ended::Over)) {
+            let began = (self.clock)().0;
+            let ended = catch_unwind_future(self.turns(&mut told, &mut helpers)).await;
+            let is_over = matches!(ended, Ok(Ended::Over));
+            if !is_over {
+                // Before anything else.
+                self.gate.breaks();
+            }
+            // They have the store in their hands, and nobody is left who wants to know.
+            helpers.shutdown().await;
+            if is_over {
                 return Ended::Over;
             }
-            // Before anything else.
-            self.gate.breaks();
-            if began.elapsed() >= TASK_STEADY_RESET {
+            let steady = (self.clock)().0.saturating_duration_since(began);
+            if steady >= TASK_STEADY_RESET {
                 restarts = 0;
             }
             let Some(pause) = self.restarts.get(restarts) else {
@@ -118,8 +125,12 @@ where
         }
     }
 
-    async fn turns(&self, told: &mut UnboundedReceiver<Told>) -> Ended {
-        let mut run = Run::new(self);
+    async fn turns(
+        &self,
+        told: &mut UnboundedReceiver<Told>,
+        helpers: &mut JoinSet<Vec<Input>>,
+    ) -> Ended {
+        let mut run = Run::new(self, helpers);
         // What the rules before these had heard. (If the word that it is over is still to come, the
         // gate knows of the pause until then.)
         if self.gate.pause_number().is_some() {
@@ -128,8 +139,6 @@ where
         let mut heard = Heard::Time(None);
         loop {
             if let Some(ended) = run.turn(heard) {
-                // They have the store in their hands.
-                run.helpers.shutdown().await;
                 return ended;
             }
             heard = run.hears(told).await;
@@ -141,7 +150,7 @@ where
 enum Heard {
     /// This moment has come (`None`: the first turn).
     Time(Option<Instant>),
-    /// The fence went up or came down.
+    /// The fence went up or came down, or both.
     Fence,
     Told(Told),
     /// The SDK, about a queue.
@@ -158,8 +167,12 @@ struct Run<'a, People, Lists, List> {
     rules: Rules,
     news: broadcast::Receiver<SendQueueUpdate>,
     list: Fuse<List>,
+    /// What this has seen of the fence is what the last turn went by. Whatever the fence did since
+    /// then begins the next one, also if it is as before again.
     fence: watch::Receiver<bool>,
-    helpers: JoinSet<Vec<Input>>,
+    /// Whether the last turn took the fence to be up.
+    fenced: bool,
+    helpers: &'a mut JoinSet<Vec<Input>>,
     /// The time of the last turn.
     now: Instant,
     nap: Nap,
@@ -172,16 +185,19 @@ where
     Lists: Fn() -> List,
     List: Stream<Item = bool> + Unpin,
 {
-    fn new(owner: &'a Owner<People, Lists>) -> Self {
+    fn new(owner: &'a Owner<People, Lists>, helpers: &'a mut JoinSet<Vec<Input>>) -> Self {
         let (now, wall) = (owner.clock)();
+        let mut rules = Rules::new(now, owner.patience, owner.pauses);
+        rules.count_on_from(&owner.session.borrow());
         Self {
             owner,
-            rules: Rules::new(now, owner.patience, owner.pauses),
+            rules,
             // Before the first look, so that nothing is missed between the two.
             news: owner.client.send_queue().subscribe(),
             list: (owner.lists)().fuse(),
             fence: owner.fence.clone(),
-            helpers: JoinSet::new(),
+            fenced: false,
+            helpers,
             now,
             nap: Nap::new(now, wall),
             pace: Pace::new(now),
@@ -191,12 +207,10 @@ where
     /// Waits for the next thing that happens. The news of the queues come before what others tell, so
     /// that a failure is heard before the answer of the sync that came after it.
     async fn hears(&mut self, told: &mut UnboundedReceiver<Told>) -> Heard {
-        let next = self.rules.next(self.now, self.owner.gate.is_fenced());
-        let next = self.pace.slows(next);
-        let is_up = *self.fence.borrow();
+        let next = self.pace.slows(self.rules.next(self.now, self.fenced));
         tokio::select! {
             biased;
-            () = moves(&mut self.fence, is_up) => Heard::Fence,
+            () = moves(&mut self.fence) => Heard::Fence,
             news = self.news.recv() => Heard::News(news),
             Some(told) = told.recv() => Heard::Told(told),
             Some(fresh) = self.list.next() => Heard::List(fresh),
@@ -216,13 +230,8 @@ where
         }
         self.now = now;
         self.pace.turns(now, matches!(heard, Heard::Time(_)));
-        let timer = *self
-            .owner
-            .timer
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
         // Before what was heard: it is of the time after the sleep.
-        if self.nap.is_over(now, wall, timer) {
+        if self.has_slept(wall) {
             self.rules.hear(Input::Slept, now);
         }
         match heard {
@@ -236,7 +245,10 @@ where
             Heard::News(Err(RecvError::Lagged(_))) => self.rules.hear(Input::NewsLost, now),
             Heard::List(fresh) => self.rules.hear(Input::List(fresh), now),
             Heard::Answers(Ok(answers)) => {
-                for answer in answers {
+                for mut answer in answers {
+                    if let Input::Waiting { still, .. } = &mut answer {
+                        *still = self.owner.gate.went_off(std::mem::take(still));
+                    }
                     self.rules.hear(answer, now);
                 }
             }
@@ -246,7 +258,9 @@ where
                 return Some(Ended::Broken);
             }
         }
-        self.does_what_follows();
+        self.turns_switches();
+        // Before anybody is asked by one of its numbers: if the owner breaks down after that, the next
+        // one must know them.
         self.owner.session.send_if_modified(|told| {
             let is_new = told != self.rules.session();
             if is_new {
@@ -254,7 +268,26 @@ where
             }
             is_new
         });
+        // Whoever has shut the gate since tells of it, and that is heard next. Nobody is to be asked
+        // for a message that cannot go.
+        if self.owner.gate.why_shut().is_none() {
+            for question in self.rules.questions(now, self.fenced) {
+                self.asks(question);
+            }
+        }
         self.rules.session().is_over().then_some(Ended::Over)
+    }
+
+    /// Whether the computer slept since the last turn.
+    fn has_slept(&mut self, wall: SystemTime) -> bool {
+        let gate = &self.owner.gate;
+        if self.fenced || gate.is_fenced() || gate.pause_number().is_some() {
+            // The session loop waits for nothing then. It may not have come to taking its timer back.
+            self.nap.forgets_the_timers_until(self.now);
+        }
+        let timer = self.owner.timer.lock();
+        let timer = *timer.unwrap_or_else(PoisonError::into_inner);
+        self.nap.is_over(self.now, wall, timer)
     }
 
     fn takes_in(&mut self, told: Told) {
@@ -281,30 +314,26 @@ where
         }
     }
 
-    /// Turns the switches, and has looked up what is to be.
-    fn does_what_follows(&mut self) {
-        loop {
-            let fenced = self.owner.gate.is_fenced();
-            match self.turns_switches(fenced) {
-                // It came up just now, and holds for all rooms and all questions.
-                Some(Shut::Fenced) if !fenced => {}
-                // Whoever shut the gate has told of it, and that is heard next.
-                Some(_) => return,
-                None => {
-                    for question in self.rules.questions(self.now, fenced) {
-                        self.asks(question);
-                    }
-                    return;
-                }
-            }
+    /// Switches the rooms on and off by the rules.
+    fn turns_switches(&mut self) {
+        // The fence as it is now holds for the whole turn. What it does from here on is seen by the
+        // gate at once, and begins the next turn.
+        let is_up = *self.fence.borrow_and_update();
+        self.fenced = is_up || crate::matrix::is_browser_write_fenced_any();
+        if self.turns_them() == Some(Shut::Fenced) {
+            // It went up in the middle of this. The gate has turned everything off, also what was on
+            // before, and the rules have to know that. Whether it is down again already does not
+            // matter: then the rooms go on in the next turn.
+            self.fenced = true;
+            self.turns_them();
         }
     }
 
     /// Says why the gate let a room not through. The rest is not tried then.
-    fn turns_switches(&mut self, fenced: bool) -> Option<Shut> {
+    fn turns_them(&mut self) -> Option<Shut> {
         let gate = &self.owner.gate;
         let mut shut = None;
-        for (room, goes_on) in self.rules.switches(self.now, fenced) {
+        for (room, goes_on) in self.rules.switches(self.now, self.fenced) {
             if !goes_on {
                 gate.close(&room);
                 continue;
@@ -330,16 +359,14 @@ where
 
     fn asks(&mut self, question: Question) {
         let owner = self.owner;
-        let (client, gate) = (owner.client.clone(), owner.gate.clone());
-        let answer = looks::answer(question, client, gate, owner.people.clone());
+        let answer = looks::answer(question, owner.client.clone(), owner.people.clone());
         self.helpers.spawn(answer);
     }
 }
 
-/// Ends when the fence is no longer as it was.
-async fn moves(fence: &mut watch::Receiver<bool>, was_up: bool) {
-    let is_gone = fence.wait_for(|is_up| *is_up != was_up).await.is_err();
-    if is_gone {
+/// Ends when the fence has moved since it was last looked at.
+async fn moves(fence: &mut watch::Receiver<bool>) {
+    if fence.changed().await.is_err() {
         // Nobody is left who could move it.
         std::future::pending::<()>().await;
     }
@@ -377,7 +404,7 @@ struct Nap {
     /// Both clocks at the last turn.
     at: Instant,
     wall: SystemTime,
-    /// When a sleep was last seen. A timer from before it says nothing new.
+    /// When a sleep was last seen, or the loop had no timer. One from before that says nothing new.
     seen: Option<Instant>,
 }
 
@@ -388,6 +415,11 @@ impl Nap {
             wall,
             seen: None,
         }
+    }
+
+    /// What was to come before `now` was held up by something else than a sleep.
+    fn forgets_the_timers_until(&mut self, now: Instant) {
+        self.seen = Some(now);
     }
 
     /// Whether the computer slept since the last turn. `timer`: when the session loop is to wake next.

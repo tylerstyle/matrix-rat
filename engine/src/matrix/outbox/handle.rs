@@ -191,6 +191,8 @@ impl Keeper {
 
     /// Nothing goes from now on. It waits for nobody, so a page that is about to be frozen can do it.
     pub(in crate::matrix) fn pause(&self) {
+        // That it is overdue after the pause says nothing about a sleep.
+        self.wakes_at(None);
         self.outbox.0.gate.pause();
         self.outbox.tell(Input::Paused);
     }
@@ -203,7 +205,7 @@ impl Keeper {
     }
 
     /// When the session loop's next timer is due, if it has one. If that is long past when the owner
-    /// hears of something, the computer slept.
+    /// hears of something, the computer slept. (So there must be none while the fence is up.)
     pub(in crate::matrix) fn wakes_at(&self, due: Option<Instant>) {
         *self.timer.lock().unwrap_or_else(PoisonError::into_inner) = due;
     }
@@ -211,14 +213,19 @@ impl Keeper {
     /// The session is over. Nothing goes from now on, and once this is done the owner has let go of
     /// the store.
     pub(in crate::matrix) async fn end(&mut self) {
-        self.outbox.0.gate.ends();
+        let gate = &self.outbox.0.gate;
+        let is_broken = gate.why_shut() == Some(Shut::Broken);
+        gate.ends();
         self.outbox.tell(Input::Over);
         let Some(mut task) = self.task.take() else {
             return;
         };
-        if cfg!(target_family = "wasm") {
-            // The page may have no time to wait, and there nobody waits for the files to be closed.
+        // The page may have no time to wait, and there nobody waits for the files to be closed. And one
+        // that has broken down only waits until it may begin anew. Until then it hears nothing.
+        if is_broken || cfg!(target_family = "wasm") {
             task.abort();
+        }
+        if cfg!(target_family = "wasm") {
             return;
         }
         if rt::timeout(END, &mut task).await.is_err() {

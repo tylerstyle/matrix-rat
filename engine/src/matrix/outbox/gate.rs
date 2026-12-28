@@ -170,12 +170,15 @@ impl Gate {
         }
     }
 
-    /// Those of `rooms` that are on here and off in the SDK. It turns one off by itself when a message
-    /// fails.
-    pub(super) fn went_off(&self, rooms: &[OwnedRoomId]) -> Vec<OwnedRoomId> {
+    /// Those of `rooms`, which the owner has on, that are off. The SDK turns one off by itself when a
+    /// message fails. (One that is off here as well should not be. It is named all the same, so that it
+    /// does not stay so.) While the gate is shut there are none: all are off, and the owner hears of
+    /// that in another way.
+    pub(super) fn went_off(&self, mut rooms: Vec<OwnedRoomId>) -> Vec<OwnedRoomId> {
         let state = self.lock();
-        let is_off = |room: &&OwnedRoomId| state.on.get(*room).is_some_and(|on| !on.is_enabled());
-        rooms.iter().filter(is_off).cloned().collect()
+        let is_open = self.why_shut_in(&state).is_none();
+        rooms.retain(|room| is_open && state.on.get(room).is_none_or(|on| !on.is_enabled()));
+        rooms
     }
 
     /// The app is paused: nothing is on when this returns, and nothing goes on. No word is needed from

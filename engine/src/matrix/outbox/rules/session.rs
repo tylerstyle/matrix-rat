@@ -78,6 +78,13 @@ impl Session {
         }
     }
 
+    /// This one takes the place of `before`, whose rules broke down. Its numbers go on above those: who
+    /// was asked by one of them remembers it, and does nothing when the same number comes again.
+    pub(super) fn counts_on_from(&mut self, before: &Self) {
+        self.outage = before.outage + 1;
+        self.list_no = before.list_no + 1;
+    }
+
     pub(in crate::matrix) fn is_over(&self) -> bool {
         self.over
     }

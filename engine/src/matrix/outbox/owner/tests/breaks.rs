@@ -4,6 +4,7 @@ use super::*;
 
 /// So long that a test can look at it while it is broken.
 const ONCE_A_SECOND: &[Duration] = &[Duration::from_secs(1); 3];
+const ONCE: &[Duration] = &[Duration::from_secs(1)];
 
 impl World {
     async fn all_is_well_until_it_breaks(restarts: &'static [Duration]) -> Self {
@@ -14,15 +15,17 @@ impl World {
         world
     }
 
-    /// Whatever the owner does next, it panics.
+    /// The owner panics with the next sync, and each time it begins, until this is so.
     async fn breaks_until(&self, shut: Shut) {
-        self.clocks.panics.store(true, Ordering::SeqCst);
-        self.outbox.tell(Input::Answered);
-        until("it has broken down", || {
-            self.outbox.why_shut() == Some(shut)
-        })
-        .await;
-        self.clocks.panics.store(false, Ordering::SeqCst);
+        self.panics.store(true, Ordering::SeqCst);
+        self.outbox.tell(Input::Began);
+        let is_broken = || self.outbox.why_shut() == Some(shut);
+        until("it has broken down", is_broken).await;
+        self.panics.store(false, Ordering::SeqCst);
+    }
+
+    async fn is_there_again(&self) {
+        until("it is there again", || self.outbox.why_shut().is_none()).await;
     }
 }
 
@@ -40,7 +43,7 @@ async fn a_panic_shuts_the_gate_and_what_waits_goes_later_and_once() {
     world.only_these_go(HERE, &["on its way"]).await;
     assert!(world.stage.asked(THERE).is_empty());
 
-    until("it is there again", || world.outbox.why_shut().is_none()).await;
+    world.is_there_again().await;
     world.outbox.tell(Input::Answered);
     let all = ["on its way", "behind it"];
     world.stage.only_these_go(HERE, &all).await;
@@ -70,16 +73,75 @@ async fn an_owner_that_begins_anew_knows_of_the_pause() {
         world.only_these_go(HERE, &[]).await;
         world.keeper.resume();
         world.it_was_heard().await;
+        // The answer that came in the pause does not count.
+        world.only_these_go(HERE, &[]).await;
         world.outbox.tell(Input::Answered);
         world.stage.only_these_go(HERE, &["hello"]).await;
         world.nothing_is_on().await;
     }
 }
 
+/// Whoever was asked for the members by a number does nothing when the same number comes again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owner_that_begins_anew_asks_by_numbers_that_nobody_has_heard() {
+    let world = World::all_is_well_until_it_breaks(ONCE_A_SECOND).await;
+    let mut before = world.outage();
+    for words in ["the first", "the second", "the third"] {
+        world.stage.write(HERE, words).await;
+        until("it went", || world.stage.has_come(words)).await;
+        world.breaks_until(Shut::Broken).await;
+        world.is_there_again().await;
+        world.sync_is_up();
+        let is_later = || world.outage() > before;
+        until("it counts on", is_later).await;
+        world.it_knows_all().await;
+        before = world.outage();
+    }
+    let members = world.people.members.lock().unwrap().clone();
+    assert_eq!(members.len(), 3, "each owner asks for itself");
+    assert!(members.is_sorted_by(|one, next| one.number < next.number));
+}
+
+/// To give up what is being looked up takes a moment, and nothing is to go in it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_gate_is_shut_before_the_looks_are_given_up() {
+    for _ in 0..20 {
+        let world = World::all_is_well_until_it_breaks(ONCE).await;
+        world.people.looks.held.store(true, Ordering::SeqCst);
+        world.stage.write(HERE, "hello").await;
+        let is_under_way = || world.people.looks.under_way.load(Ordering::SeqCst) == 1;
+        until("it is looked at", is_under_way).await;
+        world.breaks_until(Shut::Broken).await;
+        let given_up = || world.people.given_up.lock().unwrap().clone();
+        until("the look is given up", || !given_up().is_empty()).await;
+        assert_eq!(given_up(), [Some(Shut::Broken)]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_that_worked_for_a_while_has_all_its_tries_again() {
+    let world = World::all_is_well_until_it_breaks(ONCE).await;
+    for _ in 0..2 {
+        world.breaks_until(Shut::Broken).await;
+        world.is_there_again().await;
+        // (It reads the clock as it begins.)
+        world.it_was_heard().await;
+        world.time_goes_on(TASK_STEADY_RESET, TASK_STEADY_RESET);
+    }
+    world.breaks_until(Shut::Broken).await;
+    world.is_there_again().await;
+    world.breaks_until(Shut::BrokenForGood).await;
+}
+
+/// It has five tries after the first time.
 #[tokio::test(flavor = "multi_thread")]
 async fn after_the_last_try_the_gate_stays_shut_and_the_user_is_told_once() {
+    assert_eq!(Manner::new(PATIENCE, PAUSES).restarts.len(), 5);
+    assert_eq!(RESTARTS.len(), 5);
     let mut world = World::all_is_well_until_it_breaks(RESTARTS).await;
+    let before = world.listens.load(Ordering::SeqCst);
     world.breaks_until(Shut::BrokenForGood).await;
+    assert_eq!(world.listens.load(Ordering::SeqCst) - before, 6);
     world.stage.write(HERE, "hello").await;
     world.outbox.tell(Input::Answered);
     world.keeper.pause();
@@ -109,8 +171,10 @@ async fn an_owner_that_is_gone_without_a_word_is_noticed() {
 async fn while_it_is_broken_the_session_can_end() {
     let mut world = World::all_is_well_until_it_breaks(ONCE_A_SECOND).await;
     world.breaks_until(Shut::Broken).await;
+    let begins = Instant::now();
     world.keeper.end().await;
-    // It would be there again by then.
+    // It would be there again after a second, and be given up after another one.
+    assert!(begins.elapsed() < Duration::from_millis(500));
     tokio::time::sleep(ONCE_A_SECOND[0] + QUIET).await;
     assert_eq!(world.outbox.why_shut(), Some(Shut::Over));
     assert!(world.notices().is_empty());

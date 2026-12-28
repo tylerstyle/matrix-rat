@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use super::*;
-use crate::matrix::outbox::stage::{HERE, ROOMS, Stage, THERE};
+use crate::matrix::outbox::stage::{ELSEWHERE, HERE, ROOMS, Stage, THERE};
 
 fn id(room: &str) -> &RoomId {
     room.try_into().unwrap()
@@ -170,11 +170,17 @@ async fn it_shows_which_rooms_the_sdk_has_turned_off() {
     let (gate, _fence) = gate(&stage).await;
     gate.open(id(HERE));
     gate.open(id(THERE));
-    let all = ROOMS.map(|room| id(room).to_owned());
-    assert!(gate.went_off(&all).is_empty());
+    let both = || [HERE, THERE].map(|room| id(room).to_owned()).to_vec();
+    assert!(gate.went_off(both()).is_empty());
     stage.switch(HERE, false);
-    assert_eq!(gate.went_off(&all), [id(HERE).to_owned()]);
+    assert_eq!(gate.went_off(both()), [id(HERE).to_owned()]);
+    // One that the owner has on, and the gate has not, is off.
+    let other = vec![id(ELSEWHERE).to_owned()];
+    assert_eq!(gate.went_off(other.clone()), other);
     // Nobody has to know that to turn it on again.
     assert_eq!(gate.open(id(HERE)), Opened::Yes);
     are_on(&stage, &gate, &[HERE, THERE]);
+    // While the gate is shut nobody has to look for it.
+    gate.pause();
+    assert!(gate.went_off(both()).is_empty());
 }
