@@ -38,7 +38,7 @@ fn further_failures_in_an_outage_make_nobody_wait_anew() {
 #[test]
 fn a_sync_without_an_answer_holds_nobody_but_has_the_people_asked_for() {
     let mut world = World::calm();
-    let number = world.rules.outage;
+    let number = world.rules.session.outage;
     world.is_sent();
     world.hear(Input::NoAnswer);
     world.hear(Input::Wrote(here()));
@@ -47,7 +47,7 @@ fn a_sync_without_an_answer_holds_nobody_but_has_the_people_asked_for() {
     assert!(world.is_on(&here()));
     // The answer ends it like any other outage.
     world.hear(Input::Answered);
-    assert_eq!(world.rules.outage, number + 2);
+    assert_eq!(world.rules.session.outage, number + 2);
     assert_eq!(world.says(), "people");
 }
 

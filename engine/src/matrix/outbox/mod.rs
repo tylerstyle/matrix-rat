@@ -75,6 +75,8 @@ use crate::time::Instant;
 mod rules;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod sdk_tests;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod stage;
 
 /// Why a room may not send now. Of several reasons it is the first in this order.
 ///

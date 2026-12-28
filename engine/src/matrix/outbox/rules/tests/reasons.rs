@@ -39,7 +39,7 @@ impl World {
             List => self.hear(Input::List(false)),
             // (By itself this number does not rise: it takes an outage or a pause.)
             Devices => {
-                self.rules.outage += 1;
+                self.rules.session.outage += 1;
                 self.turn();
             }
             Members => self.hear(Input::MembersUnsure),

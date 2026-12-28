@@ -300,9 +300,12 @@ fn the_time_asleep_counts_as_an_outage() {
         if let Some(before) = before {
             world.hear(before);
         }
-        let number = world.rules.outage;
+        let number = world.rules.session.outage;
         world.hear(Input::Slept);
         assert_eq!(world.says(), "down");
-        assert!(world.rules.outage > number, "down before: {was_down}");
+        assert!(
+            world.rules.session.outage > number,
+            "down before: {was_down}"
+        );
     }
 }

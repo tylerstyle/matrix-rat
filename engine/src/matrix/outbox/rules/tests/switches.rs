@@ -247,12 +247,12 @@ fn nothing_grows_with_the_rooms_that_a_server_names() {
         let room = OwnedRoomId::try_from(format!("!{number}:localhost")).unwrap();
         world.hear(Input::Left(room.clone()));
         world.hear(Input::Devices {
-            number: world.rules.outage,
+            number: world.rules.session.outage,
             rooms: vec![room.clone()],
             answer: Devices::Known,
         });
         world.hear(Input::Members {
-            number: world.rules.list_no,
+            number: world.rules.session.list_no,
             rooms: vec![room],
         });
     }

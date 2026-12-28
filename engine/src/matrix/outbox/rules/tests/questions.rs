@@ -33,7 +33,7 @@ fn after_an_outage() -> World {
 fn an_answer_switches_nothing_on_that_is_held_by_something_else() {
     let holds: [(&str, Step); 4] = [
         ("fenced", |world| world.fenced = true),
-        ("over", |world| world.rules.over = true),
+        ("over", |world| world.rules.session.over = true),
         ("paused", |world| {
             world.rules.hear(Input::Paused, world.now);
         }),
@@ -104,21 +104,21 @@ fn no_other_good_news_let_a_room_go_that_waits_for_its_people() {
 #[test]
 fn of_two_questions_without_an_answer_the_later_one_counts() {
     let mut world = after_an_outage();
-    let number = world.rules.outage;
+    let number = world.rules.session.outage;
     for (number, silent) in [(number, number), (number - 1, number)] {
         world.hear(Input::Devices {
             number,
             rooms: vec![here()],
             answer: Devices::Silent,
         });
-        assert_eq!(world.rules.silent, silent);
+        assert_eq!(world.rules.session.silent, silent);
     }
 }
 
 #[test]
 fn an_older_answer_takes_nothing_back() {
     let mut world = after_an_outage();
-    let number = world.rules.outage;
+    let number = world.rules.session.outage;
     world.devices_are_known();
     assert!(world.is_on(&here()));
     world.hear(Input::Devices {
@@ -163,7 +163,7 @@ fn a_room_is_not_forgotten_when_the_time_of_another_is_up() {
         .collect();
     assert_eq!(rooms, [[here()], [there()]]);
     world.hear(Input::Devices {
-        number: world.rules.outage,
+        number: world.rules.session.outage,
         rooms: vec![here()],
         answer: Devices::Known,
     });
@@ -191,11 +191,11 @@ fn without_a_word_of_the_new_sync_any_answer_counts_after_a_while() {
     let mut world = World::calm();
     world.hear(Input::Restarts);
     world.wait(seconds(10) - 2 * MOMENT);
-    let number = world.rules.outage;
+    let number = world.rules.session.outage;
     world.hear(Input::Answered);
-    assert_eq!(world.rules.outage, number);
+    assert_eq!(world.rules.session.outage, number);
     world.hear(Input::Answered);
-    assert_eq!(world.rules.outage, number + 1);
+    assert_eq!(world.rules.session.outage, number + 1);
 }
 
 /// The first message long after an outage, in a room that nobody has written in since: the server

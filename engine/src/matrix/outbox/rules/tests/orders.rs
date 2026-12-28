@@ -454,7 +454,7 @@ impl Play {
         }
         self.hear("network gone", Input::NetworkGone);
         self.hear("answered", Input::Answered);
-        let is_over = self.rules.over;
+        let is_over = self.rules.session.over;
         self.check(is_over || self.rules.rooms.is_empty(), "a room stays");
         self.check(is_over || self.next().is_none(), "somebody is woken");
     }

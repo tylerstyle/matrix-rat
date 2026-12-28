@@ -10,8 +10,8 @@
 //!
 //! An answer from the server can come late, when what was asked for is out of date again. A flag
 //! ("the devices were asked for") would then be set by an answer that no longer counts. So what can
-//! get out of date has a number that only rises: [`Rules::outage`] for the devices,
-//! [`Rules::list_no`] for the members, [`Rules::news`] for what waits in the rooms. A question
+//! get out of date has a number that only rises: [`Session::outage`] for the devices,
+//! [`Session::list_no`] for the members, [`Rules::news`] for what waits in the rooms. A question
 //! carries the number of its moment, its answer brings it back, and a room is seen to when its
 //! number has caught up. A late answer then has a smaller number, and changes nothing.
 
@@ -25,8 +25,10 @@ use crate::matrix::late_devices::ANSWER;
 use crate::matrix::sync_retry::GRACE;
 use crate::time::Instant;
 use room::{GivenUp, On, Room};
+use session::{List, Session, Sync, within};
 
 mod room;
+pub(super) mod session;
 #[cfg(test)]
 mod tests;
 
@@ -52,57 +54,19 @@ const UNTOLD: Duration = Duration::from_secs(2);
 ///
 /// It has no `Debug` on purpose: it names the rooms, and what has none cannot be logged by mistake.
 pub(super) struct Rules {
-    /// How long a room waits for the sync, and for the room list.
-    patience: Duration,
     /// How long a room waits after a failure, by the failures in a row there.
     pauses: &'static [Duration],
 
-    over: bool,
-    paused: bool,
-    sync: Sync,
-    list: List,
+    session: Session,
     /// How many answers of a sync have counted. (A count, and not the time of the last one: a failure
     /// can come at the same moment as an answer, and it matters which was first.)
     answers: u64,
-    /// The number for the devices. It rises whenever some may have been missed: as an outage begins, as
-    /// it ends, and after a sleep or a pause. At the beginning, too, as somebody may write before the
-    /// sync is back.
-    outage: u64,
-    /// The number for the members. It rises with [`Self::outage`], when news of the members were missed,
-    /// and, with the sync up, when the room list gets out of date and when it is up to date again.
-    list_no: u64,
-    /// The highest number of an outage whose question for devices had no answer in time. Nobody
-    /// waits for another answer in it.
-    silent: u64,
     /// Rises with everything that is heard about what waits in the rooms.
     news: u64,
     look: Look,
 
     /// Sorted, so that the same events always have the same result.
     rooms: BTreeMap<OwnedRoomId, Room>,
-}
-
-/// Whether the sync is through to the server.
-enum Sync {
-    Up,
-    Down {
-        since: Instant,
-        /// How long that holds the rooms. A server whose sync fails may still take messages. `None`:
-        /// the sync is only silent so far, and that holds nobody.
-        until: Option<Instant>,
-        /// A sync that was given up may still have an answer under way. Until this moment, or until
-        /// the new one has begun, an answer is taken for one of the old.
-        old_until: Option<Instant>,
-    },
-}
-
-/// Whether the room list says what the server knows.
-enum List {
-    Fresh,
-    Old {
-        /// How long that holds the rooms.
-        until: Instant,
-    },
 }
 
 /// The question what waits in which room. Only one is under way at a time.
@@ -126,22 +90,9 @@ impl Rules {
     /// while the app was closed is still to be heard of.
     pub(super) fn new(now: Instant, patience: Duration, pauses: &'static [Duration]) -> Self {
         Self {
-            patience,
             pauses,
-            over: false,
-            paused: false,
-            sync: Sync::Down {
-                since: now,
-                until: Some(now + patience),
-                old_until: None,
-            },
-            list: List::Old {
-                until: now + patience,
-            },
+            session: Session::new(now, patience),
             answers: 0,
-            outage: 1,
-            list_no: 1,
-            silent: 0,
             news: 0,
             look: Look {
                 everywhere: true,
@@ -157,41 +108,24 @@ impl Rules {
         // (Whether somebody was woken for it or not, what is over before the input comes is over.)
         self.gives_up(now);
         match input {
-            Input::Over => self.over = true,
-            Input::Paused => self.paused = true,
+            Input::Over => self.session.over = true,
+            Input::Paused => self.session.paused = true,
             Input::Resumed => {
-                if std::mem::take(&mut self.paused) {
+                if std::mem::take(&mut self.session.paused) {
                     self.was_away(now);
                 }
             }
 
-            Input::Restarts => {
-                self.connection_is_gone(now);
-                if let Sync::Down { old_until, .. } = &mut self.sync {
-                    *old_until = Some(now + self.patience);
-                }
-                self.list_is_old(now);
-            }
-            Input::Began => {
-                if let Sync::Down { old_until, .. } = &mut self.sync {
-                    *old_until = None;
-                }
-            }
-            Input::NetworkGone => self.connection_is_gone(now),
+            Input::Restarts => self.session.sync_restarts(now),
+            Input::Began => self.session.sync_began(),
+            Input::NetworkGone => self.session.connection_is_gone(now),
             // It may be one big answer on a slow line. So nobody is held for it, but the devices
             // are asked for before something is sent.
-            Input::NoAnswer => self.goes_down(now),
+            Input::NoAnswer => self.session.goes_down(now),
             Input::Slept => self.was_away(now),
             Input::Answered => self.answered(now),
-            Input::List(true) => {
-                if !self.is_of_the_sync_before(now) && matches!(self.list, List::Old { .. }) {
-                    self.list = List::Fresh;
-                    // Only now does it say who has come: what was seen in the old one is not enough.
-                    self.list_changed();
-                }
-            }
-            Input::List(false) => self.list_is_old(now),
-            Input::MembersUnsure => self.list_no += 1,
+            Input::List(fresh) => self.session.list_is(fresh, now),
+            Input::MembersUnsure => self.session.list_no += 1,
 
             Input::Wrote(room) => {
                 let room = self.news_of(room);
@@ -250,7 +184,7 @@ impl Rules {
                 answer,
             } => {
                 if answer == Devices::Silent {
-                    self.silent = self.silent.max(number);
+                    self.session.is_silent(number);
                 }
                 for room in rooms {
                     let Some(room) = self.rooms.get_mut(&room) else {
@@ -276,7 +210,7 @@ impl Rules {
     /// What the owner has to have looked up now, once it has turned the switches. Each question is
     /// handed out once.
     pub(super) fn questions(&mut self, now: Instant, fenced: bool) -> Vec<Question> {
-        if self.held_with_all(fenced).is_some() {
+        if self.session.held_with_all(fenced).is_some() {
             return Vec::new();
         }
         let mut questions = Vec::from_iter(self.asks_what_waits(now));
@@ -293,26 +227,25 @@ impl Rules {
             if room.queue != Queue::Ready || !matches!(hold, Some(Hold::People { .. })) {
                 continue;
             }
-            if self.silent < self.outage && room.devices.asks(self.outage, now) {
+            if self.session.waits_for_devices() && room.devices.asks(self.session.outage, now) {
                 devices.push(id.clone());
             }
-            if room.members.asks(self.list_no, now) {
+            if room.members.asks(self.session.list_no, now) {
                 members.push(id.clone());
             }
         }
         self.rooms = rooms;
         if !devices.is_empty() {
             questions.push(Question::Devices {
-                number: self.outage,
+                number: self.session.outage,
                 rooms: devices,
             });
         }
         if !members.is_empty() {
             questions.push(Question::Members {
-                number: self.list_no,
+                number: self.session.list_no,
                 rooms: members,
-                blind: matches!(self.sync, Sync::Down { .. })
-                    || matches!(self.list, List::Old { .. }),
+                blind: self.session.is_blind(),
             });
         }
         questions
@@ -348,11 +281,11 @@ impl Rules {
     /// What is over by `now`. It comes before anything else, as the message that is heard of next may
     /// be written at this very moment.
     fn gives_up(&mut self, now: Instant) {
-        let sync_is_up = matches!(self.sync, Sync::Up);
+        let sync_is_up = self.session.is_up();
         for room in self.rooms.values_mut() {
             // Nobody waits any longer for an answer whose time is up, whether or not it ever comes.
             match room.devices.gives_up(now) {
-                Some(GivenUp::Silent(number)) => self.silent = self.silent.max(number),
+                Some(GivenUp::Silent(number)) => self.session.is_silent(number),
                 Some(GivenUp::NoNetwork) | None => {}
             }
             room.members.gives_up(now);
@@ -411,7 +344,7 @@ impl Rules {
             // The messages have gone that the answers were for, also if the next one waits already. Or
             // nothing waits for them from now on, as in `gives_up`.
             if goes_off || !room.is_on_its_way() {
-                room.answers_are_used_up(matches!(self.sync, Sync::Up));
+                room.answers_are_used_up(self.session.is_up());
             }
         }
         rooms.retain(|_, room| self.is_kept(room, now));
@@ -435,7 +368,7 @@ impl Rules {
     /// message is tried again in ten seconds.
     pub(super) fn waits_for(&self, room: &RoomId, now: Instant, fenced: bool) -> Option<Why> {
         let room = self.rooms.get(room)?;
-        if self.held_with_all(fenced).is_some() || room.on.is_some() {
+        if self.session.held_with_all(fenced).is_some() || room.on.is_some() {
             return None;
         }
         match room.queue {
@@ -443,7 +376,7 @@ impl Rules {
             Queue::Blocked => return Some(Why::Earlier),
             Queue::Ready => {}
         }
-        if self.is_known_to_be_down(now) {
+        if self.session.is_known_to_be_down(now) {
             return Some(Why::NoConnection);
         }
         match self.hold_of(room, now, fenced)? {
@@ -459,17 +392,12 @@ impl Rules {
         }
     }
 
-    /// Whether the sync has been down for as long as it takes until the status bar says so.
-    fn is_known_to_be_down(&self, now: Instant) -> bool {
-        matches!(self.sync, Sync::Down { since, .. } if now >= since + GRACE)
-    }
-
     /// When time alone changes something: the owner is to look again then. Always after `now`: a
     /// moment that has passed would wake it again and again.
     ///
     /// (Nothing says when the fence goes down. Whoever takes it down has the owner look again.)
     pub(super) fn next(&self, now: Instant, fenced: bool) -> Option<Instant> {
-        if self.held_with_all(fenced).is_some() {
+        if self.session.held_with_all(fenced).is_some() {
             return None;
         }
         let on = self.rooms.values().filter_map(|room| room.on.as_ref());
@@ -488,7 +416,7 @@ impl Rules {
 
     /// The moments that matter to a room where something waits. Some may have passed.
     fn next_in(&self, room: &Room, now: Instant) -> Vec<Option<Instant>> {
-        let (down, told) = match self.sync {
+        let (down, told) = match self.session.sync {
             Sync::Up => (None, None),
             Sync::Down { until, since, .. } => (until, Some(since + GRACE)),
         };
@@ -496,7 +424,7 @@ impl Rules {
         if let Some(Hold::Failed { until }) = self.held_by_a_failure(room, now) {
             return vec![Some(until), told];
         }
-        let list = match self.list {
+        let list = match self.session.list {
             List::Fresh => None,
             List::Old { until } => Some(until),
         };
@@ -520,7 +448,8 @@ impl Rules {
 
     /// The order here is that of [`Hold`].
     fn hold_of(&self, room: &Room, now: Instant, fenced: bool) -> Option<Hold> {
-        self.held_with_all(fenced)
+        self.session
+            .held_with_all(fenced)
             .or_else(|| self.held_by_a_failure(room, now))
             .or_else(|| {
                 if room.has_waited_long_enough() {
@@ -529,19 +458,6 @@ impl Rules {
                 let since = room.waits_since.unwrap_or(now);
                 self.held_for_news(room, now, Some(since))
             })
-    }
-
-    /// What holds every room, for as long as it takes.
-    fn held_with_all(&self, fenced: bool) -> Option<Hold> {
-        if self.over {
-            Some(Hold::Over)
-        } else if fenced {
-            Some(Hold::Fenced)
-        } else if self.paused {
-            Some(Hold::Paused)
-        } else {
-            None
-        }
     }
 
     /// A pause after a failure ends when its time is over and a sync has answered since the failure: a
@@ -556,29 +472,17 @@ impl Rules {
     /// What is waited for so that everybody can read the message. Each has its limit, and all of them
     /// together have [`LONGEST`], counted from `since` (`None`: as if they had not).
     fn held_for_news(&self, room: &Room, now: Instant, since: Option<Instant>) -> Option<Hold> {
-        let within = |until: Instant, longest: Duration| {
-            let until = since.map_or(until, |since| until.min(since + longest));
-            (now < until).then_some(until)
-        };
-        if let Sync::Down {
-            until: Some(until), ..
-        } = self.sync
-            && let Some(until) = within(until, LONGEST_FOR_THE_LIST)
-        {
-            return Some(Hold::Down { until });
+        let hold = self.session.held_for_the_list(now, since);
+        if hold.is_some() {
+            return hold;
         }
-        if let List::Old { until } = self.list
-            && let Some(until) = within(until, LONGEST_FOR_THE_LIST)
-        {
-            return Some(Hold::List { until });
-        }
-        let devices = if self.silent < self.outage {
-            room.devices.holds_until(self.outage, now)
+        let devices = if self.session.waits_for_devices() {
+            room.devices.holds_until(self.session.outage, now)
         } else {
             None
         };
-        let until = devices.max(room.members.holds_until(self.list_no, now))?;
-        within(until, LONGEST).map(|until| Hold::People { until })
+        let until = devices.max(room.members.holds_until(self.session.list_no, now))?;
+        within(until, LONGEST, since, now).map(|until| Hold::People { until })
     }
 
     /// Whether `room` is still to be known. One where nothing waits is forgotten, but not at once: it
@@ -588,99 +492,28 @@ impl Rules {
             || room.queue != Queue::Empty
             || room.unsure
             || room.has_just_failed(now)
-            || !room.devices.is_due(self.outage)
-            || !room.members.is_due(self.list_no)
+            || !room.devices.is_due(self.session.outage)
+            || !room.members.is_due(self.session.list_no)
             || room.devices.is_asked()
             || room.members.is_asked()
             // The look that is under way may name it, and would bring it back.
             || self.look.asked.as_ref().is_some_and(|asked| asked.number < room.news)
     }
 
-    /// Nothing comes from the sync: an outage begins, if there is none yet.
-    fn goes_down(&mut self, now: Instant) {
-        if matches!(self.sync, Sync::Up) {
-            self.people_were_missed();
-            self.sync = Sync::Down {
-                since: now,
-                until: None,
-                old_until: None,
-            };
-        }
-    }
-
-    /// For a while nobody told of new devices and new members, or nobody does from now on. What was
-    /// looked up about them before is out of date.
-    fn people_were_missed(&mut self) {
-        self.outage += 1;
-        self.list_no += 1;
-    }
-
-    /// The connection is really gone, whether or not the sync was silent before. That holds the
-    /// rooms, once in an outage: while it goes on, further failures come every few seconds, and none
-    /// of them makes the rooms wait anew.
-    fn connection_is_gone(&mut self, now: Instant) {
-        self.goes_down(now);
-        if let Sync::Down { until, .. } = &mut self.sync {
-            until.get_or_insert(now + self.patience);
-        }
-    }
-
-    /// Nothing was heard for a while: the computer was asleep, or the app was paused. That is an outage
-    /// of its own, also if the sync was down before, and it holds the rooms once more.
+    /// The computer was asleep, or the app was paused.
     fn was_away(&mut self, now: Instant) {
-        if let Sync::Down { since, until, .. } = &mut self.sync {
-            *since = now;
-            *until = None;
-            self.people_were_missed();
-        }
-        self.connection_is_gone(now);
+        self.session.was_away(now);
         // Whoever has waited long enough did so for what was missing before.
         for on in self.rooms.values_mut().filter_map(|room| room.on.as_mut()) {
             on.waited_long_enough = false;
         }
     }
 
-    /// The list of rooms got out of date or up to date again, so its members are to be looked at once
-    /// more. While the sync is down that is no news: whoever is asked about then is asked about at the
-    /// server, once in the outage, and again after it.
-    fn list_changed(&mut self) {
-        if matches!(self.sync, Sync::Up) {
-            self.list_no += 1;
-        }
-    }
-
-    /// The room list no longer says what the server knows. In an outage this holds the rooms no
-    /// longer than the outage does.
-    fn list_is_old(&mut self, now: Instant) {
-        if matches!(self.list, List::Fresh) {
-            self.list_changed();
-            self.list = List::Old {
-                until: match self.sync {
-                    Sync::Up => None,
-                    Sync::Down { until, .. } => until,
-                }
-                .unwrap_or(now + self.patience),
-            };
-        }
-    }
-
-    fn is_of_the_sync_before(&self, now: Instant) -> bool {
-        matches!(self.sync, Sync::Down { old_until: Some(until), .. } if now < until)
-    }
-
-    /// A sync answered. The first answer after an outage ends it, whichever way it began: an answer
-    /// does not say of which sync it is, and a sync may come back without being started.
     fn answered(&mut self, now: Instant) {
-        if self.is_of_the_sync_before(now) {
+        if self.session.is_of_the_sync_before(now) {
             return;
         }
-        if matches!(self.sync, Sync::Down { .. }) {
-            self.sync = Sync::Up;
-            self.people_were_missed();
-            // The list has its time from here on: with the sync down it could not come.
-            if let List::Old { until } = &mut self.list {
-                *until = now + self.patience;
-            }
+        if self.session.comes_up(now) {
             // What failed since the answer before the outage failed for the outage, also if that
             // was some seconds before the sync noticed. Its pause has nothing more to wait for.
             for room in self.rooms.values_mut() {

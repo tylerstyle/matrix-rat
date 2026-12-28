@@ -116,9 +116,9 @@ fn the_same_return_told_twice_changes_nothing_the_second_time() {
     world.hear(Input::Answered);
     world.people_are_known();
     world.hear(Input::Failed(here()));
-    let number = world.rules.outage;
+    let number = world.rules.session.outage;
     world.hear(Input::Answered);
-    assert_eq!(world.rules.outage, number);
+    assert_eq!(world.rules.session.outage, number);
     assert_eq!(world.says(), "failed");
 }
 
