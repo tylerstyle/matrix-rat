@@ -938,8 +938,9 @@ async fn the_older_stores_wait_for_one_that_took_too_long_and_for_no_other() {
 }
 
 /// Each start says that once more, by the same number. It is another one whenever the store has
-/// got something, also after somebody was told. And there is none where no note names all of it:
-/// the next start cannot say it by that.
+/// got something, also after somebody was told, and in the store of the next session: the app may
+/// have heard of this one's before. And there is none where no note names all of it: the next start
+/// cannot say it by that.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_came_back_has_another_number_once_the_store_has_got_more() {
     let folder = Folder::new("number");
@@ -955,11 +956,17 @@ async fn what_came_back_has_another_number_once_the_store_has_got_more() {
     stores.note = true;
     assert_eq!(bring_back(&stores).await.note, None);
     let second = start().await;
-    assert!(second > first);
+    assert!(second.is_some());
 
     told(&client, &AtomicBool::new(false)).await;
     folder.old(3, ME).await.text(ROOM, "three").await;
-    assert!(start().await > second);
+    let third = start().await;
+    folder.old(4, ME).await.text(ROOM, "four").await;
+    let next = session_in(&[ROOM]).await;
+    let next = take(&next, &folder.paths, ME, &|| false).await.note;
+    assert!(third.is_some() && next.is_some());
+    let all = [first, second, third, next];
+    assert_eq!(HashSet::from(all).len(), all.len());
 }
 
 /// The app is told where there are drafts it knows nothing of, as long as nobody was told what

@@ -43,7 +43,7 @@ use std::time::Duration;
 use anyhow::{Result, anyhow};
 use matrix_sdk::ruma::events::AnyMessageLikeEventContent;
 use matrix_sdk::ruma::events::room::message::{MessageType, Relation, RoomMessageEventContent};
-use matrix_sdk::ruma::{MilliSecondsSinceUnixEpoch, OwnedTransactionId, RoomId};
+use matrix_sdk::ruma::{MilliSecondsSinceUnixEpoch, OwnedTransactionId, RoomId, TransactionId};
 use matrix_sdk::{Client, RoomState};
 use matrix_sdk_base::store::{
     DependentQueuedRequest, DependentQueuedRequestKind, DynStateStore, QueuedRequest,
@@ -220,8 +220,8 @@ pub(crate) struct Note {
     /// Of these stores, though they are among `taken`, the rooms after that one could not be
     /// asked in time whether they have a draft ([`list::Ask::After`]): they get no mark yet.
     pub(crate) rest: BTreeMap<String, String>,
-    /// How often something was written here from an older store.
-    pub(crate) brought: u64,
+    /// Another one whenever something was written here from an older store ([`by_chance`]).
+    pub(crate) number: u64,
 }
 
 impl Note {
@@ -351,7 +351,7 @@ pub(crate) struct Taken {
     /// Where the store has drafts that nobody knows of ([`MatrixEvent::DraftsCameBack`]). None
     /// if that cannot be told: there may be some anywhere.
     pub(crate) came_back: Option<Vec<Place>>,
-    /// [`Note::brought`] of the note that names all of these, if one does.
+    /// [`Note::number`] of the note that names all of these, if one does.
     pub(crate) note: Option<u64>,
     /// What the user is to be told ([`tell`]).
     pub(crate) untold: Option<Untold>,
@@ -435,7 +435,7 @@ pub(crate) async fn bring_back(stores: &impl Stores) -> Taken {
             stores.mark(&aside).await;
         }
     }
-    let number = noted.then_some(note.brought);
+    let number = noted.then_some(note.number);
     let untold = note
         .untold
         .filter(|untold| !untold.is_empty() && !stores.fenced());
@@ -519,8 +519,19 @@ async fn put_all(
     if !untold.is_empty() {
         next.untold.get_or_insert_default().add(untold);
     }
-    next.brought = next.brought.saturating_add(1);
+    next.number = by_chance();
     Ok(next)
+}
+
+/// A number that no other note has, in this store or in another one. (Counted up in each they would
+/// be the same in two stores, and the app would take the news of the second for those it has heard.)
+fn by_chance() -> u64 {
+    // Random hexadecimal digits, on both platforms.
+    let id = TransactionId::new();
+    let digits = id.as_str().get(..16);
+    digits
+        .and_then(|digits| u64::from_str_radix(digits, 16).ok())
+        .unwrap_or_default()
 }
 
 /// What the note calls the drafts of the store `name`, where a build that knew nothing of them
