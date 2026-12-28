@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use super::super::Queue;
+use crate::matrix::late_devices::ANSWER;
 use crate::time::Instant;
 
 /// A failure this long after the room's last one starts a new row of pauses.
@@ -29,16 +30,41 @@ pub(super) struct Room {
 
 /// A room that is switched on.
 pub(super) struct On {
+    /// [`super::Rules::news`] when it was.
+    pub(super) number: u64,
+    /// When it is looked at whether it still is, and whether something waits there.
+    pub(super) look_at: Instant,
     /// It went on because it had waited for the longest time there is, and not because it had what
     /// it waited for. So it does not wait for that, until it has it or was off.
     pub(super) waited_long_enough: bool,
 }
 
-/// Something that is to be seen to before the room sends, and again whenever its number rises.
+/// Something that is to be asked for before the room sends, and again whenever its number rises.
 #[derive(Default)]
 pub(super) struct Need {
-    /// The highest number for which it was done. 0: never.
+    /// The highest number for which it was seen to. 0: never.
     done: u64,
+    /// The room goes on without an answer this time. The next message has it asked for again.
+    this_time_only: bool,
+    /// The question that is under way.
+    asked: Option<Asked>,
+}
+
+/// A question that is under way.
+struct Asked {
+    number: u64,
+    /// The room waits no longer for the answer.
+    until: Instant,
+    no_network: bool,
+}
+
+/// How a question ended whose time was up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GivenUp {
+    /// Nobody answered it, when this was its number.
+    Silent(u64),
+    /// It did not get out.
+    NoNetwork,
 }
 
 impl Need {
@@ -46,10 +72,91 @@ impl Need {
         self.done < number
     }
 
-    /// It was done when `number` was the current one. An answer that comes after a newer one takes
-    /// nothing back.
-    pub(super) fn seen_to(&mut self, number: u64) {
-        self.done = self.done.max(number);
+    /// Until when the room waits for `number`.
+    pub(super) fn holds_until(&self, number: u64, now: Instant) -> Option<Instant> {
+        if !self.is_due(number) {
+            return None;
+        }
+        match &self.asked {
+            Some(asked) if asked.number == number => (now < asked.until).then_some(asked.until),
+            // About to be asked for, now or once nothing else holds the room.
+            Some(_) | None => Some(now + ANSWER),
+        }
+    }
+
+    /// Whether to ask for `number` now. The limit runs from here on, and not from the end of the
+    /// outage: a room may have had other reasons to wait since then.
+    pub(super) fn asks(&mut self, number: u64, now: Instant) -> bool {
+        let is_asked = self
+            .asked
+            .as_ref()
+            .is_some_and(|asked| asked.number == number);
+        let asks = self.is_due(number) && !is_asked;
+        if asks {
+            self.asked = Some(Asked {
+                number,
+                until: now + ANSWER,
+                no_network: false,
+            });
+        }
+        asks
+    }
+
+    pub(super) fn is_asked(&self) -> bool {
+        self.asked.is_some()
+    }
+
+    /// The question `number` was answered. One that is no longer waited for changes nothing.
+    pub(super) fn answered(&mut self, number: u64) {
+        self.ends(number, false);
+    }
+
+    /// The question `number` is not answered for this room, and the room need not wait for that.
+    pub(super) fn left_out(&mut self, number: u64) {
+        self.ends(number, true);
+    }
+
+    fn ends(&mut self, number: u64, this_time_only: bool) {
+        if self.asked.take_if(|asked| asked.number == number).is_some() {
+            self.done = number;
+            self.this_time_only = this_time_only;
+        }
+    }
+
+    /// The question `number` did not get out. It is not asked again before its time is up or the
+    /// number rises: without a network it would fail again at once, and again.
+    pub(super) fn has_no_network(&mut self, number: u64) {
+        if let Some(asked) = &mut self.asked
+            && asked.number == number
+        {
+            asked.no_network = true;
+        }
+    }
+
+    /// Lets the room go on without an answer if its time is up at `now`.
+    pub(super) fn gives_up(&mut self, now: Instant) -> Option<GivenUp> {
+        let asked = self.asked.take_if(|asked| asked.until <= now)?;
+        self.done = asked.number;
+        self.this_time_only = true;
+        Some(if asked.no_network {
+            GivenUp::NoNetwork
+        } else {
+            GivenUp::Silent(asked.number)
+        })
+    }
+
+    /// When its question is given up.
+    pub(super) fn next(&self) -> Option<Instant> {
+        self.asked.as_ref().map(|asked| asked.until)
+    }
+
+    /// The room is switched off: what was asked counted for the messages that have gone, unless
+    /// `it_lasts`.
+    pub(super) fn goes_off(&mut self, it_lasts: bool) {
+        if self.this_time_only || !it_lasts {
+            self.done = 0;
+            self.this_time_only = false;
+        }
     }
 }
 

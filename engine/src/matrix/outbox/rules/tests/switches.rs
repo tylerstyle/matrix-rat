@@ -104,6 +104,8 @@ fn the_fence_wins_over_everything_but_the_end() {
     }
     assert_eq!(world.on, BTreeSet::new());
     world.fenced = false;
+    world.turn();
+    // (The pause has made it ask again.)
     world.people_are_known();
     assert!(world.is_on(&here()));
 }
@@ -112,14 +114,19 @@ fn the_fence_wins_over_everything_but_the_end() {
 fn an_older_look_never_clears_what_was_written_since() {
     let mut world = World::calm();
     world.hear(Input::Changed(here()));
-    let number = world.rules.news;
+    let [(number, rooms)] = &world.asked_what_waits()[..] else {
+        panic!("one look");
+    };
+    assert_eq!(rooms, &[here()]);
     world.hear(Input::Wrote(here()));
     // It was empty when the look began.
     world.hear(Input::Waiting {
-        number,
-        found: BTreeMap::new(),
+        number: *number,
+        found: Some(BTreeMap::new()),
+        still: vec![],
     });
     assert!(world.is_on(&here()));
+    // So it is looked at once more.
     world.is_looked_up(Queue::Empty);
     assert!(!world.is_on(&here()));
 }
@@ -127,14 +134,28 @@ fn an_older_look_never_clears_what_was_written_since() {
 #[test]
 fn a_room_that_was_left_is_not_switched_on() {
     let mut world = World::calm();
+    world.hear(Input::Changed(here()));
     world.hear(Input::Left(here()));
     assert!(!world.is_on(&here()));
-    // Neither by a message that fails on its way, nor by the user's try, which is answered in
-    // words.
+    // Neither by a look from before, nor by a message that fails on its way, nor by the user's try,
+    // which is answered in words.
+    for (number, rooms) in world.asked_what_waits() {
+        world.hear(Input::Waiting {
+            number,
+            found: Some(rooms.into_iter().map(|id| (id, Queue::Ready)).collect()),
+            still: vec![],
+        });
+    }
+    assert_eq!(
+        world.says(),
+        "people",
+        "as in any room that nobody wrote in"
+    );
+    assert_eq!(world.asked, []);
     world.hear(Input::Failed(here()));
     world.hear(Input::TryAgain(here()));
-    world.people_are_known();
-    assert_eq!(world.says(), "empty");
+    assert!(!world.is_on(&here()));
+    assert_eq!(world.asked_for_devices(), [], "nothing waits there");
     // The look leaves out the rooms that the user is not in.
     world.is_looked_up(Queue::Empty);
     assert!(!world.is_on(&here()));
@@ -144,6 +165,29 @@ fn a_room_that_was_left_is_not_switched_on() {
     assert!(world.is_on(&here()));
 }
 
+/// The look at the start asks for every room. What it says of this one is from before.
+#[test]
+fn a_room_that_was_left_during_the_first_look_does_not_come_back() {
+    let mut world = World::new();
+    world.hear(Input::Began);
+    let (number, _) = world.asked_what_waits().remove(0);
+    world.hear(Input::Wrote(here()));
+    world.hear(Input::Left(here()));
+    world.hear(Input::Waiting {
+        number,
+        found: Some(BTreeMap::from([(here(), Queue::Ready)])),
+        still: vec![],
+    });
+    assert!(world.rules.rooms.is_empty());
+    // And no answer comes twice.
+    world.hear(Input::Waiting {
+        number,
+        found: Some(BTreeMap::from([(here(), Queue::Ready)])),
+        still: vec![],
+    });
+    assert!(world.rules.rooms.is_empty());
+}
+
 #[test]
 fn nothing_goes_behind_a_message_that_was_refused() {
     let mut world = World::calm();
@@ -151,9 +195,10 @@ fn nothing_goes_behind_a_message_that_was_refused() {
     assert!(!world.is_on(&here()));
     world.hear(Input::Wrote(here()));
     assert_eq!(world.says(), "blocked");
-    // The store could not note that it was refused, and says that it can go.
-    world.is_looked_up(Queue::Ready);
-    assert_eq!(world.says(), "blocked");
+    // The store may not have noted that it was refused, and would say that it can go. So nobody
+    // looks, whatever time goes by.
+    world.wait(seconds(3600));
+    assert_eq!(world.asked, []);
     // The user has something done about it. Only the look says whether that was the one in front.
     world.hear(Input::TryAgain(here()));
     assert_eq!(world.says(), "blocked");
@@ -188,6 +233,7 @@ fn a_room_where_nothing_waits_is_forgotten() {
 fn a_room_that_was_left_is_forgotten_at_once() {
     let mut world = World::calm();
     world.hear(Input::Failed(here()));
+    world.is_looked_up(Queue::Ready);
     world.hear(Input::Left(here()));
     assert!(world.rules.rooms.is_empty());
 }
@@ -214,9 +260,12 @@ fn nothing_grows_with_the_rooms_that_a_server_names() {
 #[test]
 fn an_empty_room_that_a_look_names_is_not_taken_in() {
     let mut world = World::new();
+    world.hear(Input::Began);
+    let (number, _) = world.asked_what_waits().remove(0);
     let look = Input::Waiting {
-        number: world.rules.news,
-        found: BTreeMap::from([(there(), Queue::Empty)]),
+        number,
+        found: Some(BTreeMap::from([(there(), Queue::Empty)])),
+        still: vec![],
     };
     world.rules.hear(look, world.now);
     assert!(world.rules.rooms.is_empty());

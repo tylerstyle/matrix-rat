@@ -10,6 +10,7 @@ use crate::matrix::send_retry::PAUSES;
 
 mod failures;
 mod limits;
+mod questions;
 mod reasons;
 mod switches;
 
@@ -34,6 +35,8 @@ struct World {
     fenced: bool,
     /// The rooms that are switched on.
     on: BTreeSet<OwnedRoomId>,
+    /// What the owner was asked to have looked up, and was not answered yet.
+    asked: Vec<Question>,
 }
 
 /// Something that is done to the world.
@@ -48,6 +51,7 @@ impl World {
             now,
             fenced: false,
             on: BTreeSet::new(),
+            asked: Vec::new(),
         }
     }
 
@@ -55,6 +59,7 @@ impl World {
     fn calm() -> Self {
         let mut world = Self::new();
         world.hear(Input::Began);
+        world.is_looked_up(Queue::Empty);
         world.hear(Input::Answered);
         world.hear(Input::List(true));
         world.hear(Input::Wrote(here()));
@@ -79,8 +84,8 @@ impl World {
         self.rules.next(self.now, self.fenced)
     }
 
-    /// The owner turns the switches, and no other than it may (see [`Rules::switches`]). How many
-    /// it turned.
+    /// The owner turns the switches, and no other than it may (see [`Rules::switches`]). Then it has
+    /// looked up what it is to. How many switches it turned.
     fn turn(&mut self) -> usize {
         let switches = self.rules.switches(self.now, self.fenced);
         for (room, on) in &switches {
@@ -91,6 +96,8 @@ impl World {
                 assert!(self.on.remove(room), "it was not on");
             }
         }
+        self.asked
+            .extend(self.rules.questions(self.now, self.fenced));
         switches.len()
     }
 
@@ -110,19 +117,53 @@ impl World {
         self.on.contains(room)
     }
 
-    fn devices_are_known(&mut self) {
-        self.hear(Input::Devices {
-            number: self.rules.outage,
-            rooms: vec![here(), there()],
-            answer: Devices::Known,
-        });
+    /// The questions about devices that nobody has answered yet: their numbers and rooms.
+    fn asked_for_devices(&mut self) -> Vec<(u64, Vec<OwnedRoomId>)> {
+        let (these, others) = std::mem::take(&mut self.asked)
+            .into_iter()
+            .partition(|asked| matches!(asked, Question::Devices { .. }));
+        self.asked = others;
+        numbers_and_rooms(these)
     }
 
+    /// The same of the questions about members.
+    fn asked_for_members(&mut self) -> Vec<(u64, Vec<OwnedRoomId>)> {
+        let (these, others) = std::mem::take(&mut self.asked)
+            .into_iter()
+            .partition(|asked| matches!(asked, Question::Members { .. }));
+        self.asked = others;
+        numbers_and_rooms(these)
+    }
+
+    /// The same of the looks into the queues.
+    fn asked_what_waits(&mut self) -> Vec<(u64, Vec<OwnedRoomId>)> {
+        let (these, others) = std::mem::take(&mut self.asked)
+            .into_iter()
+            .partition(|asked| matches!(asked, Question::Waiting { .. }));
+        self.asked = others;
+        numbers_and_rooms(these)
+    }
+
+    /// The questions about devices are answered with this, if there are any.
+    fn devices_are(&mut self, answer: Devices) {
+        for (number, rooms) in self.asked_for_devices() {
+            self.hear(Input::Devices {
+                number,
+                rooms,
+                answer,
+            });
+        }
+    }
+
+    fn devices_are_known(&mut self) {
+        self.devices_are(Devices::Known);
+    }
+
+    /// The questions about members are answered, if there are any.
     fn members_were_looked_at(&mut self) {
-        self.hear(Input::Members {
-            number: self.rules.list_no,
-            rooms: vec![here(), there()],
-        });
+        for (number, rooms) in self.asked_for_members() {
+            self.hear(Input::Members { number, rooms });
+        }
     }
 
     fn people_are_known(&mut self) {
@@ -130,12 +171,26 @@ impl World {
         self.members_were_looked_at();
     }
 
-    /// A look into the queues finds this in the room.
+    /// Whoever looks into the queues, if anybody does, finds this in the room, and in the others
+    /// something that can go.
     fn is_looked_up(&mut self, queue: Queue) {
-        self.hear(Input::Waiting {
-            number: self.rules.news,
-            found: BTreeMap::from([(here(), queue)]),
-        });
+        // (The next may be asked for with the answer to one.)
+        loop {
+            let looks = self.asked_what_waits();
+            if looks.is_empty() {
+                break;
+            }
+            for (number, rooms) in looks {
+                let found = rooms.into_iter().map(|id| (id, Queue::Ready));
+                let mut found = BTreeMap::from_iter(found);
+                found.insert(here(), queue);
+                self.hear(Input::Waiting {
+                    number,
+                    found: Some(found),
+                    still: vec![],
+                });
+            }
+        }
     }
 
     /// The message that waits in the room is sent, and nothing else is there.
@@ -168,6 +223,15 @@ impl World {
     }
 }
 
+fn numbers_and_rooms(questions: Vec<Question>) -> Vec<(u64, Vec<OwnedRoomId>)> {
+    let parts = questions.into_iter().map(|question| match question {
+        Question::Waiting { number, rooms, .. }
+        | Question::Devices { number, rooms }
+        | Question::Members { number, rooms, .. } => (number, rooms),
+    });
+    parts.collect()
+}
+
 #[test]
 fn what_is_logged_names_no_room() {
     let inputs = [
@@ -180,7 +244,8 @@ fn what_is_logged_names_no_room() {
         Input::Left(here()),
         Input::Waiting {
             number: 1,
-            found: BTreeMap::from([(here(), Queue::Ready)]),
+            found: Some(BTreeMap::from([(here(), Queue::Ready)])),
+            still: vec![here()],
         },
         Input::Devices {
             number: 1,
@@ -192,8 +257,26 @@ fn what_is_logged_names_no_room() {
             rooms: vec![here()],
         },
     ];
-    for input in inputs {
-        let shown = format!("{input:?}");
+    let questions = [
+        Question::Waiting {
+            number: 1,
+            rooms: vec![here()],
+            on: vec![here()],
+            everywhere: true,
+        },
+        Question::Devices {
+            number: 1,
+            rooms: vec![here()],
+        },
+        Question::Members {
+            number: 1,
+            rooms: vec![here()],
+            blind: true,
+        },
+    ];
+    let inputs = inputs.iter().map(|input| format!("{input:?}"));
+    let questions = questions.iter().map(|question| format!("{question:?}"));
+    for shown in inputs.chain(questions) {
         assert!(!shown.contains("here"), "{shown}");
         assert!(!shown.contains("localhost"), "{shown}");
     }

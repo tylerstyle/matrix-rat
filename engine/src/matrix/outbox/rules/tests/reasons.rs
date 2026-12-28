@@ -111,9 +111,11 @@ const TOGETHER: [Row; 36] = [
     (Fenced, Failed,   "fenced", ["failed", "goes"],    ["fenced", "goes"]),
     (Fenced, Down,     "fenced", ["down", "people"],    ["fenced", "people"]),
     (Fenced, List,     "fenced", ["list", "people"],    ["fenced", "people"]),
-    (Fenced, Devices,  "fenced", ["people", "goes"],    ["fenced", "goes"]),
-    (Fenced, Members,  "fenced", ["people", "goes"],    ["fenced", "goes"]),
-    (Fenced, Blocked,  "fenced", ["blocked", "goes"],   ["fenced", "goes"]),
+    // Nobody is asked while something else holds the room, so there is no answer either.
+    (Fenced, Devices,  "fenced", ["people", "goes"],    ["fenced", "people"]),
+    (Fenced, Members,  "fenced", ["people", "goes"],    ["fenced", "people"]),
+    // Nor is the store read then.
+    (Fenced, Blocked,  "fenced", ["blocked", "goes"],   ["fenced", "blocked"]),
 
     (Paused, Failed,   "paused", ["failed", "people"],  ["paused", "people"]),
     (Paused, Down,     "paused", ["down", "people"],    ["paused", "people"]),
@@ -126,8 +128,8 @@ const TOGETHER: [Row; 36] = [
     // The first answer after an outage lifts the pause of what failed in it.
     (Failed, Down,     "failed", ["down", "people"],    ["people", "people"]),
     (Failed, List,     "failed", ["list", "people"],    ["failed", "people"]),
-    (Failed, Devices,  "failed", ["people", "goes"],    ["failed", "goes"]),
-    (Failed, Members,  "failed", ["people", "goes"],    ["failed", "goes"]),
+    (Failed, Devices,  "failed", ["people", "goes"],    ["failed", "people"]),
+    (Failed, Members,  "failed", ["people", "goes"],    ["failed", "people"]),
     (Failed, Blocked,  "failed", ["blocked", "goes"],   ["failed", "goes"]),
 
     (Down, List,       "down",   ["list", "people"],    ["down", "people"]),
@@ -137,7 +139,6 @@ const TOGETHER: [Row; 36] = [
     (Down, Blocked,    "down",   ["people", "people"],  ["down", "people"]),
 
     (List, Devices,    "list",   ["people", "people"],  ["list", "people"]),
-    // Nor is it enough to have looked at the members in a list that was out of date.
     (List, Members,    "list",   ["people", "goes"],    ["list", "people"]),
     (List, Blocked,    "list",   ["people", "people"],  ["list", "people"]),
 
@@ -145,6 +146,19 @@ const TOGETHER: [Row; 36] = [
     (Devices, Blocked, "people", ["blocked", "goes"],   ["people", "goes"]),
 
     (Members, Blocked, "people", ["blocked", "goes"],   ["people", "goes"]),
+];
+
+/// The same, where it matters that the second came before the first. For a question that is a
+/// difference: one that was handed out before something else held the room has its answer count.
+#[rustfmt::skip]
+const THE_SECOND_CAME_FIRST: [Row; 6] = [
+    (Fenced, Devices,  "fenced", ["people", "goes"],    ["fenced", "goes"]),
+    (Fenced, Members,  "fenced", ["people", "goes"],    ["fenced", "goes"]),
+    (Failed, Devices,  "failed", ["people", "goes"],    ["failed", "goes"]),
+    (Failed, Members,  "failed", ["people", "goes"],    ["failed", "goes"]),
+    // Behind a message that was refused nobody is asked for.
+    (Devices, Blocked, "people", ["people", "people"],  ["people", "goes"]),
+    (Members, Blocked, "people", ["people", "people"],  ["people", "goes"]),
 ];
 
 #[test]
@@ -160,8 +174,17 @@ fn each_reason_alone_holds_the_room_until_it_goes() {
 
 #[test]
 fn the_end_of_one_reason_never_lifts_another() {
-    for (first, second, both, first_goes, second_goes) in TOGETHER {
-        for coming in [[first, second], [second, first]] {
+    for row in TOGETHER {
+        let (first, second, ..) = row;
+        let other = THE_SECOND_CAME_FIRST
+            .into_iter()
+            .find(|other| (other.0, other.1) == (first, second));
+        assert_ne!(other, Some(row), "the order does not matter there");
+        for (coming, row) in [
+            ([first, second], row),
+            ([second, first], other.unwrap_or(row)),
+        ] {
+            let (_, _, both, first_goes, second_goes) = row;
             for (going, says) in [
                 ([first, second], first_goes),
                 ([second, first], second_goes),

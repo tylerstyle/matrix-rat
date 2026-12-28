@@ -1,8 +1,10 @@
 //! The facts the owner of the switches knows, and what follows from them.
 //!
 //! [`Rules::hear`] takes in what happened and decides nothing. [`Rules::holds`] says why a room may
-//! not send, and changes nothing. After each thing that was heard, and at the moment that
-//! [`Rules::next`] names, the owner asks [`Rules::switches`] which switches to turn.
+//! not send, and changes nothing. At the start, after each thing that was heard, and at the moment
+//! that [`Rules::next`] names, the owner asks two things: [`Rules::switches`], which switches to
+//! turn, and then [`Rules::questions`], what it is to have looked up. In this order: a room that goes
+//! off may have to be asked about again.
 //!
 //! # Numbers instead of flags
 //!
@@ -18,10 +20,10 @@ use std::time::Duration;
 
 use matrix_sdk::ruma::{OwnedRoomId, RoomId};
 
-use super::{Devices, Hold, Input, Queue};
+use super::{Devices, Hold, Input, Question, Queue};
 use crate::matrix::late_devices::ANSWER;
 use crate::time::Instant;
-use room::{Need, On, Room};
+use room::{GivenUp, On, Room};
 
 mod room;
 #[cfg(test)]
@@ -34,6 +36,14 @@ const LONGEST: Duration = Duration::from_secs(40);
 /// The part of [`LONGEST`] that the sync and the list may use up. The rest is for the people: also
 /// a message that has waited this long is to be read by everybody.
 const LONGEST_FOR_THE_LIST: Duration = LONGEST.saturating_sub(ANSWER);
+
+/// How often it is looked at whether the rooms that are on still are, in the SDK, too. It switches
+/// one off without a word when its store fails, or when it cannot drop a reaction that the server
+/// has already. More often would not do: with a store that fails, the same message would be sent
+/// again and again.
+const LOOK: Duration = Duration::from_secs(60);
+/// How long a look into the queues is waited for. It reads the store on this machine.
+const LOOK_TAKES: Duration = Duration::from_secs(30);
 
 /// What is known of the session and of each room where something waits.
 pub(super) struct Rules {
@@ -61,6 +71,7 @@ pub(super) struct Rules {
     silent: u64,
     /// Rises with everything that is heard about what waits in the rooms.
     news: u64,
+    look: Look,
 
     /// Sorted, so that the same events always have the same result.
     rooms: BTreeMap<OwnedRoomId, Room>,
@@ -88,6 +99,23 @@ enum List {
     },
 }
 
+/// The question what waits in which room. Only one is under way at a time.
+struct Look {
+    /// The rooms are to be asked for that are not known here: at the start, and after lost news.
+    everywhere: bool,
+    asked: Option<LookAsked>,
+    /// The last one came to nothing. The next is not asked before this.
+    not_before: Option<Instant>,
+}
+
+/// A look that is under way.
+struct LookAsked {
+    number: u64,
+    /// It is not waited for any longer.
+    until: Instant,
+    everywhere: bool,
+}
+
 impl Rules {
     /// At the start of a session, at `now`. That is an outage like any other: whatever happened
     /// while the app was closed is still to be heard of.
@@ -109,12 +137,19 @@ impl Rules {
             list_no: 1,
             silent: 0,
             news: 0,
+            look: Look {
+                everywhere: true,
+                asked: None,
+                not_before: None,
+            },
             rooms: BTreeMap::new(),
         }
     }
 
     /// Takes in that `input` happened at `now`.
     pub(super) fn hear(&mut self, input: Input, now: Instant) {
+        // (Whether somebody was woken for it or not, what is over before the input comes is over.)
+        self.gives_up(now);
         match input {
             Input::Over => self.over = true,
             Input::Paused => {
@@ -172,6 +207,14 @@ impl Rules {
                 }
             }
             Input::Changed(room) => self.news_of(room).unsure = true,
+            Input::NewsLost => {
+                self.news += 1;
+                self.look.everywhere = true;
+                for room in self.rooms.values_mut() {
+                    room.news = self.news;
+                    room.unsure = true;
+                }
+            }
             Input::Failed(room) => {
                 let (pauses, answers) = (self.pauses, self.answers);
                 let room = self.news_of(room);
@@ -202,29 +245,131 @@ impl Rules {
                 }
             }
 
-            Input::Waiting { number, found } => self.looked_up(number, found),
+            Input::Waiting {
+                number,
+                found,
+                still,
+            } => self.looked_up(number, found, still, now),
             Input::Devices {
                 number,
                 rooms,
                 answer,
-            } => match answer {
-                Devices::Known => {
-                    for room in rooms {
-                        if let Some(room) = self.rooms.get_mut(&room) {
-                            room.devices.seen_to(number);
-                        }
+            } => {
+                if answer == Devices::Silent {
+                    self.silent = self.silent.max(number);
+                }
+                for room in rooms {
+                    let Some(room) = self.rooms.get_mut(&room) else {
+                        continue;
+                    };
+                    match answer {
+                        Devices::Known => room.devices.answered(number),
+                        Devices::LeftOut | Devices::Silent => room.devices.left_out(number),
+                        Devices::NoNetwork => room.devices.has_no_network(number),
                     }
                 }
-                Devices::Silent => self.silent = self.silent.max(number),
-            },
+            }
             Input::Members { number, rooms } => {
                 for room in rooms {
                     if let Some(room) = self.rooms.get_mut(&room) {
-                        room.members.seen_to(number);
+                        room.members.answered(number);
                     }
                 }
             }
         }
+    }
+
+    /// What the owner has to have looked up now, once it has turned the switches. Each question is
+    /// handed out once.
+    pub(super) fn questions(&mut self, now: Instant, fenced: bool) -> Vec<Question> {
+        if self.held_with_all(fenced).is_some() {
+            return Vec::new();
+        }
+        let mut questions = Vec::from_iter(self.asks_what_waits(now));
+        let (mut devices, mut members) = (Vec::new(), Vec::new());
+        let mut rooms = std::mem::take(&mut self.rooms);
+        for (id, room) in &mut rooms {
+            // Last of all, right before the room goes on: an answer from before the wait for
+            // something else would be out of date by then. (Where the room has waited long enough,
+            // they are asked for beside what it sends. Otherwise it would never be well again.)
+            let has_time = !room.has_waited_long_enough();
+            let since = has_time.then(|| room.waits_since.unwrap_or(now));
+            let hold = self.held_by_a_failure(room, now);
+            let hold = hold.or_else(|| self.held_for_news(room, now, since));
+            if room.queue != Queue::Ready || !matches!(hold, Some(Hold::People { .. })) {
+                continue;
+            }
+            if self.silent < self.outage && room.devices.asks(self.outage, now) {
+                devices.push(id.clone());
+            }
+            if room.members.asks(self.list_no, now) {
+                members.push(id.clone());
+            }
+        }
+        self.rooms = rooms;
+        if !devices.is_empty() {
+            questions.push(Question::Devices {
+                number: self.outage,
+                rooms: devices,
+            });
+        }
+        if !members.is_empty() {
+            questions.push(Question::Members {
+                number: self.list_no,
+                rooms: members,
+                blind: matches!(self.sync, Sync::Down { .. })
+                    || matches!(self.list, List::Old { .. }),
+            });
+        }
+        questions
+    }
+
+    fn asks_what_waits(&mut self, now: Instant) -> Option<Question> {
+        if self.look.asked.is_some() || self.look.not_before.is_some_and(|at| now < at) {
+            return None;
+        }
+        for room in self.rooms.values_mut() {
+            room.unsure |= room.on.as_ref().is_some_and(|on| on.look_at <= now);
+        }
+        let unsure = || self.rooms.iter().filter(|(_, room)| room.unsure);
+        let rooms: Vec<_> = unsure().map(|(id, _)| id.clone()).collect();
+        let on = unsure().filter(|(_, room)| room.on.is_some());
+        let on = on.map(|(id, _)| id.clone()).collect();
+        let everywhere = std::mem::take(&mut self.look.everywhere);
+        if rooms.is_empty() && !everywhere {
+            return None;
+        }
+        self.look.asked = Some(LookAsked {
+            number: self.news,
+            until: now + LOOK_TAKES,
+            everywhere,
+        });
+        Some(Question::Waiting {
+            number: self.news,
+            rooms,
+            on,
+            everywhere,
+        })
+    }
+
+    /// Waits no longer for the answers whose time is up at `now`, whether or not they ever come.
+    fn gives_up(&mut self, now: Instant) {
+        if let Some(asked) = self.look.asked.take_if(|asked| asked.until <= now) {
+            self.looks_later(asked.everywhere, asked.until);
+        }
+        for room in self.rooms.values_mut() {
+            match room.devices.gives_up(now) {
+                Some(GivenUp::Silent(number)) => self.silent = self.silent.max(number),
+                Some(GivenUp::NoNetwork) | None => {}
+            }
+            room.members.gives_up(now);
+        }
+    }
+
+    /// A look came to nothing at `then`.
+    fn looks_later(&mut self, everywhere: bool, then: Instant) {
+        self.look.everywhere |= everywhere;
+        self.look.not_before = Some(then + LOOK);
     }
 
     /// Which switches the owner has to turn now: the rooms, and whether each goes on. It turns them
@@ -233,7 +378,10 @@ impl Rules {
     /// Only a room that goes on here is ever switched off here. To ask the SDK for the switch of
     /// any other room would make it begin its work there.
     pub(super) fn switches(&mut self, now: Instant, fenced: bool) -> Vec<(OwnedRoomId, bool)> {
+        self.gives_up(now);
         let (mut go_off, mut go_on) = (Vec::new(), Vec::new());
+        // (Counts as news: a look from before says nothing about what the SDK does with it.)
+        self.news += 1;
         let mut rooms = std::mem::take(&mut self.rooms);
         for (id, room) in &mut rooms {
             let ready = room.queue == Queue::Ready;
@@ -243,6 +391,8 @@ impl Rules {
             let lacks_something = self.held_for_news(room, now, None).is_some();
             if may && room.on.is_none() {
                 let on = On {
+                    number: self.news,
+                    look_at: now + LOOK,
                     waited_long_enough: lacks_something,
                 };
                 room.on = Some(on);
@@ -251,9 +401,9 @@ impl Rules {
                 go_off.push((id.clone(), false));
                 // With the sync down nobody tells of new devices. What was asked counted for the
                 // messages that have gone.
-                if matches!(self.sync, Sync::Down { .. }) {
-                    room.devices = Need::default();
-                }
+                room.devices.goes_off(matches!(self.sync, Sync::Up));
+                // (The members once for each number, as each blind look costs everybody new keys.)
+                room.members.goes_off(true);
             }
             if let Some(on) = &mut room.on {
                 // Once all is well again, the next outage is waited for like any other.
@@ -291,10 +441,19 @@ impl Rules {
         if self.held_with_all(fenced).is_some() {
             return None;
         }
+        let look = [
+            self.look.asked.as_ref().map(|asked| asked.until),
+            self.look.not_before,
+        ];
+        let on = self.rooms.values().filter_map(|room| room.on.as_ref());
+        let on = on.map(|on| Some(on.look_at));
+        // Each question, whatever has become of its room: that a server is silent matters to all.
+        let asked = self.rooms.values().map(|room| room.devices.next());
         let waiting = self.rooms.values().filter(|room| {
             room.queue == Queue::Ready && (room.on.is_none() || room.has_waited_long_enough())
         });
-        let times = waiting.flat_map(|room| self.next_in(room, now));
+        let waiting = waiting.flat_map(|room| self.next_in(room, now));
+        let times = look.into_iter().chain(on).chain(asked).chain(waiting);
         times.flatten().filter(|at| *at > now).min()
     }
 
@@ -316,6 +475,7 @@ impl Rules {
         vec![
             down,
             list,
+            room.members.next(),
             since.map(|since| since + LONGEST_FOR_THE_LIST),
             since.map(|since| since + LONGEST),
         ]
@@ -382,11 +542,13 @@ impl Rules {
         {
             return Some(Hold::List { until });
         }
-        let devices = room.devices.is_due(self.outage) && self.silent < self.outage;
-        if devices || room.members.is_due(self.list_no) {
-            return within(now + ANSWER, LONGEST).map(|until| Hold::People { until });
-        }
-        None
+        let devices = if self.silent < self.outage {
+            room.devices.holds_until(self.outage, now)
+        } else {
+            None
+        };
+        let until = devices.max(room.members.holds_until(self.list_no, now))?;
+        within(until, LONGEST).map(|until| Hold::People { until })
     }
 
     /// Whether `room` is still to be known. One where nothing waits is forgotten, but not at once: it
@@ -398,6 +560,10 @@ impl Rules {
             || room.has_just_failed(now)
             || !room.devices.is_due(self.outage)
             || !room.members.is_due(self.list_no)
+            || room.devices.is_asked()
+            || room.members.is_asked()
+            // The look that is under way may name it, and would bring it back.
+            || self.look.asked.as_ref().is_some_and(|asked| asked.number < room.news)
     }
 
     /// Nothing comes from the sync: an outage begins, if there is none yet.
@@ -481,20 +647,45 @@ impl Rules {
     }
 
     /// The queues held `found` when `number` was the last news. A room that is not among them held
-    /// nothing.
-    fn looked_up(&mut self, number: u64, mut found: BTreeMap<OwnedRoomId, Queue>) {
+    /// nothing. Those in `still` are on here and off in the SDK.
+    fn looked_up(
+        &mut self,
+        number: u64,
+        found: Option<BTreeMap<OwnedRoomId, Queue>>,
+        still: Vec<OwnedRoomId>,
+        now: Instant,
+    ) {
+        let is_this = |asked: &mut LookAsked| asked.number == number;
+        let Some(asked) = self.look.asked.take_if(is_this) else {
+            return;
+        };
+        let Some(mut found) = found else {
+            self.looks_later(asked.everywhere, now);
+            return;
+        };
+        // Nobody knows why, as the news were lost: these wait as after many failures.
+        let longest = &self.pauses[self.pauses.len().saturating_sub(1)..];
+        for id in still {
+            if let Some(room) = self.rooms.get_mut(&id)
+                && room.on.as_ref().is_some_and(|on| on.number <= number)
+            {
+                room.fails(now, self.answers, longest);
+            }
+        }
         for (id, room) in &mut self.rooms {
             let queue = found.remove(id).unwrap_or_default();
             // (What nobody asked for is not taken from here: see `Input::Refused` above.)
             if room.unsure && room.news <= number {
                 room.unsure = false;
                 room.queue = queue;
+                if let Some(on) = &mut room.on {
+                    on.look_at = now + LOOK;
+                }
             }
         }
-        for (id, queue) in found
-            .into_iter()
-            .filter(|(_, queue)| *queue != Queue::Empty)
-        {
+        // (Only a look that asks for every room may name others.)
+        let others = found.into_iter().filter(|_| asked.everywhere);
+        for (id, queue) in others.filter(|(_, queue)| *queue != Queue::Empty) {
             self.rooms.insert(
                 id,
                 Room {

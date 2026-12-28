@@ -102,9 +102,9 @@ fn a_failure_while_the_sync_was_up_keeps_its_pause_over_an_outage() {
     world.hear(Input::Answered);
     world.hear(Input::NetworkGone);
     world.hear(Input::Answered);
-    world.people_are_known();
     assert_eq!(world.says(), "failed");
     world.wait(seconds(5));
+    world.people_are_known();
     assert!(world.is_on(&here()));
 }
 

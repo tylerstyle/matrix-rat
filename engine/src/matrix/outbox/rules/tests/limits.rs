@@ -120,6 +120,9 @@ fn after_an_outage_the_list_has_its_time_from_the_first_answer_on() {
     assert_eq!(world.says(), "list");
     world.wait(2 * MOMENT);
     assert_eq!(world.says(), "people");
+    // Nobody answers anything: fourteen seconds, and it goes.
+    world.wait(ANSWER);
+    assert!(world.is_on(&here()));
 }
 
 /// An answer every three seconds, and a failure after each. Every return would make the rooms wait
@@ -288,6 +291,7 @@ fn nobody_is_woken_while_nothing_waits() {
 fn a_moment_that_has_passed_wakes_nobody() {
     let mut world = World::calm();
     world.hear(Input::Failed(here()));
+    world.is_looked_up(Queue::Ready);
     world.wait(seconds(30));
     assert_eq!(world.says(), "failed");
     assert_eq!(world.next(), None);

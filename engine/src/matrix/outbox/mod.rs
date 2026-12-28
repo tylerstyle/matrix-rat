@@ -113,8 +113,41 @@ pub(super) enum Queue {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Devices {
     Known,
+    /// There were too many people to ask for all of them at once, and this room was left out.
+    LeftOut,
+    /// The question did not get out: there is no network.
+    NoNetwork,
     /// The server did not answer in time.
     Silent,
+}
+
+/// Something the owner has to have looked up. That takes a moment, so it is done beside the owner,
+/// and what comes of it is an [`Input`] with the same number.
+#[derive(PartialEq, Eq)]
+pub(super) enum Question {
+    /// What lies in the queues of `rooms`? Answered with [`Input::Waiting`].
+    Waiting {
+        number: u64,
+        rooms: Vec<OwnedRoomId>,
+        /// Those of them that are switched on here. The SDK switches a room off by itself when a
+        /// message fails, and does not always say so.
+        on: Vec<OwnedRoomId>,
+        /// Any other room where something waits is asked for, too.
+        everywhere: bool,
+    },
+    /// Which devices do the people in `rooms` have? Answered with [`Input::Devices`].
+    Devices {
+        number: u64,
+        rooms: Vec<OwnedRoomId>,
+    },
+    /// Who is in `rooms`? Answered with [`Input::Members`].
+    Members {
+        number: u64,
+        rooms: Vec<OwnedRoomId>,
+        /// Nobody tells who comes at the moment. So the numbers of members that are known here prove
+        /// nothing, and the server has to be asked for the lists.
+        blind: bool,
+    },
 }
 
 /// Something that happened. It says what is so, and nothing of what should follow from it.
@@ -149,6 +182,8 @@ pub(super) enum Input {
     Wrote(OwnedRoomId),
     /// Something in its queue was sent, changed or taken out.
     Changed(OwnedRoomId),
+    /// News of the queues were missed, of any room.
+    NewsLost,
     /// A message was not sent, for a reason that may pass.
     Failed(OwnedRoomId),
     /// A message was refused for good.
@@ -159,18 +194,25 @@ pub(super) enum Input {
     Left(OwnedRoomId),
 
     // Answers to questions
-    /// What lies in the queues, as it was when `number` was the last news.
+    /// What lies in the queues. A room that the user is not in is left out, and that is to be looked
+    /// at last: [`Self::Left`] says nothing of a room that is not known here yet.
+    ///
+    /// Only one such question is under way at a time, and what comes for an earlier one is not looked
+    /// at: a queue that was empty since would count as full again.
     Waiting {
         number: u64,
-        found: BTreeMap<OwnedRoomId, Queue>,
+        /// `None`: the store could not be read.
+        found: Option<BTreeMap<OwnedRoomId, Queue>>,
+        /// The rooms that are on here and off in the SDK.
+        still: Vec<OwnedRoomId>,
     },
-    /// The devices of the people in `rooms`, asked for when `number` was the number of the outage.
+    /// The people in `rooms` were asked for. The rooms of one question may have different answers.
     Devices {
         number: u64,
         rooms: Vec<OwnedRoomId>,
         answer: Devices,
     },
-    /// The members of `rooms` were looked at when `number` was the number of the list.
+    /// The members of `rooms` were looked at.
     Members {
         number: u64,
         rooms: Vec<OwnedRoomId>,
@@ -195,13 +237,23 @@ impl fmt::Debug for Input {
             Self::MembersUnsure => ("MembersUnsure", vec![]),
             Self::Wrote(_) => ("Wrote", vec![]),
             Self::Changed(_) => ("Changed", vec![]),
+            Self::NewsLost => ("NewsLost", vec![]),
             Self::Failed(_) => ("Failed", vec![]),
             Self::Refused(_) => ("Refused", vec![]),
             Self::TryAgain(_) => ("TryAgain", vec![]),
             Self::Left(_) => ("Left", vec![]),
-            Self::Waiting { number, found } => {
-                ("Waiting", vec![Some(number.to_string()), many(found.len())])
-            }
+            Self::Waiting {
+                number,
+                found,
+                still,
+            } => (
+                "Waiting",
+                vec![
+                    Some(number.to_string()),
+                    found.as_ref().and_then(|found| many(found.len())),
+                    Some(format!("{} still", still.len())),
+                ],
+            ),
             Self::Devices {
                 number,
                 rooms,
@@ -219,5 +271,18 @@ impl fmt::Debug for Input {
             }
         };
         f.write_str(&logsafe::shape(name, parts))
+    }
+}
+
+/// Without the rooms, as [`Input`].
+impl fmt::Debug for Question {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (name, number, rooms) = match self {
+            Self::Waiting { number, rooms, .. } => ("Waiting", number, rooms),
+            Self::Devices { number, rooms } => ("Devices", number, rooms),
+            Self::Members { number, rooms, .. } => ("Members", number, rooms),
+        };
+        let parts = [number.to_string(), format!("{} rooms", rooms.len())];
+        f.write_str(&logsafe::shape(name, parts.map(Some)))
     }
 }
