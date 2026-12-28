@@ -123,7 +123,8 @@ fn snapshot_of(event: &MatrixEvent) -> Option<Snapshot<'_>> {
         | MatrixEvent::BigUpload(_)
         | MatrixEvent::BigUploadsInterrupted { .. }
         | MatrixEvent::Waited(_)
-        | MatrixEvent::DraftsCameBack(_)
+        | MatrixEvent::DraftsCameBack { .. }
+        | MatrixEvent::DraftsKept { .. }
         | MatrixEvent::RoomMembers { .. }
         | MatrixEvent::Manage(_)
         | MatrixEvent::NeedReauth { .. }

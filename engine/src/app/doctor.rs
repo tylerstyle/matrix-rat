@@ -48,6 +48,7 @@ impl App {
             truecolor: self.truecolor,
             no_color: self.no_color,
             keyboard_enhanced: self.found.keyboard_enhanced,
+            enter_here: crate::doctor::enter_here(&self.keymap),
             text_sizing: self.found.text_sizing,
             placeholders_broken: environment.placeholders_broken || self.found.placeholders_broken,
             focus_reports: Some(self.found.focus_reports),
@@ -58,6 +59,7 @@ impl App {
             do_not_disturb: self.do_not_disturb,
             secret_store: self.found.secret_store,
             own_theme: Theme::builtin(&self.wanted_theme).is_none(),
+            security: self.verify.security,
             key_preset: self.keymap.preset_summary(),
             key_problems: self.found.key_problems,
             unbound: crate::doctor::unbound_with_voice(
@@ -415,9 +417,11 @@ mod tests {
         app.found.secret_store = SecretStoreMode::Keyring;
         app.found.image_mode = ImageMode::Off;
         app.on_event(InputEvent::FocusLost);
-        let config = Config::parse("[keys.timeline]\nreply = \"none\"\n").unwrap();
+        let config = "[keys.timeline]\nreply = \"none\"\n[keys.composer]\nnewline = \"ctrl-n\"\n";
+        let config = Config::parse(config).unwrap();
         app.keymap = crate::keymap::Keymap::from_config(&config).0;
         let facts = app.doctor_facts();
+        assert!(facts.enter_here.contains("Ctrl-N makes a new line"));
         assert!(!facts.mouse);
         assert!(facts.do_not_disturb);
         assert_eq!(facts.notifications, crate::notify::NotifyMode::Off);

@@ -72,6 +72,9 @@ that, turn off **Esc closes the chat** in the settings.
 | any letter | filters the list by name (`Esc` clears it) | |
 | `?` | all keys | `help` |
 
+Once the filter has text, or after `Ctrl-K`, `Alt-R` or a click on it, every letter and character goes into
+it, also those that are keys in the list. When you empty the filter, they are keys again.
+
 ## Messages
 
 These work while a message is selected.
@@ -263,7 +266,6 @@ Some things change with it:
   edit, leaves a thread, or closes the chat. For that, give `back` a key under `[keys.composer]`, for
   example `back = "alt-q"`.
 - `Ctrl-C` gives up a reply or an edit, too. With a reply, it also clears what you typed and attached.
-- In the room list, the letters in the table do what it says. You cannot type them into the filter.
 - `i` no longer opens the message details. Give `message_details` another key if you want one.
 
 ## In the browser

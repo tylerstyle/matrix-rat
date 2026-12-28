@@ -347,7 +347,7 @@ impl App {
             Some(_) => false,
             None => {
                 self.bookmarks.confirm.is_some()
-                    && self.keymap.lookup(self.focus_context(), key) == Some(Action::SaveForLater)
+                    && self.bound_key(key) == Some(Action::SaveForLater)
             }
         }
     }

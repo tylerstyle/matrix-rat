@@ -20,6 +20,7 @@ use crate::matrix::crypto_handle::CryptoHandle;
 use crate::matrix::left::LeftRooms;
 use crate::matrix::requests;
 use crate::rt;
+use crate::way_out::WayOut;
 
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests;
@@ -72,8 +73,9 @@ pub(super) struct Leaving {
 
 impl Leaving {
     /// Leaves `room`, declines the invitation to it, or takes back the request to join it: this
-    /// one alone. From then on it counts as left here, before the sync says so.
-    pub async fn leave(&self, room: &Room) -> Result<(), Failed> {
+    /// one alone. From then on it counts as left here, before the sync says so. `way` is only
+    /// for the words when that does not work.
+    pub async fn leave(&self, room: &Room, way: WayOut) -> Result<(), Failed> {
         let is_out = || matches!(room.state(), RoomState::Left | RoomState::Banned);
         if !is_out() {
             let mut let_go = false;
@@ -93,8 +95,8 @@ impl Leaving {
                 Ok(Ok(())) => {}
                 // Out all the same: only the note of it got stuck, or the sync has told of it.
                 Ok(Err(_)) | Err(_) if let_go || is_out() => {}
-                Ok(Err(err)) => return Err(failed("leave", &err)),
-                Err(_) => return Err(requests::unsure("you left the room").into()),
+                Ok(Err(err)) => return Err(failed(way.refused(), &err)),
+                Err(_) => return Err(requests::unsure(way.unsure()).into()),
             }
         }
         // Remembered, so that a sync answer that was on its way cannot bring the room back as

@@ -405,14 +405,31 @@ async fn the_tools_take_no_room_and_say_what_a_message_is() {
         assert_eq!(
             arguments,
             [
-                vec!["reply_to", "text"],
+                vec!["reply_to", "retry_key", "text"],
                 vec!["before_event_id", "limit"],
                 vec!["after_event_id", "timeout_seconds"],
-                vec!["event_id", "text"],
+                vec!["event_id", "retry_key", "text"],
                 vec!["event_id", "key"],
             ]
         );
         assert_eq!(tools[0]["inputSchema"]["required"], json!(["text"]));
+        assert_eq!(
+            tools[3]["inputSchema"]["required"],
+            json!(["event_id", "text"])
+        );
+        for tool in [0, 3] {
+            let key = &tools[tool]["inputSchema"]["properties"]["retry_key"];
+            assert_eq!(key["type"], "string", "{key}");
+            let text = key["description"].as_str().unwrap();
+            for said in [
+                "1 to 128 characters of A-Z a-z 0-9 . _ ~ -",
+                "chosen before the first try",
+                "leaves open whether it was sent",
+                "Never use a key for anything else",
+            ] {
+                assert!(text.contains(said), "{said} not in {text}");
+            }
+        }
 
         let described = |tool: usize| tools[tool]["description"].as_str().unwrap().to_owned();
         // Sending: signed, to the one room, and no secrets.
@@ -677,7 +694,7 @@ async fn files_can_be_sent_only_with_a_folder_to_send_from() {
             let known = schema["properties"].as_object().unwrap();
             assert_eq!(
                 known.keys().collect::<Vec<_>>(),
-                ["caption", "path", "reply_to"]
+                ["caption", "path", "reply_to", "retry_key"]
             );
             let text = tool["description"].as_str().unwrap();
             for folder in [&one, &two] {
@@ -1186,10 +1203,139 @@ async fn a_serve_that_is_too_old_is_said_so_by_every_new_tool() {
         );
         assert!(!told.contains("bad_request"), "{tool}: {told}");
     }
+    for (tool, arguments) in [
+        ("send_message", json!({ "text": "x", "retry_key": "k" })),
+        (
+            "send_message",
+            json!({ "text": "x", "reply_to": "$1", "retry_key": "k" }),
+        ),
+        (
+            "edit_message",
+            json!({ "event_id": "$1", "text": "x", "retry_key": "k" }),
+        ),
+        ("send_media", json!({ "path": "a.txt", "retry_key": "k" })),
+    ] {
+        let told = session.refused(tool, arguments).await;
+        assert!(
+            told.contains("too old for a retry key; nothing was sent")
+                && told.contains("restart serve with version 1.9.5 or newer"),
+            "{tool}: {told}"
+        );
+    }
     // What it always could, it can.
     session.ok("read_messages", json!({})).await;
     session.end().await;
     old.abort();
+}
+
+/// `serve` had all of a file and went before it said what became of it. With a key the
+/// agent can just send it again; without one it has to look first.
+#[tokio::test]
+async fn an_agent_that_gave_a_key_is_told_to_send_the_file_again() {
+    let dir = Dir::new("mcp-unsure");
+    let files = Dir::new("mcp-unsure-files");
+    std::fs::write(files.path().join("a.txt"), b"abc").unwrap();
+    let socket = dir.path().join("s.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let gone = tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut lines = LineReader::new(reader, proto::MAX_REQUEST_LINE);
+            while let Ok(Read::Line(line)) = lines.next(None, None).await {
+                if !line.contains(r#""op":"upload"#) {
+                    let read = format!(r#"{{"ok":true,"room":"{ROOM}","count":0}}"#);
+                    let _ = writer.write_all(format!("{read}\n").as_bytes()).await;
+                    continue;
+                }
+                let wants = format!("{}\n", proto::wants_line(ROOM, 3));
+                writer.write_all(wants.as_bytes()).await.unwrap();
+                let bytes = lines.bytes(3, Duration::from_secs(10)).await;
+                assert_eq!(bytes.unwrap(), b"abc");
+                break;
+            }
+        }
+    });
+    let mut session = Session::start_files(
+        socket,
+        &[ANN],
+        Trust::Verified,
+        None,
+        None,
+        &[files.path().to_owned()],
+    );
+    let arguments = json!({ "path": "a.txt", "retry_key": "k" });
+    let told = session.refused("send_media", arguments).await;
+    assert!(
+        told.contains("call again with the same retry_key"),
+        "{told}"
+    );
+    assert!(!told.contains("look into the room"), "{told}");
+    let told = session
+        .refused("send_media", json!({ "path": "a.txt" }))
+        .await;
+    assert!(told.contains("look into the room"), "{told}");
+    session.end().await;
+    gone.abort();
+}
+
+/// The key that an agent chose goes along with what it sends, each time.
+#[tokio::test]
+async fn an_agent_can_send_again_with_the_key_of_the_first_try() {
+    let files = Dir::new("mcp-key-files");
+    std::fs::write(files.path().join("a.txt"), b"a").unwrap();
+    let world = World::start("mcp-key", vec![own("$1", "[builder] one")]).await;
+    let mut session = Session::start_files(
+        world.socket(),
+        &[ANN],
+        Trust::Verified,
+        None,
+        None,
+        &[files.path().to_owned()],
+    );
+    let calls = [
+        ("send_message", json!({ "text": "x" })),
+        ("send_message", json!({ "text": "x", "reply_to": "$1" })),
+        ("edit_message", json!({ "event_id": "$1", "text": "x" })),
+        ("send_media", json!({ "path": "a.txt" })),
+    ];
+    for (n, (tool, arguments)) in calls.iter().enumerate() {
+        let with = |key: Value| {
+            let mut arguments = arguments.clone();
+            arguments["retry_key"] = key;
+            arguments
+        };
+        let before = world.keys().len();
+        for _ in 0..2 {
+            session.ok(tool, with(json!(format!("k-{n}")))).await;
+        }
+        session.ok(tool, with(Value::Null)).await;
+        let key = Some(format!("k-{n}"));
+        assert_eq!(world.keys()[before..], [key.clone(), key, None], "{tool}");
+
+        for bad in ["", "a b", "a/b", &"k".repeat(129)] {
+            let told = session.refused(tool, with(json!(bad))).await;
+            assert_eq!(
+                told, "\"retry_key\" must be 1 to 128 characters of A-Z a-z 0-9 . _ ~ -",
+                "{tool}"
+            );
+        }
+        let told = session.refused(tool, with(json!(7))).await;
+        assert!(told.contains("\"retry_key\" must be a string"), "{told}");
+        // The key of the call before was for something else.
+        if n > 0 {
+            let used = json!(format!("k-{}", n - 1));
+            let told = session.refused(tool, with(used)).await;
+            assert!(told.contains("used for another message"), "{told}");
+        }
+        assert_eq!(world.keys().len(), before + 3, "{tool}");
+    }
+    // No other tool sends anything that would be there twice.
+    let arguments = json!({ "event_id": "$1", "key": "ok", "retry_key": "k" });
+    let told = session.refused("react", arguments).await;
+    assert!(told.contains("unknown argument \"retry_key\""), "{told}");
+    session.end().await;
+    world.stop().await;
 }
 
 #[tokio::test]

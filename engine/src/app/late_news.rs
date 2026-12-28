@@ -19,6 +19,7 @@ use crate::matrix::{
 use crate::modal::{Modal, Setting};
 use crate::model::Message;
 use crate::platform::Platform;
+use crate::way_out::WayOut;
 
 type Started = (App, Terminal<TestBackend>, UnboundedReceiver<MatrixCmd>);
 
@@ -368,6 +369,7 @@ fn late(generation: u64) -> Vec<MatrixEvent> {
         }),
         MatrixEvent::Manage(ManageEvent::Left {
             room_id: a(),
+            way: WayOut::Leave,
             result: refused(),
         }),
         MatrixEvent::SearchHistory(HistoryRun::Waiting),
@@ -909,6 +911,13 @@ fn what_a_login_needs_is_heard_after_a_session_has_ended() {
                 thread: None,
             },
             |app| format!("{:?}", app.offline_drafts).contains("file_waits: 0"),
+        ),
+        (
+            MatrixEvent::DraftsKept {
+                user_id: "@me:example.org".into(),
+                places: vec![("!a".into(), None)],
+            },
+            |app| app.drafts_here(Some("@me:example.org")).is_empty(),
         ),
         (
             MatrixEvent::Collect(CollectEvent::Archived {

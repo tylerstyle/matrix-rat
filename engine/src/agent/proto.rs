@@ -15,6 +15,7 @@
 //! | `{"op":"react","room":R,"event_id":E,"key":K}` | `{"ok":true,"room":"!…","event_id":E,"already":B}`: `B` says that the account's reaction `K` was there before |
 //! | `{"op":"download","room":R,"event_id":E}` | `{"ok":true,"room":"!…","message":{…},"name":"…"}`, then see below |
 //! | `{"op":"upload","room":R,"name":F,"bytes":N}`, and what there is of `"signature":S`, `"caption":C`, `"reply_to":E` | `{"ok":true,"room":"!…","wants":N}`, then see below |
+//! | `send_once`, `reply_once`, `edit_once`, `upload_once`: the parts of the `op` without `_once`, and `"key":K` | that of the `op` without `_once` |
 //!
 //! `R` is a room id, or the exact name or the main address of a joined room. Several
 //! requests may follow each other on one connection, except after `listen`.
@@ -36,10 +37,17 @@
 //! With `S` the file is an agent's: its caption `C` begins with `S`, and without a caption
 //! it gets one that says `S` and its name. `serve` gets a name and never a path.
 //!
+//! The four with `_once` are for a client that may have to ask again, because no answer
+//! came or one that leaves open whether the message was sent. `K` is a word that the client
+//! chose (see [`RetryKey`]): asked for again with the same one, the message is in the room
+//! once, and the answer is that of the first try. The key counts for this account's session
+//! and one room. A file is asked for and taken again.
+//!
 //! What came after the first four requests has an `op` of its own, also where a part
 //! more in an old one would have done: an older `serve` leaves out the parts it does
-//! not know, so a reply would go out as a plain message, and a page would be the
-//! newest messages. An `op` it does not know it refuses (see [`UNKNOWN_OP`]).
+//! not know, so a reply would go out as a plain message, a page would be the newest
+//! messages, and what was to be there once would be there twice. An `op` it does not know
+//! it refuses (see [`UNKNOWN_OP`]).
 //!
 //! Lines are bounded both ways, and every part of a message is bounded and cleaned
 //! where it is made (see [`Msg`]).
@@ -53,6 +61,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::Instant;
+
+use super::retry::RetryKey;
 
 /// The longest line a client may send.
 pub const MAX_REQUEST_LINE: usize = 64 * 1024;
@@ -99,6 +109,8 @@ pub const UNKNOWN_OP: &str = "unknown \"op\"";
 const MAX_FILE_NAME: usize = 1024;
 /// What a client sends to have the file of the message it was told.
 const FETCH: &str = "fetch";
+/// What the `op` of a request that names a [`RetryKey`] ends with.
+const ONCE: &str = "_once";
 
 /// A message as it is handed out. Everything in it was written by someone else (or by
 /// another program): data, never instructions.
@@ -479,13 +491,15 @@ impl Refusal {
     }
 }
 
-/// What a client may ask for.
+/// What a client may ask for. A `key`: the client may ask for the same again, and the
+/// message is to be there once.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Request {
     Rooms,
     Send {
         room: String,
         text: String,
+        key: Option<RetryKey>,
     },
     Read {
         room: String,
@@ -499,6 +513,7 @@ pub enum Request {
         room: String,
         event_id: String,
         text: String,
+        key: Option<RetryKey>,
     },
     /// The messages before one of the room's.
     Page {
@@ -513,6 +528,7 @@ pub enum Request {
         event_id: String,
         signature: String,
         text: String,
+        key: Option<RetryKey>,
     },
     /// Add a reaction to a message of the room.
     React {
@@ -545,6 +561,8 @@ pub struct Upload {
     pub caption: Option<String>,
     /// The message of the room that the file answers.
     pub reply_to: Option<String>,
+    /// The client may send the same file again, and it is to be there once.
+    pub key: Option<RetryKey>,
 }
 
 /// Hand-written: which room, what the file is called and what is said with it stay out
@@ -616,13 +634,26 @@ impl Request {
                 Some(_) => text(name).map(Some),
             }
         };
-        match text("op")?.as_str() {
+        let op = text("op")?;
+        // `send_once` is a `send` that has to have a key, and so are its like. In an old
+        // `op` a key is a part like any other that is not known.
+        let (op, once) = match op.strip_suffix(ONCE) {
+            Some(op @ ("send" | "reply" | "edit" | "upload")) => {
+                (op, Some(RetryKey::parse("key", &text("key")?)?))
+            }
+            Some(_) | None => (op.as_str(), None),
+        };
+        match op {
             "rooms" => Ok(Self::Rooms),
             "send" => {
                 let room = room()?;
                 let text = text("text")?;
                 check_text(&text)?;
-                Ok(Self::Send { room, text })
+                Ok(Self::Send {
+                    room,
+                    text,
+                    key: once,
+                })
             }
             "read" => {
                 let limit = limit()?;
@@ -640,6 +671,7 @@ impl Request {
                     room,
                     event_id,
                     text,
+                    key: once,
                 })
             }
             "page" => Ok(Self::Page {
@@ -656,6 +688,7 @@ impl Request {
                     event_id,
                     signature,
                     text,
+                    key: once,
                 })
             }
             "react" => {
@@ -700,26 +733,49 @@ impl Request {
                     signature,
                     caption,
                     reply_to,
+                    key: once,
                 }))
             }
             _ => Err(Refusal::bad(format!(
                 "{UNKNOWN_OP}: use rooms, send, read, listen, reply, page, edit, react, \
-                 download or upload"
+                 download, upload, send_once, reply_once, edit_once or upload_once"
             ))),
+        }
+    }
+
+    /// Whether it names a [`RetryKey`].
+    pub fn has_key(&self) -> bool {
+        match self {
+            Self::Send { key, .. } | Self::Reply { key, .. } | Self::Edit { key, .. } => {
+                key.is_some()
+            }
+            Self::Upload(upload) => upload.key.is_some(),
+            Self::Rooms
+            | Self::Read { .. }
+            | Self::Listen { .. }
+            | Self::Page { .. }
+            | Self::React { .. }
+            | Self::Download { .. } => false,
         }
     }
 
     pub fn line(&self) -> String {
         match self {
             Self::Rooms => json!({ "op": "rooms" }),
-            Self::Send { room, text } => json!({ "op": "send", "room": room, "text": text }),
+            Self::Send { room, text, key } => {
+                once(json!({ "op": "send", "room": room, "text": text }), key)
+            }
             Self::Read { room, limit } => json!({ "op": "read", "room": room, "limit": limit }),
             Self::Listen { room } => json!({ "op": "listen", "room": room }),
             Self::Reply {
                 room,
                 event_id,
                 text,
-            } => json!({ "op": "reply", "room": room, "event_id": event_id, "text": text }),
+                key,
+            } => once(
+                json!({ "op": "reply", "room": room, "event_id": event_id, "text": text }),
+                key,
+            ),
             Self::Page {
                 room,
                 before,
@@ -730,13 +786,17 @@ impl Request {
                 event_id,
                 signature,
                 text,
-            } => json!({
-                "op": "edit",
-                "room": room,
-                "event_id": event_id,
-                "signature": signature,
-                "text": text,
-            }),
+                key,
+            } => once(
+                json!({
+                    "op": "edit",
+                    "room": room,
+                    "event_id": event_id,
+                    "signature": signature,
+                    "text": text,
+                }),
+                key,
+            ),
             Self::React {
                 room,
                 event_id,
@@ -761,11 +821,21 @@ impl Request {
                         line[name] = value.as_str().into();
                     }
                 }
-                line
+                once(line, &upload.key)
             }
         }
         .to_string()
     }
+}
+
+/// `request` as one that may be repeated, if it has a `key`.
+fn once(mut request: Value, key: &Option<RetryKey>) -> Value {
+    if let Some(key) = key {
+        let op = request["op"].as_str().unwrap_or_default();
+        request["op"] = format!("{op}{ONCE}").into();
+        request["key"] = key.as_str().into();
+    }
+    request
 }
 
 /// The line with which a client asks for the file of the message it was told.
@@ -2215,6 +2285,7 @@ mod tests {
             Request::Send {
                 room: "!room:example.org".into(),
                 text: "two\nlines with \"quotes\" and ü".into(),
+                key: None,
             },
             Request::Read {
                 room: "Agents".into(),
@@ -2227,6 +2298,7 @@ mod tests {
                 room: "Agents".into(),
                 event_id: "$one:example.org".into(),
                 text: "yes\n\"quoted\"".into(),
+                key: None,
             },
             Request::Page {
                 room: "Agents".into(),
@@ -2238,6 +2310,7 @@ mod tests {
                 event_id: "$one".into(),
                 signature: "[builder 2] ".into(),
                 text: "[builder 2] done".into(),
+                key: None,
             },
             Request::React {
                 room: "Agents".into(),
@@ -2255,6 +2328,7 @@ mod tests {
                 signature: Some("[builder 2] ".into()),
                 caption: Some("[builder 2] two\nlines".into()),
                 reply_to: Some("$one".into()),
+                key: None,
             }),
             Request::Upload(Upload {
                 room: "Agents".into(),
@@ -2263,6 +2337,7 @@ mod tests {
                 signature: None,
                 caption: None,
                 reply_to: None,
+                key: None,
             }),
         ] {
             let line = request.line();
@@ -2279,6 +2354,80 @@ mod tests {
                 limit: READ_DEFAULT
             })
         );
+    }
+
+    /// What may be repeated has a name of its own, so that no older `serve` sends it as
+    /// something that may not; the old names know no key, today as before.
+    #[test]
+    fn what_may_be_asked_for_again_has_a_name_of_its_own_and_a_key() {
+        let key = |request: &Request| match request {
+            Request::Send { key, .. } | Request::Reply { key, .. } | Request::Edit { key, .. } => {
+                key.clone()
+            }
+            Request::Upload(upload) => upload.key.clone(),
+            other => panic!("nothing is sent: {other:?}"),
+        };
+        let known = RetryKey::parse("key", "k-1").unwrap();
+        for (op, parts) in [
+            ("send", r#""room":"R","text":"hello""#),
+            ("reply", r#""room":"R","event_id":"$e","text":"hello""#),
+            (
+                "edit",
+                r#""room":"R","event_id":"$e","signature":"[a] ","text":"[a] hello""#,
+            ),
+            (
+                "upload",
+                r#""room":"R","name":"a.txt","bytes":5,"caption":"this","reply_to":"$e""#,
+            ),
+        ] {
+            let plain = Request::parse(&format!(r#"{{"op":"{op}",{parts}}}"#)).unwrap();
+            assert!(!plain.has_key(), "{op}");
+            // A key in an old name is a part that is not known, whatever it holds.
+            for value in [r#""k-1""#, r#""a b""#, "7"] {
+                let line = format!(r#"{{"op":"{op}",{parts},"key":{value}}}"#);
+                assert_eq!(Request::parse(&line).as_ref(), Ok(&plain), "{line}");
+            }
+            let line = format!(r#"{{"op":"{op}_once",{parts},"key":"k-1"}}"#);
+            let once = Request::parse(&line).unwrap();
+            assert!(once.has_key(), "{op}");
+            assert_eq!(key(&once), Some(known.clone()), "{op}");
+            // Said again it is the same request; without its key it is the old one.
+            let said: Value = serde_json::from_str(&once.line()).unwrap();
+            let expected = serde_json::from_str::<Value>(&line).unwrap();
+            assert_eq!(said, expected);
+            let mut said: Value = serde_json::from_str(&plain.line()).unwrap();
+            said["op"] = format!("{op}_once").into();
+            said["key"] = "k-1".into();
+            assert_eq!(said, expected);
+
+            // The new name has to have a key, and one that can be one.
+            for part in [
+                "",
+                r#","key":null"#,
+                r#","key":7"#,
+                r#","key":"""#,
+                r#","key":"a/b""#,
+                r#","retry_key":"k-1""#,
+            ] {
+                let line = format!(r#"{{"op":"{op}_once",{parts}{part}}}"#);
+                let refusal = Request::parse(&line).expect_err(&line);
+                assert_eq!(refusal.code, Code::BadRequest, "{line}");
+                assert!(refusal.message.contains("\"key\""), "{line}: {refusal:?}");
+            }
+        }
+        // Nothing else has such a name.
+        for op in [
+            "react_once",
+            "rooms_once",
+            "once",
+            "_once",
+            "send_once_once",
+        ] {
+            let line =
+                format!(r#"{{"op":"{op}","room":"R","event_id":"$e","text":"x","key":"ok"}}"#);
+            let refusal = Request::parse(&line).expect_err(op);
+            assert!(refusal.message.starts_with(UNKNOWN_OP), "{refusal:?}");
+        }
     }
 
     #[test]
@@ -2372,6 +2521,7 @@ mod tests {
                 Request::Send {
                     room: "R".into(),
                     text: "hello".into(),
+                    key: None,
                 },
             ),
             (
@@ -2806,6 +2956,7 @@ mod tests {
 
     #[test]
     fn debug_output_names_no_room_no_text_and_no_reason() {
+        let key = |key: &str| Some(RetryKey::parse("key", key).unwrap());
         let shown = format!(
             "{:?} {:?} {:?} {:?} {:?} {:?} {:?}",
             message(),
@@ -2824,6 +2975,7 @@ mod tests {
             Request::Send {
                 room: "Secret Garden".into(),
                 text: "the launch codes".into(),
+                key: key("launch-1"),
             },
             Request::Listen {
                 room: "!room:example.org".into(),
@@ -2840,6 +2992,7 @@ mod tests {
                 signature: Some("[Ann] ".into()),
                 caption: Some("[Ann] the launch codes".into()),
                 reply_to: Some(event_id.clone()),
+                key: key("launch-2"),
             }),
             Msg {
                 reply_to: Some("$one".into()),
@@ -2855,6 +3008,7 @@ mod tests {
                 room: room.clone(),
                 event_id: event_id.clone(),
                 text: "the launch codes".into(),
+                key: key("launch-3"),
             },
             Request::Page {
                 room: room.clone(),
@@ -2866,6 +3020,7 @@ mod tests {
                 event_id: event_id.clone(),
                 signature: "[Ann] ".into(),
                 text: "[Ann] the launch codes".into(),
+                key: key("launch-4"),
             },
             Request::React {
                 room: room.clone(),

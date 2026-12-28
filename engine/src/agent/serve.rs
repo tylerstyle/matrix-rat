@@ -9,7 +9,8 @@
 //!   send a text (also as an answer), read a room (its end, or what stands before a
 //!   message), watch a room and stop watching it, change a signed message of the
 //!   account's own, add a reaction, find and fetch the file of a message, and send a
-//!   file whose bytes the client gave.
+//!   file whose bytes the client gave. It remembers what each key was used for with
+//!   which a client may repeat a send ([`Used`]).
 //! - A **connection** ([`connection`]) reads request lines and writes answers; it
 //!   knows the hub only through [`HubHandle`].
 //! - The **accept loop** ([`accept`]) lets in this user's programs, a bounded number
@@ -21,6 +22,7 @@
 //! (they are held in memory; `serve` writes none to the disk and reads none from it).
 
 use std::collections::{HashMap, VecDeque};
+use std::hash::Hash;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,6 +37,7 @@ use super::filetype;
 use super::proto::{
     self, Code, LineReader, Msg, Page, Read, Refusal, Request, RoomInfo, Trust, Upload,
 };
+use super::retry::{self, RetryKey, Used};
 use super::socket::{self, BindError, SocketFile};
 use crate::config::Config;
 use crate::logsafe;
@@ -121,7 +124,8 @@ pub struct Transfer {
     place: OwnedSemaphorePermit,
 }
 
-/// What a connection asks of the hub.
+/// What a connection asks of the hub. A `key`: the client may ask for the same again, and
+/// the message is to be there once.
 pub enum HubRequest {
     Rooms {
         reply: Reply<Vec<RoomInfo>>,
@@ -129,6 +133,7 @@ pub enum HubRequest {
     Send {
         room: String,
         text: String,
+        key: Option<RetryKey>,
         reply: Reply<String>,
     },
     Read {
@@ -144,6 +149,7 @@ pub enum HubRequest {
         room: String,
         event_id: String,
         text: String,
+        key: Option<RetryKey>,
         reply: Reply<String>,
     },
     Page {
@@ -158,6 +164,7 @@ pub enum HubRequest {
         event_id: String,
         signature: String,
         text: String,
+        key: Option<RetryKey>,
         reply: Reply<String>,
     },
     React {
@@ -182,10 +189,12 @@ pub enum HubRequest {
         room: String,
         reply: Reply<String>,
     },
-    /// Send a file, all of whose bytes are there.
+    /// Send a file, all of whose bytes are there. `mark`: what it is known by again, if its
+    /// client may send it once more.
     Upload {
         room_id: String,
         file: Box<FileToSend>,
+        mark: Option<u64>,
         reply: Reply<String>,
     },
     /// Somebody who waited for an answer has gone: what was asked need not go on.
@@ -559,6 +568,8 @@ pub struct Hub {
     fetches: HashMap<u64, (Reply<Transfer>, OwnedSemaphorePermit)>,
     /// Files that are being sent. The worker has the place of each.
     uploads: HashMap<u64, Reply<String>>,
+    /// What the clients' retry keys were used for, in every session since the start.
+    used: Used,
     /// By room id.
     watched: HashMap<String, Watch>,
 }
@@ -618,6 +629,7 @@ impl Hub {
             finds: HashMap::new(),
             fetches: HashMap::new(),
             uploads: HashMap::new(),
+            used: Used::default(),
             watched: HashMap::new(),
         };
         (
@@ -793,7 +805,8 @@ impl Hub {
             | MatrixEvent::BigUpload(_)
             | MatrixEvent::BigUploadsInterrupted { .. }
             | MatrixEvent::Waited(_)
-            | MatrixEvent::DraftsCameBack(_)
+            | MatrixEvent::DraftsCameBack { .. }
+            | MatrixEvent::DraftsKept { .. }
             | MatrixEvent::RoomMembers { .. }
             | MatrixEvent::Manage(_)
             | MatrixEvent::SearchHistory(_)
@@ -1063,17 +1076,23 @@ impl Hub {
                     .collect();
                 let _ = reply.send(Ok(rooms));
             }
-            HubRequest::Send { room, text, reply } => {
+            HubRequest::Send {
+                room,
+                text,
+                key,
+                reply,
+            } => {
+                let sent = proto::clean_outgoing(&text);
                 let checked = proto::check_text(&text)
-                    .and_then(|()| self.resolve(&room))
-                    .and_then(|room_id| Ok((room_id, self.slot()?)));
+                    .and_then(|()| self.begin_sending(&room, key.as_ref(), ("send", &sent)));
                 match checked {
                     Ok((room_id, request)) => {
                         // Made into a message by the worker, off this task.
                         self.matrix.send(MatrixCmd::Agent(AgentCmd::Send {
                             request,
                             room_id,
-                            text: proto::clean_outgoing(&text),
+                            text: sent,
+                            key,
                         }));
                         self.sends.insert(request, reply);
                     }
@@ -1105,21 +1124,29 @@ impl Hub {
                 room,
                 event_id,
                 text,
+                key,
                 reply,
-            } => match proto::check_text(&text).and_then(|()| self.begin(&room)) {
-                Ok((room_id, request)) => {
-                    self.matrix.send(MatrixCmd::Agent(AgentCmd::Reply {
-                        request,
-                        room_id,
-                        event_id,
-                        text: proto::clean_outgoing(&text),
-                    }));
-                    self.sends.insert(request, reply);
+            } => {
+                let sent = proto::clean_outgoing(&text);
+                let what = ("reply", &event_id, &sent);
+                let checked = proto::check_text(&text)
+                    .and_then(|()| self.begin_sending(&room, key.as_ref(), what));
+                match checked {
+                    Ok((room_id, request)) => {
+                        self.matrix.send(MatrixCmd::Agent(AgentCmd::Reply {
+                            request,
+                            room_id,
+                            event_id,
+                            text: sent,
+                            key,
+                        }));
+                        self.sends.insert(request, reply);
+                    }
+                    Err(refusal) => {
+                        let _ = reply.send(Err(refusal));
+                    }
                 }
-                Err(refusal) => {
-                    let _ = reply.send(Err(refusal));
-                }
-            },
+            }
             HubRequest::Page {
                 room,
                 before,
@@ -1144,22 +1171,30 @@ impl Hub {
                 event_id,
                 signature,
                 text,
+                key,
                 reply,
-            } => match proto::check_signed(&signature, &text).and_then(|()| self.begin(&room)) {
-                Ok((room_id, request)) => {
-                    self.matrix.send(MatrixCmd::Agent(AgentCmd::Edit {
-                        request,
-                        room_id: room_id.clone(),
-                        event_id,
-                        signature,
-                        text: proto::clean_outgoing(&text),
-                    }));
-                    self.edits.insert(request, (room_id, reply));
+            } => {
+                let sent = proto::clean_outgoing(&text);
+                let what = ("edit", &event_id, &sent);
+                let checked = proto::check_signed(&signature, &text)
+                    .and_then(|()| self.begin_sending(&room, key.as_ref(), what));
+                match checked {
+                    Ok((room_id, request)) => {
+                        self.matrix.send(MatrixCmd::Agent(AgentCmd::Edit {
+                            request,
+                            room_id: room_id.clone(),
+                            event_id,
+                            signature,
+                            text: sent,
+                            key,
+                        }));
+                        self.edits.insert(request, (room_id, reply));
+                    }
+                    Err(refusal) => {
+                        let _ = reply.send(Err(refusal));
+                    }
                 }
-                Err(refusal) => {
-                    let _ = reply.send(Err(refusal));
-                }
-            },
+            }
             HubRequest::React {
                 room,
                 event_id,
@@ -1213,8 +1248,9 @@ impl Hub {
             HubRequest::Upload {
                 room_id,
                 file,
+                mark,
                 reply,
-            } => match self.begin(&room_id) {
+            } => match self.begin_sending(&room_id, file.key.as_ref(), ("upload", mark)) {
                 Ok((room_id, request)) => {
                     self.matrix.send(MatrixCmd::Agent(AgentCmd::Upload {
                         request,
@@ -1271,6 +1307,22 @@ impl Hub {
     fn begin(&mut self, room: &str) -> Result<(String, u64), Refusal> {
         let room_id = self.resolve(room)?;
         Ok((room_id, self.slot()?))
+    }
+
+    /// [`Self::begin`] for a message: `what` goes to the worker (a text as it is after
+    /// [`proto::clean_outgoing`]), perhaps with a retry `key`, which must not have been used
+    /// for something else in that room.
+    fn begin_sending(
+        &mut self,
+        room: &str,
+        key: Option<&RetryKey>,
+        what: impl Hash,
+    ) -> Result<(String, u64), Refusal> {
+        let (room_id, request) = self.begin(room)?;
+        if let Some(key) = key {
+            self.used.note(&room_id, key, what)?;
+        }
+        Ok((room_id, request))
     }
 
     /// A number for a request to the worker, unless it is busy with too many.
@@ -1442,10 +1494,20 @@ impl HubHandle {
         self.ask(limit, |reply| HubRequest::Rooms { reply }).await
     }
 
-    pub async fn send(&self, room: String, text: String) -> Result<String, Refusal> {
+    pub async fn send(
+        &self,
+        room: String,
+        text: String,
+        key: Option<RetryKey>,
+    ) -> Result<String, Refusal> {
         let limit = self.limits.ready + self.limits.answer;
-        self.ask(limit, |reply| HubRequest::Send { room, text, reply })
-            .await
+        self.ask(limit, |reply| HubRequest::Send {
+            room,
+            text,
+            key,
+            reply,
+        })
+        .await
     }
 
     pub async fn read(&self, room: String, limit: usize) -> Result<(String, Page), Refusal> {
@@ -1465,12 +1527,14 @@ impl HubHandle {
         room: String,
         event_id: String,
         text: String,
+        key: Option<RetryKey>,
     ) -> Result<String, Refusal> {
         let limit = self.limits.ready + self.limits.answer;
         self.ask(limit, |reply| HubRequest::Answer {
             room,
             event_id,
             text,
+            key,
             reply,
         })
         .await
@@ -1498,6 +1562,7 @@ impl HubHandle {
         event_id: String,
         signature: String,
         text: String,
+        key: Option<RetryKey>,
     ) -> Result<String, Refusal> {
         let limit = self.limits.ready + self.limits.answer;
         self.ask(limit, |reply| HubRequest::Edit {
@@ -1505,6 +1570,7 @@ impl HubHandle {
             event_id,
             signature,
             text,
+            key,
             reply,
         })
         .await
@@ -1581,12 +1647,14 @@ impl HubHandle {
         &self,
         room_id: String,
         file: Box<FileToSend>,
+        mark: Option<u64>,
         until: Instant,
     ) -> Result<String, Refusal> {
         let limit = until.saturating_duration_since(Instant::now());
         self.ask(limit, |reply| HubRequest::Upload {
             room_id,
             file,
+            mark,
             reply,
         })
         .await
@@ -1677,7 +1745,7 @@ where
                 }
                 Err(refusal) => refuse(&mut writer, &refusal, &limits).await,
             },
-            Ok(Request::Send { room, text }) => match hub.send(room, text).await {
+            Ok(Request::Send { room, text, key }) => match hub.send(room, text, key).await {
                 Ok(event_id) => say(&mut writer, &proto::sent_line(&event_id), &limits).await,
                 Err(refusal) => refuse(&mut writer, &refusal, &limits).await,
             },
@@ -1697,7 +1765,8 @@ where
                 room,
                 event_id,
                 text,
-            }) => match hub.answer(room, event_id, text).await {
+                key,
+            }) => match hub.answer(room, event_id, text, key).await {
                 Ok(event_id) => say(&mut writer, &proto::sent_line(&event_id), &limits).await,
                 Err(refusal) => refuse(&mut writer, &refusal, &limits).await,
             },
@@ -1714,7 +1783,8 @@ where
                 event_id,
                 signature,
                 text,
-            }) => match hub.edit(room, event_id.clone(), signature, text).await {
+                key,
+            }) => match hub.edit(room, event_id.clone(), signature, text, key).await {
                 Ok(room_id) => {
                     let line = proto::edited_line(&room_id, &event_id);
                     say(&mut writer, &line, &limits).await
@@ -1888,6 +1958,7 @@ where
         signature,
         caption,
         reply_to,
+        key,
     } = about;
     let mut closed = hub.closed.clone();
     let taken = async {
@@ -1936,12 +2007,17 @@ where
         signature,
         caption: caption.as_deref().map(proto::clean_outgoing),
         reply_to,
+        key,
         place,
     });
+    let (file, mark) = match marked(file).await {
+        Ok(marked) => marked,
+        Err(refusal) => return refuse(writer, &refusal, limits).await,
+    };
     // The client waits for the answer and has nothing to say until then. Whatever comes
     // from it, its end above all, stops the sending.
     let sent = tokio::select! {
-        sent = hub.upload(room_id, file, until) => sent,
+        sent = hub.upload(room_id, file, mark, until) => sent,
         () = lines.stirs() => {
             hub.give_up().await;
             return false;
@@ -1959,6 +2035,21 @@ where
             refuse(writer, &refusal, limits).await
         }
     }
+}
+
+/// `file`, and what it is known by when it comes again, if its client means to repeat it.
+async fn marked(file: Box<FileToSend>) -> Result<(Box<FileToSend>, Option<u64>), Refusal> {
+    if file.key.is_none() {
+        return Ok((file, None));
+    }
+    // All of its bytes are looked at: off this thread.
+    tokio::task::spawn_blocking(move || {
+        let about = (&file.name, &file.signature, &file.caption, &file.reply_to);
+        let mark = retry::mark((about, &file.bytes));
+        (file, Some(mark))
+    })
+    .await
+    .map_err(|_| Refusal::failed("could not look at the file; nothing was sent"))
 }
 
 /// Waits until `serve` is stopping (or whoever would say so is gone).

@@ -23,7 +23,7 @@ use super::typed::Input;
 use super::{App, ComposeMode};
 use crate::action::{Action, Pane};
 use crate::keymap::Context;
-use crate::matrix::{MatrixCmd, below_stored, holds};
+use crate::matrix::{LastDraft, MatrixCmd, below_stored, holds};
 use crate::model::ItemRef;
 #[cfg(test)]
 use crate::model::RoomKind;
@@ -222,8 +222,13 @@ pub struct OfflineDrafts {
     store_is_new: bool,
     /// Where the store there was has got drafts since: see [`Self::drafts_came_back`].
     came_back: HashSet<Scope>,
+    /// The number of the note by which that was said last ([`App::on_drafts_came_back`]).
+    note_heard: Option<u64>,
     /// What the new stores of each account had of their own.
     new_stores: HashMap<String, NewStore>,
+    /// The account whose session has ended, and the drafts that its store was given last
+    /// ([`App::tell_last_drafts`]). Those it says it has are let go of ([`Self::let_go`]).
+    given: Option<(String, HashMap<Scope, String>)>,
     /// True when the on-disk file belongs to a newer version, could not be read within
     /// the timeout, or could not be set aside; quitting will not overwrite it.
     file_locked: bool,
@@ -262,7 +267,12 @@ impl std::fmt::Debug for OfflineDrafts {
             .field("file_is_last", &self.file_is_last)
             .field("store_is_new", &self.store_is_new)
             .field("came_back", &self.came_back.len())
+            .field("note_heard", &self.note_heard.is_some())
             .field("new_stores", &self.new_stores.len())
+            .field(
+                "given",
+                &self.given.as_ref().map(|(_, drafts)| drafts.len()),
+            )
             .field("file_locked", &self.file_locked)
             .field(
                 "unmerged_file",
@@ -284,7 +294,9 @@ impl OfflineDrafts {
         self.file_is_last = false;
         self.store_is_new = false;
         self.came_back.clear();
+        self.note_heard = None;
         self.new_stores.clear();
+        self.given = None;
         self.no_file_due();
         self.file_locked = false;
         self.unmerged_file = None;
@@ -453,6 +465,7 @@ impl OfflineDrafts {
     pub(super) fn a_new_store_comes(&mut self) {
         self.store_is_new = true;
         self.came_back.clear();
+        self.note_heard = None;
         for store in self.new_stores.values_mut() {
             store.told.clear();
         }
@@ -2174,12 +2187,15 @@ impl App {
     /// interruption (`NeedReauth`, `NeedLogin`, `Blocked`). Unless `store_stays`, the store
     /// ends with the session (a login after it is a new device), and every draft the app was
     /// told of is kept, whenever it was stored. Never called on explicit user logout.
-    pub(super) fn stash_for_session_reset(&mut self, store_stays: bool) {
+    ///
+    /// Returns what became of those drafts, also of the ones that were sent or deleted: see
+    /// [`Self::tell_last_drafts`].
+    pub(super) fn stash_for_session_reset(&mut self, store_stays: bool) -> Vec<LastDraft> {
         if self.is_demo() || self.explicit_logout || self.logged_out {
-            return;
+            return Vec::new();
         }
         let Some(owner) = self.user_id.clone() else {
-            return;
+            return Vec::new();
         };
         self.keep_begun_chat(&owner);
         self.note_draft();
@@ -2213,6 +2229,11 @@ impl App {
                         .record_if_absent(Some(&owner), scope, draft);
                 }
             }
+        }
+        // Those that were sent or deleted are not kept without a store to delete them from, but
+        // the one that ends may still have them.
+        let gone = self.offline_drafts.gone(&owner);
+        if !store_stays {
             self.offline_drafts.store_is_gone(&owner);
         }
         // The messages and captions out, which no worker will answer now: their text goes
@@ -2234,6 +2255,7 @@ impl App {
             };
             self.record_offline(scope, merged);
         }
+        self.last_drafts(&owner, gone)
     }
 
     /// Flushes every offline draft belonging to the logged-in account to the live
@@ -2660,10 +2682,16 @@ impl App {
                     Entry::Vacant(_) if ours && text.trim().is_empty() => {}
                     Entry::Vacant(free) => {
                         // (What nobody has touched is in the store, and goes with it.)
-                        let whole = kept.as_told(&owner, &scope);
-                        let whole = kept.with_file(&owner, &scope, &whole, text.clone(), false);
-                        let below_stored =
-                            below_stored || ours || kept.stays_below(&owner, &scope, &whole);
+                        let told = kept.as_told(&owner, &scope);
+                        let whole = kept.with_file(&owner, &scope, &told, text.clone(), false);
+                        // (All of what came back stays, so the file's goes below it. Were both
+                        // written, the next start would put them below it: until the user was
+                        // told, it says once more that this came back.)
+                        let all_stays = kept.is_new(&scope) && whole == above(&told, &text);
+                        let below_stored = below_stored
+                            || ours
+                            || all_stays
+                            || kept.stays_below(&owner, &scope, &whole);
                         let text = if below_stored { text } else { whole };
                         free.insert(OfflineDraft { text, below_stored });
                     }
@@ -2783,15 +2811,20 @@ impl App {
     /// The store has got drafts for `places` that nobody knows of, before the session that begins
     /// with it says anything ([`MatrixEvent::DraftsCameBack`]). What it told before is not all it
     /// has there any more: it tells again, and until then whatever is written goes below it.
-    /// (None: nobody knows where, so it is as with a new store.)
+    /// (None: nobody knows where, so it is as with a new store.) By a `note` that the app has
+    /// heard, a worker that began anew only says the same once more. The store has got nothing
+    /// since: were it told anew, a draft that the user has just sent or deleted would be back.
     ///
     /// [`MatrixEvent::DraftsCameBack`]: crate::matrix::MatrixEvent::DraftsCameBack
-    pub(super) fn on_drafts_came_back(&mut self, places: Option<Vec<Scope>>) {
+    pub(super) fn on_drafts_came_back(&mut self, places: Option<Vec<Scope>>, note: Option<u64>) {
         let Some(places) = places else {
             self.drafts.told.clear();
             self.offline_drafts.a_new_store_comes();
             return;
         };
+        if std::mem::replace(&mut self.offline_drafts.note_heard, note) == note && note.is_some() {
+            return;
+        }
         for scope in &places {
             self.drafts.told.remove(scope);
         }
@@ -3122,6 +3155,9 @@ pub fn load_pending_drafts_for_user(path: &Path, user_id: &str) -> PendingDrafts
     PendingDraftsLoad::Ready(file.drafts)
 }
 
+mod known;
+mod last;
+
 #[cfg(test)]
 pub(super) mod late;
 #[cfg(test)]
@@ -3162,7 +3198,9 @@ crate::app::fresh::fields!(OfflineDrafts {
     file_is_last,
     store_is_new,
     came_back,
+    note_heard,
     new_stores,
+    given,
     file_locked,
     unmerged_file,
     kept_chats,

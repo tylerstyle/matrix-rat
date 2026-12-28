@@ -248,6 +248,11 @@ impl AttachState {
         self.stash.get(scope).map_or("", String::as_str)
     }
 
+    /// The conversations where one was.
+    pub fn stashes(&self) -> impl Iterator<Item = &Scope> {
+        self.stash.keys()
+    }
+
     /// Takes the draft that waits in `scope` for an `/upload` command.
     pub fn take_stashed(&mut self, scope: &Scope) -> String {
         self.stash.remove(scope).unwrap_or_default()

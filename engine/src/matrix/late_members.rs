@@ -43,7 +43,7 @@ use matrix_sdk::deserialized_responses::{RawAnySyncOrStrippedState, TimelineEven
 use matrix_sdk::ruma::events::room::member::{MembershipState, SyncRoomMemberEvent};
 use matrix_sdk::ruma::events::{AnySyncStateEvent, StateEventType};
 use matrix_sdk::ruma::serde::Raw;
-use matrix_sdk::ruma::{OwnedRoomId, OwnedUserId};
+use matrix_sdk::ruma::{OwnedRoomId, OwnedUserId, RoomId};
 use matrix_sdk::sync::{JoinedRoomUpdate, RoomUpdates, State as SyncState};
 use matrix_sdk::{Client, Room, RoomMemberships, StateChanges};
 use matrix_sdk_base::RoomInfoNotableUpdateReasons;
@@ -81,6 +81,8 @@ pub(super) struct LateMembers {
     /// The room list of the session, and until when something sent past the send queues
     /// waits for it (see [`Self::before_sending`]).
     list: Option<(Arc<RoomListService>, Instant)>,
+    /// Somebody was saved ([`Self::saved`]).
+    news: Arc<tokio::sync::Notify>,
     /// How long the next that looked at a room waits before it goes on into the send queue
     /// ([`Self::hold_next`]).
     #[cfg(test)]
@@ -96,6 +98,26 @@ struct Known {
     compared: HashMap<OwnedRoomId, Option<(u64, u64)>>,
     /// The rooms written in since the room list went out of date.
     in_the_dark: HashSet<OwnedRoomId>,
+    /// Until somebody asks ([`LateMembers::saved`]).
+    saved: Saved,
+}
+
+/// The rooms of which somebody was saved: `rooms`, at most [`ROOMS`] of them, and where that
+/// was too few also `others`, of which no more is known.
+#[derive(Default)]
+pub(super) struct Saved {
+    pub rooms: HashSet<OwnedRoomId>,
+    pub others: bool,
+}
+
+impl Saved {
+    fn add(&mut self, room: &RoomId) {
+        if self.rooms.len() < ROOMS {
+            self.rooms.insert(room.to_owned());
+        } else {
+            self.others |= !self.rooms.contains(room);
+        }
+    }
 }
 
 /// What an answer tells of a person: how they stand to the room, and the event that says so.
@@ -223,6 +245,7 @@ impl LateMembers {
             known: Arc::default(),
             fenced,
             list: Some((list, Instant::now() + patience)),
+            news: Arc::default(),
             #[cfg(test)]
             holds: Arc::default(),
         }
@@ -372,6 +395,21 @@ impl LateMembers {
                 why = %logsafe::kind(&err),
                 "could not save who came to a room or went"
             );
+            return;
+        }
+        self.known().saved.add(room.room_id());
+        self.news.notify_one();
+    }
+
+    /// The rooms of which somebody was saved since this was asked last, as soon as there is
+    /// one: the SDK called them after their members before that (see `names`).
+    pub(super) async fn saved(&self) -> Saved {
+        loop {
+            let saved = std::mem::take(&mut self.known().saved);
+            if !saved.rooms.is_empty() {
+                return saved;
+            }
+            self.news.notified().await;
         }
     }
 

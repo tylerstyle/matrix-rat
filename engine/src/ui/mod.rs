@@ -2382,6 +2382,7 @@ mod tests {
         app.on_matrix(MatrixEvent::Queued {
             request: None,
             queued: crate::matrix::Queued::Nothing,
+            drafts: Vec::new(),
         });
         let rendered_pw = render(&mut app, 100, 30);
         insta::assert_snapshot!("reauth_form", rendered_pw);

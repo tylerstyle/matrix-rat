@@ -60,6 +60,7 @@ pub(super) fn worker(paths: &Paths) -> (Worker, UnboundedSender<MatrixCmd>, Matr
         fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
         unfenced: Unfenced::never(),
         client_slot: ActiveClientSlot::default(),
+        ended: Default::default(),
     };
     (worker, commands, events_rx)
 }

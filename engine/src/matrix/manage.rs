@@ -36,6 +36,7 @@ use tokio::sync::{Notify, watch};
 use super::MatrixEvent;
 use super::access::{KnownRules, RoomAllow, RoomGuestAccess};
 use super::crypto_handle::CryptoHandle;
+use super::directory::map_room_state;
 use super::invite::{Asked, Doubt, InviteFailed, PastMessages, PastShared};
 use super::on_server;
 use super::own_lists::DirectChats;
@@ -46,6 +47,7 @@ use crate::picture_metadata::Metadata;
 use crate::rt::{self, JoinHandle};
 use crate::text::{sanitize, sanitize_line, truncate};
 use crate::time::Instant;
+use crate::way_out::WayOut;
 
 mod leaving;
 
@@ -593,6 +595,8 @@ pub enum ManageEvent {
     NoDirectChat { request: u64, user_id: String },
     Left {
         room_id: String,
+        /// By what we were in the room when that began.
+        way: WayOut,
         result: Result<(), String>,
     },
     Done {
@@ -1110,6 +1114,8 @@ pub struct RoomDetails {
     pub space: Option<SpaceDetails>,
     /// The room was closed with a tombstone (upgraded, or replaced otherwise).
     pub tombstoned: bool,
+    /// Whoever leaves the room leaves older versions of it, too (see `leaving::older_rooms`).
+    pub older_rooms: bool,
     /// The room's version (`"10"`), cleaned for the screen, if known.
     pub version: Option<String>,
     /// The room's permissions (its power levels, or its creation, which names its
@@ -1489,18 +1495,26 @@ impl Manager {
                     left: self.left.clone(),
                 };
                 let room_fail = room_id.clone();
-                let limit = Limit::changes(TASK_BUDGET, "you left the room");
+                let there = RoomId::parse(&room_id).ok();
+                let there = there.and_then(|room_id| client.get_room(&room_id));
+                let way = WayOut::from(map_room_state(there.map(|room| room.state())));
+                let limit = Limit::changes(TASK_BUDGET, way.unsure());
                 self.spawn_guarded_task(
                     "manage::leave",
                     limit,
                     async move {
-                        let result = leave(&client, &direct, &leaving, &room_id).await;
+                        let result = leave(&client, &direct, &leaving, &room_id, way).await;
                         let result = result.map_err(|err| limit.told(err));
-                        emit(ManageEvent::Left { room_id, result });
+                        emit(ManageEvent::Left {
+                            room_id,
+                            way,
+                            result,
+                        });
                     },
                     ManageEvent::Left {
                         room_id: room_fail,
-                        result: Err("Could not leave the room.".to_owned()),
+                        way,
+                        result: Err(way.broke_off().to_owned()),
                     },
                 );
             }
@@ -2894,15 +2908,16 @@ async fn leave(
     direct: &DirectChats,
     leaving: &leaving::Leaving,
     room_id: &str,
+    way: WayOut,
 ) -> Result<(), Failed> {
     let room = room(client, room_id)?;
     let older = leaving::older_rooms(&room);
-    leaving.leave(&room).await?;
+    leaving.leave(&room, way).await?;
     // The room that was asked for is left, and that is what the user is told: whatever becomes
     // of the rest gets a line in the log.
     let along = async {
         for older in &older {
-            match leaving.leave(older).await {
+            match leaving.leave(older, WayOut::Leave).await {
                 Ok(()) => cleanup_left_room(client, direct, older).await,
                 Err(_) => tracing::warn!("an older room did not go along with the one left"),
             }
@@ -3580,7 +3595,7 @@ async fn head(
     let joined = room.state() == RoomState::Joined;
     let own = room.own_user_id();
     let can = |check: &dyn Fn(&RoomPowerLevels) -> bool| levels.is_some_and(check);
-    let name = super::room_display_name(room);
+    let name = super::names::room_name(room).await;
     let encrypted = if joined {
         on_server::encrypted(room).await
     } else {
@@ -3658,6 +3673,7 @@ async fn head(
         },
         newcomers_read_past,
         tombstoned: room.is_tombstoned(),
+        older_rooms: !leaving::older_rooms(room).is_empty(),
         version: room
             .version()
             .map(|version| truncate(&sanitize_line(version.as_str()), 32)),
@@ -3782,7 +3798,7 @@ async fn joined_ancestor_space_names(
         if space.state() != RoomState::Joined || left.gone(&space) {
             continue;
         }
-        let raw = super::room_display_name(&space);
+        let raw = super::names::room_display_name(&space);
         let name = sanitize_line(raw.trim());
         if crate::text::is_blank(&name) || names.contains(&name) {
             continue;
@@ -4346,7 +4362,7 @@ pub(super) mod tests {
 
     /// Runs `command`, whose request to a path with `silent` in it gets no answer, with the
     /// clock going straight to the next limit once it was asked. What it says, and when.
-    async fn unanswered(
+    pub(super) async fn unanswered(
         server: &crate::matrix::spaces::fake::Server,
         manager: &mut Manager,
         received: &mut crate::matrix::MatrixEventRx,
@@ -4400,7 +4416,7 @@ pub(super) mod tests {
     }
 
     /// Why a change was not made, or not known to be.
-    fn told(event: ManageEvent) -> String {
+    pub(super) fn told(event: ManageEvent) -> String {
         match event {
             ManageEvent::Done { result, .. }
             | ManageEvent::StepDone { result, .. }
@@ -6435,7 +6451,9 @@ pub(super) mod tests {
 
     async fn left(events: &mut crate::matrix::MatrixEventRx, wanted: &str) {
         loop {
-            if let ManageEvent::Left { room_id, result } = next_manage(events).await
+            if let ManageEvent::Left {
+                room_id, result, ..
+            } = next_manage(events).await
                 && room_id == wanted
             {
                 result.unwrap();
@@ -6812,7 +6830,10 @@ pub(super) mod tests {
                 room_id: id.clone(),
             });
             loop {
-                if let ManageEvent::Left { room_id, result } = next_manage(&mut events).await {
+                if let ManageEvent::Left {
+                    room_id, result, ..
+                } = next_manage(&mut events).await
+                {
                     assert_eq!(&room_id, id);
                     result.unwrap();
                     break;

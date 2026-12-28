@@ -1210,11 +1210,25 @@ fn push_notification(body: &[u8]) {
 #[cfg(not(target_family = "wasm"))]
 fn agent_lines(line: &str) {
     use crate::agent::proto::{self, Item, Request};
+    use crate::agent::retry::{MAX_RETRY_KEY, RetryKey};
     let room = |room: &str| !room.trim().is_empty() && room.len() <= proto::MAX_ROOM;
     let event = |id: &str| id.starts_with('$') && id.len() <= proto::MAX_ID;
+    let retry = |key: &Option<RetryKey>| {
+        key.as_ref().is_none_or(|key| {
+            (1..=MAX_RETRY_KEY).contains(&key.as_str().len())
+                && key
+                    .as_str()
+                    .chars()
+                    .all(|c| matches!(c, 'A'..='Z' | 'a'..='z' | '0'..='9' | '.' | '_' | '~' | '-'))
+        })
+    };
     match Request::parse(line) {
-        Ok(Request::Send { room: name, text }) => {
-            assert!(room(&name), "a request's room");
+        Ok(Request::Send {
+            room: name,
+            text,
+            key,
+        }) => {
+            assert!(room(&name) && retry(&key), "a request's room and key");
             assert!(
                 text.len() <= proto::MAX_TEXT,
                 "a request's text over its bytes"
@@ -1229,8 +1243,10 @@ fn agent_lines(line: &str) {
             room: name,
             event_id,
             text,
+            key,
         }) => {
             assert!(room(&name) && event(&event_id), "a reply's room and event");
+            assert!(retry(&key), "a reply's key");
             assert!(text.len() <= proto::MAX_TEXT, "a reply over its bytes");
         }
         Ok(Request::Page {
@@ -1246,8 +1262,10 @@ fn agent_lines(line: &str) {
             event_id,
             signature,
             text,
+            key,
         }) => {
             assert!(room(&name) && event(&event_id), "an edit's room and event");
+            assert!(retry(&key), "an edit's key");
             assert!(
                 proto::check_signed(&signature, &text).is_ok(),
                 "an edit that is not signed"
@@ -1272,7 +1290,10 @@ fn agent_lines(line: &str) {
             "a download's room and event"
         ),
         Ok(Request::Upload(upload)) => {
-            assert!(room(&upload.room), "an upload's room");
+            assert!(
+                room(&upload.room) && retry(&upload.key),
+                "an upload's room and key"
+            );
             assert_shown(&upload.name, "an upload's name");
             assert!(
                 !upload.name.is_empty() && !upload.name.contains('/'),

@@ -7,9 +7,10 @@ use serde_json::{Value, json};
 
 use super::{OLDER, back_from};
 use crate::matrix::left::LeftRooms;
-use crate::matrix::manage::tests::{commands, next_manage};
-use crate::matrix::manage::{ManageCmd, ManageEvent};
+use crate::matrix::manage::tests::{commands, next_manage, told, unanswered};
+use crate::matrix::manage::{ManageCmd, ManageEvent, head};
 use crate::matrix::spaces::fake::{self, Reply};
+use crate::way_out::WayOut;
 
 mod server;
 
@@ -45,6 +46,10 @@ fn replaced_by(next: &str) -> Value {
 #[derive(Debug)]
 struct After {
     told: Vec<Result<(), String>>,
+    /// What each of them was: left, or an invitation declined.
+    ways: Vec<WayOut>,
+    /// Whether the window on each said before that older versions of it go along.
+    warned: Vec<bool>,
     /// The rooms that the server was asked to let us out of, in that order, and those that it was
     /// asked to forget.
     left: Vec<String>,
@@ -79,14 +84,22 @@ async fn leaves(
     let known = LeftRooms::default();
     let (manager, mut events) = commands(&client, &known).await;
     let mut manager = manager.with_crypto(inside);
+    let settings = client.notification_settings().await;
+    let mut warned = Vec::new();
+    for room in leave {
+        let room = client.get_room(<&RoomId>::try_from(*room).unwrap());
+        let details = head(&room.unwrap(), &settings, None, None, &[]).await;
+        warned.push(details.older_rooms);
+    }
     for room in leave {
         let room_id = (*room).to_owned();
         manager.handle(ManageCmd::Leave { room_id });
     }
-    let mut told = Vec::new();
+    let (mut told, mut ways) = (Vec::new(), Vec::new());
     while told.len() < leave.len() {
-        if let ManageEvent::Left { result, .. } = next_manage(&mut events).await {
+        if let ManageEvent::Left { result, way, .. } = next_manage(&mut events).await {
             told.push(result);
+            ways.push(way);
         }
     }
     manager.stop();
@@ -102,6 +115,8 @@ async fn leaves(
     };
     After {
         told,
+        ways,
+        warned,
         left: asked("/leave"),
         forgotten: asked("/forget").into_iter().collect(),
         stay: ids_that(&|id| {
@@ -119,18 +134,71 @@ fn as_usual(_room: &str) -> Option<Reply> {
 /// Whatever the invitation says came before the room, and whatever that room says.
 #[tokio::test]
 async fn declining_an_invitation_or_taking_a_request_back_is_about_that_room_alone() {
-    for (was, room) in [
-        ("invite", fake::invited(false)),
-        ("knock", fake::knocked(false)),
+    for (was, room, expected) in [
+        ("invite", fake::invited(false), WayOut::Decline),
+        ("knock", fake::knocked(false), WayOut::Withdraw),
     ] {
         for before in [fake::joined(false, vec![]), replaced_by(R1)] {
             let rooms = json!({ was: { R1: after(R0, room.clone()) }, "join": { R0: before } });
             let seen = leaves(&rooms, &[R1], as_usual).await;
             assert_eq!(seen.told, [Ok(())], "{was}");
+            assert_eq!(seen.ways, [expected], "{was}");
+            assert_eq!(seen.warned, [false], "{was}");
             assert_eq!(seen.left, [R1], "{was}");
             assert_eq!(seen.forgotten, set([R1]), "{was}");
             assert_eq!(seen.stay, set([R0]), "{was}");
             assert_eq!(seen.gone, set([R1]), "{was}");
+        }
+    }
+}
+
+/// The server refuses it, or does not answer: until the app gives up asking, or for as long as
+/// the browser would wait.
+#[tokio::test]
+async fn what_did_not_work_is_told_in_the_words_of_what_was_asked_for() {
+    let leaves_it = |request: &fake::Request| request.path.ends_with("/leave");
+    for (was, room, refused, unsure) in [
+        (
+            "join",
+            fake::joined(false, vec![]),
+            "Could not leave: ",
+            "It is not known whether you left the room: ",
+        ),
+        (
+            "invite",
+            fake::invited(false),
+            "Could not decline the invitation: ",
+            "It is not known whether you declined the invitation: ",
+        ),
+        (
+            "knock",
+            fake::knocked(false),
+            "Could not withdraw the join request: ",
+            "It is not known whether you withdrew the join request: ",
+        ),
+    ] {
+        let rooms = json!({ was: { R1: room } });
+        let no = json!({ "errcode": "M_UNKNOWN", "error": "no" }).to_string();
+        let seen = leaves(&rooms, &[R1], move |_| Some(Reply::Status(500, no.clone()))).await;
+        let said = seen.told[0].as_ref().unwrap_err();
+        assert!(said.starts_with(refused), "{said}");
+        assert_eq!(seen.stay, set([R1]), "{was}");
+
+        for patience in [Some(Duration::from_secs(30)), None] {
+            let silent =
+                Box::new(move |request: &fake::Request| leaves_it(request).then_some(Reply::Never));
+            let server = fake::Server::answering(rooms.clone(), silent).await;
+            let (client, inside) = fake::own_client(&server, patience).await;
+            let (manager, mut events) = commands(&client, &LeftRooms::default()).await;
+            let mut manager = manager.with_crypto(inside);
+            let command = ManageCmd::Leave { room_id: R1.into() };
+            let answer = unanswered(&server, &mut manager, &mut events, command, leaves_it);
+            let said = told(answer.await.0);
+            assert_eq!(
+                said,
+                format!("{unsure}{}", crate::matrix::requests::TOO_SLOW)
+            );
+            manager.stop();
         }
     }
 }
@@ -207,6 +275,8 @@ async fn a_room_takes_the_older_ones_along_as_far_as_each_names_the_one_after_it
         stay.retain(|room| !goes.contains(&room.as_str()));
         let seen = leaves(&rooms, &goes[..1], as_usual).await;
         assert_eq!(seen.told, [Ok(())], "{what}");
+        assert_eq!(seen.ways, [WayOut::Leave], "{what}");
+        assert_eq!(seen.warned, [goes.len() > 1], "{what}");
         assert_eq!(seen.left, goes, "{what}");
         let goes: BTreeSet<String> = goes.iter().map(|&room| room.to_owned()).collect();
         assert_eq!(seen.stay, stay, "{what}");

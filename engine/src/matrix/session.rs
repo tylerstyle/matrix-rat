@@ -79,6 +79,11 @@ struct Saved {
     /// ended it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     queue_taken: Option<bool>,
+    /// The drafts in the store come back in a later session too: this build saw the session
+    /// end, for good or until a login again (which may bring a new device, and set the store
+    /// aside). An older build ended it otherwise: what became of its drafts nobody can tell.
+    #[serde(default, skip_serializing_if = "is_false")]
+    gives_drafts: bool,
     /// When it was set aside, in milliseconds since 1970: later than any other here
     /// ([`date_aside`]). None if an older build did it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1365,6 +1370,11 @@ pub(super) struct LeftQueue {
     pub name: String,
     /// Its session ended in this build, not in an older one.
     pub ended_here: bool,
+    /// See [`Saved::gives_drafts`].
+    pub gives_drafts: bool,
+    /// What waited in it was taken by a build that knew nothing of its drafts (1.9.4, say, which
+    /// was started in between): these are still to come.
+    pub only_drafts: bool,
     files: Paths,
 }
 
@@ -1381,15 +1391,23 @@ pub(super) async fn left_queues(paths: &Paths, user_id: &str) -> Vec<LeftQueue> 
         asides
             .into_iter()
             .filter_map(|(saved, files)| {
-                if saved.queue_taken == Some(true) {
+                let only_drafts = saved.queue_taken == Some(true);
+                // (This build takes both, and then both are marked.)
+                if only_drafts && !saved.gives_drafts {
                     return None;
                 }
                 let folder = files.data_dir.file_name()?.to_string_lossy();
                 // With the device: a folder moved away by hand leaves its name to the next.
                 let device = saved.auth.target(&saved.homeserver).device_id;
+                let name = format!("{device}/{folder}");
                 Some(LeftQueue {
-                    name: format!("{device}/{folder}"),
+                    name: match only_drafts {
+                        true => super::waited::only_drafts_of(&name),
+                        false => name,
+                    },
                     ended_here: saved.queue_taken == Some(false),
+                    gives_drafts: saved.gives_drafts,
+                    only_drafts,
                     files,
                 })
             })
@@ -1458,12 +1476,13 @@ pub(super) async fn open_state_store(
     Ok(Some(store))
 }
 
-/// Notes at a store set aside that what waited in it is in a newer one: no start looks into it
-/// again. The rest of its session file stays as it is, with what this build does not know.
-/// Whether it was written.
+/// Notes at a store set aside that what waited in it is in a newer one, and its drafts: no start
+/// looks into it again. The rest of its session file stays as it is, with what this build does
+/// not know. Whether it was written.
 pub(super) async fn mark_queue_taken(left: &LeftQueue) -> bool {
     let file = left.files.session_file();
-    on_disk(move |disk| write_field(disk, &file, "queue_taken", Some(true.into())).is_ok()).await
+    let marks = [("queue_taken", Some(true.into())), ("gives_drafts", None)];
+    on_disk(move |disk| write_fields(disk, &file, marks).is_ok()).await
 }
 
 /// Writes one field of a session file, or takes it out.
@@ -1473,44 +1492,57 @@ fn write_field(
     field: &str,
     to: Option<serde_json::Value>,
 ) -> Result<()> {
+    write_fields(disk, file, [(field, to)])
+}
+
+/// The same with several, at once.
+fn write_fields<const N: usize>(
+    disk: &OnDisk,
+    file: &Path,
+    all: [(&str, Option<serde_json::Value>); N],
+) -> Result<()> {
     let mut fields: serde_json::Map<String, serde_json::Value> =
         serde_json::from_slice(&std::fs::read(file)?)?;
-    match to {
-        Some(to) => fields.insert(field.to_owned(), to),
-        None => fields.remove(field),
-    };
+    for (field, to) in all {
+        match to {
+            Some(to) => fields.insert(field.to_owned(), to),
+            None => fields.remove(field),
+        };
+    }
     write_private(disk, file, &serde_json::to_vec_pretty(&fields)?)
 }
 
 /// Marks the saved session ended, for when the server no longer accepts it: its tokens
 /// go, but the session file stays, with the passphrase of the stores (or the keyring
 /// entry that holds it, which stays too), until the next login sets both aside together.
-pub async fn forget(paths: &Paths, target: Option<&ReauthTarget>) {
-    forget_with(paths, target, &SecretServiceKeyring::new()).await;
+/// Whether that is written ([`Saved::gives_drafts`]).
+pub async fn forget(paths: &Paths, target: Option<&ReauthTarget>) -> bool {
+    forget_with(paths, target, &SecretServiceKeyring::new()).await
 }
 
 pub async fn forget_with<K: KeyringBackend>(
     paths: &Paths,
     target: Option<&ReauthTarget>,
     _keyring: &K,
-) {
+) -> bool {
     // The search index is a folder of many files, and this runs in the worker's loop,
     // which must not stop for them.
     let files = paths.clone();
     let target = target.cloned();
     on_disk(move |disk| {
-        mark_ended(disk, &files, target);
+        let marked = mark_ended(disk, &files, target);
         let _ = std::fs::remove_dir_all(files.search_dir());
+        marked
     })
-    .await;
+    .await
 }
 
 /// The session file, its tokens dropped and marked ended. A file that cannot be read is
-/// left as it is: it may still hold the passphrase.
-fn mark_ended(disk: &OnDisk, paths: &Paths, target: Option<ReauthTarget>) {
+/// left as it is: it may still hold the passphrase. Whether it was written.
+fn mark_ended(disk: &OnDisk, paths: &Paths, target: Option<ReauthTarget>) -> bool {
     let path = paths.session_file();
     let Some(saved) = read_saved(disk, paths) else {
-        return;
+        return false;
     };
     let target = target.unwrap_or_else(|| saved.auth.target(&saved.homeserver));
     let ended = Saved {
@@ -1520,11 +1552,14 @@ fn mark_ended(disk: &OnDisk, paths: &Paths, target: Option<ReauthTarget>) {
         auth: SavedAuth::Ended { target },
         keyring_profile: saved.keyring_profile,
         queue_taken: Some(false),
+        gives_drafts: true,
         set_aside_at: None,
     };
-    if write_saved(disk, &path, &ended).is_err() {
+    let written = write_saved(disk, &path, &ended);
+    if written.is_err() {
         tracing::warn!("could not mark the session ended");
     }
+    written.is_ok()
 }
 
 /// Removes everything a session left behind, for an explicit logout: the session,
@@ -1710,6 +1745,7 @@ pub async fn save_tokens(
         auth,
         keyring_profile: keyring_profile.filter(|_| in_keyring).map(str::to_owned),
         queue_taken: None,
+        gives_drafts: false,
         set_aside_at: None,
     };
     let path = paths.session_file();
@@ -1790,6 +1826,7 @@ pub async fn mark_soft_logout(paths: &Paths, active: &ActiveSession) -> Result<(
         },
         keyring_profile: active.keyring_profile.clone().filter(|_| active.in_keyring),
         queue_taken: None,
+        gives_drafts: true,
         set_aside_at: None,
     };
     let path = paths.session_file();
@@ -2388,6 +2425,7 @@ impl<'a, K: KeyringBackend> Place<'a, K> {
                 auth: login.auth,
                 keyring_profile: None,
                 queue_taken: None,
+                gives_drafts: false,
                 set_aside_at: None,
             };
             let files = self.paths.clone();
@@ -2487,6 +2525,7 @@ async fn commit_preserved_reauth<K: KeyringBackend>(
             auth,
             keyring_profile: kept_profile.clone().filter(|_| in_keyring),
             queue_taken: None,
+            gives_drafts: false,
             set_aside_at: None,
         };
         let files = paths.clone();
@@ -3260,6 +3299,7 @@ mod tests {
             auth: legacy_auth,
             keyring_profile: None,
             queue_taken: None,
+            gives_drafts: false,
             set_aside_at: None,
         };
         // Legacy files on disk had no `soft_logout` key at all: verify deserialization without it.
@@ -3284,6 +3324,7 @@ mod tests {
             auth: SavedAuth::Reauth { target },
             keyring_profile: None,
             queue_taken: None,
+            gives_drafts: false,
             set_aside_at: None,
         };
         let encoded = serde_json::to_string(&soft).unwrap();
@@ -3320,6 +3361,7 @@ mod tests {
             },
             keyring_profile: None,
             queue_taken: None,
+            gives_drafts: false,
             set_aside_at: None,
         };
         write_saved(&DISK, &paths.session_file(), &saved).unwrap();
@@ -3476,7 +3518,7 @@ mod tests {
     }
 
     /// The account and device of [`logged_in`], as a logout names them.
-    fn logged_in_target(device: &str) -> ReauthTarget {
+    pub(super) fn logged_in_target(device: &str) -> ReauthTarget {
         ReauthTarget {
             homeserver: OFFLINE.into(),
             user_id: "@alice:localhost".into(),
@@ -4047,6 +4089,7 @@ mod tests {
             auth: SavedAuth::Reauth { target: old_target },
             keyring_profile: None,
             queue_taken: None,
+            gives_drafts: false,
             set_aside_at: None,
         };
         write_saved(&DISK, &paths.session_file(), &old).unwrap();

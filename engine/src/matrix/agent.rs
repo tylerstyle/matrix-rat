@@ -32,6 +32,7 @@ use matrix_sdk_ui::timeline::{
 };
 use tokio::sync::watch;
 
+mod number;
 mod single;
 mod upload;
 
@@ -43,6 +44,7 @@ use super::convert::Repeats;
 use super::paging::{self, PageError};
 use super::safety::IgnoredSet;
 use crate::agent::proto::{self, Msg, Page};
+use crate::agent::retry::RetryKey;
 use crate::logsafe;
 use crate::model::Shield;
 use crate::picture_metadata::Metadata;
@@ -95,6 +97,8 @@ const SETTLE: Duration = Duration::from_secs(2);
 
 // ----- what `serve` sees ----------------------------------------------------------------
 
+/// What `serve` asks for. A `key`: the client may ask for the same again, and it is to be
+/// in the room once ([`number`]).
 pub enum AgentCmd {
     /// Send a text to a joined room, without the send queue: the answer
     /// ([`AgentEvent::Sent`]) says whether the server has it.
@@ -103,6 +107,7 @@ pub enum AgentCmd {
         room_id: String,
         /// Sent with the composer's Markdown and none of its slash commands.
         text: String,
+        key: Option<RetryKey>,
     },
     /// The latest `limit` messages of a joined room, oldest first; answered with
     /// [`AgentEvent::Read`].
@@ -127,6 +132,7 @@ pub enum AgentCmd {
         room_id: String,
         event_id: String,
         text: String,
+        key: Option<RetryKey>,
     },
     /// The `limit` messages before one of a joined room's, oldest first; answered with
     /// [`AgentEvent::Read`].
@@ -144,6 +150,7 @@ pub enum AgentCmd {
         event_id: String,
         signature: String,
         text: String,
+        key: Option<RetryKey>,
     },
     /// Add a reaction to a message; answered with [`AgentEvent::Reacted`].
     React {
@@ -437,7 +444,8 @@ impl Agent {
                 request,
                 room_id,
                 text,
-            } => self.send(request, &room_id, text),
+                key,
+            } => self.send(request, &room_id, text, key),
             AgentCmd::Read {
                 request,
                 room_id,
@@ -454,11 +462,12 @@ impl Agent {
                 room_id,
                 event_id,
                 text,
+                key,
             } => {
                 let late_members = self.late_members.clone();
                 let work = async move |room: Room, _| {
                     late_members.before_sending(&room).await;
-                    single::reply(&room, &event_id, &text).await
+                    single::reply(&room, &event_id, &text, key.as_ref()).await
                 };
                 self.run(request, &room_id, "answer", work, |request, result| {
                     AgentEvent::Sent { request, result }
@@ -484,11 +493,12 @@ impl Agent {
                 event_id,
                 signature,
                 text,
+                key,
             } => {
                 let late_members = self.late_members.clone();
                 let work = async move |room: Room, ignored: IgnoredSet| {
                     late_members.before_sending(&room).await;
-                    single::edit(&room, &event_id, &signature, &text, &ignored).await
+                    single::edit(&room, &event_id, &signature, &text, key.as_ref(), &ignored).await
                 };
                 self.run(request, &room_id, "edit", work, |request, result| {
                     AgentEvent::Sent { request, result }
@@ -582,7 +592,7 @@ impl Agent {
         self.room(room_id)
     }
 
-    fn send(&mut self, request: u64, room_id: &str, text: String) {
+    fn send(&mut self, request: u64, room_id: &str, text: String, key: Option<RetryKey>) {
         let room = match self.room_for_task(room_id) {
             Ok(room) => room,
             Err(err) => {
@@ -596,7 +606,7 @@ impl Agent {
         let late_members = self.late_members.clone();
         self.tasks.spawn(async move {
             late_members.before_sending(&room).await;
-            let result = send_text(&room, &text).await;
+            let result = send_text(&room, &text, key.as_ref()).await;
             if let Err(err) = &result {
                 tracing::warn!(why = %logsafe::kind_any(err), "agent: could not send");
             }
@@ -761,9 +771,21 @@ fn content_of(text: &str) -> Result<RoomMessageEventContent> {
 
 /// Sends `text` and waits for the server to accept it. Not through the send queue:
 /// the caller wants to know now, not to have it tried again later.
-async fn send_text(room: &Room, text: &str) -> Result<String> {
-    let content = content_of(text)?;
-    let sent = rt::timeout(SEND_TIMEOUT, room.send(content))
+async fn send_text(room: &Room, text: &str, key: Option<&RetryKey>) -> Result<String> {
+    send_content(room, content_of(text)?, key).await
+}
+
+/// The same for a message that is made already; also with a `key` that its client may come
+/// back with.
+async fn send_content(
+    room: &Room,
+    content: RoomMessageEventContent,
+    key: Option<&RetryKey>,
+) -> Result<String> {
+    let send = room
+        .send(content)
+        .with_transaction_id(number::of(room.room_id(), key));
+    let sent = rt::timeout(SEND_TIMEOUT, send)
         .await
         .map_err(|_| anyhow!("timed out; the message may or may not have been sent"))?
         .context("could not send")?;
@@ -1257,7 +1279,10 @@ pub(super) mod tests {
     use crate::matrix::left::LeftRooms;
     use crate::matrix::left::testing::Server;
 
-    fn agent_of(client: Client, left: &LeftRooms) -> (Agent, crate::matrix::MatrixEventRx) {
+    pub(super) fn agent_of(
+        client: Client,
+        left: &LeftRooms,
+    ) -> (Agent, crate::matrix::MatrixEventRx) {
         let (events, received) = crate::matrix::matrix_event_channel();
         let (_, ignored) = watch::channel(IgnoredSet::default());
         (
@@ -1266,7 +1291,7 @@ pub(super) mod tests {
         )
     }
 
-    async fn next(events: &mut crate::matrix::MatrixEventRx) -> AgentEvent {
+    pub(super) async fn next(events: &mut crate::matrix::MatrixEventRx) -> AgentEvent {
         let event = tokio::time::timeout(Duration::from_secs(20), events.recv())
             .await
             .expect("an answer in time")
@@ -1279,12 +1304,14 @@ pub(super) mod tests {
 
     #[test]
     fn commands_and_events_name_no_room_no_event_and_no_reason() {
+        let key = || Some(RetryKey::parse("key", "launch-codes").unwrap());
         let file = || FileToSend {
             name: "launch codes.pdf".into(),
             bytes: b"codes".to_vec(),
             signature: Some("[launcher] ".into()),
             caption: Some("[launcher] the launch codes".into()),
             reply_to: Some("$one:example.org".into()),
+            key: key(),
             place: std::sync::Arc::new(tokio::sync::Semaphore::new(1))
                 .try_acquire_owned()
                 .unwrap(),
@@ -1294,6 +1321,7 @@ pub(super) mod tests {
                 request: 1,
                 room_id: "!room:example.org".into(),
                 text: "the launch codes".into(),
+                key: key(),
             },
             AgentCmd::Read {
                 request: 2,
@@ -1311,6 +1339,7 @@ pub(super) mod tests {
                 room_id: "!room:example.org".into(),
                 event_id: "$one:example.org".into(),
                 text: "the launch codes".into(),
+                key: key(),
             },
             AgentCmd::Page {
                 request: 4,
@@ -1324,6 +1353,7 @@ pub(super) mod tests {
                 event_id: "$one:example.org".into(),
                 signature: "[launcher] ".into(),
                 text: "[launcher] the launch codes".into(),
+                key: key(),
             },
             AgentCmd::React {
                 request: 6,
@@ -1605,6 +1635,7 @@ pub(super) mod tests {
                 request,
                 room_id: room.to_owned(),
                 text: "hello".into(),
+                key: None,
             });
             match next(&mut events).await {
                 AgentEvent::Sent {
@@ -2589,7 +2620,7 @@ pub(super) mod tests {
         // The account answers through the socket, with Markdown.
         while inbox.try_recv().is_ok() {}
         let answer = format!("**42**, says `{stamp}`");
-        let sent_id = conn.send(&room_id, &answer).await.expect("send");
+        let sent_id = conn.send(&room_id, &answer, None).await.expect("send");
         assert!(sent_id.starts_with('$'), "{sent_id}");
         // The person reads it: decrypted, formatted, under the id `send` told.
         let arrived = async {
@@ -2630,7 +2661,7 @@ pub(super) mod tests {
             .await
             .expect("another room");
         for unreachable in [invitation.room_id().as_str(), elsewhere.room_id().as_str()] {
-            match conn.send(unreachable, "hello").await {
+            match conn.send(unreachable, "hello", None).await {
                 Err(ClientError::Refused(refusal)) => assert_eq!(refusal.code, Code::NotFound),
                 other => panic!("a room the account is not in was not refused: {other:?}"),
             }

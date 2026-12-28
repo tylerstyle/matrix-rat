@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::atomic::AtomicUsize;
 
 use matrix_sdk::ruma::UInt;
@@ -81,6 +82,19 @@ impl Folder {
     }
 }
 
+impl Folder {
+    /// The end of the session of number `n` was seen by a build that says so, or by one that
+    /// does not.
+    fn ended(&self, n: usize, gives_drafts: bool) {
+        let mut session = self.session(n);
+        session["queue_taken"] = false.into();
+        if gives_drafts {
+            session["gives_drafts"] = true.into();
+        }
+        std::fs::write(self.session_file(n), session.to_string()).unwrap();
+    }
+}
+
 /// The send queue of an old store.
 struct Queue {
     store: Arc<DynStateStore>,
@@ -130,6 +144,28 @@ impl Queue {
         let store = &self.store;
         let saved = store.save_dependent_queued_request(&room, parent, own, at, kind);
         saved.await.unwrap();
+    }
+
+    /// A draft, as the worker of the old session stored it, and whether that listed it (as
+    /// builds before 1.9.5 do not).
+    async fn draft(&self, place: &Place, text: &str, listed: bool) {
+        if listed {
+            let mut list = List::read(&self.store).await.unwrap();
+            list.add(place);
+            list.write(&self.store).await.unwrap();
+        }
+        let kept = write_in(&self.store, place, text.to_owned()).await;
+        kept.unwrap();
+    }
+
+    /// The account was in these rooms.
+    async fn is_in(&self, rooms: &[&str]) {
+        let mut changes = matrix_sdk_base::StateChanges::default();
+        for room in rooms {
+            let id = RoomId::parse(room).unwrap();
+            changes.add_room(matrix_sdk_base::RoomInfo::new(&id, RoomState::Joined));
+        }
+        self.store.save_changes(&changes).await.unwrap();
     }
 
     /// A file as the SDK queues it: its preview first, then itself, then its message.
@@ -217,19 +253,10 @@ async fn takes(client: &Client, folder: &Folder) -> Option<Untold> {
 }
 
 /// Puts `text` above the draft that is there, as a start does.
-async fn puts(store: &DynStateStore, (room, thread): &Place, text: &str) {
-    let place = (room.clone(), thread.clone());
-    let there = super::draft(store, &place).await.unwrap();
-    let draft = ComposerDraft {
-        plain_text: with_above(&there, text).expect("it is short"),
-        html_text: None,
-        draft_type: ComposerDraftType::NewMessage,
-        attachments: Vec::new(),
-    };
-    let (room, root) = ids(&place).unwrap();
-    let key = StateStoreDataKey::ComposerDraft(&room, root.as_deref());
-    let value = StateStoreDataValue::ComposerDraft(draft);
-    store.set_kv_data(key, value).await.unwrap();
+async fn puts(store: &DynStateStore, place: &Place, text: &str) {
+    let there = read_in(store, place).await.unwrap();
+    let whole = with_above(&there, text).expect("it is short");
+    write_in(store, place, whole).await.unwrap();
 }
 
 type Gives = fn() -> Look;
@@ -243,6 +270,8 @@ struct Failing<'a> {
     draft: Option<&'static str>,
     /// What the look into the store set aside as number so and so gives.
     looks: Vec<(usize, Gives)>,
+    /// After which room it was to go on, with each look.
+    after: std::sync::Mutex<Vec<Option<String>>>,
 }
 
 fn failing<'a>(client: &'a Client, folder: &'a Folder) -> Failing<'a> {
@@ -252,11 +281,12 @@ fn failing<'a>(client: &'a Client, folder: &'a Folder) -> Failing<'a> {
             paths: &folder.paths,
             user_id: ME,
             fenced: &|| false,
-            began: crate::time::Instant::now(),
+            began: Instant::now(),
         },
         note: false,
         draft: None,
         looks: Vec::new(),
+        after: std::sync::Mutex::default(),
     }
 }
 
@@ -269,11 +299,12 @@ impl Stores for Failing<'_> {
     fn name<'a>(&self, aside: &'a session::LeftQueue) -> &'a str {
         self.all.name(aside)
     }
-    async fn look_into(&self, aside: &session::LeftQueue) -> Look {
+    async fn look_into(&self, aside: &session::LeftQueue, rest: Option<&str>) -> Look {
+        self.after.lock().unwrap().push(rest.map(str::to_owned));
         let number = |n: usize| aside.name.ends_with(&format!(".{n}"));
         match self.looks.iter().find(|(n, _)| number(*n)) {
             Some((_, look)) => look(),
-            None => self.all.look_into(aside).await,
+            None => self.all.look_into(aside, rest).await,
         }
     }
     async fn mark(&self, aside: &session::LeftQueue) {
@@ -291,6 +322,9 @@ impl Stores for Failing<'_> {
     async fn draft(&self, place: &Place) -> Result<String> {
         self.all.draft(place).await
     }
+    async fn list(&self, places: &[&Place]) -> Result<()> {
+        self.all.list(places).await
+    }
     async fn write_draft(&self, place: &Place, text: String) -> Result<()> {
         match self.draft == Some(place.0.as_str()) {
             true => Err(anyhow!("the disk is full")),
@@ -307,32 +341,18 @@ fn place(room: &str, thread: Option<&str>) -> Place {
 }
 
 async fn draft(client: &Client, room: &str, thread: Option<&str>) -> String {
-    let room = RoomId::parse(room).unwrap();
-    let root = thread.map(|root| EventId::parse(root).unwrap());
-    let key = StateStoreDataKey::ComposerDraft(&room, root.as_deref());
-    let draft = client.state_store().get_kv_data(key).await.unwrap();
-    let draft = draft.and_then(StateStoreDataValue::into_composer_draft);
-    draft.map(|draft| draft.plain_text).unwrap_or_default()
+    let draft = read_in(client.state_store(), &place(room, thread)).await;
+    draft.unwrap()
 }
 
 async fn keeps_draft(client: &Client, room: &str, text: &str) {
-    let store = client.state_store();
-    let room = RoomId::parse(room).unwrap();
-    let draft = ComposerDraft {
-        plain_text: text.to_owned(),
-        html_text: None,
-        draft_type: ComposerDraftType::NewMessage,
-        attachments: Vec::new(),
-    };
-    let key = StateStoreDataKey::ComposerDraft(&room, None);
-    let value = StateStoreDataValue::ComposerDraft(draft);
-    store.set_kv_data(key, value).await.unwrap();
+    let room = place(room, None);
+    let kept = write_in(client.state_store(), &room, text.to_owned()).await;
+    kept.unwrap();
 }
 
 async fn sends_draft(client: &Client, room: &str) {
-    let room = RoomId::parse(room).unwrap();
-    let key = StateStoreDataKey::ComposerDraft(&room, None);
-    client.state_store().remove_kv_data(key).await.unwrap();
+    keeps_draft(client, room, "").await;
 }
 
 /// What the app is told.
@@ -395,6 +415,229 @@ async fn texts_that_waited_come_back_as_drafts_once() {
     sends_draft(&client, ROOM).await;
     assert!(takes(&client, &folder).await.is_none());
     assert_eq!(draft(&client, ROOM, None).await, "");
+}
+
+/// Whatever was a draft in a store whose session this build saw end is one again: in rooms, in
+/// the threads that are listed, and below what waited in the same place. Nothing is said of it.
+/// Once; and in a store that an older build left it stays, for what was sent since is there too.
+#[tokio::test(flavor = "multi_thread")]
+async fn drafts_of_a_session_that_ended_come_back_once() {
+    for gives_drafts in [true, false] {
+        let folder = Folder::new(&format!("drafts-{gives_drafts}"));
+        let mut old = folder.old(1, ME).await;
+        old.is_in(&[ROOM, OTHER]).await;
+        old.text(ROOM, "it waited").await;
+        let in_thread = place(ROOM, Some(ROOT));
+        let unlisted = place(OTHER, Some(ROOT));
+        old.draft(&place(ROOM, None), "begun", true).await;
+        old.draft(&place(OTHER, None), "of an older build", false)
+            .await;
+        old.draft(&in_thread, "begun in the thread", true).await;
+        old.draft(&unlisted, "nobody can find it", false).await;
+        // (An older build had the store again after this one had asked all rooms.)
+        let mut list = List::read(&old.store).await.unwrap();
+        list.says_all_rooms_were_asked();
+        list.write(&old.store).await.unwrap();
+        folder.ended(1, gives_drafts);
+
+        let client = session_in(&[ROOM, OTHER]).await;
+        keeps_draft(&client, OTHER, "since the login").await;
+        let taken = take(&client, &folder.paths, ME, &|| false).await;
+        let mut came_back = taken.came_back.unwrap();
+        came_back.sort();
+        let said = news(&client, taken.untold).await;
+        assert_eq!(said.rooms, [(ROOM.to_owned(), 1)], "the message");
+        let is = async |room, thread| draft(&client, room, thread).await;
+        if gives_drafts {
+            assert_eq!(is(ROOM, None).await, "it waited\n\nbegun");
+            let other = is(OTHER, None).await;
+            assert_eq!(other, "of an older build\n\nsince the login");
+            assert_eq!(is(ROOM, Some(ROOT)).await, "begun in the thread");
+            let places = [place(OTHER, None), place(ROOM, None), in_thread.clone()];
+            assert_eq!(came_back, places);
+            let listed = List::read(client.state_store()).await.unwrap();
+            let again = list::those_of(client.state_store(), listed.places()).await;
+            assert_eq!(again.unwrap().len(), 3, "they are listed here too");
+        } else {
+            assert_eq!(is(ROOM, None).await, "it waited");
+            assert_eq!(is(OTHER, None).await, "since the login");
+            assert_eq!(is(ROOM, Some(ROOT)).await, "");
+            assert_eq!(came_back, [place(ROOM, None)]);
+        }
+        assert_eq!(is(OTHER, Some(ROOT)).await, "");
+
+        // Sent, and started again.
+        told(&client, &AtomicBool::new(false)).await;
+        sends_draft(&client, ROOM).await;
+        sends_draft(&client, OTHER).await;
+        assert!(takes(&client, &folder).await.is_none());
+        assert_eq!(is(ROOM, None).await, "");
+        assert_eq!(is(OTHER, None).await, "");
+    }
+}
+
+/// Of drafts alone nothing is said, and those of another account stay where they are.
+#[tokio::test(flavor = "multi_thread")]
+async fn drafts_that_come_back_are_no_news_and_stay_with_their_account() {
+    let folder = Folder::new("drafts-only");
+    for (n, user, text) in [(1, ME, "mine"), (2, "@bob:localhost", "of bob")] {
+        let old = folder.old(n, user).await;
+        old.is_in(&[ROOM]).await;
+        old.draft(&place(ROOM, None), text, true).await;
+        folder.ended(n, true);
+    }
+    let client = session_in(&[ROOM]).await;
+    // The app has to hear where it is until it has answered, or it may go by a drafts file that
+    // knows nothing of it.
+    for _ in 0..2 {
+        let taken = take(&client, &folder.paths, ME, &|| false).await;
+        assert_eq!(taken.came_back.unwrap(), [place(ROOM, None)]);
+        let said = news(&client, taken.untold).await;
+        assert!(said.is_empty());
+        assert_eq!(draft(&client, ROOM, None).await, "mine");
+    }
+    told(&client, &AtomicBool::new(false)).await;
+    let taken = take(&client, &folder.paths, ME, &|| false).await;
+    assert!(taken.untold.is_none() && taken.came_back.unwrap().is_empty());
+    assert_eq!(folder.session(1)["queue_taken"], true);
+    assert_eq!(folder.session(2)["queue_taken"], false);
+    assert_eq!(folder.session(2)["gives_drafts"], true);
+}
+
+/// 1.9.4 was started after the end of a session, and took what waited there: it knows nothing of
+/// the drafts, and leaves them with the word that they are to come. They do, once; the message
+/// does not come again, also not where it still was a draft as well.
+#[tokio::test(flavor = "multi_thread")]
+async fn drafts_that_an_older_build_left_behind_still_come_back() {
+    let folder = Folder::new("left-behind");
+    let mut old = folder.old(1, ME).await;
+    old.is_in(&[ROOM, OTHER]).await;
+    old.text(ROOM, "it waited").await;
+    old.text(OTHER, "this, too").await;
+    old.draft(&place(ROOM, None), "it waited\n\nbegun", true)
+        .await;
+    old.draft(&place(OTHER, None), "this, too", true).await;
+    folder.ended(1, true);
+    let mut session = folder.session(1);
+    session["queue_taken"] = true.into();
+    std::fs::write(folder.session_file(1), session.to_string()).unwrap();
+
+    let client = session_in(&[ROOM, OTHER]).await;
+    // (As that build notes it.)
+    let note = json!({ "taken": ["DEVICE1/store.previous.1"], "places": [[ROOM, null]] });
+    let there = client.state_store();
+    let there = there.set_custom_value_no_read(NOTE, note.to_string().into_bytes());
+    there.await.unwrap();
+    keeps_draft(&client, ROOM, "since the login").await;
+    let said = news(&client, takes(&client, &folder).await).await;
+    assert!(said.is_empty());
+    let there = draft(&client, ROOM, None).await;
+    assert_eq!(there, "begun\n\nsince the login");
+    assert_eq!(draft(&client, OTHER, None).await, "");
+    let session = folder.session(1);
+    assert_eq!(session["queue_taken"], true);
+    assert_eq!(session.get("gives_drafts"), None);
+    assert_eq!(session["of_a_later_build"], 7);
+
+    told(&client, &AtomicBool::new(false)).await;
+    sends_draft(&client, ROOM).await;
+    assert!(takes(&client, &folder).await.is_none());
+    assert_eq!(draft(&client, ROOM, None).await, "");
+}
+
+/// With very many rooms there is no time to ask them all for a draft that no list names: the
+/// next start goes on with them, without what is here already. The store gets its mark once they
+/// were all asked, or if a start comes no further.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_rooms_that_could_not_be_asked_in_time_are_asked_at_the_next_start() {
+    const BEFORE: &str = "!before:localhost";
+    for comes_further in [true, false] {
+        let folder = Folder::new("rest");
+        let mut old = folder.old(1, ME).await;
+        old.text(ROOM, "it waited").await;
+        old.is_in(&[ROOM, OTHER]).await;
+        old.draft(&place(ROOM, None), "begun", true).await;
+        old.draft(&place(OTHER, None), "of an older build", false)
+            .await;
+        folder.ended(1, true);
+        let client = session_in(&[ROOM, OTHER]).await;
+        let mut stores = failing(&client, &folder);
+        let to_room: Gives = || {
+            Look::Found(Box::new(Found {
+                texts: vec![(place(ROOM, None), "it waited".to_owned())],
+                drafts: vec![(place(ROOM, None), "begun".to_owned())],
+                asked_to: Some(BEFORE.to_owned()),
+                ..Found::default()
+            }))
+        };
+        stores.looks = vec![(1, to_room)];
+        let taken = bring_back(&stores).await;
+        assert_eq!(news(&client, taken.untold).await.rooms.len(), 1);
+        assert_eq!(folder.session(1)["queue_taken"], false);
+        told(&client, &AtomicBool::new(false)).await;
+        sends_draft(&client, ROOM).await;
+
+        if comes_further {
+            stores.looks.clear();
+        }
+        let taken = bring_back(&stores).await;
+        let after = stores.after.lock().unwrap().clone();
+        assert_eq!(after, [None, Some(BEFORE.to_owned())]);
+        let there = draft(&client, OTHER, None).await;
+        match comes_further {
+            true => {
+                assert_eq!(taken.came_back.unwrap(), [place(OTHER, None)]);
+                assert_eq!(there, "of an older build");
+                assert_eq!(draft(&client, ROOM, None).await, "", "it was sent");
+            }
+            false => assert_eq!(there, ""),
+        }
+        assert_eq!(folder.session(1)["queue_taken"], true);
+        assert!(
+            read_note(client.state_store())
+                .await
+                .unwrap()
+                .rest
+                .is_empty()
+        );
+    }
+}
+
+/// A message leaves its draft once the queue has it. As the session ended just then, the store
+/// has it as both: it is one text.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_that_was_still_a_draft_as_well_comes_back_once() {
+    for (waited, kept, after) in [
+        (&["hello"][..], "hello", "hello"),
+        (&["one", "two"], "two\n\nbelow it", "one\n\ntwo\n\nbelow it"),
+        (&["one", "two"], "one\n\ntwo", "one\n\ntwo"),
+        // Below another one the first of two slashes goes, that stand for the one of a message.
+        (&["one", "/two"], "//two", "one\n\n/two"),
+        (
+            &["one", "/two"],
+            "//two\n\nbelow it",
+            "one\n\n/two\n\nbelow it",
+        ),
+        (
+            &["/one", "/two"],
+            "//one\n\n/two\n\n/x",
+            "//one\n\n/two\n\n/x",
+        ),
+        // Another text that only begins like it.
+        (&["hello"], "hello there", "hello\n\nhello there"),
+        (&["one", "two"], "one", "one\n\ntwo\n\none"),
+    ] {
+        let folder = Folder::new("as-both");
+        let mut old = folder.old(1, ME).await;
+        for text in waited {
+            old.text(ROOM, text).await;
+        }
+        old.draft(&place(ROOM, None), kept, true).await;
+        folder.ended(1, true);
+        let client = session_in(&[ROOM]).await;
+        takes(&client, &folder).await;
+        assert_eq!(draft(&client, ROOM, None).await, after);
+    }
 }
 
 /// What the app has not said yet, every start says again: it may have been closed before.
@@ -694,6 +937,38 @@ async fn the_older_stores_wait_for_one_that_took_too_long_and_for_no_other() {
     }
 }
 
+/// Each start says that once more, by the same number. It is another one whenever the store has
+/// got something, also after somebody was told, and in the store of the next session: the app may
+/// have heard of this one's before. And there is none where no note names all of it: the next start
+/// cannot say it by that.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_came_back_has_another_number_once_the_store_has_got_more() {
+    let folder = Folder::new("number");
+    let client = session_in(&[ROOM]).await;
+    let start = || async { take(&client, &folder.paths, ME, &|| false).await.note };
+    folder.old(1, ME).await.text(ROOM, "one").await;
+    let first = start().await;
+    assert!(first.is_some());
+    assert_eq!(start().await, first);
+
+    folder.old(2, ME).await.text(ROOM, "two").await;
+    let mut stores = failing(&client, &folder);
+    stores.note = true;
+    assert_eq!(bring_back(&stores).await.note, None);
+    let second = start().await;
+    assert!(second.is_some());
+
+    told(&client, &AtomicBool::new(false)).await;
+    folder.old(3, ME).await.text(ROOM, "three").await;
+    let third = start().await;
+    folder.old(4, ME).await.text(ROOM, "four").await;
+    let next = session_in(&[ROOM]).await;
+    let next = take(&next, &folder.paths, ME, &|| false).await.note;
+    assert!(third.is_some() && next.is_some());
+    let all = [first, second, third, next];
+    assert_eq!(HashSet::from(all).len(), all.len());
+}
+
 /// The app is told where there are drafts it knows nothing of, as long as nobody was told what
 /// waited, and not any more after that. A store that cannot say so may have some anywhere.
 #[tokio::test(flavor = "multi_thread")]
@@ -729,7 +1004,7 @@ async fn whether_something_waits_is_said_only_where_it_can_be_read() {
         data_dir: folder.session_file(1).with_file_name(""),
         ..folder.paths.clone()
     };
-    let asked = async |passphrase| Queued::of_ended(&paths, passphrase, false).await;
+    let asked = async |passphrase| Queued::of_ended(&paths, passphrase, false).await.0;
     assert_eq!(asked(PASSPHRASE).await, Queued::Nothing);
     assert!(!paths.store_dir().exists(), "none is made");
     let mut old = folder.old(1, ME).await;
@@ -741,14 +1016,178 @@ async fn whether_something_waits_is_said_only_where_it_can_be_read() {
     assert_eq!(asked(PASSPHRASE).await, Queued::Something(2));
     // A tab that may not write leaves the stores alone.
     let fenced = Queued::of_ended(&paths, PASSPHRASE, true).await;
-    assert_eq!(fenced, Queued::Unknown);
+    assert_eq!(fenced, (Queued::Unknown, Vec::new()));
     // The folder cannot be looked into.
     let paths = Paths {
         data_dir: folder.session_file(1),
         ..paths.clone()
     };
     let unseen = Queued::of_ended(&paths, PASSPHRASE, false).await;
-    assert_eq!(unseen, Queued::Unknown);
+    assert_eq!(unseen, (Queued::Unknown, Vec::new()));
+}
+
+/// Of a session that waits for a login again, and of one that runs: beside what waits also the
+/// rooms and threads that have a draft, whoever stored it. Those that were sent since are none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_logout_hears_of_all_drafts_with_what_waits() {
+    let folder = Folder::new("asked-for-drafts");
+    let paths = Paths {
+        data_dir: folder.session_file(1).with_file_name(""),
+        ..folder.paths.clone()
+    };
+    let (room, other) = (place(ROOM, None), place(OTHER, None));
+    let (thread, noted) = (place(ROOM, Some(ROOT)), place(OTHER, Some("$noted:x")));
+    let all = [&room, &other, &thread, &noted].map(Clone::clone);
+    let sorted = |mut places: Vec<Place>| {
+        places.sort();
+        places
+    };
+    let note = Note {
+        places: vec![noted.clone(), place(OTHER, Some("$sent:x"))],
+        ..Note::default()
+    };
+
+    let mut old = folder.old(1, ME).await;
+    old.text(ROOM, "it waits").await;
+    old.is_in(&[ROOM, OTHER]).await;
+    old.draft(&thread, "of a thread", true).await;
+    old.draft(&room, "listed", true).await;
+    old.draft(&other, "of a build that has no list", false)
+        .await;
+    old.draft(&noted, "it waited before", false).await;
+    write_note(&old.store, &note).await.unwrap();
+    let (queued, drafts) = Queued::of_ended(&paths, PASSPHRASE, false).await;
+    assert_eq!(queued, Queued::Something(1));
+    assert_eq!(sorted(drafts), sorted(all.to_vec()));
+
+    let client = session_in(&[ROOM, OTHER]).await;
+    let (store, listed) = (client.state_store(), Listed::default());
+    assert_eq!(
+        Queued::of_session(&client, &listed).await,
+        (Queued::Nothing, Vec::new())
+    );
+    let keeps = async |place: &Place, text: &str| {
+        let kept = write_in(store, place, text.to_owned());
+        listed.with(store, place, kept).await.unwrap();
+    };
+    write_note(store, &note).await.unwrap();
+    write_in(store, &noted, "it waited".to_owned())
+        .await
+        .unwrap();
+    for place in [&thread, &room, &other] {
+        keeps(place, "begun").await;
+    }
+    let (queued, drafts) = Queued::of_session(&client, &listed).await;
+    assert_eq!(queued, Queued::Nothing);
+    assert_eq!(sorted(drafts), sorted(all.to_vec()));
+    keeps(&room, "").await;
+    let (_, drafts) = Queued::of_session(&client, &listed).await;
+    assert_eq!(drafts.len(), 3);
+    assert!(!drafts.contains(&room));
+}
+
+/// As long as not every room was asked there may be more: that is not the answer that nothing
+/// waits, nor how much does.
+#[tokio::test]
+async fn where_not_all_rooms_could_be_asked_nobody_knows_what_waits() {
+    let places = vec![place(ROOM, None)];
+    for (all, queued) in [(true, Queued::Something(2)), (false, Queued::Unknown)] {
+        let there = There {
+            places: places.clone(),
+            all,
+        };
+        let look = async { Ok((Queued::Something(2), there)) };
+        assert_eq!(Queued::in_time(look).await, (queued, places.clone()));
+    }
+}
+
+/// The app lets go of a draft only if it comes back whatever else there is.
+#[test]
+fn a_draft_comes_back_for_certain_where_there_is_room_for_all() {
+    let thread = |n: usize| place(ROOM, Some(&format!("$root{n}:localhost")));
+    let mut list = List::default();
+    for n in 0..MAX_PLACES {
+        list.add(&thread(n));
+    }
+    assert!(comes_back(&list, &thread(0), "short"));
+    assert!(!comes_back(
+        &list,
+        &place(OTHER, None),
+        "nobody would find it"
+    ));
+    let long = "x".repeat(MAX_SURE);
+    assert!(comes_back(&list, &thread(0), &long));
+    assert!(!comes_back(&list, &thread(0), &format!("{long}x")));
+    // (Below all that can have waited there.)
+    let back = Back::of(Found {
+        texts: vec![(thread(0), "y".repeat(MAX_DRAFT))],
+        drafts: vec![(thread(0), long)],
+        ..Found::default()
+    });
+    assert!(back.untold.unsent.is_empty() && back.texts.len() == 1);
+    list.add(&thread(MAX_PLACES));
+    assert!(!comes_back(&list, &thread(0), "short"));
+}
+
+/// Texts wait in as many rooms as can be, and as many others have a draft: all of them come back,
+/// and one more of either keeps none of the other out.
+#[test]
+fn what_waited_and_the_drafts_do_not_take_each_others_room() {
+    let of = |kind: &str, most: usize| -> Vec<(Place, String)> {
+        let place = |n: usize| place(&format!("!{kind}{n}:x"), None);
+        (0..most).map(|n| (place(n), kind.to_owned())).collect()
+    };
+    for (waited, drafts, counted) in [(0, 0, 0), (1, 0, 1), (0, 1, 1)] {
+        let back = Back::of(Found {
+            texts: of("waited", MAX_PLACES + waited),
+            drafts: of("draft", MAX_PLACES + drafts),
+            ..Found::default()
+        });
+        assert_eq!(back.untold.unsent.texts, counted);
+        for kind in ["waited", "draft"] {
+            let its = back.texts.iter().filter(|(_, text)| text == kind);
+            assert_eq!(its.count(), MAX_PLACES, "{kind}");
+        }
+    }
+}
+
+/// Of drafts there may be as many, and each may be as long, as what comes back is allowed to be.
+/// What is over is counted, and stays in the old store.
+#[test]
+fn drafts_that_have_no_room_are_counted() {
+    let begun = |n: usize| (place(&format!("!{n}:x"), None), "begun".to_owned());
+    let too_many = (0..MAX_PLACES + 3).map(begun).collect();
+    let too_long = vec![begun(1), (place(ROOM, None), "x".repeat(MAX_WHOLE + 1))];
+    for (drafts, come_back, counted) in [(too_many, MAX_PLACES, 3), (too_long, 1, 1)] {
+        let found = Found {
+            drafts,
+            ..Found::default()
+        };
+        let back = Back::of(found);
+        assert_eq!(back.texts.len(), come_back);
+        assert_eq!(back.untold.unsent.texts, counted);
+        assert!(
+            back.untold.texts.is_empty(),
+            "of the others nothing is said"
+        );
+    }
+}
+
+/// Of the texts for which there is no room no place is listed: it would push out one that has
+/// a draft.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_places_that_get_a_draft_are_listed() {
+    let folder = Folder::new("listed");
+    let mut old = folder.old(1, ME).await;
+    old.text(ROOM, "it waited").await;
+    old.draft(&place(OTHER, None), "begun", true).await;
+    folder.ended(1, true);
+    let client = session_in(&[ROOM, OTHER]).await;
+    keeps_draft(&client, OTHER, &"x".repeat(MAX_WHOLE)).await;
+    let said = news(&client, takes(&client, &folder).await).await;
+    assert_eq!(said.unsent.texts, 1);
+    let listed = List::read(client.state_store()).await.unwrap();
+    assert_eq!(listed.places(), [place(ROOM, None)]);
 }
 
 /// The message went out between the two looks: what was done to it still waits.
@@ -836,22 +1275,28 @@ async fn what_many_sessions_leave_for_one_room_is_bounded() {
 async fn no_more_rooms_than_so_many_get_a_draft_and_the_rest_is_counted() {
     let folder = Folder::new("rooms");
     let room = |n: usize| format!("!room{n}:localhost");
-    let half = MAX_PLACES / 2 + 10;
-    for (at, rooms) in [(1, half..2 * half), (2, 0..half)] {
+    let third = MAX_NOTED / 3 + 7;
+    for at in 1..=3 {
         let mut old = folder.old(at, ME).await;
-        for n in rooms {
-            old.text(&room(n), "hello").await;
+        for n in 0..third {
+            old.text(&room((3 - at) * third + n), "hello").await;
         }
     }
     let client = session_in(&[]).await;
     let untold = takes(&client, &folder).await.expect("it is told");
     assert_eq!((untold.texts.len(), untold.unsent.texts), (MAX_PLACES, 20));
+    let texts: usize = untold.texts.iter().map(|(_, texts)| texts).sum();
+    assert_eq!(texts, MAX_NOTED);
+    // (Of each the app has to know that something came back there.)
+    let named = untold.texts.iter().map(|(place, _)| place);
+    let named: HashSet<&Place> = named.chain(&untold.drafts).collect();
+    assert_eq!(named.len(), MAX_NOTED);
     let places = read_note(client.state_store()).await.unwrap().places;
-    assert_eq!(places.len(), MAX_PLACES);
+    assert_eq!(places.len(), MAX_NOTED);
 
     told(&client, &AtomicBool::new(false)).await;
     sends_draft(&client, &room(0)).await;
-    folder.old(3, ME).await.text(ROOM, "one more").await;
+    folder.old(4, ME).await.text(ROOM, "one more").await;
     let untold = takes(&client, &folder).await.expect("it is told");
     assert_eq!((untold.texts.len(), untold.unsent.texts), (1, 0));
     assert_eq!(draft(&client, ROOM, None).await, "one more");
@@ -859,35 +1304,61 @@ async fn no_more_rooms_than_so_many_get_a_draft_and_the_rest_is_counted() {
     assert!(!places.contains(&place(&room(0), None)) && places.contains(&place(ROOM, None)));
 }
 
+/// A draft that came back and is gone since leaves the whole note: so there are never more that the
+/// app is still to hear of than there are places.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_draft_that_is_gone_leaves_the_whole_note() {
+    let folder = Folder::new("leaves");
+    let client = session_in(&[ROOM, OTHER]).await;
+    keeps_draft(&client, ROOM, "begun").await;
+    let both = vec![place(ROOM, None), place(OTHER, None)];
+    let mut note = Note {
+        places: both.clone(),
+        untold: Some(Untold {
+            drafts: both,
+            ..Untold::default()
+        }),
+        ..Note::default()
+    };
+    let stores = failing(&client, &folder);
+    note.forget_empty(&stores).await.unwrap();
+    assert_eq!(note.places, [place(ROOM, None)]);
+    assert!(note.untold.unwrap().drafts == note.places);
+}
+
 /// The longest note there can be is one that is read again: ids are 255 bytes at most, each of
 /// which may be one that JSON writes as six.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_longest_note_is_read_again() {
     let client = session_in(&[]).await;
-    let id = |n: usize| format!("{n:03}{}", "\u{1}".repeat(252));
-    let places: Vec<Place> = (0..MAX_PLACES).map(|n| (id(n), Some(id(n)))).collect();
+    let id = |n: usize| format!("{n:04}{}", "\u{1}".repeat(251));
+    let thread = |n: usize| (id(n), Some(id(n)));
     let mut note = Note::default();
     let mut untold = Untold::default();
-    for place in &places {
-        untold.count(place.clone(), 1);
+    for n in 0..MAX_PLACES {
+        untold.count(thread(n), 1);
     }
     // Whatever was not told adds up, over many sessions.
-    untold.count(("!one more".to_owned(), None), 2);
-    assert_eq!(
-        (untold.texts.len(), untold.texts[MAX_PLACES - 1].1),
-        (MAX_PLACES, 3)
-    );
+    untold.count(thread(MAX_PLACES), usize::MAX - 1);
+    assert_eq!(untold.texts.len(), MAX_PLACES);
+    assert_eq!(untold.texts[MAX_PLACES - 1].1, usize::MAX);
+    assert!(untold.drafts == [thread(MAX_PLACES)]);
+    for n in 0..2 * MAX_NOTED {
+        untold.only_a_draft(&thread(n));
+    }
+    assert_eq!(untold.drafts.len(), MAX_NOTED);
     note.untold = Some(untold);
-    note.places = places;
+    note.places = (0..MAX_NOTED).map(thread).collect();
     // (A name is the device's, and the number of its folder.)
+    note.rest = (0..MAX_TAKEN * 2).map(|n| (id(n), id(n))).collect();
     note.takes((0..MAX_TAKEN * 2).map(id));
     note.takes((0..3).map(id));
-    assert_eq!(note.taken.len(), MAX_TAKEN);
+    assert_eq!((note.taken.len(), note.rest.len()), (MAX_TAKEN, MAX_TAKEN));
     assert_eq!(note.taken[..3], [id(0), id(1), id(2)]);
 
     let store = client.state_store();
     write_note(store, &note).await.unwrap();
-    assert_eq!(read_note(store).await.unwrap().places.len(), MAX_PLACES);
+    assert_eq!(read_note(store).await.unwrap().places.len(), MAX_NOTED);
 
     // One that could not be read is not written: the one before stays.
     note.taken = vec!["x".repeat(MAX_NOTE_BYTES)];
@@ -918,7 +1389,7 @@ async fn drafts_that_came_back_go_on_to_the_session_after_the_next() {
     let note = Note {
         taken: vec!["DEVICE1/store.previous.1".to_owned()],
         places: vec![place(ROOM, None), place(OTHER, None)],
-        untold: None,
+        ..Note::default()
     };
     write_note(&second.store, &note).await.unwrap();
     puts(&second.store, &note.places[0], "to one").await;
@@ -971,9 +1442,14 @@ async fn wherever_a_start_ends_the_next_one_leaves_the_same() {
         for (room, text) in [(ROOM, "ok"), (ROOM, "ok"), (OTHER, "to another")] {
             older.text(room, text).await;
         }
+        older.draft(&place(ROOM, None), "a draft", true).await;
+        folder.ended(1, true);
         let mut newer = folder.old(2, ME).await;
         newer.text(ROOM, "/later").await;
         newer.text(OTHER, "and later").await;
+        let thread = place(OTHER, Some(ROOT));
+        newer.draft(&thread, "in the thread", true).await;
+        folder.ended(2, true);
         let client = session_in(&[ROOM, OTHER]).await;
         keeps_draft(&client, ROOM, "begun since").await;
 
@@ -984,14 +1460,18 @@ async fn wherever_a_start_ends_the_next_one_leaves_the_same() {
         // (Another page has the session: that one says it.)
         assert_eq!(taken.untold.is_some(), all, "after {writes}");
         let came_back = taken.came_back.unwrap();
-        assert_eq!(came_back.len(), writes.min(2), "after {writes}");
+        // (The first write is the list.)
+        let drafts = writes.saturating_sub(1).min(3);
+        assert_eq!(came_back.len(), drafts, "after {writes}");
 
         let untold = takes(&client, &folder).await;
         assert_eq!(
             draft(&client, ROOM, None).await,
-            "ok\n\nok\n\n/later\n\nbegun since",
+            "ok\n\nok\n\na draft\n\n/later\n\nbegun since",
             "after {writes}"
         );
+        let in_thread = draft(&client, OTHER, Some(ROOT)).await;
+        assert_eq!(in_thread, "in the thread", "after {writes}");
         let other = draft(&client, OTHER, None).await;
         assert_eq!(other, "to another\n\nand later", "after {writes}");
         let said = news(&client, untold).await;
@@ -1005,8 +1485,9 @@ async fn wherever_a_start_ends_the_next_one_leaves_the_same() {
         }
         writes += 1;
     }
-    // Two drafts, the note and the mark of each store, and the word to the user.
-    assert_eq!(writes, 9);
+    // The list, the drafts (three and two), the note and the mark of each store, and the word
+    // to the user.
+    assert_eq!(writes, 12);
 }
 
 /// The older of two stores could not be read at first (its keyring was locked, say): its texts

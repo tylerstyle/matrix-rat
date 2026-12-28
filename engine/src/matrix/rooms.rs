@@ -364,6 +364,7 @@ impl Timelines {
     /// The worker's write fence: the big uploads write nothing to the store while it
     /// is up.
     pub(super) fn with_write_fence(mut self, fence: Arc<AtomicBool>) -> Self {
+        self.stored_drafts.listed.set_write_fence(fence.clone());
         self.big_uploads.set_write_fence(fence);
         self
     }
@@ -1022,6 +1023,16 @@ impl Timelines {
         });
     }
 
+    /// See [`drafts::StoredDrafts::firsts`].
+    pub fn first_drafts(&self) -> drafts::Firsts {
+        self.stored_drafts.firsts()
+    }
+
+    /// Where the session has drafts.
+    pub fn listed_drafts(&self) -> drafts::list::Listed {
+        self.stored_drafts.listed.clone()
+    }
+
     /// Tells the UI the stored draft of a room (or of the thread a command is being
     /// handled for) when it is opened for the first time. Runs off the worker loop so
     /// SQLite draft reads never stall commands (`A4-8`).
@@ -1038,16 +1049,29 @@ impl Timelines {
         let room_id = room_id.to_owned();
         let thread = thread.map(str::to_owned);
         let events = self.events.clone();
+        let listed = self.stored_drafts.listed.clone();
         self.spawn_lookup(async move {
             // One that cannot be read is told later (`StoredDrafts::tell`).
-            if let Err(err) = first.read(&room, thread.as_deref()).await {
-                tracing::warn!(why = %logsafe::kind_any(&err), "could not load the draft");
-            } else if let Some(text) = first.to_tell() {
+            let there = match first.read(&room, thread.as_deref()).await {
+                Ok(text) => !text.trim().is_empty(),
+                Err(err) => {
+                    tracing::warn!(why = %logsafe::kind_any(&err), "could not load the draft");
+                    return;
+                }
+            };
+            let place = (room_id, thread);
+            if let Some(text) = first.to_tell() {
+                let (room_id, thread) = place.clone();
                 let _ = events.send(MatrixEvent::Draft {
                     room_id,
                     thread,
                     text,
                 });
+            }
+            // (A build that kept no list has stored it.)
+            if there {
+                let client = room.client();
+                listed.found(client.state_store(), &place).await;
             }
         });
     }
@@ -2095,7 +2119,7 @@ impl Timelines {
                     crate::reply_guard::run_or_reply_on_panic(
                         "rooms::forward_message",
                         async move {
-                            let raw_name = super::room_display_name(&to_room);
+                            let raw_name = super::names::room_name(&to_room).await;
                             let to_room_name = crate::text::sanitize_line(&raw_name);
                             late_members.before_sending(&to_room).await;
                             let result = super::moderation::forward_message(
@@ -2595,7 +2619,9 @@ impl Timelines {
                     )
                 });
                 if !still_in
-                    && let Err(err) = drafts::forget(&self.client, &room_id, &threads).await
+                    && let Err(err) =
+                        drafts::forget(&self.client, &self.stored_drafts.listed, &room_id, &threads)
+                            .await
                 {
                     tracing::warn!(why = %logsafe::kind_any(&err), "could not remove the drafts of a room");
                 }
