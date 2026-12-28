@@ -597,6 +597,39 @@ async fn a_key_goes_with_its_message_and_with_no_other() {
     world.stop().await;
 }
 
+/// What is compared is what goes out: a character that is taken out of every text on its
+/// way makes no other message, whichever of the four it is.
+#[tokio::test]
+async fn a_key_is_good_for_all_that_goes_out_the_same() {
+    let world = World::start("once-clean", vec![own("$1", "[a] one")]).await;
+    let socket = world.socket();
+    let key = |key: &str| RetryKey::parse("key", key).unwrap();
+    let (k1, k2, k3, k4) = (key("k1"), key("k2"), key("k3"), key("k4"));
+    let mut conn = Conn::open(&socket).await.unwrap();
+    for text in ["[a] x", "[a] x\u{202e}", "[a] \u{1b}x"] {
+        let sent = conn.send(ROOM, text, Some(&k1)).await;
+        assert!(sent.is_ok(), "send {text:?}: {sent:?}");
+        let sent = conn.reply(ROOM, "$1", text, Some(&k2)).await;
+        assert!(sent.is_ok(), "reply {text:?}: {sent:?}");
+        let sent = conn.edit(ROOM, "$1", "[a] ", text, Some(&k3)).await;
+        assert!(sent.is_ok(), "edit {text:?}: {sent:?}");
+        let with = With {
+            caption: Some(text),
+            key: Some(&k4),
+            ..With::default()
+        };
+        let file = Taken {
+            name: "a.txt".into(),
+            bytes: b"abc".to_vec(),
+        };
+        let sent = give(&socket, ROOM, with, file).await;
+        assert!(sent.is_ok(), "upload {text:?}: {sent:?}");
+    }
+    assert_eq!(world.sent(), ["[a] x"; 3]);
+    assert_eq!(world.keys().len(), 12);
+    world.stop().await;
+}
+
 /// `serve` looks at the signature itself, whoever asks: no edit reaches the worker
 /// that names less than a whole one, or whose text is not signed the same.
 #[tokio::test]

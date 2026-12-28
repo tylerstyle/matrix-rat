@@ -1073,15 +1073,16 @@ impl Hub {
                 key,
                 reply,
             } => {
+                let sent = proto::clean_outgoing(&text);
                 let checked = proto::check_text(&text)
-                    .and_then(|()| self.begin_sending(&room, key.as_ref(), ("send", &text)));
+                    .and_then(|()| self.begin_sending(&room, key.as_ref(), ("send", &sent)));
                 match checked {
                     Ok((room_id, request)) => {
                         // Made into a message by the worker, off this task.
                         self.matrix.send(MatrixCmd::Agent(AgentCmd::Send {
                             request,
                             room_id,
-                            text: proto::clean_outgoing(&text),
+                            text: sent,
                             key,
                         }));
                         self.sends.insert(request, reply);
@@ -1116,23 +1117,27 @@ impl Hub {
                 text,
                 key,
                 reply,
-            } => match proto::check_text(&text)
-                .and_then(|()| self.begin_sending(&room, key.as_ref(), ("reply", &event_id, &text)))
-            {
-                Ok((room_id, request)) => {
-                    self.matrix.send(MatrixCmd::Agent(AgentCmd::Reply {
-                        request,
-                        room_id,
-                        event_id,
-                        text: proto::clean_outgoing(&text),
-                        key,
-                    }));
-                    self.sends.insert(request, reply);
+            } => {
+                let sent = proto::clean_outgoing(&text);
+                let what = ("reply", &event_id, &sent);
+                let checked = proto::check_text(&text)
+                    .and_then(|()| self.begin_sending(&room, key.as_ref(), what));
+                match checked {
+                    Ok((room_id, request)) => {
+                        self.matrix.send(MatrixCmd::Agent(AgentCmd::Reply {
+                            request,
+                            room_id,
+                            event_id,
+                            text: sent,
+                            key,
+                        }));
+                        self.sends.insert(request, reply);
+                    }
+                    Err(refusal) => {
+                        let _ = reply.send(Err(refusal));
+                    }
                 }
-                Err(refusal) => {
-                    let _ = reply.send(Err(refusal));
-                }
-            },
+            }
             HubRequest::Page {
                 room,
                 before,
@@ -1159,24 +1164,28 @@ impl Hub {
                 text,
                 key,
                 reply,
-            } => match proto::check_signed(&signature, &text)
-                .and_then(|()| self.begin_sending(&room, key.as_ref(), ("edit", &event_id, &text)))
-            {
-                Ok((room_id, request)) => {
-                    self.matrix.send(MatrixCmd::Agent(AgentCmd::Edit {
-                        request,
-                        room_id: room_id.clone(),
-                        event_id,
-                        signature,
-                        text: proto::clean_outgoing(&text),
-                        key,
-                    }));
-                    self.edits.insert(request, (room_id, reply));
+            } => {
+                let sent = proto::clean_outgoing(&text);
+                let what = ("edit", &event_id, &sent);
+                let checked = proto::check_signed(&signature, &text)
+                    .and_then(|()| self.begin_sending(&room, key.as_ref(), what));
+                match checked {
+                    Ok((room_id, request)) => {
+                        self.matrix.send(MatrixCmd::Agent(AgentCmd::Edit {
+                            request,
+                            room_id: room_id.clone(),
+                            event_id,
+                            signature,
+                            text: sent,
+                            key,
+                        }));
+                        self.edits.insert(request, (room_id, reply));
+                    }
+                    Err(refusal) => {
+                        let _ = reply.send(Err(refusal));
+                    }
                 }
-                Err(refusal) => {
-                    let _ = reply.send(Err(refusal));
-                }
-            },
+            }
             HubRequest::React {
                 room,
                 event_id,
@@ -1291,8 +1300,9 @@ impl Hub {
         Ok((room_id, self.slot()?))
     }
 
-    /// [`Self::begin`] for a message: `what` is sent, perhaps with a retry `key`, which must
-    /// not have been used for something else in that room.
+    /// [`Self::begin`] for a message: `what` goes to the worker (a text as it is after
+    /// [`proto::clean_outgoing`]), perhaps with a retry `key`, which must not have been used
+    /// for something else in that room.
     fn begin_sending(
         &mut self,
         room: &str,
