@@ -22,16 +22,42 @@ fn a_sync_that_is_down_holds_the_rooms_for_as_long_as_the_list_may_take() {
 /// The sync is tried again every few seconds, and fails every time.
 #[test]
 fn further_failures_in_an_outage_make_nobody_wait_anew() {
-    let mut world = World::calm();
-    world.is_sent();
-    for _ in 0..5 {
-        world.hear(Input::Restarts);
-        world.hear(Input::Began);
-        world.hear(Input::List(false));
-        world.wait(seconds(3));
+    use Input::{Began, List, NetworkGone, Restarts};
+
+    for failure in [
+        vec![Restarts, Began, List(false)],
+        // It fails, and is started again after a pause.
+        vec![NetworkGone, Restarts, Began, List(false)],
+        // It has no answer for too long, and is stopped for that.
+        vec![Restarts, NetworkGone, Restarts, Began, List(false)],
+        // The end of one is seen only when the next has begun.
+        vec![Restarts, Began, NetworkGone, List(false)],
+    ] {
+        let mut world = World::calm();
+        world.is_sent();
+        let fails = |world: &mut World| {
+            for input in &failure {
+                world.hear(input.clone());
+            }
+        };
+        let end = world.now + MOMENT + seconds(10);
+        fails(&mut world);
+        world.hear(Input::Wrote(here()));
+        let outage = world.rules.session.outage;
+        for _ in 0..3 {
+            world.wait(seconds(3));
+            fails(&mut world);
+        }
+        world.wait(end - world.now - MOMENT);
+        assert_eq!(world.says(), "down", "{failure:?}");
+        world.wait(MOMENT);
+        assert_eq!(world.says(), "people", "{failure:?}");
+        // Nor are the people asked for once more, or the room held again.
+        world.people_are_known();
+        fails(&mut world);
+        assert!(world.is_on(&here()), "{failure:?}");
+        assert_eq!(world.rules.session.outage, outage, "{failure:?}");
     }
-    world.hear(Input::Wrote(here()));
-    assert_eq!(world.says(), "people");
 }
 
 /// Nothing says that the connection is gone: it may be one big answer on a slow line.
