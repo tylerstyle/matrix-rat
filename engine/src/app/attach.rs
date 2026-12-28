@@ -3275,6 +3275,7 @@ mod tests {
             name: name.into(),
             size: 5,
             waiting: true,
+            maybe_sent: false,
         }
     }
 

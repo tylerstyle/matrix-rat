@@ -637,6 +637,7 @@ samples! {
             name: text("holiday.mp4"),
             size: 200_000_000,
             waiting: true,
+            maybe_sent: false,
         }],
         more: 1,
     }];

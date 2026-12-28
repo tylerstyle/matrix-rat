@@ -883,6 +883,7 @@ const BEGUN: &[Begun] = &[
                 name: "cat.mp4".to_owned(),
                 size: 3,
                 waiting: false,
+                maybe_sent: false,
             }],
             more: 2,
         });

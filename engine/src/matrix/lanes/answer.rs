@@ -67,6 +67,17 @@ impl Answer {
         }
     }
 
+    /// [`Self::elsewhere`], but for one thing that is known here first: that it is not known
+    /// whether it was sent, which is `unsure`.
+    pub(in crate::matrix) fn elsewhere_or(
+        events: MatrixEventTx,
+        unsure: impl Fn() -> MatrixEvent + SendOutsideWasm + 'static,
+    ) -> Self {
+        let mut answer = Self::elsewhere(events);
+        answer.tells = Box::new(move |why| matches!(why, Why::Unsure).then(&unsure));
+        answer
+    }
+
     /// What was owed until now is done, and something else is owed from here on.
     pub(in crate::matrix) fn next(
         &mut self,

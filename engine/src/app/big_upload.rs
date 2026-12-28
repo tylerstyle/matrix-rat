@@ -28,6 +28,7 @@ use std::collections::HashMap;
 use super::App;
 use super::attach::Scope;
 use super::drafts::Hand;
+use super::unsure::{LAST_MESSAGE, MAYBE_SENT, maybe_sent};
 use crate::files::{PickedFile, Source};
 use crate::format::Outgoing;
 use crate::images::human_size;
@@ -144,6 +145,7 @@ impl DeferredSend {
                         encrypting: false,
                         waiting: !reading,
                         reading,
+                        unsure: false,
                     }),
                     ..Message::default()
                 },
@@ -280,7 +282,7 @@ impl BigUploads {
         });
         for upload in &mut self.list {
             if upload.running() {
-                upload.phase = Phase::Failed(format!("Connection restarted; {AGAIN}"));
+                upload.phase = Phase::Failed("Connection restarted".to_owned());
                 upload.wait_for_send = None;
                 changed = true;
             }
@@ -481,6 +483,9 @@ enum Phase {
     },
     /// Why not, in a few words (maybe the server's).
     Failed(String),
+    /// The session ended in the middle of handing over its message ([`BigUploadState::Unsure`]).
+    /// It can be tried again as a failed one, once the user has looked.
+    Unsure,
     /// Cancelled: no longer shown, waiting for the worker to say whether its message had
     /// gone to the send queue already.
     Cancelling,
@@ -494,6 +499,7 @@ impl std::fmt::Debug for Phase {
             Self::Encrypting => f.write_str("Encrypting"),
             Self::Uploading { sent, total } => write!(f, "Uploading({sent}/{total})"),
             Self::Failed(_) => f.write_str("Failed"),
+            Self::Unsure => f.write_str("Unsure"),
             Self::Cancelling => f.write_str("Cancelling"),
         }
     }
@@ -549,6 +555,7 @@ impl BigUpload {
             }
             Phase::Uploading { sent, total } => (SendState::Sending, Some((*sent, *total)), None),
             Phase::Failed(reason) => (SendState::Failed, None, Some(format!("{reason}; {AGAIN}"))),
+            Phase::Unsure => (SendState::Failed, None, Some(MAYBE_SENT.to_owned())),
         };
         Message {
             id: format!("big-upload-{}", self.id),
@@ -568,6 +575,7 @@ impl BigUpload {
                 encrypting: self.phase == Phase::Encrypting,
                 waiting: false,
                 reading: false,
+                unsure: self.phase == Phase::Unsure,
             }),
             ..Message::default()
         }
@@ -993,28 +1001,34 @@ impl App {
         if upload.phase == Phase::Cancelling {
             // Only the answer to the cancel counts now: what the upload said on its way
             // to it (it was sent, it failed) is said by the answer.
-            if let BigUploadState::Cancelled { sent } = update.state {
-                let upload = self.big_uploads.list.remove(at);
-                let finished_id = upload.id;
-                let hand = Hand::Big(upload.id);
-                if sent {
-                    self.draft_queued(hand);
-                    self.show_toast(format!(
-                        "{}: the file had finished uploading; it was sent",
-                        upload.name
-                    ));
-                } else {
-                    // Its caption was not sent either: it comes back.
-                    let said = format!("{}: upload cancelled, nothing was sent", upload.name);
-                    if !self.give_draft_back(hand, &said) {
-                        self.show_toast(said);
-                    }
+            let name = &upload.name;
+            let said = match update.state {
+                BigUploadState::Cancelled { sent: true } => {
+                    format!("{name}: the file had finished uploading; it was sent")
                 }
-                self.flush_deferred_after(finished_id);
-                self.pump_big_uploads();
-                self.show_big_uploads();
-                self.dirty = true;
+                BigUploadState::Cancelled { sent: false } => {
+                    format!("{name}: upload cancelled, nothing was sent")
+                }
+                BigUploadState::Unsure => maybe_sent(name),
+                BigUploadState::Encrypting
+                | BigUploadState::Uploading { .. }
+                | BigUploadState::Sent
+                | BigUploadState::Failed(_) => return,
+            };
+            let hand = Hand::Big(upload.id);
+            let finished_id = upload.id;
+            self.big_uploads.list.remove(at);
+            if update.state == (BigUploadState::Cancelled { sent: true }) {
+                self.draft_queued(hand);
+                self.show_toast(said);
+            } else if !self.give_draft_back(hand, &said) {
+                // (It had no caption, which else comes back.)
+                self.show_toast(said);
             }
+            self.flush_deferred_after(finished_id);
+            self.pump_big_uploads();
+            self.show_big_uploads();
+            self.dirty = true;
             return;
         }
         if upload.attempt != update.attempt || !upload.active() {
@@ -1033,12 +1047,21 @@ impl App {
                 self.draft_queued(Hand::Big(upload.id));
                 finished_id = Some(upload.id);
             }
-            // A failed one waits to be tried again, its caption still the stored draft.
-            BigUploadState::Failed(reason) => {
+            // A failed one waits to be tried again, its caption still the stored draft. So does
+            // one that may have been sent.
+            state @ (BigUploadState::Failed(_) | BigUploadState::Unsure) => {
+                let phase = if let BigUploadState::Failed(reason) = state {
+                    Phase::Failed(reason)
+                } else {
+                    Phase::Unsure
+                };
+                if self.worker_crashing && phase == Phase::Unsure {
+                    self.unsure_after_crash(true, LAST_MESSAGE);
+                }
                 let id = self.big_uploads.list[at].id;
                 let room_id = &self.big_uploads.list[at].scope.0;
                 if self.rooms.iter().any(|room| &room.id == room_id) {
-                    self.big_uploads.list[at].phase = Phase::Failed(reason);
+                    self.big_uploads.list[at].phase = phase;
                 } else {
                     // The room is gone: there is no conversation to try again in. The
                     // worker forgets it too, or the next start would tell of it as cut
@@ -1048,7 +1071,11 @@ impl App {
                     self.send_matrix(MatrixCmd::BigUpload(BigUploadCmd::Cancel {
                         upload: upload.id,
                     }));
-                    self.show_toast(format!("{} was not sent: {reason}", upload.name));
+                    self.show_toast(if let Phase::Failed(reason) = phase {
+                        format!("{} was not sent: {reason}", upload.name)
+                    } else {
+                        maybe_sent(&upload.name)
+                    });
                 }
                 finished_id = Some(id);
             }
@@ -1154,10 +1181,12 @@ impl App {
             self.send_matrix(MatrixCmd::BigUpload(BigUploadCmd::Cancel {
                 upload: upload.id,
             }));
-            self.give_draft_back(
-                Hand::Big(upload.id),
-                &format!("{}: discarded, nothing was sent", upload.name),
-            );
+            let said = if upload.phase == Phase::Unsure {
+                MAYBE_SENT.to_owned()
+            } else {
+                format!("{}: discarded, nothing was sent", upload.name)
+            };
+            self.give_draft_back(Hand::Big(upload.id), &said);
             self.repoint_or_flush_deferred_after(at, &upload);
             self.pump_big_uploads();
         }
@@ -1183,7 +1212,7 @@ impl App {
             return true;
         };
         let upload = &mut self.big_uploads.list[at];
-        if !matches!(upload.phase, Phase::Failed(_)) {
+        if !matches!(upload.phase, Phase::Failed(_) | Phase::Unsure) {
             return true;
         }
         upload.attempt += 1;
@@ -1226,6 +1255,15 @@ impl App {
         // later is lost, though it may look the same.
         self.big_uploads.not_lost.clear();
         let interrupted = std::mem::take(&mut self.big_uploads.interrupted);
+        let (unsure, interrupted): (Vec<_>, Vec<_>) =
+            interrupted.into_iter().partition(|cut| cut.maybe_sent);
+        // One at most from each session: their messages go one after the other.
+        for cut in &unsure {
+            let what = self.told_cut_off(cut);
+            self.tell_until_read(&format!(
+                "It is not known whether {what} was sent. Look before you attach it again"
+            ));
+        }
         let more = std::mem::take(&mut self.big_uploads.interrupted_more);
         // Those past what the worker noted count too, though they are not named.
         let total = interrupted.len().saturating_add(more);
@@ -1240,17 +1278,13 @@ impl App {
                          Attach them again"
                     ),
                 });
+            }
+            if total > 0 || !unsure.is_empty() {
                 self.told_interrupted_uploads();
             }
             return;
         };
-        let what = format!("{} ({})", first.name, human_size(first.size));
-        let place = self
-            .rooms
-            .iter()
-            .find(|room| room.id == first.room_id)
-            .map(|room| format!(" in {}", room.name))
-            .unwrap_or_default();
+        let what = self.told_cut_off(first);
         // A file that was waiting its turn never started: it did not "not finish".
         let waited = interrupted.iter().filter(|cut| cut.waiting).count();
         // Of those only counted, it is not known whether they started: told as a mix.
@@ -1261,25 +1295,33 @@ impl App {
         };
         self.show_toast(match (total, started, waited) {
             (1, true, false) => {
-                format!("An upload did not finish and was not sent: {what}{place}. Attach it again")
+                format!("An upload did not finish and was not sent: {what}. Attach it again")
             }
             (1, _, _) => {
-                format!("A file waiting to be sent was not sent: {what}{place}. Attach it again")
+                format!("A file waiting to be sent was not sent: {what}. Attach it again")
             }
             (n, true, false) => format!(
-                "{n} uploads did not finish and were not sent, {what}{place} among them. Attach \
+                "{n} uploads did not finish and were not sent, {what} among them. Attach \
                  them again"
             ),
             (n, false, _) => format!(
-                "{n} files waiting to be sent were not sent, {what}{place} among them. Attach \
+                "{n} files waiting to be sent were not sent, {what} among them. Attach \
                  them again"
             ),
             (n, true, true) => format!(
-                "{n} files were not sent (uploads cut off, or waiting their turn), {what}{place} \
+                "{n} files were not sent (uploads cut off, or waiting their turn), {what} \
                  among them. Attach them again"
             ),
         });
         self.told_interrupted_uploads();
+    }
+
+    /// `cut` for the user: its name and size, and the room it was for.
+    fn told_cut_off(&self, cut: &Interrupted) -> String {
+        let room = self.rooms.iter().find(|room| room.id == cut.room_id);
+        let place = room.map(|room| format!(" in {}", room.name));
+        let size = human_size(cut.size);
+        format!("{} ({size}){}", cut.name, place.unwrap_or_default())
     }
 
     /// The user was told of the uploads a page cut off: the worker keeps them no longer
@@ -1330,7 +1372,7 @@ impl App {
             match upload.phase {
                 Phase::Queued | Phase::Encrypting => Some((room, None)),
                 Phase::Uploading { sent, total } => Some((room, Some((sent, total)))),
-                Phase::Failed(_) | Phase::Cancelling => None,
+                Phase::Failed(_) | Phase::Unsure | Phase::Cancelling => None,
             }
         })
     }
@@ -1631,6 +1673,7 @@ mod tests {
                 encrypting: true,
                 waiting: false,
                 reading: false,
+                unsure: false,
             })
         );
         // As the timeline shows a video of ours (its icon is two cells wide).
@@ -1733,6 +1776,56 @@ mod tests {
         let at = app.messages().len() - 1;
         assert!(app.drop_big_upload_at(at));
         assert_eq!(app.composer.text(), "a third");
+    }
+
+    /// The session, or the worker, ended as the message about a big file was being handed to the
+    /// send queue: neither that it was sent nor that it was not is true.
+    #[test]
+    fn a_big_file_that_may_have_been_sent_says_so() {
+        const UNSURE: &str = "It is not known whether this was sent. Look before you send it again";
+        for crash in [false, true] {
+            let (mut app, mut receiver) = connected();
+            timeline(&mut app, vec![remote("one")]);
+            app.on_files(vec![big("film.mp4")]);
+            type_text(&mut app, "our film");
+            key(&mut app, KeyCode::Enter);
+            if crash {
+                app.on_matrix(MatrixEvent::WorkerCrashing);
+            }
+            app.on_matrix(update(1, 1, BigUploadState::Unsure));
+            if crash {
+                app.on_worker_crashed(true);
+                assert!(
+                    toast(&app).contains("look before you send it again"),
+                    "{}",
+                    toast(&app)
+                );
+            }
+            assert_eq!(label(&app, 1), format!("✕ {UNSURE}"));
+            assert!(!app.sends_out(), "the page can be left");
+            if crash {
+                continue;
+            }
+
+            // It can be tried again, or put away.
+            commands(&mut receiver);
+            assert!(app.retry_big_upload_at(1));
+            assert_eq!(starts(&commands(&mut receiver)).len(), 1);
+            app.on_matrix(update(1, 2, BigUploadState::Unsure));
+            assert!(app.drop_big_upload_at(1));
+            assert!(stand_in(&app, 1).is_none());
+            assert_eq!(app.composer.text(), "our film");
+            assert!(toast(&app).starts_with(UNSURE), "{}", toast(&app));
+
+            // The user cancelled it in that moment.
+            app.on_files(vec![big("other.mp4")]);
+            key(&mut app, KeyCode::Enter);
+            assert!(app.drop_big_upload_at(1));
+            app.on_matrix(update(2, 1, BigUploadState::Unsure));
+            assert_eq!(app.composer.text(), "our film");
+            let said = "It is not known whether other.mp4 was sent. Look before you send it again";
+            assert!(toast(&app).starts_with(said), "{}", toast(&app));
+        }
     }
 
     /// The `SendFiles` among `sent`: its number.
@@ -3181,6 +3274,7 @@ mod tests {
                         encrypting: false,
                         waiting: false,
                         reading: false,
+                        unsure: false,
                     })
             })
             .expect("queued V1 stand-in must be visible");
@@ -3337,6 +3431,7 @@ mod tests {
             name: name.to_owned(),
             size: 3 * 1024 * 1024 * 1024,
             waiting: false,
+            maybe_sent: false,
         };
         app.on_matrix(MatrixEvent::BigUploadsInterrupted {
             uploads: vec![cut_off("holiday.mp4")],
@@ -3494,6 +3589,7 @@ mod tests {
             name: "film.mp4".to_owned(),
             size: 5,
             waiting: false,
+            maybe_sent: false,
         }];
         // No rooms to name yet: not told, and nothing to say on resume.
         let rooms = std::mem::take(&mut app.rooms);
@@ -3521,6 +3617,42 @@ mod tests {
         assert_eq!(said(&mut receiver), ["ResumeSync"]);
     }
 
+    /// Told at the next start: of one whose message was being handed to the send queue as the page
+    /// closed, it is not said that it was not sent.
+    #[test]
+    fn a_big_file_that_may_have_been_sent_is_told_so_at_the_next_start() {
+        let (mut app, mut receiver) = connected();
+        // (Somebody writes: a window would take the next key.)
+        type_text(&mut app, "hello");
+        let cut = |name: &str, maybe_sent: bool| Interrupted {
+            room_id: "!a".to_owned(),
+            name: name.to_owned(),
+            size: 5,
+            waiting: false,
+            maybe_sent,
+        };
+        let film = format!(
+            "It is not known whether film.mp4 ({}) in Alpha was sent. Look before you attach it \
+             again",
+            human_size(5)
+        );
+        commands(&mut receiver);
+        app.on_big_uploads_interrupted(vec![cut("film.mp4", true)], 0);
+        assert_eq!(app.tell_later, [film.as_str()]);
+        let told =
+            |command: &MatrixCmd| matches!(command, MatrixCmd::BigUpload(BigUploadCmd::Told));
+        assert!(commands(&mut receiver).iter().any(told));
+
+        app.tell_later.clear();
+        app.on_big_uploads_interrupted(vec![cut("film.mp4", true), cut("two.mp4", false)], 0);
+        assert_eq!(app.tell_later, [film.as_str()]);
+        assert!(
+            toast(&app).starts_with("An upload did not finish and was not sent: two.mp4 ("),
+            "{}",
+            toast(&app)
+        );
+    }
+
     /// A file that was still waiting its turn when the page closed never started: it is
     /// told as a file not sent, not as an upload that did not finish; several as files,
     /// and a mix as both. Before, each was told as an upload cut off.
@@ -3532,6 +3664,7 @@ mod tests {
             name: name.to_owned(),
             size: 5,
             waiting,
+            maybe_sent: false,
         };
         app.on_big_uploads_interrupted(vec![cut("photo.png", true)], 0);
         assert_eq!(

@@ -9047,6 +9047,7 @@ mod tests {
                 name: "secret plans.mp4".into(),
                 size: 5,
                 waiting: false,
+                maybe_sent: false,
             }],
             more: 2,
         };

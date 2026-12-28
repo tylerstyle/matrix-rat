@@ -349,6 +349,7 @@ fn late(generation: u64) -> Vec<MatrixEvent> {
                 name: "plans.mp4".into(),
                 size: 5,
                 waiting: false,
+                maybe_sent: false,
             }],
             more: 0,
         },

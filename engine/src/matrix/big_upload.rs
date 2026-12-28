@@ -186,6 +186,10 @@ pub enum BigUploadState {
     /// the same whether it was still waiting or already on its way, and one on its way
     /// is sent and then deleted, which the room sees.
     Cancelled { sent: bool },
+    /// The session ended while the message about it was being handed to the send queue, and
+    /// that took too long to wait for: if the queue has it, it goes out at the next start.
+    /// Also the answer to a cancel that came meanwhile.
+    Unsure,
 }
 
 /// Hand-written: a reason may be the server's words.
@@ -197,8 +201,18 @@ impl std::fmt::Debug for BigUploadState {
             Self::Sent => f.write_str("Sent"),
             Self::Failed(_) => f.write_str("Failed"),
             Self::Cancelled { sent } => write!(f, "Cancelled(sent: {sent})"),
+            Self::Unsure => f.write_str("Unsure"),
         }
     }
+}
+
+/// Says that the upload numbered `upload` is at `state`.
+fn update(upload: u64, attempt: u32, state: BigUploadState) -> MatrixEvent {
+    MatrixEvent::BigUpload(BigUploadUpdate {
+        upload,
+        attempt,
+        state,
+    })
 }
 
 /// The big uploads of the session.
@@ -258,6 +272,7 @@ impl BigUploads {
                 name: noted_name(command.file.name()),
                 size: command.file.size(),
                 waiting: false,
+                handed: false,
             })
             .await;
         let control = Arc::new(Control::default());
@@ -265,33 +280,34 @@ impl BigUploads {
             let control = Arc::clone(&control);
             async move {
                 let tell = |state| {
-                    let _ = events.send(MatrixEvent::BigUpload(BigUploadUpdate {
-                        upload,
-                        attempt,
-                        state,
-                    }));
+                    let _ = events.send(update(upload, attempt, state));
                 };
-                let outcome = send(
+                let ended = send(
                     &client,
                     &timeline,
                     command,
                     &tell,
                     &control,
-                    (&lanes, &events),
+                    (&lanes, &events, &under_way),
                 )
                 .await;
-                if let Some(state) = control.end(outcome) {
-                    // Sent or cancelled: nothing is left to tell at the next start. One
-                    // that failed stays noted: its page may still go before it is tried
-                    // again or put away. Told first: the task may be stopped while the
-                    // note is written (the session's end then forgets the note of one
-                    // whose message is in the send queue, `Self::stop`, and writes again
-                    // what a write cut short left out, `Notes::unwritten`).
-                    let done = !matches!(state, BigUploadState::Failed(_));
-                    tell(state);
-                    if done {
+                let told = ended.unwrap_or_else(|reason| {
+                    let state = control.end(Err(reason))?;
+                    tell(state.clone());
+                    Some(state)
+                });
+                // Told first: the task may be stopped while the note is written (the
+                // session's end then forgets the note of one whose message is in the send
+                // queue, `Self::stop`, and writes again what a write cut short left out,
+                // `Notes::unwritten`).
+                match told {
+                    // Nothing is left to tell at the next start.
+                    Some(BigUploadState::Sent | BigUploadState::Cancelled { .. }) => {
                         under_way.forget(upload).await;
                     }
+                    // Its page may still go before it is tried again or put away.
+                    Some(_) => under_way.handed(upload, false).await,
+                    None => {}
                 }
             }
         });
@@ -308,11 +324,8 @@ impl BigUploads {
     /// Answers a start that could not even begin.
     pub fn refuse(&self, upload: u64, attempt: u32, reason: &str) {
         tracing::warn!("a big upload could not start");
-        let _ = self.events.send(MatrixEvent::BigUpload(BigUploadUpdate {
-            upload,
-            attempt,
-            state: BigUploadState::Failed(reason.to_owned()),
-        }));
+        let failed = BigUploadState::Failed(reason.to_owned());
+        let _ = self.events.send(update(upload, attempt, failed));
     }
 
     /// Stops the upload numbered `upload` if its message is not in the send queue yet:
@@ -350,6 +363,7 @@ impl BigUploads {
                 name: noted_name(&file.name),
                 size: file.size,
                 waiting: true,
+                handed: false,
             })
             .collect();
         self.under_way.note_all(noted).await;
@@ -406,11 +420,8 @@ impl BigUploads {
     }
 
     fn cancelled(&self, upload: u64, attempt: u32, sent: bool) {
-        let _ = self.events.send(MatrixEvent::BigUpload(BigUploadUpdate {
-            upload,
-            attempt,
-            state: BigUploadState::Cancelled { sent },
-        }));
+        let cancelled = BigUploadState::Cancelled { sent };
+        let _ = self.events.send(update(upload, attempt, cancelled));
     }
 
     /// At the end of the session: every upload stops, nothing more is sent. Those not
@@ -418,9 +429,8 @@ impl BigUploads {
     /// queue already goes out: its note goes, also where its task, stopped now, had not
     /// removed it yet. One whose message is being handed to the send queue right now may
     /// be in it already: it is given [`QUEUEING_WAIT`] to learn whether it is. What is
-    /// still being handed over then is stopped, and stays noted: if it reached the queue
-    /// all the same, it goes out at the next login and is told as not sent (the window
-    /// that remains, for a store that takes that long to write).
+    /// still being handed over then is given up ([`BigUploadState::Unsure`]), and stays
+    /// noted: the next start says of it, too, that it may have been sent.
     pub async fn stop(&mut self) {
         let handing = async {
             while self
@@ -440,7 +450,8 @@ impl BigUploads {
             .collect();
         self.running.clear();
         self.tasks.abort_all();
-        self.under_way.forget_all(&queued).await;
+        // (It may be the store that is slow, or stuck.)
+        let _ = rt::timeout(QUEUEING_WAIT, self.under_way.forget_all(&queued)).await;
     }
 
     /// The uploads noted as under way, by number and name, as they are right now.
@@ -535,8 +546,21 @@ impl Control {
         }
     }
 
-    /// The task's end, `outcome` as `send` had it: what to tell the app, if anything is
-    /// left to tell (nothing after a cancel that stopped it).
+    /// The lane ended without a word on what became of the message: whether it was being handed
+    /// over then. (The app has been told that it may be in the queue.)
+    fn unsure(&self) -> bool {
+        let Ok(mut step) = self.0.lock() else {
+            return false;
+        };
+        let unsure = matches!(*step, Step::Queueing { .. });
+        if unsure {
+            *step = Step::Ended;
+        }
+        unsure
+    }
+
+    /// The upload's end, with `outcome`: what to tell the app, if anything is left to tell
+    /// (nothing after a cancel that stopped it).
     fn end(&self, outcome: Result<(), String>) -> Option<BigUploadState> {
         let Ok(mut step) = self.0.lock() else {
             return None;
@@ -593,6 +617,9 @@ struct Noted {
     /// without it is of an upload that started.
     #[serde(default)]
     waiting: bool,
+    /// The message about it was being handed to the send queue: it may have been sent.
+    #[serde(default)]
+    handed: bool,
 }
 
 /// A big upload that a closed or killed page cut off: the room it was going to, and the
@@ -604,6 +631,8 @@ pub struct Interrupted {
     pub size: u64,
     /// It was waiting its turn and never started: a file, not an upload cut off.
     pub waiting: bool,
+    /// Its message may be in the send queue, and goes out then.
+    pub maybe_sent: bool,
 }
 
 /// Hand-written: the room and the name are the user's.
@@ -701,6 +730,17 @@ impl UnderWay {
             notes.all.push(noted);
         }
         self.write(&mut notes).await;
+    }
+
+    /// The message about the upload numbered `upload` is being handed to the send queue
+    /// (`handed`), or did not get there.
+    async fn handed(&self, upload: u64, handed: bool) {
+        let mut notes = self.noted.lock().await;
+        let mut all = notes.all.iter_mut();
+        if let Some(noted) = all.find(|other| other.upload == upload && other.handed != handed) {
+            noted.handed = handed;
+            self.write(&mut notes).await;
+        }
     }
 
     /// The upload numbered `upload` is no longer under way.
@@ -855,6 +895,7 @@ pub async fn take_interrupted(client: &Client, fence: &AtomicBool) -> (Vec<Inter
             name: noted_name(&noted.name),
             size: noted.size,
             waiting: noted.waiting,
+            maybe_sent: noted.handed,
         })
         .collect();
     (interrupted, more)
@@ -945,15 +986,15 @@ pub struct Started {
 }
 
 /// Uploads the file and hands the message about it to the send queue, in the lane of its room;
-/// or why not.
+/// or why not. What became of the message in the lane has been told by then, and is the answer.
 async fn send(
     client: &Client,
     timeline: &Arc<Timeline>,
     command: Started,
     tell: &impl Fn(BigUploadState),
     control: &Arc<Control>,
-    (lanes, events): (&Lanes, &crate::matrix::MatrixEventTx),
-) -> Result<(), String> {
+    (lanes, events, under_way): (&Lanes, &crate::matrix::MatrixEventTx, &UnderWay),
+) -> Result<Option<BigUploadState>, String> {
     let room = timeline.room();
     if room.state() != matrix_sdk::RoomState::Joined {
         return Err("you are not in this room".to_owned());
@@ -1020,9 +1061,11 @@ async fn send(
     if let Some(mentions) = mentions {
         content = content.add_mentions(mentions);
     }
+    let (upload, attempt) = (command.upload, command.attempt);
     let (queued, was_queued) = oneshot::channel();
     let piece = {
         let (timeline, control) = (Arc::clone(timeline), Arc::clone(control));
+        let under_way = under_way.clone();
         let (thread, reply_to) = (command.thread.clone(), command.reply_to);
         move |mut turn: Turn, mut answer: Answer| async move {
             let content = placed(&timeline, thread.as_deref(), content, reply_to.as_deref());
@@ -1040,6 +1083,8 @@ async fn send(
                 if !control.begin_queueing() {
                     return Err("cancelled".to_owned());
                 }
+                // First, as the page may be closed or killed in the middle of it.
+                under_way.handed(upload, true).await;
                 let queued = timeline.send(content.into()).await;
                 queued.map(drop).map_err(|err| {
                     tracing::warn!(why = %logsafe::kind(&err), "could not queue the message about a big file");
@@ -1047,16 +1092,25 @@ async fn send(
                 })
             };
             if let Some(outcome) = turn.write(timeline.room(), &mut answer, queue).await {
-                let _ = queued.send(outcome);
+                // Told here: the upload's own task is gone where the worker has crashed meanwhile.
+                let state = control.end(outcome);
+                match state.clone() {
+                    Some(state) => answer.give(update(upload, attempt, state)),
+                    None => answer.done(),
+                }
+                let _ = queued.send(Ok(state));
             }
         }
     };
-    let answer = Answer::elsewhere(events.clone());
+    let unsure = move || update(upload, attempt, BigUploadState::Unsure);
+    let answer = Answer::elsewhere_or(events.clone(), unsure);
     lanes.push(room.room_id(), command.thread, 1, answer, piece);
-    // (An error is that the session stopped, or that the room was left.)
-    was_queued
-        .await
-        .unwrap_or_else(|_| Err(NOT_QUEUED.to_owned()))
+    match was_queued.await {
+        Ok(ended) => ended,
+        Err(_) if control.unsure() => Ok(None),
+        // The session stopped before its turn came, or the room was left.
+        Err(_) => Err(NOT_QUEUED.to_owned()),
+    }
 }
 
 /// Why a file that was uploaded was not sent all the same.
@@ -2591,6 +2645,7 @@ mod tests {
                     name: format!("{upload}.mp4"),
                     size: 1,
                     waiting: false,
+                    handed: false,
                 })
                 .await;
         }
@@ -2628,6 +2683,7 @@ mod tests {
                 name: "1.mp4".into(),
                 size: 1,
                 waiting: false,
+                handed: false,
             })
             .await;
         // The task's forget, gone from memory but not from the store.
@@ -2701,6 +2757,7 @@ mod tests {
                     name: format!("{upload}.mp4"),
                     size: 1,
                     waiting: false,
+                    handed: false,
                 })
                 .await;
         }
@@ -2872,6 +2929,7 @@ mod tests {
             name: "secret-holiday.mov".into(),
             size: 3,
             waiting: false,
+            maybe_sent: false,
         };
         assert_eq!(format!("{cut:?}"), "Interrupted(3 bytes)");
     }
@@ -2892,6 +2950,7 @@ mod tests {
             name,
             size: 5,
             waiting: false,
+            handed: false,
         };
         // As an earlier version noted them.
         let all = [
@@ -2939,6 +2998,7 @@ mod tests {
                 name: format!("{upload}-{}", "x".repeat(3000)),
                 size: 1,
                 waiting: false,
+                handed: false,
             })
             .collect();
         let bytes = encode(&all, 0);
@@ -3047,6 +3107,7 @@ mod tests {
             name: format!("{upload}.mp4"),
             size: 1,
             waiting,
+            handed: false,
         };
         let under_way = UnderWay::new(client.clone());
         let numbers = |under_way: &UnderWay| -> Vec<u64> {
@@ -3156,6 +3217,7 @@ mod tests {
             name: name.to_owned(),
             size: 1,
             waiting: false,
+            handed: false,
         };
         let store = client.state_store();
         let names = || async {

@@ -5,9 +5,15 @@
 
 use super::{App, drafts};
 
-const MAYBE_SENT: &str = "It is not known whether this was sent. Look before you send it again";
+pub(super) const MAYBE_SENT: &str =
+    "It is not known whether this was sent. Look before you send it again";
 /// What is said to be unsure after a crash, of a text, a file or a change.
 pub(super) const LAST_MESSAGE: &str = "your last message";
+
+/// [`MAYBE_SENT`] of `what`.
+pub(super) fn maybe_sent(what: &str) -> String {
+    format!("It is not known whether {what} was sent. Look before you send it again")
+}
 
 impl App {
     pub(super) fn on_text_unsure(&mut self, send: u64) {
@@ -26,9 +32,7 @@ impl App {
         if self.worker_crashing {
             self.unsure_after_crash(true, what);
         } else if !self.logged_out {
-            self.show_toast(format!(
-                "It is not known whether {what} was sent. Look before you send it again"
-            ));
+            self.show_toast(maybe_sent(what));
         }
     }
 
