@@ -79,6 +79,7 @@ mod transcode;
 mod twice;
 mod typed;
 mod unread;
+mod unsure;
 mod verify;
 mod video;
 mod voice;
@@ -420,12 +421,6 @@ const LOGOUT_EARLIER_STORE: &str = "Logging out also deletes the store kept here
 pub(crate) const LOGOUT_CAUGHT: &str = "Messages sent while you are logged out are caught: \
      your recovery key fetches them.";
 
-/// Said when the store was not done with something that was being sent before the end came: that of
-/// the session, or a panic.
-const MAYBE_SENT: &str = "It is not known whether this was sent. Look before you send it again";
-/// The same after the worker crashed, when everything that was not sent is back at once.
-const CRASH_UNSURE: &str =
-    "It is not known whether your last message was sent: look before you send it again";
 /// The status line's note while the session's refreshed tokens are not saved.
 const SESSION_UNSAVED: &str = "session not saved: trying again";
 /// What a toast says when that starts.
@@ -4201,7 +4196,7 @@ impl App {
         self.stash_sent_drafts_for_restart();
         let rescue = self.by_itself(Self::clear_in_flight_for_restart);
         self.worker_crashing = false;
-        let unsure = std::mem::take(&mut self.crash_unsure);
+        let unsure = self.take_crash_unsure();
         self.worker_restarted = true;
         self.worker_restart_requested = false;
         if auto_restarting {
@@ -4219,9 +4214,9 @@ impl App {
                 }
                 (false, false) => "Connection stopped unexpectedly; restarting…",
             };
-            if unsure {
+            if let Some(look) = unsure {
                 self.show_toast(format!(
-                    "Connection stopped unexpectedly; restarting. {CRASH_UNSURE}"
+                    "Connection stopped unexpectedly; restarting. {look}"
                 ));
             } else {
                 self.show_toast(msg);
@@ -4230,7 +4225,9 @@ impl App {
             self.worker_state = WorkerState::Stopped;
             self.sync = Some(SyncStatus::Stopped);
             match (rescue.returned_files, rescue.restored_text) {
-                _ if unsure => self.show_toast(format!("Connection stopped. {CRASH_UNSURE}")),
+                _ if let Some(look) = unsure => {
+                    self.show_toast(format!("Connection stopped. {look}"));
+                }
                 (true, true) => {
                     self.show_toast("Connection stopped; attached files and unsent message kept");
                 }
@@ -4256,13 +4253,13 @@ impl App {
         self.stash_sent_drafts_for_restart();
         let _ = self.by_itself(Self::clear_in_flight_for_restart);
         self.worker_crashing = false;
-        let unsure = std::mem::take(&mut self.crash_unsure);
+        let unsure = self.take_crash_unsure();
         self.worker_restarted = true;
         self.worker_restart_requested = false;
         self.worker_state = WorkerState::Stopped;
         self.sync = Some(SyncStatus::Stopped);
-        if unsure {
-            self.show_toast(format!("{toast} {CRASH_UNSURE}"));
+        if let Some(look) = unsure {
+            self.show_toast(format!("{toast} {look}"));
         } else {
             self.show_toast(toast);
         }
@@ -8320,20 +8317,14 @@ impl App {
             MatrixEvent::FilesPartlySent { send, from, reason } => {
                 self.on_files_partly_sent(send, from, &reason);
             }
-            MatrixEvent::FilesUnsure { send, from } => {
-                self.crash_unsure |= self.worker_crashing;
-                self.on_files_unsure(send, from);
-            }
+            MatrixEvent::FilesUnsure { send, from } => self.on_files_unsure(send, from),
             MatrixEvent::TextQueued(send) => self.draft_queued(drafts::Hand::Text(send)),
             // While the worker crashes, the crash's rescue gives it back with the others.
             MatrixEvent::TextNotSent { .. } if self.worker_crashing => {}
-            MatrixEvent::TextUnsure(_) if self.worker_crashing => self.crash_unsure = true,
             MatrixEvent::TextNotSent { send, reason } => {
                 self.draft_not_sent(drafts::Hand::Text(send), &reason);
             }
-            MatrixEvent::TextUnsure(send) => {
-                self.give_draft_back(drafts::Hand::Text(send), MAYBE_SENT);
-            }
+            MatrixEvent::TextUnsure(send) => self.on_text_unsure(send),
             // Whoever logged out was asked before, and the login form is there by now.
             MatrixEvent::NotSent(_) if self.logged_out => {}
             MatrixEvent::NotSent(said) => self.show_toast(said),

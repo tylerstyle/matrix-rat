@@ -1638,7 +1638,7 @@ impl App {
     }
 
     /// The files of `send` wait again, with their caption. The user is told `said`.
-    fn files_back(&mut self, send: u64, said: &str) {
+    pub(super) fn files_back(&mut self, send: u64, said: &str) {
         // While the worker crashes, the crash's rescue gives them back with the others.
         if self.worker_crashing && self.attach.handed.contains_key(&send) {
             return;
@@ -1757,31 +1757,9 @@ impl App {
         });
     }
 
-    /// The end came while the file at `from` was put into the send queue: whether it is there is
-    /// not known, and those after it are not. All of them are dealt with as not sent, and the
-    /// user is told to look first.
-    pub(super) fn on_files_unsure(&mut self, send: u64, from: usize) {
-        if from == 0 {
-            return self.files_back(send, super::MAYBE_SENT);
-        }
-        self.files_partly_back(send, from, |unsent, count| {
-            if unsent == 1 {
-                format!(
-                    "It is not known whether the last of {count} files was sent. Look before you \
-                     attach it again"
-                )
-            } else {
-                format!(
-                    "{unsent} of {count} files were not sent, but the first of them may have been. \
-                     Look before you attach them again"
-                )
-            }
-        });
-    }
-
     /// The files of `send` from `from` on were not sent, those before were. `said` tells of so
     /// many out of all.
-    fn files_partly_back(
+    pub(super) fn files_partly_back(
         &mut self,
         send: u64,
         from: usize,

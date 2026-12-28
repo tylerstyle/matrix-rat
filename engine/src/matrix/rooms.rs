@@ -8,14 +8,10 @@ use std::time::Duration;
 use anyhow::{Result, anyhow, bail};
 use futures::{StreamExt, pin_mut};
 use matrix_sdk::ruma::api::client::receipt::create_receipt::v3::ReceiptType;
-use matrix_sdk::ruma::events::poll::unstable_response::UnstablePollResponseEventContent;
-use matrix_sdk::ruma::events::poll::unstable_start::{
-    NewUnstablePollStartEventContent, UnstablePollStartEventContent,
-};
+use matrix_sdk::ruma::events::Mentions;
 use matrix_sdk::ruma::events::room::message::{
     RoomMessageEventContent, RoomMessageEventContentWithoutRelation,
 };
-use matrix_sdk::ruma::events::{AnyMessageLikeEventContent, Mentions};
 use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedTransactionId, OwnedUserId, RoomId, UserId};
 use matrix_sdk::{Client, Room, RoomMemberships, SendOutsideWasm};
 use matrix_sdk_ui::eyeball_im::{Vector, VectorDiff};
@@ -27,7 +23,7 @@ use matrix_sdk_ui::timeline::{
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{oneshot, watch};
 
-use super::lanes::{Answer, Lanes, Turn, Why};
+use super::lanes::Lanes;
 use super::paging::{self, PageError, Paging};
 use super::safety::{IgnoredSet, is_ignored_in};
 use super::{BigUploadCmd, DetachedTimeline, MatrixCmd, MatrixEvent, SdkResult, drafts, threads};
@@ -39,6 +35,7 @@ use crate::rt::{self, JoinHandle};
 use crate::time::Instant;
 
 mod polls;
+mod sending;
 pub(super) mod to_send;
 
 /// Returns `(max_timelines, idle_expiry)` for the worker's room-timeline cache. Tighter
@@ -154,13 +151,6 @@ enum Parked {
     /// Something in its room's lane ([`super::lanes`]), which is told the timeline, or why it
     /// cannot be had.
     Piece(oneshot::Sender<Result<Arc<Timeline>, String>>),
-}
-
-/// The timeline that something in a lane is sent through.
-enum Wanted {
-    Here(Arc<Timeline>),
-    /// It is being built. (Dropped only at the end of the session.)
-    Opening(oneshot::Receiver<Result<Arc<Timeline>, String>>),
 }
 
 #[derive(Default)]
@@ -1162,174 +1152,6 @@ impl Timelines {
         );
     }
 
-    /// Sends something in the room `room_id`, through its live timeline (or the one of the thread
-    /// a command is being handled for): `work` runs when everything that was sent there before it
-    /// is in the send queue, and the timeline is there. It gives `answer`, which says why if it
-    /// does not get to run.
-    fn in_lane<F, Fut>(&mut self, room_id: &str, answer: Answer, work: F)
-    where
-        F: FnOnce(Turn, Arc<Timeline>, Answer) -> Fut + SendOutsideWasm + 'static,
-        Fut: Future<Output = ()> + SendOutsideWasm + 'static,
-    {
-        self.in_lane_through(None, room_id, answer, work);
-    }
-
-    /// [`Self::in_lane`], through the timeline the user looks at (see [`Self::shown_detached`]).
-    fn in_lane_shown<F, Fut>(&mut self, room_id: &str, answer: Answer, work: F)
-    where
-        F: FnOnce(Turn, Arc<Timeline>, Answer) -> Fut + SendOutsideWasm + 'static,
-        Fut: Future<Output = ()> + SendOutsideWasm + 'static,
-    {
-        self.in_lane_through(self.shown_detached(room_id), room_id, answer, work);
-    }
-
-    fn in_lane_through<F, Fut>(
-        &mut self,
-        detached: Option<Arc<Timeline>>,
-        room_id: &str,
-        answer: Answer,
-        work: F,
-    ) where
-        F: FnOnce(Turn, Arc<Timeline>, Answer) -> Fut + SendOutsideWasm + 'static,
-        Fut: Future<Output = ()> + SendOutsideWasm + 'static,
-    {
-        let refused = self.enter_lane(
-            detached,
-            room_id,
-            1,
-            answer,
-            move |turn, timeline, answer| async move {
-                match timeline {
-                    Ok(timeline) => work(turn, timeline, answer).await,
-                    Err(why) => answer.refuse(why),
-                }
-            },
-        );
-        // It says why, as it goes.
-        drop(refused);
-    }
-
-    /// Puts `work` into the lane of the room `room_id`. It gets the timeline `detached`, or the
-    /// live one (or the thread's, see [`Self::in_lane`]) once that is there, or why it is not.
-    /// `answer` comes back at once if the room takes nothing, and says why. (`messages` is how many
-    /// it is to the user.)
-    fn enter_lane<F, Fut>(
-        &mut self,
-        detached: Option<Arc<Timeline>>,
-        room_id: &str,
-        messages: usize,
-        mut answer: Answer,
-        work: F,
-    ) -> Option<Answer>
-    where
-        F: FnOnce(Turn, Result<Arc<Timeline>, String>, Answer) -> Fut + SendOutsideWasm + 'static,
-        Fut: Future<Output = ()> + SendOutsideWasm + 'static,
-    {
-        // All asked before a timeline is opened for something that is not sent then.
-        let room = match self.room(room_id) {
-            Ok(room) if is_joined(&room, &self.left) => room.room_id().to_owned(),
-            Ok(_) => {
-                answer.not_sent(Why::Because(NOT_IN_THIS_ROOM.to_owned()));
-                return Some(answer);
-            }
-            Err(err) => {
-                answer.not_sent(Why::Because(format!("{err:#}")));
-                return Some(answer);
-            }
-        };
-        if let Some(why) = self.lanes.refuses(&room) {
-            answer.not_sent(why);
-            return Some(answer);
-        }
-        let root = self.thread.clone();
-        let key = threads::key(room_id, root.as_deref());
-        let timeline = match detached.or_else(|| self.cached(&key)) {
-            Some(timeline) => Wanted::Here(timeline),
-            None => {
-                let (opens, opened) = oneshot::channel();
-                self.park(room_id, key, Parked::Piece(opens));
-                Wanted::Opening(opened)
-            }
-        };
-        self.lanes.push(
-            &room,
-            root,
-            messages,
-            answer,
-            move |mut turn, answer| async move {
-                let timeline = match timeline {
-                    Wanted::Here(timeline) => Ok(timeline),
-                    Wanted::Opening(opened) => match turn.ready(opened).await {
-                        Some(Ok(opened)) => opened,
-                        // The session stopped, which the answer says.
-                        Some(Err(_)) | None => return,
-                    },
-                };
-                work(turn, timeline, answer).await;
-            },
-        );
-        None
-    }
-
-    /// Puts `content`, which has no text to give back, into the lane of the room `room_id`: through
-    /// the timeline `detached`, or the live one. The words are those of [`Self::told_alone`].
-    fn alone_in_lane(
-        &mut self,
-        detached: Option<Arc<Timeline>>,
-        room_id: &str,
-        (failed, what): (&'static str, &'static str),
-        content: Result<AnyMessageLikeEventContent>,
-    ) {
-        let answer = self.told_alone(failed, what);
-        let content = match content {
-            Ok(content) => content,
-            Err(err) => return answer.refuse(format!("{err:#}")),
-        };
-        self.in_lane_through(
-            detached,
-            room_id,
-            answer,
-            move |mut turn, timeline, mut answer| async move {
-                let queue = timeline.send(content);
-                let queued = turn.write(timeline.room(), &mut answer, queue).await;
-                tell_alone(queued.map(|queued| queued.sdk().map(|_| ())), answer);
-            },
-        );
-    }
-
-    /// Told once everything that was sent in the room `room_id` until now is in the send queue, or
-    /// will not be. (Dropped where that cannot be said: the session stopped, or too much waits.)
-    fn all_queued_so_far(&self, room_id: &str) -> oneshot::Receiver<()> {
-        let (tell, told) = oneshot::channel();
-        if let Ok(room) = self.room(room_id) {
-            let nothing = Answer::elsewhere(self.events.clone());
-            self.lanes.push(
-                room.room_id(),
-                None,
-                0,
-                nothing,
-                move |_turn, _answer| async move {
-                    let _ = tell.send(());
-                },
-            );
-        }
-        told
-    }
-
-    /// The answer of something that has no text to give back. `failed` begins what is said if it
-    /// is not sent ("Could not vote"), `what` names it ("your vote").
-    fn told_alone(&self, failed: &'static str, what: &'static str) -> Answer {
-        Answer::new(self.events.clone(), move |why| match why {
-            Why::Stopped => MatrixEvent::NotSent(format!(
-                "{failed}: the connection stopped before it was sent"
-            )),
-            Why::Unsure => MatrixEvent::NotSent(format!(
-                "It is not known whether {what} was sent. Look before you send it again"
-            )),
-            Why::Because(why) => MatrixEvent::ActionFailed(format!("{failed}: {why}")),
-        })
-    }
-
     /// Returns the detached timeline when viewing it for `(room_id, self.thread)`,
     /// otherwise the live timeline, plus its `reached_start` flag if detached.
     async fn active_timeline(
@@ -2125,68 +1947,14 @@ impl Timelines {
                 message,
                 reply_to,
             } => {
-                // Answered either way: until the send queue holds the message, its text is still
-                // the draft of its conversation (`App::draft_not_sent`).
-                let answer = Answer::new(self.events.clone(), move |why| match why {
-                    Why::Stopped => MatrixEvent::TextNotSent {
-                        send,
-                        reason: super::STOPPED.to_owned(),
-                    },
-                    Why::Unsure => MatrixEvent::TextUnsure(send),
-                    Why::Because(why) => MatrixEvent::TextNotSent {
-                        send,
-                        reason: format!("Could not send: {why}"),
-                    },
-                });
-                let thread = self.thread.clone();
-                self.in_lane(
-                    &room_id,
-                    answer,
-                    move |mut turn, timeline, mut answer| async move {
-                        let (thread, reply_to) = (thread.as_deref(), reply_to.as_deref());
-                        let made = to_send::message(&timeline, thread, &message, reply_to);
-                        let queued = match turn.load("the message you answer", made).await {
-                            Some(Ok(message)) => {
-                                let queue = timeline.send(message.into());
-                                turn.write(timeline.room(), &mut answer, queue)
-                                    .await
-                                    .map(|queued| queued.sdk())
-                            }
-                            Some(Err(err)) => Some(Err(err)),
-                            None => None,
-                        };
-                        match queued {
-                            Some(Ok(_)) => answer.give(MatrixEvent::TextQueued(send)),
-                            Some(Err(err)) => {
-                                tracing::warn!(why = %logsafe::kind_any(&err), "could not send");
-                                answer.refuse(format!("{err:#}"));
-                            }
-                            None => {}
-                        }
-                    },
-                );
+                self.send_text(send, &room_id, message, reply_to);
             }
             MatrixCmd::Edit {
                 room_id,
                 item,
                 message,
             } => {
-                let answer = self.told_alone("Could not edit", "your change");
-                let went = self.went.clone();
-                self.in_lane_shown(
-                    &room_id,
-                    answer,
-                    move |mut turn, timeline, mut answer| async move {
-                        let changed = match content_without_relation(&message) {
-                            Ok(new) => {
-                                let new = to_send::New::Message(new);
-                                change(&mut turn, &timeline, &went, &mut answer, &item, new).await
-                            }
-                            Err(err) => Some(Err(err)),
-                        };
-                        tell_alone(changed, answer);
-                    },
-                );
+                self.edit_text(&room_id, item, message);
             }
             MatrixCmd::Pin {
                 room_id,
@@ -3020,25 +2788,16 @@ impl Timelines {
                 // Files that waited their turn: their notes go as they go on, or are
                 // refused.
                 let noted = (!noted.is_empty()).then(|| self.big_uploads.sent_notes(noted));
-                let messages = files.len();
-                let batch = self.uploads.batch(super::upload::Sent {
+                let sent = super::upload::Sent {
                     send,
                     files,
                     metadata,
                     caption,
                     thread: self.thread.clone(),
                     reply_to,
-                    noted: noted.clone(),
-                });
-                let answer = batch.answer();
-                let work = |turn, timeline, answer| batch.run(turn, timeline, answer);
-                if let Some(refused) = self.enter_lane(None, &room_id, messages, answer, work) {
-                    // The app is told once their notes are gone.
-                    if let Some(noted) = noted {
-                        noted.forget_all().await;
-                    }
-                    drop(refused);
-                }
+                    noted,
+                };
+                self.send_files(&room_id, sent).await;
             }
             MatrixCmd::BigUpload(BigUploadCmd::Start {
                 upload,
@@ -3103,8 +2862,7 @@ impl Timelines {
                 mime,
             } => {
                 let sticker = sticker_content(&name, url, dimensions, size, mime);
-                let words = ("Could not send sticker", "the sticker");
-                self.alone_in_lane(None, &room_id, words, sticker.map(Into::into));
+                self.send_sticker(&room_id, sticker);
             }
             MatrixCmd::SendPoll {
                 room_id,
@@ -3114,12 +2872,7 @@ impl Timelines {
                 max_selections,
             } => {
                 let poll = poll_start_block(&question, &answers, disclosed, max_selections);
-                let poll = poll.map(|(block, fallback)| {
-                    let poll = NewUnstablePollStartEventContent::plain_text(fallback, block);
-                    UnstablePollStartEventContent::New(poll).into()
-                });
-                let words = ("Could not start poll", "the poll");
-                self.alone_in_lane(None, &room_id, words, poll);
+                self.start_poll(&room_id, poll);
             }
             MatrixCmd::EditPoll {
                 room_id,
@@ -3129,35 +2882,15 @@ impl Timelines {
                 disclosed,
                 max_selections,
             } => {
-                let answer = self.told_alone("Could not edit poll", "your change of the poll");
-                let went = self.went.clone();
-                self.in_lane_shown(
-                    &room_id,
-                    answer,
-                    move |mut turn, timeline, mut answer| async move {
-                        let new = poll_start_block(&question, &answers, disclosed, max_selections);
-                        let changed = match new {
-                            Ok((block, fallback)) => {
-                                let new = to_send::New::Poll { fallback, block };
-                                change(&mut turn, &timeline, &went, &mut answer, &item, new).await
-                            }
-                            Err(err) => Some(Err(err)),
-                        };
-                        tell_alone(changed, answer);
-                    },
-                );
+                let new = poll_start_block(&question, &answers, disclosed, max_selections);
+                self.edit_poll(&room_id, item, new);
             }
             MatrixCmd::VotePoll {
                 room_id,
                 poll_event_id,
                 answers,
             } => {
-                let vote = EventId::parse(&poll_event_id)
-                    .map(|poll| UnstablePollResponseEventContent::new(answers, poll).into())
-                    .map_err(|_| anyhow!("invalid poll event id"));
-                let shown = self.shown_detached(&room_id);
-                let words = ("Could not vote", "your vote");
-                self.alone_in_lane(shown, &room_id, words, vote);
+                self.vote(&room_id, &poll_event_id, answers);
             }
             MatrixCmd::EndPoll {
                 room_id,
@@ -3224,58 +2957,6 @@ async fn decrypt_again(timeline: &Timeline, event_id: &str) -> Result<super::Ret
         }
     }
     Ok(Retried::StillLocked)
-}
-
-/// Changes `item`, a message of ours that `timeline` shows, into `new`: in the send queue where it
-/// waits there still, else with a message about it. `None` if the session stopped before that was
-/// done, which `answer` says.
-async fn change(
-    turn: &mut Turn,
-    timeline: &Timeline,
-    went: &to_send::Went,
-    answer: &mut Answer,
-    item: &ItemRef,
-    new: to_send::New,
-) -> Option<Result<()>> {
-    let mut gone = false;
-    loop {
-        let made = to_send::change(timeline, went, item, new.clone(), gone);
-        let written = match turn.load("the message you changed", made).await? {
-            Ok(to_send::Change::Sent(change)) => {
-                let queue = timeline.send(change);
-                let queued = turn.write(timeline.room(), answer, queue).await?;
-                return Some(queued.sdk().map(|_| ()));
-            }
-            Ok(to_send::Change::Waits(handle, new)) => {
-                turn.write(timeline.room(), answer, handle.edit(new))
-                    .await?
-            }
-            Err(err) => return Some(Err(err)),
-        };
-        match written.sdk() {
-            Ok(true) => return Some(Ok(())),
-            // It went out in the meantime, and so the change was not written.
-            Ok(false) => {
-                answer.nothing_written();
-                gone = true;
-            }
-            Err(err) => return Some(Err(err)),
-        }
-    }
-}
-
-/// Answers for something that has no text to give back ([`Timelines::told_alone`]): nothing if it
-/// is `queued`.
-fn tell_alone(queued: Option<Result<()>>, answer: Answer) {
-    match queued {
-        Some(Ok(())) => answer.done(),
-        Some(Err(err)) => {
-            tracing::warn!(why = %logsafe::kind_any(&err), "could not send");
-            answer.refuse(format!("{err:#}"));
-        }
-        // The answer knows.
-        None => {}
-    }
 }
 
 /// `work`, once the list of members was looked at that what it writes is encrypted for.

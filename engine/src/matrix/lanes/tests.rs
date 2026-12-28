@@ -38,7 +38,7 @@ impl Stage {
     async fn behind_a_fence() -> (Self, MatrixHandle) {
         let (handle, _) = MatrixHandle::for_test();
         let mut stage = Self::with(LateMembers::fenced_by(handle.fenced.clone())).await;
-        let unfenced = Unfenced(handle.unfenced.subscribe());
+        let unfenced = Unfenced::of(&handle.unfenced);
         stage.lanes.set_unfenced(unfenced);
         (stage, handle)
     }
@@ -326,7 +326,7 @@ async fn the_fence_that_comes_down_lets_every_lane_go_on_and_the_tokens_be_saved
     };
     // (No other try is due while the test runs.)
     let hour = Duration::from_secs(3600);
-    let unfenced = Unfenced(handle.unfenced.subscribe());
+    let unfenced = Unfenced::of(&handle.unfenced);
     let saver = keep_tokens_saved_with_initial(changes, true, unfenced, save, |_| {}, hour);
     let saver = tokio::spawn(saver);
     stage.writes(1, HERE, async {});

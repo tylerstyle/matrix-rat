@@ -86,6 +86,7 @@ mod still_joined;
 mod stores;
 mod sync_retry;
 mod threads;
+mod unfenced;
 mod unwedge;
 mod upload;
 mod verify;
@@ -173,6 +174,7 @@ pub(crate) use sdk_error::CopiedError;
 use sdk_error::SdkResult;
 pub use search::SearchHit;
 pub use search_history::HistoryRun;
+use unfenced::Unfenced;
 // For the log's word for it (`crate::logsafe`).
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use session::PlainHttp;
@@ -2381,36 +2383,6 @@ impl ActiveClientSlot {
     }
 }
 
-/// The word that the write fence came down ([`MatrixHandle::disarm_write_fence`]), for one of
-/// those who wait for it. Each hears it, and also one that was busy when it came: nobody takes it
-/// from another.
-#[derive(Clone)]
-struct Unfenced(tokio::sync::watch::Receiver<()>);
-
-impl Unfenced {
-    /// Ends when the fence has come down since this last ended.
-    async fn again(&mut self) {
-        if self.0.changed().await.is_err() {
-            // Nobody is left who could take it down.
-            std::future::pending::<()>().await;
-        }
-    }
-
-    /// Ends when `fenced` says that the fence is not up, maybe at once.
-    async fn while_fenced(mut self, fenced: impl Fn() -> bool) {
-        // How often it came down until now says nothing about the next time.
-        self.0.borrow_and_update();
-        while fenced() {
-            self.again().await;
-        }
-    }
-
-    /// Of a fence that nobody takes down.
-    fn never() -> Self {
-        Self(tokio::sync::watch::channel(()).1)
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct MatrixHandle {
     commands: UnboundedSender<MatrixCmd>,
@@ -2724,7 +2696,7 @@ pub fn spawn_with(paths: Paths, options: WorkerOptions) -> (MatrixHandle, Matrix
     let worker_fenced = std::sync::Arc::clone(&fenced);
     let worker_notify = std::sync::Arc::clone(&fence_notify);
     let unfenced = tokio::sync::watch::Sender::new(());
-    let worker_unfenced = Unfenced(unfenced.subscribe());
+    let worker_unfenced = Unfenced::of(&unfenced);
     let active_guard = WorkerActiveGuard::enter();
     #[cfg(not(target_family = "wasm"))]
     let client_slot = ActiveClientSlot::default();
@@ -11024,7 +10996,7 @@ mod tests {
             let saver = tokio::spawn(keep_tokens_saved_with_initial(
                 changes,
                 false,
-                Unfenced(again.subscribe()),
+                Unfenced::of(&again),
                 {
                     let (fenced, saves) = (fenced.clone(), saves.clone());
                     move || {
@@ -11095,29 +11067,6 @@ mod tests {
             assert_eq!(saver.saves(), 1, "saved once, not again");
             assert_eq!(*saver.told.lock().unwrap(), [true]);
             saver.end().await;
-        }
-    }
-
-    /// The token saver is not the only one that waits for the fence: everyone hears that it came
-    /// down, also one that was busy meanwhile, and each time.
-    #[tokio::test]
-    async fn everyone_who_waits_for_the_write_fence_hears_that_it_came_down() {
-        let (handle, _commands) = MatrixHandle::for_test();
-        let waits = Unfenced(handle.unfenced.subscribe());
-        let mut all = [waits.clone(), waits.clone(), waits];
-        for _ in 0..2 {
-            handle.arm_write_fence();
-            let heard = futures::future::join_all(all.iter_mut().map(Unfenced::again));
-            let heard = tokio::time::timeout(Duration::from_secs(5), heard);
-            let comes_down = async { handle.disarm_write_fence() };
-            let (heard, ()) = futures::join!(heard, comes_down);
-            assert!(heard.is_ok(), "somebody was not told");
-        }
-        // Busy as it came down.
-        handle.disarm_write_fence();
-        for waits in &mut all {
-            let heard = tokio::time::timeout(Duration::from_secs(5), waits.again()).await;
-            assert!(heard.is_ok(), "the word was lost");
         }
     }
 
