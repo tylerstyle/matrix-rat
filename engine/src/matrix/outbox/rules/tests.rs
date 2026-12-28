@@ -66,8 +66,17 @@ impl World {
     /// `input` happens, a moment after what happened before, and the owner turns the switches.
     fn hear(&mut self, input: Input) {
         self.now += MOMENT;
+        self.hear_at_once(input);
+    }
+
+    /// The same without the moment between.
+    fn hear_at_once(&mut self, input: Input) {
         self.rules.hear(input, self.now);
         self.turn();
+    }
+
+    fn next(&self) -> Option<Instant> {
+        self.rules.next(self.now, self.fenced)
     }
 
     /// The owner turns the switches, and no other than it may (see [`Rules::switches`]). How many
@@ -88,7 +97,7 @@ impl World {
     /// Time goes by. The owner looks when the rules want it to, and at no other time.
     fn wait(&mut self, long: Duration) {
         let end = self.now + long;
-        while let Some(next) = self.rules.next(self.now).filter(|next| *next <= end) {
+        while let Some(next) = self.next().filter(|next| *next <= end) {
             assert!(next > self.now, "it is woken for what has passed");
             self.now = next;
             self.turn();

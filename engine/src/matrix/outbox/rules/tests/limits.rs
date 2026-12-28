@@ -51,6 +51,63 @@ fn a_sync_without_an_answer_holds_nobody_but_has_the_people_asked_for() {
     assert_eq!(world.says(), "people");
 }
 
+/// A connection that has been dead for a while, before anybody noticed: only the new sync will tell
+/// who has joined and who has a new device since.
+#[test]
+fn an_outage_that_began_in_silence_holds_the_rooms_once_the_sync_is_started_anew() {
+    let mut world = World::calm();
+    world.is_sent();
+    world.hear(Input::NoAnswer);
+    world.wait(seconds(5));
+    world.hear(Input::Restarts);
+    world.hear(Input::Wrote(here()));
+    assert_eq!(world.says(), "down");
+    world.hear(Input::Began);
+    world.hear(Input::Answered);
+    assert_eq!(world.says(), "list");
+    world.hear(Input::List(true));
+    assert_eq!(world.says(), "people");
+}
+
+/// From the first word that the connection is gone, and not from the last.
+#[test]
+fn an_outage_that_began_in_silence_holds_the_rooms_only_once() {
+    for first in [Input::Restarts, Input::NetworkGone] {
+        let mut world = World::calm();
+        world.is_sent();
+        world.hear(Input::NoAnswer);
+        world.wait(seconds(5));
+        world.hear(first);
+        for _ in 0..2 {
+            world.wait(seconds(3));
+            world.hear(Input::Restarts);
+        }
+        world.hear(Input::Wrote(here()));
+        // Ten seconds after the first, but for a moment.
+        world.wait(seconds(4) - 4 * MOMENT);
+        assert_eq!(world.says(), "down");
+        world.wait(MOMENT);
+        assert_eq!(world.says(), "people");
+    }
+}
+
+/// It was closed in the train, and is opened again at home: that is another outage.
+#[test]
+fn a_computer_that_slept_in_an_outage_holds_the_rooms_once_more() {
+    let mut world = World::calm();
+    world.is_sent();
+    world.hear(Input::Restarts);
+    world.wait(seconds(30));
+    world.hear(Input::Wrote(here()));
+    assert_eq!(world.says(), "people");
+    world.hear(Input::Slept);
+    assert_eq!(world.says(), "down");
+    world.wait(seconds(10) - MOMENT);
+    assert_eq!(world.says(), "down");
+    world.wait(MOMENT);
+    assert_eq!(world.says(), "people");
+}
+
 /// With the sync down the list could not come, so it has its time from the return on.
 #[test]
 fn after_an_outage_the_list_has_its_time_from_the_first_answer_on() {
@@ -102,9 +159,8 @@ fn a_sync_that_comes_and_goes_holds_nobody_longer_than_the_longest_wait() {
     assert!(sent >= 14, "{sent}");
 }
 
-/// What has waited for the longest time stays on until it has gone, whatever the sync does.
-#[test]
-fn a_room_that_has_waited_for_the_longest_time_goes_on_for_good() {
+/// The sync comes and goes until the message goes because it has waited for the longest time.
+fn waits_for_the_longest_time() -> World {
     let mut world = World::calm();
     for _ in 0..14 {
         world.hear(Input::Restarts);
@@ -113,6 +169,13 @@ fn a_room_that_has_waited_for_the_longest_time_goes_on_for_good() {
         world.wait(seconds(3));
     }
     assert!(world.is_on(&here()));
+    world
+}
+
+/// What has waited for the longest time stays on until it has gone, whatever the sync does.
+#[test]
+fn a_room_that_has_waited_for_the_longest_time_goes_on_for_good() {
+    let mut world = waits_for_the_longest_time();
     world.hear(Input::Restarts);
     assert!(world.is_on(&here()));
     // But for the end of its own work, and for what has no limit.
@@ -125,16 +188,38 @@ fn a_room_that_has_waited_for_the_longest_time_goes_on_for_good() {
     assert_eq!(world.says(), "list");
 }
 
+/// Its people are asked for while it sends. Then the next outage is waited for like any other.
+#[test]
+fn a_room_that_has_waited_for_the_longest_time_waits_again_once_all_was_well() {
+    let mut world = waits_for_the_longest_time();
+    world.hear(Input::List(true));
+    world.people_are_known();
+    assert!(world.is_on(&here()), "{}", world.says());
+    world.hear(Input::NetworkGone);
+    assert_eq!(world.says(), "down");
+}
+
+/// It has waited for what was missing before the night, and not for what is missing since.
+#[test]
+fn a_room_that_has_waited_for_the_longest_time_waits_again_after_a_sleep() {
+    let mut world = waits_for_the_longest_time();
+    world.hear(Input::Slept);
+    assert_eq!(world.says(), "down");
+}
+
 /// The sync and the list must not use up the time for the people in the room.
 #[test]
 fn the_people_have_their_time_at_the_end_of_the_longest_wait() {
     let mut world = World::calm();
     let begun = world.now;
-    while world.says() != "people" || world.now - begun < seconds(20) {
+    for _ in 0..40 {
         world.hear(Input::Restarts);
         world.hear(Input::Began);
         world.hear(Input::Answered);
         world.wait(seconds(1));
+        if world.says() == "people" && world.now - begun > seconds(20) {
+            break;
+        }
     }
     let Some(Hold::People { until }) = world.hold() else {
         panic!("{}", world.says());
@@ -184,17 +269,17 @@ fn what_else_holds_a_room_uses_up_none_of_its_time() {
 #[test]
 fn nobody_is_woken_while_nothing_waits() {
     let mut world = World::new();
-    assert_eq!(world.rules.next(world.now), None);
+    assert_eq!(world.next(), None);
     world.hear(Input::Wrote(here()));
-    assert!(world.rules.next(world.now).is_some());
+    assert!(world.next().is_some());
     world.hear(Input::Paused);
-    assert_eq!(world.rules.next(world.now), None);
+    assert_eq!(world.next(), None);
     world.hear(Input::Resumed);
     world.wait(seconds(10));
     world.people_are_known();
     assert!(world.is_on(&here()));
     world.is_sent();
-    assert_eq!(world.rules.next(world.now), None);
+    assert_eq!(world.next(), None);
 }
 
 /// A failure waits for an answer of the sync, however long that takes. Its own pause is over then,
@@ -205,5 +290,59 @@ fn a_moment_that_has_passed_wakes_nobody() {
     world.hear(Input::Failed(here()));
     world.wait(seconds(30));
     assert_eq!(world.says(), "failed");
-    assert_eq!(world.rules.next(world.now), None);
+    assert_eq!(world.next(), None);
+}
+
+/// The limit of the outage comes first, and changes nothing: the pause after the failure is longer.
+#[test]
+fn a_room_that_failed_wakes_the_owner_only_when_its_pause_is_over() {
+    let mut world = World::calm();
+    world.hear(Input::NetworkGone);
+    world.wait(seconds(8));
+    world.hear(Input::Failed(here()));
+    assert_eq!(world.next(), Some(world.now + PAUSES[0]));
+}
+
+#[test]
+fn nobody_is_woken_under_the_fence() {
+    let mut world = World::calm();
+    world.hear(Input::NetworkGone);
+    assert!(world.next().is_some());
+    world.fenced = true;
+    assert_eq!(world.next(), None);
+}
+
+/// Each time nobody told for a while who has joined and who has a new device.
+#[test]
+fn after_every_gap_in_the_news_both_devices_and_members_are_looked_up() {
+    for [comes, goes] in [
+        [Input::NetworkGone, Input::Answered],
+        [Input::NoAnswer, Input::Answered],
+        [Input::Slept, Input::Answered],
+        [Input::Paused, Input::Resumed],
+    ] {
+        let mut world = World::calm();
+        world.hear(comes);
+        world.hear(goes);
+        world.devices_are_known();
+        assert_eq!(world.says(), "people");
+        world.members_were_looked_at();
+        assert_eq!(world.says(), "goes");
+    }
+}
+
+/// What was seen in the list while it was out of date is seen once more when it is not.
+#[test]
+fn a_list_that_is_up_to_date_again_has_the_members_looked_at() {
+    let mut world = World::calm();
+    world.hear(Input::List(false));
+    world.wait(LIST_PATIENCE);
+    world.members_were_looked_at();
+    assert_eq!(world.says(), "goes");
+    world.hear(Input::List(true));
+    assert_eq!(world.says(), "people");
+    world.members_were_looked_at();
+    // Told twice, it is no news.
+    world.hear(Input::List(true));
+    assert_eq!(world.says(), "goes");
 }

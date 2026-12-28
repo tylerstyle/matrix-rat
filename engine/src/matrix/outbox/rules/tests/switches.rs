@@ -210,3 +210,14 @@ fn nothing_grows_with_the_rooms_that_a_server_names() {
     }
     assert_eq!(world.rules.rooms.len(), 1);
 }
+
+#[test]
+fn an_empty_room_that_a_look_names_is_not_taken_in() {
+    let mut world = World::new();
+    let look = Input::Waiting {
+        number: world.rules.news,
+        found: BTreeMap::from([(there(), Queue::Empty)]),
+    };
+    world.rules.hear(look, world.now);
+    assert!(world.rules.rooms.is_empty());
+}

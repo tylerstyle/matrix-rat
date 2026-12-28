@@ -121,3 +121,25 @@ fn the_same_return_told_twice_changes_nothing_the_second_time() {
     assert_eq!(world.rules.outage, number);
     assert_eq!(world.says(), "failed");
 }
+
+/// Two things at the very same moment: what counts is which came first.
+#[test]
+fn an_answer_right_before_a_failure_does_not_end_its_pause() {
+    let mut world = World::calm();
+    world.hear(Input::Answered);
+    world.hear_at_once(Input::Failed(here()));
+    world.wait(seconds(6));
+    assert_eq!(world.says(), "failed");
+    world.hear(Input::Answered);
+    assert_eq!(world.says(), "goes");
+}
+
+#[test]
+fn what_failed_right_after_the_last_answer_before_an_outage_failed_for_it() {
+    let mut world = World::calm();
+    world.hear(Input::Answered);
+    world.hear_at_once(Input::Failed(here()));
+    world.hear(Input::NetworkGone);
+    world.hear(Input::Answered);
+    assert_eq!(world.says(), "people");
+}

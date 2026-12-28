@@ -30,7 +30,7 @@ pub(super) struct Room {
 /// A room that is switched on.
 pub(super) struct On {
     /// It went on because it had waited for the longest time there is, and not because it had what
-    /// it waited for. So that is not waited for again until the room was off.
+    /// it waited for. So it does not wait for that, until it has it or was off.
     pub(super) waited_long_enough: bool,
 }
 
@@ -59,13 +59,15 @@ pub(super) struct Failed {
     in_a_row: usize,
     /// When the last one came.
     pub(super) at: Instant,
+    /// [`super::Rules::answers`] when it came.
+    pub(super) answers: u64,
     /// When the message is tried again. `None`: the pause was lifted.
     pub(super) until: Option<Instant>,
 }
 
 impl Room {
     /// A message failed at `now`: how long the room waits depends on how often it did before.
-    pub(super) fn fails(&mut self, now: Instant, pauses: &[Duration]) {
+    pub(super) fn fails(&mut self, now: Instant, answers: u64, pauses: &[Duration]) {
         let in_a_row = match &self.failed {
             Some(before) if self.has_just_failed(now) => before.in_a_row + 1,
             Some(_) | None => 1,
@@ -74,8 +76,13 @@ impl Room {
         self.failed = Some(Failed {
             in_a_row,
             at: now,
+            answers,
             until: Some(now + pause.copied().unwrap_or_default()),
         });
+    }
+
+    pub(super) fn has_waited_long_enough(&self) -> bool {
+        self.on.as_ref().is_some_and(|on| on.waited_long_enough)
     }
 
     /// Whether the next failure counts as one more in the same row.

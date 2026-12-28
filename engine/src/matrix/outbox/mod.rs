@@ -44,6 +44,8 @@
 //! - After a start the store names only the rooms where a message waits. One that has nothing but an
 //!   edit or a reaction left, whose message was sent right before the app was killed, is not among
 //!   them. It goes on with the next message there.
+//! - While the sync is down, the members of a room are asked for once and not with every message, as
+//!   that costs everybody new keys. Who joins after that can read only what is sent after the return.
 //! - What does not go through a send queue (forwarding, the end of a poll) is not switched here.
 //!
 //! # Where to find what

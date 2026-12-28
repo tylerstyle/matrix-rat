@@ -118,7 +118,8 @@ const TOGETHER: [Row; 36] = [
     (Paused, Failed,   "paused", ["failed", "people"],  ["paused", "people"]),
     (Paused, Down,     "paused", ["down", "people"],    ["paused", "people"]),
     (Paused, List,     "paused", ["list", "people"],    ["paused", "people"]),
-    (Paused, Devices,  "paused", ["people", "goes"],    ["paused", "goes"]),
+    // After a pause the members are looked at as well.
+    (Paused, Devices,  "paused", ["people", "people"],  ["paused", "people"]),
     (Paused, Members,  "paused", ["people", "people"],  ["paused", "people"]),
     (Paused, Blocked,  "paused", ["people", "people"],  ["paused", "people"]),
 
@@ -131,12 +132,13 @@ const TOGETHER: [Row; 36] = [
 
     (Down, List,       "down",   ["list", "people"],    ["down", "people"]),
     // Who was asked for in an outage is asked for again after it.
-    (Down, Devices,    "down",   ["people", "goes"],    ["down", "people"]),
+    (Down, Devices,    "down",   ["people", "people"],  ["down", "people"]),
     (Down, Members,    "down",   ["people", "people"],  ["down", "people"]),
     (Down, Blocked,    "down",   ["people", "people"],  ["down", "people"]),
 
     (List, Devices,    "list",   ["people", "people"],  ["list", "people"]),
-    (List, Members,    "list",   ["people", "goes"],    ["list", "goes"]),
+    // Nor is it enough to have looked at the members in a list that was out of date.
+    (List, Members,    "list",   ["people", "goes"],    ["list", "people"]),
     (List, Blocked,    "list",   ["people", "people"],  ["list", "people"]),
 
     (Devices, Members, "people", ["people", "goes"],    ["people", "goes"]),
