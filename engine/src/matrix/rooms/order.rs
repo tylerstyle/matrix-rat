@@ -681,6 +681,30 @@ async fn a_message_that_came_back_is_changed_by_its_number_in_the_queue_too() {
     assert_eq!(taken[0]["m.relates_to"]["event_id"], CAME.0);
 }
 
+/// The send queue keeps no more than the last news. The app may hold a change of a message whose
+/// news was missed, and would never find that message again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_that_went_out_unheard_is_told_of_once_the_timeline_shows_it() {
+    for missed in [false, true] {
+        let mut stage = Stage::new().await;
+        if missed {
+            stage.timelines.went.misses_news();
+        }
+        stage.timelines.handle(opens()).await;
+        let mut told = Vec::new();
+        loop {
+            let next = tokio::time::timeout(Duration::from_secs(20), stage.events.recv()).await;
+            match next.expect("the room opens").expect("it goes on") {
+                MatrixEvent::MessageWent { number, event_id } => told.push((number, event_id)),
+                MatrixEvent::Timeline { messages, .. } if !messages.is_empty() => break,
+                _ => {}
+            }
+        }
+        let came = (CAME.1.to_owned(), CAME.0.to_owned());
+        assert_eq!(told, if missed { vec![came] } else { Vec::new() });
+    }
+}
+
 /// The first is written while the room is being opened, the second right as it is open.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_text_written_while_the_room_opens_goes_out_before_the_next() {

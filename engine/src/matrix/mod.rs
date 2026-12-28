@@ -3614,6 +3614,7 @@ impl Worker {
                 // A message or files: there is no session to send them in, and they
                 // go back to their conversation.
                 command @ (MatrixCmd::Send { .. }
+                | MatrixCmd::Edit { .. }
                 | MatrixCmd::SendFiles { .. }
                 | MatrixCmd::BigUpload(BigUploadCmd::Start { .. })
                 | MatrixCmd::InThread { .. }) => {
@@ -11813,6 +11814,12 @@ mod tests {
             reply_to: None,
             noted: Vec::new(),
         };
+        let change = |send: u64| MatrixCmd::Edit {
+            send,
+            room_id: "!room:localhost".into(),
+            item: ItemRef::Event("$ours:localhost".into()),
+            message: crate::format::parse("better"),
+        };
         let in_thread = |command: MatrixCmd| MatrixCmd::InThread {
             root: "$root:localhost".into(),
             command: Box::new(command),
@@ -11827,6 +11834,9 @@ mod tests {
                         | MatrixEvent::FilesNotSent { send, reason } => {
                             assert_eq!(reason, "Could not send: not connected");
                             answered.push(format!("not sent {send}"));
+                        }
+                        MatrixEvent::EditNotSent { send, .. } => {
+                            answered.push(format!("not changed {send}"));
                         }
                         MatrixEvent::BigUpload(update) => {
                             assert_eq!(
@@ -11851,6 +11861,8 @@ mod tests {
         handle.send(in_thread(send(6)));
         handle.send(files(7));
         handle.send(in_thread(files(8)));
+        handle.send(change(11));
+        handle.send(in_thread(change(12)));
         handle.send(MatrixCmd::BigUpload(BigUploadCmd::Start {
             metadata: Metadata::Keep,
             upload: 1,
@@ -11861,12 +11873,14 @@ mod tests {
             reply_to: None,
         }));
         assert_eq!(
-            answers(&mut events, 5).await,
+            answers(&mut events, 7).await,
             [
                 "not sent 5",
                 "not sent 6",
                 "not sent 7",
                 "not sent 8",
+                "not changed 11",
+                "not changed 12",
                 "upload 1 failed"
             ]
         );

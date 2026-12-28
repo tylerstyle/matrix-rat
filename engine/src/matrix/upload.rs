@@ -29,6 +29,8 @@ use crate::picture_metadata::Metadata;
 use crate::rt::{self, JoinSet};
 use crate::text::{sanitize_line, truncate};
 use crate::upload::{self, NotReady, Prepared};
+#[cfg(not(target_family = "wasm"))]
+use crate::user_fs::UserPathError;
 
 /// How long sending waits to learn the server's size limit before going without.
 const LIMIT_WAIT: Duration = Duration::from_secs(5);
@@ -183,8 +185,9 @@ pub(super) fn prepare(
 
 /// Why one of `files`, a picture, cannot go with its metadata removed: the first there is.
 /// Looked at before the first of several is sent, as all of them are to stay in the
-/// composer then, and not only those from that one on. Each is looked at again when its
-/// turn comes; what else may be wrong with one is found then.
+/// composer then, and not only those from that one on. So they do where the look takes too
+/// long, as making it ready would. Each is looked at again when its turn comes; what else may
+/// be wrong with one is found then.
 async fn refused_for_metadata(
     files: &[OutgoingFile],
     limit: Option<u64>,
@@ -194,11 +197,13 @@ async fn refused_for_metadata(
     #[cfg(target_family = "wasm")]
     let _ = (limit, limits);
     for file in files {
+        #[cfg(not(target_family = "wasm"))]
+        let too_long = || Err(UserPathError::SlowDecode.of_file(&told_of(file, VOICE_TOLD)));
         let looked = match &file.source {
             #[cfg(not(target_family = "wasm"))]
             Source::Path(path) => {
                 let file = path.clone();
-                crate::user_fs::run_user_path_read_in_turn(
+                let looks = crate::user_fs::run_user_path_read_in_turn(
                     path.clone(),
                     crate::user_fs::ReadBounds::for_upload(limits.reading, limits.decoding),
                     move |progress| {
@@ -207,34 +212,39 @@ async fn refused_for_metadata(
                             limit,
                             || progress.opened(),
                             |n| progress.bytes(n),
+                            || progress.decoding(),
                         )
                     },
-                )
-                .await
-                .unwrap_or(Ok(()))
+                );
+                match looks.await {
+                    Ok(looked) => looked.map_err(|why| why.told()),
+                    Err(UserPathError::SlowDecode) => too_long(),
+                    Err(_) => Ok(()),
+                }
             }
             #[cfg(not(target_family = "wasm"))]
             Source::Bytes { .. } => {
                 let source = file.source.clone();
                 let looks =
                     tokio::task::spawn_blocking(move || upload::bytes_can_be_cleaned(&source));
-                // (Nothing of what took too long is said here: that is found when its turn
-                // comes.)
                 match rt::timeout(limits.decoding, looks).await {
-                    Ok(Ok(looked)) => looked,
-                    Ok(Err(_)) | Err(_) => Ok(()),
+                    Ok(Ok(looked)) => looked.map_err(|why| why.told()),
+                    Ok(Err(_)) => Ok(()),
+                    Err(_) => too_long(),
                 }
             }
             // The browser has the page's thread only: the work is done in place.
             #[cfg(target_family = "wasm")]
             Source::Path(_) => Ok(()),
             #[cfg(target_family = "wasm")]
-            Source::Bytes { .. } => upload::bytes_can_be_cleaned(&file.source),
+            Source::Bytes { .. } => {
+                upload::bytes_can_be_cleaned(&file.source).map_err(|why| why.told())
+            }
             // Never among them: sent in slices (`super::big_upload`).
             Source::Picked(_) => Ok(()),
         };
         if let Err(why) = looked {
-            return Some(why.told());
+            return Some(why);
         }
     }
     None
@@ -501,7 +511,7 @@ impl Batch {
         limit: Option<u64>,
     ) -> Option<Result<(), String>> {
         let limits = turn.limits();
-        turn.at(Step::Reading(upload::told_name_of(&file.source)));
+        turn.at(Step::Reading(told_of(&file, VOICE_TOLD_WITHIN)));
         let ready = turn.ready(self.make_ready(file, limit, limits)).await?;
         let (told, source, mime, config) = match ready {
             Ok(ready) => ready,
@@ -554,7 +564,7 @@ impl Batch {
         let prepare = Arc::clone(&self.prepare);
         #[cfg(not(target_family = "wasm"))]
         let ready = {
-            let name = upload::told_name_of(&file.source);
+            let name = told_of(&file, VOICE_TOLD);
             match &file.source {
                 Source::Path(path) => crate::user_fs::run_user_path_read_in_turn(
                     path.clone(),
@@ -569,7 +579,7 @@ impl Batch {
                     // (Nobody waits any more for what comes of it later.)
                     rt::timeout(limits.decoding, ready)
                         .await
-                        .map_err(|_| crate::user_fs::UserPathError::SlowDecode.of_file(&name))?
+                        .map_err(|_| UserPathError::SlowDecode.of_file(&name))?
                         .map_err(|err| {
                             tracing::warn!(why = %logsafe::kind(&err), "preparing a file for sending failed");
                             format!("{name} could not be sent")
@@ -596,6 +606,15 @@ impl Batch {
                 why.told()
             }
         })
+    }
+}
+
+/// The name of `file` for the user. A recording's file has one of this app's making, and is
+/// called `voice`.
+fn told_of(file: &OutgoingFile, voice: &str) -> String {
+    match file.voice {
+        Some(_) => voice.to_owned(),
+        None => upload::told_name_of(&file.source),
     }
 }
 

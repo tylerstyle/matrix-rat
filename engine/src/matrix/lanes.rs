@@ -322,8 +322,11 @@ impl Lanes {
         let waited: Vec<Piece> = {
             let mut rooms = self.rooms();
             self.shared.stopped.send_replace(true);
-            let waiting = rooms.values_mut().map(|lane| &mut lane.waiting);
-            waiting.flat_map(std::mem::take).collect()
+            let waiting = rooms.values_mut().map(|lane| {
+                lane.changed.notify_one();
+                std::mem::take(&mut lane.waiting)
+            });
+            waiting.flatten().collect()
         };
         // The last first: each text comes back above those that are back already. (The first of
         // each lane is no longer among them. It ends by itself, after these.)

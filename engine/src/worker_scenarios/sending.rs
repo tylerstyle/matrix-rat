@@ -57,9 +57,15 @@ pub(crate) async fn sends_in_order(
             noted: Vec::new(),
         });
         app.worker.send(send(3, text(then), None));
-        for what in ["the answer", "the picture", "the text"] {
+        for (number, what) in [(1, "the answer"), (2, "the picture"), (3, "the text")] {
             let queued = app.until("what was sent to be on its way", |event| match event {
-                MatrixEvent::TextQueued(_) | MatrixEvent::FilesSent(_) => Some(Ok(())),
+                MatrixEvent::TextQueued(sent) | MatrixEvent::FilesSent(sent) => {
+                    let its = sent == number;
+                    Some(
+                        its.then_some(())
+                            .ok_or(format!("number {sent} came for {what}")),
+                    )
+                }
                 MatrixEvent::TextNotSent { .. }
                 | MatrixEvent::TextUnsure(_)
                 | MatrixEvent::FilesNotSent { .. }
@@ -86,8 +92,10 @@ pub(crate) async fn sends_in_order(
             .find(|(body, _)| *body == all[0])
             .and_then(|(_, to)| to.clone());
         let came: Vec<&str> = came.iter().map(|(body, _)| body.as_str()).collect();
-        if came != all || answers != Some(asked) {
-            wrong.push(format!("round {round}: {came:?}"));
+        if came != all || answers.as_ref() != Some(&asked) {
+            wrong.push(format!(
+                "round {round}: {came:?}, answering {answers:?} instead of {asked}"
+            ));
         }
     }
     // Nothing came twice, later.

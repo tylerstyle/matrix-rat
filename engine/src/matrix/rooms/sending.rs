@@ -130,7 +130,10 @@ impl Timelines {
     ) {
         let new = match new {
             Ok(new) => new,
-            Err(err) => return answer.refuse(format!("{err:#}")),
+            Err(err) => {
+                tracing::warn!(why = %logsafe::kind_any(&err), "a change cannot be sent");
+                return answer.refuse(format!("{err:#}"));
+            }
         };
         let went = self.went.clone();
         self.in_lane_shown(

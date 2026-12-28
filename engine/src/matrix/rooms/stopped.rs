@@ -29,7 +29,7 @@ const AFTER_IT: &str = "written after the login";
 const MOST: usize = 200;
 
 /// Holds the thread that works for the store.
-struct Held {
+pub(super) struct Held {
     /// Dropped or used, it lets go.
     go: mpsc::Sender<()>,
 }
@@ -46,7 +46,7 @@ fn hold() -> (Held, oneshot::Receiver<()>) {
 }
 
 impl Held {
-    async fn begin() -> Self {
+    pub(super) async fn begin() -> Self {
         let (held, holds) = hold();
         holds.await.unwrap();
         held
@@ -62,7 +62,7 @@ impl Held {
     }
 
     /// Lets the store go on, until it has done all it was given.
-    async fn end(self) {
+    pub(super) async fn end(self) {
         drop(self);
         tokio::task::spawn_blocking(|| ()).await.unwrap();
         others_go_on().await;
@@ -287,7 +287,7 @@ async fn stopped_after(pieces: usize, what: What, end: End, root: &Path) -> Came
 }
 
 /// Runs `future` with one thread for the store and one for everything else.
-fn with_a_slow_store<T>(future: impl Future<Output = T>) -> T {
+pub(super) fn with_a_slow_store<T>(future: impl Future<Output = T>) -> T {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(1)

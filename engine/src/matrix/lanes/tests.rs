@@ -484,3 +484,24 @@ async fn all_that_one_piece_loads_has_one_limit_together() {
     let why = second.unwrap().unwrap_err().to_string();
     assert_eq!(why, "it could not be loaded in time");
 }
+
+/// While the first is still being written, as long as that may take.
+#[tokio::test]
+async fn what_a_stop_gives_up_is_not_said_to_wait_any_more() {
+    let mut stage = Stage::new().await;
+    let limits = stage.lanes.limits;
+    stage.lanes.set_limits(Limits {
+        stop: Duration::from_secs(60),
+        ..limits
+    });
+    let (go, _begun, first) = held();
+    stage.writes(1, HERE, first);
+    stage.writes(2, HERE, async {});
+    let waiting = stage.waits().await.expect("both wait");
+    assert_eq!(waiting.messages, [(None, 2)]);
+    stage.lanes.stop_now();
+    let waiting = stage.waits().await.expect("the first is being written");
+    assert_eq!(waiting.messages, [(None, 1)]);
+    go.send(()).unwrap();
+    assert_eq!(stage.waits().await, None);
+}
