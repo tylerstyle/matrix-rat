@@ -12,7 +12,8 @@
 //! notices that for the keys that came since `serve` was started.
 
 use std::collections::VecDeque;
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{BuildHasher, Hash, RandomState};
+use std::sync::LazyLock;
 
 use super::proto::Refusal;
 
@@ -53,11 +54,13 @@ impl RetryKey {
     }
 }
 
-/// `what` as one number, by which it is known again.
+/// What the marks are made with: chosen anew at every start, so that nobody who sees a mark
+/// can try out what it was made of.
+static SECRET: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+
+/// `what` as one number, by which it is known again until `serve` ends.
 pub fn mark(what: impl Hash) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    what.hash(&mut hasher);
-    hasher.finish()
+    SECRET.hash_one(what)
 }
 
 /// What the last [`KEPT`] keys were used for, newest first: a mark of each key in its room,
@@ -125,6 +128,16 @@ mod tests {
     #[test]
     fn debug_shows_nothing_of_a_retry_key() {
         assert_eq!(format!("{:?}", key("launch-codes")), "RetryKey");
+    }
+
+    /// A hash that is the same in every program could be made of a guess, and compared.
+    #[test]
+    fn a_mark_can_be_made_here_only() {
+        use std::hash::{DefaultHasher, Hasher};
+        let mut open = DefaultHasher::new();
+        "hello".hash(&mut open);
+        assert_ne!(mark("hello"), open.finish());
+        assert_eq!(mark("hello"), mark("hello"));
     }
 
     #[test]
