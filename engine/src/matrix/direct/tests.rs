@@ -1,5 +1,6 @@
 //! The door on its own, and with the real worker each thing that asks there before it goes out.
 
+mod answers;
 mod door;
 mod fence;
 mod offline;

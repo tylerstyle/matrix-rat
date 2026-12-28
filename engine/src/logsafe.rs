@@ -49,6 +49,9 @@ pub const TIMED_OUT: Why = Why::Word("timed out");
 /// there.
 pub const PLAIN_HTTP: Why = Why::Network("the server points to an unencrypted address");
 
+/// The server could not be reached. (The browser does not tell it from other failures.)
+pub const NO_CONNECTION: Why = Why::Network("no connection");
+
 /// When nothing in the error is known.
 const OTHER: Why = Why::Word("other");
 
@@ -516,10 +519,11 @@ fn network(err: &matrix_sdk::reqwest::Error) -> Why {
     // reqwest in the browser (over `fetch`) does not tell a failed connection apart.
     #[cfg(target_family = "wasm")]
     let connect = false;
+    if connect && !err.is_timeout() {
+        return NO_CONNECTION;
+    }
     Why::Network(if err.is_timeout() {
         "timed out"
-    } else if connect {
-        "no connection"
     } else if err.is_body() || err.is_decode() {
         "broken answer"
     } else {

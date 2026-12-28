@@ -20,6 +20,8 @@
 //! And they are sent through [`Door::send`], which gives them up when the fence goes up: the page
 //! that has the place now would find its stores written to by this one.
 //!
+//! What the user is told if it fails, and what a second try needs then, is in `tries`.
+//!
 //! What this does not close:
 //! - A pause does not stop what is on its way already. A file is sent by the SDK in one go, upload
 //!   and message, so the message may go out after a pause that began during the upload.
@@ -47,16 +49,26 @@ use super::Unfenced;
 use super::late_devices::{self, LateDevices};
 use super::late_members::{self, LateMembers, may_be_encrypted};
 use super::left::LeftRooms;
+use super::requests;
 use crate::rt;
 use crate::time::Instant;
 
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests;
+mod tries;
+
+pub use tries::{Attempt, DirectSend};
+pub(super) use tries::{NotSent, Try, Way};
 
 /// How long the end of a pause is waited for before what is left of the patience is looked at
 /// again. (Counted in such steps: the clock goes on while the browser has a page frozen, and nobody
 /// could use that time.)
 const PAUSE_STEP: Duration = Duration::from_millis(250);
+
+/// How long a message waits at most until it is known for whom it is encrypted: for the room list
+/// as long as the send queues do, and then for the devices.
+pub(super) const PATIENCE: Duration =
+    Duration::from_secs(super::LIST_PATIENCE.as_secs() + late_devices::ANSWER.as_secs());
 
 /// Why something does not go out now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +102,16 @@ pub(super) enum GivenUp {
     Fenced,
     /// No answer came in time.
     TimedOut,
+}
+
+impl GivenUp {
+    /// For the user: it may be `done`.
+    pub(super) fn in_words(self, done: &'static str) -> String {
+        match self {
+            Self::TimedOut => requests::unsure(done),
+            Self::Fenced => format!("It is not known whether {done}: {}", Blocked::Fenced),
+        }
+    }
 }
 
 /// What the session loop tells of the session.
@@ -167,6 +189,19 @@ impl Default for Door {
 }
 
 impl Door {
+    /// Open, and looks at the lists of members that `late_members` knows of.
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(super) fn that_looks_at(late_members: LateMembers) -> Self {
+        let left = LeftRooms::default();
+        Self::new(
+            None,
+            late_members,
+            LateDevices::default(),
+            left,
+            Unfenced::never(),
+        )
+    }
+
     /// For a session with this room `list`, begun now, which is waited for so long.
     pub(super) fn new(
         list: Option<(Arc<RoomListService>, Duration)>,

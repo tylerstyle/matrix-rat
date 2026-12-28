@@ -587,10 +587,9 @@ impl LateMembers {
         list.is_none_or(|(list, _)| matches!(list.state().get(), ListState::Running))
     }
 
-    /// Before something is encrypted in `room` that does not go through its send queue (what an
-    /// agent sends, a forwarded message): shortly after the start it waits for the room list, as
-    /// the queues do. (A reaction is not encrypted, and needs no look. Declining a call does not
-    /// wait: [`Self::look`].)
+    /// Before an agent sends something that is encrypted in `room`: shortly after the start it waits
+    /// for the room list, as the send queues do. (A reaction is not encrypted, and needs no look.)
+    #[cfg(not(target_family = "wasm"))]
     pub(super) async fn before_sending(&self, room: &Room) {
         if let Some((list, until)) = &self.list {
             let left = until.saturating_duration_since(Instant::now());

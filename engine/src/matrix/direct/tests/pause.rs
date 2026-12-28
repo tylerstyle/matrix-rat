@@ -10,7 +10,6 @@ use crate::matrix::{MatrixCmd, MatrixEvent};
 /// A forward already in flight when the worker pauses must not send while paused, and must
 /// still go out once after `ResumeSync`.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "a forward does not wait for the end of a pause yet"]
 async fn forward_waits_when_paused_mid_flight() {
     let stage = Stage::new("forward-paused", true, true).await;
     let (handle, mut events) = stage.log_in(false).await;
@@ -20,6 +19,7 @@ async fn forward_waits_when_paused_mid_flight() {
         from_room_id: SRC.to_owned(),
         event_id: SRC_REMOTE.to_owned(),
         to_room_id: ROOM.to_owned(),
+        number: None,
     });
     stage
         .until("forward event fetch", || {
@@ -62,7 +62,6 @@ async fn forward_waits_when_paused_mid_flight() {
 /// Ending a poll already waiting for an in-flight vote must not send while paused, and must
 /// still go out once after `ResumeSync`.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "the end of a poll does not wait for the end of a pause yet"]
 async fn end_of_poll_waits_when_paused_mid_flight() {
     let stage = Stage::new("poll-paused", false, false).await;
     let (handle, events) = stage.log_in(true).await;
@@ -81,6 +80,7 @@ async fn end_of_poll_waits_when_paused_mid_flight() {
     handle.send(MatrixCmd::EndPoll {
         room_id: ROOM.to_owned(),
         poll_event_id: POLL.to_owned(),
+        number: None,
     });
     tokio::time::sleep(Duration::from_millis(200)).await;
     stage.pause_sync(&handle).await;

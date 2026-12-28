@@ -131,6 +131,7 @@ pub use devices::{
     BackupUpload, DevicesCmd, DevicesEvent, ServerBackup, Session, SessionList, SessionTrust,
     SignOutOutcome,
 };
+pub use direct::{Attempt, DirectSend};
 #[cfg(any(test, feature = "fuzzing"))]
 pub use directory::PreviewJoinRule;
 pub use directory::{DirectoryPage, PreviewMembership, PublicRoom, RoomPreview};
@@ -385,6 +386,8 @@ pub enum MatrixCmd {
     EndPoll {
         room_id: String,
         poll_event_id: String,
+        /// Of an earlier try that may be at the server: [`MatrixEvent::MayBeThere`].
+        number: Option<String>,
     },
     /// Lazily loads MSC2545 / Matrix 1.19 image packs for the session and `room_id`.
     EnsureEmotePacks {
@@ -433,6 +436,8 @@ pub enum MatrixCmd {
         from_room_id: String,
         event_id: String,
         to_room_id: String,
+        /// Of an earlier try that may be at the server: [`MatrixEvent::MayBeThere`].
+        number: Option<String>,
     },
     /// Try again to send whatever of the message failed: the message itself, our edit
     /// of it, our deletion of it, our reactions to it.
@@ -1762,6 +1767,9 @@ pub enum MatrixEvent {
         to_room_name: String,
         result: Result<(), String>,
     },
+    /// Something that failed may be at the server all the same: a second try needs its number.
+    /// The words for the user come after it.
+    MayBeThere(Attempt),
     /// An answer to a [`MatrixCmd::Devices`], or news for the sessions popup.
     Devices(DevicesEvent),
     /// An answer to a [`MatrixCmd::Keywords`], or the list for the keywords popup.
@@ -2272,6 +2280,7 @@ impl MatrixEvent {
             Self::ForwardResult {
                 to_room_id, result, ..
             } => ("ForwardResult", vec![id(to_room_id), ok(result.is_ok())]),
+            Self::MayBeThere(attempt) => ("MayBeThere", vec![Some(format!("{attempt:?}"))]),
             Self::Devices(event) => ("Devices", vec![Some(format!("{event:?}"))]),
             Self::Keywords(event) => ("Keywords", vec![Some(format!("{event:?}"))]),
             Self::Push(event) => ("Push", vec![Some(format!("{event:?}"))]),
@@ -4122,6 +4131,7 @@ impl Worker {
         .with_write_fence(std::sync::Arc::clone(&self.fenced))
         .with_bridges(bridges.clone(), bridge_fetcher.clone())
         .with_late_members(late_members.clone())
+        .with_door(door.clone())
         .with_unfenced(self.unfenced.clone())
         .with_read_here(read_here)
         .with_queues(send_retries.asks());
@@ -5593,7 +5603,7 @@ fn refuse_command_during_restart(command: MatrixCmd, events: &crate::matrix::Mat
             let _ = events.send(MatrixEvent::ForwardResult {
                 to_room_id,
                 to_room_name: String::new(),
-                result: Err(RESTARTING.to_owned()),
+                result: Err("Could not forward that message: the connection restarts".to_owned()),
             });
         }
         MatrixCmd::DeclineCall { room_id, event_id } => {
@@ -8939,6 +8949,16 @@ mod tests {
             event_id: "$event:example.org".into(),
         };
         assert_eq!(format!("{event:?}"), "MessageWent");
+        let forward = DirectSend::Forward {
+            from_room_id: "!room:example.org".into(),
+            event_id: "$event:example.org".into(),
+            to_room_id: "!other:example.org".into(),
+        };
+        let event = MatrixEvent::MayBeThere(Attempt {
+            send: forward,
+            number: "a number".into(),
+        });
+        assert_eq!(format!("{event:?}"), "MayBeThere(Attempt(Forward))");
         let event = MatrixEvent::DraftNotSaved {
             room_id: "!room:example.org".into(),
             thread: Some("$root:example.org".into()),
@@ -10798,6 +10818,7 @@ mod tests {
                             handle.send(MatrixCmd::EndPoll {
                                 room_id,
                                 poll_event_id,
+                                number: None,
                             });
                         } else if poll.ended && sticker_seen {
                             assert_eq!(poll.winner_max(), 1);

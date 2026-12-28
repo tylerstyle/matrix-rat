@@ -11,6 +11,7 @@ use tokio::sync::Semaphore;
 
 use super::*;
 use crate::matrix::agent::{Agent, AgentCmd, AgentEvent};
+use crate::matrix::direct::Door;
 use crate::matrix::left::testing::BOB;
 use crate::matrix::rooms::tests::{
     fake_client_with_cache, in_memory, live_timelines_of, timeline_where,
@@ -529,7 +530,9 @@ async fn the_end_of_a_poll_asks_for_the_list_while_the_queue_is_held() {
     late.list = Some((Arc::new(rooms), Instant::now()));
     let (timelines, mut events, _watches) =
         live_timelines_of(room.client(), &crate::matrix::left::LeftRooms::default());
-    let mut timelines = timelines.with_late_members(late.clone());
+    let mut timelines = timelines
+        .with_late_members(late.clone())
+        .with_door(Door::that_looks_at(late.clone()));
     timelines
         .handle(MatrixCmd::OpenRoom {
             room_id: ROOM.to_owned(),
@@ -546,6 +549,7 @@ async fn the_end_of_a_poll_asks_for_the_list_while_the_queue_is_held() {
         .handle(MatrixCmd::EndPoll {
             room_id: ROOM.to_owned(),
             poll_event_id: "$poll:localhost".to_owned(),
+            number: None,
         })
         .await;
     let sent = || {

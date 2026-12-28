@@ -36,7 +36,6 @@ fn room_summary(id: &str, name: &str) -> RoomSummary {
 /// worker) must refuse at once with a toast before the picker opens and on room choice, while
 /// `NoAnswer` still opens the picker.
 #[test]
-#[ignore = "the app does not look at the connection before a forward yet"]
 fn forward_while_offline_refuses_immediately() {
     let (handle, mut commands) = MatrixHandle::for_test();
     let mut app = App::new(&Config::default(), PathBuf::new(), Some(handle));

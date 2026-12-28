@@ -108,11 +108,15 @@ pub(super) fn member_event(user: &str, membership: &str) -> Value {
     event
 }
 
-pub(super) fn member_list(people: &[(&str, &str)]) -> String {
-    let chunk: Vec<Value> = people
-        .iter()
-        .map(|(user, state)| member_event(user, state))
-        .collect();
+/// The list of members of `room` as a server answers it. (Each event names the room, or the SDK
+/// passes it over.)
+pub(super) fn member_list(room: &str, people: &[(&str, &str)]) -> String {
+    let in_room = |(user, membership): &(&str, &str)| {
+        let mut event = member_event(user, membership);
+        event["room_id"] = json!(room);
+        event
+    };
+    let chunk: Vec<Value> = people.iter().map(in_room).collect();
     json!({ "chunk": chunk }).to_string()
 }
 
@@ -369,11 +373,12 @@ impl Stage {
             Box::new(move |request| {
                 let path = request.path.as_str();
                 if path.ends_with("/members") {
+                    let room = if path.contains(SRC) { SRC } else { ROOM };
                     let mut people = vec![(fake::ME, "join")];
-                    if path.contains(ROOM) && now.came.load(Ordering::SeqCst) {
+                    if room == ROOM && now.came.load(Ordering::SeqCst) {
                         people.push((BOB, "join"));
                     }
-                    let body = member_list(&people);
+                    let body = member_list(room, &people);
                     return Some(if now.late_lists.load(Ordering::SeqCst) {
                         fake::Reply::Late(body)
                     } else {
@@ -508,7 +513,11 @@ impl Stage {
                 }
                 false
             },
-            |app| caught_up.get() && app.rooms.len() >= 2,
+            // (The names come a moment after the rooms, and a room is chosen by its name.)
+            |app| {
+                let named = |name| app.rooms.iter().any(|room| room.name == name);
+                caught_up.get() && named("Source") && named("Target")
+            },
         )
         .await;
         (app, events)

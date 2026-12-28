@@ -13,7 +13,8 @@ use super::stage::*;
 use crate::action::Action;
 use crate::app::App;
 use crate::input::{InputEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use crate::matrix::{MatrixEvent, MatrixEventRx};
+use crate::matrix::verify::tests::wait_for;
+use crate::matrix::{MatrixCmd, MatrixEvent, MatrixEventRx};
 use crate::menu::Run;
 use crate::modal::Modal;
 
@@ -116,7 +117,6 @@ async fn open_room_for_poll(stage: &Stage) -> (App, MatrixEventRx) {
 
 /// Retrying a forward through `App` after a lost server answer must reuse the transaction id.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "a forward does not remember its number yet"]
 async fn forward_retried_after_lost_answer_reuses_transaction_id() {
     let stage = Stage::new("forward-retry-txn", false, false).await;
     let (mut app, mut events) = open_src_for_forward(&stage).await;
@@ -227,9 +227,28 @@ async fn forward_retried_after_refusal_uses_new_transaction_id() {
     );
 }
 
+/// The number is that of the message, also of a file that is uploaded anew for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_is_forwarded_with_the_number_of_the_try_before() {
+    let stage = Stage::new("forward-file-txn", true, false).await;
+    let (handle, mut events) = stage.log_in(false).await;
+    stage.take_txns();
+    handle.send(MatrixCmd::Forward {
+        from_room_id: SRC.to_owned(),
+        event_id: SRC_MEDIA.to_owned(),
+        to_room_id: ROOM.to_owned(),
+        number: Some("the-number".to_owned()),
+    });
+    wait_for(&mut events, "the file is forwarded", |ev| {
+        matches!(ev, MatrixEvent::ForwardResult { result: Ok(()), .. })
+    })
+    .await;
+    assert_eq!(stage.take_txns(), ["the-number"]);
+    stop(handle, events).await;
+}
+
 /// Retrying a poll end through `App` after a lost server answer must reuse the transaction id.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "the end of a poll does not remember its number yet"]
 async fn end_of_poll_retried_after_lost_answer_reuses_transaction_id() {
     let stage = Stage::new("poll-retry-txn", false, false).await;
     let (mut app, mut events) = open_room_for_poll(&stage).await;

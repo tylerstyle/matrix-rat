@@ -82,7 +82,6 @@ async fn agent_upload_held_when_fenced_sends_nothing() {
 /// when the write fence goes up, must give up at once and send no room event even after the
 /// fence comes down.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "the upload of a forward is not given up at the write fence yet"]
 async fn forward_upload_held_when_fenced_sends_nothing() {
     let stage = Stage::new("forward-upload-fence", true, true).await;
     let (handle, mut events) = stage.log_in(false).await;
@@ -91,6 +90,7 @@ async fn forward_upload_held_when_fenced_sends_nothing() {
         from_room_id: SRC.to_owned(),
         event_id: SRC_MEDIA.to_owned(),
         to_room_id: ROOM.to_owned(),
+        number: None,
     });
     stage
         .until("forward media upload started", || {

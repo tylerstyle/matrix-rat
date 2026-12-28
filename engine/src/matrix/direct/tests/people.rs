@@ -11,7 +11,6 @@ use crate::matrix::{MatrixCmd, MatrixEvent};
 
 /// After an outage, forwarding into an encrypted room asks for new devices first.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "a forward does not ask for new devices yet"]
 async fn forward_asks_for_new_devices_after_an_outage() {
     let stage = Stage::new("forward-devices", true, true).await;
     stage.turns.late_lists.store(true, Ordering::SeqCst);
@@ -23,6 +22,7 @@ async fn forward_asks_for_new_devices_after_an_outage() {
         from_room_id: SRC.to_owned(),
         event_id: SRC_TEXT.to_owned(),
         to_room_id: ROOM.to_owned(),
+        number: None,
     });
     stage
         .until("forwarded event", || {
@@ -43,7 +43,6 @@ async fn forward_asks_for_new_devices_after_an_outage() {
 
 /// After an outage, ending a poll in an encrypted room asks for new devices first.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "the end of a poll does not ask for new devices yet"]
 async fn end_of_poll_asks_for_new_devices_after_an_outage() {
     let stage = Stage::new("poll-devices", true, true).await;
     stage.turns.late_lists.store(true, Ordering::SeqCst);
@@ -54,6 +53,7 @@ async fn end_of_poll_asks_for_new_devices_after_an_outage() {
     handle.send(MatrixCmd::EndPoll {
         room_id: ROOM.to_owned(),
         poll_event_id: POLL.to_owned(),
+        number: None,
     });
     stage
         .until("poll end event", || {
@@ -108,7 +108,6 @@ async fn agent_send_asks_for_new_devices_after_an_outage() {
 /// Forwarding a file from a room that is not encrypted into one that is must check members
 /// after the download finishes, not only before.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "a forward looks at the members before its download only"]
 async fn forward_looks_at_members_after_media_download() {
     let stage = Stage::new("forward-after-dl", true, false).await;
     let (handle, mut events) = stage.log_in(true).await;
@@ -146,6 +145,7 @@ async fn forward_looks_at_members_after_media_download() {
         from_room_id: SRC.to_owned(),
         event_id: SRC_MEDIA.to_owned(),
         to_room_id: ROOM.to_owned(),
+        number: None,
     });
     stage
         .until("media download started", || {

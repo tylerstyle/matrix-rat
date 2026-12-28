@@ -3,7 +3,7 @@
 use super::{App, ComposeMode, Pane};
 use crate::input::{KeyCode, KeyModifiers};
 use crate::lineedit::{EditKeys, EditOutcome};
-use crate::matrix::MatrixCmd;
+use crate::matrix::{DirectSend, MatrixCmd};
 use crate::modal::{Modal, PollFormPopup, PollFormSlot, PollVotePopup};
 use crate::model::{ItemRef, Message, MsgKind, PollAnswer, PollInfo, SendState};
 
@@ -165,9 +165,14 @@ impl App {
         }
         // It is shown as ended once the server says so.
         self.show_toast("Ending the poll…");
+        let number = self.direct_retries.number_for(&DirectSend::PollEnd {
+            room_id: room_id.clone(),
+            poll_event_id: poll_event_id.clone(),
+        });
         self.send_matrix(MatrixCmd::EndPoll {
             room_id,
             poll_event_id,
+            number,
         });
     }
 
