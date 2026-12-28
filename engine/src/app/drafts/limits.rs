@@ -15,6 +15,7 @@
 use std::io;
 use std::path::Path;
 
+use super::accounts::owner_of;
 use super::{App, PendingDraft, PendingDraftsFile};
 use crate::storage::{self, Readers};
 
@@ -99,7 +100,7 @@ fn split(file: &PendingDraftsFile) -> serde_json::Result<(PendingDraftsFile, Pen
 }
 
 /// The name of a file beside `path`.
-fn beside(path: &Path, label: &str) -> io::Result<String> {
+pub(super) fn beside(path: &Path, label: &str) -> io::Result<String> {
     let name = path.file_name();
     let name = name.ok_or_else(|| io::Error::other("no file name"))?;
     Ok(format!("{}.{label}", name.to_string_lossy()))
@@ -114,15 +115,17 @@ fn is_there(path: &Path, bytes: &[u8]) -> bool {
 
 /// Gives the files with the drafts that earlier runs left out of `path` the name under which the
 /// user is told of them. How they are called now: none if there are none. For a start with the
-/// account of `path` only, which then tells ([`App::tell_of_drafts_not_back`]).
-pub fn keep_left_out_drafts(path: &Path) -> Vec<String> {
+/// account `user_id` only, which then tells ([`App::tell_of_drafts_not_back`]); those of another
+/// one wait for theirs. (Of a file that is too long to look into nobody knows, and it is told.)
+pub fn keep_left_out_drafts(path: &Path, user_id: &str) -> Vec<String> {
     let mut names = Vec::new();
     let (Ok(left_out), Ok(kept)) = (beside(path, LEFT_OUT), beside(path, KEPT)) else {
         return names;
     };
     storage::remove_written_halves(&path.with_file_name(&left_out));
     for there in storage::aside_names(path, &left_out) {
-        if !std::fs::symlink_metadata(&there).is_ok_and(|found| found.is_file()) {
+        let is_file = std::fs::symlink_metadata(&there).is_ok_and(|found| found.is_file());
+        if !is_file || owner_of(&there).is_some_and(|owner| owner != user_id) {
             continue;
         }
         let free = storage::free_name(path, &kept).ok_or_else(|| io::Error::other("no name left"));

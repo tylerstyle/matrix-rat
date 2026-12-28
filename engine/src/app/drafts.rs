@@ -3019,7 +3019,8 @@ impl App {
 
 /// Atomically writes `file` to `path` with owner-only (`0600`) permissions via
 /// [`crate::storage::write_whole`]. Never logs file paths, account IDs, or draft contents.
-/// What is more than a start reads back goes into a file beside it ([`limits`]).
+/// What is more than a start reads back goes into a file beside it ([`limits`]), and so does the
+/// file of another account that is there ([`accounts`]).
 #[cfg(not(target_family = "wasm"))]
 pub fn write_pending_drafts(path: &Path, file: &PendingDraftsFile) {
     if file.drafts.is_empty() || file.owner.is_empty() {
@@ -3034,6 +3035,7 @@ pub fn write_pending_drafts(path: &Path, file: &PendingDraftsFile) {
         );
         return;
     }
+    accounts::put_others_aside(path, &file.owner);
     let Ok(bytes) = limits::to_write(path, file) else {
         tracing::warn!("could not serialize pending offline drafts");
         return;
@@ -3078,7 +3080,8 @@ pub fn empty_pending_drafts_in_place(path: &Path, owner: &str) -> std::io::Resul
 /// Inspects and parses `pending-drafts.json` for `user_id` without following symlinks,
 /// reading at most [`limits::MAX_BYTES`] and one, and without deleting the file.
 /// Damaged or oversized files are set aside as `pending-drafts.json.damaged` (never
-/// deleted unread); newer versions and other accounts' files are left untouched.
+/// deleted unread); newer versions and other accounts' files are left untouched. If the file of
+/// `user_id` lies beside it, that takes its place first ([`accounts`]).
 #[cfg(not(target_family = "wasm"))]
 pub fn load_pending_drafts_for_user(path: &Path, user_id: &str) -> PendingDraftsLoad {
     use std::io::Read;
@@ -3099,6 +3102,7 @@ pub fn load_pending_drafts_for_user(path: &Path, user_id: &str) -> PendingDrafts
         }
     };
 
+    accounts::bring_back(path, user_id);
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -3163,11 +3167,15 @@ pub fn load_pending_drafts_for_user(path: &Path, user_id: &str) -> PendingDrafts
     PendingDraftsLoad::Ready(file.drafts)
 }
 
+#[cfg(not(target_family = "wasm"))]
+mod accounts;
 mod known;
 mod last;
 #[cfg(not(target_family = "wasm"))]
 mod limits;
 
+#[cfg(not(target_family = "wasm"))]
+pub use accounts::bring_back as bring_back_pending_drafts;
 #[cfg(not(target_family = "wasm"))]
 pub use limits::keep_left_out_drafts;
 

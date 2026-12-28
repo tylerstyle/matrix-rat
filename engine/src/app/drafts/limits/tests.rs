@@ -158,7 +158,7 @@ fn a_file_of_an_older_build_with_too_many_drafts_loses_none() {
     std::fs::write(&file, serde_json::to_vec(&all).unwrap()).unwrap();
     for _ in 0..2 {
         assert!(read(&file) == all.drafts[..MAX_DRAFTS]);
-        keep_left_out_drafts(&file);
+        keep_left_out_drafts(&file, ME);
         assert!(beside_it(&file, KEPT).drafts == all.drafts[MAX_DRAFTS..]);
         assert_eq!(files(&file), ["", ".kept"]);
     }
@@ -180,16 +180,29 @@ fn drafts_are_left_out_once_and_over_nothing() {
     assert!(beside_it(&file, "left-out.1").drafts == others.drafts[MAX_DRAFTS..]);
 
     // Both get the name that the user is told, once, and that is not written over either.
-    let told = keep_left_out_drafts(&file);
+    let told = keep_left_out_drafts(&file, ME);
     assert_eq!(
         told,
         ["pending-drafts.json.kept", "pending-drafts.json.kept.1"]
     );
-    assert!(keep_left_out_drafts(&file).is_empty());
+    assert!(keep_left_out_drafts(&file, ME).is_empty());
     write_pending_drafts(&file, &others);
-    assert_eq!(keep_left_out_drafts(&file), ["pending-drafts.json.kept.2"]);
+    assert_eq!(
+        keep_left_out_drafts(&file, ME),
+        ["pending-drafts.json.kept.2"]
+    );
     assert_eq!(files(&file), ["", ".kept", ".kept.1", ".kept.2"]);
     assert!(beside_it(&file, KEPT).drafts == all.drafts[MAX_DRAFTS..]);
+}
+
+/// Of what was left out only its own account is told.
+#[test]
+fn drafts_that_another_account_left_out_wait_for_it() {
+    let (_dir, file) = folder("another-account");
+    write_pending_drafts(&file, &many(MAX_DRAFTS + 1));
+    assert!(keep_left_out_drafts(&file, "@bob:x").is_empty());
+    assert_eq!(files(&file), ["", ".left-out"]);
+    assert_eq!(keep_left_out_drafts(&file, ME).len(), 1);
 }
 
 /// The user is told the name that is on the disk, also where all the others are taken. (And what a
@@ -205,7 +218,7 @@ fn drafts_that_cannot_be_renamed_are_told_by_the_name_they_have() {
     let half = file.with_file_name("pending-drafts.json.left-out.1.4242-7.new");
     std::fs::write(&half, "half of a dra").unwrap();
     for _ in 0..2 {
-        let told = keep_left_out_drafts(&file);
+        let told = keep_left_out_drafts(&file, ME);
         assert_eq!(told, ["pending-drafts.json.left-out"]);
         assert_eq!(beside_it(&file, LEFT_OUT).drafts.len(), 1);
     }
@@ -229,7 +242,10 @@ fn links_and_folders_in_the_way_stay_as_they_are() {
     let all = many(MAX_DRAFTS + 1);
     write_pending_drafts(&file, &all);
     assert!(beside_it(&file, "left-out.3").drafts == all.drafts[MAX_DRAFTS..]);
-    assert_eq!(keep_left_out_drafts(&file), ["pending-drafts.json.kept.3"]);
+    assert_eq!(
+        keep_left_out_drafts(&file, ME),
+        ["pending-drafts.json.kept.3"]
+    );
     let links = [".kept", ".kept.1", ".kept.2", ".kept.3"];
     let others = [".left-out", ".left-out.1", ".left-out.2"];
     assert_eq!(files(&file), [&[""], &links[..], &others].concat());
