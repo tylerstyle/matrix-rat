@@ -2102,6 +2102,51 @@ fn the_key_that_asked_answers_nothing_right_after() {
     assert!(!asks(&screen), "{}", screen.text());
 }
 
+/// The page does not bring a finger on the key bar as a click, but as the key it stands for. Two
+/// quick taps are a double tap all the same; a moment later, or with a key of a keyboard, the
+/// question is answered.
+#[test]
+fn a_finger_on_the_key_bar_that_asked_answers_nothing_right_after() {
+    use crate::keybar::BarKey;
+
+    fn finger(screen: &mut Screen, key: BarKey) -> Vec<MatrixCmd> {
+        if let Some(event) = screen.app.press_bar_key(key) {
+            screen.app.on_event(event);
+        }
+        screen.draw();
+        screen.sent()
+    }
+    let leaves = |sent: &[MatrixCmd]| !sent.is_empty();
+    let asks = |screen: &Screen| screen.app.asks_again().is_some();
+    for by_keyboard in [false, true] {
+        let mut screen = Screen::open((41, 23), "extra: room info populated", |app| {
+            let Some(Modal::RoomInfo(info)) = &mut app.modal else {
+                panic!("room info");
+            };
+            info.select(InfoRow::Leave);
+            info.reveal = true;
+        });
+        screen.sent();
+        // (An arrow and back: a tap that asked nothing keeps none away.)
+        finger(&mut screen, BarKey::Up);
+        finger(&mut screen, BarKey::Down);
+        for _ in 0..3 {
+            let sent = finger(&mut screen, BarKey::Enter);
+            assert!(!leaves(&sent), "{sent:?}");
+            assert!(asks(&screen), "{}", screen.text());
+            screen.app.click_right_after();
+        }
+        let sent = if by_keyboard {
+            screen.key(KeyCode::Enter);
+            screen.sent()
+        } else {
+            screen.app.clicks_apart();
+            finger(&mut screen, BarKey::Enter)
+        };
+        assert!(leaves(&sent), "{}", screen.text());
+    }
+}
+
 /// A new size keeps the question and brings its row into view: on a phone the first tap may
 /// put the keyboard away.
 #[test]

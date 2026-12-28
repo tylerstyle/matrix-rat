@@ -153,8 +153,11 @@ pub enum LineKind {
     Search,
     /// A login username.
     Username,
-    /// Natural-language text (room name, topic, display name, reason, poll).
+    /// Natural-language text (topic, reason, poll).
     Prose,
+    /// The name of a room, a person or a device. No keyboard is to correct it: it does so at
+    /// Enter, which saves the name, and nobody sees the other word before.
+    Name,
     /// A technical identifier, address, confirmation word, keyword, reminder time, or
     /// path/setting value.
     Identifier,
@@ -698,14 +701,17 @@ impl App {
     }
 
     /// A tap on `key` of the key bar: the event it stands for, for [`Self::on_event`]. None
-    /// for `Ctrl` and `Alt`, which wait for the next key, and for any key just after the app
-    /// took the text field away ([`Self::key_bar_rests`]).
+    /// for `Ctrl` and `Alt`, which wait for the next key, for any key just after the app
+    /// took the text field away ([`Self::key_bar_rests`]), and for the second one of a double
+    /// tap whose first one asked something ([`super::twice`]).
     pub fn press_bar_key(&mut self, key: crate::keybar::BarKey) -> Option<InputEvent> {
-        if self.key_bar_rests() {
+        if self.key_bar_rests() || self.is_second_tap(key) {
             return None;
         }
         self.dirty = true;
-        self.key_bar_latch.press_bar(key)
+        let event = self.key_bar_latch.press_bar(key);
+        self.note_bar_tap(key, matches!(event, Some(InputEvent::Key(_))));
+        event
     }
 
     /// Handles a long-press (>= 450 ms) on `Ctrl` or `Alt` on the key bar: locks the
@@ -1030,7 +1036,7 @@ impl App {
                     NewStage::Preview => line(target, K::Prose, field, "Reason", "Next", Next),
                     NewStage::Create | NewStage::CreateSpace => {
                         let (line_kind, label) = match slot {
-                            NewPopup::NAME => (K::Prose, "Name"),
+                            NewPopup::NAME => (K::Name, "Name"),
                             NewPopup::TOPIC => (K::Prose, "Topic"),
                             _ => (K::Identifier, "Address"),
                         };
@@ -1098,9 +1104,11 @@ impl App {
                     return None;
                 }
                 if let Some((row, field)) = info.on_top.field() {
+                    let is_text = row == crate::manage::InfoRow::Topic;
+                    let kind = if is_text { K::Prose } else { K::Name };
                     return line(
                         T::InfoEdit(row),
-                        K::Prose,
+                        kind,
                         field,
                         row.edit_label(),
                         "Save",
@@ -1140,7 +1148,7 @@ impl App {
                 match form.focus {
                     OwnProfilePopup::NAME_INPUT => line(
                         T::OwnProfileName,
-                        K::Prose,
+                        K::Name,
                         &form.display_name,
                         "Display name",
                         "Save name",
@@ -1275,14 +1283,9 @@ impl App {
                 SavedStage::List => None,
             },
             Modal::Sessions(popup) => match &popup.stage {
-                SessionStage::Rename(rename) if rename.request.is_none() => line(
-                    T::Devices(0),
-                    K::Prose,
-                    &rename.name,
-                    "Name",
-                    "Rename",
-                    Done,
-                ),
+                SessionStage::Rename(rename) if rename.request.is_none() => {
+                    line(T::Devices(0), K::Name, &rename.name, "Name", "Rename", Done)
+                }
                 SessionStage::SignOut(sign_out) if sign_out.typing() => {
                     let field = sign_out.password.as_ref()?;
                     line(
@@ -2035,6 +2038,7 @@ mod tests {
     const SEARCH: TextKind = TextKind::Line(LineKind::Search);
     const USERNAME: TextKind = TextKind::Line(LineKind::Username);
     const PROSE: TextKind = TextKind::Line(LineKind::Prose);
+    const NAME: TextKind = TextKind::Line(LineKind::Name);
     const IDENT: TextKind = TextKind::Line(LineKind::Identifier);
     const LOGIN_PW: TextKind = TextKind::ACCOUNT_PASSWORD;
     const ONEOFF_PW: TextKind = TextKind::PASSPHRASE;
@@ -2561,7 +2565,7 @@ mod tests {
                     popup.name.set("Rats");
                     popup.error = Some("Give the space a name.".into());
                 },
-                kind: PROSE,
+                kind: NAME,
                 label: "Name",
                 text: "Rats",
                 cursor: 4,
@@ -2733,7 +2737,7 @@ mod tests {
                         ..SessionsPopup::default()
                     })));
                 },
-                kind: PROSE,
+                kind: NAME,
                 label: "Name",
                 text: "laptop",
                 cursor: 6,
@@ -2945,7 +2949,7 @@ mod tests {
             },
             Case {
                 setup: |app| own_profile(app, OwnProfilePopup::NAME_INPUT),
-                kind: PROSE,
+                kind: NAME,
                 label: "Display name",
                 text: "Me",
                 cursor: 2,

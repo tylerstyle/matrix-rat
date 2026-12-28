@@ -8789,6 +8789,7 @@ impl App {
         {
             return;
         }
+        let is_bar_tap = self.is_bar_tap(&event);
         let input = self.input_kind(&event);
         if self.drops_typed(input) {
             return self.wipe_typed(event);
@@ -8813,7 +8814,9 @@ impl App {
                 self.note_draft();
             }
             InputEvent::Key(key) if key.kind != KeyEventKind::Release => {
-                self.key_between_clicks();
+                if !is_bar_tap {
+                    self.key_between_clicks();
+                }
                 self.on_key(key);
                 self.update_typing();
                 self.note_draft();

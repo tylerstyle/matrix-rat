@@ -1897,6 +1897,7 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
             "asking.by_held_key",
             "asking.in_frame",
             "asking.stays",
+            "clicks.is_a_key",
             "dragging_splitter",
             "editor_request",
             "images.garbage",

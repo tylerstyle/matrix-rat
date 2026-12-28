@@ -4614,13 +4614,7 @@ mod tests {
         };
         assert!(open);
         close(&paths, active).await;
-        assert_eq!(store_open(&paths).await, Some(false));
-        assert!(
-            held.state_store()
-                .get_kv_data(matrix_sdk_base::StateStoreDataKey::SyncToken)
-                .await
-                .is_err()
-        );
+        assert!(closed_while_held(&paths, &held).await);
         drop(held);
         let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
     }
@@ -4870,6 +4864,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
     }
 
+    /// Whether the stores of `held`, a client that somebody still holds, are closed for
+    /// good: it can no longer use them, and none of their files stays open. (One may be
+    /// open for a moment even now: a connection that one of the SDK's own tasks was just
+    /// opening, see [`until_closed`].)
+    async fn closed_while_held(paths: &Paths, held: &Client) -> bool {
+        let token = matrix_sdk_base::StateStoreDataKey::SyncToken;
+        let refused = held.state_store().get_kv_data(token).await.is_err();
+        refused && until_closed(&paths.store_dir()).await
+    }
+
+    /// The client that a step which stopped had opened, held as the SDK's own tasks may.
+    fn still_held(held: &std::sync::Mutex<Option<Client>>) -> Client {
+        let client = crate::locks::lock_or_recover(held).take();
+        client.expect("the stores were opened")
+    }
+
     /// Said by a test that tells which files are open by `/proc`, where there is none.
     fn no_proc() {
         eprintln!("skipped: without /proc what is open cannot be told");
@@ -4885,17 +4895,19 @@ mod tests {
         let keyring = TestKeyring::default();
         let options = WorkerOptions::agent(SecretStoreMode::File);
         std::fs::create_dir_all(paths.session_file().join("in-the-way")).unwrap();
-        let err = commit_fresh_session(&paths, logged_in("DEV1").await, &options, &keyring)
-            .await
-            .err()
-            .expect("the login stops");
+        let (slot, held) = super::super::ActiveClientSlot::holding();
+        let login = Login::of(&logged_in("DEV1").await).unwrap();
+        let saving = Saving::default();
+        let err =
+            commit_fresh_session_tracked(&paths, login, &options, &keyring, Some(&slot), &saving)
+                .await
+                .err()
+                .expect("the login stops");
         // At the last step, with the stores open.
         assert!(format!("{err:#}").starts_with("could not write"), "{err:#}");
         assert!(paths.store_dir().is_dir());
-        let Some(open) = store_open(&paths).await else {
-            return no_proc();
-        };
-        assert!(!open, "a file of the store stayed open");
+        let held = still_held(&held);
+        assert!(closed_while_held(&paths, &held).await);
         std::fs::remove_dir_all(paths.session_file()).unwrap();
         clear_with(&paths, Some(&logged_in_target("DEV1")), &keyring).await;
         assert!(!paths.store_dir().exists());
@@ -4927,6 +4939,7 @@ mod tests {
             std::fs::set_permissions(&paths.data_dir, std::fs::Permissions::from_mode(mode))
         };
         mode(0o500).unwrap();
+        let (slot, held) = super::super::ActiveClientSlot::holding();
         let again = commit_preserved_reauth(
             &paths,
             Login::of(&logged_in("DEV1").await).unwrap(),
@@ -4935,17 +4948,15 @@ mod tests {
             None,
             &options,
             &keyring,
-            None,
+            Some(&slot),
             &Saving::default(),
         )
         .await;
         mode(0o700).unwrap();
         let err = again.err().expect("the login again stops");
         assert!(format!("{err:#}").starts_with("could not write"), "{err:#}");
-        let Some(open) = store_open(&paths).await else {
-            return no_proc();
-        };
-        assert!(!open, "a file of the store stayed open");
+        let held = still_held(&held);
+        assert!(closed_while_held(&paths, &held).await);
         clear_with(&paths, Some(&logged_in_target("DEV1")), &keyring).await;
         assert!(!paths.store_dir().exists());
         let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
@@ -4965,17 +4976,16 @@ mod tests {
         let saved = std::fs::read_to_string(paths.session_file()).unwrap();
         assert!(saved.contains("\"DEV1\""));
         std::fs::write(paths.session_file(), saved.replace("\"DEV1\"", "\"DEV9\"")).unwrap();
+        let (slot, held) = super::super::ActiveClientSlot::holding();
         let RestoreOutcome::Blocked(Blocked { hold, reason }) =
-            restore_with(&paths, &options, &keyring).await
+            restore_with_slot(&paths, &options, &keyring, Some(&slot)).await
         else {
             panic!("a session of another device restores over the store");
         };
         assert_eq!(hold, Hold::Unreadable);
         assert!(reason.starts_with("Could not restore your session"));
-        let Some(open) = store_open(&paths).await else {
-            return no_proc();
-        };
-        assert!(!open, "a file of the store stayed open");
+        let held = still_held(&held);
+        assert!(closed_while_held(&paths, &held).await);
         let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
     }
 
@@ -5275,7 +5285,6 @@ mod tests {
             return no_proc();
         }
         assert!(close_stores(client, &paths.store_dir()).await);
-        assert_eq!(store_open(&paths).await, Some(false), "a file stayed open");
         assert!(!slot.is_alive());
         assert!(!crypto.is_open() && !also.is_open());
         let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
