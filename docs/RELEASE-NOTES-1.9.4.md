@@ -61,6 +61,12 @@ could be answered by accident.
 - **User info** looks again whether somebody is still in the rooms you share, for a second at most, and leaves out those
   that the server says the person has left. Somebody who has left the room you opened it in is shown so at once.
 
+### On a phone
+
+- **Two quick taps on a key of the key bar** no longer answer a question that the first one asked.
+- **The keyboard no longer corrects the name** of a room, a person or a device. It did that at the moment of `Enter`,
+  so that another name was saved than the one you had seen.
+
 ### Logging in and out
 
 - **Another account on the same app** starts with nothing of the one before: no sound, no open "Are you sure?", no
