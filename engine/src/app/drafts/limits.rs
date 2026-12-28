@@ -28,9 +28,9 @@ const LEFT_OUT: &str = "left-out";
 const KEPT: &str = "kept";
 
 const LEFT_OUT_TOLD: &str = "Not all of your drafts are back: there were too many, or they were \
-     too long. Those that are missing are in pending-drafts.json.kept in the profile's data folder.";
+     too long. Those that are missing are in the profile's data folder, in";
 const DAMAGED_TOLD: &str = "The file with your drafts could not be read, so they are not back. It \
-     is kept as pending-drafts.json.damaged in the profile's data folder.";
+     is kept in the profile's data folder. Its name begins with pending-drafts.json.damaged.";
 
 /// The bytes that `path` is to hold: all of `file`, or, if a start would not read that back, what
 /// it does read back. The rest is in the file beside it by then. If that cannot be written,
@@ -112,41 +112,51 @@ fn is_there(path: &Path, bytes: &[u8]) -> bool {
         && std::fs::read(path).is_ok_and(|found| found == bytes)
 }
 
-/// Gives the drafts that earlier runs left out of `path` the name under which the user is told of
-/// them. Whether there are any. For a start with the account of `path` only, which then tells
-/// ([`App::tell_left_out_drafts`]).
-pub fn keep_left_out_drafts(path: &Path) -> bool {
+/// Gives the files with the drafts that earlier runs left out of `path` the name under which the
+/// user is told of them. How they are called now: none if there are none. For a start with the
+/// account of `path` only, which then tells ([`App::tell_of_drafts_not_back`]).
+pub fn keep_left_out_drafts(path: &Path) -> Vec<String> {
+    let mut names = Vec::new();
     let (Ok(left_out), Ok(kept)) = (beside(path, LEFT_OUT), beside(path, KEPT)) else {
-        return false;
+        return names;
     };
     storage::remove_written_halves(&path.with_file_name(&left_out));
-    let mut any = false;
     for there in storage::aside_names(path, &left_out) {
         if !std::fs::symlink_metadata(&there).is_ok_and(|found| found.is_file()) {
             continue;
         }
-        any = true;
         let free = storage::free_name(path, &kept).ok_or_else(|| io::Error::other("no name left"));
-        if let Err(err) = free.and_then(|free| std::fs::rename(&there, free)) {
+        let renamed = free.and_then(|free| std::fs::rename(&there, &free).map(|()| free));
+        let now = renamed.unwrap_or_else(|err| {
             // (The next start tells of it again.)
             tracing::warn!(
                 why = %crate::logsafe::kind(&err),
                 "could not rename the drafts that were left out"
             );
-        }
+            there
+        });
+        names.extend(
+            now.file_name()
+                .map(|name| name.to_string_lossy().into_owned()),
+        );
     }
-    any
+    names
 }
 
 impl App {
-    /// There are drafts that did not fit into `pending-drafts.json` ([`keep_left_out_drafts`]).
-    pub fn tell_left_out_drafts(&mut self) {
-        self.tell_until_read(LEFT_OUT_TOLD);
-    }
-
-    /// `pending-drafts.json` was damaged, or far too long, and was set aside.
-    pub fn tell_damaged_drafts(&mut self) {
-        self.tell_until_read(DAMAGED_TOLD);
+    /// Tells `user_id` of drafts that are not back: `pending-drafts.json` was damaged, or far too
+    /// long, and was set aside; or it had no room for those in the files `left_out`
+    /// ([`keep_left_out_drafts`]).
+    pub fn tell_of_drafts_not_back(&mut self, user_id: &str, damaged: bool, left_out: &[String]) {
+        if !self.is_account(user_id) {
+            return;
+        }
+        if damaged {
+            self.tell_until_read(DAMAGED_TOLD);
+        }
+        if !left_out.is_empty() {
+            self.tell_until_read(&format!("{LEFT_OUT_TOLD} {}.", left_out.join(", ")));
+        }
     }
 }
 

@@ -1145,13 +1145,11 @@ fn apply_loaded_pending_drafts(
             app.restore_and_flush_pending_drafts(user_id, drafts);
         }
         Ok(crate::app::PendingDraftsLoad::Locked) => app.mark_pending_drafts_file_locked(),
-        Ok(crate::app::PendingDraftsLoad::Missing | crate::app::PendingDraftsLoad::OtherOwner) => {
-            app.no_pending_drafts_file(user_id)
-        }
-        Ok(crate::app::PendingDraftsLoad::DamagedSetAside) => {
-            app.no_pending_drafts_file(user_id);
-            app.tell_damaged_drafts();
-        }
+        Ok(
+            crate::app::PendingDraftsLoad::Missing
+            | crate::app::PendingDraftsLoad::OtherOwner
+            | crate::app::PendingDraftsLoad::DamagedSetAside,
+        ) => app.no_pending_drafts_file(user_id),
         Err(()) => {
             tracing::warn!("timed out or failed reading pending offline drafts");
             // Prevent a later quit write from overwriting an unreadable/unread file.
@@ -1179,13 +1177,13 @@ async fn load_pending_drafts_bounded(
     .ok_or(())
 }
 
-/// Whether an earlier run left drafts beside `pending-drafts.json` for want of room in it, of
-/// which the user is told now. Asked at the start only, and bounded as well: at a quit nobody
-/// could read it.
+/// The files with drafts that an earlier run left beside `pending-drafts.json` for want of room in
+/// it, of which the user is told now. Asked at the start only, and bounded as well: at a quit
+/// nobody could read it.
 async fn left_out_drafts_bounded(
     path: &std::path::Path,
     loaded: &Result<crate::app::PendingDraftsLoad, ()>,
-) -> bool {
+) -> Vec<String> {
     match loaded {
         Ok(
             crate::app::PendingDraftsLoad::Ready(_)
@@ -1194,7 +1192,7 @@ async fn left_out_drafts_bounded(
         ) => {}
         // They are those of another account, or the folder does not answer.
         Ok(crate::app::PendingDraftsLoad::OtherOwner | crate::app::PendingDraftsLoad::Locked)
-        | Err(()) => return false,
+        | Err(()) => return Vec::new(),
     }
     let path = path.to_path_buf();
     rt::timeout(
@@ -1202,12 +1200,18 @@ async fn left_out_drafts_bounded(
         tokio::task::spawn_blocking(move || crate::app::keep_left_out_drafts(&path)),
     )
     .await
-    .is_ok_and(|any| any.unwrap_or(false))
+    .ok()
+    .and_then(Result::ok)
+    .unwrap_or_default()
 }
 
 /// What a read of `pending-drafts.json` sends back: the account it was read for,
-/// what was found, and whether there are drafts beside it ([`left_out_drafts_bounded`]).
-type PendingDraftsLoaded = (String, Result<crate::app::PendingDraftsLoad, ()>, bool);
+/// what was found, and the files with drafts beside it ([`left_out_drafts_bounded`]).
+type PendingDraftsLoaded = (
+    String,
+    Result<crate::app::PendingDraftsLoad, ()>,
+    Vec<String>,
+);
 
 /// The terminal's `pending-drafts.json` work, all of it off the UI loop: the load once
 /// an account is `LoggedIn`, what is left of it as the store takes its drafts, the removal
@@ -1261,10 +1265,9 @@ impl PendingDraftsIo {
     /// A load came back: merged into the app, which hands its drafts to the worker.
     fn on_loaded(&mut self, app: &mut App, (user_id, loaded, left_out): PendingDraftsLoaded) {
         self.in_flight = false;
+        let damaged = matches!(loaded, Ok(crate::app::PendingDraftsLoad::DamagedSetAside));
         apply_loaded_pending_drafts(app, &user_id, loaded);
-        if left_out {
-            app.tell_left_out_drafts();
-        }
+        app.tell_of_drafts_not_back(&user_id, damaged, &left_out);
     }
 
     /// Removes the file after a logout, or leaves in it what the store does not hold yet,
@@ -4389,6 +4392,32 @@ mod tests {
         let said = starts().await;
         assert!(said.contains("pending-drafts.json.damaged"), "{said}");
         assert_eq!(starts().await, "");
+
+        // The folder takes its time, and the session is over before it has answered: neither the
+        // login form nor the next account hears of these files.
+        for another in [false, true] {
+            std::fs::write(&file, "{").unwrap();
+            std::fs::write(dir.0.join("pending-drafts.json.left-out"), "texts").unwrap();
+            let (mut app, mut io) = (app(), PendingDraftsIo::new(file.clone()));
+            io.start_requested(&mut app);
+            let loaded = io.loaded.recv().await.expect("the load answers");
+            app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+            let bob_comes = |app: &mut App| {
+                app.on_matrix(MatrixEvent::LoggedIn {
+                    user_id: "@bob:x".to_owned(),
+                });
+            };
+            if another {
+                bob_comes(&mut app);
+            }
+            io.on_loaded(&mut app, loaded);
+            if !another {
+                assert!(matches!(app.modal, Some(Modal::Login(_))));
+                bob_comes(&mut app);
+            }
+            app.on_tick();
+            assert!(app.modal.is_none(), "{another}");
+        }
     }
 
     /// The session has ended, and the app is closed at the login screen before the worker has

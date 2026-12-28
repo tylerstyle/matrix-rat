@@ -180,11 +180,61 @@ fn drafts_are_left_out_once_and_over_nothing() {
     assert!(beside_it(&file, "left-out.1").drafts == others.drafts[MAX_DRAFTS..]);
 
     // Both get the name that the user is told, once, and that is not written over either.
-    assert!(keep_left_out_drafts(&file) && !keep_left_out_drafts(&file));
+    let told = keep_left_out_drafts(&file);
+    assert_eq!(
+        told,
+        ["pending-drafts.json.kept", "pending-drafts.json.kept.1"]
+    );
+    assert!(keep_left_out_drafts(&file).is_empty());
     write_pending_drafts(&file, &others);
-    assert!(keep_left_out_drafts(&file));
+    assert_eq!(keep_left_out_drafts(&file), ["pending-drafts.json.kept.2"]);
     assert_eq!(files(&file), ["", ".kept", ".kept.1", ".kept.2"]);
     assert!(beside_it(&file, KEPT).drafts == all.drafts[MAX_DRAFTS..]);
+}
+
+/// The user is told the name that is on the disk, also where all the others are taken. (And what a
+/// write that was cut short has left of such a file goes.)
+#[test]
+fn drafts_that_cannot_be_renamed_are_told_by_the_name_they_have() {
+    let (_dir, file) = folder("no-name");
+    let name = beside(&file, KEPT).unwrap();
+    for taken in storage::aside_names(&file, &name) {
+        std::fs::write(taken, "of another day").unwrap();
+    }
+    write_pending_drafts(&file, &many(MAX_DRAFTS + 1));
+    let half = file.with_file_name("pending-drafts.json.left-out.1.4242-7.new");
+    std::fs::write(&half, "half of a dra").unwrap();
+    for _ in 0..2 {
+        let told = keep_left_out_drafts(&file);
+        assert_eq!(told, ["pending-drafts.json.left-out"]);
+        assert_eq!(beside_it(&file, LEFT_OUT).drafts.len(), 1);
+    }
+    assert!(!half.exists());
+}
+
+/// Links and folders under these names are nobody's drafts. None is followed, and none goes.
+#[test]
+fn links_and_folders_in_the_way_stay_as_they_are() {
+    let (_dir, file) = folder("in-the-way");
+    let (_elsewhere, mine) = folder("elsewhere");
+    std::fs::write(&mine, "mine").unwrap();
+    let nowhere = mine.with_file_name("nowhere");
+    for label in [LEFT_OUT, KEPT] {
+        let name = beside(&file, label).unwrap();
+        let mut names = storage::aside_names(&file, &name);
+        std::os::unix::fs::symlink(&mine, names.next().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&nowhere, names.next().unwrap()).unwrap();
+        std::fs::create_dir(names.next().unwrap()).unwrap();
+    }
+    let all = many(MAX_DRAFTS + 1);
+    write_pending_drafts(&file, &all);
+    assert!(beside_it(&file, "left-out.3").drafts == all.drafts[MAX_DRAFTS..]);
+    assert_eq!(keep_left_out_drafts(&file), ["pending-drafts.json.kept.3"]);
+    let links = [".kept", ".kept.1", ".kept.2", ".kept.3"];
+    let others = [".left-out", ".left-out.1", ".left-out.2"];
+    assert_eq!(files(&file), [&[""], &links[..], &others].concat());
+    assert_eq!(std::fs::read_to_string(&mine).unwrap(), "mine");
+    assert!(!nowhere.exists());
 }
 
 /// Without a place beside it everything is in the one file, and with too many in there a start

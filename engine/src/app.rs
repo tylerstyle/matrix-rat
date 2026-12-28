@@ -4291,9 +4291,7 @@ impl App {
             return None;
         }
         let wanted = self.pending_drafts_load_user.as_deref()?;
-        if self.user_id.as_deref() != Some(wanted)
-            || self.offline_drafts.is_file_applied_for(wanted)
-        {
+        if !self.is_account(wanted) || self.offline_drafts.is_file_applied_for(wanted) {
             self.pending_drafts_load_user = None;
             return None;
         }

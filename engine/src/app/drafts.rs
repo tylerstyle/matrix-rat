@@ -2293,6 +2293,12 @@ impl App {
         self.offline_drafts.prune_owner(&user_id);
     }
 
+    /// Whether `user_id` is still who is logged in. The drafts file is read for an account, and by
+    /// the time it answers the session may be over: nothing of it is for the next one then.
+    pub(super) fn is_account(&self, user_id: &str) -> bool {
+        self.user_id.as_deref() == Some(user_id)
+    }
+
     /// Merges the drafts of `pending-drafts.json` for `user_id`, each where the draft of its
     /// conversation is ([`Self::merge_file_draft`]), and hands them to the live worker.
     /// Checks liveness and matching user before merging, and refuses to merge a file twice in
@@ -2307,11 +2313,11 @@ impl App {
         {
             return false;
         }
-        if !self.worker_live() || self.user_id.as_deref() != Some(user_id) {
+        if !self.worker_live() || !self.is_account(user_id) {
             // Re-queue for when this account's worker becomes live again. What was read is
             // kept: a quit before then writes it back with this run's edits instead of over
             // it.
-            if self.user_id.as_deref() == Some(user_id) {
+            if self.is_account(user_id) {
                 #[cfg(not(target_family = "wasm"))]
                 {
                     self.pending_drafts_load_user = Some(user_id.to_owned());
@@ -2740,7 +2746,7 @@ impl App {
     /// a worker to store it, else kept for the quit write.
     #[cfg(not(target_family = "wasm"))]
     pub fn keep_unmerged_pending_drafts(&mut self, owner: &str, drafts: Vec<PendingDraft>) {
-        if self.worker_live() && self.user_id.as_deref() == Some(owner) {
+        if self.worker_live() && self.is_account(owner) {
             self.restore_and_flush_pending_drafts(owner, drafts);
         } else if !owner.is_empty() {
             self.offline_drafts.unmerged_file = Some((owner.to_owned(), drafts));
