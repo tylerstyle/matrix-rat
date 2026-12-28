@@ -322,10 +322,12 @@ impl Model {
                 }
                 Event::Heard(Input::Failed(id)) if id == room => false,
                 Event::Heard(Input::Waiting {
-                    found: Some(_),
+                    found: Some(found),
                     still,
                     ..
-                }) if still.iter().any(|id| id == room) => {
+                }) if still.iter().any(|id| id == room)
+                    && found.get(room) == Some(&Queue::Ready) =>
+                {
                     let look = looks.iter().find(|(_, heard)| *heard == index);
                     if !look.is_some_and(|(asked, _)| on.is_some_and(|on| on < *asked)) {
                         continue;

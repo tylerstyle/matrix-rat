@@ -626,3 +626,30 @@ fn a_room_that_only_an_older_look_knows_of_is_looked_at_again() {
     world.people_are_known();
     assert!(world.is_on(&here()));
 }
+
+#[test]
+fn a_room_that_stands_still_with_nothing_that_could_go_has_no_pause() {
+    for (queue, says) in [(Queue::Empty, "empty"), (Queue::Blocked, "blocked")] {
+        let mut world = World::calm();
+        world.hear(Input::NewsLost);
+        let (number, _) = world.asked_what_waits().remove(0);
+        world.hear(Input::Waiting {
+            number,
+            found: Some(BTreeMap::from([(here(), queue)])),
+            still: vec![here()],
+        });
+        assert_eq!(world.says(), says);
+        assert!(!world.is_on(&here()));
+    }
+}
+
+/// The user has thrown the message away meanwhile.
+#[test]
+fn a_question_has_its_end_also_where_nothing_waits_any_more() {
+    let mut world = World::calm();
+    world.hear(Input::MembersUnsure);
+    let asked = world.now;
+    world.hear(Input::Changed(here()));
+    world.is_looked_up(Queue::Empty);
+    assert_eq!(world.next(), Some(asked + ANSWER));
+}

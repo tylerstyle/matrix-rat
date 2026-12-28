@@ -4,7 +4,7 @@ use super::*;
 
 impl World {
     fn tells(&self) -> Option<Why> {
-        self.rules.waits_for(&here(), self.now)
+        self.rules.waits_for(&here(), self.now, self.fenced)
     }
 }
 
@@ -67,12 +67,21 @@ fn a_question_is_told_only_if_it_takes_long() {
 }
 
 #[test]
-fn nothing_is_told_while_the_app_is_paused_or_the_session_is_over() {
-    for input in [Input::Paused, Input::Over] {
+fn nothing_is_told_while_everything_is_held() {
+    let holds: [Step; 3] = [
+        |world| world.hear(Input::Paused),
+        |world| world.hear(Input::Over),
+        |world| {
+            world.fenced = true;
+            world.turn();
+        },
+    ];
+    for comes in holds {
         let mut world = World::calm();
-        world.hear(Input::MembersUnsure);
-        world.wait(UNTOLD);
-        world.hear(input);
+        world.hear(Input::NetworkGone);
+        world.wait(GRACE);
+        assert_eq!(world.tells(), Some(Why::NoConnection));
+        comes(&mut world);
         assert_eq!(world.tells(), None);
     }
 }

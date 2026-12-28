@@ -49,6 +49,8 @@ const LOOK: Duration = Duration::from_secs(60);
 const UNTOLD: Duration = Duration::from_secs(2);
 
 /// What is known of the session and of each room where something waits.
+///
+/// It has no `Debug` on purpose: it names the rooms, and what has none cannot be logged by mistake.
 pub(super) struct Rules {
     /// How long a room waits for the sync, and for the room list.
     patience: Duration,
@@ -417,14 +419,13 @@ impl Rules {
     }
 
     /// What to tell the user of a message that waits in `room` at `now`. `None` as well while the
-    /// app is paused or the session is over. (Nor is there anything to tell while the store is
-    /// fenced, but only the caller knows of that.)
+    /// app is paused, the store is fenced or the session is over.
     ///
     /// The order is another than that of the holds. Without a connection it is no use to know that a
     /// message is tried again in ten seconds.
-    pub(super) fn waits_for(&self, room: &RoomId, now: Instant) -> Option<Why> {
+    pub(super) fn waits_for(&self, room: &RoomId, now: Instant, fenced: bool) -> Option<Why> {
         let room = self.rooms.get(room)?;
-        if self.held_with_all(false).is_some() || room.on.is_some() {
+        if self.held_with_all(fenced).is_some() || room.on.is_some() {
             return None;
         }
         match room.queue {
@@ -435,7 +436,7 @@ impl Rules {
         if self.is_known_to_be_down(now) {
             return Some(Why::NoConnection);
         }
-        match self.hold_of(room, now, false)? {
+        match self.hold_of(room, now, fenced)? {
             Hold::Failed { until } if now < until => Some(Why::Again { at: until }),
             // The pause is over, and no sync has answered since the failure.
             Hold::Failed { .. } => Some(Why::NoConnection),
@@ -464,7 +465,8 @@ impl Rules {
         let on = self.rooms.values().filter_map(|room| room.on.as_ref());
         let on = on.map(|on| Some(on.look_at));
         // Each question, whatever has become of its room: that a server is silent matters to all.
-        let asked = self.rooms.values().map(|room| room.devices.next());
+        let asked = self.rooms.values();
+        let asked = asked.flat_map(|room| [room.devices.next(), room.members.next()]);
         let waiting = self.rooms.values().filter(|room| {
             room.queue == Queue::Ready && (room.on.is_none() || room.has_waited_long_enough())
         });
@@ -493,7 +495,6 @@ impl Rules {
             told,
             down,
             list,
-            room.members.next(),
             since.map(|since| since + UNTOLD),
             since.map(|since| since + LONGEST_FOR_THE_LIST),
             since.map(|since| since + LONGEST),
@@ -711,8 +712,10 @@ impl Rules {
         // Nobody knows why, as the news were lost: these wait as after many failures.
         let longest = &self.pauses[self.pauses.len().saturating_sub(1)..];
         for id in still {
+            // (Where nothing can go there is nothing to wait for, and the next message would.)
             if let Some(room) = self.rooms.get_mut(&id)
                 && room.on.as_ref().is_some_and(|on| on.number <= number)
+                && found.get(&id) == Some(&Queue::Ready)
             {
                 room.fails(now, self.answers, longest);
             }
