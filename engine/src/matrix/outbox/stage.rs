@@ -320,6 +320,14 @@ impl Stage {
         all
     }
 
+    /// One message was written into a room that is on, and is sent. The SDK wakes the task that sends
+    /// before it tells of the message, so either may be told first.
+    pub(super) async fn new_and_sent_are_told(&mut self, room: &str) {
+        let told = self.all_told(room, 2).await;
+        let is_told = |this| told.contains(&this);
+        assert!(is_told(What::New) && is_told(What::Sent), "{told:?}");
+    }
+
     /// What else is told, after a moment.
     pub(super) async fn also_told(&mut self) -> Vec<What> {
         tokio::time::sleep(QUIET).await;

@@ -65,7 +65,7 @@ async fn one_room_that_is_switched_on_sends_while_all_others_stay_off() {
     assert_eq!(stage.told(HERE).await.0, What::Sent);
     // It stays on for what is written then.
     stage.write(HERE, "two").await;
-    assert_eq!(stage.all_told(HERE, 2).await, [What::New, What::Sent]);
+    stage.new_and_sent_are_told(HERE).await;
     // Nobody had opened this one yet.
     stage.write(ELSEWHERE, "one elsewhere").await;
 
@@ -141,8 +141,7 @@ async fn a_failure_that_may_pass_turns_off_that_room_alone_and_it_goes_on_when_i
     assert!(!stage.is_on(HERE) && !stage.is_on(THERE));
     assert!(stage.is_on(ELSEWHERE));
     stage.write(ELSEWHERE, "goes elsewhere").await;
-    let told = stage.all_told(ELSEWHERE, 2).await;
-    assert_eq!(told, [What::New, What::Sent]);
+    stage.new_and_sent_are_told(ELSEWHERE).await;
 
     let tries = stage.asked(HERE);
     assert!(tries.iter().all(|words| words == "fails"), "{tries:?}");

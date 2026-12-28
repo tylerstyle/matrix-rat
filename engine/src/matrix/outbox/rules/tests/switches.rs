@@ -16,6 +16,20 @@ fn a_room_is_on_only_while_something_waits_there_and_nothing_holds_it() {
     assert!(!world.is_on(&here()));
 }
 
+/// The SDK wakes the task that sends before it tells of a message. So that it was sent may be heard
+/// first, and even what was looked up after that.
+#[test]
+fn a_message_that_is_told_of_after_it_was_sent_does_not_keep_its_room_on() {
+    let mut world = World::calm();
+    world.is_sent();
+    assert!(!world.is_on(&here()));
+    world.hear(Input::Wrote(here()));
+    assert!(world.is_on(&here()), "it may be another one");
+    world.wait(LOOK);
+    world.is_looked_up(Queue::Empty);
+    assert!(!world.is_on(&here()));
+}
+
 /// The next message in a room that was left on would be sent before the owner heard of it.
 #[test]
 fn whatever_holds_all_rooms_switches_off_an_empty_one_too() {
