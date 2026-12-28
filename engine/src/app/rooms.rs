@@ -6508,6 +6508,8 @@ mod tests {
             assert_eq!(gave_up(was, &|_| {}), named);
             assert_eq!(gave_up(was, &closes), named);
             assert_eq!(gave_up(was, &gone), nameless);
+            // A name that shows nothing is none.
+            assert_eq!(crate::manage::left_text(was, Some("\u{200b}")), nameless);
         }
     }
 

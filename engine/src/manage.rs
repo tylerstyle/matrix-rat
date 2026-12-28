@@ -502,6 +502,7 @@ pub fn invited_text(accepted: bool, past: crate::matrix::PastShared) -> &'static
 /// which they `was`: only who was in a room has left it.
 pub fn left_text(was: crate::matrix::PreviewMembership, name: Option<&str>) -> String {
     use crate::matrix::PreviewMembership;
+    let name = name.filter(|name| !crate::text::is_blank(name));
     match (was, name) {
         (PreviewMembership::Invited, Some(name)) => format!("Declined {name}"),
         (PreviewMembership::Invited, None) => "Invitation declined".to_owned(),
