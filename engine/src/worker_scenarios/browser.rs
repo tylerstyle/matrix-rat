@@ -415,7 +415,9 @@ async fn draft_in(app: &mut App, id: &str, root: Option<&str>) -> Result<String,
             thread,
             text,
         } if room_id == id && thread.as_deref() == root => Some(Ok(text)),
-        MatrixEvent::Waited(_) => Some(Err("it was said again".to_owned())),
+        MatrixEvent::Waited(waited) if !waited.is_empty() => {
+            Some(Err("it was said again".to_owned()))
+        }
         _ => None,
     };
     app.until("the draft", stored).await?
@@ -595,7 +597,9 @@ async fn three_places(app: &mut App, elsewhere: &Client) -> Result<Three, String
     let there = |event| {
         match event {
             MatrixEvent::CaughtUp => caught_up = true,
-            MatrixEvent::Waited(_) => return Some(Err("it was said that something waited")),
+            MatrixEvent::Waited(waited) if !waited.is_empty() => {
+                return Some(Err("it was said that something waited"));
+            }
             MatrixEvent::Rooms(listed) => {
                 for room in listed {
                     if let Some(at) = BEGUN_IN.iter().position(|name| *name == room.name) {
@@ -633,7 +637,6 @@ async fn keep(app: &mut App, id: &str, root: Option<&str>, text: &str) -> Result
         room_id: id.to_owned(),
         text: text.to_owned(),
         below_stored: false,
-        older: None,
         tell: true,
     };
     app.worker.send(match root {
@@ -690,7 +693,7 @@ async fn begins_three(cast: &Cast, app: &mut App) -> Result<String, String> {
 }
 
 /// The app starts again, and nobody opens a room. Its device is signed out elsewhere. One draft
-/// was changed just then, which the store has not heard yet.
+/// was changed just then, which the store has not heard yet; from then on that has it, and says so.
 async fn ends_unopened(cast: &Cast, app: &mut App) -> Result<String, String> {
     let elsewhere = log_in_elsewhere(cast, &cast.ann).await?;
     let [_, _, other] = three_places(app, &elsewhere).await?;
@@ -706,13 +709,20 @@ async fn ends_unopened(cast: &Cast, app: &mut App) -> Result<String, String> {
     app.worker.send(MatrixCmd::KeepDrafts {
         user_id: cast.ann.id.to_string(),
         drafts: vec![LastDraft {
-            room_id: other,
+            room_id: other.clone(),
             thread: None,
             text: CHANGED.to_owned(),
             below_stored: false,
-            older: None,
         }],
     });
+    let kept = |event| match event {
+        MatrixEvent::DraftsKept { places, .. } => Some(places),
+        _ => None,
+    };
+    let kept = app.until("the store to have the last draft", kept).await?;
+    if kept != [(other, None)] {
+        return Err(format!("the store has {} drafts for certain", kept.len()));
+    }
     Ok("signed out".to_owned())
 }
 
