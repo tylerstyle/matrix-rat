@@ -115,6 +115,19 @@ async fn before_it_begins_nobody_is_let_through() {
 }
 
 #[tokio::test]
+async fn whoever_waits_for_the_end_hears_of_it_also_when_it_was_before() {
+    let stage = Stage::new().await;
+    let (gate, _fence) = gate(&stage).await;
+    let mut waits = std::pin::pin!(gate.until_over());
+    gate.pause();
+    gate.breaks();
+    assert!(futures::poll!(waits.as_mut()).is_pending());
+    gate.ends();
+    assert!(futures::poll!(waits.as_mut()).is_ready());
+    assert!(futures::poll!(std::pin::pin!(gate.until_over())).is_ready());
+}
+
+#[tokio::test]
 async fn only_the_pause_that_is_on_can_end() {
     let stage = Stage::new().await;
     let (gate, _fence) = gate(&stage).await;

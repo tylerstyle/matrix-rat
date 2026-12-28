@@ -84,6 +84,9 @@ impl Drop for UnderWay<'_> {
         if !self.is_done
             && let Some(outbox) = self.people.outbox.get()
         {
+            if self.people.looks.lets_go_slowly.load(Ordering::SeqCst) {
+                std::thread::sleep(QUIET);
+            }
             let how = outbox.why_shut();
             self.people.given_up.lock().unwrap().push(how);
         }
@@ -101,6 +104,8 @@ struct Looks {
     at_once: AtomicUsize,
     /// None is done while this is so.
     held: AtomicBool,
+    /// One that is given up takes a while until it has let go of the store.
+    lets_go_slowly: AtomicBool,
 }
 
 impl Looks {
@@ -217,7 +222,11 @@ impl World {
         let panics = self.panics.clone();
         let lists = move || {
             listens.fetch_add(1, Ordering::SeqCst);
-            assert!(!panics.load(Ordering::SeqCst), "on purpose");
+            if panics.load(Ordering::SeqCst) {
+                // Without the words about it: to put them together may take a second, and longer
+                // where other tests do so, too.
+                std::panic::resume_unwind(Box::new("on purpose"));
+            }
             Box::pin(says(list.subscribe()))
         };
         let client = self.stage.client.clone();

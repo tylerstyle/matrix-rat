@@ -102,9 +102,10 @@ where
                 // Before anything else.
                 self.gate.breaks();
             }
-            // They have the store in their hands, and nobody is left who wants to know.
+            // They have the store in their hands, and nobody is left who wants to know. Whoever ends the
+            // session waits for this, also if the owner has just broken down.
             helpers.shutdown().await;
-            if is_over {
+            if is_over || self.gate.is_over() {
                 return Ended::Over;
             }
             let steady = (self.clock)().0.saturating_duration_since(began);
@@ -117,8 +118,7 @@ where
             };
             restarts += 1;
             tracing::warn!(restarts, "the owner of the send queues has broken down");
-            rt::sleep(*pause).await;
-            if self.gate.is_over() {
+            if rt::timeout(*pause, self.gate.until_over()).await.is_ok() {
                 return Ended::Over;
             }
             self.gate.is_mended();

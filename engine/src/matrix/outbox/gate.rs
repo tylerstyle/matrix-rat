@@ -32,6 +32,8 @@ pub(super) struct Gate {
     /// Whether the write fence is up.
     fence: watch::Receiver<bool>,
     state: Mutex<State>,
+    /// Whether the session is over, for one who waits for it.
+    over: watch::Sender<bool>,
 }
 
 struct State {
@@ -95,6 +97,7 @@ impl Gate {
                 broken: Broken::No,
                 on: BTreeMap::new(),
             }),
+            over: watch::Sender::new(false),
         }
     }
 
@@ -234,12 +237,19 @@ impl Gate {
         state.turn_all_off();
         let client = state.client.take();
         drop(state);
+        self.over.send_replace(true);
         // (Maybe the last one there is, and then a lot goes with it. Nobody is to wait for that.)
         drop(client);
     }
 
     pub(super) fn is_over(&self) -> bool {
         self.lock().client.is_none()
+    }
+
+    /// Ends when the session is over, also if it is already.
+    pub(super) async fn until_over(&self) {
+        // (An error would say that nobody is left to end it. The one who does is here.)
+        let _ = self.over.subscribe().wait_for(|is_over| *is_over).await;
     }
 
     #[cfg(test)]

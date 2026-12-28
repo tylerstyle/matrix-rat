@@ -24,6 +24,20 @@ impl World {
         self.panics.store(false, Ordering::SeqCst);
     }
 
+    /// A look is under way, and does not come to its end.
+    async fn is_looked_at_for_long(&self) {
+        let looks = &self.people.looks;
+        looks.held.store(true, Ordering::SeqCst);
+        self.stage.write(HERE, "hello").await;
+        let is_under_way = || looks.under_way.load(Ordering::SeqCst) == 1;
+        until("it is looked at", is_under_way).await;
+    }
+
+    /// How the gate was each time a look was given up.
+    fn given_up(&self) -> Vec<Option<Shut>> {
+        self.people.given_up.lock().unwrap().clone()
+    }
+
     async fn is_there_again(&self) {
         until("it is there again", || self.outbox.why_shut().is_none()).await;
     }
@@ -107,14 +121,10 @@ async fn an_owner_that_begins_anew_asks_by_numbers_that_nobody_has_heard() {
 async fn the_gate_is_shut_before_the_looks_are_given_up() {
     for _ in 0..20 {
         let world = World::all_is_well_until_it_breaks(ONCE).await;
-        world.people.looks.held.store(true, Ordering::SeqCst);
-        world.stage.write(HERE, "hello").await;
-        let is_under_way = || world.people.looks.under_way.load(Ordering::SeqCst) == 1;
-        until("it is looked at", is_under_way).await;
+        world.is_looked_at_for_long().await;
         world.breaks_until(Shut::Broken).await;
-        let given_up = || world.people.given_up.lock().unwrap().clone();
-        until("the look is given up", || !given_up().is_empty()).await;
-        assert_eq!(given_up(), [Some(Shut::Broken)]);
+        until("the look is given up", || !world.given_up().is_empty()).await;
+        assert_eq!(world.given_up(), [Some(Shut::Broken)]);
     }
 }
 
@@ -167,17 +177,53 @@ async fn an_owner_that_is_gone_without_a_word_is_noticed() {
     assert_eq!(world.notices(), [NOTHING_GOES]);
 }
 
+/// Whoever ends the session gives the owner a second, and says in the log if that was not enough. An
+/// owner that is broken needs none of it.
 #[tokio::test(flavor = "multi_thread")]
-async fn while_it_is_broken_the_session_can_end() {
+async fn while_it_is_broken_the_session_ends_at_once() {
     let mut world = World::all_is_well_until_it_breaks(ONCE_A_SECOND).await;
     world.breaks_until(Shut::Broken).await;
     let begins = Instant::now();
     world.keeper.end().await;
-    // It would be there again after a second, and be given up after another one.
     assert!(begins.elapsed() < Duration::from_millis(500));
+    // It would be there again by then.
     tokio::time::sleep(ONCE_A_SECOND[0] + QUIET).await;
     assert_eq!(world.outbox.why_shut(), Some(Shut::Over));
     assert!(world.notices().is_empty());
+}
+
+/// The end is told while the owner is in the middle of the turn before the one that breaks it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owner_that_breaks_down_as_the_session_ends_does_not_hold_it_up() {
+    let mut world = World::all_is_well_until_it_breaks(ONCE_A_SECOND).await;
+    world.stands_still().await;
+    world.panics.store(true, Ordering::SeqCst);
+    world.outbox.tell(Input::Began);
+    let begins = Instant::now();
+    let (keeper, clocks) = (&mut world.keeper, &world.clocks);
+    futures::join!(keeper.end(), async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        clocks.holds.store(false, Ordering::SeqCst);
+    });
+    assert!(begins.elapsed() < Duration::from_millis(500));
+    assert_eq!(world.outbox.why_shut(), Some(Shut::Over));
+    assert!(world.notices().is_empty());
+}
+
+/// Also when the owner has just broken down, and its looks are being given up.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_session_ends_only_when_nobody_has_the_store_any_more() {
+    let mut world = World::all_is_well_until_it_breaks(ONCE_A_SECOND).await;
+    world
+        .people
+        .looks
+        .lets_go_slowly
+        .store(true, Ordering::SeqCst);
+    world.is_looked_at_for_long().await;
+    world.breaks_until(Shut::Broken).await;
+    assert!(world.given_up().is_empty(), "the look is still there");
+    world.keeper.end().await;
+    assert_eq!(world.given_up(), [Some(Shut::Over)]);
 }
 
 #[test]

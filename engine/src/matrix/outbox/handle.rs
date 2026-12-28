@@ -213,19 +213,14 @@ impl Keeper {
     /// The session is over. Nothing goes from now on, and once this is done the owner has let go of
     /// the store.
     pub(in crate::matrix) async fn end(&mut self) {
-        let gate = &self.outbox.0.gate;
-        let is_broken = gate.why_shut() == Some(Shut::Broken);
-        gate.ends();
+        self.outbox.0.gate.ends();
         self.outbox.tell(Input::Over);
         let Some(mut task) = self.task.take() else {
             return;
         };
-        // The page may have no time to wait, and there nobody waits for the files to be closed. And one
-        // that has broken down only waits until it may begin anew. Until then it hears nothing.
-        if is_broken || cfg!(target_family = "wasm") {
-            task.abort();
-        }
         if cfg!(target_family = "wasm") {
+            // The page may have no time to wait, and there nobody waits for the files to be closed.
+            task.abort();
             return;
         }
         if rt::timeout(END, &mut task).await.is_err() {
