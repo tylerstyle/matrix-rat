@@ -87,8 +87,8 @@ pub(crate) use attach::Scope;
 pub use attach::{AttachState, ReloadLoses};
 #[cfg(not(target_family = "wasm"))]
 pub use drafts::{
-    PendingDraftsFile, PendingDraftsLoad, empty_pending_drafts_in_place,
-    load_pending_drafts_for_user, write_pending_drafts,
+    PendingDraftsFile, PendingDraftsLoad, bring_back_pending_drafts, empty_pending_drafts_in_place,
+    keep_left_out_drafts, load_pending_drafts_for_user, write_pending_drafts,
 };
 pub use emoji_browser::{
     BrowserDraftLine, BrowserEmojiEntry, BrowserEmojiSection, BrowserEmojiState, BrowserQuickReact,
@@ -4291,9 +4291,7 @@ impl App {
             return None;
         }
         let wanted = self.pending_drafts_load_user.as_deref()?;
-        if self.user_id.as_deref() != Some(wanted)
-            || self.offline_drafts.is_file_applied_for(wanted)
-        {
+        if !self.is_account(wanted) || self.offline_drafts.is_file_applied_for(wanted) {
             self.pending_drafts_load_user = None;
             return None;
         }

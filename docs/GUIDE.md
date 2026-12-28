@@ -228,8 +228,14 @@ left in a thread is found once you have opened that thread.
 Drafts are kept in the encrypted store. **There is one exception:** if the terminal app ends while it cannot
 reach that store, because the connection had stopped or the disk was full, it writes
 them to `pending-drafts.json` in the profile's data folder. That is **plain text**, readable by your user
-only. The next start with the same account puts the drafts back and removes the file. Logging out removes
-it, too. The file holds one account: if another one has to write it first, the drafts in it are lost.
+only. The next start with the same account puts the drafts back and removes the file. The file holds one
+account. If another one has to write it, the drafts of the first are kept beside it until that account is back.
+
+It also holds no more than 500 drafts and 16 MiB. The longest ones beyond that are not put back: they are in
+`pending-drafts.json.kept` beside it, and matrix-rat tells you so at the next start. Copy out what you need and
+delete that file.
+
+**Log out** deletes all of these files, also those of another account that was in this profile before.
 
 If the screen changes by itself while you type, because your session ended, say, the rest of what you type
 goes nowhere until you pause for two seconds or click. That way it does not end up in the wrong place.
