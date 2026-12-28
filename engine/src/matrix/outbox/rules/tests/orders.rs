@@ -254,7 +254,7 @@ impl Play {
                 self.turn();
             }
             42 if self.dice.one_in(20) => self.hear("over", Input::Over),
-            43 => self.comes_and_goes(),
+            43 if self.dice.one_in(8) => self.comes_and_goes(),
             42..=51 => self.answer(),
             _ => {
                 let long = [1, 100, 700, 2_000, 3_900, 6_000, 12_000, 31_000, 125_000];

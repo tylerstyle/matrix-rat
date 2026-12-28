@@ -27,6 +27,16 @@ pub(super) enum Event {
     Forgotten(OwnedRoomId),
 }
 
+impl Event {
+    /// Whether nothing that was known of `room` counts after this.
+    fn is_end_of(&self, room: &RoomId) -> bool {
+        match self {
+            Event::Heard(Input::Left(id)) | Event::Forgotten(id) => id == room,
+            _ => false,
+        }
+    }
+}
+
 pub(super) struct Model {
     history: Vec<(Instant, Event)>,
     /// Since when each room waits for the sync, the list or its people, and for nothing else.
@@ -283,11 +293,8 @@ impl Model {
 
     /// Where in the history the room was last left or forgotten.
     fn gone(&self, room: &RoomId) -> usize {
-        let is_gone = |event: &Event| match event {
-            Event::Heard(Input::Left(id)) | Event::Forgotten(id) => id == room,
-            _ => false,
-        };
-        let last = self.events().rev().find(|(_, _, event)| is_gone(event));
+        let mut last = self.events().rev();
+        let last = last.find(|(_, _, event)| event.is_end_of(room));
         last.map_or(0, |(index, ..)| index)
     }
 
@@ -437,8 +444,9 @@ impl Model {
             is_told
                 || rooms.iter().any(|room| {
                     // (Nobody waits for it in a room that was left meanwhile.)
-                    let gone = self.gone(room);
-                    let is_gone = gone > asked && self.history[gone].0 < at + ANSWER;
+                    let mut meanwhile = self.events().skip(asked);
+                    let is_gone = meanwhile
+                        .any(|(_, later, event)| later < at + ANSWER && event.is_end_of(room));
                     !is_gone && self.end_of(room, People::Devices, (asked, at, number), now) == Err(true)
                 })
         })
