@@ -20,6 +20,18 @@ pub(super) struct Room {
     /// Its members, by the number of the list.
     pub(super) members: Need,
     pub(super) failed: Option<Failed>,
+    /// Since when it waits for the sync, the list or its people. `None` while it does not, or while
+    /// something else holds it, too.
+    pub(super) waits_since: Option<Instant>,
+    /// The owner has switched it on.
+    pub(super) on: Option<On>,
+}
+
+/// A room that is switched on.
+pub(super) struct On {
+    /// It went on because it had waited for the longest time there is, and not because it had what
+    /// it waited for. So that is not waited for again until the room was off.
+    pub(super) waited_long_enough: bool,
 }
 
 /// Something that is to be seen to before the room sends, and again whenever its number rises.
@@ -55,7 +67,7 @@ impl Room {
     /// A message failed at `now`: how long the room waits depends on how often it did before.
     pub(super) fn fails(&mut self, now: Instant, pauses: &[Duration]) {
         let in_a_row = match &self.failed {
-            Some(before) if now.saturating_duration_since(before.at) < QUIET => before.in_a_row + 1,
+            Some(before) if self.has_just_failed(now) => before.in_a_row + 1,
             Some(_) | None => 1,
         };
         let pause = pauses.get(in_a_row - 1).or(pauses.last());
@@ -64,6 +76,12 @@ impl Room {
             at: now,
             until: Some(now + pause.copied().unwrap_or_default()),
         });
+    }
+
+    /// Whether the next failure counts as one more in the same row.
+    pub(super) fn has_just_failed(&self, now: Instant) -> bool {
+        let failed = self.failed.as_ref();
+        failed.is_some_and(|failed| now.saturating_duration_since(failed.at) < QUIET)
     }
 
     /// The room need not wait for its last failure any more. The next one still counts it.

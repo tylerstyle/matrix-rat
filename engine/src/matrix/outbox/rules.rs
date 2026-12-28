@@ -1,7 +1,8 @@
 //! The facts the owner of the switches knows, and what follows from them.
 //!
 //! [`Rules::hear`] takes in what happened and decides nothing. [`Rules::holds`] says why a room may
-//! not send, and changes nothing.
+//! not send, and changes nothing. After each thing that was heard, and at the moment that
+//! [`Rules::next`] names, the owner asks [`Rules::switches`] which switches to turn.
 //!
 //! # Numbers instead of flags
 //!
@@ -20,11 +21,19 @@ use matrix_sdk::ruma::{OwnedRoomId, RoomId};
 use super::{Devices, Hold, Input, Queue};
 use crate::matrix::late_devices::ANSWER;
 use crate::time::Instant;
-use room::Room;
+use room::{Need, On, Room};
 
 mod room;
 #[cfg(test)]
 mod tests;
+
+/// How long a room waits for the sync, the list and the people in it, all together. Each of them has
+/// a limit of its own that is much shorter. But where the sync comes and goes every few seconds,
+/// they begin anew each time, and the message would never go.
+const LONGEST: Duration = Duration::from_secs(40);
+/// The part of [`LONGEST`] that the sync and the list may use up. The rest is for the people: also
+/// a message that has waited this long is to be read by everybody.
+const LONGEST_FOR_THE_LIST: Duration = LONGEST.saturating_sub(ANSWER);
 
 /// What is known of the session and of each room where something waits.
 pub(super) struct Rules {
@@ -175,6 +184,7 @@ impl Rules {
                     let room = self.news_of(room);
                     *room = Room {
                         news: room.news,
+                        on: room.on.take(),
                         ..Room::default()
                     };
                 }
@@ -205,6 +215,88 @@ impl Rules {
         }
     }
 
+    /// Which switches the owner has to turn now: the rooms, and whether each goes on. It turns them
+    /// at once and in this order, those that go off first.
+    ///
+    /// Only a room that goes on here is ever switched off here. To ask the SDK for the switch of
+    /// any other room would make it begin its work there.
+    pub(super) fn switches(&mut self, now: Instant, fenced: bool) -> Vec<(OwnedRoomId, bool)> {
+        let (mut go_off, mut go_on) = (Vec::new(), Vec::new());
+        let mut rooms = std::mem::take(&mut self.rooms);
+        for (id, room) in &mut rooms {
+            let ready = room.queue == Queue::Ready;
+            let hold = self.hold_of(room, now, fenced);
+            let may = ready && hold.is_none();
+            if may && room.on.is_none() {
+                let on = On {
+                    waited_long_enough: self.held_for_news(room, now, None).is_some(),
+                };
+                room.on = Some(on);
+                go_on.push((id.clone(), true));
+            } else if !may && room.on.take().is_some() {
+                go_off.push((id.clone(), false));
+                // With the sync down nobody tells of new devices, and with an old list nobody of
+                // new members. What was asked counted for the messages that have gone.
+                if matches!(self.sync, Sync::Down { .. }) {
+                    room.devices = Need::default();
+                }
+                if matches!(self.list, List::Old { .. }) {
+                    room.members = Need::default();
+                }
+            }
+            // The wait is over with every other reason, too: after a pause of the app the room has
+            // all of its time again.
+            let waits = match hold {
+                Some(Hold::Down { .. } | Hold::List { .. } | Hold::People { .. }) => ready,
+                Some(Hold::Over | Hold::Fenced | Hold::Paused | Hold::Failed { .. }) | None => {
+                    false
+                }
+            };
+            room.waits_since = waits.then(|| room.waits_since.unwrap_or(now));
+        }
+        rooms.retain(|_, room| self.is_kept(room, now));
+        self.rooms = rooms;
+        go_off.extend(go_on);
+        go_off
+    }
+
+    /// `room` was not switched on after all: the fence came up before the owner got to it.
+    /// (Otherwise it would be switched off next, and that makes the SDK begin its work there.)
+    pub(super) fn skipped(&mut self, room: &RoomId) {
+        if let Some(room) = self.rooms.get_mut(room) {
+            room.on = None;
+        }
+    }
+
+    /// When time alone changes something: the owner is to look again then. Always after `now`: a
+    /// moment that has passed would wake it again and again.
+    pub(super) fn next(&self, now: Instant) -> Option<Instant> {
+        if self.held_with_all(false).is_some() {
+            return None;
+        }
+        let waiting = self
+            .rooms
+            .values()
+            .filter(|room| room.queue == Queue::Ready && room.on.is_none());
+        let times = waiting.flat_map(|room| {
+            let since = room.waits_since;
+            [
+                room.failed.as_ref().and_then(|failed| failed.until),
+                match self.sync {
+                    Sync::Up => None,
+                    Sync::Down { until, .. } => Some(until),
+                },
+                match self.list {
+                    List::Fresh => None,
+                    List::Old { until } => Some(until),
+                },
+                since.map(|since| since + LONGEST_FOR_THE_LIST),
+                since.map(|since| since + LONGEST),
+            ]
+        });
+        times.flatten().filter(|at| *at > now).min()
+    }
+
     /// Why `room` may not send at `now`. `fenced`: whether the store may not be written to. The
     /// caller reads that at this very moment, as it can change without anybody being told.
     pub(super) fn holds(&self, room: &RoomId, now: Instant, fenced: bool) -> Option<Hold> {
@@ -216,7 +308,10 @@ impl Rules {
     fn hold_of(&self, room: &Room, now: Instant, fenced: bool) -> Option<Hold> {
         self.held_with_all(fenced)
             .or_else(|| self.held_by_a_failure(room, now))
-            .or_else(|| self.held_for_news(room, now))
+            .or_else(|| {
+                let since = room.waits_since.unwrap_or(now);
+                self.held_for_news(room, now, Some(since))
+            })
     }
 
     /// What holds every room, for as long as it takes.
@@ -241,22 +336,41 @@ impl Rules {
         (now < until || !answered).then_some(Hold::Failed { until })
     }
 
-    /// What is waited for so that everybody can read the message. Each has its limit.
-    fn held_for_news(&self, room: &Room, now: Instant) -> Option<Hold> {
+    /// What is waited for so that everybody can read the message. Each has its limit, and all of them
+    /// together have [`LONGEST`], counted from `since` (`None`: as if they had not).
+    fn held_for_news(&self, room: &Room, now: Instant, since: Option<Instant>) -> Option<Hold> {
+        if room.on.as_ref().is_some_and(|on| on.waited_long_enough) {
+            return None;
+        }
+        let within = |until: Instant, longest: Duration| {
+            let until = since.map_or(until, |since| until.min(since + longest));
+            (now < until).then_some(until)
+        };
         if let Sync::Down { until, .. } = self.sync
-            && now < until
+            && let Some(until) = within(until, LONGEST_FOR_THE_LIST)
         {
             return Some(Hold::Down { until });
         }
         if let List::Old { until } = self.list
-            && now < until
+            && let Some(until) = within(until, LONGEST_FOR_THE_LIST)
         {
             return Some(Hold::List { until });
         }
         let devices = room.devices.is_due(self.outage) && self.silent < self.outage;
-        (devices || room.members.is_due(self.list_no)).then(|| Hold::People {
-            until: now + ANSWER,
-        })
+        if devices || room.members.is_due(self.list_no) {
+            return within(now + ANSWER, LONGEST).map(|until| Hold::People { until });
+        }
+        None
+    }
+
+    /// Whether `room` is still to be known. One where nothing waits is forgotten, but not at once: it
+    /// would be asked about again with every message, and its failures would count from one again.
+    fn is_kept(&self, room: &Room, now: Instant) -> bool {
+        room.on.is_some()
+            || room.queue != Queue::Empty
+            || room.unsure
+            || room.has_just_failed(now)
+            || !room.devices.is_due(self.outage)
     }
 
     /// The connection to the sync is lost, or not there yet. That holds the rooms for `patience`

@@ -29,13 +29,19 @@ impl World {
     fn comes(&mut self, reason: Reason) {
         match reason {
             Over => self.hear(Input::Over),
-            Fenced => self.fenced = true,
+            Fenced => {
+                self.fenced = true;
+                self.turn();
+            }
             Paused => self.hear(Input::Paused),
             Failed => self.hear(Input::Failed(here())),
             Down => self.hear(Input::NetworkGone),
             List => self.hear(Input::List(false)),
             // (By itself this number does not rise: it takes an outage or a pause.)
-            Devices => self.rules.outage += 1,
+            Devices => {
+                self.rules.outage += 1;
+                self.turn();
+            }
             Members => self.hear(Input::MembersUnsure),
             Blocked => self.hear(Input::Refused(here())),
         }
@@ -45,7 +51,10 @@ impl World {
         match reason {
             // Nothing ends it. This is what comes closest.
             Over => self.hear(Input::Resumed),
-            Fenced => self.fenced = false,
+            Fenced => {
+                self.fenced = false;
+                self.turn();
+            }
             Paused => self.hear(Input::Resumed),
             Failed => self.hear(Input::TryAgain(here())),
             Down => self.hear(Input::Answered),

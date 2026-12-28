@@ -8,20 +8,36 @@ use super::*;
 use crate::matrix::LIST_PATIENCE;
 use crate::matrix::send_retry::PAUSES;
 
+mod failures;
+mod limits;
 mod reasons;
+mod switches;
 
 const MOMENT: Duration = Duration::from_millis(1);
+
+fn seconds(seconds: u64) -> Duration {
+    Duration::from_secs(seconds)
+}
 
 fn here() -> OwnedRoomId {
     owned_room_id!("!here:localhost")
 }
 
-/// The rules, and a clock that the test moves on.
+fn there() -> OwnedRoomId {
+    owned_room_id!("!there:localhost")
+}
+
+/// The rules, a clock that the test moves on, and the switches of the SDK.
 struct World {
     rules: Rules,
     now: Instant,
     fenced: bool,
+    /// The rooms that are switched on.
+    on: BTreeSet<OwnedRoomId>,
 }
+
+/// Something that is done to the world.
+type Step = fn(&mut World);
 
 impl World {
     /// The session has just begun.
@@ -31,6 +47,7 @@ impl World {
             rules: Rules::new(now, LIST_PATIENCE, &PAUSES),
             now,
             fenced: false,
+            on: BTreeSet::new(),
         }
     }
 
@@ -41,22 +58,53 @@ impl World {
         world.hear(Input::Answered);
         world.hear(Input::List(true));
         world.hear(Input::Wrote(here()));
-        world.devices_are_known();
-        world.members_were_looked_at();
+        world.people_are_known();
         assert_eq!(world.says(), "goes");
         world
     }
 
-    /// `input` happens, a moment after what happened before.
+    /// `input` happens, a moment after what happened before, and the owner turns the switches.
     fn hear(&mut self, input: Input) {
         self.now += MOMENT;
         self.rules.hear(input, self.now);
+        self.turn();
+    }
+
+    /// The owner turns the switches, and no other than it may (see [`Rules::switches`]). How many
+    /// it turned.
+    fn turn(&mut self) -> usize {
+        let switches = self.rules.switches(self.now, self.fenced);
+        for (room, on) in &switches {
+            if *on {
+                assert!(self.on.insert(room.clone()), "it was on");
+                assert_eq!(self.rules.holds(room, self.now, self.fenced), None);
+            } else {
+                assert!(self.on.remove(room), "it was not on");
+            }
+        }
+        switches.len()
+    }
+
+    /// Time goes by. The owner looks when the rules want it to, and at no other time.
+    fn wait(&mut self, long: Duration) {
+        let end = self.now + long;
+        while let Some(next) = self.rules.next(self.now).filter(|next| *next <= end) {
+            assert!(next > self.now, "it is woken for what has passed");
+            self.now = next;
+            self.turn();
+        }
+        self.now = end;
+        assert_eq!(self.turn(), 0, "nobody was woken for this");
+    }
+
+    fn is_on(&self, room: &RoomId) -> bool {
+        self.on.contains(room)
     }
 
     fn devices_are_known(&mut self) {
         self.hear(Input::Devices {
             number: self.rules.outage,
-            rooms: vec![here()],
+            rooms: vec![here(), there()],
             answer: Devices::Known,
         });
     }
@@ -64,16 +112,28 @@ impl World {
     fn members_were_looked_at(&mut self) {
         self.hear(Input::Members {
             number: self.rules.list_no,
-            rooms: vec![here()],
+            rooms: vec![here(), there()],
         });
     }
 
-    /// A look into the queue of the room finds this there.
+    fn people_are_known(&mut self) {
+        self.devices_are_known();
+        self.members_were_looked_at();
+    }
+
+    /// A look into the queues finds this in the room.
     fn is_looked_up(&mut self, queue: Queue) {
         self.hear(Input::Waiting {
             number: self.rules.news,
             found: BTreeMap::from([(here(), queue)]),
         });
+    }
+
+    /// The message that waits in the room is sent, and nothing else is there.
+    fn is_sent(&mut self) {
+        assert!(self.is_on(&here()), "{}", self.says());
+        self.hear(Input::Changed(here()));
+        self.is_looked_up(Queue::Empty);
     }
 
     fn hold(&self) -> Option<Hold> {
