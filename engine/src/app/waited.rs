@@ -51,7 +51,8 @@ impl App {
     }
 
     /// Tells what waited, once the rooms to name are listed. It stays until it is read if not
-    /// all of it came back.
+    /// all of it came back, or if the status line has no place for all of it
+    /// ([`Self::notice_is_drawn`]).
     pub(super) fn tell_waited(&mut self) {
         let named = |room: &Room| room.name != UNNAMED_ROOM;
         let listed = |id: &str| self.rooms.iter().any(|room| room.id == id && named(room));
@@ -92,6 +93,12 @@ impl App {
             (_, Some((toast, _))) if !said.until_read => *toast == said.text,
             _ => false,
         };
+        // Cut off, the line does not come to what became of them, nor where they are: the next
+        // tick sees to a window.
+        if there && !said.until_read && self.toast_truncated {
+            said.until_read = true;
+            return;
+        }
         said.drawn |= there;
     }
 
@@ -123,6 +130,8 @@ impl App {
             || self.tell_later.contains(&text);
         // (With so many others waiting it would push one of them out.)
         if !there && self.tell_later.len() < TELL_LATER_MAX {
+            // (The line that was cut off, if it is that: beside the window it says nothing.)
+            self.toast.take_if(|(toast, _)| *toast == text);
             self.tell_until_read(&text);
         }
     }
@@ -267,7 +276,11 @@ mod tests {
 
     /// A frame, and the tick after it.
     fn frame(app: &mut App) {
-        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        frame_of(app, 80, 24);
+    }
+
+    fn frame_of(app: &mut App, columns: u16, rows: u16) {
+        let mut terminal = Terminal::new(TestBackend::new(columns, rows)).unwrap();
         terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
         app.on_tick();
     }
@@ -391,6 +404,47 @@ mod tests {
         );
         frame(&mut app);
         assert_eq!(told(&mut commands), 1);
+    }
+
+    /// On a phone the line is cut off before it says that they are drafts now, and where: so it
+    /// comes in a window, at once or after the one that is open, and is told with that.
+    #[test]
+    fn what_waited_is_told_in_a_window_where_the_line_is_cut_off() {
+        for another_is_open in [false, true] {
+            let (mut app, mut commands) = app();
+            app.screen = ratatui::layout::Rect::new(0, 0, 41, 30);
+            app.help_open = another_is_open;
+            app.on_matrix(MatrixEvent::Waited(in_rooms(&[("!a", 1), ("!b", 2)])));
+            app.on_matrix(MatrixEvent::Rooms(vec![
+                room("!a", "Ann"),
+                room("!b", "Bob"),
+            ]));
+            let text = "3 messages were still waiting when the session ended: they are back as \
+                        drafts in Ann and Bob.";
+            assert_eq!(toast(&app), text);
+            frame_of(&mut app, 41, 30);
+            if another_is_open {
+                assert!(app.modal.is_none());
+                assert_eq!(toast(&app), text, "announced");
+                frame_of(&mut app, 41, 30);
+                app.help_open = false;
+                app.on_tick();
+            } else {
+                assert_eq!(toast(&app), "", "the window has all of it");
+            }
+            let Some(Modal::Toast(popup)) = &app.modal else {
+                panic!("a window, with another one open: {another_is_open}");
+            };
+            assert_eq!(popup.text, text);
+            assert_eq!(told(&mut commands), 0, "it was not on the screen yet");
+            frame_of(&mut app, 41, 30);
+            assert_eq!(told(&mut commands), 1);
+            app.modal = None;
+            app.toast = None;
+            frame_of(&mut app, 41, 30);
+            assert!(app.modal.is_none() && app.toast.is_none(), "once");
+            assert_eq!(told(&mut commands), 0);
+        }
     }
 
     /// Where something did not come back, it stays on the screen until the user has read it.
