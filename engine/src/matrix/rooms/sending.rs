@@ -354,6 +354,13 @@ impl Timelines {
             )),
             Why::Because(why) => MatrixEvent::ActionFailed(format!("{failed}: {why}")),
         })
+        .alone()
+    }
+
+    /// Whether something waits for its turn that the app does not know of: a sticker, a poll, a
+    /// vote.
+    pub(in crate::matrix) fn alone_waits(&self) -> bool {
+        self.lanes.alone_waits()
     }
 }
 

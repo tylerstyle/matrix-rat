@@ -28,6 +28,8 @@ pub(in crate::matrix) struct Answer {
     tells: NotSent,
     /// Whether it says that the session stopped, which is not what a panic is told as.
     stopped: bool,
+    /// Whether the app keeps nothing of what is sent until it hears this ([`Self::alone`]).
+    alone: bool,
 }
 
 impl Answer {
@@ -40,7 +42,19 @@ impl Answer {
             owed: Owed::new(events, not_sent(Why::Stopped)),
             tells: Box::new(move |why| Some(not_sent(why))),
             stopped: true,
+            alone: false,
         }
+    }
+
+    /// The app keeps nothing of what is sent, a sticker or a vote for example, and does not know
+    /// that it is on its way: that has to be asked here ([`super::Lanes::alone_waits`]).
+    pub(in crate::matrix) fn alone(mut self) -> Self {
+        self.alone = true;
+        self
+    }
+
+    pub(super) fn is_alone(&self) -> bool {
+        self.alone
     }
 
     /// Of something that says by itself what becomes of it.
@@ -49,6 +63,7 @@ impl Answer {
             owed: Owed::nothing(events),
             tells: Box::new(|_| None),
             stopped: true,
+            alone: false,
         }
     }
 

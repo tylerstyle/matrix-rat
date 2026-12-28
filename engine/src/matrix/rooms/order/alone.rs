@@ -139,3 +139,20 @@ async fn a_sticker_a_poll_and_a_vote_that_were_not_sent_at_the_end_say_so() {
     assert_eq!(said, all.map(|what| format!("{what}: {why}")));
     assert!(stage.taken.lock().unwrap().is_empty());
 }
+
+/// The question before a logout says that something is not sent yet, and the app knows only of what
+/// it keeps the text or the files of.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_app_does_not_know_of_is_known_to_wait_until_it_is_queued() {
+    for alone in [sticker(), poll(), vote()] {
+        let mut stage = Stage::open().await;
+        assert!(!stage.timelines.alone_waits());
+        stage.timelines.late_members.hold_next(HELD);
+        stage.timelines.handle_in_session(says("first")).await;
+        assert!(!stage.timelines.alone_waits(), "the app has its text");
+        stage.timelines.handle_in_session(alone).await;
+        assert!(stage.timelines.alone_waits());
+        stage.took(2).await;
+        assert!(!stage.timelines.alone_waits());
+    }
+}

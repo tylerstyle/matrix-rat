@@ -2,7 +2,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::*;
 use crate::action::{Action, Pane};
-use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle};
+use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle, Queued};
 use crate::model::{Message, Room, RoomKind};
 
 const REASON: &str = "Could not edit: no answer";
@@ -279,4 +279,20 @@ fn the_changes_that_a_session_ended_with_are_counted_unless_the_user_logged_out(
     assert_eq!(told(false, 1), (one.to_owned(), 1));
     let two = "2 changes of messages were not sent when the session ended";
     assert_eq!(told(false, 2), (two.to_owned(), 1));
+}
+
+/// A logout ends what is kept here, too.
+#[test]
+fn the_question_before_a_logout_knows_of_a_change_that_was_not_sent() {
+    let (mut app, mut commands) = connected();
+    app.on_matrix(MatrixEvent::Queued {
+        request: None,
+        queued: Queued::Nothing,
+        drafts: Vec::new(),
+    });
+    assert_eq!(app.unsent(), Queued::Nothing);
+    let send = changes(&mut app, &mut commands, 1, "better");
+    assert_eq!(app.unsent(), Queued::Something(0));
+    not_sent(&mut app, send);
+    assert_eq!(app.unsent(), Queued::Something(0));
 }

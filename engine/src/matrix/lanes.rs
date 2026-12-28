@@ -121,6 +121,8 @@ struct First {
     since: Instant,
     messages: usize,
     step: Step,
+    /// [`Answer::alone`].
+    alone: bool,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -261,6 +263,7 @@ impl Lanes {
                 since: next.since,
                 messages: next.messages,
                 step: Step::Opening,
+                alone: next.answer.is_alone(),
             });
             lane.changed.notify_one();
             Some(next)
@@ -295,6 +298,16 @@ impl Lanes {
             )
             .await;
         }
+    }
+
+    /// Whether something waits here that the app does not know of ([`Answer::alone`]). Not what is
+    /// being written: that is for the store of the send queue to say.
+    pub(super) fn alone_waits(&self) -> bool {
+        self.rooms().values().any(|lane| {
+            let first = lane.first.as_ref();
+            first.is_some_and(|first| first.alone && first.step != Step::Writing)
+                || lane.waiting.iter().any(|piece| piece.answer.is_alone())
+        })
     }
 
     /// Ends when nothing is on its way.

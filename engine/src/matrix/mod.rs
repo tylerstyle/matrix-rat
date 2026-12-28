@@ -5121,6 +5121,9 @@ impl Worker {
                     Some(MatrixCmd::AskQueued { request }) => {
                         let (client, events) = (client.clone(), self.events.clone());
                         let listed = timelines.listed_drafts();
+                        // (Asked before the send queue is: what goes over from one to the other
+                        // meanwhile is found in both, not in none.)
+                        let before = timelines.alone_waits();
                         // (It comes each second while the question stands.)
                         while session_tasks.try_join_next().is_some() {}
                         session_tasks.spawn(async move {
@@ -5128,7 +5131,7 @@ impl Worker {
                             let (queued, drafts) = look.await;
                             let _ = events.send(MatrixEvent::Queued {
                                 request: Some(request),
-                                queued,
+                                queued: queued.or_before(before),
                                 drafts,
                             });
                         });

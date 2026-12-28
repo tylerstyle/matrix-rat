@@ -731,6 +731,15 @@ impl Queued {
         (something, all.iter().filter(|one| one.is_message()).count())
     }
 
+    /// With what waits for its turn before it comes into the send queue, if anything does
+    /// (`before`). In no number, as what the app knows itself (`App::unsent`).
+    pub(super) fn or_before(self, before: bool) -> Self {
+        match before {
+            true => Self::Something(0),
+            false => self,
+        }
+    }
+
     /// What the running session has, and the rooms and threads that have a draft, by what is
     /// `listed` there. If one of the two cannot be read nobody knows what waits: a draft is
     /// a message that is not sent, too.
