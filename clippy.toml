@@ -41,6 +41,7 @@ disallowed-methods = [
     { path = "matrix_sdk::Room::get_member", reason = "writes the list of members over the stored one, also behind the write fence; use `Door::load_members`" },
     { path = "matrix_sdk::Room::human_member_ids", reason = "writes the list of members over the stored one, also behind the write fence; use `Door::load_members`" },
     { path = "matrix_sdk::Room::member_with_sender_info", reason = "writes the list of members over the stored one, also behind the write fence; use `Door::load_members`" },
+    { path = "matrix_sdk::Room::subscribe_to_identity_status_changes", reason = "loads the members of a room by itself, also behind the write fence; see `Door::anew_after_the_fence`" },
     { path = "matrix_sdk_ui::timeline::Timeline::fetch_members", reason = "loads the members of a room by itself, also behind the write fence; see `Door::anew_after_the_fence`" },
     { path = "matrix_sdk_ui::spaces::SpaceService::leave_space", reason = "loads the members of a room by itself, also behind the write fence; see `Door::anew_after_the_fence`" },
     # Nor these: a JPEG's decoder is told no limit for what it keeps besides the pixels (over

@@ -20,7 +20,9 @@ use crate::matrix::rooms::tests::timeline_where;
 use crate::matrix::spaces::fake::{self, ME, Reply, Request, Server};
 use crate::matrix::verify::know_member;
 use crate::matrix::verify::tests::wait_for;
-use crate::matrix::{MatrixCmd, MatrixEvent, MatrixEventRx, MatrixHandle, test_folder};
+use crate::matrix::{
+    IdentityCmd, IdentityWatch, MatrixCmd, MatrixEvent, MatrixEventRx, MatrixHandle, test_folder,
+};
 
 const CAROL: &str = "@carol:localhost";
 /// Nobody has heard of her: only the whole list says that she is not there.
@@ -250,6 +252,17 @@ fn loaders() -> Vec<Loader> {
             ends: None,
         },
         Loader {
+            what: "the identities in the room",
+            command: Some(MatrixCmd::Identity(IdentityCmd::Watch(Some(
+                IdentityWatch {
+                    id: 1,
+                    room_id: ROOM.to_owned(),
+                },
+            )))),
+            room: ROOM,
+            ends: None,
+        },
+        Loader {
             what: "somebody in the room",
             command: Some(profile(Some(ROOM))),
             room: ROOM,
@@ -302,6 +315,7 @@ fn told_by_the_sync() -> Value {
     let state = [
         fake::state("m.room.create", "", json!({ "room_version": "10" })),
         fake::state("m.room.name", "", json!({ "name": "Room" })),
+        inviting::encryption(),
     ];
     let message = json!({
         "type": "m.room.message",
