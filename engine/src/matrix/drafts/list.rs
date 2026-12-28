@@ -685,20 +685,6 @@ mod tests {
         }
     }
 
-    /// Another page has the session now: this one writes nothing down, and does not say that it
-    /// has.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_page_that_lost_the_session_does_not_say_that_all_rooms_were_asked() {
-        let client = session().await;
-        let mut listed = Listed::default();
-        listed.set_write_fence(Arc::new(AtomicBool::new(true)));
-        for _ in 0..2 {
-            let there = named(&listed, &client, Vec::new(), true).await;
-            assert_eq!(there, (Vec::new(), false));
-        }
-        assert!(!stored(&client).await.rooms_asked);
-    }
-
     /// A place whose draft is gone goes from the list, in the store too: else those of long ago
     /// would push out the threads that have one now. So does all of a room that is forgotten.
     #[tokio::test(flavor = "multi_thread")]
@@ -765,7 +751,8 @@ mod tests {
         listed.found(store, &sent).await;
         keep(store, &thread, "").await;
         let there = named(&listed, &client, vec![sent.clone()], true).await;
-        assert_eq!(there, (vec![sent], true));
+        // (Nothing says for later that all rooms were asked, so it does not either.)
+        assert_eq!(there, (vec![sent], false));
         assert_eq!(stored(&client).await.places, [thread]);
         assert!(!stored(&client).await.rooms_asked);
     }

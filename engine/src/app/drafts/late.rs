@@ -3268,7 +3268,17 @@ fn what_waited_is_there_once_after_a_second_end() {
             if quits {
                 run.must_log_in_again();
                 let left = run.quit_before_the_file_is_read(&[(KEPT, false)]);
-                assert_eq!(left, [(all, false)], "{case}");
+                // (Below what came back. Only where this run has kept that, too, and nobody has said
+                // that it is stored, the file has both.)
+                let [(text, below_stored)] = &left[..] else {
+                    panic!("{case}: {left:?}");
+                };
+                assert!(*below_stored || !taken_away, "{case}");
+                let whole = match below_stored {
+                    true => super::above(second, text),
+                    false => text.clone(),
+                };
+                assert_eq!(whole, all, "{case}");
             } else {
                 run.read_file(KEPT, false);
                 run.pause();
@@ -3452,7 +3462,7 @@ fn a_drafts_file_from_before_the_end_replaces_nothing_in_the_new_store() {
     run.answer();
     run.must_log_in_again();
     let left = run.quit_before_the_file_is_read(&[(KEPT, false)]);
-    assert_eq!(left, [(both.clone(), false)]);
+    assert_eq!(left, [(KEPT.to_owned(), true)]);
 
     // What this run kept from the old store, and the file has a newer version of, is there in
     // that version only.

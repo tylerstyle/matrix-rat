@@ -428,9 +428,9 @@ fn a_text_that_only_the_file_had_is_there_once_as_well() {
     }
 }
 
-/// A draft came back, and the user has not touched it. Closed before it has read the drafts file,
-/// the app leaves there only what that had itself. Until the user was told what came back the next
-/// start says it once more, and then all of the file goes below it.
+/// A draft came back, and the user has not touched it. Closed at the login screen before it has read
+/// the drafts file, the app leaves there only what that had itself. Until the user was told what
+/// came back the next start says it once more, and then all of the file goes below it.
 #[test]
 fn what_came_back_is_there_once_beside_a_text_that_only_the_file_had() {
     for again in [true, false] {
@@ -449,6 +449,7 @@ fn what_came_back_is_there_once_beside_a_text_that_only_the_file_had() {
         run.answer();
         run.pause();
         assert_eq!(run.composer(), OLD);
+        run.must_log_in_again();
         let written = run.quits_with_a_file_of_its_own("of the file", false);
         assert_eq!(
             (&*written.text, written.below_stored),
