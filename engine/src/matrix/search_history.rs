@@ -806,7 +806,7 @@ async fn run(client: Client, how: How, mut marks: Marks, mut ended: EndReport) {
 ///
 /// The SDK's sweep takes at most 10 batches a room and week from the server, so a room that
 /// was busy for a while and then quiet is left short of 13 weeks. (Up to 0.20 it counted
-/// those read back from the store too, and ended after about 300 events: docs/DESIGN-1.1.md.)
+/// those read back from the store too, and ended after about 300 events.)
 ///
 /// Here each room is held while it is walked, so every batch goes on from the last: back
 /// to 13 weeks, the room's start, or [`MAX_BATCHES`]. One room at a time, so at most one
@@ -2272,8 +2272,13 @@ mod tests {
     }
 
     /// What the run costs, on the dev server: `search_history_cost`, run by hand with
-    /// `MATRIX_RAT_MEASURE=1` before a release (docs/DESIGN-1.1.md, "Measuring before the
-    /// release").
+    /// `MATRIX_RAT_MEASURE=1`. The search history is on by default as long as 100,000
+    /// messages in 100 rooms cost at most 1 GB on disk, and an hour at half a second a
+    /// request; measured for 1.1.0: 236 MB and 29 minutes (about 3,400 requests), plus up
+    /// to 23 minutes of pauses.
+    ///
+    /// Never measure with a copy of a profile that is logged in: to the server it is the
+    /// same device, and it would take the room keys meant for the real one.
     mod measure {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicU64, Ordering};

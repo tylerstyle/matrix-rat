@@ -8952,7 +8952,7 @@ impl App {
 
     /// Whether this key has a meaning in the current screen on [`self.platform`], so the
     /// browser shell should call `preventDefault` and hand it to [`Self::on_event`]
-    /// instead of leaving it to the browser (docs/WEB-PHASE-2.md §2, "Keys and mouse").
+    /// instead of leaving it to the browser (docs/developers/WEB-PHASE-2.md §2, "Keys and mouse").
     ///
     /// Actions hidden on [`self.platform`] (such as `SearchEverywhere` on `Ctrl-G`,
     /// `Quit` on `Ctrl-Q`, `Suspend` on `Ctrl-Z` in the browser) return `false`.

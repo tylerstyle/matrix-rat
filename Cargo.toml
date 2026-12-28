@@ -21,7 +21,7 @@ tracing.workspace = true
 
 # The terminal app (this package, src/main.rs), its engine (engine/: the app, the
 # drawing, the Matrix worker, the terminal shell, `serve`) and the web app (web/: the
-# browser's shell around the engine), docs/WEB-PHASE-2.md §1. At the root, `cargo build`,
+# browser's shell around the engine), docs/developers/WEB-PHASE-2.md §1. At the root, `cargo build`,
 # `cargo run` and `cargo test` mean the default members: the terminal app and its engine,
 # never the web app (which trunk builds in web/).
 [workspace]

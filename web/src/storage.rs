@@ -1,5 +1,5 @@
 //! What the app keeps from one visit to the next, in the browser: the engine's
-//! [`Storage`] over the page's `localStorage` (docs/WEB-PHASE-2.md §2, "Storage").
+//! [`Storage`] over the page's `localStorage` (docs/developers/WEB-PHASE-2.md §2, "Storage").
 //!
 //! [`BrowserStorage`] is written over a small key-value trait, [`KeyValue`], so the same
 //! code runs over `localStorage` in the page and over a map ([`MemoryStore`]) in the

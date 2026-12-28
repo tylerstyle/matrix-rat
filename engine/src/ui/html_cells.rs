@@ -1,8 +1,8 @@
-//! In the browser, ratzilla writes each cell of the grid with `innerHTML`
-//! (`docs/WEB-PHASE-2.md` §2). That is safe while a cell holds one grapheme at most and
-//! never the start of markup: `<` followed by an ASCII letter, `/`, `!` or `?`. These
-//! tests draw messages full of markup on every screen that shows message text and look
-//! at every cell.
+//! In the browser, ratzilla as published writes each cell of the grid with `innerHTML`, our
+//! copy with text (`docs/developers/WEB-PHASE-2.md` §2). Either is safe while a cell holds one
+//! grapheme at most and never the start of markup: `<` followed by an ASCII letter, `/`,
+//! `!` or `?`. These tests draw messages full of markup on every screen that shows message
+//! text and look at every cell.
 
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;

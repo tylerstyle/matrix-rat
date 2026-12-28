@@ -473,7 +473,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // --- The caches (docs/WEB-PHASE-3.md, B4) -----------------------------------------
+    // --- The caches (docs/developers/WEB-PHASE-3.md, B4) -----------------------------------------
 
     fn report_text(app: &App) -> String {
         popup(app).report.as_text()

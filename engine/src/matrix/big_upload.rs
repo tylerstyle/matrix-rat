@@ -1,4 +1,4 @@
-//! Big and spilled browser files (PLAN §6.1 item 10, 1.8 A1-2). Files larger than
+//! Big and spilled browser files. Files larger than
 //! [`crate::files::BIG_FILE`] (20 MB), as well as smaller files that spill past the
 //! browser's 20 MB cumulative in-memory batch budget, are never read whole into wasm:
 //! their slices are read one after another from the browser's `File` instead, encrypted

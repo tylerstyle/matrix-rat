@@ -73,7 +73,8 @@ def binary_dirs(top: str) -> set[str]:
 def binary_inventory(top: str) -> set[str]:
     """Every member of a binary archive (its folders too), as release.yml packs it."""
     share = ("matrix-rat.desktop", "icon.svg", "icon-outline.svg", "icon-256.png")
-    docs = ("AUTOMATION.md", "BROWSER.md", "NOTIFICATIONS.md", "PUSH-GATEWAY.md")
+    docs = ("AUTOMATION.md", "BROWSER.md", "ENCRYPTION.md", "GUIDE.md", "INSTALL.md", "KEYS.md",
+            "NOTIFICATIONS.md", "PUSH-GATEWAY.md", "README.md", "SETTINGS.md", "TROUBLESHOOTING.md")
     return binary_dirs(top) | {
         f"{top}/{n}" for n in ("matrix-rat", "README.md", "LICENSE", "NOTICE")} | {
         f"{top}/share/{n}" for n in share} | {f"{top}/docs/{n}" for n in docs}

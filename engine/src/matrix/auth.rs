@@ -3,7 +3,7 @@
 //! next login, and where the store's passphrase is kept. On this system
 //! [`super::session`] logs in and keeps the session on disk, and [`super::keyring`]
 //! keeps the passphrase; in the browser `browser` does both, with the record and the
-//! stores in the page's storage (docs/WEB-PHASE-2.md §2, "Stores, session and login").
+//! stores in the page's storage (docs/developers/WEB-PHASE-2.md §2, "Stores, session and login").
 //! The browser's pure parts (the record, OAuth's pieces, the storage they are kept in)
 //! are built natively too, for their tests.
 
