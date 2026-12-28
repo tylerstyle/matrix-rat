@@ -2281,7 +2281,14 @@ type ClientLivenessFn = Box<dyn Fn() -> bool + Send + Sync>;
 /// previous `SyncService` is still tearing down.
 #[cfg(not(target_family = "wasm"))]
 #[derive(Clone, Default)]
-pub struct ActiveClientSlot(std::sync::Arc<std::sync::Mutex<Option<ClientLivenessFn>>>);
+pub struct ActiveClientSlot(
+    std::sync::Arc<std::sync::Mutex<Option<ClientLivenessFn>>>,
+    #[cfg(test)] Option<HeldClient>,
+);
+
+/// Where a test holds a client, as one of the SDK's own tasks may ([`ActiveClientSlot::holding`]).
+#[cfg(test)]
+type HeldClient = std::sync::Arc<std::sync::Mutex<Option<Client>>>;
 
 #[cfg(not(target_family = "wasm"))]
 impl std::fmt::Debug for ActiveClientSlot {
@@ -2297,6 +2304,17 @@ impl ActiveClientSlot {
     pub(crate) fn set(&self, client: &Client) {
         let weak = client.downgrade();
         *crate::locks::lock_or_recover(&self.0) = Some(Box::new(move || weak.get().is_some()));
+        #[cfg(test)]
+        if let Some(held) = &self.1 {
+            *crate::locks::lock_or_recover(held) = Some(client.clone());
+        }
+    }
+
+    /// One that also holds the client it tracks last, and where.
+    #[cfg(test)]
+    pub(crate) fn holding() -> (Self, HeldClient) {
+        let held = HeldClient::default();
+        (Self(std::sync::Arc::default(), Some(held.clone())), held)
     }
 
     #[cfg(test)]
