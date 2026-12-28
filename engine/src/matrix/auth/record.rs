@@ -250,13 +250,18 @@ pub(crate) fn set_aside(kv: &dyn Kv, now: Option<u64>) -> Result<Option<usize>, 
 /// without its tokens (they are dead), with the passphrase, so that the next start keeps
 /// its stores and shows the login screen, as the native session file does. A record
 /// that cannot be read or written again is left as it is: nothing is removed here (the
-/// start would then delete its stores).
-pub(crate) fn keep_ended(kv: &dyn Kv) {
-    if let Saved::Record(mut record) = read(kv) {
-        record.mark_ended();
-        // Smaller than before: it fits where the old one did.
-        let _ = record.write(kv);
+/// start would then delete its stores). Whether it was written. (`whose`: the account and the
+/// device. If another page has logged in here since, the record is not that session's any more.)
+pub(crate) fn keep_ended(kv: &dyn Kv, whose: Option<(&str, &str)>) -> bool {
+    let Saved::Record(mut record) = read(kv) else {
+        return false;
+    };
+    if whose.is_some_and(|whose| whose != (&*record.user, &*record.device)) {
+        return false;
     }
+    record.mark_ended();
+    // Smaller than before: it fits where the old one did.
+    record.write(kv).is_ok()
 }
 
 /// Refreshed tokens of the running session (`user`, `device`) into its record
@@ -2193,7 +2198,7 @@ mod tests {
         oauth_record().write(&kv).unwrap();
         let running = serde_json::json!(["@alice:example.org", "DEVICEA", null]);
         assert_eq!(named(&kv), running);
-        keep_ended(&kv);
+        assert!(keep_ended(&kv, None));
         let ended = serde_json::json!(["@alice:example.org", "DEVICEA", true]);
         assert_eq!(named(&kv), ended);
     }
@@ -2210,7 +2215,10 @@ mod tests {
             let (record, _) = previous_keys(n);
             kv.set(&record, "x").unwrap();
         }
-        keep_ended(&kv);
+        // (Another page has logged in here since.)
+        assert!(!keep_ended(&kv, Some(("@alice:example.org", "ANOTHER"))));
+        assert!(!read_back(&kv).ended);
+        assert!(keep_ended(&kv, Some(("@alice:example.org", "DEVICEA"))));
         let ended = read_back(&kv);
         assert!(ended.ended && ended.tokens.is_none() && !ended.soft_logout);
         assert_eq!(kv.peek(PASSPHRASE).as_deref(), Some("passphrase"));
@@ -2244,7 +2252,7 @@ mod tests {
         let full = NoWrites(MemoryKv::default());
         oauth_record().write(&full.0).unwrap();
         full.0.set(PASSPHRASE, "passphrase").unwrap();
-        keep_ended(&full);
+        assert!(!keep_ended(&full, None));
         assert!(full.0.peek(RECORD).is_some() && full.0.peek(PASSPHRASE).is_some());
     }
 

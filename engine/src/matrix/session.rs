@@ -1372,6 +1372,9 @@ pub(super) struct LeftQueue {
     pub ended_here: bool,
     /// See [`Saved::gives_drafts`].
     pub gives_drafts: bool,
+    /// What waited in it was taken by a build that knew nothing of its drafts (1.9.4, say, which
+    /// was started in between): these are still to come.
+    pub only_drafts: bool,
     files: Paths,
 }
 
@@ -1388,16 +1391,23 @@ pub(super) async fn left_queues(paths: &Paths, user_id: &str) -> Vec<LeftQueue> 
         asides
             .into_iter()
             .filter_map(|(saved, files)| {
-                if saved.queue_taken == Some(true) {
+                let only_drafts = saved.queue_taken == Some(true);
+                // (This build takes both, and then both are marked.)
+                if only_drafts && !saved.gives_drafts {
                     return None;
                 }
                 let folder = files.data_dir.file_name()?.to_string_lossy();
                 // With the device: a folder moved away by hand leaves its name to the next.
                 let device = saved.auth.target(&saved.homeserver).device_id;
+                let name = format!("{device}/{folder}");
                 Some(LeftQueue {
-                    name: format!("{device}/{folder}"),
+                    name: match only_drafts {
+                        true => super::waited::only_drafts_of(&name),
+                        false => name,
+                    },
                     ended_here: saved.queue_taken == Some(false),
                     gives_drafts: saved.gives_drafts,
+                    only_drafts,
                     files,
                 })
             })
@@ -1466,12 +1476,13 @@ pub(super) async fn open_state_store(
     Ok(Some(store))
 }
 
-/// Notes at a store set aside that what waited in it is in a newer one: no start looks into it
-/// again. The rest of its session file stays as it is, with what this build does not know.
-/// Whether it was written.
+/// Notes at a store set aside that what waited in it is in a newer one, and its drafts: no start
+/// looks into it again. The rest of its session file stays as it is, with what this build does
+/// not know. Whether it was written.
 pub(super) async fn mark_queue_taken(left: &LeftQueue) -> bool {
     let file = left.files.session_file();
-    on_disk(move |disk| write_field(disk, &file, "queue_taken", Some(true.into())).is_ok()).await
+    let marks = [("queue_taken", Some(true.into())), ("gives_drafts", None)];
+    on_disk(move |disk| write_fields(disk, &file, marks).is_ok()).await
 }
 
 /// Writes one field of a session file, or takes it out.
@@ -1481,44 +1492,57 @@ fn write_field(
     field: &str,
     to: Option<serde_json::Value>,
 ) -> Result<()> {
+    write_fields(disk, file, [(field, to)])
+}
+
+/// The same with several, at once.
+fn write_fields<const N: usize>(
+    disk: &OnDisk,
+    file: &Path,
+    all: [(&str, Option<serde_json::Value>); N],
+) -> Result<()> {
     let mut fields: serde_json::Map<String, serde_json::Value> =
         serde_json::from_slice(&std::fs::read(file)?)?;
-    match to {
-        Some(to) => fields.insert(field.to_owned(), to),
-        None => fields.remove(field),
-    };
+    for (field, to) in all {
+        match to {
+            Some(to) => fields.insert(field.to_owned(), to),
+            None => fields.remove(field),
+        };
+    }
     write_private(disk, file, &serde_json::to_vec_pretty(&fields)?)
 }
 
 /// Marks the saved session ended, for when the server no longer accepts it: its tokens
 /// go, but the session file stays, with the passphrase of the stores (or the keyring
 /// entry that holds it, which stays too), until the next login sets both aside together.
-pub async fn forget(paths: &Paths, target: Option<&ReauthTarget>) {
-    forget_with(paths, target, &SecretServiceKeyring::new()).await;
+/// Whether that is written ([`Saved::gives_drafts`]).
+pub async fn forget(paths: &Paths, target: Option<&ReauthTarget>) -> bool {
+    forget_with(paths, target, &SecretServiceKeyring::new()).await
 }
 
 pub async fn forget_with<K: KeyringBackend>(
     paths: &Paths,
     target: Option<&ReauthTarget>,
     _keyring: &K,
-) {
+) -> bool {
     // The search index is a folder of many files, and this runs in the worker's loop,
     // which must not stop for them.
     let files = paths.clone();
     let target = target.cloned();
     on_disk(move |disk| {
-        mark_ended(disk, &files, target);
+        let marked = mark_ended(disk, &files, target);
         let _ = std::fs::remove_dir_all(files.search_dir());
+        marked
     })
-    .await;
+    .await
 }
 
 /// The session file, its tokens dropped and marked ended. A file that cannot be read is
-/// left as it is: it may still hold the passphrase.
-fn mark_ended(disk: &OnDisk, paths: &Paths, target: Option<ReauthTarget>) {
+/// left as it is: it may still hold the passphrase. Whether it was written.
+fn mark_ended(disk: &OnDisk, paths: &Paths, target: Option<ReauthTarget>) -> bool {
     let path = paths.session_file();
     let Some(saved) = read_saved(disk, paths) else {
-        return;
+        return false;
     };
     let target = target.unwrap_or_else(|| saved.auth.target(&saved.homeserver));
     let ended = Saved {
@@ -1531,9 +1555,11 @@ fn mark_ended(disk: &OnDisk, paths: &Paths, target: Option<ReauthTarget>) {
         gives_drafts: true,
         set_aside_at: None,
     };
-    if write_saved(disk, &path, &ended).is_err() {
+    let written = write_saved(disk, &path, &ended);
+    if written.is_err() {
         tracing::warn!("could not mark the session ended");
     }
+    written.is_ok()
 }
 
 /// Removes everything a session left behind, for an explicit logout: the session,

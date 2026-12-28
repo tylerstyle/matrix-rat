@@ -130,7 +130,7 @@ pub use devices::{
 pub use directory::PreviewJoinRule;
 pub use directory::{DirectoryPage, PreviewMembership, PublicRoom, RoomPreview};
 pub use drafts::LastDraft;
-pub(crate) use drafts::{above_end, below_stored, holds};
+pub(crate) use drafts::{below_stored, holds};
 #[cfg(any(test, feature = "fuzzing"))]
 pub use emotes::EmotePack;
 pub(crate) use emotes::clean_shortcode;
@@ -661,10 +661,6 @@ pub enum MatrixCmd {
         /// The UI has not been told yet what is stored there, so the user has not seen
         /// it: it stays, and `text` goes below it.
         below_stored: bool,
-        /// With `below_stored`: this draft as it was kept from an earlier session. If what is
-        /// stored ends with that (the old store had it too, or a page that ended before it
-        /// heard so), that end is no draft from before but this one, and gives way to `text`.
-        older: Option<String>,
         /// Say [`MatrixEvent::DraftSaved`] once it is stored: until then `text` is kept
         /// elsewhere too.
         tell: bool,
@@ -672,7 +668,8 @@ pub enum MatrixCmd {
     /// The server has ended the session of `user_id` ([`MatrixEvent::NeedLogin`],
     /// [`MatrixEvent::NeedReauth`]): the last the app has of the drafts it knows, for the
     /// store of that session, which may lack what was typed or sent just before. From there
-    /// they come back after a login on a new device ([`MatrixEvent::DraftsCameBack`]).
+    /// they come back after a login on a new device ([`MatrixEvent::DraftsCameBack`]). Answered
+    /// with [`MatrixEvent::DraftsKept`], before the next login.
     KeepDrafts {
         user_id: String,
         drafts: Vec<LastDraft>,
@@ -1357,6 +1354,13 @@ pub enum MatrixEvent {
     /// the drafts file, was written before anybody knew of that: it goes below, and takes the
     /// place of nothing there. None: there may be some anywhere, the store could not tell.
     DraftsCameBack(Option<Vec<(String, Option<String>)>>),
+    /// Of the drafts in [`MatrixCmd::KeepDrafts`] the store of the session that has ended has
+    /// these for certain, and gives them to the next one: the app lets go of its own. Those that
+    /// could not be written are not named, and stay the app's.
+    DraftsKept {
+        user_id: String,
+        places: Vec<(String, Option<String>)>,
+    },
     /// After `LoggedIn`: how many stores set aside at earlier logins of the same account
     /// are kept here. A logout deletes them with the session, so its confirmation says
     /// so; those of other accounts stay.
@@ -2077,6 +2081,9 @@ impl MatrixEvent {
             // Neither the rooms nor how much it was.
             Self::Waited(_) => ("Waited", vec![]),
             Self::DraftsCameBack(_) => ("DraftsCameBack", vec![]),
+            Self::DraftsKept { places, .. } => {
+                ("DraftsKept", vec![Some(format!("{} places", places.len()))])
+            }
             // Member display names and user ids are omitted from the log.
             Self::RoomMembers {
                 room_id,
@@ -3010,6 +3017,9 @@ struct Worker {
 struct Ended {
     /// Its account, and the passphrase of its stores.
     session: Option<(String, zeroize::Zeroizing<String>)>,
+    /// What is saved of it says that its drafts come back in a later session
+    /// (`Saved::gives_drafts`). Else nobody would look for them once its store is set aside.
+    gives_drafts: bool,
     firsts: drafts::Firsts,
 }
 
@@ -3019,39 +3029,47 @@ impl Ended {
         self.session = Some((active.target.user_id.clone(), passphrase));
     }
 
-    /// Writes `drafts` of `user_id` into its store. Whoever hears nothing of it loses nothing:
-    /// the app keeps them too.
+    /// Writes `drafts` of `user_id` into its store. Gives the places whose draft that has for
+    /// certain now, and will give: whatever is not among them the app keeps.
     async fn keep(
         &self,
         paths: &Paths,
         user_id: &str,
         drafts: Vec<LastDraft>,
         fence: &std::sync::atomic::AtomicBool,
-    ) {
+    ) -> Vec<waited::Place> {
         /// A login may be waiting behind it.
         const AT_MOST: Duration = Duration::from_secs(8);
         let Some((_, passphrase)) = self.session.as_ref().filter(|(user, _)| user == user_id)
         else {
-            return;
+            return Vec::new();
         };
         if waited::fenced(fence) {
-            return;
+            return Vec::new();
         }
-        let kept = rt::timeout(AT_MOST, async {
+        let mut kept = Vec::new();
+        let written = rt::timeout(AT_MOST, async {
             let Some(store) = session::open_state_store(paths, passphrase).await? else {
                 return Ok(());
             };
             let fenced = || waited::fenced(fence);
-            let kept = drafts::put_last(&store, &self.firsts, drafts, fenced).await;
+            let firsts = &self.firsts;
+            let written = drafts::put_last(&store, firsts, drafts, fenced, &mut kept).await;
             let _ = store.close().await;
-            kept
+            written
         });
-        let why = match kept.await {
-            Ok(Ok(())) => return,
-            Ok(Err(err)) => crate::logsafe::kind_any(&err),
-            Err(_) => crate::logsafe::TIMED_OUT,
+        let why = match written.await {
+            Ok(Ok(())) => None,
+            Ok(Err(err)) => Some(crate::logsafe::kind_any(&err)),
+            Err(_) => Some(crate::logsafe::TIMED_OUT),
         };
-        tracing::warn!(%why, "could not store the last drafts of a session that has ended");
+        if let Some(why) = why {
+            tracing::warn!(%why, "could not store the last drafts of a session that has ended");
+        }
+        if !self.gives_drafts || waited::fenced(fence) {
+            kept.clear();
+        }
+        kept
     }
 }
 
@@ -3276,13 +3294,15 @@ impl Worker {
             }
             Ok(SessionEnd::SoftLogout) => {
                 self.ended.is(&active);
-                *pending = Some(self.end_soft_logout(active, &left).await);
+                let (auth, marked) = self.end_soft_logout(active, &left).await;
+                self.ended.gives_drafts = marked;
+                *pending = Some(auth);
             }
             Ok(SessionEnd::Expired) => {
                 self.ended.is(&active);
                 let target = active.target.clone();
                 end_session_for_good(&self.paths, active).await;
-                session::forget(&self.paths, Some(&target)).await;
+                self.ended.gives_drafts = session::forget(&self.paths, Some(&target)).await;
                 *pending = Some(PendingAuth::Fresh {
                     reason: Some("Your session has expired. Please log in again.".to_owned()),
                 });
@@ -3437,31 +3457,35 @@ impl Worker {
     /// A session the server ended softly (its device may log in again): recorded as
     /// such, closed (not for good: a login again opens its stores again), and the
     /// folders of the rooms it left pruned from the search index; then what the
-    /// re-authenticate form waits with.
+    /// re-authenticate form waits with, and whether it could be recorded.
     async fn end_soft_logout(
         &self,
         active: session::ActiveSession,
         left: &left::LeftRooms,
-    ) -> PendingAuth {
+    ) -> (PendingAuth, bool) {
         let target = active.target.clone();
         let passphrase = active.passphrase.clone();
         let in_keyring = active.in_keyring;
         let keyring_profile = active.keyring_profile.clone().filter(|_| in_keyring);
-        if let Err(err) = session::mark_soft_logout(&self.paths, &active).await {
-            tracing::warn!(why = %crate::logsafe::kind_any(&err), "could not record soft logout state");
+        let marked = session::mark_soft_logout(&self.paths, &active).await;
+        if let Err(err) = &marked {
+            tracing::warn!(why = %crate::logsafe::kind_any(err), "could not record soft logout state");
         }
+        // (A page that may not write any more records nothing, and that is no error.)
+        let marked = marked.is_ok() && !self.is_fenced();
         let joined = search::joined_room_ids(&active.client, left);
         let held = active.client.downgrade();
         end_session(&self.paths, active).await;
         search::prune_search_dir_off_loop(&self.paths.search_dir(), joined).await;
-        PendingAuth::Reauth {
+        let auth = PendingAuth::Reauth {
             target,
             passphrase,
             in_keyring,
             keyring_profile,
             reason: "Your session expired (soft logout). Log in again to keep this device and its verification.".to_owned(),
             held: Some(held),
-        }
+        };
+        (auth, marked)
     }
 
     /// Handles login (and soft-logout re-authentication) commands until one succeeds,
@@ -3590,7 +3614,10 @@ impl Worker {
                     continue;
                 }
                 MatrixCmd::KeepDrafts { user_id, drafts } => {
-                    ended.keep(paths, &user_id, drafts, fenced).await;
+                    let places = ended.keep(paths, &user_id, drafts, fenced).await;
+                    if !places.is_empty() {
+                        let _ = events.send(MatrixEvent::DraftsKept { user_id, places });
+                    }
                     continue;
                 }
                 // No login is under way that they could be for, and nothing to try again.
@@ -5058,11 +5085,11 @@ impl Worker {
                     Some(MatrixCmd::WaitedTold) => waited::told(client, &self.fenced).await,
                     Some(MatrixCmd::AskQueued { request }) => {
                         let (client, events) = (client.clone(), self.events.clone());
-                        let (listed, fence) = (timelines.listed_drafts(), self.fenced.clone());
+                        let listed = timelines.listed_drafts();
                         // (It comes each second while the question stands.)
                         while session_tasks.try_join_next().is_some() {}
                         session_tasks.spawn(async move {
-                            let look = Queued::of_session(&client, &listed, &fence);
+                            let look = Queued::of_session(&client, &listed);
                             let (queued, drafts) = look.await;
                             let _ = events.send(MatrixEvent::Queued {
                                 request: Some(request),
@@ -8916,7 +8943,6 @@ mod tests {
             thread: Some("$root".into()),
             text: "secret plans".into(),
             below_stored: true,
-            older: Some("secret".into()),
         };
         assert_eq!(
             format!("{last:?}"),
@@ -8944,6 +8970,12 @@ mod tests {
             assert_eq!(format!("{event:?}"), "DraftsCameBack");
             assert_eq!(event.describe(), "DraftsCameBack");
         }
+        let event = MatrixEvent::DraftsKept {
+            user_id: "@alice:example.org".into(),
+            places: vec![("!room:example.org".into(), Some("$root".into()))],
+        };
+        assert_eq!(format!("{event:?}"), "DraftsKept(1 places)");
+        assert_eq!(event.describe(), "DraftsKept(1 places)");
         let bridges_ev = MatrixEvent::RoomBridges {
             room_id: "!room:example.org".into(),
             networks: vec!["Signal".into()],
@@ -13607,7 +13639,6 @@ mod tests {
             room_id: "!room:localhost".to_owned(),
             text: "kept before freeze".to_owned(),
             below_stored: false,
-            older: None,
             tell: false,
         });
         handle.send(MatrixCmd::Paginate {
@@ -13647,7 +13678,6 @@ mod tests {
             room_id: "!room:localhost".to_owned(),
             text: "late fenced draft".to_owned(),
             below_stored: false,
-            older: None,
             tell: false,
         });
         handle.send(MatrixCmd::ResumeSync);
@@ -14487,6 +14517,74 @@ mod tests {
         let _ = std::fs::remove_dir_all(&store_dir);
     }
 
+    /// The last drafts go into the store of the session that has ended, and only of its own
+    /// account. The app hears that it has them only where the next session gets them: not where
+    /// nothing saved says so, nor once another page has the session.
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn the_last_drafts_are_kept_only_where_the_next_session_gets_them() {
+        const ALICE: &str = "@alice:localhost";
+        let root = test_folder("ended-keeps");
+        let paths = Paths {
+            config_dir: root.clone(),
+            data_dir: root.join("data"),
+            log_dir: root.join("log"),
+            runtime_dir: root.join("run"),
+            profile: "it".into(),
+        };
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        let place = ("!room:localhost".to_owned(), None);
+        let keep = async |ended: &Ended, user: &str, text: &str, fenced: bool| {
+            let last = LastDraft {
+                room_id: place.0.clone(),
+                thread: None,
+                text: text.to_owned(),
+                below_stored: false,
+            };
+            let fence = std::sync::atomic::AtomicBool::new(fenced);
+            ended.keep(&paths, user, vec![last], &fence).await
+        };
+        let mut ended = Ended::default();
+        assert!(keep(&ended, ALICE, "no session", false).await.is_empty());
+        let passphrase = "correct horse".to_owned();
+        ended.session = Some((ALICE.to_owned(), zeroize::Zeroizing::new(passphrase)));
+        ended.gives_drafts = true;
+        assert!(keep(&ended, ALICE, "no store", false).await.is_empty());
+        assert!(!paths.store_dir().exists(), "none is made");
+
+        std::fs::create_dir_all(paths.store_dir()).unwrap();
+        let config = sqlite_store_config(&paths, "correct horse");
+        let store = matrix_sdk::SqliteStateStore::open_with_config(&config);
+        let store = matrix_sdk_base::store::IntoStateStore::into_state_store(store.await.unwrap());
+        let stored = async || drafts::read_in(&store, &place).await.unwrap();
+        for (user, gives_drafts, fenced, text, is_there, is_kept) in [
+            (ALICE, true, false, "hers", "hers", true),
+            ("@bob:localhost", true, false, "his", "hers", false),
+            (
+                ALICE,
+                false,
+                false,
+                "nobody is told",
+                "nobody is told",
+                false,
+            ),
+            (
+                ALICE,
+                true,
+                true,
+                "of another page",
+                "nobody is told",
+                false,
+            ),
+        ] {
+            ended.gives_drafts = gives_drafts;
+            let kept = keep(&ended, user, text, fenced).await;
+            assert_eq!(stored().await, is_there);
+            assert_eq!(kept.len(), usize::from(is_kept), "{text}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// A wait for the stores' files that never ends (a look at a folder on a mount that
     /// does not answer) holds a crash's announcement for its bound only.
     #[tokio::test(start_paused = true)]
@@ -15301,9 +15399,10 @@ mod tests {
         };
 
         // The server ended the session softly; the form waits.
-        let pending = worker
+        let (pending, marked) = worker
             .end_soft_logout(active, &left::LeftRooms::default())
             .await;
+        assert!(marked, "its store gives its drafts");
         let PendingAuth::Reauth {
             target,
             passphrase,

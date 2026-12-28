@@ -7740,8 +7740,9 @@ impl App {
                 | MatrixEvent::WorkerCrashing
                 | MatrixEvent::WorkerCrashed
                 | MatrixEvent::WorkerNeedsRestart
-                // The file of drafts need not hold this one any more.
+                // The file of drafts need not hold this one any more, nor the app that one.
                 | MatrixEvent::DraftSaved { .. }
+                | MatrixEvent::DraftsKept { .. }
                 // An archive that was written is a room in plain text: the user is told
                 // where it is, whatever became of the session (`on_archived`).
                 | MatrixEvent::Collect(crate::matrix::CollectEvent::Archived { .. })
@@ -7838,6 +7839,7 @@ impl App {
             }
             MatrixEvent::EarlierStores(count) => self.earlier_stores = count,
             MatrixEvent::DraftsCameBack(places) => self.on_drafts_came_back(places),
+            MatrixEvent::DraftsKept { user_id, places } => self.on_drafts_kept(&user_id, places),
             MatrixEvent::Queued {
                 request,
                 queued,

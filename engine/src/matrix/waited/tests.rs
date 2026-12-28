@@ -269,6 +269,8 @@ struct Failing<'a> {
     draft: Option<&'static str>,
     /// What the look into the store set aside as number so and so gives.
     looks: Vec<(usize, Gives)>,
+    /// After which room it was to go on, with each look.
+    after: std::sync::Mutex<Vec<Option<String>>>,
 }
 
 fn failing<'a>(client: &'a Client, folder: &'a Folder) -> Failing<'a> {
@@ -278,11 +280,12 @@ fn failing<'a>(client: &'a Client, folder: &'a Folder) -> Failing<'a> {
             paths: &folder.paths,
             user_id: ME,
             fenced: &|| false,
-            began: crate::time::Instant::now(),
+            began: Instant::now(),
         },
         note: false,
         draft: None,
         looks: Vec::new(),
+        after: std::sync::Mutex::default(),
     }
 }
 
@@ -295,11 +298,12 @@ impl Stores for Failing<'_> {
     fn name<'a>(&self, aside: &'a session::LeftQueue) -> &'a str {
         self.all.name(aside)
     }
-    async fn look_into(&self, aside: &session::LeftQueue) -> Look {
+    async fn look_into(&self, aside: &session::LeftQueue, rest: Option<&str>) -> Look {
+        self.after.lock().unwrap().push(rest.map(str::to_owned));
         let number = |n: usize| aside.name.ends_with(&format!(".{n}"));
         match self.looks.iter().find(|(n, _)| number(*n)) {
             Some((_, look)) => look(),
-            None => self.all.look_into(aside).await,
+            None => self.all.look_into(aside, rest).await,
         }
     }
     async fn mark(&self, aside: &session::LeftQueue) {
@@ -429,6 +433,10 @@ async fn drafts_of_a_session_that_ended_come_back_once() {
             .await;
         old.draft(&in_thread, "begun in the thread", true).await;
         old.draft(&unlisted, "nobody can find it", false).await;
+        // (An older build had the store again after this one had asked all rooms.)
+        let mut list = List::read(&old.store).await.unwrap();
+        list.says_all_rooms_were_asked();
+        list.write(&old.store).await.unwrap();
         folder.ended(1, gives_drafts);
 
         let client = session_in(&[ROOM, OTHER]).await;
@@ -478,10 +486,120 @@ async fn drafts_that_come_back_are_no_news_and_stay_with_their_account() {
         folder.ended(n, true);
     }
     let client = session_in(&[ROOM]).await;
-    assert!(takes(&client, &folder).await.is_none());
-    assert_eq!(draft(&client, ROOM, None).await, "mine");
+    // The app has to hear where it is until it has answered, or it may go by a drafts file that
+    // knows nothing of it.
+    for _ in 0..2 {
+        let taken = take(&client, &folder.paths, ME, &|| false).await;
+        assert_eq!(taken.came_back.unwrap(), [place(ROOM, None)]);
+        let said = news(&client, taken.untold).await;
+        assert!(said.is_empty());
+        assert_eq!(draft(&client, ROOM, None).await, "mine");
+    }
+    told(&client, &AtomicBool::new(false)).await;
+    let taken = take(&client, &folder.paths, ME, &|| false).await;
+    assert!(taken.untold.is_none() && taken.came_back.unwrap().is_empty());
     assert_eq!(folder.session(1)["queue_taken"], true);
     assert_eq!(folder.session(2)["queue_taken"], false);
+    assert_eq!(folder.session(2)["gives_drafts"], true);
+}
+
+/// 1.9.4 was started after the end of a session, and took what waited there: it knows nothing of
+/// the drafts, and leaves them with the word that they are to come. They do, once; the message
+/// does not come again, also not where it still was a draft as well.
+#[tokio::test(flavor = "multi_thread")]
+async fn drafts_that_an_older_build_left_behind_still_come_back() {
+    let folder = Folder::new("left-behind");
+    let mut old = folder.old(1, ME).await;
+    old.is_in(&[ROOM, OTHER]).await;
+    old.text(ROOM, "it waited").await;
+    old.text(OTHER, "this, too").await;
+    old.draft(&place(ROOM, None), "it waited\n\nbegun", true)
+        .await;
+    old.draft(&place(OTHER, None), "this, too", true).await;
+    folder.ended(1, true);
+    let mut session = folder.session(1);
+    session["queue_taken"] = true.into();
+    std::fs::write(folder.session_file(1), session.to_string()).unwrap();
+
+    let client = session_in(&[ROOM, OTHER]).await;
+    // (As that build notes it.)
+    let note = json!({ "taken": ["DEVICE1/store.previous.1"], "places": [[ROOM, null]] });
+    let there = client.state_store();
+    let there = there.set_custom_value_no_read(NOTE, note.to_string().into_bytes());
+    there.await.unwrap();
+    keeps_draft(&client, ROOM, "since the login").await;
+    let said = news(&client, takes(&client, &folder).await).await;
+    assert!(said.is_empty());
+    let there = draft(&client, ROOM, None).await;
+    assert_eq!(there, "begun\n\nsince the login");
+    assert_eq!(draft(&client, OTHER, None).await, "");
+    let session = folder.session(1);
+    assert_eq!(session["queue_taken"], true);
+    assert_eq!(session.get("gives_drafts"), None);
+    assert_eq!(session["of_a_later_build"], 7);
+
+    told(&client, &AtomicBool::new(false)).await;
+    sends_draft(&client, ROOM).await;
+    assert!(takes(&client, &folder).await.is_none());
+    assert_eq!(draft(&client, ROOM, None).await, "");
+}
+
+/// With very many rooms there is no time to ask them all for a draft that no list names: the
+/// next start goes on with them, without what is here already. The store gets its mark once they
+/// were all asked, or if a start comes no further.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_rooms_that_could_not_be_asked_in_time_are_asked_at_the_next_start() {
+    const BEFORE: &str = "!before:localhost";
+    for comes_further in [true, false] {
+        let folder = Folder::new("rest");
+        let mut old = folder.old(1, ME).await;
+        old.text(ROOM, "it waited").await;
+        old.is_in(&[ROOM, OTHER]).await;
+        old.draft(&place(ROOM, None), "begun", true).await;
+        old.draft(&place(OTHER, None), "of an older build", false)
+            .await;
+        folder.ended(1, true);
+        let client = session_in(&[ROOM, OTHER]).await;
+        let mut stores = failing(&client, &folder);
+        let to_room: Gives = || {
+            Look::Found(Box::new(Found {
+                texts: vec![(place(ROOM, None), "it waited".to_owned())],
+                drafts: vec![(place(ROOM, None), "begun".to_owned())],
+                asked_to: Some(BEFORE.to_owned()),
+                ..Found::default()
+            }))
+        };
+        stores.looks = vec![(1, to_room)];
+        let taken = bring_back(&stores).await;
+        assert_eq!(news(&client, taken.untold).await.rooms.len(), 1);
+        assert_eq!(folder.session(1)["queue_taken"], false);
+        told(&client, &AtomicBool::new(false)).await;
+        sends_draft(&client, ROOM).await;
+
+        if comes_further {
+            stores.looks.clear();
+        }
+        let taken = bring_back(&stores).await;
+        let after = stores.after.lock().unwrap().clone();
+        assert_eq!(after, [None, Some(BEFORE.to_owned())]);
+        let there = draft(&client, OTHER, None).await;
+        match comes_further {
+            true => {
+                assert_eq!(taken.came_back.unwrap(), [place(OTHER, None)]);
+                assert_eq!(there, "of an older build");
+                assert_eq!(draft(&client, ROOM, None).await, "", "it was sent");
+            }
+            false => assert_eq!(there, ""),
+        }
+        assert_eq!(folder.session(1)["queue_taken"], true);
+        assert!(
+            read_note(client.state_store())
+                .await
+                .unwrap()
+                .rest
+                .is_empty()
+        );
+    }
 }
 
 /// A message leaves its draft once the queue has it. As the session ended just then, the store
@@ -492,6 +610,18 @@ async fn a_message_that_was_still_a_draft_as_well_comes_back_once() {
         (&["hello"][..], "hello", "hello"),
         (&["one", "two"], "two\n\nbelow it", "one\n\ntwo\n\nbelow it"),
         (&["one", "two"], "one\n\ntwo", "one\n\ntwo"),
+        // Below another one the first of two slashes goes, that stand for the one of a message.
+        (&["one", "/two"], "//two", "one\n\n/two"),
+        (
+            &["one", "/two"],
+            "//two\n\nbelow it",
+            "one\n\n/two\n\nbelow it",
+        ),
+        (
+            &["/one", "/two"],
+            "//one\n\n/two\n\n/x",
+            "//one\n\n/two\n\n/x",
+        ),
         // Another text that only begins like it.
         (&["hello"], "hello there", "hello\n\nhello there"),
         (&["one", "two"], "one", "one\n\ntwo\n\none"),
@@ -899,9 +1029,8 @@ async fn a_logout_hears_of_all_drafts_with_what_waits() {
 
     let client = session_in(&[ROOM, OTHER]).await;
     let (store, listed) = (client.state_store(), Listed::default());
-    let fence = AtomicBool::new(false);
     assert_eq!(
-        Queued::of_session(&client, &listed, &fence).await,
+        Queued::of_session(&client, &listed).await,
         (Queued::Nothing, Vec::new())
     );
     let keeps = async |place: &Place, text: &str| {
@@ -915,13 +1044,95 @@ async fn a_logout_hears_of_all_drafts_with_what_waits() {
     for place in [&thread, &room, &other] {
         keeps(place, "begun").await;
     }
-    let (queued, drafts) = Queued::of_session(&client, &listed, &fence).await;
+    let (queued, drafts) = Queued::of_session(&client, &listed).await;
     assert_eq!(queued, Queued::Nothing);
     assert_eq!(sorted(drafts), sorted(all.to_vec()));
     keeps(&room, "").await;
-    let (_, drafts) = Queued::of_session(&client, &listed, &fence).await;
+    let (_, drafts) = Queued::of_session(&client, &listed).await;
     assert_eq!(drafts.len(), 3);
     assert!(!drafts.contains(&room));
+}
+
+/// As long as not every room was asked there may be more: that is not the answer that nothing
+/// waits, nor how much does.
+#[tokio::test]
+async fn where_not_all_rooms_could_be_asked_nobody_knows_what_waits() {
+    let places = vec![place(ROOM, None)];
+    for (all, queued) in [(true, Queued::Something(2)), (false, Queued::Unknown)] {
+        let there = There {
+            places: places.clone(),
+            all,
+        };
+        let look = async { Ok((Queued::Something(2), there)) };
+        assert_eq!(Queued::in_time(look).await, (queued, places.clone()));
+    }
+}
+
+/// The app lets go of a draft only if it comes back whatever else there is.
+#[test]
+fn a_draft_comes_back_for_certain_where_there_is_room_for_all() {
+    let thread = |n: usize| place(ROOM, Some(&format!("$root{n}:localhost")));
+    let mut list = List::default();
+    for n in 0..SURE_PLACES {
+        list.add(&thread(n));
+    }
+    assert!(comes_back(&list, &thread(0), "short"));
+    assert!(!comes_back(
+        &list,
+        &place(OTHER, None),
+        "nobody would find it"
+    ));
+    let long = "x".repeat(MAX_SURE);
+    assert!(comes_back(&list, &thread(0), &long));
+    assert!(!comes_back(&list, &thread(0), &format!("{long}x")));
+    // (Below all that can have waited there.)
+    let back = Back::of(Found {
+        texts: vec![(thread(0), "y".repeat(MAX_DRAFT))],
+        drafts: vec![(thread(0), long)],
+        ..Found::default()
+    });
+    assert!(back.untold.unsent.is_empty() && back.texts.len() == 1);
+    list.add(&thread(SURE_PLACES));
+    assert!(!comes_back(&list, &thread(0), "short"));
+}
+
+/// Of drafts there may be as many, and each may be as long, as what comes back is allowed to be.
+/// What is over is counted, and stays in the old store.
+#[test]
+fn drafts_that_have_no_room_are_counted() {
+    let begun = |n: usize| (place(&format!("!{n}:x"), None), "begun".to_owned());
+    let too_many = (0..MAX_PLACES + 3).map(begun).collect();
+    let too_long = vec![begun(1), (place(ROOM, None), "x".repeat(MAX_WHOLE + 1))];
+    for (drafts, come_back, counted) in [(too_many, MAX_PLACES, 3), (too_long, 1, 1)] {
+        let found = Found {
+            drafts,
+            ..Found::default()
+        };
+        let back = Back::of(found);
+        assert_eq!(back.texts.len(), come_back);
+        assert_eq!(back.untold.unsent.texts, counted);
+        assert!(
+            back.untold.texts.is_empty(),
+            "of the others nothing is said"
+        );
+    }
+}
+
+/// Of the texts for which there is no room no place is listed: it would push out one that has
+/// a draft.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_places_that_get_a_draft_are_listed() {
+    let folder = Folder::new("listed");
+    let mut old = folder.old(1, ME).await;
+    old.text(ROOM, "it waited").await;
+    old.draft(&place(OTHER, None), "begun", true).await;
+    folder.ended(1, true);
+    let client = session_in(&[ROOM, OTHER]).await;
+    keeps_draft(&client, OTHER, &"x".repeat(MAX_WHOLE)).await;
+    let said = news(&client, takes(&client, &folder).await).await;
+    assert_eq!(said.unsent.texts, 1);
+    let listed = List::read(client.state_store()).await.unwrap();
+    assert_eq!(listed.places(), [place(ROOM, None)]);
 }
 
 /// The message went out between the two looks: what was done to it still waits.
@@ -1091,7 +1302,7 @@ async fn drafts_that_came_back_go_on_to_the_session_after_the_next() {
     let note = Note {
         taken: vec!["DEVICE1/store.previous.1".to_owned()],
         places: vec![place(ROOM, None), place(OTHER, None)],
-        untold: None,
+        ..Note::default()
     };
     write_note(&second.store, &note).await.unwrap();
     puts(&second.store, &note.places[0], "to one").await;

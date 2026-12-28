@@ -1778,6 +1778,12 @@ const STAYS: &[Stays] = &[
               which is older, may take the place of what came back there",
         fields: &["offline_drafts.new_stores"],
     },
+    Stays {
+        when: When::ForItsAccount,
+        why: "what the store of the session that has just ended was given last: what of it that \
+              has kept is said after this",
+        fields: &["offline_drafts.given"],
+    },
 ];
 
 /// Fields that nothing here fills: whether they stay is not seen.
@@ -1972,7 +1978,6 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
             "devices.recovery_reset",
             "devices.retried",
             "drafts.late",
-            "drafts.older",
             "drafts.unseen_elsewhere",
             "fs_queries.avatar_prepare",
             "fs_queries.default_export",

@@ -44,6 +44,8 @@ const NO_CLOCK: u64 = 4_102_444_800;
 const DATE: &str = "set_aside_at";
 /// The same of [`Record::queue_taken`].
 const QUEUE: &str = "queue_taken";
+/// The same of [`Record::gives_drafts`].
+const DRAFTS: &str = "gives_drafts";
 /// How many stores may be noted once this has added its own: a logout after it still has
 /// room for all of its account's, and pushes none out that is still to be deleted.
 const NOTED_MOST: usize = record::LOGGED_OUT_MOST - (record::PREVIOUS_MOST + 1);
@@ -84,28 +86,41 @@ impl Aside {
             .is_some_and(|at| now.saturating_sub(at) >= KEPT_FOR)
     }
 
+    /// What waited in it is in a newer store, and so are its drafts. (A build that knew nothing
+    /// of these has marked only the first.)
+    fn is_taken(&self) -> bool {
+        self.record.queue_taken == Some(true) && !self.record.gives_drafts
+    }
+
     /// Whether a message may still wait in it that did not come back in a later session. (The
     /// keys are not needed for that, but what opens the queue is.)
     fn keeps_a_queue(&self, names: &[String]) -> bool {
         let mut state = record::state_databases(&self.record.store).into_iter();
-        self.record.queue_taken != Some(true)
-            && self.passphrase
-            && state.all(|name| names.contains(&name))
+        !self.is_taken() && self.passphrase && state.all(|name| names.contains(&name))
     }
 
     /// Dates it.
     fn date(&mut self, kv: &dyn Kv, at: u64) -> Result<(), Refused> {
-        self.write(kv, DATE, at.into())?;
+        self.write(kv, DATE, at.into(), &[])?;
         self.record.set_aside_at = Some(at);
         Ok(())
     }
 
-    /// Writes one field. The rest of the record stays as it is, with what this build does
-    /// not know.
-    fn write(&mut self, kv: &dyn Kv, field: &str, to: serde_json::Value) -> Result<(), Refused> {
+    /// Writes one field, and takes out what `without` names. The rest of the record stays as it
+    /// is, with what this build does not know.
+    fn write(
+        &mut self,
+        kv: &dyn Kv,
+        field: &str,
+        to: serde_json::Value,
+        without: &[&str],
+    ) -> Result<(), Refused> {
         let mut fields: serde_json::Map<String, serde_json::Value> =
             serde_json::from_str(&self.text).map_err(|_| Refused)?;
         fields.insert(field.to_owned(), to);
+        for field in without {
+            fields.remove(*field);
+        }
         let text = serde_json::to_string(&fields).map_err(|_| Refused)?;
         let (record, _) = record::previous_keys(self.n);
         kv.set(&record, &text)?;
@@ -279,6 +294,9 @@ pub(in crate::matrix) struct Queue {
     pub ended_here: bool,
     /// See [`Record::gives_drafts`].
     pub gives_drafts: bool,
+    /// What waited in it was taken by a build that knew nothing of its drafts: these are still
+    /// to come.
+    pub only_drafts: bool,
 }
 
 /// Those of the account `user`, the oldest first. None while the saved session cannot be read:
@@ -297,7 +315,7 @@ pub(in crate::matrix) fn left_queues(kv: &dyn Kv, user: &str) -> Vec<Queue> {
         .into_iter()
         .filter(|one| {
             one.record.user == user
-                && one.record.queue_taken != Some(true)
+                && !one.is_taken()
                 && running.as_ref() != Some(&one.record.store)
         })
         .map(|one| Queue {
@@ -305,6 +323,7 @@ pub(in crate::matrix) fn left_queues(kv: &dyn Kv, user: &str) -> Vec<Queue> {
             store: one.record.store,
             ended_here: one.record.queue_taken == Some(false),
             gives_drafts: one.record.gives_drafts,
+            only_drafts: one.record.queue_taken == Some(true),
         })
         .collect()
 }
@@ -318,13 +337,13 @@ pub(in crate::matrix) fn passphrase_of(
     kv.read(&passphrase).ok()?.map(zeroize::Zeroizing::new)
 }
 
-/// Notes that what waited in it is in a newer store: no start looks into it again.
+/// Notes that what waited in it is in a newer store, and its drafts: no start looks into it again.
 pub(in crate::matrix) fn mark_queue_taken(kv: &dyn Kv, queue: &Queue) -> Result<(), Refused> {
     let mut aside = places(kv).aside.into_iter();
     let mut one = aside
         .find(|one| one.n == queue.n && one.record.store == queue.store)
         .ok_or(Refused)?;
-    one.write(kv, QUEUE, true.into())
+    one.write(kv, QUEUE, true.into(), &[DRAFTS])
 }
 
 /// Notes the stores of `old` for the next start to delete. Those there is no room for leave

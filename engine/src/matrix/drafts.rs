@@ -5,7 +5,8 @@
 //! When the server ends a session, the app says once more what it last had ([`LastDraft`]): what
 //! was typed in the last second, or sent, never reached the store. With that written into it
 //! ([`put_last`]) the store has all there is, also for a page that is loaded anew, and the next
-//! login brings it back ([`super::waited`]).
+//! login brings it back ([`super::waited`]). Each text has one owner: what the store has for
+//! certain, and will give, the app lets go of ([`super::MatrixEvent::DraftsKept`]).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -21,7 +22,7 @@ use matrix_sdk_base::{StateStoreDataKey, StateStoreDataValue};
 use tokio::sync::OnceCell;
 
 use super::waited::Place;
-use super::{SdkResult, threads};
+use super::{SdkResult, threads, waited};
 use crate::logsafe;
 
 pub(super) mod list;
@@ -46,19 +47,6 @@ pub fn below_stored(stored: &str, written: &str) -> String {
     } else {
         format!("{stored}\n\n{written}")
     }
-}
-
-/// What is above `end` in `text`, if `text` ends with that, as a text of its own. (Below another
-/// one a `//` may have become a `/`: only where a message begins it stands for that.)
-pub fn above_end<'a>(text: &'a str, end: &str) -> Option<&'a str> {
-    if end.trim().is_empty() {
-        return None;
-    }
-    if text == end {
-        return Some("");
-    }
-    let above = |end: &str| text.strip_suffix(end)?.strip_suffix("\n\n");
-    above(end).or_else(|| above(end.strip_prefix('/').filter(|end| end.starts_with('/'))?))
 }
 
 /// Whether `draft` is one of the texts `text` was put together from (a blank line between them), or it all.
@@ -132,18 +120,6 @@ impl Conversation {
         self.first.is_over();
         self.first = Arc::new(first);
     }
-
-    /// The store held `text`, and no more. If the UI was told more than that already, it is not
-    /// told again: it knows its own text.
-    fn first_is(&mut self, text: &str) {
-        let told = self.first.told.swap(true, Ordering::Relaxed);
-        self.first = Arc::new(First {
-            text: OnceCell::new_with(Some(text.to_owned())),
-            told: told.into(),
-            #[cfg(test)]
-            failing: self.first.failing.clone(),
-        });
-    }
 }
 
 /// The stored drafts of a session's rooms and threads (named as by [`threads::key`]).
@@ -197,23 +173,24 @@ impl StoredDrafts {
 
     /// Stores `text` as [`save`] does. `below`: the UI does not know yet what is stored
     /// there ([`below_stored`]). If that cannot be read, `text` waits (the UI tries again),
-    /// for it may be read the next time. `older`: see [`super::MatrixCmd::SaveDraft`].
+    /// for it may be read the next time.
     pub async fn save(
         &mut self,
         room: &Room,
         thread: Option<&str>,
         text: String,
         below: bool,
-        older: Option<&str>,
     ) -> Result<()> {
         let listed = self.listed.clone();
         let place = (room.room_id().to_string(), thread.map(str::to_owned));
         let save = async |text: String| {
-            if text.trim().is_empty() {
-                return save(room, thread, text).await;
-            }
             let store = room.client();
             let store = store.state_store();
+            if text.trim().is_empty() {
+                return listed
+                    .without(store, &place, save(room, thread, text))
+                    .await;
+            }
             listed.with(store, &place, save(room, thread, text)).await
         };
         let conversation = self.conversation(room.room_id().as_str(), thread);
@@ -227,16 +204,7 @@ impl StoredDrafts {
         }
         let first = conversation.first.clone();
         let text = match first.read(room, thread).await {
-            Ok(stored) => match older.and_then(|older| above_end(stored, older)) {
-                // Its end is the UI's own, from an earlier session: only what is above that is
-                // from before, for the UI too.
-                Some(above) => {
-                    let whole = below_stored(above, &text);
-                    conversation.first_is(above);
-                    whole
-                }
-                None => below_stored(stored, &text),
-            },
+            Ok(stored) => below_stored(stored, &text),
             Err(err) if conversation.unread < READS => {
                 conversation.unread += 1;
                 return Err(err);
@@ -287,20 +255,17 @@ pub struct LastDraft {
     pub thread: Option<String>,
     /// Empty if it was sent or deleted.
     pub text: String,
-    /// See [`super::MatrixCmd::SaveDraft`], also of `older`.
+    /// See [`super::MatrixCmd::SaveDraft`].
     pub below_stored: bool,
-    pub older: Option<String>,
 }
 
 impl LastDraft {
     /// What the store is to hold. `first`: what it held before the UI wrote anything there.
     pub fn stored(self, first: &str) -> String {
-        if !self.below_stored {
-            return self.text;
+        match self.below_stored {
+            true => below_stored(first, &self.text),
+            false => self.text,
         }
-        let older = self.older.as_deref();
-        let above = older.and_then(|older| above_end(first, older));
-        below_stored(above.unwrap_or(first), &self.text)
     }
 }
 
@@ -317,45 +282,82 @@ impl std::fmt::Debug for LastDraft {
 
 /// Writes `drafts` into the store of the session that has ended, whose [`Firsts`] these are:
 /// each takes the place of what is stored there, or goes below what the user has not seen. One
-/// that cannot be written stays as it was stored last, and does not keep the others out. Nothing
-/// is written once it is `fenced`.
+/// that cannot be written, or not be read before, does not keep the others out. Nothing is
+/// written once it is `fenced`.
+///
+/// Into `kept` goes each place once the store is known to have its draft, and to give it to the
+/// next session ([`super::waited`]): so what this has come to holds also if it is given up in the
+/// middle. The app lets go of these; all others it keeps itself.
 pub(super) async fn put_last(
     store: &DynStateStore,
     Firsts(firsts): &Firsts,
     drafts: Vec<LastDraft>,
     fenced: impl Fn() -> bool,
+    kept: &mut Vec<Place>,
 ) -> Result<()> {
-    let mut listed = list::List::read(store).await?;
-    let mut changed = Vec::new();
-    let mut names_more = false;
+    let mut outcome = Ok(());
+    let mut last = Vec::new();
     for draft in drafts {
         let place = (draft.room_id.clone(), draft.thread.clone());
         if ids(&place).is_err() {
             continue;
         }
-        let there = read_in(store, &place).await?;
         let first = firsts.get(&threads::key(&place.0, place.1.as_deref()));
-        let text = draft.stored(first.unwrap_or(&there));
-        if text != there {
-            names_more |= !text.trim().is_empty() && listed.add(&place);
-            changed.push((place, text));
-        }
-    }
-    // (The rooms are found without it.)
-    let mut outcome = Ok(());
-    if names_more && !fenced() {
-        outcome = listed.write(store).await;
-    }
-    for (place, text) in changed {
-        if fenced() {
-            return Err(anyhow!("another page has the session"));
-        }
-        if let Err(err) = write_in(store, &place, text).await {
+        let there = read_in(store, &place).await.map_err(|err| {
             outcome = Err(err);
+        });
+        // (What it goes below has to be known.)
+        let first = match (first, &there) {
+            (Some(first), _) => first.clone(),
+            (None, Ok(there)) => there.clone(),
+            (None, Err(())) if draft.below_stored => continue,
+            (None, Err(())) => String::new(),
+        };
+        last.push((place, draft.stored(&first), there.ok()));
+    }
+    let gone = |text: &str| text.trim().is_empty();
+    // Nobody finds a thread's draft that is not listed; and the rooms are asked for theirs only
+    // as long as there is time.
+    let listed = async {
+        let mut list = list::List::read(store).await?;
+        let mut changed = false;
+        for (place, ..) in last.iter().filter(|(_, text, _)| gone(text)) {
+            changed |= list.remove(place);
+        }
+        for (place, ..) in last.iter().filter(|(_, text, _)| !gone(text)) {
+            changed |= list.add(place);
+        }
+        if changed {
+            if fenced() {
+                return Err(anyhow!(FENCED));
+            }
+            list.write(store).await?;
+        }
+        anyhow::Ok(list)
+    };
+    let listed = listed.await.unwrap_or_else(|err| {
+        outcome = Err(err);
+        list::List::default()
+    });
+    for (place, text, there) in last {
+        let comes_back = gone(&text) || waited::comes_back(&listed, &place, &text);
+        if there.as_ref() != Some(&text) {
+            if fenced() {
+                return Err(anyhow!(FENCED));
+            }
+            if let Err(err) = write_in(store, &place, text).await {
+                outcome = Err(err);
+                continue;
+            }
+        }
+        if comes_back {
+            kept.push(place);
         }
     }
     outcome
 }
+
+const FENCED: &str = "another page has the session";
 
 fn ids((room, thread): &Place) -> Result<(OwnedRoomId, Option<OwnedEventId>)> {
     let room = RoomId::parse(room).map_err(|_| anyhow!("invalid room id"))?;
@@ -365,6 +367,8 @@ fn ids((room, thread): &Place) -> Result<(OwnedRoomId, Option<OwnedEventId>)> {
 /// The draft of `place` in a store that has no client; empty if there is none.
 pub(super) async fn read_in(store: &DynStateStore, place: &Place) -> Result<String> {
     let (room, root) = ids(place)?;
+    #[cfg(test)]
+    testing::asked(store, "read", &place.0).await?;
     let key = StateStoreDataKey::ComposerDraft(&room, root.as_deref());
     let draft = store.get_kv_data(key).await?;
     let draft = draft.and_then(StateStoreDataValue::into_composer_draft);
@@ -374,6 +378,8 @@ pub(super) async fn read_in(store: &DynStateStore, place: &Place) -> Result<Stri
 /// Stores `text` there as the draft of `place`, as [`save`] does.
 pub(super) async fn write_in(store: &DynStateStore, place: &Place, text: String) -> Result<()> {
     let (room, root) = ids(place)?;
+    #[cfg(test)]
+    testing::asked(store, "write", &place.0).await?;
     let key = StateStoreDataKey::ComposerDraft(&room, root.as_deref());
     if text.is_empty() {
         store.remove_kv_data(key).await?;
@@ -430,29 +436,62 @@ pub async fn load(room: &Room, thread: Option<&str>) -> Result<String> {
     Ok(draft.map(as_text).unwrap_or_default())
 }
 
-/// Removes the stored drafts of a room and of these threads. Forgetting a room does
-/// not remove them, and afterwards the client has no room to ask; so this goes to
-/// the store itself, and works before and after.
-pub async fn forget(client: &Client, room_id: &str, threads: &[String]) -> Result<()> {
-    let room_id = RoomId::parse(room_id).map_err(|_| anyhow!("invalid room id"))?;
+/// Removes the stored drafts of a room and of these threads, and of those of its threads that
+/// are `listed`. Forgetting a room does not remove them, and afterwards the client has no room to
+/// ask; so this goes to the store itself, and works before and after.
+pub async fn forget(
+    client: &Client,
+    listed: &list::Listed,
+    room_id: &str,
+    threads: &[String],
+) -> Result<()> {
+    let room = &RoomId::parse(room_id).map_err(|_| anyhow!("invalid room id"))?;
     let store = client.state_store();
-    store
-        .remove_kv_data(StateStoreDataKey::ComposerDraft(&room_id, None))
-        .await?;
-    for thread in threads {
-        // One that is no event id was never stored.
-        if let Some(root) = thread_root(Some(thread)).ok().flatten() {
-            store
-                .remove_kv_data(StateStoreDataKey::ComposerDraft(&room_id, Some(&root)))
-                .await?;
+    let remove = |also: Vec<String>| async move {
+        store
+            .remove_kv_data(StateStoreDataKey::ComposerDraft(room, None))
+            .await?;
+        for thread in threads.iter().chain(&also) {
+            // One that is no event id was never stored.
+            if let Some(root) = thread_root(Some(thread)).ok().flatten() {
+                store
+                    .remove_kv_data(StateStoreDataKey::ComposerDraft(room, Some(&root)))
+                    .await?;
+            }
         }
-    }
-    Ok(())
+        Ok(())
+    };
+    listed.without_room(store, room_id, remove).await
 }
 
 #[cfg(test)]
-mod testing {
-    use super::{AtomicU8, Ordering, Result, anyhow};
+pub(super) mod testing {
+    use super::{AtomicU8, DynStateStore, Ordering, Result, anyhow};
+
+    const REFUSES: &[u8] = b"matrix-rat.test.refuses";
+
+    /// From now on `store` refuses what `refuses` names, each as what is done and to what:
+    /// "read" or "write" a room (its threads too) or the "list". After "hang" it never answers.
+    pub async fn refuse(store: &DynStateStore, refuses: &[(&str, &str)]) {
+        let refuses = serde_json::to_vec(refuses).expect("a list");
+        let kept = store.set_custom_value_no_read(REFUSES, refuses).await;
+        kept.expect("saved");
+    }
+
+    pub async fn asked(store: &DynStateStore, does: &str, to: &str) -> Result<()> {
+        let Some(refuses) = store.get_custom_value(REFUSES).await? else {
+            return Ok(());
+        };
+        let refuses: Vec<(String, String)> = serde_json::from_slice(&refuses)?;
+        let is = |does: &str| refuses.iter().any(|one| *one == (does.into(), to.into()));
+        if does == "write" && is("hang") {
+            std::future::pending::<()>().await;
+        }
+        match is(does) {
+            true => Err(anyhow!("refused")),
+            false => Ok(()),
+        }
+    }
 
     /// Fails as long as `failing` says so.
     pub fn fail(failing: &AtomicU8) -> Result<()> {
@@ -490,7 +529,6 @@ mod tests {
     /// tells nothing any more, for it finds the UI's own text.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_read_that_is_overtaken_tells_nothing() {
-        const ROOM: &str = "!drafts:localhost";
         let server = Server {
             joined: vec![ROOM],
             ..Server::default()
@@ -506,9 +544,7 @@ mod tests {
             let before = drafts.tell(ROOM, thread).expect("not told yet");
             drafts.forget_room(ROOM);
             let after = drafts.tell(ROOM, thread).expect("told again");
-            let written = drafts
-                .save(&room, thread, "new".to_owned(), true, None)
-                .await;
+            let written = drafts.save(&room, thread, "new".to_owned(), true).await;
             written.expect("saved");
             let read = before.read(&room, thread).await;
             assert_eq!(read.expect("it can be read"), "old\n\nnew");
@@ -523,15 +559,11 @@ mod tests {
                 if below {
                     drafts.failing.store(READS + 1, Ordering::SeqCst);
                     for _ in 0..READS {
-                        let saved = drafts
-                            .save(&room, thread, "new".to_owned(), true, None)
-                            .await;
+                        let saved = drafts.save(&room, thread, "new".to_owned(), true).await;
                         assert!(saved.is_err());
                     }
                 }
-                let written = drafts
-                    .save(&room, thread, "new".to_owned(), below, None)
-                    .await;
+                let written = drafts.save(&room, thread, "new".to_owned(), below).await;
                 written.expect("saved");
                 if goes {
                     drafts.forget_room(ROOM);
@@ -552,7 +584,6 @@ mod tests {
     /// knows, what it writes replaces everything. In a room as in a thread.
     #[tokio::test(flavor = "multi_thread")]
     async fn drafts_written_before_the_ui_was_told_stay_below_the_stored_one() {
-        const ROOM: &str = "!drafts:localhost";
         let server = Server {
             joined: vec![ROOM],
             ..Server::default()
@@ -567,9 +598,7 @@ mod tests {
             let mut drafts = StoredDrafts::default();
             let to_tell = drafts.tell(ROOM, thread).expect("not told yet");
             let mut write = async |text: &str, below: bool| {
-                let saved = drafts
-                    .save(&room, thread, text.to_owned(), below, None)
-                    .await;
+                let saved = drafts.save(&room, thread, text.to_owned(), below).await;
                 saved.expect("saved");
             };
             write("ne", true).await;
@@ -596,64 +625,53 @@ mod tests {
         }
     }
 
-    #[test]
-    fn what_is_above_an_end_is_a_text_of_its_own() {
-        assert_eq!(above_end("old\n\nnew", "new"), Some("old"));
-        assert_eq!(above_end("new", "new"), Some(""));
-        assert_eq!(above_end("a\n\nb\n\nc", "b\n\nc"), Some("a"));
-        // Below another one the first of two slashes went.
-        assert_eq!(above_end("old\n\n/new", "//new"), Some("old"));
-        for (text, end) in [
-            ("renew", "new"),
-            ("old\n\nnew", "ne"),
-            ("old", ""),
-            ("a\nb", "b"),
-        ] {
-            assert_eq!(above_end(text, end), None, "{text:?}");
+    const ROOM: &str = "!drafts:localhost";
+    const OTHER: &str = "!other:localhost";
+    const ROOT: &str = "$root:localhost";
+
+    fn place(room: &str, thread: Option<&str>) -> Place {
+        (room.to_owned(), thread.map(str::to_owned))
+    }
+
+    fn last((room_id, thread): Place, text: &str, below_stored: bool) -> LastDraft {
+        LastDraft {
+            room_id,
+            thread,
+            text: text.to_owned(),
+            below_stored,
         }
     }
 
-    /// The store of an ended session gave its drafts to this one, and the app has one of them
-    /// too, which the user went on with: that is the one that stays, below what is really from
-    /// before. The UI is told no more than that.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_draft_takes_the_place_of_its_own_earlier_form() {
-        const ROOM: &str = "!drafts:localhost";
+    /// The store that a session leaves, with what its rooms had.
+    async fn ended(drafts: &[(Place, &str)]) -> Client {
         let server = Server {
-            joined: vec![ROOM],
+            joined: vec![ROOM, OTHER],
             ..Server::default()
         };
         let client = server.client().await;
-        let room = client
-            .get_room(&RoomId::parse(ROOM).expect("a room id"))
-            .expect("the account is in the room");
-        let stored = async || load(&room, None).await.expect("it can be read");
-        // What is stored, and what of it is from before.
-        for (there, before) in [
-            ("it waited\n\nbegun", "it waited"),
-            ("begun", ""),
-            ("begun long ago", "begun long ago"),
-        ] {
-            for asked_first in [true, false] {
-                save(&room, None, there.to_owned()).await.expect("saved");
-                let mut drafts = StoredDrafts::default();
-                let reading = asked_first.then(|| drafts.tell(ROOM, None).expect("not told yet"));
-                if let Some(first) = &reading {
-                    first.read(&room, None).await.expect("it can be read");
-                }
-                for text in ["begun", "begun and changed", "", "all new"] {
-                    let older = Some("begun");
-                    let saved = drafts.save(&room, None, text.to_owned(), true, older);
-                    saved.await.expect("saved");
-                    assert_eq!(stored().await, below_stored(before, text));
-                }
-                if !asked_first {
-                    drafts.tell(ROOM, None).expect("not told yet");
-                }
-                assert_eq!(drafts.to_tell(ROOM, None).as_deref(), Some(before));
-                assert_eq!(drafts.to_tell(ROOM, None), None, "told once");
-            }
+        for (place, text) in drafts {
+            let kept = write_in(client.state_store(), place, (*text).to_owned()).await;
+            kept.expect("saved");
         }
+        client
+    }
+
+    async fn stored(client: &Client, place: Place) -> String {
+        let there = read_in(client.state_store(), &place).await;
+        there.expect("it can be read")
+    }
+
+    /// Whether it all went well, and what the store has for certain.
+    async fn put(client: &Client, firsts: &Firsts, drafts: Vec<LastDraft>) -> (bool, Vec<Place>) {
+        let mut kept = Vec::new();
+        let store = client.state_store();
+        let put = put_last(store, firsts, drafts, || false, &mut kept).await;
+        (put.is_ok(), kept)
+    }
+
+    async fn listed(client: &Client) -> Vec<Place> {
+        let list = list::List::read(client.state_store()).await;
+        list.expect("it can be read").places()
     }
 
     /// The last the app has of its drafts goes into the store of the session that has ended: in
@@ -661,85 +679,141 @@ mod tests {
     /// stored below that before. What was sent goes, and nobody else's draft does.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_last_drafts_go_into_the_store_of_a_session_that_has_ended() {
-        const ROOM: &str = "!drafts:localhost";
-        const ROOT: &str = "$root:localhost";
-        let server = Server {
-            joined: vec![ROOM],
-            ..Server::default()
-        };
-        let client = server.client().await;
-        let store = client.state_store();
-        let room = client
-            .get_room(&RoomId::parse(ROOM).expect("a room id"))
-            .expect("the account is in the room");
-        let last =
-            |thread: Option<&str>, text: &str, below_stored, older: Option<&str>| LastDraft {
-                room_id: ROOM.to_owned(),
-                thread: thread.map(str::to_owned),
-                text: text.to_owned(),
-                below_stored,
-                older: older.map(str::to_owned),
-            };
-        let place = |thread: Option<&str>| (ROOM.to_owned(), thread.map(str::to_owned));
-        let stored = async |thread| {
-            read_in(store, &place(thread))
-                .await
-                .expect("it can be read")
-        };
-        let put =
-            async |firsts: &Firsts, draft| put_last(store, firsts, vec![draft], || false).await;
-
+        let room = || place(ROOM, None);
         // Nothing was written there in this session.
         let none = Firsts::default();
-        for (there, draft, after) in [
-            ("old", last(None, "new", true, None), "old\n\nnew"),
-            (
-                "old\n\nne",
-                last(None, "new", true, Some("ne")),
-                "old\n\nnew",
-            ),
-            ("old", last(None, "new", false, None), "new"),
-            ("old", last(None, "", false, None), ""),
-            ("old", last(None, "", true, None), "old"),
-            ("", last(None, "new", true, None), "new"),
+        let client = ended(&[(place(OTHER, None), "another")]).await;
+        for (there, text, below, after) in [
+            ("old", "new", true, "old\n\nnew"),
+            ("old\n\nnew", "new", true, "old\n\nnew"),
+            ("old", "new", false, "new"),
+            ("new", "new", false, "new"),
+            ("old", "", false, ""),
+            ("old", "", true, "old"),
+            ("", "new", true, "new"),
         ] {
-            write_in(store, &place(None), there.to_owned())
-                .await
-                .expect("saved");
-            put(&none, draft).await.expect("saved");
-            assert_eq!(stored(None).await, after);
+            let kept = write_in(client.state_store(), &room(), there.to_owned()).await;
+            kept.expect("saved");
+            let said = put(&client, &none, vec![last(room(), text, below)]).await;
+            assert_eq!(said, (true, vec![room()]));
+            assert_eq!(stored(&client, room()).await, after);
         }
 
         // Something was, below what the user has not seen.
-        write_in(store, &place(None), "old".to_owned())
-            .await
-            .expect("saved");
+        let client = ended(&[(room(), "old")]).await;
+        let its = client.get_room(&RoomId::parse(ROOM).expect("a room id"));
+        let its = its.expect("the account is in the room");
         let mut drafts = StoredDrafts::default();
-        let saved = drafts.save(&room, None, "ne".to_owned(), true, None).await;
+        let saved = drafts.save(&its, None, "ne".to_owned(), true).await;
         saved.expect("saved");
-        assert_eq!(stored(None).await, "old\n\nne");
-        put(&drafts.firsts(), last(None, "new", true, None))
-            .await
-            .expect("saved");
-        assert_eq!(stored(None).await, "old\n\nnew");
+        assert_eq!(stored(&client, room()).await, "old\n\nne");
+        put(&client, &drafts.firsts(), vec![last(room(), "new", true)]).await;
+        assert_eq!(stored(&client, room()).await, "old\n\nnew");
 
-        // A thread is on the list then; one whose name is none keeps nobody else out.
-        let no_thread = last(Some("no event id"), "lost", false, None);
-        let in_thread = last(Some(ROOT), "in the thread", false, None);
-        put_last(store, &none, vec![no_thread, in_thread], || false)
-            .await
-            .expect("saved");
-        assert_eq!(stored(Some(ROOT)).await, "in the thread");
-        let listed = list::List::read(store)
-            .await
-            .expect("it can be read")
-            .places();
-        assert!(listed.contains(&place(Some(ROOT))));
+        // One whose name is none keeps nobody else out.
+        let thread = place(ROOM, Some(ROOT));
+        let no_thread = last(place(ROOM, Some("no event id")), "lost", false);
+        let in_thread = last(thread.clone(), "in the thread", false);
+        let said = put(&client, &none, vec![no_thread, in_thread]).await;
+        assert_eq!(said, (true, vec![thread.clone()]));
+        assert_eq!(stored(&client, thread.clone()).await, "in the thread");
 
         // Another page has the session: nothing is written any more.
-        let late = last(Some(ROOT), "too late", false, None);
-        assert!(put_last(store, &none, vec![late], || true).await.is_err());
-        assert_eq!(stored(Some(ROOT)).await, "in the thread");
+        let late = vec![last(thread.clone(), "too late", false)];
+        let mut kept = Vec::new();
+        let store = client.state_store();
+        let put = put_last(store, &none, late, || true, &mut kept).await;
+        assert!(put.is_err() && kept.is_empty());
+        assert_eq!(stored(&client, thread).await, "in the thread");
+    }
+
+    /// The app lets go only of what the store has for certain: a draft that cannot be read or
+    /// written there is not named, and keeps no other out.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_draft_that_the_store_refuses_is_not_said_to_be_kept() {
+        let (room, other) = (place(ROOM, None), place(OTHER, None));
+        for (does, below, refused_too) in [
+            ("write", false, "old"),
+            ("read", true, "old"),
+            // (What it replaces need not be known.)
+            ("read", false, "mine"),
+        ] {
+            let client = ended(&[(room.clone(), "old")]).await;
+            testing::refuse(client.state_store(), &[(does, ROOM)]).await;
+            let drafts = vec![
+                last(room.clone(), "mine", below),
+                last(other.clone(), "here", true),
+            ];
+            let (well, kept) = put(&client, &Firsts::default(), drafts).await;
+            assert!(!well);
+            let both = vec![room.clone(), other.clone()];
+            let is_kept = refused_too == "mine";
+            assert_eq!(kept, both[usize::from(!is_kept)..], "{does}, {below}");
+            testing::refuse(client.state_store(), &[]).await;
+            assert_eq!(stored(&client, other.clone()).await, "here");
+            assert_eq!(stored(&client, room.clone()).await, refused_too);
+        }
+    }
+
+    /// Nobody would find the draft of a thread that is not on the list, also not one that was
+    /// stored just so before. And it leaves the list as it is sent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_draft_is_kept_only_where_the_list_names_it() {
+        let (room, thread) = (place(ROOM, None), place(ROOM, Some(ROOT)));
+        let client = ended(&[(thread.clone(), "of a thread")]).await;
+        let drafts = || {
+            vec![
+                last(room.clone(), "of a room", false),
+                last(thread.clone(), "of a thread", false),
+                last(place(OTHER, None), "", false),
+            ]
+        };
+        testing::refuse(client.state_store(), &[("write", "list")]).await;
+        let (well, kept) = put(&client, &Firsts::default(), drafts()).await;
+        assert!(!well);
+        assert_eq!(kept, [place(OTHER, None)], "there is no draft to be found");
+        testing::refuse(client.state_store(), &[]).await;
+        assert_eq!(listed(&client).await, []);
+        let (well, kept) = put(&client, &Firsts::default(), drafts()).await;
+        assert!(well && kept.len() == 3);
+        assert_eq!(listed(&client).await, [room.clone(), thread.clone()]);
+        let sent = vec![last(thread.clone(), "", false)];
+        assert_eq!(
+            put(&client, &Firsts::default(), sent).await,
+            (true, vec![thread])
+        );
+        assert_eq!(listed(&client).await, [room]);
+    }
+
+    /// The time was up while one was being written: nobody knows whether that came to anything.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_draft_that_is_still_being_written_is_not_said_to_be_kept() {
+        let client = ended(&[]).await;
+        let store = client.state_store();
+        testing::refuse(store, &[("hang", OTHER)]).await;
+        let drafts = vec![
+            last(place(ROOM, None), "first", false),
+            last(place(OTHER, None), "second", false),
+            last(place(ROOM, Some(ROOT)), "third", false),
+        ];
+        let mut kept = Vec::new();
+        let firsts = Firsts::default();
+        let writes = put_last(store, &firsts, drafts, || false, &mut kept);
+        let written = tokio::time::timeout(Duration::from_millis(500), writes).await;
+        assert!(written.is_err());
+        assert_eq!(kept, [place(ROOM, None)]);
+    }
+
+    /// The next store may have no room for it below all that waited.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_draft_that_may_be_too_long_to_come_back_is_not_said_to_be_kept() {
+        let client = ended(&[]).await;
+        for (len, comes_back) in [(100_000, true), (200_000, false)] {
+            let long = last(place(ROOM, None), &"x".repeat(len), false);
+            let (well, kept) = put(&client, &Firsts::default(), vec![long]).await;
+            assert_eq!((well, kept.len() == 1), (true, comes_back));
+            assert_eq!(stored(&client, place(ROOM, None)).await.len(), len);
+        }
     }
 
     /// A stored draft that cannot be read is not written over at once: the next try may
@@ -747,7 +821,6 @@ mod tests {
     /// is told as none: the user's own text is never taken for one from before.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_stored_draft_that_cannot_be_read_is_given_up_after_a_few_tries() {
-        const ROOM: &str = "!drafts:localhost";
         let server = Server {
             joined: vec![ROOM],
             ..Server::default()
@@ -765,13 +838,13 @@ mod tests {
                 .failing
                 .store(READS + u8::from(given_up), Ordering::SeqCst);
             for _ in 0..READS {
-                let saved = drafts.save(&room, None, "new".to_owned(), true, None).await;
+                let saved = drafts.save(&room, None, "new".to_owned(), true).await;
                 assert!(saved.is_err());
                 assert_eq!(stored().await, "old");
                 assert_eq!(drafts.to_tell(ROOM, None), None, "it may be read yet");
             }
             for (text, read) in [("new", "old\n\nnew"), ("newer", "old\n\nnewer")] {
-                let saved = drafts.save(&room, None, text.to_owned(), true, None).await;
+                let saved = drafts.save(&room, None, text.to_owned(), true).await;
                 saved.expect("saved");
                 assert_eq!(stored().await, if given_up { text } else { read });
             }
@@ -860,7 +933,6 @@ mod tests {
             room_id: room_id.clone(),
             text: "unsent words\nsecond line".to_owned(),
             below_stored: false,
-            older: None,
             tell: false,
         });
         shut_down(handle, events).await;
@@ -874,7 +946,6 @@ mod tests {
             room_id: room_id.clone(),
             text: String::new(),
             below_stored: false,
-            older: None,
             tell: false,
         });
         shut_down(handle, events).await;

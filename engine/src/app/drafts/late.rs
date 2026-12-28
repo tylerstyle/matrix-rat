@@ -14,7 +14,7 @@ use crate::format::Outgoing;
 use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
 use crate::matrix::{
     LastDraft, ManageEvent, MatrixCmd, MatrixEvent, MatrixHandle, ReauthKind, ReauthTarget,
-    above_end, below_stored,
+    below_stored,
 };
 use crate::model::{ItemRef, Message};
 use crate::platform::Platform;
@@ -38,14 +38,9 @@ impl Store {
         self.first.entry(scope.clone()).or_insert(held).clone()
     }
 
-    fn save(&mut self, scope: Scope, text: String, below: bool, older: Option<&str>) {
+    fn save(&mut self, scope: Scope, text: String, below: bool) {
         let text = if below {
-            let mut first = self.first(&scope);
-            if let Some(above) = older.and_then(|older| above_end(&first, older)) {
-                first = above.to_owned();
-                self.first.insert(scope.clone(), first.clone());
-            }
-            below_stored(&first, &text)
+            below_stored(&self.first(&scope), &text)
         } else {
             self.first.remove(&scope);
             text
@@ -165,7 +160,6 @@ impl Run {
                     room_id,
                     text,
                     below_stored,
-                    older,
                     tell,
                 } => {
                     if self.store.full || !["!a:x", "!b:x"].contains(&room_id.as_str()) {
@@ -174,7 +168,7 @@ impl Run {
                         continue;
                     }
                     let scope = (room_id.clone(), thread.clone());
-                    self.store.save(scope, text, below_stored, older.as_deref());
+                    self.store.save(scope, text, below_stored);
                     if tell {
                         self.app
                             .on_matrix(MatrixEvent::DraftSaved { room_id, thread });
@@ -274,7 +268,6 @@ impl Run {
             thread: self.scope.1.clone(),
             text: text.to_owned(),
             below_stored,
-            older: None,
         };
         let merged = self.app.restore_and_flush_pending_drafts(ME, vec![draft]);
         assert!(merged);
@@ -302,7 +295,6 @@ impl Run {
             thread: self.scope.1.clone(),
             text: (*text).to_owned(),
             below_stored: *below_stored,
-            older: None,
         };
         let mut file: Vec<PendingDraft> = file.iter().map(draft).collect();
         if let Some(owner) = self.app.pending_drafts_to_read_before_quit() {
@@ -352,23 +344,48 @@ impl Run {
         last
     }
 
-    /// The session has ended for good, and the same account logs in again: its new store gets
-    /// all drafts of the old one (`matrix::waited`), the last of them too if that one `took`
-    /// them.
-    fn new_device_with_the_drafts(&mut self, took: bool) {
-        self.app.on_matrix(MatrixEvent::NeedLogin { reason: None });
-        self.app.modal = None;
-        for draft in self.last_drafts() {
+    /// The worker writes the last of the drafts into the store of the session that has just
+    /// ended, and says so.
+    fn keeps_the_last(&mut self) -> Vec<LastDraft> {
+        let last = self.last_drafts();
+        for draft in last.clone() {
             let scope = (draft.room_id.clone(), draft.thread.clone());
             let there = self.store.held(&scope).to_owned();
             let first = self.store.first.get(&scope).cloned().unwrap_or(there);
-            if took {
-                self.store.held.insert(scope, draft.stored(&first));
-            }
+            self.store.held.insert(scope, draft.stored(&first));
         }
         self.store.first.clear();
         self.store.held.retain(|_, draft| !draft.is_empty());
+        let places = last
+            .iter()
+            .map(|it| (it.room_id.clone(), it.thread.clone()));
+        self.app.on_matrix(MatrixEvent::DraftsKept {
+            user_id: ME.to_owned(),
+            places: places.collect(),
+        });
+        last
+    }
+
+    /// The same account logs in again, on a new device: its store gets all drafts of the old one
+    /// (`matrix::waited`).
+    fn new_device_gets_the_old_drafts(&mut self) {
+        self.app.modal = None;
+        let places = self.store.held.keys().cloned().collect();
+        self.store.first.clear();
+        self.app
+            .on_matrix(MatrixEvent::DraftsCameBack(Some(places)));
         self.log_in();
+    }
+
+    /// The session ends for good, and the same account logs in again. `kept`: the store has the
+    /// last of the drafts. Else that took nothing any more.
+    fn new_device_with_the_drafts(&mut self, kept: bool) {
+        self.app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+        if kept {
+            self.keeps_the_last();
+        }
+        self.last_drafts();
+        self.new_device_gets_the_old_drafts();
     }
 
     fn toast(&self) -> Option<&str> {
@@ -1514,7 +1531,6 @@ fn a_stored_draft_leaves_the_drafts_file_though_another_one_waits() {
             thread: None,
             text: format!("for {room}"),
             below_stored: false,
-            older: None,
         })
     };
     let rooms = |file: Option<super::PendingDraftsFile>| {
@@ -1602,7 +1618,6 @@ fn a_quit_without_a_worker_writes_back_what_the_drafts_file_held() {
             thread: None,
             text: text.to_owned(),
             below_stored: false,
-            older: None,
         };
         let merged = run.app.restore_and_flush_pending_drafts(ME, vec![draft]);
         assert!(!merged, "there is no worker");
@@ -2139,7 +2154,6 @@ fn a_quit_right_after_the_worker_is_back_loses_nothing_of_the_drafts_file() {
         thread: None,
         text: "from the file".to_owned(),
         below_stored: false,
-        older: None,
     };
     let merged = run.app.restore_and_flush_pending_drafts(ME, vec![draft()]);
     assert!(!merged, "there is no worker");
@@ -2744,7 +2758,6 @@ fn that_one_account_has_no_drafts_file_says_nothing_of_the_next() {
         thread: None,
         text: OLD.to_owned(),
         below_stored: false,
-        older: None,
     };
     assert!(
         run.app
@@ -3571,7 +3584,6 @@ fn a_drafts_file_from_before_the_end_replaces_nothing_in_the_new_store() {
         thread: None,
         text: KEPT.to_owned(),
         below_stored: false,
-        older: None,
     };
     run.app.restore_and_flush_pending_drafts(ME, vec![draft]);
     run.app.on_matrix(MatrixEvent::NeedLogin { reason: None });
@@ -3650,70 +3662,135 @@ fn the_last_of_the_drafts_is_said_as_the_session_ends() {
     assert_eq!(run.last_drafts(), []);
 }
 
-/// The new store has the drafts of the old one, and the app has kept the one it knew: that is
-/// one draft. Whatever the user makes of it before the worker has told what is stored, or after
-/// that, it is there once, in the composer, in the store and at the next start.
+/// The store of the session that has ended has the last of a draft, and the app has let go of its
+/// own copy. Whatever the user makes of it before the worker has told what is stored, or after
+/// that, it is there once, in the composer, in the store and at the next start; on a new device as
+/// with the same one.
 #[test]
-fn a_draft_that_both_the_app_and_the_store_have_kept_is_there_once() {
+fn a_draft_that_the_store_has_kept_is_there_once() {
     let whole = format!("{OLD}, longer");
-    for thread in [false, true] {
-        for stored in [false, true] {
-            for (at_once, more) in [(false, ""), (true, "!"), (false, "!")] {
-                let case = format!("{thread} {stored} {at_once} {more:?}");
-                let mut run = Run::new(thread);
-                run.answer();
-                run.type_text(", longer");
-                if stored {
-                    run.pause();
-                }
-                run.new_device_with_the_drafts(true);
-                assert_eq!(run.held(), whole, "{case}");
-                if at_once {
-                    run.type_text(more);
-                    run.pause();
-                }
-                run.answer();
-                if !at_once {
-                    run.pause();
-                    run.type_text(more);
-                }
-                run.pause();
-                let now = format!("{whole}{more}");
-                assert_eq!((run.composer(), run.held()), (&*now, &*now), "{case}");
-                assert_eq!(run.after_a_restart(), now, "{case}");
+    for (thread, stored, for_good) in [
+        (false, false, true),
+        (false, true, true),
+        (true, false, true),
+        (true, true, true),
+        (false, false, false),
+        (true, true, false),
+    ] {
+        let logs_in_again = |run: &mut Run| {
+            if for_good {
+                return run.new_device_with_the_drafts(true);
             }
+            run.must_log_in_again();
+            run.keeps_the_last();
+            assert!(run.quit_file().is_none(), "the store has it");
+            run.app.modal = None;
+            run.log_in();
+        };
+        for (at_once, more) in [(false, ""), (true, "!"), (false, "!")] {
+            let case = format!("{thread} {stored} {for_good} {at_once} {more:?}");
+            let mut run = Run::new(thread);
+            run.answer();
+            run.type_text(", longer");
+            if stored {
+                run.pause();
+            }
+            logs_in_again(&mut run);
+            assert_eq!(run.held(), whole, "{case}");
+            if at_once {
+                run.type_text(more);
+                run.pause();
+            }
+            run.answer();
+            if !at_once {
+                run.pause();
+                run.type_text(more);
+            }
+            run.pause();
+            let now = match at_once {
+                // The user wrote it before they saw the other.
+                true => format!("{whole}\n\n{more}"),
+                false => format!("{whole}{more}"),
+            };
+            assert_eq!((run.composer(), run.held()), (&*now, &*now), "{case}");
+            assert_eq!(run.after_a_restart(), now, "{case}");
+        }
 
-            // Sent, or taken away, before that was told.
-            for sent in [false, true] {
-                let mut run = Run::new(thread);
-                run.answer();
-                run.type_text(", longer");
-                if stored {
-                    run.pause();
-                }
-                run.new_device_with_the_drafts(true);
-                run.work();
-                run.app.after_a_pause();
-                match sent {
-                    true => run.key(KeyCode::Enter),
-                    false => run.clear(),
-                }
+        // Sent, or taken away.
+        for sent in [false, true] {
+            let mut run = Run::new(thread);
+            run.answer();
+            run.type_text(", longer");
+            if stored {
                 run.pause();
-                run.answer();
-                run.pause();
-                let case = format!("{thread} {stored} {sent}");
-                assert_eq!(run.sent.len(), usize::from(sent), "{case}");
-                assert_eq!((run.composer(), run.held()), ("", ""), "{case}");
-                assert_eq!(run.after_a_restart(), "", "{case}");
             }
+            logs_in_again(&mut run);
+            run.answer();
+            run.pause();
+            match sent {
+                true => run.key(KeyCode::Enter),
+                false => run.clear(),
+            }
+            run.pause();
+            let case = format!("{thread} {stored} {for_good} {sent}");
+            assert_eq!(run.sent.len(), usize::from(sent), "{case}");
+            assert_eq!((run.composer(), run.held()), ("", ""), "{case}");
+            assert_eq!(run.after_a_restart(), "", "{case}");
         }
     }
 }
 
-/// So it is where the new store takes nothing at first: what it tells then is the draft as both
-/// had kept it, and the user has written on.
+/// The app lets go of what the store has for certain, and of nothing else: not of the other
+/// drafts, nor because of the store of another account, or of a later answer.
 #[test]
-fn a_draft_that_both_have_kept_is_there_once_though_the_store_was_full() {
+fn the_app_lets_go_only_of_drafts_that_the_store_has_kept() {
+    for for_good in [true, false] {
+        let mut run = Run::new(false);
+        run.answer();
+        run.type_text(", longer");
+        run.pause();
+        run.app.perform(Action::OpenRoom(1));
+        run.type_text("another");
+        run.app.note_draft();
+        match for_good {
+            true => run.app.on_matrix(MatrixEvent::NeedLogin { reason: None }),
+            false => run.must_log_in_again(),
+        }
+        let last = run.last_drafts();
+        assert_eq!(last.len(), 2);
+        let here = |run: &Run| {
+            let mut here: Vec<String> = run
+                .app
+                .drafts_here(Some(ME))
+                .into_iter()
+                .filter(|(_, is_one)| *is_one)
+                .map(|((room, _), _)| room)
+                .collect();
+            here.sort();
+            here
+        };
+        let kept = |run: &mut Run, user_id: &str, rooms: &[&str]| {
+            let places = rooms.iter().map(|room| ((*room).to_owned(), None));
+            run.app.on_matrix(MatrixEvent::DraftsKept {
+                user_id: user_id.to_owned(),
+                places: places.collect(),
+            });
+        };
+        kept(&mut run, "@bob:x", &["!a:x", "!b:x"]);
+        kept(&mut run, ME, &["!elsewhere:x"]);
+        assert_eq!(here(&run), ["!a:x", "!b:x"]);
+        kept(&mut run, ME, &["!a:x"]);
+        assert_eq!(here(&run), ["!b:x"]);
+        let file = run.app.take_unsaved_drafts_for_quit().unwrap().drafts;
+        let file: Vec<&str> = file.iter().map(|draft| draft.text.as_str()).collect();
+        assert_eq!(file, ["another"], "the store does not have it");
+    }
+}
+
+/// So it is where the new store takes nothing at first: what the user writes meanwhile stays
+/// below it.
+#[test]
+fn a_draft_that_the_store_has_kept_is_there_once_though_the_new_one_is_full() {
     for thread in [false, true] {
         let mut run = Run::new(thread);
         run.answer();
@@ -3722,9 +3799,9 @@ fn a_draft_that_both_have_kept_is_there_once_though_the_store_was_full() {
         run.new_device_with_the_drafts(true);
         run.work();
         run.app.after_a_pause();
-        run.type_text("!");
+        run.type_text("more");
         run.answer();
-        let now = format!("{OLD}, longer!");
+        let now = format!("{OLD}, longer\n\nmore");
         assert_eq!(run.composer(), now, "{thread}");
         run.store.full = false;
         run.pause();
@@ -3736,7 +3813,8 @@ fn a_draft_that_both_have_kept_is_there_once_though_the_store_was_full() {
 }
 
 /// The disk was full as the session ended, or the app was killed: the old store has the draft
-/// as it was before. Then both are there, for nothing says which of them the user wants.
+/// as it was before, and the app its own. Then both are there, for nothing says which of them
+/// the user wants.
 #[test]
 fn an_earlier_form_that_the_old_store_has_is_not_dropped() {
     let mut run = Run::new(false);
@@ -3750,93 +3828,52 @@ fn an_earlier_form_that_the_old_store_has_is_not_dropped() {
     assert_eq!((run.composer(), run.held()), (&*both, &*both));
 }
 
-/// The same through the drafts file: the app was closed at the login screen.
+/// The app was closed at the login screen. The drafts file has only what the store does not: if
+/// the worker had not answered yet that is all of it, and the same text is still there once.
 #[test]
-fn a_draft_that_both_the_file_and_the_store_have_kept_is_there_once() {
+fn a_draft_is_there_once_after_a_quit_at_the_login_screen() {
     let whole = format!("{OLD}, longer");
-    for more in ["", "!"] {
-        for read_first in [false, true] {
-            let mut run = Run::new(false);
-            run.answer();
-            run.pause();
-            run.type_text(", longer");
-            run.app.on_matrix(MatrixEvent::NeedLogin { reason: None });
-            let last = run.last_drafts();
-            assert_eq!(last.len(), 1);
-            let kept = run.quit_file().expect("the text is kept");
-            assert_eq!((&*kept.text, kept.below_stored), (&*whole, true));
-            let mut store = Store::default();
-            store
-                .held
-                .insert(run.scope.clone(), last[0].clone().stored(OLD));
-
-            let mut next = Run::on(store, run.scope.clone());
-            if read_first {
-                next.read_file(&kept.text, kept.below_stored);
-                next.type_text(more);
-                next.pause();
-                next.answer();
-            } else {
-                next.answer();
-                next.read_file(&kept.text, kept.below_stored);
-                next.type_text(more);
+    for (answered, more, read_first) in [
+        (true, "", false),
+        (true, "!", false),
+        (false, "", false),
+        (false, "", true),
+        (false, "!", false),
+    ] {
+        let mut run = Run::new(false);
+        run.answer();
+        run.pause();
+        run.type_text(", longer");
+        run.app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+        let file = match answered {
+            true => {
+                run.keeps_the_last();
+                run.quit_file()
             }
-            next.pause();
-            let now = format!("{whole}{more}");
-            let case = format!("{more:?} {read_first}");
-            assert_eq!((next.composer(), next.held()), (&*now, &*now), "{case}");
-            assert_eq!(next.after_a_restart(), now, "{case}");
+            false => {
+                let kept = run.quit_file();
+                run.keeps_the_last();
+                kept
+            }
+        };
+        assert_eq!(file.is_some(), !answered);
+        let places = vec![run.scope.clone()];
+        let mut next = Run::on(std::mem::take(&mut run.store), run.scope.clone());
+        next.app
+            .on_matrix(MatrixEvent::DraftsCameBack(Some(places)));
+        if read_first && let Some(kept) = &file {
+            next.read_file(&kept.text, kept.below_stored);
         }
-    }
-}
-
-/// The store has a draft that the app has kept as well. It is deleted, or written on, before the
-/// store has told what it holds, and the app is closed without a worker: the drafts file says
-/// what became of it, and which text in the store was that one. So it does if the next start
-/// has no worker either, and has not touched it.
-#[test]
-fn a_draft_that_is_changed_before_it_is_told_is_not_there_as_it_was_after_a_quit() {
-    const KEPT: &str = "kept by both";
-    for (more, now) in [(None, ""), (Some(", longer"), "kept by both, longer")] {
-        for (starts, thread) in [(1, false), (1, true), (2, false)] {
-            let mut run = Run::new(thread);
-            let both = format!("{OLD}\n\n{KEPT}");
-            run.store.held.insert(run.scope.clone(), both.clone());
-            run.read_file(KEPT, true);
-            run.crash();
-            // (No key takes away what came just now.)
-            run.app.after_a_pause();
-            match more {
-                Some(more) => run.type_text(more),
-                None => run.clear(),
-            }
-            let kept = run.quit_file().expect("the store has not heard of it");
-            assert_eq!((&*kept.text, kept.below_stored), (now, true));
-            assert_eq!(kept.older.as_deref(), Some(KEPT));
-
-            let mut store = run.store;
-            assert_eq!(store.held(&run.scope), both);
-            for _ in 1..starts {
-                let mut run = Run::on(store, run.scope.clone());
-                run.crash();
-                let file = vec![kept.clone()];
-                run.app.keep_unmerged_pending_drafts(ME, file);
-                assert!(run.quit_file().expect("it stays as it is") == kept);
-                store = run.store;
-            }
-            let mut next = Run::on(store, run.scope.clone());
-            let merged = next.app.restore_and_flush_pending_drafts(ME, vec![kept]);
-            assert!(merged);
-            next.work();
-            next.answer();
-            next.pause();
-            let whole = match now {
-                "" => OLD.to_owned(),
-                now => format!("{OLD}\n\n{now}"),
-            };
-            let case = format!("{more:?} {starts} {thread}");
-            assert_eq!((next.composer(), next.held()), (&*whole, &*whole), "{case}");
-            assert_eq!(next.after_a_restart(), whole, "{case}");
+        next.answer();
+        if !read_first && let Some(kept) = &file {
+            next.read_file(&kept.text, kept.below_stored);
         }
+        next.pause();
+        next.type_text(more);
+        next.pause();
+        let now = format!("{whole}{more}");
+        let case = format!("{answered} {more:?} {read_first}");
+        assert_eq!((next.composer(), next.held()), (&*now, &*now), "{case}");
+        assert_eq!(next.after_a_restart(), now, "{case}");
     }
 }

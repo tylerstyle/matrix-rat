@@ -8,7 +8,14 @@
 //! whose session this build saw end ([`session::LeftQueue::gives_drafts`]): it has the last of
 //! them all then ([`super::drafts::put_last`]). In one that an older build left there are
 //! drafts that were sent or deleted since, and the app had its own of the others. Of that only
-//! those come back that it had taken over itself ([`Note::places`]).
+//! those come back that it had taken over itself ([`Note::places`]). And a build that knows
+//! nothing of these drafts may take what waited, and leave them: then they are still to come
+//! ([`session::LeftQueue::only_drafts`]).
+//!
+//! The app has let go of the drafts it knows to be here ([`comes_back`],
+//! [`MatrixEvent::DraftsKept`]), so what is not brought back is told, or stays for the next
+//! start; where the rooms could not all be asked in time, that goes on where it ended
+//! ([`Note::rest`]).
 //!
 //! At no moment is a text without a place. The old store keeps what it has. Its drafts are
 //! written into the new store first, then the note there ([`Note`]), which names it as taken,
@@ -44,7 +51,7 @@ use matrix_sdk_base::store::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::drafts::list::{self, Ask, List, Listed};
+use super::drafts::list::{self, Ask, List, Listed, There};
 use super::drafts::{holds, read_in, write_in};
 use super::{MatrixEvent, MatrixEventTx, left, session};
 use crate::format::written_again;
@@ -64,10 +71,15 @@ const MAX_NOTE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DRAFT: usize = 64 * 1024;
 /// The longest a draft becomes by what comes back, with what was there already.
 const MAX_WHOLE: usize = 4 * MAX_DRAFT;
+/// The longest draft that comes back whatever waited above it.
+const MAX_SURE: usize = MAX_WHOLE - MAX_DRAFT - 2;
 /// The most rooms and threads that get a draft, of all old stores together. Texts for others
 /// are counted.
 const MAX_PLACES: usize = 500;
-/// The most old stores the note names. Not a fifth of them can be there at once
+/// With no more drafts than this on its list there is room for all of them in the next store,
+/// beside the places where something waited.
+const SURE_PLACES: usize = MAX_PLACES - 100;
+/// The most names of old stores in the note, two for each. Not half of them can be there at once
 /// (`storage::ASIDE_MOST`, `record::PREVIOUS_MOST`): the oldest names are of no more use.
 const MAX_TAKEN: usize = 100;
 /// So long the start of a session waits for one old store, and for all of them: a keyring may
@@ -88,6 +100,12 @@ const LOOK_INTO_ROOMS: Duration = Duration::from_secs(1);
 /// A room, and in it the thread that starts at that event.
 pub(crate) type Place = (String, Option<String>);
 
+/// Whether `text`, stored as the draft of `place` in a session that has ended, is a draft in the
+/// next one for certain, by what is `listed` in its store.
+pub(super) fn comes_back(listed: &List, place: &Place, text: &str) -> bool {
+    text.len() <= MAX_SURE && listed.names(place) && listed.len() <= SURE_PLACES
+}
+
 /// What the user is told of what waited, after [`MatrixEvent::CaughtUp`]. The app says it and
 /// answers with [`super::MatrixCmd::WaitedTold`]; until then every start tells it.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -100,6 +118,13 @@ pub struct Waited {
     /// The session they were written in did not end just now: a build that did not look into
     /// the queue set its store aside.
     pub earlier: bool,
+}
+
+impl Waited {
+    /// Only drafts came back, as after any other start: there is nothing to say.
+    pub fn is_empty(&self) -> bool {
+        self.rooms.is_empty() && self.gone == 0 && self.unsent.is_empty()
+    }
 }
 
 /// Hand-written: neither the rooms nor how much it was.
@@ -187,6 +212,9 @@ pub(crate) struct Note {
     pub(crate) places: Vec<Place>,
     /// What the app has not said yet.
     pub(crate) untold: Option<Untold>,
+    /// Of these stores, though they are among `taken`, the rooms after that one could not be
+    /// asked in time whether they have a draft ([`list::Ask::After`]): they get no mark yet.
+    pub(crate) rest: BTreeMap<String, String>,
 }
 
 impl Note {
@@ -218,17 +246,33 @@ pub(crate) struct Untold {
     texts: Vec<(Place, usize)>,
     unsent: Unsent,
     earlier: bool,
+    /// Where only a draft came back. Nobody is told of that; but the app has to know it before
+    /// it goes by a drafts file that knows nothing of it ([`MatrixEvent::DraftsCameBack`]). So
+    /// here too every start says it until the app has answered.
+    drafts: Vec<Place>,
 }
 
 impl Untold {
     fn is_empty(&self) -> bool {
-        self.texts.is_empty() && self.unsent.is_empty()
+        self.texts.is_empty() && self.unsent.is_empty() && self.drafts.is_empty()
+    }
+
+    fn only_a_draft(&mut self, place: &Place) {
+        let known = self.texts.iter().any(|(other, _)| other == place);
+        if !known && !self.drafts.contains(place) && !self.is_full() {
+            self.drafts.push(place.clone());
+        }
+    }
+
+    fn is_full(&self) -> bool {
+        self.texts.len() + self.drafts.len() >= MAX_PLACES
     }
 
     fn count(&mut self, place: Place, more: usize) {
+        self.drafts.retain(|other| *other != place);
         let at = self.texts.iter().position(|(other, _)| *other == place);
-        let full = self.texts.len() >= MAX_PLACES;
-        match at.or(self.texts.len().checked_sub(1).filter(|_| full)) {
+        let last = self.texts.len().checked_sub(1);
+        match at.or(last.filter(|_| self.is_full())) {
             Some(at) => self.texts[at].1 = self.texts[at].1.saturating_add(more),
             None => self.texts.push((place, more)),
         }
@@ -248,6 +292,9 @@ impl Untold {
         for (place, more) in other.texts {
             self.count(place, more);
         }
+        for place in &other.drafts {
+            self.only_a_draft(place);
+        }
     }
 }
 
@@ -260,7 +307,8 @@ pub(crate) trait Stores {
     async fn asides(&self) -> Vec<Self::Aside>;
     /// What the [`Note`] calls it.
     fn name<'a>(&self, aside: &'a Self::Aside) -> &'a str;
-    async fn look_into(&self, aside: &Self::Aside) -> Look;
+    /// `rest`: only for the drafts of the rooms after this one ([`Note::rest`]).
+    async fn look_into(&self, aside: &Self::Aside, rest: Option<&str>) -> Look;
     /// What waited in it is in the session's store: no start looks into it again.
     async fn mark(&self, aside: &Self::Aside);
 
@@ -310,7 +358,7 @@ pub(super) async fn take(
         paths,
         user_id,
         fenced,
-        began: crate::time::Instant::now(),
+        began: Instant::now(),
     };
     bring_back(&stores).await
 }
@@ -335,8 +383,9 @@ pub(crate) async fn bring_back(stores: &impl Stores) -> Taken {
         let name = stores.name(&aside);
         // (Else all that is missing is the mark. Or a page that ended in the middle of a login
         // has left two entries for one store.)
-        if !note.taken.iter().any(|taken| taken == name) {
-            let found = match stores.look_into(&aside).await {
+        let rest = note.rest.get(name).cloned();
+        if rest.is_some() || !note.taken.iter().any(|taken| taken == name) {
+            let found = match stores.look_into(&aside, rest.as_deref()).await {
                 Look::Found(found) => *found,
                 // One that can never be read must not keep the older ones from being.
                 Look::Gone | Look::Unreadable => continue,
@@ -364,14 +413,19 @@ pub(crate) async fn bring_back(stores: &impl Stores) -> Taken {
         if stores.fenced() {
             break;
         }
-        stores.mark(&aside).await;
+        if !note.rest.contains_key(name) {
+            stores.mark(&aside).await;
+        }
     }
     let untold = note
         .untold
         .filter(|untold| !untold.is_empty() && !stores.fenced());
     // (Also where an earlier start has put them there, and ended before anybody saw them.)
-    let earlier = untold.iter().flat_map(|untold| &untold.texts);
-    came_back.extend(earlier.map(|(place, _)| place.clone()));
+    let earlier = untold.iter().flat_map(|untold| {
+        let texts = untold.texts.iter().map(|(place, _)| place);
+        texts.chain(&untold.drafts)
+    });
+    came_back.extend(earlier.cloned());
     came_back.sort_unstable();
     came_back.dedup();
     Taken {
@@ -390,17 +444,30 @@ async fn put_all(
     came_back: &mut Vec<Place>,
 ) -> Result<Note> {
     let mut next = note.clone();
+    // (Not of those that are done with here.)
+    let rest = std::mem::take(&mut found.rest).into_iter();
+    next.rest
+        .extend(rest.filter(|(name, _)| !note.taken.contains(name)));
+    // (Of one with very many rooms. Not a single one more in all that time: no start would come
+    // any further, and each would wait for it.)
+    match found.asked_to.take() {
+        Some(room) if next.rest.get(name) != Some(&room) => {
+            next.rest.insert(name.to_owned(), room);
+        }
+        _ => {
+            next.rest.remove(name);
+        }
+    }
     let before = std::mem::take(&mut found.taken).into_iter();
-    next.takes(std::iter::once(name.to_owned()).chain(before));
+    // (Should an older build find it without its mark, that marks it, and leaves the drafts,
+    // which are here already.)
+    let names = [name.to_owned(), only_drafts_of(name)];
+    next.takes(names.into_iter().chain(before));
     let Back { texts, mut untold } = Back::of(found);
     if next.places.len() + texts.len() > MAX_PLACES {
         next.forget_empty(stores).await?;
     }
-    if stores.fenced() {
-        return Err(anyhow!("another page has the session"));
-    }
-    let places: Vec<&Place> = texts.iter().map(|(place, _)| place).collect();
-    stores.list(&places).await?;
+    let mut writes = Vec::new();
     for (place, text) in texts {
         let there = stores.draft(&place).await?;
         let noted = next.places.contains(&place);
@@ -409,15 +476,24 @@ async fn put_all(
             untold.has_no_room(&place);
             continue;
         };
+        untold.only_a_draft(&place);
+        if !noted {
+            next.places.push(place.clone());
+        }
+        writes.push((place, whole, there));
+    }
+    if stores.fenced() {
+        return Err(anyhow!("another page has the session"));
+    }
+    let places: Vec<&Place> = writes.iter().map(|(place, ..)| place).collect();
+    stores.list(&places).await?;
+    for (place, whole, there) in writes {
         if whole != there {
             if stores.fenced() {
                 return Err(anyhow!("another page has the session"));
             }
             came_back.push(place.clone());
             stores.write_draft(&place, whole).await?;
-        }
-        if !noted {
-            next.places.push(place);
         }
     }
     if !untold.is_empty() {
@@ -426,13 +502,19 @@ async fn put_all(
     Ok(next)
 }
 
+/// What the note calls the drafts of the store `name`, where a build that knew nothing of them
+/// has taken only what waited there.
+pub(super) fn only_drafts_of(name: &str) -> String {
+    format!("{name}/drafts")
+}
+
 /// The store of the session that `client` has, and those set aside in `paths`.
 struct OfSession<'a> {
     client: &'a Client,
     paths: &'a Paths,
     user_id: &'a str,
     fenced: &'a (dyn Fn() -> bool + Sync),
-    began: crate::time::Instant,
+    began: Instant,
 }
 
 impl Stores for OfSession<'_> {
@@ -446,13 +528,13 @@ impl Stores for OfSession<'_> {
         &aside.name
     }
 
-    async fn look_into(&self, aside: &session::LeftQueue) -> Look {
-        let Some(rest) = ALL_STORES.checked_sub(self.began.elapsed()) else {
+    async fn look_into(&self, aside: &session::LeftQueue, rest: Option<&str>) -> Look {
+        let Some(time) = ALL_STORES.checked_sub(self.began.elapsed()) else {
             return Look::TookTooLong;
         };
-        let rest = ONE_STORE.min(rest);
-        let until = crate::time::Instant::now() + rest.saturating_sub(ROOMS_ASKED);
-        match rt::timeout(rest, read_left(aside, until)).await {
+        let time = ONE_STORE.min(time);
+        let until = Instant::now() + time.saturating_sub(ROOMS_ASKED);
+        match rt::timeout(time, read_left(aside, rest, until)).await {
             Ok(Ok(Some(found))) => Look::Found(Box::new(found)),
             Ok(Ok(None)) => Look::Gone,
             Ok(Err(err)) => {
@@ -618,18 +700,14 @@ impl Queued {
     /// What the running session has, and the rooms and threads that have a draft, by what is
     /// `listed` there. If one of the two cannot be read nobody knows what waits: a draft is
     /// a message that is not sent, too.
-    pub(super) async fn of_session(
-        client: &Client,
-        listed: &Listed,
-        fence: &AtomicBool,
-    ) -> (Self, Vec<Place>) {
+    pub(super) async fn of_session(client: &Client, listed: &Listed) -> (Self, Vec<Place>) {
         let look = async {
             let store = client.state_store();
             let queued = Self::of(store).await?;
             // (A build that kept no list brought drafts back for these.)
             let also = read_note(store).await?.places;
             let until = Instant::now() + LOOK_INTO_ROOMS;
-            let drafts = listed.places(client, also, until, fence).await?;
+            let drafts = listed.places(client, also, until).await?;
             Ok((queued, drafts))
         };
         Self::in_time(look).await
@@ -647,15 +725,17 @@ impl Queued {
         }
         let look = async {
             let Some(store) = session::open_state_store(paths, passphrase).await? else {
-                return Ok((Self::Nothing, Vec::new()));
+                let (places, all) = (Vec::new(), true);
+                return Ok((Self::Nothing, There { places, all }));
             };
             let found = async {
                 let queued = Self::of(&store).await?;
                 let also = read_note(&store).await?.places;
                 let until = Instant::now() + LOOK_INTO_ROOMS;
-                let drafts = list::all_in(&store, also, Ask::Once, until).await?;
-                let drafts = drafts.into_iter().map(|(place, _)| place).collect();
-                Ok((queued, drafts))
+                let found = list::all_in(&store, also, Ask::Once, until).await?;
+                let all = found.asked_to.is_none();
+                let places = found.drafts.into_iter().map(|(place, _)| place).collect();
+                Ok((queued, There { places, all }))
             };
             let found = found.await;
             let _ = store.close().await;
@@ -664,9 +744,11 @@ impl Queued {
         Self::in_time(look).await
     }
 
-    async fn in_time(look: impl Future<Output = Result<(Self, Vec<Place>)>>) -> (Self, Vec<Place>) {
+    /// Where not every room could be asked nobody knows what waits either.
+    async fn in_time(look: impl Future<Output = Result<(Self, There)>>) -> (Self, Vec<Place>) {
         match rt::timeout(LOOK, look).await {
-            Ok(Ok(found)) => return found,
+            Ok(Ok((queued, There { places, all: true }))) => return (queued, places),
+            Ok(Ok((_, There { places, all: false }))) => return (Self::Unknown, places),
             Ok(Err(err)) => {
                 tracing::warn!(why = %logsafe::kind_any(&err), "could not look for what is not sent");
             }
@@ -725,6 +807,12 @@ pub(crate) struct Found {
     pub(crate) taken: Vec<String>,
     /// See [`Waited::earlier`].
     pub(crate) earlier: bool,
+    /// `texts` are here already: they are named only to tell them from the drafts.
+    pub(crate) only_drafts: bool,
+    /// See [`Note::rest`].
+    pub(crate) asked_to: Option<String>,
+    /// Those it had itself not come to the end of.
+    pub(crate) rest: BTreeMap<String, String>,
 }
 
 /// `text` as it is written below another one: `//` stands for a `/` only where a message
@@ -751,84 +839,108 @@ impl Back {
             texts: Vec::new(),
             untold: found.untold.unwrap_or_default(),
         };
+        // (Where they are now is seen as they are put there.)
+        back.untold.drafts.clear();
         back.untold.earlier |= found.earlier;
         back.untold.unsent.add(&found.unsent);
+        let mut waited: Vec<(Place, String)> = Vec::new();
         for (place, text) in found.texts {
-            match back.put_below(&place, &text) {
-                true => back.untold.count(place, 1),
+            match back.put_below(&place, &text, MAX_DRAFT) {
+                true => {
+                    back.untold.count(place.clone(), 1);
+                    waited.push((place, text));
+                }
                 false => back.untold.unsent.count(Kind::Text),
             }
         }
+        if found.only_drafts {
+            back = Self::default();
+        }
         // A draft is what the user goes on with: below what they had sent already.
         for (place, text) in found.drafts {
-            let text = back.not_waiting(&place, &text);
-            if !text.trim().is_empty() && !back.put_below(&place, text) {
+            let text = without_waiting(&waited, &place, &text);
+            if !text.trim().is_empty() && !back.put_below(&place, text, MAX_WHOLE) {
                 back.untold.unsent.count(Kind::Text);
             }
         }
         back
     }
 
-    /// `draft` without what waited there as well: a message is taken out of its draft only once
-    /// the queue has it, and the session may end in between.
-    fn not_waiting<'a>(&self, place: &Place, draft: &'a str) -> &'a str {
-        let waited = self.texts.iter().find(|(other, _)| other == place);
-        let Some((_, waited)) = waited else {
-            return draft;
-        };
-        // (The longest end of the one that the other begins with.)
-        let begins = std::iter::once(0).chain(waited.match_indices("\n\n").map(|(at, _)| at + 2));
-        for at in begins {
-            let end = &waited[at..];
-            if let Some(rest) = draft.strip_prefix(end)
-                && (rest.trim().is_empty() || rest.starts_with("\n\n"))
-            {
-                return rest.trim_start_matches('\n');
-            }
-        }
-        draft
-    }
-
-    /// False if there is no room for it.
-    fn put_below(&mut self, place: &Place, text: &str) -> bool {
+    /// Puts `text` below what `place` has, as long as that is not longer than `most` then. False
+    /// if there is no room for it.
+    fn put_below(&mut self, place: &Place, text: &str, most: usize) -> bool {
         let places = self.texts.len();
         match self.texts.iter_mut().find(|(other, _)| other == place) {
             Some((_, above)) => {
                 let text = not_first(text);
-                if above.len() + 2 + text.len() > MAX_DRAFT {
+                if above.len() + 2 + text.len() > most {
                     return false;
                 }
                 above.push_str("\n\n");
                 above.push_str(text);
             }
-            None if places >= MAX_PLACES || text.len() > MAX_DRAFT => return false,
+            None if places >= MAX_PLACES || text.len() > most => return false,
             None => self.texts.push((place.clone(), text.to_owned())),
         }
         true
     }
 }
 
-/// What the old store has; `None` if it is not there. `until`: see [`list::all_in`].
+/// `draft` without what of `waited` is in it as well, at its top: a message is taken out of its
+/// draft only once the queue has it, and the session may end in between.
+fn without_waiting<'a>(waited: &[(Place, String)], place: &Place, draft: &'a str) -> &'a str {
+    let its: Vec<&str> = waited
+        .iter()
+        .filter(|(other, _)| other == place)
+        .map(|(_, text)| text.as_str())
+        .collect();
+    // The longest end of them that it begins with, written as they stand in a draft.
+    for (at, first) in its.iter().enumerate() {
+        let below =
+            |draft: &'a str, text: &&str| draft.strip_prefix("\n\n")?.strip_prefix(not_first(text));
+        let rest = draft.strip_prefix(first);
+        let rest = rest.and_then(|rest| its[at + 1..].iter().try_fold(rest, below));
+        if let Some(rest) = rest
+            && (rest.trim().is_empty() || rest.starts_with("\n\n"))
+        {
+            return rest.trim_start_matches('\n');
+        }
+    }
+    draft
+}
+
+/// What the old store has; `None` if it is not there. `rest` and `until`: see [`Ask::After`] and
+/// [`list::all_in`].
 async fn read_left(
     left: &session::LeftQueue,
-    until: crate::time::Instant,
+    rest: Option<&str>,
+    until: Instant,
 ) -> Result<Option<Found>> {
     let Some(store) = session::open_queue(left).await? else {
         return Ok(None);
     };
-    let read = read(&store, left.gives_drafts, until).await;
+    let ask = rest.map_or(Ask::All, Ask::After);
+    let read = read(&store, left.gives_drafts.then_some(ask), until).await;
     // What fails to close goes with the last handle on it, here.
     let _ = store.close().await;
-    let mut found = read?;
-    found.earlier = !left.ended_here;
-    Ok(Some(found))
+    let found = read?;
+    Ok(Some(match left.only_drafts || rest.is_some() {
+        true => Found {
+            texts: found.texts,
+            drafts: found.drafts,
+            asked_to: found.asked_to,
+            only_drafts: true,
+            ..Found::default()
+        },
+        false => Found {
+            earlier: !left.ended_here,
+            ..found
+        },
+    }))
 }
 
-async fn read(
-    store: &Arc<DynStateStore>,
-    all_drafts: bool,
-    until: crate::time::Instant,
-) -> Result<Found> {
+/// `ask`: for all its drafts. Else only those it had taken over itself are read.
+async fn read(store: &Arc<DynStateStore>, ask: Option<Ask<'_>>, until: Instant) -> Result<Found> {
     let mut found = Found::default();
     for room in store.load_rooms_with_unsent_requests().await? {
         let requests = store.load_send_queue_requests(&room).await?;
@@ -838,12 +950,16 @@ async fn read(
         }
     }
     let note = read_note(store).await?;
-    found.drafts = match all_drafts {
-        true => list::all_in(store, note.places, Ask::All, until).await?,
-        false => list::those_of(store, note.places).await?,
-    };
+    match ask {
+        Some(ask) => {
+            let all = list::all_in(store, note.places, ask, until).await?;
+            (found.drafts, found.asked_to) = (all.drafts, all.asked_to);
+        }
+        None => found.drafts = list::those_of(store, note.places).await?,
+    }
     found.untold = note.untold;
     found.taken = note.taken;
+    found.rest = note.rest;
     Ok(found)
 }
 

@@ -735,7 +735,8 @@ async fn drafts_at(root: &Path) -> Vec<(Place, String)> {
     let store = open_state_store(&paths, &passphrase).await.unwrap();
     let store = store.expect("there is one");
     let soon = crate::time::Instant::now() + Duration::from_secs(60);
-    let mut drafts = all_in(&store, Vec::new(), Ask::All, soon).await.unwrap();
+    let found = all_in(&store, Vec::new(), Ask::All, soon).await.unwrap();
+    let mut drafts = found.drafts;
     store.close().await.unwrap();
     drafts.sort();
     drafts
@@ -769,7 +770,6 @@ async fn has_begun_three(name: &str) -> (Stage, Person) {
             room_id: ROOM.to_owned(),
             text: IN_THREAD.to_owned(),
             below_stored: false,
-            older: None,
             tell: false,
         }),
     });
@@ -923,8 +923,61 @@ async fn the_last_words_before_the_end_are_the_ones_that_come_back() {
         .has_drafted(OTHER, &format!("{ELSEWHERE}, and more"))
         .await;
     alice.quits().await;
-    let left = drafts_at(&stage.root).await;
-    assert_eq!(left.len(), 2, "one was deleted");
+    let mut left = drafts_at(&stage.root).await;
+    left.sort();
+    let mut stays = all_three();
+    stays.retain(|(place, _)| *place != (ROOM.to_owned(), None));
+    for (place, text) in &mut stays {
+        if *place == (OTHER.to_owned(), None) {
+            text.push_str(", and more");
+        }
+    }
+    stays.sort();
+    assert_eq!(left, stays, "one was deleted");
+}
+
+/// As the session ends the app lets go of the drafts that its store has, and of no other: where
+/// nothing could be written that says so, nobody would bring them back from there. After that the
+/// app has them itself, as ever.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_app_keeps_its_drafts_where_the_end_could_not_be_recorded() {
+    for ended in [Ended::ForGood, Ended::Softly] {
+        for damaged in [false, true] {
+            let (stage, mut alice) = has_begun_three("not-recorded").await;
+            alice.has_drafted(OTHER, ELSEWHERE).await;
+            alice.has_drafted(ROOM, BEGUN).await;
+            alice.app.after_a_pause();
+            alice.types(", and more");
+            if damaged {
+                let file = worker_paths(&stage.root, "app").session_file();
+                std::fs::remove_file(&file).unwrap();
+                // (Nor can one be written there.)
+                std::fs::create_dir(&file).unwrap();
+            }
+            *stage.turns.ended.lock().unwrap() = Some(ended);
+            alice.worker.send(MatrixCmd::NudgeSync);
+            alice.until("the login screen", at_the_login).await;
+            // Until it stops the worker says what became of the drafts.
+            alice.worker.send(MatrixCmd::Shutdown);
+            while let Some(event) = alice.events.recv().await {
+                alice.takes(event);
+            }
+            let me = alice.app.user_id.clone();
+            let here = alice
+                .app
+                .drafts_here(me.as_deref().or(Some("@alice:localhost")));
+            let its = here.iter().filter(|(_, is_one)| *is_one);
+            let mut its: Vec<&str> = its.map(|((room, _), _)| room.as_str()).collect();
+            its.sort_unstable();
+            // (The store stays for a login again: then the app keeps what that lacks.)
+            let kept: &[&str] = match (damaged, ended) {
+                (false, _) => &[],
+                (true, Ended::ForGood) => &[OTHER, ROOM],
+                (true, Ended::Softly) => &[ROOM],
+            };
+            assert_eq!(its, kept, "{damaged}");
+        }
+    }
 }
 
 /// The passphrase of an old store is where its session file says: in the file, or in the

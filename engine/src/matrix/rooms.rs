@@ -353,6 +353,7 @@ impl Timelines {
     /// The worker's write fence: the big uploads write nothing to the store while it
     /// is up.
     pub(super) fn with_write_fence(mut self, fence: Arc<AtomicBool>) -> Self {
+        self.stored_drafts.listed.set_write_fence(fence.clone());
         self.big_uploads.set_write_fence(fence);
         self
     }
@@ -2640,7 +2641,6 @@ impl Timelines {
                 room_id,
                 text,
                 below_stored,
-                older,
                 tell,
             } => {
                 // Awaited here, not in a task of its own: drafts reach the store in
@@ -2651,8 +2651,7 @@ impl Timelines {
                     Ok(room) => {
                         let thread = self.thread.as_deref();
                         let drafts = &mut self.stored_drafts;
-                        let older = older.as_deref();
-                        Box::pin(drafts.save(&room, thread, text, below_stored, older)).await
+                        Box::pin(drafts.save(&room, thread, text, below_stored)).await
                     }
                     Err(err) => Err(err),
                 };
@@ -2694,7 +2693,9 @@ impl Timelines {
                     )
                 });
                 if !still_in
-                    && let Err(err) = drafts::forget(&self.client, &room_id, &threads).await
+                    && let Err(err) =
+                        drafts::forget(&self.client, &self.stored_drafts.listed, &room_id, &threads)
+                            .await
                 {
                     tracing::warn!(why = %logsafe::kind_any(&err), "could not remove the drafts of a room");
                 }

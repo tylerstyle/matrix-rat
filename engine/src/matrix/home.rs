@@ -422,7 +422,6 @@ mod tests {
             room_id: ROOM.into(),
             text: "hello".into(),
             below_stored: false,
-            older: None,
             tell: true,
         },
         MatrixCmd::ForgetDrafts { .. } => MatrixCmd::ForgetDrafts {

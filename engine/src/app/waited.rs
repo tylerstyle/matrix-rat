@@ -46,6 +46,16 @@ impl std::fmt::Debug for Said {
 
 impl App {
     pub(super) fn on_waited(&mut self, waited: Waited) {
+        if waited.is_empty() {
+            // There is nothing to see. The worker is answered all the same, once the drafts
+            // file is done with ([`Self::waited_tick`]).
+            self.waited.said = Some(Said {
+                text: String::new(),
+                until_read: false,
+                drawn: true,
+            });
+            return;
+        }
         self.waited.waits = Some((waited, Instant::now()));
         self.tell_waited();
     }
@@ -339,6 +349,21 @@ mod tests {
         assert_eq!((toast(&app), told(&mut commands)), ("", 0));
     }
 
+    /// Only drafts came back: that is nothing to say, but the worker has to hear that the app
+    /// knows where they are.
+    #[test]
+    fn of_drafts_alone_nothing_is_said_and_the_worker_is_answered_once() {
+        let (mut app, mut commands) = app();
+        app.on_matrix(MatrixEvent::Rooms(vec![room("!a", "Ann")]));
+        app.on_matrix(MatrixEvent::Waited(Waited::default()));
+        assert_eq!((toast(&app), app.modal.is_none()), ("", true));
+        app.on_tick();
+        assert_eq!(told(&mut commands), 1);
+        frame(&mut app);
+        assert_eq!((toast(&app), app.modal.is_none()), ("", true));
+        assert_eq!(told(&mut commands), 0);
+    }
+
     /// A start that does not hear of it any more goes by the drafts file as it is then. So as long
     /// as that is not read, or its text would take the place of what came back, the next start
     /// has to hear of it.
@@ -364,7 +389,6 @@ mod tests {
                         thread: None,
                         text: "of the file".to_owned(),
                         below_stored,
-                        older: None,
                     };
                     assert!(app.restore_and_flush_pending_drafts("@alice:x", vec![draft]));
                 }

@@ -23,7 +23,7 @@ use super::typed::Input;
 use super::{App, ComposeMode};
 use crate::action::{Action, Pane};
 use crate::keymap::Context;
-use crate::matrix::{LastDraft, MatrixCmd, above_end, below_stored, holds};
+use crate::matrix::{LastDraft, MatrixCmd, below_stored, holds};
 use crate::model::ItemRef;
 #[cfg(test)]
 use crate::model::RoomKind;
@@ -52,18 +52,6 @@ pub struct PendingDraft {
     /// stays, above it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub below_stored: bool,
-    /// Then the store may have this draft at the end of what it holds, as it was before the
-    /// user changed, sent or deleted it: see `Drafts::older`. Not named if it is `text`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub older: Option<String>,
-}
-
-impl PendingDraft {
-    /// The form of it that the store may have, if it goes below what that holds.
-    fn in_store(&self) -> Option<&String> {
-        let form = self.older.as_ref().unwrap_or(&self.text);
-        Some(form).filter(|form| !form.trim().is_empty())
-    }
 }
 
 /// Hand-written: never print room IDs, thread IDs, or draft text in logs/`Debug`.
@@ -73,7 +61,6 @@ impl std::fmt::Debug for PendingDraft {
             .field("in_thread", &self.thread.is_some())
             .field("bytes", &self.text.len())
             .field("below_stored", &self.below_stored)
-            .field("older", &self.older.is_some())
             .finish()
     }
 }
@@ -97,7 +84,6 @@ impl PendingDraftsFile {
                 thread,
                 text: draft.text,
                 below_stored: draft.below_stored,
-                older: None,
             })
             .collect();
         drafts.sort_by(|a, b| {
@@ -238,6 +224,9 @@ pub struct OfflineDrafts {
     came_back: HashSet<Scope>,
     /// What the new stores of each account had of their own.
     new_stores: HashMap<String, NewStore>,
+    /// The account whose session has ended, and the drafts that its store was given last
+    /// ([`App::tell_last_drafts`]). Those it says it has are let go of ([`Self::let_go`]).
+    given: Option<(String, HashMap<Scope, String>)>,
     /// True when the on-disk file belongs to a newer version, could not be read within
     /// the timeout, or could not be set aside; quitting will not overwrite it.
     file_locked: bool,
@@ -277,6 +266,10 @@ impl std::fmt::Debug for OfflineDrafts {
             .field("store_is_new", &self.store_is_new)
             .field("came_back", &self.came_back.len())
             .field("new_stores", &self.new_stores.len())
+            .field(
+                "given",
+                &self.given.as_ref().map(|(_, drafts)| drafts.len()),
+            )
             .field("file_locked", &self.file_locked)
             .field(
                 "unmerged_file",
@@ -299,6 +292,7 @@ impl OfflineDrafts {
         self.store_is_new = false;
         self.came_back.clear();
         self.new_stores.clear();
+        self.given = None;
         self.no_file_due();
         self.file_locked = false;
         self.unmerged_file = None;
@@ -481,6 +475,58 @@ impl OfflineDrafts {
         }
         self.goes_below(|scope| places.contains(scope));
         self.came_back.extend(places);
+    }
+
+    /// The store of the session of `owner` that has ended has the drafts of `places` as it was
+    /// given them, and the next session gets them from there: from now on it is the only one that
+    /// has them. (Kept here as well, a text would have two owners. As soon as the user changed one
+    /// of the two, nobody could tell any more that it is the same.) What is kept of these places
+    /// since, or beside that, stays, below it. Gives where there was a draft, or none.
+    fn let_go(&mut self, owner: &str, places: Vec<Scope>) -> Vec<(Scope, bool)> {
+        let given = self.given.as_mut().filter(|(of, _)| of == owner);
+        let Some((_, given)) = given else {
+            return Vec::new();
+        };
+        let taken = places.into_iter();
+        let taken = taken.filter_map(|scope| Some((given.remove(&scope)?, scope)));
+        let taken: Vec<(String, Scope)> = taken.collect();
+        let there: HashMap<Scope, bool> = self.there(owner).collect();
+        let file = self.is_file_applied_for(owner);
+        let mut came_back = Vec::new();
+        for (text, scope) in &taken {
+            if let Some(kept) = self.by_owner.get_mut(owner) {
+                for drafts in [&mut kept.dirty, &mut kept.resend_only] {
+                    if drafts.get(scope).is_some_and(|draft| draft.text == *text) {
+                        drafts.remove(scope);
+                    }
+                }
+                let waits = kept.pending_restore.get(scope);
+                if waits.is_some_and(|waits| holds(text, waits)) {
+                    kept.pending_restore.remove(scope);
+                }
+            }
+            if let Some(draft) = self.file_waits.get_mut(scope).filter(|_| file) {
+                let above = draft.text.strip_suffix(text.as_str());
+                match above.and_then(|above| above.strip_suffix("\n\n")) {
+                    _ if draft.text == *text => drop(self.file_waits.remove(scope)),
+                    // The app was being closed: a text that only the file had was put above it.
+                    Some(above) => draft.text = above.to_owned(),
+                    None => {}
+                }
+                self.file_changed = true;
+            }
+            // (A draft that nobody has touched may still give way to that of the file.)
+            if !self.is_as_told(owner, scope, text) {
+                came_back.push(scope.clone());
+            }
+        }
+        self.prune_owner(owner);
+        self.drafts_came_back(came_back);
+        let there = taken.into_iter().filter_map(|(_, scope)| {
+            let is_one = *there.get(&scope)?;
+            Some((scope, is_one))
+        });
+        there.collect()
     }
 
     /// What is kept for the conversations `of` goes below what the store has for them.
@@ -858,12 +904,6 @@ pub struct Drafts {
     /// yet, and what is written there goes below it (`MatrixCmd::SaveDraft`). Stays over
     /// a restart of the worker, which tells every draft again: what is here is newer.
     told: HashSet<Scope>,
-    /// Drafts of conversations that were not told yet, as they were kept from an earlier
-    /// session or came out of the drafts file: the store may have them already, at the end of
-    /// what it holds there, for the last one had them too ([`App::tell_last_drafts`]). They are
-    /// no drafts from before then, whatever became of them here since. (An app that is closed
-    /// before they are told writes both into the file: [`PendingDraft::older`].)
-    older: HashMap<Scope, String>,
     /// When the composer's text was last changed in the shell's own field.
     edited: Option<Instant>,
     /// Stored drafts the worker told while the user was typing there, in this order: they
@@ -915,7 +955,6 @@ impl std::fmt::Debug for Drafts {
             .field("touched", &self.touched)
             .field("changed", &self.changed.is_some())
             .field("told", &self.told.len())
-            .field("older", &self.older.len())
             .field("edited", &self.edited.is_some())
             .field("late", &self.late.len())
             .field("unseen", &self.unseen.is_some())
@@ -1907,12 +1946,6 @@ impl App {
             room_id: scope.0.clone(),
             tell: self.offline_drafts.note_in_file(owner, &scope, &draft),
             text: draft.text,
-            older: self
-                .drafts
-                .older
-                .get(&scope)
-                .filter(|_| draft.below_stored)
-                .cloned(),
             below_stored: draft.below_stored,
         };
         let command = match &scope.1 {
@@ -2024,7 +2057,7 @@ impl App {
     /// What the app knows of drafts by itself: for each conversation where it has one, or has
     /// seen what the store had, whether there is one now. Elsewhere the store knows better.
     /// `ended`: the account whose session ended, at the login screen.
-    pub(super) fn drafts_here(&self, ended: Option<&str>) -> Vec<(Scope, bool)> {
+    pub(crate) fn drafts_here(&self, ended: Option<&str>) -> Vec<(Scope, bool)> {
         if let Some(owner) = ended {
             return self.offline_drafts.there(owner).collect();
         }
@@ -2325,7 +2358,7 @@ impl App {
         let mut last = self.last_drafts(&owner);
         for (scope, below_stored) in gone {
             if self.offline_drafts.kept(Some(&owner), &scope).is_none() {
-                last.push(self.last_draft(&scope, String::new(), below_stored));
+                last.push(Self::last_draft(&scope, String::new(), below_stored));
             }
         }
         last
@@ -2339,32 +2372,46 @@ impl App {
         let older = kept.resend_only.iter();
         let older = older.filter(|(scope, _)| !kept.dirty.contains_key(*scope));
         let kept = kept.dirty.iter().chain(older);
-        kept.map(|(scope, it)| self.last_draft(scope, it.text.clone(), it.below_stored))
+        kept.map(|(scope, it)| Self::last_draft(scope, it.text.clone(), it.below_stored))
             .collect()
     }
 
-    fn last_draft(&self, scope: &Scope, text: String, below_stored: bool) -> LastDraft {
-        let older = self.drafts.older.get(scope).filter(|_| below_stored);
+    fn last_draft(scope: &Scope, text: String, below_stored: bool) -> LastDraft {
         LastDraft {
             room_id: scope.0.clone(),
             thread: scope.1.clone(),
             text,
             below_stored,
-            older: older.cloned(),
         }
     }
 
     /// The server has ended the session: the worker writes the last of its drafts into its
     /// store ([`MatrixCmd::KeepDrafts`]), so that whatever brings them back from there, on a
     /// new device or once the page is loaded anew, does not bring back what was before.
-    pub(super) fn tell_last_drafts(&self, drafts: Vec<LastDraft>) {
+    pub(super) fn tell_last_drafts(&mut self, drafts: Vec<LastDraft>) {
+        self.offline_drafts.given = None;
         if let (Some(matrix), Some(owner)) = (&self.matrix, &self.user_id)
             && !drafts.is_empty()
         {
+            let given = drafts.iter().map(|draft| {
+                let scope = (draft.room_id.clone(), draft.thread.clone());
+                (scope, draft.text.clone())
+            });
+            self.offline_drafts.given = Some((owner.clone(), given.collect()));
             matrix.send(MatrixCmd::KeepDrafts {
                 user_id: owner.clone(),
                 drafts,
             });
+        }
+    }
+
+    /// What became of that ([`MatrixEvent::DraftsKept`]): these drafts are the store's alone
+    /// from now on. All others stay here, for the next session's.
+    ///
+    /// [`MatrixEvent::DraftsKept`]: crate::matrix::MatrixEvent::DraftsKept
+    pub(super) fn on_drafts_kept(&mut self, user_id: &str, places: Vec<Scope>) {
+        for (scope, is_one) in self.offline_drafts.let_go(user_id, places) {
+            self.queued.draft_is_kept(scope, is_one);
         }
     }
 
@@ -2400,9 +2447,7 @@ impl App {
             }
         }
         for (scope, draft) in drafts {
-            if draft.below_stored {
-                self.drafts.older.insert(scope.clone(), draft.text.clone());
-            } else {
+            if !draft.below_stored {
                 // Newer than what the store holds, which the worker may tell yet.
                 self.drafts.told.insert(scope.clone());
             }
@@ -2452,7 +2497,12 @@ impl App {
         });
         for draft in drafts {
             if !draft.room_id.is_empty() {
-                self.merge_file_draft(user_id, draft);
+                let scope = (draft.room_id, draft.thread);
+                let draft = OfflineDraft {
+                    text: draft.text,
+                    below_stored: draft.below_stored,
+                };
+                self.merge_file_draft(user_id, scope, draft);
             }
         }
         self.offline_drafts.no_file_due();
@@ -2467,16 +2517,8 @@ impl App {
     /// draft does that comes late ([`Self::on_stored_draft`]). Only what the store held as
     /// the file was written, and nobody has touched since, gives way to it: it is what the
     /// user made of that. (`draft.below_stored`: they had not seen it, and both stay.)
-    fn merge_file_draft(&mut self, owner: &str, draft: PendingDraft) {
-        let in_store = draft.in_store().cloned();
-        let PendingDraft {
-            room_id,
-            thread,
-            text,
-            below_stored,
-            older: _,
-        } = draft;
-        let scope = (room_id, thread);
+    fn merge_file_draft(&mut self, owner: &str, scope: Scope, draft: OfflineDraft) {
+        let OfflineDraft { text, below_stored } = draft;
         if self.offline_drafts.was_stored_before(owner, &scope, &text) {
             return;
         }
@@ -2491,10 +2533,6 @@ impl App {
         if !below_stored {
             // The store's was in view as it was written. It may be on its way here.
             self.drafts.told.insert(scope.clone());
-        } else if let Some(in_store) = in_store {
-            // (The run that wrote it told its store as well, should the session have ended in it.)
-            let older = self.drafts.older.entry(scope.clone());
-            older.or_insert(in_store);
         }
         let now = if open {
             if !holds(&self.draft_text(&scope), &text) {
@@ -2627,27 +2665,7 @@ impl App {
         let owner = self.offline_drafts.applied_file_owner.clone()?;
         self.offline_drafts.file_is_written = true;
         let left = self.offline_drafts.file_waits.clone();
-        Some(self.drafts_file(owner, left, &HashMap::new()))
-    }
-
-    /// The drafts file with `drafts` of `owner`, each with the form of it that the store may
-    /// have: as this run knows it, or as the file `read` had it, which was not merged.
-    #[cfg(not(target_family = "wasm"))]
-    fn drafts_file(
-        &self,
-        owner: String,
-        drafts: HashMap<Scope, OfflineDraft>,
-        read: &HashMap<Scope, String>,
-    ) -> PendingDraftsFile {
-        let ours = self.user_id.as_ref() == Some(&owner);
-        let mut file = PendingDraftsFile::new(owner, drafts);
-        for draft in file.drafts.iter_mut().filter(|draft| draft.below_stored) {
-            let scope = (draft.room_id.clone(), draft.thread.clone());
-            let here = self.drafts.older.get(&scope).filter(|_| ours);
-            let older = here.or_else(|| read.get(&scope));
-            draft.older = older.filter(|older| **older != draft.text).cloned();
-        }
-        file
+        Some(PendingDraftsFile::new(owner, left))
     }
 
     /// The same as the app closes, once the worker has said its last: what the store has
@@ -2781,16 +2799,13 @@ impl App {
         }
         // The file as read but not merged: what it holds goes above what this run wrote, as
         // where it is merged.
-        let mut in_store = HashMap::new();
         if let Some((_, file_drafts)) = read {
             for draft in file_drafts {
-                let form = draft.in_store().filter(|_| draft.below_stored).cloned();
                 let PendingDraft {
                     room_id,
                     thread,
                     text,
                     below_stored,
-                    older: _,
                 } = draft;
                 let scope = (room_id, thread);
                 if scope.0.is_empty()
@@ -2798,8 +2813,6 @@ impl App {
                 {
                     continue;
                 }
-                // (Only of one that is part of what is written here: the other stays there.)
-                in_store.extend(form.map(|form| (scope.clone(), form)));
                 // Nobody has touched it (see `take_untouched`), be it that this run has put it
                 // into a new store as it was.
                 let kept = &self.offline_drafts;
@@ -2847,7 +2860,7 @@ impl App {
         self.offline_drafts.file_changed = dirty.is_empty();
         self.offline_drafts.file_is_last =
             !self.worker_live() || self.user_id.as_ref() != Some(&owner);
-        (!dirty.is_empty()).then(|| self.drafts_file(owner, dirty, &in_store))
+        (!dirty.is_empty()).then(|| PendingDraftsFile::new(owner, dirty))
     }
 
     /// The account whose `pending-drafts.json` a quit would write over unread, or leave with
@@ -3029,12 +3042,13 @@ impl App {
                 .or_insert_with(|| text.clone());
         }
         // What was written since the conversation was opened went below it into the store.
-        // Where the worker was restarted since, that is what it read. So it is with what was
-        // kept from an earlier session, whatever was written since.
+        // Where the worker was restarted since, that is what it read.
         let written = self.drafts.stored.remove(&scope).unwrap_or_default();
-        let older = self.drafts.older.remove(&scope).unwrap_or_default();
-        let ours = above_end(&text, &written).or_else(|| above_end(&text, &older));
-        let unseen = ours.unwrap_or(&text);
+        let unseen: &str = match text.strip_suffix(written.as_str()) {
+            Some("") => "",
+            Some(above) if !written.is_empty() => above.strip_suffix("\n\n").unwrap_or(&text),
+            _ => &text,
+        };
         let open = self.draft_scope().as_ref() == Some(&scope);
         let here = match open {
             true => self.draft_text(&scope),
@@ -3098,7 +3112,6 @@ impl App {
         self.drafts
             .sent_by_us
             .retain(|(room, _), _| room != room_id);
-        self.drafts.older.retain(|(room, _), _| room != room_id);
         self.drafts.aside.retain(|(room, _), _| room != room_id);
         self.drafts.late.retain(|((room, _), _)| room != room_id);
         self.drafts
@@ -3157,19 +3170,7 @@ pub fn write_pending_drafts(path: &Path, file: &PendingDraftsFile) {
     if file.drafts.is_empty() || file.owner.is_empty() {
         return;
     }
-    let mut whole = serde_json::to_vec(file);
-    if whole
-        .as_ref()
-        .is_ok_and(|bytes| bytes.len() > PENDING_DRAFTS_MAX_BYTES)
-    {
-        // It could not be read again. The drafts as they are now come first.
-        let mut file = file.clone();
-        for draft in &mut file.drafts {
-            draft.older = None;
-        }
-        whole = serde_json::to_vec(&file);
-    }
-    let Ok(bytes) = whole else {
+    let Ok(bytes) = serde_json::to_vec(file) else {
         tracing::warn!("could not serialize pending offline drafts");
         return;
     };
@@ -3312,7 +3313,6 @@ crate::app::fresh::fields!(Drafts {
     touched,
     changed,
     told,
-    older,
     edited,
     late,
     unseen,
@@ -3342,6 +3342,7 @@ crate::app::fresh::fields!(OfflineDrafts {
     store_is_new,
     came_back,
     new_stores,
+    given,
     file_locked,
     unmerged_file,
     kept_chats,
@@ -3417,38 +3418,6 @@ mod tests {
             thread: None,
             text: text.to_owned(),
         }
-    }
-
-    /// A file that is too long cannot be read again: the drafts as they are now stay, and what
-    /// they were before is left out.
-    #[cfg(not(target_family = "wasm"))]
-    #[test]
-    fn a_drafts_file_that_would_be_too_long_leaves_the_earlier_forms_out() {
-        let folder = std::env::temp_dir().join(format!("mr-long-drafts-{}", std::process::id()));
-        let path = folder.join("pending-drafts.json");
-        for (length, stays) in [(10, true), (PENDING_DRAFTS_MAX_BYTES / 2, false)] {
-            let text = "x".repeat(length);
-            let draft = PendingDraft {
-                room_id: "!a:x".to_owned(),
-                thread: None,
-                older: Some(format!("{text}!")),
-                text,
-                below_stored: true,
-            };
-            let file = PendingDraftsFile {
-                version: PENDING_DRAFTS_VERSION,
-                owner: "@alice:x".to_owned(),
-                drafts: vec![draft.clone()],
-            };
-            write_pending_drafts(&path, &file);
-            let PendingDraftsLoad::Ready(read) = load_pending_drafts_for_user(&path, "@alice:x")
-            else {
-                panic!("it cannot be read again");
-            };
-            let older = draft.older.clone().filter(|_| stays);
-            assert!(read == [PendingDraft { older, ..draft }]);
-        }
-        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]
@@ -4448,7 +4417,6 @@ mod tests {
             room_id: "!a".to_owned(),
             text: "secret".to_owned(),
             below_stored: false,
-            older: None,
             tell: false,
         };
         assert_eq!(format!("{command:?}"), "SaveDraft(6 bytes)");

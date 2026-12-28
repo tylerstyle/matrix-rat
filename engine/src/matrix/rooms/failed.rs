@@ -1066,7 +1066,6 @@ async fn a_draft_that_cannot_be_stored_is_told() {
         room_id: room_id.to_owned(),
         text: "kept".to_owned(),
         below_stored: false,
-        older: None,
         tell,
     };
     let in_thread = |root: &str| MatrixCmd::InThread {
@@ -1134,7 +1133,6 @@ impl Stage {
             room_id: ROOM.to_owned(),
             text: text.to_owned(),
             below_stored: true,
-            older: None,
             tell: false,
         })
         .await;

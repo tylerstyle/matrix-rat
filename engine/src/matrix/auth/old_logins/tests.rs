@@ -1325,6 +1325,31 @@ fn an_old_login_gives_its_drafts_only_where_its_end_was_seen() {
     assert!(gives(&record));
 }
 
+/// A build that knew nothing of its drafts may have taken what waited in an old login, and marked
+/// it: the drafts are still to come, once.
+#[test]
+fn the_drafts_that_an_older_build_left_in_an_old_login_are_still_to_come() {
+    for left_behind in [false, true] {
+        let kv = running();
+        let mut record = login(ALICE, "EARLIER", store(1));
+        record.mark_ended();
+        if left_behind {
+            record.queue_taken = Some(true);
+        }
+        let (key, passphrase) = previous_keys(1);
+        let record = serde_json::to_string(&record).unwrap();
+        kv.set(&key, &record).unwrap();
+        kv.set(&passphrase, "earlier").unwrap();
+        let queues = left_queues(&kv, ALICE);
+        let [queue] = &queues[..] else {
+            panic!("nobody has its drafts");
+        };
+        assert_eq!((queue.gives_drafts, queue.only_drafts), (true, left_behind));
+        mark_queue_taken(&kv, queue).unwrap();
+        assert!(left_queues(&kv, ALICE).is_empty(), "{left_behind}");
+    }
+}
+
 /// The end of a session says that nobody has looked into its queue yet, whatever stood there.
 #[test]
 fn a_session_that_ends_has_a_queue_nobody_looked_into() {

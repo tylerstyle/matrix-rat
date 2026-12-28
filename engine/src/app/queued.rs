@@ -48,6 +48,16 @@ impl Seen {
     }
 }
 
+impl Seen {
+    /// The worker has written that draft, or its deletion, since it said where there are any.
+    pub(super) fn draft_is_kept(&mut self, scope: Scope, is_one: bool) {
+        match is_one {
+            true => self.drafts.insert(scope),
+            false => self.drafts.remove(&scope),
+        };
+    }
+}
+
 impl App {
     /// As the settings open. What was said when they were open last may be long ago, and
     /// something may wait since: until the answer is there, nobody knows.

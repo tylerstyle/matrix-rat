@@ -890,6 +890,13 @@ fn what_a_login_needs_is_heard_after_a_session_has_ended() {
             |app| format!("{:?}", app.offline_drafts).contains("file_waits: 0"),
         ),
         (
+            MatrixEvent::DraftsKept {
+                user_id: "@me:example.org".into(),
+                places: vec![("!a".into(), None)],
+            },
+            |app| app.drafts_here(Some("@me:example.org")).is_empty(),
+        ),
+        (
             MatrixEvent::Collect(CollectEvent::Archived {
                 request: 1,
                 result: Ok(Archived {
@@ -916,7 +923,6 @@ fn what_a_login_needs_is_heard_after_a_session_has_ended() {
                 thread: None,
                 text: "half written".into(),
                 below_stored: false,
-                older: None,
             }],
         );
         need_login(&mut app);
