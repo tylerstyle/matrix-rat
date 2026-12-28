@@ -352,12 +352,11 @@ impl Lanes {
         }
     }
 
-    /// Whether something waits here that the app does not know of ([`Answer::alone`]). Not what is
-    /// being written: that is for the store of the send queue to say.
+    /// Whether something is here that the app does not know of ([`Answer::alone`]). Also what is
+    /// being written: until that is done, nobody knows whether the send queue has it.
     pub(super) fn alone_waits(&self) -> bool {
         self.rooms().values().any(|lane| {
-            let first = lane.first.as_ref();
-            first.is_some_and(|first| first.alone && first.step != Step::Writing)
+            lane.first.as_ref().is_some_and(|first| first.alone)
                 || lane.waiting.iter().any(|piece| piece.answer.is_alone())
         })
     }

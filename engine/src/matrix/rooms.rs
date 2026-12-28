@@ -639,7 +639,6 @@ impl Timelines {
             self.bridge_fetcher.clone(),
             self.left.clone(),
             self.ended_polls.subscribe(),
-            self.went.clone(),
             ctl_rx,
         )));
     }
@@ -4964,7 +4963,7 @@ struct RoomForwardHooks {
     reuse: super::convert::Reuse,
     requests: super::asked::Requests,
     ended_polls: polls::EndedRx,
-    went: to_send::Went,
+    found: to_send::Found,
     read_threads: threads::ReadThreads,
     asked: HashSet<OwnedEventId>,
     reply_fetches: rt::JoinSet<()>,
@@ -5117,7 +5116,6 @@ impl RoomForwardHooks {
         items: &Vector<Arc<TimelineItem>>,
         events: &crate::matrix::MatrixEventTx,
     ) -> bool {
-        self.went.find_missed(items);
         let marks = self.unread(items).await;
         let mut messages = prepare_messages(
             &self.room,
@@ -5134,7 +5132,10 @@ impl RoomForwardHooks {
         )
         .await;
         self.ended_polls.mark(&mut messages);
+        let found = self.found.look(items);
+        // (The timeline first: from then on the app calls none of them by its number.)
         events.send(self.snapshot(items, marks, messages)).is_ok()
+            && (found.is_empty() || events.send(MatrixEvent::MessagesFound(found)).is_ok())
     }
 }
 
@@ -5302,7 +5303,6 @@ async fn forward(
     bridge_fetcher: Option<super::bridge::BridgeFetcher>,
     left: super::left::LeftRooms,
     ended_polls: polls::EndedRx,
-    went: to_send::Went,
     ctl: UnboundedReceiver<ForwardCtl>,
 ) {
     if !is_joined(&room, &left) {
@@ -5350,7 +5350,7 @@ async fn forward(
         reuse: super::convert::Reuse::default(),
         requests: super::asked::Requests::default(),
         ended_polls,
-        went,
+        found: to_send::Found::default(),
         read_threads: threads::ReadThreads::default(),
         asked: HashSet::new(),
         reply_fetches: rt::JoinSet::new(),

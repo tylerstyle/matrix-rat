@@ -87,7 +87,8 @@ impl EditsOut {
 
     /// Whether there is no room for a change of `item`. (What is kept of it already makes room.)
     fn full_for(&self, item: &ItemRef) -> bool {
-        let kept = self.kept.values().filter(|kept| kept.item != *item);
+        let item = self.by_its_id(item.clone());
+        let kept = self.kept.values().filter(|kept| kept.item != item);
         self.out.len() + kept.count() >= MOST
     }
 
@@ -109,6 +110,23 @@ impl EditsOut {
             let stays = |n: &u64, other: &mut Change| *n > send || other.item != queued.item;
             self.out.retain(stays);
             self.kept.retain(stays);
+        }
+    }
+
+    /// The message that was `number` in the send queue is with the server, which calls it
+    /// `event_id`: changes of it follow.
+    fn follow(&mut self, number: String, event_id: String) {
+        let waited = ItemRef::Transaction(number);
+        let sent = ItemRef::Event(event_id);
+        for change in self.out.values_mut().filter(|out| out.item == waited) {
+            change.item = sent.clone();
+        }
+        let of_it = |_: &u64, kept: &mut Change| kept.item == waited;
+        let kept: Vec<_> = self.kept.extract_if(.., of_it).collect();
+        for (send, mut change) in kept {
+            change.item = sent.clone();
+            // (Unless a later one is here, which has the id already.)
+            self.keep(send, change);
         }
     }
 
@@ -233,19 +251,21 @@ impl App {
         any
     }
 
-    /// A message of ours is with the server, which calls it `event_id`: changes of it follow.
-    pub(super) fn on_message_went(&mut self, number: &str, event_id: &str) {
+    /// A message of ours has just gone out. The timeline is a moment behind.
+    pub(super) fn on_message_went(&mut self, number: String, event_id: String) {
         let edits = &mut self.edits;
         if edits.went.len() == WENT {
             edits.went.pop_front();
         }
-        edits
-            .went
-            .push_back((number.to_owned(), event_id.to_owned()));
-        for change in edits.out.values_mut().chain(edits.kept.values_mut()) {
-            if matches!(&change.item, ItemRef::Transaction(waits) if waits == number) {
-                change.item = ItemRef::Event(event_id.to_owned());
-            }
+        edits.went.push_back((number.clone(), event_id.clone()));
+        edits.follow(number, event_id);
+    }
+
+    /// The timeline shows these messages of ours by their ids. They may be old ones, and many: they
+    /// take no place among those that have just gone out.
+    pub(super) fn on_messages_found(&mut self, found: Vec<(String, String)>) {
+        for (number, event_id) in found {
+            self.edits.follow(number, event_id);
         }
     }
 

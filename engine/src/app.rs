@@ -8371,8 +8371,9 @@ impl App {
             MatrixEvent::EditNotSent { send, reason } => self.on_edit_not_sent(send, &reason),
             MatrixEvent::EditUnsure(send) => self.on_edit_unsure(send),
             MatrixEvent::MessageWent { number, event_id } => {
-                self.on_message_went(&number, &event_id);
+                self.on_message_went(number, event_id);
             }
+            MatrixEvent::MessagesFound(found) => self.on_messages_found(found),
             // Whoever logged out was asked before, and the login form is there by now.
             MatrixEvent::NotSent(_) if self.logged_out => {}
             // The toast of the crash follows at once.

@@ -77,6 +77,17 @@ impl Stage {
 
     /// A piece that writes for as long as `written` is not told.
     fn writes(&self, send: u64, room: &str, written: impl Future<Output = ()> + Send + 'static) {
+        self.writes_for(self.answer(send), send, room, written);
+    }
+
+    /// [`Self::writes`], with an answer of its own.
+    fn writes_for(
+        &self,
+        answer: Answer,
+        send: u64,
+        room: &str,
+        written: impl Future<Output = ()> + Send + 'static,
+    ) {
         let room = id(room);
         let at = self.client.get_room(room).unwrap();
         let work = move |mut turn: Turn, mut answer: Answer| async move {
@@ -84,8 +95,7 @@ impl Stage {
                 answer.give(MatrixEvent::TextQueued(send));
             }
         };
-        self.lanes
-            .push(room, None, Rest::of(1), self.answer(send), work);
+        self.lanes.push(room, None, Rest::of(1), answer, work);
     }
 
     /// The next `n` answers.
@@ -232,6 +242,24 @@ async fn a_stop_gives_up_what_is_made_ready_at_once_and_what_waits_behind_it_fir
     stage.writes(4, HERE, async {});
     assert_eq!(stage.hears(1).await, ["4 stopped"]);
     assert!(stage.lanes.rooms().is_empty());
+}
+
+/// Whoever asks what is not sent yet looks here first, and at the send queue then: what is on its
+/// way from the one to the other must not be missed by both.
+#[tokio::test]
+async fn what_the_app_does_not_know_of_is_here_until_it_is_written() {
+    let stage = Stage::new().await;
+    let (begins, begun) = oneshot::channel();
+    let (ends, ended) = oneshot::channel::<()>();
+    stage.writes_for(stage.answer(1).alone(), 1, HERE, async move {
+        let _ = begins.send(());
+        let _ = ended.await;
+    });
+    begun.await.unwrap();
+    assert!(stage.lanes.alone_waits());
+    ends.send(()).unwrap();
+    stage.lanes.empty().await;
+    assert!(!stage.lanes.alone_waits());
 }
 
 #[tokio::test]

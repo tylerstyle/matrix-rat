@@ -383,6 +383,23 @@ fn a_change_too_many_stays_in_the_message_box() {
     changes(&mut app, &mut commands, MOST, "one more");
 }
 
+/// Also when it is known by its id here, and the timeline shows it by its old number still.
+#[test]
+fn a_message_that_just_went_out_takes_no_more_room_for_its_next_change() {
+    let (mut app, mut commands) = connected();
+    app.rooms[0].messages = (0..=MOST).map(|n| message(n, true)).collect();
+    app.rooms[0].messages[0].item = Some(ItemRef::Transaction("n0".to_owned()));
+    for index in 0..MOST {
+        let send = changes(&mut app, &mut commands, index, "better");
+        not_sent(&mut app, send);
+    }
+    app.on_matrix(MatrixEvent::MessageWent {
+        number: "n0".to_owned(),
+        event_id: "$e0".to_owned(),
+    });
+    changes(&mut app, &mut commands, 0, "better still");
+}
+
 /// It would be taken for seen with the click that closes what covers it.
 #[test]
 fn a_change_does_not_come_back_while_something_covers_the_chat() {
@@ -435,6 +452,69 @@ fn a_change_of_a_message_that_just_went_out_is_kept_for_what_it_is_now() {
         });
     }
     assert_eq!(app.edits.went.len(), WENT);
+}
+
+/// Those that a timeline finds may be old, and many, each time a room is opened.
+#[test]
+fn what_a_timeline_shows_takes_no_place_among_what_just_went_out() {
+    let (mut app, mut commands) = connected();
+    app.rooms[0].messages[1].item = Some(ItemRef::Transaction("n1".to_owned()));
+    app.on_matrix(MatrixEvent::MessageWent {
+        number: "n1".to_owned(),
+        event_id: "$e1".to_owned(),
+    });
+    let old = |n: usize| (format!("m{n}"), format!("$m{n}"));
+    app.on_matrix(MatrixEvent::MessagesFound((0..2 * WENT).map(old).collect()));
+    let send = changes(&mut app, &mut commands, 1, "better");
+    not_sent(&mut app, send);
+    app.rooms[0].messages[1].item = Some(ItemRef::Event("$e1".to_owned()));
+    app.on_tick();
+    assert_eq!(box_holds(&app), (ComposeMode::Edit(1), "better"));
+}
+
+/// The message goes out right before the crash, and nobody hears of it. The next worker shows it by
+/// its id, and says which one it was.
+#[test]
+fn a_change_finds_its_message_again_after_a_crash() {
+    let (mut app, mut commands) = connected();
+    app.rooms[0].messages[1].item = Some(ItemRef::Transaction("n1".to_owned()));
+    changes(&mut app, &mut commands, 1, "better");
+    app.on_matrix(MatrixEvent::WorkerCrashing);
+    app.on_matrix(MatrixEvent::WorkerCrashed);
+    app.rooms[0].messages[1].item = Some(ItemRef::Event("$e1".to_owned()));
+    app.on_tick();
+    assert_eq!(box_holds(&app), (ComposeMode::Normal, ""));
+    let found = vec![("n1".to_owned(), "$e1".to_owned())];
+    app.on_matrix(MatrixEvent::MessagesFound(found));
+    app.on_tick();
+    assert_eq!(box_holds(&app), (ComposeMode::Edit(1), "better"));
+}
+
+/// The first change is kept for the number the message had, the second for the id it has.
+#[test]
+fn only_the_last_change_comes_back_also_when_the_message_got_its_id_between_them() {
+    for (first, found_before) in [(true, true), (true, false), (false, true), (false, false)] {
+        let (mut app, mut commands) = connected();
+        app.rooms[0].messages[1].item = Some(ItemRef::Transaction("n1".to_owned()));
+        let earlier = changes(&mut app, &mut commands, 1, "better");
+        if first {
+            not_sent(&mut app, earlier);
+        }
+        app.rooms[0].messages[1].item = Some(ItemRef::Event("$e1".to_owned()));
+        let later = changes(&mut app, &mut commands, 1, "best");
+        let found = MatrixEvent::MessagesFound(vec![("n1".to_owned(), "$e1".to_owned())]);
+        if found_before {
+            app.on_matrix(found);
+            not_sent(&mut app, later);
+        } else {
+            not_sent(&mut app, later);
+            app.on_matrix(found);
+        }
+        if !first {
+            not_sent(&mut app, earlier);
+        }
+        assert_eq!(kept(&app), ["best"], "{first} {found_before}");
+    }
 }
 
 /// No answer comes from a worker that is gone.

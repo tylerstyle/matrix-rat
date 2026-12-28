@@ -597,6 +597,9 @@ samples! {
         number: text("number"),
         event_id: text("$went:localhost"),
     }];
+    MessagesFound => |_| vec![MatrixEvent::MessagesFound(vec![
+        (text("number"), text("$went:localhost")),
+    ])];
     FilesUnsure => |asked| vec![MatrixEvent::FilesUnsure { send: files(asked), from: 0 }];
     NotSent => |_| vec![MatrixEvent::NotSent(text("Could not vote"))];
     AloneUnsure => |_| vec![MatrixEvent::AloneUnsure("your vote")];

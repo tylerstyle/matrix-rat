@@ -1645,6 +1645,9 @@ pub enum MatrixEvent {
         number: String,
         event_id: String,
     },
+    /// Messages of ours that a timeline shows by what the server calls them, each once: the number
+    /// it had in the send queue, and that id. [`Self::MessageWent`] was not said of all of them.
+    MessagesFound(Vec<(String, String)>),
     /// As [`Self::TextUnsure`], for a [`MatrixCmd::SendFiles`]: its file at `from`, counted from the
     /// first, was being put into the send queue. Those before it are there, and those after it are not.
     FilesUnsure {
@@ -2137,6 +2140,10 @@ impl MatrixEvent {
             Self::MessageWent { number, event_id } => {
                 ("MessageWent", vec![id(number), id(event_id)])
             }
+            Self::MessagesFound(found) => (
+                "MessagesFound",
+                vec![Some(format!("{} messages", found.len()))],
+            ),
             Self::FilesUnsure { from, .. } => ("FilesUnsure", vec![Some(format!("from {from}"))]),
             Self::NotSent(said) => ("NotSent", vec![text(said)]),
             Self::AloneUnsure(what) => ("AloneUnsure", vec![Some((*what).to_owned())]),
@@ -8920,6 +8927,9 @@ mod tests {
             event_id: "$event:example.org".into(),
         };
         assert_eq!(format!("{event:?}"), "MessageWent");
+        let event =
+            MatrixEvent::MessagesFound(vec![("a number".into(), "$event:example.org".into())]);
+        assert_eq!(format!("{event:?}"), "MessagesFound(1 messages)");
         let event = MatrixEvent::DraftNotSaved {
             room_id: "!room:example.org".into(),
             thread: Some("$root:example.org".into()),

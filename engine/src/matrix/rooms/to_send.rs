@@ -2,8 +2,7 @@
 //! message that is answered, the one that is changed) is asked here, where it can be given up: the
 //! SDK would ask for it itself, in the middle of the queueing.
 
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -42,7 +41,7 @@ const HEARD_LOOKS: usize = 20;
 const RELATES_TO: &str = "m.relates_to";
 /// Of how many messages that went out it is kept what became of them.
 const WENT: usize = 500;
-/// How many of our messages are looked at, the newest first, for one that went out unheard.
+/// How many of our messages that a timeline shows are looked at, the newest first.
 const LOOKED_AT: usize = 50;
 
 /// What became of the messages that went out lately: the id each has from the server, by its number
@@ -50,11 +49,10 @@ const LOOKED_AT: usize = 50;
 /// message may know no other yet.
 ///
 /// The app is told, too ([`MatrixEvent::MessageWent`]): it may keep a change of such a message.
+/// What is not heard here is found in the timeline ([`Found`]).
 #[derive(Clone)]
 pub(super) struct Went {
     lately: Arc<Mutex<VecDeque<(OwnedTransactionId, OwnedEventId)>>>,
-    /// More was sent at once than the send queue keeps the news of ([`Self::find_missed`]).
-    missed: Arc<AtomicBool>,
     events: MatrixEventTx,
 }
 
@@ -63,7 +61,6 @@ impl Went {
     pub(super) fn listen(client: &Client, events: MatrixEventTx) -> (Self, rt::JoinHandle<()>) {
         let went = Self {
             lately: Arc::default(),
-            missed: Arc::default(),
             events,
         };
         let mut news = client.send_queue().subscribe();
@@ -83,8 +80,8 @@ impl Went {
                     },
                 ..
             }) => self.tell(transaction_id, event_id),
-            Ok(_) => {}
-            Err(RecvError::Lagged(_)) => self.missed.store(true, Ordering::Relaxed),
+            // More may be sent at once than the send queue keeps the news of.
+            Ok(_) | Err(RecvError::Lagged(_)) => {}
             Err(RecvError::Closed) => return false,
         }
         true
@@ -102,26 +99,39 @@ impl Went {
         lately.push_back((number, sent));
     }
 
-    /// Where news was missed, what a timeline shows (`items`) says what became of the messages in
-    /// it: this tells of them.
-    pub(super) fn find_missed(&self, items: &Vector<Arc<TimelineItem>>) {
-        if !self.missed.load(Ordering::Relaxed) {
-            return;
-        }
-        let ours = items.iter().rev().filter_map(|item| item.as_event());
-        for item in ours.filter(|item| item.is_own()).take(LOOKED_AT) {
-            if let (Some(number), Some(sent)) = (number_of(item), item.event_id())
-                && self.sent_as(&number).is_none()
-            {
-                self.tell(number, sent.to_owned());
-            }
-        }
-    }
-
     fn sent_as(&self, number: &OwnedTransactionId) -> Option<OwnedEventId> {
         let lately = lock_or_recover(&self.lately);
         let found = lately.iter().rev().find(|(theirs, _)| theirs == number);
         found.map(|(_, sent)| sent.clone())
+    }
+}
+
+/// Which of our messages a timeline shows by the id from the server. The app may know one by its
+/// number in the send queue still, for a change that it keeps: nobody heard that the message went
+/// out if the worker was started again right then, or if too many went at once ([`Went`]).
+///
+/// This has the ids that were found last, so that each is told of once.
+#[derive(Default)]
+pub(super) struct Found(HashSet<OwnedEventId>);
+
+impl Found {
+    /// What is new among `items`: the number and the id of each.
+    pub(super) fn look(&mut self, items: &Vector<Arc<TimelineItem>>) -> Vec<(String, String)> {
+        let events = items.iter().rev().filter_map(|item| item.as_event());
+        let ours = events.filter(|item| item.is_own());
+        let sent = ours.filter_map(|item| Some((item, item.event_id()?.to_owned())));
+        let mut news = Vec::new();
+        let mut found = HashSet::new();
+        for (item, id) in sent.take(LOOKED_AT) {
+            if !self.0.contains(&id)
+                && let Some(number) = number_of(item)
+            {
+                news.push((number.to_string(), id.to_string()));
+            }
+            found.insert(id);
+        }
+        self.0 = found;
+        news
     }
 }
 
@@ -301,14 +311,6 @@ fn number_of(item: &EventTimelineItem) -> Option<OwnedTransactionId> {
     }
     let unsigned = item.original_json()?.get_field::<Unsigned>("unsigned");
     unsigned.ok()??.transaction_id
-}
-
-#[cfg(test)]
-impl Went {
-    /// More news came at once than the send queue keeps.
-    pub(super) fn misses_news(&self) {
-        assert!(self.hear(Err(RecvError::Lagged(1))));
-    }
 }
 
 /// `new` in the place of a message that waits to be sent and says `old`: it stays in its thread,
