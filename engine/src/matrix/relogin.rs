@@ -170,6 +170,23 @@ fn proof(user: &OwnedUserId, password: &str, session: Option<String>) -> AuthDat
     AuthData::Password(auth)
 }
 
+/// Signs `device` out in the list of sessions of `elsewhere`, another session of the account.
+pub(super) async fn sign_out(elsewhere: &Client, password: &str, device: &OwnedDeviceId) {
+    let user = elsewhere.user_id().expect("logged in").to_owned();
+    let mut ask = delete_devices::v3::Request::new(vec![device.clone()]);
+    let refused = elsewhere
+        .send(ask.clone())
+        .await
+        .expect_err("the password is asked for");
+    let session = refused
+        .as_uiaa_response()
+        .expect("the ways")
+        .session
+        .clone();
+    ask.auth = Some(proof(&user, password, session));
+    elsewhere.send(ask).await.expect("signed out");
+}
+
 fn json(raw: &str) -> serde_json::Value {
     serde_json::from_str(raw).unwrap()
 }
@@ -431,19 +448,7 @@ impl Stage {
                     self.syncs(6).await;
                     self.proxy.add(Rule::on("/", Fault::SoftLogout));
                 }
-                let mut ask = delete_devices::v3::Request::new(vec![device.clone()]);
-                let refused = self
-                    .elsewhere
-                    .send(ask.clone())
-                    .await
-                    .expect_err("the password is asked for");
-                let session = refused
-                    .as_uiaa_response()
-                    .expect("the ways")
-                    .session
-                    .clone();
-                ask.auth = Some(proof(&self.ann_id, &self.password, session));
-                self.elsewhere.send(ask).await.expect("signed out");
+                sign_out(&self.elsewhere, &self.password, device).await;
             }
             Way::Everywhere => {
                 self.elsewhere

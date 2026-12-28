@@ -1,6 +1,8 @@
 //! What waits in the send queue when the session ends for good: the app with the real worker,
 //! at a stand-in for a server with the sliding sync.
 
+mod on_a_server;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -21,7 +23,10 @@ use crate::app::App;
 use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
 use crate::matrix::spaces::fake::{self, Reply};
 use crate::matrix::verify::tests::worker_paths;
-use crate::matrix::{MatrixCmd, MatrixEventRx, MatrixHandle, WorkerOptions, spawn_with};
+use crate::matrix::waited::Place;
+use crate::matrix::{
+    MatrixCmd, MatrixEvent, MatrixEventRx, MatrixHandle, WorkerOptions, spawn_with,
+};
 use crate::modal::Modal;
 use crate::model::SendState;
 
@@ -166,11 +171,17 @@ struct Person {
     app: App,
     worker: MatrixHandle,
     events: MatrixEventRx,
+    /// Where the worker said that there are drafts again, each time it did.
+    came_back: Vec<Option<Vec<Place>>>,
 }
 
 impl Person {
     fn starts(root: &Path) -> Self {
-        let options = WorkerOptions::app(SecretStoreMode::File, false);
+        let options = WorkerOptions {
+            // It opens over the composer whenever the server has answered, and takes the keys.
+            recovery_hint: false,
+            ..WorkerOptions::app(SecretStoreMode::File, false)
+        };
         let (worker, events) = spawn_with(worker_paths(root, "app"), options);
         let app = App::new_in_scheme(
             &crate::config::Config::default(),
@@ -183,7 +194,15 @@ impl Person {
             app,
             worker,
             events,
+            came_back: Vec::new(),
         }
+    }
+
+    fn takes(&mut self, event: MatrixEvent) {
+        if let MatrixEvent::DraftsCameBack(places) = &event {
+            self.came_back.push(places.clone());
+        }
+        self.app.on_matrix(event);
     }
 
     /// Goes on until `ready`.
@@ -195,7 +214,7 @@ impl Person {
             }
             let next = tokio::time::timeout(Duration::from_millis(50), self.events.recv());
             match next.await {
-                Ok(Some(event)) => self.app.on_matrix(event),
+                Ok(Some(event)) => self.takes(event),
                 Ok(None) => panic!("the worker stopped before {what}"),
                 Err(_) => {}
             }
@@ -231,7 +250,8 @@ impl Person {
             .await;
         // It counts as told once it was on the screen, which the next tick notices, and once the
         // shell has said that there is no drafts file.
-        self.app.no_pending_drafts_file(fake::ME);
+        let me = self.app.user_id.clone().unwrap();
+        self.app.no_pending_drafts_file(&me);
         self.screen();
         self.app.on_tick();
         said(&self.app).to_owned()
@@ -260,7 +280,10 @@ impl Person {
         assert_eq!(self.app.open_room_id(), Some(id));
     }
 
+    /// (After a look at the screen, which may have changed just now.)
     fn writes(&mut self, text: &str) {
+        self.screen();
+        self.app.after_a_pause();
         for c in text.chars() {
             self.app.on_event(key(KeyCode::Char(c)));
         }
