@@ -49,18 +49,20 @@ impl OfflineDrafts {
                     kept.pending_restore.remove(scope);
                 }
             }
-            if let Some(draft) = self.file_waits.get_mut(scope).filter(|_| file) {
-                let above = draft.text.strip_suffix(text.as_str());
-                match above.and_then(|above| above.strip_suffix("\n\n")) {
-                    _ if draft.text == *text => drop(self.file_waits.remove(scope)),
-                    // The app was being closed: a text that only the file had was put above it.
-                    Some(above) => draft.text = above.to_owned(),
-                    None => {}
+            if let Some(draft) = self.file_waits.get_mut(scope).filter(|_| file)
+                && let Some(rest) = without(&draft.text, text)
+            {
+                if rest.is_empty() {
+                    self.file_waits.remove(scope);
+                } else {
+                    // (In the place of the other it would be all that is left.)
+                    draft.below_stored = true;
+                    draft.text = rest.to_owned();
                 }
                 self.file_changed = true;
             }
-            // (A draft that nobody has touched may still give way to that of the file.)
-            if !self.is_as_told(owner, scope, text) {
+            // (Only a draft that nobody has touched may still give way to that of the file.)
+            if *text != self.as_told(owner, scope) || !self.is_as_told(owner, scope, text) {
                 came_back.push(scope.clone());
             }
         }
@@ -72,6 +74,21 @@ impl OfflineDrafts {
         });
         there.collect()
     }
+}
+
+/// `whole` without the draft `text`, which is all of it, or its first or last paragraphs: as the
+/// app is closed, a text that only the drafts file had is put above or below the draft there is
+/// (`App::take_unsaved_drafts_for_quit`). `None` if it is not there.
+fn without<'a>(whole: &'a str, text: &str) -> Option<&'a str> {
+    if whole == text {
+        return Some("");
+    }
+    if text.is_empty() {
+        return None;
+    }
+    let above = whole.strip_suffix(text);
+    let above = above.and_then(|above| above.strip_suffix("\n\n"));
+    above.or_else(|| whole.strip_prefix(text)?.strip_prefix("\n\n"))
 }
 
 impl App {
@@ -104,6 +121,8 @@ impl App {
     /// store ([`MatrixCmd::KeepDrafts`]), so that whatever brings them back from there, on a
     /// new device or once the page is loaded anew, does not bring back what was before.
     pub(in crate::app) fn tell_last_drafts(&mut self, drafts: Vec<LastDraft>) {
+        // (If it still had to answer for an earlier end, that is not heard any more: those drafts
+        // stay here.)
         self.offline_drafts.given = None;
         if let (Some(matrix), Some(owner)) = (&self.matrix, &self.user_id)
             && !drafts.is_empty()
@@ -125,8 +144,12 @@ impl App {
     ///
     /// [`MatrixEvent::DraftsKept`]: crate::matrix::MatrixEvent::DraftsKept
     pub(in crate::app) fn on_drafts_kept(&mut self, user_id: &str, places: Vec<Scope>) {
-        for (scope, is_one) in self.offline_drafts.let_go(user_id, places) {
-            self.queued.draft_is_kept(scope, is_one);
+        let there = self.offline_drafts.let_go(user_id, places);
+        // (Until the worker has looked anew the number stays as it is.)
+        if self.whose_login_ended() == Some(user_id) {
+            for (scope, is_one) in there {
+                self.queued.draft_is_kept(scope, is_one);
+            }
         }
     }
 }

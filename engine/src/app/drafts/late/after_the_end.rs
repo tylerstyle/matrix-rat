@@ -348,3 +348,144 @@ fn a_draft_is_there_once_after_a_quit_at_the_login_screen() {
         assert_eq!(next.after_a_restart(), now, "{case}");
     }
 }
+
+impl Run {
+    /// The app is closed while the drafts file, which has `text` for the conversation, was not
+    /// read yet. Gives what is written into it first.
+    fn quits_with_a_file_of_its_own(&mut self, text: &str, below_stored: bool) -> PendingDraft {
+        let owner = self.app.pending_drafts_to_read_before_quit();
+        let draft = PendingDraft {
+            room_id: self.scope.0.clone(),
+            thread: self.scope.1.clone(),
+            text: text.to_owned(),
+            below_stored,
+        };
+        let owner = owner.expect("it was not read");
+        self.app.keep_unmerged_pending_drafts(&owner, vec![draft]);
+        self.quit_file().expect("it is written anew")
+    }
+}
+
+/// So it is where the drafts file has a text of its own, which nobody has seen yet. The app joins
+/// the two as it is closed; once the worker has answered only the file's own is left there. After
+/// a login on the same device, too.
+#[test]
+fn a_text_that_only_the_file_had_is_there_once_as_well() {
+    let ways = [
+        ("", true, "the old draft\n\nof the file"),
+        (", longer", true, "of the file\n\nthe old draft, longer"),
+        (", longer", false, "of the file\n\nthe old draft, longer"),
+        // (It is newer than one that nobody has touched.)
+        ("", false, "of the file"),
+    ];
+    let ways = ways.into_iter().flat_map(|way| [(way, true), (way, false)]);
+    for ((more, below_stored, joined), for_good) in ways {
+        let case = format!("{more:?} {below_stored} {for_good}");
+        let mut run = Run::new(false);
+        run.answer();
+        run.pause();
+        run.type_text(more);
+        match for_good {
+            true => run.app.on_matrix(MatrixEvent::NeedLogin { reason: None }),
+            false => run.must_log_in_again(),
+        }
+        let written = run.quits_with_a_file_of_its_own("of the file", below_stored);
+        // (The same store has the stored one still: nothing of it need be in the file.)
+        let joined = match for_good || !more.is_empty() {
+            true => joined,
+            false => "of the file",
+        };
+        assert_eq!(written.text, joined, "{case}");
+        run.keeps_the_last();
+        let left = match run.app.take_pending_drafts_at_close() {
+            Some(file) => file.drafts,
+            None => vec![written],
+        };
+        let left: Vec<_> = left.iter().map(|it| (&*it.text, it.below_stored)).collect();
+        // (The same store has nothing new then: there the file's takes its place.)
+        let is_newer = !for_good && more.is_empty() && !below_stored;
+        assert_eq!(left, [("of the file", !is_newer)], "{case}");
+
+        let mut next = Run::on(std::mem::take(&mut run.store), run.scope.clone());
+        let places = for_good.then(|| run.scope.clone());
+        next.app.on_matrix(MatrixEvent::DraftsCameBack(Some(
+            places.into_iter().collect(),
+        )));
+        next.answer();
+        next.read_file("of the file", !is_newer);
+        next.pause();
+        let now = match is_newer {
+            true => "of the file".to_owned(),
+            false => format!("{OLD}{more}\n\nof the file"),
+        };
+        assert_eq!((next.composer(), next.held()), (&*now, &*now), "{case}");
+        assert_eq!(next.after_a_restart(), now, "{case}");
+    }
+}
+
+/// The store has kept that a draft was deleted. That is not in the file's own text, and nothing is
+/// taken away from it, be it only the empty lines at its end.
+#[test]
+fn a_deletion_that_the_store_has_kept_leaves_the_file_as_it_is() {
+    let mut run = Run::new(false);
+    run.answer();
+    run.pause();
+    run.key(KeyCode::Left);
+    run.clear();
+    run.app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+    let written = run.quits_with_a_file_of_its_own("of the file\n\n", true);
+    assert_eq!(written.text, "of the file\n\n");
+    assert_eq!(run.keeps_the_last().len(), 1);
+    assert!(run.app.take_pending_drafts_at_close().is_none());
+}
+
+/// A draft came back after a login and the user has deleted it. Then that session ends as well,
+/// and its store keeps the deletion. The app remembers what it was told there, and that nobody
+/// has touched it would be wrong: closed now, it does not write it into the file.
+#[test]
+fn a_draft_that_was_deleted_after_it_came_back_stays_deleted() {
+    for (text, below_stored) in [("", false), ("of the file", false), ("of the file", true)] {
+        let scope = ("!a:x".to_owned(), None);
+        let mut run = Run::on(Store::default(), scope.clone());
+        run.answer();
+        run.app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+        run.keeps_the_last();
+        run.store.held.insert(scope, "it came back".to_owned());
+        run.new_device_gets_the_old_drafts();
+        run.answer();
+        run.pause();
+        assert_eq!(run.composer(), "it came back");
+        run.key(KeyCode::Left);
+        run.clear();
+        run.pause();
+        assert_eq!(run.held(), "");
+        run.must_log_in_again();
+        assert_eq!(run.keeps_the_last().len(), 1);
+        let written = run.quits_with_a_file_of_its_own(text, below_stored);
+        assert_eq!(written.text, text);
+    }
+}
+
+/// The worker may answer only once somebody else has logged in. The app lets go of the draft all
+/// the same, and what they are told of their own drafts stays as it is.
+#[test]
+fn a_late_answer_is_no_news_to_another_account() {
+    let mut run = Run::new(false);
+    run.answer();
+    run.type_text(", longer");
+    run.app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+    run.app.modal = None;
+    run.app.on_matrix(MatrixEvent::LoggedIn {
+        user_id: "@bob:x".to_owned(),
+    });
+    run.app.on_matrix(MatrixEvent::Queued {
+        request: None,
+        queued: crate::matrix::Queued::Nothing,
+        drafts: Vec::new(),
+    });
+    assert_eq!(run.app.drafts_here(Some(ME)).len(), 1);
+    assert_eq!(run.app.unsent_in_short(), None);
+    run.keeps_the_last();
+    assert_eq!(run.app.drafts_here(Some(ME)), []);
+    assert_eq!(run.app.unsent_in_short(), None);
+}

@@ -85,6 +85,12 @@ impl App {
         self.queued.ended = Some(user_id.to_owned());
     }
 
+    /// The account whose session waits for a login again, while its form is there.
+    pub(super) fn whose_login_ended(&self) -> Option<&str> {
+        let ended = self.queued.ended.as_deref();
+        ended.filter(|_| self.user_id.is_none())
+    }
+
     /// Without a request it is of the session that waits for a login again.
     pub(super) fn on_queued(&mut self, request: Option<u64>, queued: Queued, drafts: Vec<Scope>) {
         if request.is_none() || request == self.queued.request {
@@ -153,8 +159,7 @@ impl App {
         if self.is_demo() {
             return 0;
         }
-        let ended = self.queued.ended.as_deref();
-        let here = self.drafts_here(ended.filter(|_| self.user_id.is_none()));
+        let here = self.drafts_here(self.whose_login_ended());
         let mut all: HashSet<&Scope> = self.queued.drafts.iter().collect();
         for (scope, is_one) in &here {
             match is_one {
