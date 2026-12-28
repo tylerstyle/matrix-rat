@@ -105,6 +105,7 @@ fn file(name: &str, bytes: &[u8]) -> (FileToSend, Arc<Semaphore>) {
         signature: None,
         caption: None,
         reply_to: None,
+        key: None,
         place: places.clone().try_acquire_owned().unwrap(),
     };
     (file, places)

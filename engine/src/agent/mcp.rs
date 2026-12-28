@@ -39,6 +39,7 @@ use super::client::{self, ClientError, Conn, Told, With};
 use super::keep::Folder;
 pub use super::proto::MAX_AGENT_NAME;
 use super::proto::{self, Code, LineReader, Msg, Page, Read, Standing, Trust};
+use super::retry::{self, RetryKey};
 use super::take::{Folders, Taken};
 use crate::locks::lock_or_recover;
 
@@ -864,6 +865,17 @@ impl Server {
             Some(_) => "send_message or send_media",
             None => "send_message",
         };
+        // For each tool that sends something.
+        let retry_key = json!({
+            "type": "string",
+            "description": format!(
+                "So that nothing is sent twice: {}, new and random for every message, chosen \
+                 before the first try. If the answer leaves open whether it was sent (a \
+                 time-out, a lost connection), call again with the same key and exactly the \
+                 same arguments: it is in the room once. Never use a key for anything else.",
+                retry::RETRY_KEY_RULE
+            )
+        });
         let mut tools = json!([
             {
                 "name": "send_message",
@@ -886,7 +898,8 @@ impl Server {
                         "reply_to": event_id(
                             "The event_id of the message of this room that is answered, if \
                              it answers one."
-                        )
+                        ),
+                        "retry_key": retry_key
                     },
                     "required": ["text"],
                     "additionalProperties": false
@@ -994,7 +1007,8 @@ impl Server {
                             "type": "string",
                             "description": "All of the new text, as plain text or Markdown, \
                                             without the signature."
-                        }
+                        },
+                        "retry_key": retry_key
                     },
                     "required": ["event_id", "text"],
                     "additionalProperties": false
@@ -1090,7 +1104,8 @@ impl Server {
                         "reply_to": event_id(
                             "The event_id of the message of this room that is answered, if \
                              it answers one."
-                        )
+                        ),
+                        "retry_key": retry_key
                     },
                     "required": ["path"],
                     "additionalProperties": false
@@ -1815,16 +1830,20 @@ impl Server {
     }
 
     async fn send_message(&self, arguments: &Map<String, Value>) -> Result<Value, String> {
-        only(arguments, &["text", "reply_to"])?;
+        only(arguments, &["text", "reply_to", "retry_key"])?;
         let signed = self.signed("send_message", arguments)?;
         let reply_to = optional_event(arguments, "reply_to")?;
+        let key = retry_key(arguments)?;
         let mut conn = Conn::open(&self.config.socket)
             .await
             .map_err(|err| self.told(err))?;
         self.look_first(&mut conn).await?;
         let event_id = match reply_to {
-            None => conn.send(&self.room(), &signed).await,
-            Some(answered) => conn.reply(&self.room(), answered, &signed).await,
+            None => conn.send(&self.room(), &signed, key.as_ref()).await,
+            Some(answered) => {
+                conn.reply(&self.room(), answered, &signed, key.as_ref())
+                    .await
+            }
         }
         .map_err(|err| self.told(err))?;
         Ok(self.sent(event_id))
@@ -1838,7 +1857,7 @@ impl Server {
                     .to_owned(),
             );
         };
-        only(arguments, &["path", "caption", "reply_to"])?;
+        only(arguments, &["path", "caption", "reply_to", "retry_key"])?;
         let Some(path) = arguments.get("path").and_then(Value::as_str) else {
             return Err("send_media needs \"path\" (a string)".to_owned());
         };
@@ -1851,6 +1870,7 @@ impl Server {
             Some(_) => return Err("\"caption\" must be a string".to_owned()),
         };
         let reply_to = optional_event(arguments, "reply_to")?;
+        let key = retry_key(arguments)?;
         let place = self.files.clone().acquire_owned();
         let Ok(Ok(place)) = tokio::time::timeout(client::UPLOAD, place).await else {
             return Err("too many files are being sent; try again".to_owned());
@@ -1874,18 +1894,29 @@ impl Server {
             signature: Some(&signature),
             caption: caption.as_deref(),
             reply_to,
+            key: key.as_ref(),
         };
         let (room_id, event_id) = client::give(&self.config.socket, &self.room(), with, file)
             .await
-            .map_err(|err| self.told(err))?;
+            .map_err(|err| {
+                // (Without a key the agent has to look into the room first.)
+                if key.is_some() && matches!(err, ClientError::Unsure) {
+                    "matrix-rat serve did not say whether the file was sent: call again with the \
+                     same retry_key and the same file, and it is there once"
+                        .to_owned()
+                } else {
+                    self.told(err)
+                }
+            })?;
         self.pin(&room_id);
         Ok(self.sent(event_id))
     }
 
     async fn edit_message(&self, arguments: &Map<String, Value>) -> Result<Value, String> {
-        only(arguments, &["event_id", "text"])?;
+        only(arguments, &["event_id", "text", "retry_key"])?;
         let event_id = event(arguments, "edit_message")?;
         let signed = self.signed("edit_message", arguments)?;
+        let key = retry_key(arguments)?;
         let room_id = Conn::open(&self.config.socket)
             .await
             .map_err(|err| self.told(err))?
@@ -1897,6 +1928,7 @@ impl Server {
                 event_id,
                 &proto::signature(&self.config.name),
                 &signed,
+                key.as_ref(),
             )
             .await
             .map_err(|err| self.told(err))?;
@@ -2639,6 +2671,19 @@ fn optional_event<'a>(
 fn event<'a>(arguments: &'a Map<String, Value>, tool: &str) -> Result<&'a str, String> {
     optional_event(arguments, "event_id")?
         .ok_or_else(|| format!("{tool} needs \"event_id\" (a string)"))
+}
+
+/// The argument `retry_key` of a call that sends something, if it is given.
+fn retry_key(arguments: &Map<String, Value>) -> Result<Option<RetryKey>, String> {
+    const NAME: &str = "retry_key";
+    match arguments.get(NAME) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(key)) => match RetryKey::parse(NAME, key) {
+            Ok(key) => Ok(Some(key)),
+            Err(refusal) => Err(refusal.message),
+        },
+        Some(_) => Err(format!("\"{NAME}\" must be a string")),
+    }
 }
 
 /// The user's accounts as one says that any of them will do: `@a`, `@a or @b`,

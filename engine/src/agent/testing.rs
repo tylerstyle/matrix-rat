@@ -272,6 +272,8 @@ struct State {
     sent: Vec<String>,
     /// The rooms the worker was asked about.
     rooms: Vec<String>,
+    /// The retry key of everything that was to be sent, in order; `None`: it had none.
+    keys: Vec<Option<String>>,
     /// How many reads were answered, and how many pages before a message.
     reads: usize,
     pages: usize,
@@ -485,6 +487,11 @@ impl World {
             .unwrap_or_else(|_| panic!("never happened: {what}"));
     }
 
+    /// The retry key of everything that was to be sent, in order.
+    pub fn keys(&self) -> Vec<Option<String>> {
+        self.state.lock().unwrap().keys.clone()
+    }
+
     /// The rooms the worker was asked about, each once.
     pub fn rooms_asked(&self) -> Vec<String> {
         let mut rooms = self.state.lock().unwrap().rooms.clone();
@@ -673,6 +680,7 @@ fn file_sent(state: &mut State, request: u64, file: FileToSend) -> AgentEvent {
         signature,
         caption,
         reply_to,
+        key: _,
         place: _,
     } = file;
     let said = caption.clone().unwrap_or_else(|| {
@@ -733,6 +741,15 @@ async fn play(
             | AgentCmd::Upload { room_id, .. } => Some(room_id),
             AgentCmd::Fetch { .. } | AgentCmd::GiveUp { .. } => None,
         };
+        let key = match &command {
+            AgentCmd::Send { key, .. }
+            | AgentCmd::Reply { key, .. }
+            | AgentCmd::Edit { key, .. } => Some(key),
+            AgentCmd::Upload { file, .. } => Some(&file.key),
+            _ => None,
+        };
+        let key = key.map(|key| key.as_ref().map(|key| key.as_str().to_owned()));
+        state.keys.extend(key);
         let known = room_id.is_none_or(|room_id| room_id == ROOM);
         state.rooms.extend(room_id.cloned());
         let place = |state: &State, event_id: &str| {

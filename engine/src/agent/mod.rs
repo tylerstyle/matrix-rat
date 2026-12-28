@@ -4,6 +4,7 @@
 //!
 //! - [`proto`]: what goes over the socket (one JSON object per line, each way), with
 //!   its limits.
+//! - [`retry`]: the key with which a client can repeat a send without sending twice.
 //! - [`socket`]: where the socket is, who may reach it, and its removal.
 //! - [`serve`]: the program behind the socket. It owns no SDK type: it drives the
 //!   worker through [`crate::matrix::MatrixCmd`] and [`crate::matrix::MatrixEvent`]
@@ -27,6 +28,7 @@ pub mod folder;
 pub mod keep;
 pub mod mcp;
 pub mod proto;
+pub mod retry;
 pub mod serve;
 pub mod socket;
 pub mod take;

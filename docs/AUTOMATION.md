@@ -149,14 +149,16 @@ The reason is on stderr each time.
 
 | Tool | Does |
 |---|---|
-| `send_message` (`text`, `reply_to`?) | sends a text. With `reply_to` (an `event_id`) it answers that message, in the main timeline and never in a thread, and mentions its sender |
-| `edit_message` (`event_id`, `text`) | replaces the text of a message this agent sent. Only text messages of the bot account that begin with exactly `[N] `; no captions, no deleted ones. The old text stays visible in the message's history |
+| `send_message` (`text`, `reply_to`?, `retry_key`?) | sends a text. With `reply_to` (an `event_id`) it answers that message, in the main timeline and never in a thread, and mentions its sender |
+| `edit_message` (`event_id`, `text`, `retry_key`?) | replaces the text of a message this agent sent. Only text messages of the bot account that begin with exactly `[N] `; no captions, no deleted ones. The old text stays visible in the message's history |
 | `react` (`event_id`, `key`) | adds a reaction: one emoji, or one word of up to 20 characters. It never takes one away. One that is there already counts as done, with `"already": true` |
 | `read_messages` (`limit`?, `before_event_id`?) | the latest messages, oldest first: 20, or up to 100. With `before_event_id` those before that message. Reading back does not change what `wait_for_message` takes for new |
 | `wait_for_message` (`timeout_seconds`?, `after_event_id`?) | waits for something new: 5 minutes, or up to 10. Reactions do not end the wait |
 | `download_media` (`event_id`) | only with `--media-dir` and `--from`: saves the file of a message of yours |
-| `send_media` (`path`, `caption`?, `reply_to`?) | only with `--send-dir`: sends one file from there, signed like a text |
+| `send_media` (`path`, `caption`?, `reply_to`?, `retry_key`?) | only with `--send-dir`: sends one file from there, signed like a text |
 
+- **`retry_key`** lets the agent send again what may not have arrived, without the room getting it twice. See
+  [Sending again, but only once](#sending-again-but-only-once).
 - **An agent that is not waiting is not woken.** It sees your message the next time it waits or reads.
 - `mcp` ends when its input ends, and when an answer is not taken within 10 seconds.
 - An unexpected failure is answered with the JSON-RPC error `-32603`. The next calls work as before.
@@ -249,6 +251,37 @@ folder just for this, and never name your home folder or a whole project.
 `matrix-rat send-file` takes a file from anywhere, since you name it yourself, and does not sign it. The file must not be a link, and no part of
 the path may begin with a dot; `..` and linked folders on the way are fine.
 
+## Sending again, but only once
+
+Sometimes no answer comes to a send, or one that leaves open whether the message went out: the network was gone, or `serve` was restarted. Whoever
+sends it again then may have it in the room twice. A **retry key** prevents that: a word that the sender chooses before the first try and
+gives again with the next. The room gets the message once, and the answer names that one message each time.
+
+An agent gives `retry_key` to `send_message`, `edit_message` or `send_media`:
+
+```json
+{"text":"The build is done.","retry_key":"build-done-5f3a9c0e71"}
+```
+
+A program that talks to the [socket](#as-a-systemd-user-service) itself, with one JSON object per line, uses `send_once`, `reply_once`,
+`edit_once` and `upload_once`. They take what `send`, `reply`, `edit` and `upload` take, and a `key`:
+
+```json
+{"op":"send_once","room":"!roomid:example.org","text":"The build is done.","key":"build-done-5f3a9c0e71"}
+```
+
+The answer is that of the request without `_once`, here `{"ok":true,"event_id":"$…"}`. The commands have no option for a key.
+
+- **A key is** 1 to 128 characters of `A-Z a-z 0-9 . _ ~ -`. The homeserver does not see it, only a number made of it and the room.
+- **Take a new key for every message,** best with something random in it. **To try again, send exactly the same with the same key.**
+- **Never use a key for another message.** The homeserver would keep the first one and drop the new one without a word. `serve` notices that for
+  the last 1000 keys and refuses, but it forgets them when it is restarted.
+- **It holds for one login of the bot and for one room.** After a new login the same key sends a new message. In another room it always does.
+- **For how long is up to your homeserver.** The Matrix specification names no time. So keys are for trying again soon, not days later.
+- **A file is uploaded again with every try.** The message is there once and names the first upload; the later ones are used
+  for nothing.
+- **A reaction needs no key:** one that is there already is not added again.
+
 ## Whose message is it? (Trust model)
 
 With `--from`, a message counts as yours only if **all** of this is true:
@@ -316,5 +349,5 @@ that is taken out as well.)
 ## Updating
 
 **Restart `serve` after every update.** The commands and `mcp` talk to the one that is running. If it is too old for something, they say `Restart
-serve with version 1.9 or newer`; everything else goes on working. One from before 1.9.1 also hands out hidden characters without the mark, and can
-go on reporting a `gap` although everything was read.
+serve with version 1.9 or newer`; everything else goes on working. Retry keys need 1.9.5: an older `serve` sends nothing that has one. One from
+before 1.9.1 also hands out hidden characters without the mark, and can go on reporting a `gap` although everything was read.
