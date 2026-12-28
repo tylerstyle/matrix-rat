@@ -32,6 +32,7 @@ use crate::person::PersonStep;
 use crate::rowguard::RowGuard;
 use crate::text::sanitize_line;
 use crate::time::Instant;
+use crate::way_out::WayOut;
 
 /// A room that was joined or created shows up in the room list a moment later. Longer
 /// than this and opening it by itself would come as a surprise.
@@ -1944,10 +1945,11 @@ impl App {
             InfoRow::Gallery => return self.open_gallery_of(&room_id),
             InfoRow::Invite => return self.open_new(Stage::Invite),
             InfoRow::Leave => {
+                let way = WayOut::from(info.kind);
                 if !self.row_pressed(Confirm::Leave) {
                     return;
                 }
-                (ManageCmd::Leave { room_id }, Pending::Leave, "Leaving…")
+                (ManageCmd::Leave { room_id }, Pending::Leave, way.busy())
             }
             InfoRow::KnockRequest(_) => return self.person_pressed(PersonStep::Accept),
             InfoRow::AddToSpace => return self.add_to_space_from_info(),
@@ -2295,7 +2297,7 @@ impl App {
             }
             ManageEvent::Left {
                 room_id,
-                was,
+                way,
                 result,
             } => {
                 let shown = match &mut self.modal {
@@ -2319,7 +2321,7 @@ impl App {
                         if shown {
                             self.close_manage();
                         }
-                        self.show_toast(crate::manage::left_text(was, name.as_deref()));
+                        self.show_toast(way.worked(name.as_deref()));
                     }
                     Err(error) => match &mut self.modal {
                         Some(Modal::RoomInfo(info)) if shown => info.error = Some(error),
@@ -6418,7 +6420,7 @@ mod tests {
             &mut app,
             ManageEvent::Left {
                 room_id: ROOM.into(),
-                was: PreviewMembership::Joined,
+                way: WayOut::Leave,
                 result: Err("Could not leave: the server could not be reached".into()),
             },
         );
@@ -6431,7 +6433,7 @@ mod tests {
             &mut app,
             ManageEvent::Left {
                 room_id: ROOM.into(),
-                was: PreviewMembership::Joined,
+                way: WayOut::Leave,
                 result: Ok(()),
             },
         );
@@ -6451,19 +6453,19 @@ mod tests {
     }
 
     #[test]
-    fn the_notice_says_declined_of_an_invitation_and_withdrawn_of_a_request_to_join() {
-        use PreviewMembership::{Banned, Invited, Joined, Knocked, None as NotThere};
-        let gave_up = |was, answered: &dyn Fn(&mut App)| {
+    fn the_words_are_of_declining_an_invitation_and_of_withdrawing_a_request_to_join() {
+        // What is shown while it is under way, and in the end.
+        let gave_up = |way, answered: &dyn Fn(&mut App)| {
             let (mut app, _terminal, mut commands) = connected();
             app.on_matrix(MatrixEvent::Rooms(vec![
                 summary(ROOM, "Rats", RoomCategory::Room),
                 summary("!inv:example.org", "Party", RoomCategory::Invite),
                 summary("!ask:example.org", "Party", RoomCategory::Knock),
             ]));
-            let id = match was {
-                Invited => "!inv:example.org",
-                Knocked => "!ask:example.org",
-                Joined | Banned | NotThere => ROOM,
+            let id = match way {
+                WayOut::Decline => "!inv:example.org",
+                WayOut::Withdraw => "!ask:example.org",
+                WayOut::Leave => ROOM,
             };
             let at = app.rooms.iter().position(|room| room.id == id).unwrap();
             app.perform(Action::OpenRoom(at));
@@ -6475,17 +6477,18 @@ mod tests {
                 sent(&mut commands).last(),
                 Some(ManageCmd::Leave { room_id }) if room_id == id
             ));
+            let busy = info(&app).busy.unwrap();
             answered(&mut app);
             answer(
                 &mut app,
                 ManageEvent::Left {
                     room_id: id.into(),
-                    was,
+                    way,
                     result: Ok(()),
                 },
             );
             assert!(app.modal.is_none());
-            app.toast.take().unwrap().0
+            (busy, app.toast.take().unwrap().0)
         };
         let closes = |app: &mut App| app.on_event(key(KeyCode::Esc));
         // The window was closed, and the list has dropped the room before the answer came.
@@ -6493,23 +6496,24 @@ mod tests {
             app.on_event(key(KeyCode::Esc));
             app.on_matrix(MatrixEvent::Rooms(Vec::new()));
         };
-        for (was, named, nameless) in [
-            (Joined, "Left Rats", "Left the room"),
-            (Invited, "Declined Party", "Invitation declined"),
+        for (way, busy, named, nameless) in [
+            (WayOut::Leave, "Leaving…", "Left Rats", "Left the room"),
             (
-                Knocked,
+                WayOut::Decline,
+                "Declining…",
+                "Declined Party",
+                "Invitation declined",
+            ),
+            (
+                WayOut::Withdraw,
+                "Withdrawing…",
                 "Join request withdrawn: Party",
                 "Join request withdrawn",
             ),
-            // Out of it already, as from another device.
-            (NotThere, "Left Rats", "Left the room"),
-            (Banned, "Left Rats", "Left the room"),
         ] {
-            assert_eq!(gave_up(was, &|_| {}), named);
-            assert_eq!(gave_up(was, &closes), named);
-            assert_eq!(gave_up(was, &gone), nameless);
-            // A name that shows nothing is none.
-            assert_eq!(crate::manage::left_text(was, Some("\u{200b}")), nameless);
+            assert_eq!(gave_up(way, &|_| {}), (busy, named.to_owned()));
+            assert_eq!(gave_up(way, &closes), (busy, named.to_owned()));
+            assert_eq!(gave_up(way, &gone), (busy, nameless.to_owned()));
         }
     }
 
@@ -7215,7 +7219,7 @@ mod tests {
             &mut app,
             ManageEvent::Left {
                 room_id: CHAT.into(),
-                was: PreviewMembership::Joined,
+                way: WayOut::Leave,
                 result: Ok(()),
             },
         );
@@ -7426,7 +7430,7 @@ mod tests {
             &mut app,
             ManageEvent::Left {
                 room_id: leaving,
-                was: PreviewMembership::Joined,
+                way: WayOut::Leave,
                 result: Ok(()),
             },
         );

@@ -1,4 +1,4 @@
-//! What a room is called.
+//! What a room is called, and the picture of a chat that was not accepted yet.
 //!
 //! One without a name of its own is called after the people in it. The SDK works that out
 //! when a sync answer has something of the room, and keeps it. Of somebody who is only
@@ -15,12 +15,16 @@
 //! does, a moment later (see `late_members`), and has the names of just these rooms read
 //! again. (Tuwunel 2.1 sends the members among the room's state, and the SDK's name is right.)
 //!
+//! The picture of a direct chat is that of the other one, which the servers send with the
+//! `heroes`. Of somebody who is only invited it is in their invitation, if their server put it
+//! there: it is taken from the same look into the store as the name, and nobody is asked for it.
+//!
 //! What stays: `late_members` leaves out rooms that are not encrypted. There the name of the
 //! first stays until the room's members are fetched anew.
 
 use std::collections::{HashMap, HashSet};
 
-use matrix_sdk::ruma::{OwnedRoomId, OwnedUserId, RoomId, UserId};
+use matrix_sdk::ruma::{OwnedMxcUri, OwnedRoomId, OwnedUserId, RoomId, UserId};
 use matrix_sdk::{RoomDisplayName, RoomHero, RoomMemberships, RoomState};
 use matrix_sdk_base::Room;
 use matrix_sdk_ui::eyeball_im::Vector;
@@ -28,6 +32,7 @@ use matrix_sdk_ui::room_list_service::RoomListItem;
 
 use super::late_members::Saved;
 use super::left::LeftRooms;
+use super::safety::safe_mxc;
 use crate::rt;
 use crate::text::{is_blank, sanitize_line};
 
@@ -57,8 +62,8 @@ pub(super) fn room_display_name(room: &Room) -> String {
 /// The room's name, read from the store where the SDK has its own from there or has only counted
 /// who is in the room.
 pub(super) async fn room_name(room: &Room) -> String {
-    match by_members(room).await.and_then(|read| read.name) {
-        Some(name) => name,
+    match by_members(room).await.and_then(|read| read.known) {
+        Some(known) => known.name,
         None => room_display_name(room),
     }
 }
@@ -158,6 +163,25 @@ fn direct_with(room: &Room) -> Vec<(OwnedUserId, String)> {
         .collect()
 }
 
+/// What the store knows of the people in a room.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Known {
+    /// What the room is called after them.
+    name: String,
+    /// The picture of the only other one, if they sent an address of one: anything else is none.
+    pub picture: Option<OwnedMxcUri>,
+}
+
+impl Known {
+    /// What is shown while nobody is known.
+    fn by_the_sdk(name: &RoomDisplayName) -> Self {
+        Self {
+            name: name.to_string(),
+            picture: None,
+        }
+    }
+}
+
 /// What was read of a room, and when: it holds for as long as the SDK says the same.
 #[derive(Clone, PartialEq, Eq)]
 struct Read {
@@ -166,9 +190,9 @@ struct Read {
     people: u64,
     /// The store had the list of its members, and it was not given up since.
     whole: bool,
-    /// What the room is called after its members, if any of them is known.
-    name: Option<String>,
-    /// The last try to read it came to nothing. The name is the one from before.
+    /// If any of its members is known.
+    known: Option<Known>,
+    /// The last try to read it came to nothing. What is known is from before.
     failed: bool,
 }
 
@@ -182,7 +206,7 @@ impl Read {
             by_the_sdk,
             people,
             whole: room.are_members_synced(),
-            name: None,
+            known: None,
             failed: false,
         })
     }
@@ -192,10 +216,10 @@ impl Read {
         self.people == other.people && self.by_the_sdk == other.by_the_sdk
     }
 
-    /// What the room is called now, but for the person in the list of direct chats.
-    fn shows(&self) -> String {
-        let name = self.name.clone();
-        name.unwrap_or_else(|| self.by_the_sdk.to_string())
+    /// What is shown of the room now, but for the person in the list of direct chats.
+    fn shows(&self) -> Known {
+        let known = self.known.clone();
+        known.unwrap_or_else(|| Known::by_the_sdk(&self.by_the_sdk))
     }
 }
 
@@ -207,17 +231,26 @@ async fn by_members(room: &Room) -> Option<Read> {
     let bots = room.service_members().unwrap_or_default();
     let (bots, people): (Vec<_>, Vec<_>) =
         (members.iter()).partition(|member| bots.contains(member.user_id()));
-    let known: Vec<_> = people
-        .into_iter()
-        .filter(|member| member.user_id() != room.own_user_id())
-        .map(|member| {
-            let user = member.user_id();
-            (user.to_owned(), shown(user, member.name()))
-        })
-        .collect();
+    let others = people.into_iter();
+    let others = others.filter(|member| member.user_id() != room.own_user_id());
+    let others: Vec<_> = others.collect();
     let people = read.people.saturating_sub(bots.len() as u64);
+    let picture = match others[..] {
+        [only] if people <= 2 => {
+            let address = only.avatar_url();
+            let address = address.filter(|address| safe_mxc(address).is_some());
+            address.map(ToOwned::to_owned)
+        }
+        _ => None,
+    };
+    let known = others.iter().map(|member| {
+        let user = member.user_id();
+        (user.to_owned(), shown(user, member.name()))
+    });
+    let known: Vec<_> = known.collect();
     if !known.is_empty() {
-        read.name = Some(called_after(known, people).to_string());
+        let name = called_after(known, people).to_string();
+        read.known = Some(Known { name, picture });
     }
     Some(read)
 }
@@ -257,13 +290,16 @@ impl Names {
 
     /// The name of `room` as far as it is known.
     pub fn of(&self, room: &Room) -> String {
-        let read = || {
-            let read = self.read.get(room.room_id())?;
-            let same =
-                read.people == room.active_members_count() && read.by_the_sdk == by_the_sdk(room);
-            same.then(|| read.name.clone())?
-        };
-        read().unwrap_or_else(|| room_display_name(room))
+        let known = self.known(room).map(|known| known.name.clone());
+        known.unwrap_or_else(|| room_display_name(room))
+    }
+
+    /// What was read of the people in `room`, where the SDK does not know them.
+    pub fn known(&self, room: &Room) -> Option<&Known> {
+        let read = self.read.get(room.room_id())?;
+        let same =
+            read.people == room.active_members_count() && read.by_the_sdk == by_the_sdk(room);
+        read.known.as_ref().filter(|_| same)
     }
 
     /// The store has other people in the rooms that `saved` says than before; if it does not
@@ -290,7 +326,7 @@ impl Names {
             let id = room.room_id();
             let read = before.remove(id).filter(|read| read.stands(&now));
             let unsure =
-                |read: &Read| read.failed || (read.name.is_none() && now.whole) || bots(room) > 0;
+                |read: &Read| read.failed || (read.known.is_none() && now.whole) || bots(room) > 0;
             let again = told.contains(id) || (news && read.as_ref().is_some_and(unsure));
             // (With the list of members there may be more of them than were known without.)
             let done = |read: &Read| read.whole || !now.whole;
@@ -316,19 +352,19 @@ impl Names {
         }
     }
 
-    /// What is known of the room `id` now that it could not be read as it was `asked` for:
-    /// the name from before, if as many were in the room then.
+    /// What is left of the room `id` now that it could not be read as it was `asked` for:
+    /// what was known before, if as many were in the room then.
     fn unread(&self, id: &RoomId, asked: Read) -> Read {
         let before = self.read.get(id).filter(|before| before.stands(&asked));
         Read {
-            name: before.and_then(|before| before.name.clone()),
+            known: before.and_then(|before| before.known.clone()),
             failed: true,
             ..asked
         }
     }
 
-    /// Resolves when a name was read, never while none is: whether the list has another one to
-    /// show. [`Self::look`] is to follow.
+    /// Resolves when a room was read, never while none is: whether the list has another name or
+    /// picture to show. [`Self::look`] is to follow.
     pub async fn finished(&mut self) -> bool {
         if self.reading.is_empty() {
             std::future::pending::<()>().await;
@@ -339,7 +375,7 @@ impl Names {
         {
             let read = read.unwrap_or_else(|| self.unread(&id, asked));
             let before = self.read.get(&id).filter(|before| before.stands(&read));
-            let before = before.map_or_else(|| read.by_the_sdk.to_string(), Read::shows);
+            let before = before.map_or_else(|| Known::by_the_sdk(&read.by_the_sdk), Read::shows);
             found = before != read.shows();
             self.read.insert(id, read);
         }
@@ -363,6 +399,7 @@ mod tests {
 
     use matrix_sdk::Client;
     use matrix_sdk::config::SyncSettings;
+    use matrix_sdk::ruma::MxcUri;
     use matrix_sdk::ruma::api::client::membership::leave_room;
     use matrix_sdk::ruma::events::StateEventType;
     use serde_json::{Value, json};
@@ -382,6 +419,7 @@ mod tests {
     const BOT: &str = "@bot:localhost";
     const CHAT: &str = "!chat:localhost";
     const GROUP: &str = "!group:localhost";
+    const PICTURE: &str = "mxc://localhost/bob";
 
     fn direct_chats() -> Value {
         json!({ "type": "m.direct", "content": { BOB: [CHAT] } })
@@ -390,6 +428,12 @@ mod tests {
     fn member(person: &str, membership: &str, name: &str) -> Value {
         let content = json!({ "membership": membership, "displayname": name });
         fake::state("m.room.member", person, content)
+    }
+
+    /// `member` with a picture at this address.
+    fn pictured(mut member: Value, address: &str) -> Value {
+        member["content"]["avatar_url"] = json!(address);
+        member
     }
 
     /// The members of a room, as the server lists them: we are in it, and `others`.
@@ -575,6 +619,62 @@ mod tests {
             names.look(std::iter::once(&*chat), true);
             assert!(reads(&mut names).await);
             assert_eq!(names.of(&chat), "Bob Rat", "{counted}");
+        }
+    }
+
+    /// As with a chat that was accepted: that of the only other one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_chat_that_was_not_accepted_yet_has_the_picture_of_who_was_invited() {
+        let bob = || pictured(member(BOB, "invite", "Bob Rat"), PICTURE);
+        let bot = pictured(member(BOT, "join", "The bridge"), "mxc://localhost/bot");
+        for (what, others, picture) in [
+            ("bob", vec![bob()], Some(PICTURE)),
+            ("bob and a bot", vec![bob(), bot], Some(PICTURE)),
+            ("no picture", vec![member(BOB, "invite", "Bob Rat")], None),
+            (
+                "two others",
+                vec![bob(), member(CARL, "invite", "Carl")],
+                None,
+            ),
+        ] {
+            let bots = others.iter().filter(|it| it["state_key"] == BOT).count() as u64;
+            let service = json!({ "service_members": [BOT] });
+            let service = fake::state("io.element.functional_members", "", service);
+            let mut chat = fake::joined(false, if bots > 0 { vec![service] } else { vec![] });
+            chat["summary"] = summary(1 + bots, others.len() as u64 - bots);
+            if bots > 0 {
+                chat["summary"]["m.heroes"] = json!([BOT]);
+            }
+            let list = move |_: &str| others.clone();
+            let (_server, client) = client_with(vec![json!({ CHAT: chat })], list).await;
+            let chat = room(&client, CHAT);
+            chat.sync_members().await.unwrap();
+            let mut names = Names::default();
+            names.look(std::iter::once(&*chat), true);
+            assert!(reads(&mut names).await, "{what}");
+            let known = names.known(&chat).unwrap();
+            let shown = known.picture.as_ref().map(|address| address.as_str());
+            assert_eq!(shown, picture, "{what}");
+        }
+    }
+
+    /// Where the server sends the invitation with the room, the SDK has the name by itself. An
+    /// address of something else is no picture, and the list is not made again for it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_picture_is_something_to_show_also_when_the_name_was_there() {
+        for (address, shown) in [(PICTURE, true), ("https://elsewhere.example/bob", false)] {
+            let bob = pictured(member(BOB, "invite", "Bob Rat"), address);
+            let mut chat = fake::joined(false, vec![bob]);
+            chat["summary"] = summary(1, 1);
+            let (_server, client) = client_with(vec![json!({ CHAT: chat })], |_| Vec::new()).await;
+            let chat = room(&client, CHAT);
+            assert_eq!(sdk(&chat).as_deref(), Some("Bob Rat"));
+            let mut names = Names::default();
+            names.look(std::iter::once(&*chat), true);
+            assert_eq!(reads(&mut names).await, shown, "{address}");
+            assert_eq!(names.of(&chat), "Bob Rat");
+            let picture = &names.known(&chat).unwrap().picture;
+            assert_eq!(picture.is_some(), shown, "{address}");
         }
     }
 
@@ -903,8 +1003,14 @@ mod tests {
         assert_eq!(asked, [0, 2, 3, 4].map(|n| ids[n].clone()));
     }
 
-    /// Waits until the room list has `room` under this `name`; the names it had before.
-    async fn listed(events: &mut MatrixEventRx, room: &str, name: &str) -> Vec<String> {
+    /// Waits until the room list has `room` under this `name` and with this `picture`; what it
+    /// had before.
+    async fn listed(
+        events: &mut MatrixEventRx,
+        room: &str,
+        name: &str,
+        picture: Option<&str>,
+    ) -> Vec<(String, Option<String>)> {
         let mut had = Vec::new();
         let wait = async {
             loop {
@@ -913,11 +1019,12 @@ mod tests {
                         let Some(now) = rooms.into_iter().find(|there| there.id == room) else {
                             continue;
                         };
-                        if now.name == name {
+                        let now = (now.name, now.avatar);
+                        if now.0 == name && now.1.as_deref() == picture {
                             return;
                         }
-                        if had.last() != Some(&now.name) {
-                            had.push(now.name);
+                        if had.last() != Some(&now) {
+                            had.push(now);
                         }
                     }
                     MatrixEvent::LoginFailed(err) | MatrixEvent::Error(err) => panic!("{err}"),
@@ -926,15 +1033,19 @@ mod tests {
             }
         };
         let came = tokio::time::timeout(Duration::from_secs(30), wait).await;
-        assert!(came.is_ok(), "never called {name:?}, but {had:?}");
+        assert!(came.is_ok(), "never {name:?} with {picture:?}, but {had:?}");
         had
     }
 
     /// The whole worker, at a server like Continuwuity: it says nothing of who is invited until
     /// it is asked for the members. Later the first declines and somebody else is invited, which
-    /// it tells in the timeline only.
+    /// it tells in the timeline only. (The next one's picture is at an address of their own.)
     #[tokio::test(flavor = "multi_thread")]
     async fn the_room_list_calls_a_chat_that_was_not_accepted_yet_after_the_person() {
+        let carl = || {
+            let carl = member(CARL, "invite", "Carl");
+            pictured(carl, "https://elsewhere.example/carl")
+        };
         let another = Arc::new(AtomicUsize::new(0));
         let (step, listed_by) = (another.clone(), another.clone());
         let sync = fake::syncing(move |at| {
@@ -953,10 +1064,7 @@ mod tests {
                     fake::state("m.room.encryption", "", algorithm),
                 ]);
             } else if at == 1 && step.load(Ordering::SeqCst) == 1 {
-                chat["timeline"] = json!([
-                    member(BOB, "leave", "Bob Rat"),
-                    member(CARL, "invite", "Carl"),
-                ]);
+                chat["timeline"] = json!([member(BOB, "leave", "Bob Rat"), carl()]);
             } else {
                 return None;
             }
@@ -967,15 +1075,22 @@ mod tests {
             Box::new(move |request| {
                 if is_for_members(request, CHAT) {
                     let list = match listed_by.load(Ordering::SeqCst) {
-                        0 => vec![member(BOB, "invite", "Bob Rat")],
-                        _ => vec![
-                            member(BOB, "leave", "Bob Rat"),
-                            member(CARL, "invite", "Carl"),
-                        ],
+                        0 => vec![pictured(member(BOB, "invite", "Bob Rat"), PICTURE)],
+                        _ => vec![member(BOB, "leave", "Bob Rat"), carl()],
                     };
                     return Some(fake::Reply::Late(members(CHAT, list)));
                 }
-                sync(request)
+                let answer = sync(request)?;
+                let fake::Reply::Json(body) = &answer else {
+                    return Some(answer);
+                };
+                // With every answer of the sync the account's list of direct chats.
+                let mut body: Value = serde_json::from_str(body).ok()?;
+                if body["pos"].is_string() {
+                    let lists = json!({ "global": [direct_chats()] });
+                    body["extensions"] = json!({ "account_data": lists });
+                }
+                Some(fake::Reply::Json(body.to_string()))
             }),
         )
         .await;
@@ -987,17 +1102,134 @@ mod tests {
             username: "alice".into(),
             password: String::from("pw").into(),
         });
-        listed(&mut events, CHAT, "Bob Rat").await;
+        listed(&mut events, CHAT, "Bob Rat", Some(PICTURE)).await;
         another.store(1, Ordering::SeqCst);
-        listed(&mut events, CHAT, "Carl").await;
+        listed(&mut events, CHAT, "Carl", None).await;
+        handle.send(MatrixCmd::Shutdown);
+        while events.recv().await.is_some() {}
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// We left a room, an answer that was on its way brought it back, which the list does not
+    /// show, and then we joined it again. That is no news to the SDK's list of rooms. The name is
+    /// read all the same, and at once: the session looks again whenever members came, but here
+    /// those of two other rooms are on their way, which can take minutes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_room_that_was_left_and_is_back_has_its_name_at_once() {
+        const SLOW: [&str; 2] = ["!slow1:localhost", "!slow2:localhost"];
+        let back = Arc::new(AtomicUsize::new(0));
+        let step = back.clone();
+        let create = || fake::state("m.room.create", "", json!({ "room_version": "10" }));
+        let sync = fake::syncing(move |at| {
+            // Named by the server is only a bot, so the SDK does no more than count.
+            let bots = json!({ "service_members": [BOT] });
+            let chat = json!({
+                "initial": true,
+                "joined_count": 2,
+                "invited_count": 1,
+                "heroes": [{ "user_id": BOT }],
+                "timeline": [],
+                "required_state": [
+                    create(),
+                    fake::state("io.element.functional_members", "", bots),
+                    member(fake::ME, "join", "Alice"),
+                    member(BOT, "join", "The bridge"),
+                    member(BOB, "invite", "Bob Rat"),
+                ],
+            });
+            match at {
+                0 => {
+                    let mut rooms = json!({ CHAT: chat });
+                    for room in SLOW {
+                        // Without a word that we are in it: its members are asked for.
+                        rooms[room] = json!({
+                            "initial": true,
+                            "name": "Slow",
+                            "timeline": [],
+                            "required_state": [create()],
+                        });
+                    }
+                    Some(rooms)
+                }
+                1 if step.load(Ordering::SeqCst) == 1 => Some(json!({ CHAT: chat })),
+                _ => None,
+            }
+        });
+        let server = fake::Server::answering(
+            json!({}),
+            Box::new(move |request| {
+                // Those of the chat are asked for as well when the session looks for our own
+                // membership before the SDK has saved it. They must not keep a place.
+                if is_for_members(request, CHAT) {
+                    let bot = member(BOT, "join", "The bridge");
+                    let bob = member(BOB, "invite", "Bob Rat");
+                    return Some(fake::Reply::Json(members(CHAT, vec![bot, bob])));
+                }
+                if request.path.ends_with("/members") {
+                    return Some(fake::Reply::Never);
+                }
+                if request.path.contains("/join/") {
+                    return Some(fake::Reply::Json(json!({ "room_id": CHAT }).to_string()));
+                }
+                sync(request)
+            }),
+        )
+        .await;
+        let until = async |what: &str, came: &dyn Fn(&fake::Request) -> bool| {
+            let wait = async {
+                while !server.requests().iter().any(came) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            let wait = tokio::time::timeout(Duration::from_secs(20), wait).await;
+            if wait.is_err() {
+                let asked = server.requests().into_iter().map(|request| request.path);
+                let asked: Vec<_> = asked.filter(|path| path.ends_with("/members")).collect();
+                panic!("not asked: {what}, only for the members of {asked:?}");
+            }
+        };
+        let root = crate::matrix::test_folder("names-back");
+        let options = WorkerOptions::agent(SecretStoreMode::File);
+        let (handle, mut events) = spawn_with(worker_paths(&root, "names-back"), options);
+        handle.send(MatrixCmd::LoginPassword {
+            homeserver: server.url.clone(),
+            username: "alice".into(),
+            password: String::from("pw").into(),
+        });
+        listed(&mut events, CHAT, "Bob Rat", None).await;
+        for room in SLOW {
+            until(room, &|request| is_for_members(request, room)).await;
+        }
+        let room_id = CHAT.to_owned();
+        handle.send(MatrixCmd::Manage(ManageCmd::Leave { room_id }));
+        wait_for(&mut events, "that it was left", |event| {
+            matches!(
+                event,
+                MatrixEvent::Manage(ManageEvent::Left { result: Ok(()), .. })
+            )
+        })
+        .await;
+        back.store(1, Ordering::SeqCst);
+        // The answer was taken in when the next one is asked for, and a moment later the
+        // session has seen to it.
+        until("the next answer", &|r| r.query.contains("pos=2")).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        handle.send(MatrixCmd::Manage(ManageCmd::Join {
+            request: 1,
+            target: CHAT.to_owned(),
+            via: Vec::new(),
+        }));
+        let named = listed(&mut events, CHAT, "Bob Rat", None);
+        let named = tokio::time::timeout(Duration::from_secs(10), named).await;
+        assert!(named.is_ok(), "it waits for the members of the others");
         handle.send(MatrixCmd::Shutdown);
         while events.recv().await.is_some() {}
         let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Alice starts a direct chat with somebody who does not accept it: her room list has the
-    /// person's name, and so has that of a device that logs in later. Both have the next one's
-    /// name when the first declines and she invites somebody else.
+    /// person's name and picture, and so has that of a device that logs in later. Both have the
+    /// next one's when the first declines and she invites somebody else.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs a local homeserver"]
     async fn a_chat_that_was_not_accepted_yet_has_the_persons_name_at_a_server() {
@@ -1005,13 +1237,18 @@ mod tests {
         let token = std::env::var("MATRIX_RAT_TEST_REG_TOKEN").unwrap_or("devtoken".into());
         let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
         let since = since.unwrap().as_millis();
-        let mut people = Vec::new();
+        let (mut people, mut pictures) = (Vec::new(), Vec::new());
         for name in ["Nora Rat", "Otto Rat"] {
             let login = format!("names_{}_{since}_{}", std::process::id(), people.len());
             let person =
                 register_and_login_test_user(&server, &login, "pass1234", &token, false).await;
             person.account().set_display_name(Some(name)).await.unwrap();
+            let picture = format!("mxc://localhost/{login}");
+            let address = <&MxcUri>::from(picture.as_str());
+            let account = person.account();
+            account.set_avatar_url(Some(address)).await.unwrap();
             people.push(person);
+            pictures.push(picture);
         }
         let id = |n: usize| people[n].user_id().unwrap().to_string();
 
@@ -1034,11 +1271,11 @@ mod tests {
         })
         .await;
         let chat = chat.unwrap();
-        let had = listed(&mut first.events, &chat, "Nora Rat").await;
+        let had = listed(&mut first.events, &chat, "Nora Rat", Some(&pictures[0])).await;
         eprintln!("the device that started it had before: {had:?}");
 
         let mut later = ServerWorker::login("names-2", &server, &alice, &alice_pass).await;
-        let had = listed(&mut later.events, &chat, "Nora Rat").await;
+        let had = listed(&mut later.events, &chat, "Nora Rat", Some(&pictures[0])).await;
         eprintln!("the device that came later had before: {had:?}");
 
         let room_id: OwnedRoomId = chat.clone().try_into().unwrap();
@@ -1052,7 +1289,7 @@ mod tests {
             despite: None,
         });
         for device in [&mut first, &mut later] {
-            let had = listed(&mut device.events, &chat, "Otto Rat").await;
+            let had = listed(&mut device.events, &chat, "Otto Rat", Some(&pictures[1])).await;
             eprintln!("before the next one's name it had: {had:?}");
         }
 

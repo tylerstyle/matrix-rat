@@ -22,6 +22,7 @@ use crate::matrix::{
     UnreadText, UserMatch, UserProfile, UserSharedRoom, VerifyStage, VerifyUpdate, Waited,
 };
 use crate::model::{Message, PinnedMessage, Reaction, RoomPower, ThreadInfo};
+use crate::way_out::WayOut;
 
 /// Whose account the samples speak of.
 pub(super) const ME: &str = "@alice:example.org";
@@ -1044,7 +1045,7 @@ samples! {
     }];
     Left => |_| vec![ManageEvent::Left {
         room_id: text(OTHER_ROOM),
-        was: PreviewMembership::Joined,
+        way: WayOut::Leave,
         result: Err(text("The server did not answer")),
     }];
     Done => |asked| vec![ManageEvent::Done {

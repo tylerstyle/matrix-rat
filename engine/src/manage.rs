@@ -500,26 +500,6 @@ pub fn invited_text(accepted: bool, past: crate::matrix::PastShared) -> &'static
     }
 }
 
-/// What the user is told when they are out of the room `name`, if that is still known, in
-/// which they `was`: only who was in a room has left it.
-pub fn left_text(was: crate::matrix::PreviewMembership, name: Option<&str>) -> String {
-    use crate::matrix::PreviewMembership;
-    let name = name.filter(|name| !crate::text::is_blank(name));
-    match (was, name) {
-        (PreviewMembership::Invited, Some(name)) => format!("Declined {name}"),
-        (PreviewMembership::Invited, None) => "Invitation declined".to_owned(),
-        (PreviewMembership::Knocked, Some(name)) => format!("Join request withdrawn: {name}"),
-        (PreviewMembership::Knocked, None) => "Join request withdrawn".to_owned(),
-        (
-            PreviewMembership::Joined | PreviewMembership::Banned | PreviewMembership::None,
-            Some(name),
-        ) => format!("Left {name}"),
-        (PreviewMembership::Joined | PreviewMembership::Banned | PreviewMembership::None, None) => {
-            "Left the room".to_owned()
-        }
-    }
-}
-
 /// What the user is told when an invitation or accepted join request went out without
 /// past messages: `not_shared` when the room stopped allowing sharing while the popup was
 /// open, otherwise because the switch had gone off by itself and stayed off.
@@ -3436,6 +3416,7 @@ pub fn notify_label(level: NotifyLevel) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::way_out::WayOut;
 
     fn room(target: &str, via: &[&str]) -> Result<Address, String> {
         Ok(Address::Room {
@@ -4169,7 +4150,7 @@ mod tests {
         // It is about the row that is selected, and only while nothing is under way.
         popup.select(InfoRow::Leave);
         assert!(popup.question_stands(&Confirm::Leave));
-        popup.wait_for(Pending::Leave, "Leaving…");
+        popup.wait_for(Pending::Leave, WayOut::Leave.busy());
         assert!(!popup.question_stands(&Confirm::Leave));
         assert!(popup.answered(Pending::Leave));
         popup.select(InfoRow::Favourite);

@@ -7122,6 +7122,9 @@ async fn summarize_rooms(
             None
         } else if let Some(avatar) = room.avatar_url() {
             Some(avatar)
+        } else if let Some(known) = names.known(room).filter(|_| direct) {
+            // Somebody who has not accepted yet: the summary does not have them.
+            known.picture.clone()
         } else if direct {
             // The other person's picture, known from the room's summary: no members
             // have to be loaded for it.
