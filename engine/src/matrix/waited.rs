@@ -43,7 +43,9 @@ use std::time::Duration;
 use anyhow::{Result, anyhow};
 use matrix_sdk::ruma::events::AnyMessageLikeEventContent;
 use matrix_sdk::ruma::events::room::message::{MessageType, Relation, RoomMessageEventContent};
-use matrix_sdk::ruma::{MilliSecondsSinceUnixEpoch, OwnedTransactionId, RoomId, TransactionId};
+use matrix_sdk::ruma::{
+    EventId, MilliSecondsSinceUnixEpoch, OwnedTransactionId, RoomId, TransactionId,
+};
 use matrix_sdk::{Client, RoomState};
 use matrix_sdk_base::store::{
     DependentQueuedRequest, DependentQueuedRequestKind, DynStateStore, QueuedRequest,
@@ -1021,6 +1023,8 @@ struct Waiting {
     id: OwnedTransactionId,
     at: MilliSecondsSinceUnixEpoch,
     what: What,
+    /// The thread it is in, where that is kept beside its message ([`thread_beside`]).
+    thread: Option<String>,
     reactions: usize,
 }
 
@@ -1094,11 +1098,20 @@ impl Waiting {
         if let Some(text) = text {
             let thread = match &message.relates_to {
                 Some(Relation::Thread(thread)) => Some(thread.event_id.to_string()),
-                _ => None,
+                _ => self.thread,
             };
             found.texts.push(((room.to_owned(), thread), text));
         }
     }
+}
+
+/// The thread of a file: the queue keeps what a file belongs to beside its message (`beside`, the
+/// SDK's `extra_content`), and puts both together as they are sent. See `rooms::to_send::relation`.
+fn thread_beside(beside: Option<&serde_json::Map<String, serde_json::Value>>) -> Option<String> {
+    let place = beside?.get("m.relates_to")?;
+    let thread = place.get("event_id")?.as_str()?;
+    let known = place.get("rel_type")? == "m.thread" && <&EventId>::try_from(thread).is_ok();
+    known.then(|| thread.to_owned())
 }
 
 fn caption(text: Option<&str>) -> Option<String> {
@@ -1115,15 +1128,23 @@ fn waiting(requests: Vec<QueuedRequest>, dependents: Vec<DependentQueuedRequest>
             id,
             at,
             what,
+            thread: None,
             reactions: 0,
         });
     };
     for request in requests {
         let at = request.created_at;
         match request.kind {
-            QueuedRequestKind::Event { content, .. } => {
-                add(&mut all, request.transaction_id, at, What::of(&content));
-            }
+            QueuedRequestKind::Event {
+                content,
+                extra_content,
+            } => all.push(Waiting {
+                id: request.transaction_id,
+                at,
+                what: What::of(&content),
+                thread: thread_beside(extra_content.as_ref()),
+                reactions: 0,
+            }),
             QueuedRequestKind::MediaUpload { related_to, .. } => {
                 if !all.iter().any(|one| one.id == related_to) {
                     add(&mut all, related_to, at, What::Counted(Kind::File));
@@ -1142,12 +1163,18 @@ fn waiting(requests: Vec<QueuedRequest>, dependents: Vec<DependentQueuedRequest>
         let its =
             |all: &[Waiting], id: &OwnedTransactionId| all.iter().position(|one| one.id == *id);
         match dependent.kind {
-            DependentQueuedRequestKind::FinishUpload { local_echo, .. } => {
-                match its(&all, &own) {
-                    Some(file) => all[file].what = What::Message(local_echo),
+            DependentQueuedRequestKind::FinishUpload {
+                local_echo,
+                extra_content,
+                ..
+            } => {
+                let file = its(&all, &own).unwrap_or_else(|| {
                     // Its uploads are done.
-                    None => add(&mut all, own, at, What::Message(local_echo)),
-                }
+                    add(&mut all, own, at, What::Counted(Kind::File));
+                    all.len() - 1
+                });
+                all[file].what = What::Message(local_echo);
+                all[file].thread = thread_beside(extra_content.as_ref());
             }
             DependentQueuedRequestKind::UploadFileOrThumbnail { related_to, .. } => {
                 if its(&all, &related_to).is_none() {
