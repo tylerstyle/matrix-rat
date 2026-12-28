@@ -22,7 +22,7 @@ use matrix_sdk::ruma::{EventId, MilliSecondsSinceUnixEpoch, OwnedEventId};
 use matrix_sdk::{Client, Room, RoomState};
 
 use super::convert::day_label;
-use super::direct::{NotSent, Way};
+use super::direct::{NotSent, Unsaid, Way};
 use super::manage;
 use super::safety::IgnoredSet;
 use super::{on_server, requests, search};
@@ -680,10 +680,12 @@ pub(super) async fn forward_message(
 /// which is to be sent (`what` could not be done): as it is, others than the people of the room
 /// might read it. (Of a text the SDK asks the same by itself before it sends it.)
 async fn encrypts(way: &Way, to_room: &Room, what: &'static str) -> Result<bool, String> {
-    let asking = on_server::encrypted(to_room);
-    let said = way.ask(to_room, requests::STEP, what, asking).await?;
-    said.ok_or_else(|| {
-        format!("Could not {what}: the server does not say whether that room is encrypted.")
+    let said = way.door.encrypted(to_room, on_server::ENCRYPTED).await;
+    said.map_err(|unsaid| match unsaid {
+        Unsaid::Blocked(_) => unsaid.told(what),
+        Unsaid::Late | Unsaid::Failed(_) => {
+            format!("Could not {what}: the server does not say whether that room is encrypted.")
+        }
     })
 }
 
@@ -1781,6 +1783,30 @@ mod tests {
             let why = format!("Could not forward that {what}: another tab is in use");
             assert_eq!(not_sent.text, why);
         }
+    }
+
+    /// Nor does anybody ask it while the page is paused.
+    #[tokio::test]
+    async fn the_end_of_a_pause_comes_before_the_question_whether_a_room_is_encrypted() {
+        use super::super::spaces::fake;
+        use matrix_sdk::ruma::room_id;
+        use serde_json::json;
+
+        let none = fake::Reply::Status(404, r#"{"errcode":"M_NOT_FOUND","error":"none"}"#.into());
+        let asks = |request: &fake::Request| request.path.contains("/state/m.room.encryption");
+        let answer = Box::new(move |request: &_| asks(request).then(|| none.clone()));
+        let rooms = json!({ "join": { "!to:localhost": fake::joined(false, vec![]) } });
+        let server = fake::Server::answering(rooms, answer).await;
+        let client = fake::waiting_client(&server).await;
+        let to = client.get_room(room_id!("!to:localhost")).unwrap();
+        let way = way();
+        way.door.pause();
+        let mut said = std::pin::pin!(super::encrypts(&way, &to, "forward that media"));
+        let waits = tokio::time::timeout(Duration::from_millis(400), said.as_mut()).await;
+        assert!(waits.is_err(), "{waits:?}");
+        assert!(!server.requests().iter().any(asks));
+        way.door.resume(1);
+        assert_eq!(said.await, Ok(false));
     }
 
     /// A picture or a sticker goes as it is into a room that is not encrypted, and nowhere while

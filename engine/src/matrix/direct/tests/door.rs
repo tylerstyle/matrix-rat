@@ -142,17 +142,17 @@ async fn after_the_end_of_the_session_nothing_opens_the_door_again() {
     assert_eq!(stage.door.check_session(), Err(Blocked::Over));
 }
 
-/// A page that wakes up has first its place again and then goes on; or the other way round. Once the
-/// session is over there is nothing to wait for, and no end to it.
+/// A page that wakes up has first its place again and then goes on; or the other way round.
 #[tokio::test]
 async fn the_door_opens_when_the_pause_is_over_and_the_fence_down() {
     let stage = Stage::quick().await;
     let door = &stage.door;
-    assert!(now(pin!(door.opens())).await.is_some());
+    let room = stage.room(OPEN);
+    assert_eq!(now(pin!(door.opens(&room))).await, Some(Ok(())));
     for fence_first in [true, false] {
         stage.handle.arm_write_fence();
         door.pause();
-        let mut opens = pin!(door.opens());
+        let mut opens = pin!(door.opens(&room));
         assert!(now(opens.as_mut()).await.is_none());
         match fence_first {
             true => stage.handle.disarm_write_fence(),
@@ -163,10 +163,55 @@ async fn the_door_opens_when_the_pause_is_over_and_the_fence_down() {
             true => door.resume(1),
             false => stage.handle.disarm_write_fence(),
         }
-        assert!(now(opens).await.is_some(), "{fence_first}");
+        assert_eq!(now(opens).await, Some(Ok(())), "{fence_first}");
     }
-    door.end();
-    assert!(now(pin!(door.opens())).await.is_none());
+}
+
+/// There is nothing to wait for any more then, and no end to it: nobody goes on with what needs a
+/// session, whether they came before the end or after it.
+#[tokio::test]
+async fn the_end_of_the_session_lets_nobody_through_who_waits_for_the_door_to_open() {
+    for fenced in [false, true] {
+        let stage = Stage::quick().await;
+        let door = &stage.door;
+        let room = stage.room(OPEN);
+        door.pause();
+        if fenced {
+            door.resume(1);
+            stage.handle.arm_write_fence();
+        }
+        let mut before = pin!(door.opens(&room));
+        assert!(now(before.as_mut()).await.is_none());
+        door.end();
+        assert!(now(before.as_mut()).await.is_none(), "fenced: {fenced}");
+        door.resume(2);
+        stage.handle.disarm_write_fence();
+        assert!(now(before).await.is_none(), "fenced: {fenced}");
+        assert!(now(pin!(door.opens(&room))).await.is_none());
+    }
+}
+
+/// What waits for a room is in vain once the user has left it. Nobody waits for that to be said if
+/// it is known before.
+#[tokio::test]
+async fn the_door_does_not_open_for_a_room_that_was_left() {
+    for left_before in [true, false] {
+        let stage = Stage::quick().await;
+        let door = &stage.door;
+        let room = stage.room(OPEN);
+        door.pause();
+        let gone = Some(Err(Blocked::NotJoined));
+        if left_before {
+            stage.left.mark(room.room_id());
+            assert_eq!(now(pin!(door.opens(&room))).await, gone);
+            continue;
+        }
+        let mut opens = pin!(door.opens(&room));
+        assert!(now(opens.as_mut()).await.is_none());
+        stage.left.mark(room.room_id());
+        door.resume(1);
+        assert_eq!(now(opens).await, gone);
+    }
 }
 
 /// What takes its time before it can be sent may begin while the page is paused.

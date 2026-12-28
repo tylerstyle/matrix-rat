@@ -2,6 +2,7 @@
 //! at a stand-in for a server with the sliding sync.
 
 mod drafts;
+mod old_token;
 mod on_a_server;
 
 use std::path::{Path, PathBuf};
@@ -57,6 +58,9 @@ struct Turns {
     /// A login again gets another device than the one it asks for.
     forgets_devices: AtomicBool,
     logins: AtomicUsize,
+    /// It answers the next message, or the next upload of a file, with this status. With a 401
+    /// the session is over, [`Ended::Softly`].
+    refuses_one: Mutex<Option<u16>>,
     /// The messages it took, in order.
     taken: Mutex<Vec<String>>,
 }
@@ -135,6 +139,26 @@ impl Stage {
             if request.method == "GET" && path.contains("/state/m.room.encryption") {
                 let none = json!({ "errcode": "M_NOT_FOUND", "error": "not found" });
                 return Some(Reply::Status(404, none.to_string()));
+            }
+            if fake::asks_for_the_limit(request) {
+                return Some(Reply::Json(fake::UPLOADS.to_owned()));
+            }
+            let is_upload = path.ends_with("/upload") && path.contains("/media/");
+            if (is_message(request) || is_upload)
+                && let Some(status) = now.refuses_one.lock().unwrap().take()
+            {
+                let no = match status {
+                    401 => {
+                        *now.ended.lock().unwrap() = Some(Ended::Softly);
+                        json!({ "errcode": "M_UNKNOWN_TOKEN", "error": "over", "soft_logout": true })
+                    }
+                    _ => json!({ "errcode": "M_FORBIDDEN", "error": "no" }),
+                };
+                return Some(Reply::Status(status, no.to_string()));
+            }
+            if is_upload {
+                let taken = json!({ "content_uri": "mxc://localhost/uploaded" });
+                return Some(Reply::Json(taken.to_string()));
             }
             if is_message(request) {
                 static NEXT: AtomicUsize = AtomicUsize::new(0);

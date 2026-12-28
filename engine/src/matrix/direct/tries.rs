@@ -13,7 +13,7 @@ use std::time::Duration;
 use matrix_sdk::Room;
 use matrix_sdk::ruma::{OwnedTransactionId, TransactionId};
 
-use super::{Blocked, Door, GivenUp, PATIENCE};
+use super::{Blocked, Door, PATIENCE};
 use crate::logsafe;
 use crate::matrix::{MatrixEvent, MatrixEventTx, manage, requests};
 
@@ -182,23 +182,6 @@ impl Way {
         begins.map_err(|blocked| not_through(what, blocked))
     }
 
-    /// Has `asking` answered, which has to be known before something is sent to `room`: within
-    /// `limit`, and not once the write fence is up. Nothing was sent if that comes to nothing.
-    pub(in crate::matrix) async fn ask<T>(
-        &self,
-        room: &Room,
-        limit: Duration,
-        what: &'static str,
-        asking: impl Future<Output = T>,
-    ) -> Result<T, String> {
-        self.begins(room, what)?;
-        let asked = self.door.send(limit, asking).await;
-        asked.map_err(|given_up| match given_up {
-            GivenUp::TimedOut => requests::late(what),
-            GivenUp::Fenced => not_through(what, Blocked::Fenced),
-        })
-    }
-
     /// Has `sending` go out in `room` once it may, within `limit` from then on. `what` is what could
     /// not be done otherwise, `done` what may have been.
     pub(in crate::matrix) async fn send<T>(
@@ -209,11 +192,9 @@ impl Way {
         done: &'static str,
         sending: impl IntoFuture<Output = matrix_sdk::Result<T>>,
     ) -> Result<(), NotSent> {
-        // Otherwise the SDK asks for it as it sends, and where it gets no answer to that, it could
-        // not be told from a message that may be there.
-        let encrypted = room.latest_encryption_state();
-        let encrypted = self.ask(room, requests::STEP, what, encrypted).await?;
-        encrypted.map_err(|err| manage::failed(what, &err).could_not())?;
+        // The SDK does not ask for it any more as it sends.
+        let encrypted = self.door.encrypted(room, requests::STEP).await;
+        encrypted.map_err(|unsaid| unsaid.told(what))?;
         let open = self.door.before_direct(room, PATIENCE).await;
         open.map_err(|blocked| not_through(what, blocked))?;
         match self.door.send(limit, sending.into_future()).await {
@@ -228,7 +209,7 @@ impl Way {
 }
 
 /// For the user, of something that the door did not let out.
-fn not_through(what: &'static str, blocked: Blocked) -> String {
+pub(super) fn not_through(what: &'static str, blocked: Blocked) -> String {
     tracing::warn!(?blocked, "could not {what}");
     format!("Could not {what}: {blocked}")
 }

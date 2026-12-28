@@ -20,7 +20,8 @@
 //! And they are sent through [`Door::send`], which gives them up when the fence goes up: the page
 //! that has the place now would find its stores written to by this one.
 //!
-//! What the user is told if it fails, and what a second try needs then, is in `tries`.
+//! What the user is told if it fails, and what a second try needs then, is in `tries`. Whether a room
+//! is encrypted has to be known before all that, and is asked behind the door, too (`encrypted`).
 //!
 //! The bytes of a big file in the browser go up beside the queue as well (`big_upload`), but not the
 //! message about them. They are not for anybody yet, so they only wait until the door
@@ -55,10 +56,12 @@ use super::requests;
 use crate::rt;
 use crate::time::Instant;
 
+mod encrypted;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests;
 mod tries;
 
+pub(super) use encrypted::Unsaid;
 pub use tries::{Attempt, DirectSend};
 pub(super) use tries::{NotSent, Try, Way};
 
@@ -209,6 +212,18 @@ impl Door {
         )
     }
 
+    /// Open for every room but those that were `left`.
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(super) fn knowing(left: LeftRooms) -> Self {
+        Self::new(
+            None,
+            LateMembers::default(),
+            LateDevices::default(),
+            left,
+            Unfenced::never(),
+        )
+    }
+
     /// Open as long as this `fence` is down.
     #[cfg(all(test, not(target_family = "wasm")))]
     pub(super) fn behind(fence: &watch::Sender<bool>) -> Self {
@@ -300,25 +315,34 @@ impl Door {
         self.0.late_members.is_fenced() || self.0.fence.is_up()
     }
 
-    /// Ends when something may go out in this session, at once or whenever that is. This is for the
+    /// Ends when something may go out in this session, at once or whenever that is, or says that the
+    /// user is not in `room`: at once, or after the wait if they left it meanwhile. This is for the
     /// bytes of a big file: much has been done for them by then, and nobody waits for them at the
     /// other end. A page that wakes up goes on with them before it has its place again, so they are
     /// not refused then.
     ///
-    /// It never ends once the session is over: whoever waits here is stopped with the session.
-    pub(super) async fn opens(&self) {
+    /// It never ends once the session is over: whoever waits here is stopped with the session. And
+    /// it relies on [`Unfenced`] for the end of the fence: whoever takes down the fence of the whole
+    /// page takes down the worker's after it, which wakes those who wait.
+    pub(super) async fn opens(&self, room: &Room) -> Result<(), Blocked> {
+        self.check_room(room)?;
         let mut session = self.0.session.subscribe();
         // (An error would mean that the door is gone, which this holds.)
         while session.wait_for(Session::goes_on).await.is_ok() && self.is_fenced() {
             let fence = self.0.fence.clone();
             fence.while_fenced(|| self.is_fenced()).await;
         }
+        self.check_room(room)
     }
 
     /// Whether something may go out in `room` now: for what is sent in the clear, or by the SDK in
     /// steps of its own.
     pub(super) fn check_live(&self, room: &Room) -> Result<(), Blocked> {
         self.check_session()?;
+        self.check_room(room)
+    }
+
+    fn check_room(&self, room: &Room) -> Result<(), Blocked> {
         if room.state() == RoomState::Joined && !self.0.left.gone(room) {
             Ok(())
         } else {

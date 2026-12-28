@@ -9,10 +9,12 @@ use std::fmt;
 use std::time::Duration;
 
 use matrix_sdk::ruma::UserId;
-use matrix_sdk::ruma::api::client::state::get_state_event_for_key::v3::Request;
+use matrix_sdk::ruma::api::client::state::get_state_event_for_key::v3::{
+    Request, Response, StateEventFormat,
+};
 use matrix_sdk::ruma::api::error::ErrorKind;
 use matrix_sdk::ruma::events::room::member::RoomMemberEventContent;
-use matrix_sdk::ruma::events::{AnyStateEventContent, StateEventType};
+use matrix_sdk::ruma::events::{AnyStateEvent, AnyStateEventContent, StateEventType};
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::{HttpError, Room};
 
@@ -56,8 +58,8 @@ impl fmt::Debug for NoState {
     }
 }
 
-/// How long the server gets to say whether a room is encrypted: windows wait for it.
-const ENCRYPTED: Duration = Duration::from_secs(5);
+/// How long the server gets to say whether a room is encrypted: windows and files wait for it.
+pub(super) const ENCRYPTED: Duration = Duration::from_secs(5);
 
 /// Whether `room` is encrypted, or `None` where nobody says. The server is only asked about
 /// a room of which the store does not know it, as just after joining.
@@ -79,8 +81,25 @@ pub(super) async fn state(
     limit: Duration,
 ) -> Result<Raw<AnyStateEventContent>, NoState> {
     let request = Request::new(room.room_id().to_owned(), kind, key.to_owned());
+    Ok(answer(room, request, limit).await?.into_content())
+}
+
+/// The state event `kind` with the state key `key` in `room`, whole: who sent it is not in its
+/// content.
+pub(super) async fn event(
+    room: &Room,
+    kind: StateEventType,
+    key: &str,
+    limit: Duration,
+) -> Result<Raw<AnyStateEvent>, NoState> {
+    let mut request = Request::new(room.room_id().to_owned(), kind, key.to_owned());
+    request.format = StateEventFormat::Event;
+    Ok(answer(room, request, limit).await?.into_event())
+}
+
+async fn answer(room: &Room, request: Request, limit: Duration) -> Result<Response, NoState> {
     match rt::timeout(limit, room.client().send(request)).await {
-        Ok(Ok(answer)) => Ok(answer.into_content()),
+        Ok(Ok(answer)) => Ok(answer),
         Ok(Err(err)) if err.client_api_error_kind() == Some(&ErrorKind::NotFound) => {
             Err(NoState::NotThere(err))
         }
