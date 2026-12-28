@@ -4,7 +4,6 @@
 
 use std::collections::HashMap;
 
-use super::big_upload::WaitsFor;
 use super::{App, ComposeMode};
 use crate::action::Pane;
 use crate::clipboard::TempPicture;
@@ -23,15 +22,19 @@ use crate::upload::{self, Chosen, Source};
 /// against this cap.
 pub(crate) const BROWSER_MAX_PENDING_BYTES: u64 = 32 * 1024 * 1024;
 
-/// How many sends with files on this machine's disk the worker is handed at a time: as many as
-/// it reads files at a time (`user_fs::MAX_WORKER_USER_FS`, for memory and threads). A further
-/// one waits for its turn ([`App::pump_turns`]).
+/// How many files the worker reads from this machine's disk at a time
+/// (`user_fs::MAX_WORKER_USER_FS`, for memory and threads). The files of a further send are
+/// shown as on their way until they are read.
 const SENDS_READ: usize = 4;
 #[cfg(not(target_family = "wasm"))]
 const _: () = assert!(SENDS_READ == crate::user_fs::MAX_WORKER_USER_FS);
 
-/// How many sends may wait for their turn. One more is refused, and stays in the composer.
-const MAX_WAITING_SENDS: usize = 16;
+/// How many sends with files on this machine's disk may be with the worker, read or waiting for
+/// that: each reads one file at a time, and no more may stand in its line. One more is refused,
+/// and stays in the composer.
+const MAX_SENDS_OUT: usize = 16;
+#[cfg(not(target_family = "wasm"))]
+const _: () = assert!(MAX_SENDS_OUT == crate::user_fs::MAX_IN_LINE);
 const TOO_MANY_SENDS: &str =
     "Too many files are waiting to be sent; your files and message are kept";
 
@@ -369,13 +372,10 @@ impl AttachState {
         waiting.filter(|file| self.voice(file).is_none()).count() + self.reading_files
     }
 
-    /// Whether the worker may be handed one more send with files on the disk.
-    fn may_read_more(&self) -> bool {
-        self.handed
-            .values()
-            .filter(|send| send.reads_disk())
-            .count()
-            < SENDS_READ
+    /// How many sends with files on the disk the worker was handed and has not answered.
+    fn read_from_disk(&self) -> usize {
+        let handed = self.handed.values();
+        handed.filter(|send| send.reads_disk()).count()
     }
 
     /// A send was handed to the worker and not answered yet.
@@ -1302,7 +1302,7 @@ impl App {
             return;
         }
         // Before any of it leaves the composer.
-        if on_disk(&files) && self.big_uploads.waiting_turns() >= MAX_WAITING_SENDS {
+        if on_disk(&files) && self.attach.read_from_disk() >= MAX_SENDS_OUT {
             self.show_toast(TOO_MANY_SENDS);
             return;
         }
@@ -1388,21 +1388,18 @@ impl App {
                         scope.clone(),
                         handed_text,
                     );
-                    // Behind the sends that wait already, or while as many are being read
-                    // as may be at a time, one with files on the disk waits for its turn.
-                    let waits_for = match last_upload {
-                        Some(upload) => Some(WaitsFor::Upload(upload)),
-                        None if on_disk(&group)
-                            && (self.big_uploads.waiting_turns() > 0
-                                || !self.attach.may_read_more()) =>
-                        {
-                            Some(WaitsFor::Turn)
-                        }
-                        None => None,
-                    };
-                    if let Some(waits_for) = waits_for {
+                    // One behind a big upload waits for that. One with files on the disk that
+                    // the worker is not going to read at once is shown until it does.
+                    let behind = on_disk(&group) && self.attach.read_from_disk() >= SENDS_READ;
+                    if last_upload.is_some() || behind {
                         self.defer_small_send(
-                            waits_for, send_id, &scope, group, outgoing, cap, rep,
+                            last_upload,
+                            send_id,
+                            &scope,
+                            group,
+                            outgoing,
+                            cap,
+                            rep,
                         );
                     } else {
                         self.send_matrix(MatrixCmd::SendFiles {
@@ -1479,22 +1476,8 @@ impl App {
         }
     }
 
-    /// Hands the worker the sends that wait for their turn, in the order they were sent, as
-    /// long as it may be handed one. Called wherever a send is settled or cancelled.
-    pub(super) fn pump_turns(&mut self) {
-        // What it was handed while it crashes would only come back.
-        if self.worker_crashing {
-            return;
-        }
-        while self.attach.may_read_more()
-            && let Some(item) = self.big_uploads.take_next_turn()
-        {
-            self.dispatch_deferred_send(item);
-        }
-    }
-
     /// Dispatches a deferred `SendFiles` batch once its preceding big upload settles
-    /// (`H3-2`, `uploads N1`), or its turn has come. Sends directly on `self.matrix` without
+    /// (`H3-2`, `uploads N1`), or at once where none does. Sends directly on `self.matrix` without
     /// passing through `send_matrix` -> `in_thread` so the batch always lands in the room or
     /// thread it was originally picked in.
     pub(super) fn dispatch_deferred_send(&mut self, item: super::big_upload::DeferredSend) {
@@ -3447,49 +3430,50 @@ mod tests {
         );
     }
 
-    /// Four sends are being read from the disk: the fifth waits for its turn, and is not
-    /// handed to the worker, which would refuse it. Those that wait go in the order they were
-    /// sent, whatever room they are from, each as soon as one before it is through.
+    /// The worker gets a send at once also while it reads as many files as it can: what is
+    /// written after it must not overtake it. The files of such a one are shown until each is
+    /// in the send queue, and are noted as on their way before the worker hears of the send.
     #[test]
-    fn a_fifth_send_is_not_handed_over_while_four_are_read() {
+    fn a_fifth_send_is_handed_over_at_once_and_shown_until_it_is_read() {
         let scratch = Scratch::new("app-fifth-send");
         let (mut app, mut commands) = connected();
-        let sends: Vec<u64> = (1..=5)
-            .map(|n| send_files(&mut app, &scratch, &[&format!("clip-{n}.bin")], ""))
-            .collect();
+        for n in 1..=4 {
+            send_files(&mut app, &scratch, &[&format!("clip-{n}.bin")], "");
+        }
         assert_eq!(sent(&mut commands).len(), 4);
-        assert_eq!(
-            stand_ins(&app),
-            [("📎 clip-5.bin · 5 B".to_owned(), "◌ waiting".to_owned())]
-        );
-        let shown = screen(&mut app, 80, 24);
-        assert!(shown.contains("◌ waiting"), "{shown}");
-        // A sixth, in another room, with two files, and a caption.
-        app.open_room(1);
-        let sixth = send_files(&mut app, &scratch, &["one.txt", "two.txt"], "both");
-        assert_eq!(stand_ins(&app).len(), 2);
-        assert!(app.composer.is_empty() && names(&app).is_empty());
-        assert!(sent(&mut commands).is_empty());
-        // The third is through: the fifth goes, to its own room.
-        app.on_matrix(MatrixEvent::FilesSent(sends[2]));
-        let gone = sent(&mut commands);
-        assert_eq!(gone.len(), 1);
-        assert_eq!(gone[0].0, "!a");
-        assert_eq!(gone[0].1, [scratch.0.join("clip-5.bin")]);
-        // The first is refused, and so through as well: the sixth goes.
-        app.on_matrix(MatrixEvent::FilesNotSent {
-            send: sends[0],
-            reason: "clip-1.bin does not exist".to_owned(),
-        });
-        let gone = sent(&mut commands);
-        assert_eq!(gone.len(), 1);
-        assert_eq!(gone[0].0, "!b");
-        assert!(gone[0].2.is_some());
+        assert!(stand_ins(&app).is_empty());
+        let fifth = send_files(&mut app, &scratch, &["one.txt", "two.txt"], "both");
+        type_text(&mut app, "after it");
+        app.on_event(key(KeyCode::Enter));
+        let order: Vec<&str> = std::iter::from_fn(|| commands.try_recv().ok())
+            .filter_map(|command| match command {
+                MatrixCmd::BigUpload(crate::matrix::BigUploadCmd::Waiting { files, .. }) => {
+                    assert_eq!(files.len(), 2);
+                    Some("noted")
+                }
+                MatrixCmd::SendFiles {
+                    send,
+                    caption,
+                    noted,
+                    ..
+                } => {
+                    assert_eq!((send, noted.len()), (fifth, 2));
+                    assert!(caption.is_some());
+                    Some("files")
+                }
+                MatrixCmd::Send { .. } => Some("text"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(order, ["noted", "files", "text"]);
         // Being read now, each is shown until it is in the send queue.
+        assert!(app.composer.is_empty() && names(&app).is_empty());
         let label = |app: &App| -> Vec<String> {
             stand_ins(app).into_iter().map(|(_, label)| label).collect()
         };
         assert_eq!(label(&app), ["◌ sending", "◌ sending"]);
+        let shown = screen(&mut app, 80, 24);
+        assert!(shown.contains("◌ sending"), "{shown}");
         app.timeline.selected = Some(app.messages().len() - 1);
         assert!(!app.selected_big_upload_running());
         let facts = crate::menu::MessageFacts {
@@ -3503,64 +3487,62 @@ mod tests {
             toast(&app),
             "This file is being read; it can be cancelled after that"
         );
-        told_of(&mut app, sixth, 0, None);
+        told_of(&mut app, fifth, 0, None);
         assert_eq!(
             stand_ins(&app),
             [("📎 two.txt · 5 B".to_owned(), "◌ sending".to_owned())]
         );
-        told_of(&mut app, sixth, 1, Some("two.txt does not exist"));
+        told_of(&mut app, fifth, 1, Some("two.txt does not exist"));
         assert!(stand_ins(&app).is_empty());
         assert_eq!(names(&app), ["two.txt"]);
-        app.on_matrix(MatrixEvent::FilesSent(sixth));
+        app.on_matrix(MatrixEvent::FilesSent(fifth));
         assert!(sent(&mut commands).is_empty());
     }
 
-    /// Del on a file that waits for its turn takes it out of its send, and with the last one
-    /// the caption is back in the composer. The sends behind it keep their order.
+    /// The answer about a whole send takes its stand-ins away, also if the worker told of none
+    /// of its files.
     #[test]
-    fn a_send_that_waits_for_its_turn_can_be_cancelled() {
-        let scratch = Scratch::new("app-turn-cancel");
-        let (mut app, mut commands) = connected();
-        let first = send_files(&mut app, &scratch, &["1.txt"], "");
-        for n in 2..=4 {
+    fn a_send_that_comes_back_whole_leaves_no_stand_in() {
+        let scratch = Scratch::new("app-fifth-back");
+        let (mut app, _commands) = connected();
+        for n in 1..=4 {
             send_files(&mut app, &scratch, &[&format!("{n}.txt")], "");
         }
-        send_files(&mut app, &scratch, &["5a.txt", "5b.txt"], "the fifth");
-        send_files(&mut app, &scratch, &["6.txt"], "");
-        assert_eq!(sent(&mut commands).len(), 4);
-        for left in [2, 1] {
-            let at = app.messages().iter().position(|m| m.local.is_some());
-            app.timeline.selected = at;
-            assert!(app.selected_big_upload_running());
-            app.perform(Action::Delete);
-            assert_eq!(stand_ins(&app).len(), left);
-        }
+        let fifth = send_files(&mut app, &scratch, &["5.txt"], "the fifth");
+        assert_eq!(stand_ins(&app).len(), 1);
+        app.on_matrix(MatrixEvent::FilesNotSent {
+            send: fifth,
+            reason: "5.txt does not exist".to_owned(),
+        });
+        assert!(stand_ins(&app).is_empty());
+        assert_eq!(names(&app), ["5.txt"]);
         assert_eq!(app.composer.text(), "the fifth");
-        assert!(toast(&app).starts_with("5b.txt: upload cancelled"));
-        app.on_matrix(MatrixEvent::FilesSent(first));
-        let gone = sent(&mut commands);
-        assert_eq!(gone.len(), 1);
-        assert_eq!(gone[0].1, [scratch.0.join("6.txt")]);
     }
 
-    /// Only so many sends may wait. One more is refused, and stays in the composer.
+    /// Only so many sends may be out. One more is refused, and stays in the composer until one
+    /// of them is through.
     #[test]
     fn a_send_too_many_stays_in_the_composer() {
-        let scratch = Scratch::new("app-turns-full");
+        let scratch = Scratch::new("app-sends-full");
         let (mut app, mut commands) = connected();
-        for n in 0..SENDS_READ + MAX_WAITING_SENDS {
+        let first = send_files(&mut app, &scratch, &["first.txt"], "");
+        for n in 1..MAX_SENDS_OUT {
             send_files(&mut app, &scratch, &[&format!("{n}.txt")], "");
         }
         assert!(names(&app).is_empty());
-        assert_eq!(app.big_uploads.waiting_turns(), MAX_WAITING_SENDS);
+        assert_eq!(sent(&mut commands).len(), MAX_SENDS_OUT);
         send_files(&mut app, &scratch, &["more.txt"], "and this");
         assert_eq!(names(&app), ["more.txt"]);
         assert_eq!(app.composer.text(), "and this");
         assert_eq!(toast(&app), TOO_MANY_SENDS);
-        assert_eq!(sent(&mut commands).len(), SENDS_READ);
+        assert!(sent(&mut commands).is_empty());
+        app.on_matrix(MatrixEvent::FilesSent(first));
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(sent(&mut commands).len(), 1);
+        assert!(names(&app).is_empty() && app.composer.is_empty());
     }
 
-    /// The connection restarts while a send waits: it is back in the composer with its
+    /// The connection restarts while a send waits to be read: it is back in the composer with its
     /// caption, and the next session, which finds it noted, does not tell of it as lost. Of
     /// another file it does.
     #[test]
@@ -3595,44 +3577,26 @@ mod tests {
         assert!(toast(&app).contains("5.txt (5 B)"), "{}", toast(&app));
     }
 
-    /// A room is left while a send to it waits: nothing of it goes, and those behind do.
+    /// A room is left while a send to it is not read yet: it is shown no more, and those of
+    /// other rooms are.
     #[test]
-    fn a_waiting_send_goes_with_its_room() {
-        let scratch = Scratch::new("app-turn-room-gone");
-        let (mut app, mut commands) = connected();
+    fn a_send_that_is_not_read_yet_is_not_shown_once_its_room_is_gone() {
+        let scratch = Scratch::new("app-fifth-room-gone");
+        let (mut app, _commands) = connected();
         app.open_room(1);
-        let first = send_files(&mut app, &scratch, &["1.txt"], "");
-        for n in 2..=4 {
+        for n in 1..=4 {
             send_files(&mut app, &scratch, &[&format!("{n}.txt")], "");
         }
         app.open_room(0);
         send_files(&mut app, &scratch, &["alpha.txt"], "");
+        assert_eq!(stand_ins(&app).len(), 1);
         app.open_room(1);
         send_files(&mut app, &scratch, &["beta.txt"], "");
-        let mut noted = Vec::new();
-        while let Ok(command) = commands.try_recv() {
-            if let MatrixCmd::BigUpload(crate::matrix::BigUploadCmd::Waiting { room_id, files }) =
-                command
-                && room_id == "!a"
-            {
-                noted.extend(files.into_iter().map(|file| file.upload));
-            }
-        }
-        assert_eq!(noted.len(), 1);
         app.forget_big_uploads("!a");
-        // Its note goes as well: the next start does not tell of it.
-        let forgotten =
-            std::iter::from_fn(|| commands.try_recv().ok()).find_map(|command| match command {
-                MatrixCmd::BigUpload(crate::matrix::BigUploadCmd::Forget { uploads }) => {
-                    Some(uploads)
-                }
-                _ => None,
-            });
-        assert_eq!(forgotten, Some(noted));
-        app.on_matrix(MatrixEvent::FilesSent(first));
-        let gone = sent(&mut commands);
-        assert_eq!(gone.len(), 1);
-        assert_eq!(gone[0].1, [scratch.0.join("beta.txt")]);
+        assert_eq!(stand_ins(&app).len(), 1);
+        app.open_room(0);
+        app.show_big_uploads();
+        assert!(stand_ins(&app).is_empty());
     }
 
     /// Files that were refused, that wait, are being read or came back after a restart leave
@@ -3658,8 +3622,7 @@ mod tests {
         assert!(app.attach.back.is_some());
         check(&app);
         app.on_matrix(MatrixEvent::FilesSent(first));
-        assert_eq!(app.big_uploads.waiting_turns(), 1);
-        assert!(format!("{:?}", app.big_uploads).contains("read_now: 1"));
+        assert!(format!("{:?}", app.big_uploads).contains("read_now: 2"));
         check(&app);
         app.return_handed_files_on_restart();
         assert!(format!("{:?}", app.big_uploads).contains("not_lost: 2"));

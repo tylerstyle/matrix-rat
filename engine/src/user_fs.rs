@@ -48,8 +48,8 @@ use crate::time::Instant;
 pub(crate) const MAX_WORKER_USER_FS: usize = 4;
 
 /// The most reads that wait for a slot ([`run_user_path_read_in_turn`]). The app hands the
-/// worker no more sends at a time than there are slots, and each reads one file at a time.
-const MAX_IN_LINE: usize = 4 * MAX_WORKER_USER_FS;
+/// worker no more sends than this at a time, and each reads one file at a time.
+pub(crate) const MAX_IN_LINE: usize = 4 * MAX_WORKER_USER_FS;
 
 /// How long a read waits for a slot while all of them are held by reads given up on. Such a
 /// read ends at its next chunk, if its disk still answers; else it holds its slot until the
