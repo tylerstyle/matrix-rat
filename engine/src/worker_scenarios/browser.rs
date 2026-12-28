@@ -597,7 +597,7 @@ async fn says_so_and_sends(cast: &Cast, app: &mut App) -> Result<String, String>
     });
     let (id, waited) = shows(app, WAITS, false).await?;
     app.worker.send(MatrixCmd::OpenRoom {
-        room_id: id,
+        room_id: id.clone(),
         generation: 1,
     });
     let (mut is_draft, mut there) = (None, Vec::new());
