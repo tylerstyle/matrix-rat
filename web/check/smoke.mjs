@@ -6987,12 +6987,14 @@ if (part("kb")) {
   await kb.key("Escape", "Escape", 27);
   await kb.waitGone("Question", 5000);
   const isProse = (f) => f.autocorrect === "on" && f.spellcheck === "true" && f.autocapitalize === "sentences";
-  ok("OnePlus O5: a tap on a field's label (Create a room: Topic, Name; the poll: Answer 1, Question) focuses #field-line with prose attrs",
+  // A name is not corrected: a keyboard does that at Enter, unseen.
+  const isName = (f) => f.autocorrect === "off" && f.spellcheck === "false" && f.autocapitalize === "sentences";
+  ok("OnePlus O5: a tap on a field's label (Create a room: Topic, Name; the poll: Answer 1, Question) focuses #field-line with prose attrs, those of a name for Name",
     o5Room && o5Topic.blurred && o5Topic.active === "field-line" && o5Topic.placeholder === "Topic" && isProse(o5Topic) &&
-    o5Name.blurred && o5Name.active === "field-line" && o5Name.placeholder === "Name" && isProse(o5Name) &&
+    o5Name.blurred && o5Name.active === "field-line" && o5Name.placeholder === "Name" && isName(o5Name) &&
     o5Poll && o5Answer.blurred && o5Answer.active === "field-line" && o5Answer.placeholder === "Answer" && isProse(o5Answer) &&
     o5Question.blurred && o5Question.active === "field-line" && o5Question.placeholder === "Question" && isProse(o5Question),
-    `topic=${o5Topic.active}/${o5Topic.placeholder}/${o5Topic.autocorrect}, name=${o5Name.active}/${o5Name.placeholder}, answer=${o5Answer.active}/${o5Answer.placeholder}, question=${o5Question.active}/${o5Question.placeholder}`);
+    `topic=${o5Topic.active}/${o5Topic.placeholder}/${o5Topic.autocorrect}, name=${o5Name.active}/${o5Name.placeholder}/${o5Name.autocorrect}, answer=${o5Answer.active}/${o5Answer.placeholder}, question=${o5Question.active}/${o5Question.placeholder}`);
 
   // Fix 1 (Report C): at OnePlus geometry (384x725, 15px, 41 cols, 25-col composer box),
   // a full 25-char line "Select these words please" must NOT wrap onto line 2 or scroll
@@ -28106,6 +28108,29 @@ if (sessionUrl && part("new-chat")) {
       await insert(" anybody");
       closed.goesOn = await page.waitFor((t) => t.includes("not for anybody") && !t.includes("your message"),
         "typing on takes the question back", 5000);
+      // Two quick taps by finger on Esc of the key bar only ask: the page brings each as the key
+      // it stands for, not as a click. (On a busy machine they may come too far apart to be a
+      // double tap: then once more.)
+      const twice = { ms: Infinity };
+      for (let i = 0; i < 5 && twice.ms > 600; i++) {
+        await sleep(800);
+        const esc = (await page.keybarState()).keys?.esc;
+        if (!esc) break;
+        const from = Date.now();
+        await page.tap(esc[0], esc[1], touchId++);
+        await sleep(60);
+        await page.tap(esc[0], esc[1], touchId++);
+        twice.ms = Date.now() - from;
+        twice.asks = await asksAgain();
+        await sleep(400);
+        twice.kept = (await page.text()).includes("not for anybody");
+        await insert(" yet");
+        twice.goesOn = await page.waitFor((t) => t.includes(" yet") && !t.includes("your message"),
+          "typing on takes the question back once more", 5000);
+        if (!twice.kept) break;
+      }
+      ok("new-chat: two quick taps by finger on Esc of the key bar ask before the message goes, and keep it",
+        twice.ms <= 600 && all({ asks: twice.asks, kept: twice.kept, goesOn: twice.goesOn }), JSON.stringify(twice));
       // The phone's Back, twice: the first asks, and what the second closes is there by then.
       const phoneBack = () => page.eval("window.__mrCloseWatcherSpy.watchers.at(-1).requestClose()");
       const watchers = () => page.eval(`(() => {

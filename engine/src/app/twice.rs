@@ -5,7 +5,8 @@
 use super::App;
 use super::held::Window;
 use super::question::About;
-use crate::input::{MouseButton, MouseEvent, MouseEventKind};
+use crate::input::{InputEvent, MouseButton, MouseEvent, MouseEventKind};
+use crate::keybar::BarKey;
 use crate::modal::{LoginForm, Modal};
 use crate::time::Instant;
 use crate::ui::hit::HitId;
@@ -41,6 +42,8 @@ pub(super) struct Clicks {
     last: Option<Click>,
     /// A notice asks to do the same once more, since that click.
     once_more: bool,
+    /// It was on the key bar, and the key that it stands for is still to come.
+    is_a_key: bool,
 }
 
 impl Clicks {
@@ -50,8 +53,9 @@ impl Clicks {
     pub(super) fn reset_session(&mut self) {
         let Self {
             last,
-            // It names nothing.
+            // They name nothing.
             once_more: _,
+            is_a_key: _,
         } = self;
         if let Some(click) = last {
             click.question = None;
@@ -84,10 +88,21 @@ impl App {
     /// Whether `mouse` is the second one of a double click whose first one asked something: it
     /// goes nowhere.
     pub(super) fn is_second_click(&self, mouse: &MouseEvent) -> bool {
+        is_click(mouse) && self.is_second_at(mouse.column, mouse.row)
+    }
+
+    /// The same for a tap on `key` of the key bar, which the page brings as the key it stands
+    /// for ([`Self::press_bar_key`]).
+    pub(super) fn is_second_tap(&self, key: BarKey) -> bool {
+        let at = self.hits.rect_of(HitId::KeyBar(key));
+        at.is_some_and(|at| self.is_second_at(at.x, at.y))
+    }
+
+    fn is_second_at(&self, column: u16, row: u16) -> bool {
         let Some(last) = &self.clicks.last else {
             return false;
         };
-        if !is_click(mouse) || last.at.elapsed() >= GUARD {
+        if last.at.elapsed() >= GUARD {
             return false;
         }
         // At what was clicked, or in a notice; or else in a window or on a page that opened.
@@ -99,14 +114,13 @@ impl App {
         // On the same button, however long it is, or in the same cell if there is another one
         // now. Where another window has opened nothing is as it was, and the finger may have
         // moved a little. (But for the key bar, which stays: another key there is meant.)
-        let on = self.hits.at(mouse.column, mouse.row);
+        let on = self.hits.at(column, row);
         let on_the_bar = matches!(on, Some(HitId::KeyBar(_)));
         let (columns, rows) = match elsewhere && !on_the_bar {
             true => BESIDE,
             false => (0, 0),
         };
-        let there =
-            last.column.abs_diff(mouse.column) <= columns && last.row.abs_diff(mouse.row) <= rows;
+        let there = last.column.abs_diff(column) <= columns && last.row.abs_diff(row) <= rows;
         asked && (there || (on.is_some() && on == last.on))
     }
 
@@ -115,18 +129,37 @@ impl App {
         if !is_click(&mouse) {
             return self.on_mouse(mouse);
         }
-        let click = Click {
-            column: mouse.column,
-            row: mouse.row,
-            on: self.hits.at(mouse.column, mouse.row),
-            at: Instant::now(),
-            question: self.asks_again(),
-            window: self.window_open(),
-        };
+        let click = self.click_at(mouse.column, mouse.row);
         self.clicks.once_more = false;
         self.on_mouse(mouse);
         // (Only now: on the key bar the click was a key, too.)
         self.clicks.last = Some(click);
+    }
+
+    fn click_at(&self, column: u16, row: u16) -> Click {
+        Click {
+            column,
+            row,
+            on: self.hits.at(column, row),
+            at: Instant::now(),
+            question: self.asks_again(),
+            window: self.window_open(),
+        }
+    }
+
+    /// Remembers a tap on `key` of the key bar as the click it is, `is_a_key` if the key that it
+    /// stands for comes now.
+    pub(super) fn note_bar_tap(&mut self, key: BarKey, is_a_key: bool) {
+        let at = self.hits.rect_of(HitId::KeyBar(key));
+        self.clicks.last = at.map(|at| self.click_at(at.x, at.y));
+        self.clicks.once_more = false;
+        self.clicks.is_a_key = is_a_key;
+    }
+
+    /// Whether `event` is the key that the last tap on the key bar stands for. To be asked of
+    /// each, also of one that goes nowhere: the next key is another one.
+    pub(super) fn is_bar_tap(&mut self, event: &InputEvent) -> bool {
+        matches!(event, InputEvent::Key(_)) && std::mem::take(&mut self.clicks.is_a_key)
     }
 
     /// A key was pressed: the next click is no second one of a double click.
@@ -154,7 +187,11 @@ fn is_click(mouse: &MouseEvent) -> bool {
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]
-crate::app::fresh::fields!(Clicks { last, once_more });
+crate::app::fresh::fields!(Clicks {
+    last,
+    once_more,
+    is_a_key
+});
 
 #[cfg(test)]
 mod tests {

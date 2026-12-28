@@ -735,6 +735,17 @@ pub const fn attrs_for_phone(
             spellcheck: "true",
             suppress_password_managers: false,
         },
+        TextKind::Line(LineKind::Name) => FieldAttrs {
+            element: FieldElement::LineInput,
+            input_type: "text",
+            input_mode: "text",
+            enter_key_hint,
+            autocomplete: "off",
+            autocapitalize: "sentences",
+            autocorrect: "off",
+            spellcheck: "false",
+            suppress_password_managers: false,
+        },
         TextKind::Line(LineKind::Identifier) => FieldAttrs {
             element: FieldElement::LineInput,
             input_type: "text",
@@ -1675,6 +1686,19 @@ mod tests {
         assert_eq!(prose.spellcheck, "true");
         assert!(!prose.suppress_password_managers);
 
+        // A keyboard corrects the last word at Enter, unseen: not in a name.
+        let name = attrs_for(TextKind::Line(LineKind::Name), EnterHint::Done);
+        assert_eq!(name.autocorrect, "off");
+        assert_eq!(name.spellcheck, "false");
+        assert_eq!(
+            FieldAttrs {
+                autocorrect: "on",
+                spellcheck: "true",
+                ..name
+            },
+            prose
+        );
+
         let ident = attrs_for(TextKind::Line(LineKind::Identifier), EnterHint::Go);
         assert_eq!(ident.element, FieldElement::LineInput);
         assert_eq!(ident.input_type, "text");
@@ -1786,6 +1810,7 @@ mod tests {
             LineKind::Search,
             LineKind::Username,
             LineKind::Prose,
+            LineKind::Name,
             LineKind::Identifier,
         ] {
             let attrs = attrs_for(TextKind::Line(kind), EnterHint::Go);
@@ -2543,7 +2568,7 @@ mod tests {
             true,
         );
         let info_filter = target(TextKind::Line(LineKind::Search), "Filter", true, false);
-        let info_edit = target(TextKind::Line(LineKind::Prose), "Room name", true, true);
+        let info_edit = target(TextKind::Line(LineKind::Name), "Room name", true, true);
         let room_addr = target(TextKind::Line(LineKind::Identifier), "Address", true, false);
         let room_encrypt = target(
             TextKind::Line(LineKind::Identifier),
