@@ -1182,28 +1182,281 @@ _RUST_TOKEN_RE = re.compile(
 )
 
 
-def scan_engine_ui_non_ascii_glyphs() -> set[str]:
-    """Scans non-test UI string/char literals in `engine/src/{ui/,keybar,images/store,manage,modal}`."""
-    src_root = REPO_ROOT / "engine" / "src"
-    paths = sorted((src_root / "ui").glob("*.rs")) + [
-        src_root / "keybar.rs",
-        src_root / "images" / "store.rs",
-        src_root / "manage.rs",
-        src_root / "modal.rs",
-    ]
-    glyphs: set[str] = set()
-    for path in paths:
+def _skip_rust_string_or_comment(src: str, pos: int) -> int | None:
+    """If `src[pos:]` starts a comment, string, raw string, or char literal, returns end index."""
+    n = len(src)
+    ch = src[pos]
+    if ch == "/" and pos + 1 < n:
+        nxt = src[pos + 1]
+        if nxt == "/":
+            nl = src.find("\n", pos + 2)
+            return n if nl == -1 else nl + 1
+        if nxt == "*":
+            depth = 1
+            i = pos + 2
+            while i < n and depth > 0:
+                if src[i] == "/" and i + 1 < n and src[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif src[i] == "*" and i + 1 < n and src[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            return i
+    if ch == '"':
+        i = pos + 1
+        while i < n:
+            if src[i] == "\\":
+                i += 2
+            elif src[i] == '"':
+                return i + 1
+            else:
+                i += 1
+        return n
+    if ch in ("r", "b") or (ch == "c" and pos + 1 < n and src[pos + 1] in ('"', "r")):
+        raw = re.match(r'(?:[bc]?r)(#*)(")', src[pos:])
+        if raw:
+            hashes = raw.group(1)
+            end_marker = '"' + hashes
+            end = src.find(end_marker, pos + raw.end())
+            return n if end == -1 else end + len(end_marker)
+    if ch == "'":
+        # Char literal vs lifetime: check `'x'` or `'\...'`.
+        char_m = re.match(r"'(?:[^'\\\n]|\\(?:['\"\\nrt0]|x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}))'", src[pos:])
+        if char_m:
+            return pos + char_m.end()
+    return None
+
+
+def _eval_cfg_in_production(expr: str) -> bool | None:
+    """Three-valued evaluator for Rust `#[cfg(...)]` with `test=False`, `feature="fuzzing"=False`.
+
+    Returns `False` when the item is never compiled in a production build, `True` when always
+    compiled, and `None` when dependent on another platform/feature predicate (still production).
+    """
+    tokens = re.findall(
+        r'\b(?:all|any|not)\b|[(),=]|"(?:[^"\\]|\\.)*"|[A-Za-z_][A-Za-z0-9_]*',
+        expr,
+    )
+    pos = 0
+
+    def parse_expr() -> bool | None:
+        nonlocal pos
+        if pos >= len(tokens):
+            return None
+        tok = tokens[pos]
+        if tok in ("all", "any", "not") and pos + 1 < len(tokens) and tokens[pos + 1] == "(":
+            pos += 2
+            args: list[bool | None] = []
+            while pos < len(tokens) and tokens[pos] != ")":
+                if tokens[pos] == ",":
+                    pos += 1
+                    continue
+                args.append(parse_expr())
+            if pos < len(tokens) and tokens[pos] == ")":
+                pos += 1
+            if tok == "not":
+                val = args[0] if args else None
+                return None if val is None else (not val)
+            if tok == "all":
+                if any(v is False for v in args):
+                    return False
+                return True if all(v is True for v in args) else None
+            # any(...)
+            if any(v is True for v in args):
+                return True
+            return False if all(v is False for v in args) else None
+        pos += 1
+        if pos + 1 < len(tokens) and tokens[pos] == "=":
+            val_tok = tokens[pos + 1]
+            pos += 2
+            if tok == "feature" and val_tok == '"fuzzing"':
+                return False
+            return None
+        if tok == "test":
+            return False
+        return None
+
+    return parse_expr()
+
+
+def _attrs_allow_production(attrs: list[str]) -> bool:
+    for attr in attrs:
+        m = re.match(r"^#\[\s*cfg\s*\((.*)\)\s*\]$", attr, re.DOTALL)
+        if m and _eval_cfg_in_production(m.group(1)) is False:
+            return False
+    return True
+
+
+def _extract_attr_path(attrs: list[str]) -> str | None:
+    for attr in attrs:
+        m = re.match(r'^#\[\s*path\s*=\s*"((?:[^"\\]|\\.)*)"\s*\]$', attr, re.DOTALL)
+        if m:
+            return m.group(1)
+    return None
+
+
+def _parse_top_level_mods(src: str) -> tuple[str, list[tuple[str, str | None, bool]]]:
+    """Strips inline test-only `mod ... { ... }` blocks and lists external `mod name;` decls.
+
+    Returns `(production_src, [(mod_name, explicit_path, allows_production), ...])`.
+    """
+    n = len(src)
+    pos = 0
+    depth = 0
+    attrs: list[str] = []
+    attr_start: int | None = None
+    external_mods: list[tuple[str, str | None, bool]] = []
+    strip_ranges: list[tuple[int, int]] = []
+
+    while pos < n:
+        skipped = _skip_rust_string_or_comment(src, pos)
+        if skipped is not None:
+            pos = skipped
+            continue
+        ch = src[pos]
+        if depth == 0:
+            if ch.isspace():
+                pos += 1
+                continue
+            if ch == "#" and pos + 1 < n and src[pos + 1] == "[":
+                if attr_start is None:
+                    attr_start = pos
+                bracket_depth = 0
+                i = pos + 1
+                while i < n:
+                    s = _skip_rust_string_or_comment(src, i)
+                    if s is not None:
+                        i = s
+                        continue
+                    if src[i] == "[":
+                        bracket_depth += 1
+                    elif src[i] == "]":
+                        bracket_depth -= 1
+                        if bracket_depth == 0:
+                            i += 1
+                            break
+                    i += 1
+                attrs.append(src[pos:i])
+                pos = i
+                continue
+            at_word_start = pos == 0 or not (src[pos - 1].isalnum() or src[pos - 1] == "_")
+            mod_m = (
+                re.match(
+                    r"(?:pub(?:\s*\([^)]*\))?\s+)?(?:unsafe\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*([;{])",
+                    src[pos:],
+                )
+                if at_word_start
+                else None
+            )
+            if mod_m:
+                name = mod_m.group(1)
+                delim = mod_m.group(2)
+                allows = _attrs_allow_production(attrs)
+                explicit_path = _extract_attr_path(attrs)
+                item_start = attr_start if attr_start is not None else pos
+                attrs = []
+                attr_start = None
+                if delim == ";":
+                    external_mods.append((name, explicit_path, allows))
+                    pos += mod_m.end()
+                    continue
+                # Inline `mod name { ... }`: find its closing brace.
+                brace_depth = 1
+                i = pos + mod_m.end()
+                while i < n and brace_depth > 0:
+                    s = _skip_rust_string_or_comment(src, i)
+                    if s is not None:
+                        i = s
+                        continue
+                    if src[i] == "{":
+                        brace_depth += 1
+                    elif src[i] == "}":
+                        brace_depth -= 1
+                    i += 1
+                if not allows:
+                    strip_ranges.append((item_start, i))
+                pos = i
+                continue
+            # Any other top-level token ends any pending attribute block.
+            if attrs:
+                attrs = []
+                attr_start = None
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth = max(0, depth - 1)
+        pos += 1
+
+    if not strip_ranges:
+        return src, external_mods
+    parts: list[str] = []
+    cursor = 0
+    for start, end in strip_ranges:
+        parts.append(src[cursor:start])
+        cursor = end
+    parts.append(src[cursor:])
+    return "".join(parts), external_mods
+
+
+def _resolve_child_module(parent_file: Path, name: str, explicit_path: str | None) -> Path | None:
+    if explicit_path is not None:
+        candidate = parent_file.parent / explicit_path
+        return candidate if candidate.is_file() else None
+    if parent_file.name in ("mod.rs", "lib.rs", "main.rs"):
+        child_dir = parent_file.parent
+    else:
+        child_dir = parent_file.parent / parent_file.stem
+    direct = child_dir / f"{name}.rs"
+    if direct.is_file():
+        return direct
+    nested = child_dir / name / "mod.rs"
+    if nested.is_file():
+        return nested
+    return None
+
+
+def collect_production_rust_modules(roots: list[Path]) -> list[Path]:
+    """Walks Rust module trees from `roots`, following only non-test/non-fuzz `mod` decls."""
+    seen: set[Path] = set()
+    ordered: list[Path] = []
+
+    def visit(path: Path) -> None:
+        resolved = path.resolve()
+        if resolved in seen or not resolved.is_file():
+            return
+        seen.add(resolved)
+        ordered.append(path)
         src = path.read_text(encoding="utf-8")
-        # The test module may be visible to the crate (`pub(crate) mod tests`: its fixtures
-        # serve other modules' tests).
-        test_mod = re.search(
-            r"^\s*#\[cfg\(test\)\]\s*\n\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+tests\b",
-            src,
-            re.MULTILINE,
-        )
-        if test_mod:
-            src = src[: test_mod.start()]
-        for tok in _RUST_TOKEN_RE.finditer(src):
+        _, ext_mods = _parse_top_level_mods(src)
+        # Group declarations by module name so dual cfg decls like
+        # `#[cfg(test)] pub(crate) mod help;` + `#[cfg(not(test))] mod help;` stay included.
+        by_name: dict[str, list[tuple[str | None, bool]]] = {}
+        for name, explicit_path, allows in ext_mods:
+            by_name.setdefault(name, []).append((explicit_path, allows))
+        for name in sorted(by_name):
+            decls = by_name[name]
+            prod_decls = [explicit_path for explicit_path, allows in decls if allows]
+            if not prod_decls:
+                continue
+            for explicit_path in prod_decls:
+                child = _resolve_child_module(path, name, explicit_path)
+                if child is not None:
+                    visit(child)
+
+    for root in roots:
+        visit(root)
+    return ordered
+
+
+def scan_rust_non_ascii_glyphs(roots: list[Path]) -> set[str]:
+    """Scans non-test Rust string/char literals across the production module trees under `roots`."""
+    glyphs: set[str] = set()
+    for path in collect_production_rust_modules(roots):
+        src = path.read_text(encoding="utf-8")
+        prod_src, _ = _parse_top_level_mods(src)
+        for tok in _RUST_TOKEN_RE.finditer(prod_src):
             lit = tok.group(1) or tok.group(2)
             if not lit and tok.group(3):
                 lit = "\\" + tok.group(3)
@@ -1214,6 +1467,20 @@ def scan_engine_ui_non_ascii_glyphs() -> set[str]:
                 if ord(ch) >= 128 and unicodedata.category(ch) not in ("Cf", "Mn", "Zs"):
                     glyphs.add(ch)
     return glyphs
+
+
+def scan_engine_ui_non_ascii_glyphs() -> set[str]:
+    """Scans non-test UI string/char literals in `engine/src/{ui/,keybar,images/store,manage,modal}`."""
+    src_root = REPO_ROOT / "engine" / "src"
+    return scan_rust_non_ascii_glyphs(
+        [
+            src_root / "ui" / "mod.rs",
+            src_root / "keybar.rs",
+            src_root / "images" / "store.rs",
+            src_root / "manage.rs",
+            src_root / "modal.rs",
+        ]
+    )
 
 
 class BundledFontGlyphTests(unittest.TestCase):
@@ -1241,10 +1508,72 @@ class BundledFontGlyphTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_sfnt_cmap(b"not-a-font")
 
+    def test_ui_glyph_scan_follows_subfolders_and_skips_cfg_test_modules(self) -> None:
+        with tempfile.TemporaryDirectory() as td_str:
+            ui_dir = Path(td_str) / "ui"
+            (ui_dir / "timeline").mkdir(parents=True)
+            (ui_dir / "roominfo" / "deep").mkdir(parents=True)
+            (ui_dir / "mod.rs").write_text(
+                'mod timeline;\n'
+                'mod roominfo;\n'
+                '#[cfg(test)]\n'
+                'pub(crate) mod dual;\n'
+                '#[cfg(not(test))]\n'
+                'mod dual;\n'
+                '#[cfg(test)]\n'
+                'mod secret_helper;\n'
+                '#[cfg(all(test, not(target_family = "wasm")))]\n'
+                'mod desktop_only_tests;\n'
+                '#[cfg(any(test, feature = "fuzzing"))]\n'
+                'mod fuzz_only;\n'
+                '#[cfg(any(test, target_family = "wasm"))]\n'
+                'mod wasm_prod;\n'
+                '#[cfg(test)]\n'
+                'mod inline_checks {\n'
+                '    const NOISE: &str = "漢字{}";\n'
+                '}\n'
+                'const AFTER_INLINE_TESTS: &str = "◆";\n',
+                encoding="utf-8",
+            )
+            (ui_dir / "timeline.rs").write_text("mod notes;\n", encoding="utf-8")
+            (ui_dir / "timeline" / "notes.rs").write_text(
+                'const BAR: &str = "┊ ";\n'
+                '#[cfg(test)]\n'
+                'mod tests {\n'
+                '    const TEST_ONLY: &str = "☃";\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            (ui_dir / "roominfo" / "mod.rs").write_text(
+                "mod deep;\n#[cfg(test)]\nmod fixtures;\n",
+                encoding="utf-8",
+            )
+            (ui_dir / "roominfo" / "deep" / "mod.rs").write_text(
+                'const LEAF: &str = "◈";\n',
+                encoding="utf-8",
+            )
+            (ui_dir / "roominfo" / "fixtures.rs").write_text(
+                'const SKIP: &str = "☠";\n',
+                encoding="utf-8",
+            )
+            (ui_dir / "dual.rs").write_text('const DUAL: &str = "◇";\n', encoding="utf-8")
+            (ui_dir / "secret_helper.rs").write_text('const NOPE: &str = "☢";\n', encoding="utf-8")
+            (ui_dir / "desktop_only_tests.rs").write_text(
+                'const NOPE2: &str = "☣";\n',
+                encoding="utf-8",
+            )
+            (ui_dir / "fuzz_only.rs").write_text('const NOPE3: &str = "☤";\n', encoding="utf-8")
+            (ui_dir / "wasm_prod.rs").write_text('const WASM: &str = "◉";\n', encoding="utf-8")
+
+            glyphs = scan_rust_non_ascii_glyphs([ui_dir / "mod.rs"])
+            self.assertEqual(glyphs, {"┊", "◈", "◇", "◉", "◆"})
+
     def test_bundled_fonts_cover_ui_glyphs(self) -> None:
         fonts_dir = REPO_ROOT / "web" / "assets" / "fonts"
         scanned = scan_engine_ui_non_ascii_glyphs()
         self.assertTrue(scanned, "expected non-ASCII glyphs scanned from engine UI sources")
+        self.assertIn("┊", scanned, "expected U+250A from engine/src/ui/timeline/notes.rs")
+        self.assertNotIn("漢", scanned, "cfg(test) ui/jumbo/tests.rs must not be scanned")
 
         unexpected_fallbacks = scanned & self.KNOWN_SYSTEM_FALLBACK_GLYPHS
         self.assertTrue(unexpected_fallbacks, "expected known fallback glyphs in engine UI scan")
