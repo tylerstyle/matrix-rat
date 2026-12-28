@@ -653,3 +653,20 @@ fn a_question_has_its_end_also_where_nothing_waits_any_more() {
     world.is_looked_up(Queue::Empty);
     assert_eq!(world.next(), Some(asked + ANSWER));
 }
+
+/// The rooms where something waits from before the start are not known yet.
+#[test]
+fn a_first_look_that_came_to_nothing_is_had_again_for_every_room() {
+    let mut world = World::new();
+    world.hear(Input::Began);
+    let (number, _) = world.asked_what_waits().remove(0);
+    world.hear(Input::Waiting {
+        number,
+        found: None,
+        still: vec![],
+    });
+    world.wait(LOOK);
+    let is_for_all =
+        |asked: &Question| matches!(asked, Question::Waiting { everywhere, .. } if *everywhere);
+    assert!(world.asked.iter().any(is_for_all));
+}

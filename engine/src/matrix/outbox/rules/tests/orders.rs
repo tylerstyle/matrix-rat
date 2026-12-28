@@ -7,8 +7,9 @@
 use super::model::{Event, Model};
 use super::*;
 
-/// So many orders are gone through at every run of the tests.
-const ORDERS: u64 = 1_000;
+/// So many orders are gone through at every run of the tests. (The model is slow on purpose: a
+/// thousand would take about nine seconds without optimisation.)
+const ORDERS: u64 = 300;
 
 /// Numbers that are the same at every run (splitmix64).
 struct Dice(u64);
@@ -39,6 +40,7 @@ struct Play {
     model: Model,
     now: Instant,
     fenced: bool,
+    fence_may_come: bool,
     rooms: [OwnedRoomId; 3],
     /// Questions that were handed out and may still be answered.
     open: Vec<Question>,
@@ -57,6 +59,7 @@ impl Play {
             model: Model::new(now),
             now,
             fenced: false,
+            fence_may_come: true,
             rooms: [here(), there(), owned_room_id!("!third:localhost")],
             open: Vec::new(),
             waits_since: BTreeMap::new(),
@@ -89,8 +92,13 @@ impl Play {
 
     /// The owner's turn, of both. How many switches and questions there were.
     fn turn(&mut self) -> usize {
+        let was_fenced = self.fenced;
         let turned = self.switches() + self.questions();
         self.compare();
+        // (The fence came up meanwhile, and that is heard of.)
+        if self.fenced && !was_fenced {
+            return turned + self.turn();
+        }
         turned
     }
 
@@ -107,6 +115,18 @@ impl Play {
             let word = if *on { "on" } else { "off" };
             self.steps.push(format!("  {word}: {}", self.name(room)));
         }
+        // Now and then the fence comes up while the owner turns the switches.
+        let mut skipped = Vec::new();
+        let goes_on = switches.iter().filter(|(_, on)| *on).map(|(room, _)| room);
+        if self.fence_may_come && goes_on.clone().count() > 0 && self.dice.one_in(20) {
+            self.fenced = true;
+            skipped.extend(goes_on.skip(self.dice.below(2)).cloned());
+            for room in &skipped {
+                self.rules.skipped(room);
+            }
+            let names = self.names(&skipped);
+            self.steps.push(format!("  fenced before: {names}"));
+        }
         let down = self.model.is_down();
         for ((room, expected), was_on) in self.rooms.clone().into_iter().zip(expected).zip(before) {
             let switched = switches.iter().find(|(id, _)| *id == room);
@@ -114,6 +134,9 @@ impl Play {
                 (false, Some(waited_long_enough)) => {
                     let goes_on = switched.is_some_and(|(_, on)| *on);
                     self.check(goes_on, "a room is not switched on");
+                    if skipped.contains(&room) {
+                        continue;
+                    }
                     let event = Event::SwitchedOn {
                         room,
                         waited_long_enough,
@@ -147,17 +170,28 @@ impl Play {
         let to_look_at = self.model.to_look_at(&self.rooms, self.now, self.fenced);
         let [devices, members] = self.model.to_ask_for(&self.rooms, self.now, self.fenced);
         let questions = self.rules.questions(self.now, self.fenced);
-        let (mut looked_at, mut asked_for, mut to_be_seen) = (vec![], vec![], vec![]);
+        let (mut looked_at, mut asked_for, mut to_be_seen) = (None, vec![], vec![]);
         for question in &questions {
-            let (name, rooms, all) = match question {
-                Question::Waiting { rooms, .. } => ("look into", rooms, &mut looked_at),
-                Question::Devices { rooms, .. } => ("devices", rooms, &mut asked_for),
+            let (name, rooms) = match question {
+                Question::Waiting {
+                    rooms,
+                    on,
+                    everywhere,
+                    ..
+                } => {
+                    looked_at = Some((rooms.clone(), on.clone(), *everywhere));
+                    ("look into", rooms)
+                }
+                Question::Devices { rooms, .. } => {
+                    asked_for.clone_from(rooms);
+                    ("devices", rooms)
+                }
                 Question::Members { rooms, blind, .. } => {
                     self.check(*blind == self.model.is_blind(), "blind or not");
-                    ("members", rooms, &mut to_be_seen)
+                    to_be_seen.clone_from(rooms);
+                    ("members", rooms)
                 }
             };
-            all.extend(rooms.iter().cloned());
             self.steps
                 .push(format!("  asked: {name} {}", self.names(rooms)));
         }
@@ -179,6 +213,8 @@ impl Play {
             let expected = self.model.says(&room, self.now, self.fenced);
             let what = format!("{} is held by {says:?}, not {expected:?}", self.name(&room));
             self.check(says == expected, &what);
+            let tells = self.model.tells(&room, self.now, self.fenced);
+            self.check(self.tells(&room) == tells, "something else is told");
             let is_free = self
                 .model
                 .is_free_but_for_news(&room, self.now, self.fenced);
@@ -194,13 +230,16 @@ impl Play {
         self.check(is_ahead, "the owner is woken for what has passed");
     }
 
+    fn tells(&self, room: &RoomId) -> Option<Why> {
+        self.rules.waits_for(room, self.now, self.fenced)
+    }
+
     fn next(&self) -> Option<Instant> {
         self.rules.next(self.now, self.fenced)
     }
 
     fn is_on(&self, room: &RoomId) -> bool {
-        let room = self.rules.rooms.get(room);
-        room.is_some_and(|room| room.on.is_some())
+        self.model.is_on(room)
     }
 
     fn hear(&mut self, name: &str, input: Input) {
@@ -221,7 +260,10 @@ impl Play {
             self.now = next;
             self.turn();
         }
+        let told = self.rooms.clone().map(|room| self.tells(&room));
         self.now = end;
+        let tells = self.rooms.clone().map(|room| self.tells(&room));
+        self.check(told == tells, "nobody was woken for what is told");
         let turned = self.turn();
         self.check(turned == 0, "nobody was woken for this");
     }
@@ -365,7 +407,7 @@ impl Play {
 
     /// Everything is well again and nothing waits: no room is to be remembered.
     fn all_is_forgotten(&mut self) {
-        self.fenced = false;
+        (self.fenced, self.fence_may_come) = (false, false);
         for (name, input) in [
             ("resumed", Input::Resumed),
             ("restarts", Input::Restarts),
