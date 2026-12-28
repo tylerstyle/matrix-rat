@@ -337,6 +337,7 @@ fn ends_poll() -> MatrixCmd {
     MatrixCmd::EndPoll {
         room_id: HERE.to_owned(),
         poll_event_id: POLL.to_owned(),
+        number: None,
     }
 }
 
@@ -419,6 +420,7 @@ fn forwards() -> MatrixCmd {
         from_room_id: HERE.to_owned(),
         event_id: BOBS.to_owned(),
         to_room_id: THERE.to_owned(),
+        number: None,
     }
 }
 

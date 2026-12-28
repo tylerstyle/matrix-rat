@@ -422,6 +422,7 @@ async fn the_first_message_after_a_start_goes_to_who_came_before_it() {
                 from_room_id: ROOM.to_owned(),
                 event_id: "$old:localhost".to_owned(),
                 to_room_id: ROOM.to_owned(),
+                number: None,
             }),
             First::Written => write(&handle),
         }

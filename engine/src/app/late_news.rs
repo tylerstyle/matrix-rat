@@ -8,13 +8,14 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use super::question::About;
 use super::{App, ComposeMode};
 use crate::matrix::{
-    Archived, BigUploadState, BigUploadUpdate, CollectEvent, DateJumpError, DetachedTimeline,
-    DevicesEvent, DirectoryPage, EditHistory, EmoteCatalog, EmotePack, EventSource, HistoryRun,
-    Hold, IdentityEvent, Interrupted, KeywordsEvent, ManageEvent, MatrixCmd, MatrixEvent,
-    MatrixHandle, Notice, OwnKeys, OwnProfile, OwnProfileAction, PushEvent, QrLoginStep,
-    ReauthKind, ReauthTarget, Recovered, RecoveryStatus, Retried, RingingCall, RoomCategory,
-    RoomSummary, SavedEvent, Security, SetUpOutcome, SourceKind, SpaceSummary, SyncStatus,
-    SyncTrouble, ThreadPage, UserProfile, VerifyStage, VerifyUpdate,
+    Archived, Attempt, BigUploadState, BigUploadUpdate, CollectEvent, DateJumpError,
+    DetachedTimeline, DevicesEvent, DirectSend, DirectoryPage, EditHistory, EmoteCatalog,
+    EmotePack, EventSource, HistoryRun, Hold, IdentityEvent, Interrupted, KeywordsEvent,
+    ManageEvent, MatrixCmd, MatrixEvent, MatrixHandle, Notice, OwnKeys, OwnProfile,
+    OwnProfileAction, PushEvent, QrLoginStep, ReauthKind, ReauthTarget, Recovered, RecoveryStatus,
+    Retried, RingingCall, RoomCategory, RoomSummary, SavedEvent, Security, SetUpOutcome,
+    SourceKind, SpaceSummary, SyncStatus, SyncTrouble, ThreadPage, UserProfile, VerifyStage,
+    VerifyUpdate,
 };
 use crate::modal::{Modal, Setting};
 use crate::model::Message;
@@ -327,8 +328,10 @@ fn late(generation: u64) -> Vec<MatrixEvent> {
             number: "1".into(),
             event_id: "$1".into(),
         },
+        MatrixEvent::MessagesFound(vec![("1".into(), "$1".into())]),
         MatrixEvent::FilesUnsure { send: 1, from: 0 },
         MatrixEvent::NotSent("Could not vote: the connection stopped before it was sent".into()),
+        MatrixEvent::AloneUnsure("your vote"),
         MatrixEvent::SendsWait {
             room_id: a(),
             waiting: Some(crate::matrix::Waiting {
@@ -348,6 +351,7 @@ fn late(generation: u64) -> Vec<MatrixEvent> {
                 name: "plans.mp4".into(),
                 size: 5,
                 waiting: false,
+                maybe_sent: false,
             }],
             more: 0,
         },
@@ -423,6 +427,16 @@ fn late(generation: u64) -> Vec<MatrixEvent> {
             to_room_id: "!b".into(),
             to_room_name: "Beta".into(),
             result: Ok(()),
+        },
+        MatrixEvent::TryEnded {
+            attempt: Attempt {
+                send: DirectSend::PollEnd {
+                    room_id: a(),
+                    poll_event_id: event(),
+                },
+                number: "1".into(),
+            },
+            open: true,
         },
         MatrixEvent::Devices(DevicesEvent::Renamed {
             request: 1,

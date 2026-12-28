@@ -272,6 +272,7 @@ fields!(App {
     session_restarting,
     worker_crashing,
     crash_unsure,
+    direct_retries,
     worker_state,
     worker_restarted,
     worker_restart_requested,
@@ -883,6 +884,7 @@ const BEGUN: &[Begun] = &[
                 name: "cat.mp4".to_owned(),
                 size: 3,
                 waiting: false,
+                maybe_sent: false,
             }],
             more: 2,
         });
@@ -1983,7 +1985,6 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
             "devices.retried",
             "drafts.late",
             "drafts.unseen_elsewhere",
-            "edits",
             "fs_queries.avatar_prepare",
             "fs_queries.default_export",
             "fs_queries.drop_single_file",

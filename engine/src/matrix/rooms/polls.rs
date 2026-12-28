@@ -10,7 +10,8 @@
 //! fails is said. What goes past the queue can overtake what waits there, and a vote of ours
 //! that reaches the server after the end does not count: the end waits for those
 //! ([`until_sent`]), first for their turn in the lane of the room (`lanes`). It does not wait in
-//! that lane itself, which would hold up what is written after it.
+//! that lane itself, which would hold up what is written after it. Then it asks at the door for
+//! all that goes past the queue (`direct`).
 
 use std::collections::HashSet;
 
@@ -24,12 +25,11 @@ use matrix_sdk_ui::Timeline;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{oneshot, watch};
 
-use super::super::late_members::LateMembers;
-use super::super::requests::{STEP, TOO_SLOW};
 use crate::logsafe;
+use crate::matrix::direct::{Blocked, GivenUp, NotSent, Way};
+use crate::matrix::requests::STEP;
 use crate::matrix::sdk_error::SdkResult;
 use crate::model::{ItemRef, Message};
-use crate::rt;
 
 /// Said when a vote or an edit is still to be sent, and the poll is not ended for it.
 const STILL_WAITING: &str =
@@ -81,22 +81,23 @@ pub(super) async fn end(
     timeline: &Timeline,
     poll: &EventId,
     before: oneshot::Receiver<()>,
-    late_members: &LateMembers,
-) -> anyhow::Result<()> {
+    way: Way,
+) -> Result<(), NotSent> {
     let room = timeline.room();
-    rt::timeout(STEP, until_sent(room, poll, before))
-        .await
-        .map_err(|_| anyhow::anyhow!(STILL_WAITING))??;
+    let waits = way.door.send(STEP, until_sent(room, poll, before)).await;
+    let waits = waits.unwrap_or_else(|given_up| match given_up {
+        GivenUp::TimedOut => Err(anyhow::anyhow!(STILL_WAITING)),
+        GivenUp::Fenced => Err(anyhow::anyhow!(Blocked::Fenced)),
+    });
+    if let Err(err) = waits {
+        tracing::warn!(why = %logsafe::kind_any(&err), "a poll is not ended");
+        return Err(format!("Could not end poll: {err}").into());
+    }
     let fallback = super::end_poll_fallback(timeline, poll).await;
     let content = UnstablePollEndEventContent::new(fallback, poll.to_owned());
-    // The look at the members before this command was one for the send queue, which may be held.
-    // This goes out now, and the wait may have been long.
-    late_members.before_sending(room).await;
-    let sent = rt::timeout(STEP, room.send(content))
+    let sending = room.send(content).with_transaction_id(way.number.clone());
+    way.send(room, STEP, "end poll", "the poll was ended", sending)
         .await
-        .map_err(|_| anyhow::anyhow!(TOO_SLOW))?;
-    sent.map_err(|err| anyhow::anyhow!(logsafe::kind(&err).in_words()))?;
-    Ok(())
 }
 
 /// Waits until the server has our votes in the poll `poll` and our edits of it: first until those
@@ -179,7 +180,7 @@ mod tests {
 
     use super::super::tests::{fake_client_with_cache, live_timelines_of, timeline_where};
     use super::{Message, STILL_WAITING, UnstablePollStartEventContent};
-    use crate::matrix::lanes::{Answer, Turn};
+    use crate::matrix::lanes::{Answer, Rest, Turn};
     use crate::matrix::spaces::fake;
     use crate::matrix::{MatrixCmd, MatrixEvent};
     use crate::model::PollInfo;
@@ -406,6 +407,7 @@ mod tests {
             self.handle(MatrixCmd::EndPoll {
                 room_id: ROOM.to_owned(),
                 poll_event_id: POLL.to_owned(),
+                number: None,
             })
             .await;
         }
@@ -550,7 +552,10 @@ mod tests {
             turn.ready(tokio::time::sleep(long)).await;
         };
         let room = <&RoomId>::try_from(ROOM).unwrap();
-        stage.timelines.lanes.push(room, None, 1, file, reads);
+        stage
+            .timelines
+            .lanes
+            .push(room, None, Rest::of(1), file, reads);
         stage.vote("b").await;
         stage.end().await;
         tokio::time::sleep(long / 2).await;
@@ -637,16 +642,20 @@ mod tests {
     /// The poll stays open, the user is told, and can end it later.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_poll_whose_end_fails_stays_open_and_the_failure_is_said() {
-        for (does, why) in [
-            (Does::Refuse, "the server does not allow it"),
-            (Does::Cut, "the server could not be reached"),
+        for (does, says) in [
+            (Does::Refuse, "Could not end poll: not allowed (no)"),
+            // (Whether the server heard of it nobody knows.)
+            (
+                Does::Cut,
+                "It is not known whether the poll was ended: the server could not be reached",
+            ),
         ] {
             let mut stage = Stage::new(0).await;
             *stage.given.ends.lock().unwrap() = does;
             stage.end().await;
             let said = stage.failure().await;
-            assert_eq!(said, format!("Could not end poll: {why}"));
-            assert!(!stage.poll_after("later").await.ended, "{why}");
+            assert_eq!(said, says);
+            assert!(!stage.poll_after("later").await.ended, "{says}");
 
             *stage.given.ends.lock().unwrap() = Does::Take;
             stage.end().await;

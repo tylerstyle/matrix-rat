@@ -35,11 +35,12 @@ use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedRoomId, UserId};
 use matrix_sdk::{Client, Room};
 
 use super::super::collect::{self, InRoom, Said, Vouched};
+use super::super::direct::{Door, PATIENCE};
 use super::super::media::{self, Refused};
 use super::super::safety::IgnoredSet;
 use super::{
-    PAGE_TIMEOUT, READ_BUDGET, READ_PAGES, SEND_TIMEOUT, content_of, number, send_content,
-    strict_doubt,
+    PAGE_TIMEOUT, READ_BUDGET, READ_PAGES, SEND_TIMEOUT, answer, content_of, may_go, number,
+    send_content, strict_doubt,
 };
 use crate::agent::proto::{self, MediaHint, Msg, Page, Trust};
 use crate::agent::retry::RetryKey;
@@ -604,6 +605,7 @@ pub(super) async fn fetch(client: &Client, file: &HeldFile) -> Result<Vec<u8>> {
 /// also when that message stands in a thread: nobody asked for the thread, and there
 /// fewer people would see it.
 pub(super) async fn reply(
+    door: &Door,
     room: &Room,
     id: &str,
     text: &str,
@@ -620,12 +622,13 @@ pub(super) async fn reply(
         .await
         .map_err(|_| anyhow!("loading the message timed out"))?
         .context("could not answer this message")?;
-    send_content(room, content, key).await
+    send_content(door, room, content, key).await
 }
 
 /// Changes the message `id` to say `text`, if an agent that signs with `signature` may
 /// (see [`may_edit`]).
 pub(super) async fn edit(
+    door: &Door,
     room: &Room,
     id: &str,
     signature: &str,
@@ -646,10 +649,12 @@ pub(super) async fn edit(
     let send = room
         .send(content)
         .with_transaction_id(number::of(room.room_id(), key));
-    let sent = rt::timeout(SEND_TIMEOUT, send)
-        .await
-        .map_err(|_| anyhow!("timed out; the message may or may not have been edited"))?
-        .context("could not send the edit")?;
+    may_go(door.before_direct(room, PATIENCE).await)?;
+    let sent = answer(
+        door.send(SEND_TIMEOUT, send.into_future()).await,
+        "the message may or may not have been edited",
+    )?
+    .context("could not send the edit")?;
     Ok(sent.response.event_id.to_string())
 }
 
@@ -665,7 +670,15 @@ fn is_reaction(event: &TimelineEvent, own: &UserId, key: &str) -> bool {
 
 /// Adds the reaction `key` to the message `id`. `Ok(true)`: it was there before, from
 /// whichever program of this account, and stays. Nothing here ever takes one away.
-pub(super) async fn react(room: &Room, id: &str, key: &str, ignored: &IgnoredSet) -> Result<bool> {
+/// (The SDK sends a reaction in the clear in an encrypted room, too: there is no key that somebody
+/// could miss.)
+pub(super) async fn react(
+    door: &Door,
+    room: &Room,
+    id: &str,
+    key: &str,
+    ignored: &IgnoredSet,
+) -> Result<bool> {
     let id = parsed(id)?;
     let rules = room.clone_info().room_version_rules_or_default();
     let event = event_of(room, &id).await?;
@@ -695,10 +708,13 @@ pub(super) async fn react(room: &Room, id: &str, key: &str, ignored: &IgnoredSet
         return Ok(true);
     }
     let content = ReactionEventContent::new(Annotation::new(id, key.to_owned()));
-    match rt::timeout(SEND_TIMEOUT, room.send(content)).await {
-        Ok(Ok(_)) => Ok(false),
+    let send = room.send(content).into_future();
+    may_go(door.check_live(room))?;
+    let unsure = "the reaction may or may not have been sent";
+    match answer(door.send(SEND_TIMEOUT, send).await, unsure)? {
+        Ok(_) => Ok(false),
         // Another program of the account was faster.
-        Ok(Err(err))
+        Err(err)
             if matches!(
                 err.client_api_error_kind(),
                 Some(ErrorKind::DuplicateAnnotation)
@@ -706,8 +722,7 @@ pub(super) async fn react(room: &Room, id: &str, key: &str, ignored: &IgnoredSet
         {
             Ok(true)
         }
-        Ok(Err(err)) => Err(err).context("could not react"),
-        Err(_) => bail!("timed out; the reaction may or may not have been sent"),
+        Err(err) => Err(err).context("could not react"),
     }
 }
 

@@ -25,7 +25,7 @@ use tokio::sync::oneshot;
 use super::{NOT_IN_THIS_ROOM, Parked, Timelines, content_without_relation, is_joined, to_send};
 use crate::format::Outgoing;
 use crate::logsafe;
-use crate::matrix::lanes::{Answer, Turn, Why};
+use crate::matrix::lanes::{Answer, Rest, Turn, Why};
 use crate::matrix::{MatrixEvent, STOPPED, SdkResult, threads, upload};
 use crate::model::ItemRef;
 
@@ -130,7 +130,10 @@ impl Timelines {
     ) {
         let new = match new {
             Ok(new) => new,
-            Err(err) => return answer.refuse(format!("{err:#}")),
+            Err(err) => {
+                tracing::warn!(why = %logsafe::kind_any(&err), "a change cannot be sent");
+                return answer.refuse(format!("{err:#}"));
+            }
         };
         let went = self.went.clone();
         self.in_lane_shown(
@@ -148,11 +151,11 @@ impl Timelines {
 
     /// Files, and the text that goes with them.
     pub(super) async fn send_files(&mut self, room_id: &str, sent: upload::Sent) {
-        let (messages, noted) = (sent.files.len(), sent.noted.clone());
+        let (rest, noted) = (Rest::of(sent.files.len()), sent.noted.clone());
         let batch = self.uploads.batch(sent);
         let answer = batch.answer();
         let work = |turn, timeline, answer| batch.run(turn, timeline, answer);
-        if let Some(refused) = self.enter_lane(None, room_id, messages, answer, work) {
+        if let Some(refused) = self.enter_lane(None, room_id, rest, answer, work) {
             // The app is told once their notes are gone.
             if let Some(noted) = noted {
                 noted.forget_all().await;
@@ -222,7 +225,7 @@ impl Timelines {
         let refused = self.enter_lane(
             detached,
             room_id,
-            1,
+            Rest::of(1),
             answer,
             move |turn, timeline, answer| async move {
                 match timeline {
@@ -237,13 +240,12 @@ impl Timelines {
 
     /// Puts `work` into the lane of the room `room_id`. It gets the timeline `detached`, or the
     /// live one (or the thread's, see [`Self::in_lane`]) once that is there, or why it is not.
-    /// `answer` comes back at once if the room takes nothing, and says why. (`messages` is how many
-    /// it is to the user.)
+    /// `answer` comes back at once if the room takes nothing, and says why.
     fn enter_lane<F, Fut>(
         &mut self,
         detached: Option<Arc<Timeline>>,
         room_id: &str,
-        messages: usize,
+        rest: Rest,
         mut answer: Answer,
         work: F,
     ) -> Option<Answer>
@@ -280,7 +282,7 @@ impl Timelines {
         self.lanes.push(
             &room,
             root,
-            messages,
+            rest,
             answer,
             move |mut turn, answer| async move {
                 let timeline = match timeline {
@@ -332,7 +334,7 @@ impl Timelines {
             self.lanes.push(
                 room.room_id(),
                 None,
-                0,
+                Rest::of(0),
                 nothing,
                 move |_turn, _answer| async move {
                     let _ = tell.send(());
@@ -349,9 +351,7 @@ impl Timelines {
             Why::Stopped => MatrixEvent::NotSent(format!(
                 "{failed}: the connection stopped before it was sent"
             )),
-            Why::Unsure => MatrixEvent::NotSent(format!(
-                "It is not known whether {what} was sent. Look before you send it again"
-            )),
+            Why::Unsure => MatrixEvent::AloneUnsure(what),
             Why::Because(why) => MatrixEvent::ActionFailed(format!("{failed}: {why}")),
         })
         .alone()

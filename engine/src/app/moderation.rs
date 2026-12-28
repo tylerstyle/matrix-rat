@@ -6,7 +6,7 @@ use super::App;
 use crate::action::Pane;
 use crate::input::{KeyCode, KeyModifiers};
 use crate::lineedit::EditKeys;
-use crate::matrix::MatrixCmd;
+use crate::matrix::{DirectSend, MatrixCmd};
 use crate::modal::{Modal, PinnedPopup, ReasonConfirmKind, ReasonConfirmPopup};
 use crate::model::{ItemRef, Message, MsgKind, PinnedMessage, ReadBy, Room, SendState};
 use crate::palette::{ForwardTarget, Palette};
@@ -16,6 +16,7 @@ use crate::time::Instant;
 
 /// The way out of a room, where there is no window with a button for it.
 pub(super) const LEAVE: &str = "/leave";
+const CANNOT_FORWARD_NOW: &str = "Not connected; cannot forward message right now";
 
 impl App {
     pub(super) fn can_redact_message(room: &Room, message: &Message) -> bool {
@@ -597,6 +598,11 @@ impl App {
             self.show_toast("This message cannot be forwarded yet");
             return;
         }
+        // (Before the list of rooms: a choice there would be for nothing.)
+        if !self.can_send_directly() {
+            self.show_toast(CANNOT_FORWARD_NOW);
+            return;
+        }
         let preview = sanitize_line(&message.body);
         let preview = if preview.is_empty() {
             sanitize_line(&message.sender)
@@ -612,16 +618,27 @@ impl App {
         self.open_modal(Modal::Palette(Palette::open_forward(&ctx.rooms, target)));
     }
 
+    /// Whether something that goes past the send queue may be sent: nothing would keep it for later.
+    pub(super) fn can_send_directly(&self) -> bool {
+        self.is_demo() || self.worker_live() && !self.connection_lost()
+    }
+
     pub(super) fn forward_to_room(&mut self, target: ForwardTarget, to_room_id: String) {
         if !self.is_demo() {
-            if !self.worker_live() {
-                self.show_toast("Not connected; cannot forward message right now");
+            if !self.can_send_directly() {
+                self.show_toast(CANNOT_FORWARD_NOW);
                 return;
             }
+            let number = self.direct_retries.number_for(&DirectSend::Forward {
+                from_room_id: target.from_room_id.clone(),
+                event_id: target.event_id.clone(),
+                to_room_id: to_room_id.clone(),
+            });
             self.send_matrix(MatrixCmd::Forward {
                 from_room_id: target.from_room_id,
                 event_id: target.event_id,
                 to_room_id,
+                number,
             });
             return;
         }
@@ -681,7 +698,8 @@ impl App {
     ) {
         match result {
             Ok(()) => self.show_forward_toast(to_room_id, to_room_name),
-            Err(err) => self.show_toast(format!("Forward failed: {err}")),
+            // (A whole sentence, and not always that it failed.)
+            Err(err) => self.show_toast(err),
         }
     }
 
@@ -1716,6 +1734,7 @@ mod tests {
                 from_room_id,
                 event_id,
                 to_room_id,
+                number: None,
             }] if from_room_id == ROOM_A && event_id == "$e1:example.org" && to_room_id == ROOM_B
         ));
 

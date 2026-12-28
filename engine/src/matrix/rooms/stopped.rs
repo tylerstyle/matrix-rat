@@ -8,9 +8,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
+use matrix_sdk::Client;
 use matrix_sdk::ruma::RoomId;
 use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
 use serde_json::json;
+use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::oneshot;
 
 use super::tests::{app_in, live_timelines_of, timeline_where};
@@ -22,6 +24,8 @@ use crate::matrix::{
     MatrixCmd, MatrixEvent, MatrixEventRx, SUPERVISOR_CLOSE_MOST, until_answers_given,
 };
 
+mod big_file;
+
 const ROOM: &str = "!stopped:localhost";
 const WRITTEN: &str = "meet me at eight";
 const AFTER_IT: &str = "written after the login";
@@ -29,7 +33,7 @@ const AFTER_IT: &str = "written after the login";
 const MOST: usize = 200;
 
 /// Holds the thread that works for the store.
-struct Held {
+pub(super) struct Held {
     /// Dropped or used, it lets go.
     go: mpsc::Sender<()>,
 }
@@ -46,7 +50,7 @@ fn hold() -> (Held, oneshot::Receiver<()>) {
 }
 
 impl Held {
-    async fn begin() -> Self {
+    pub(super) async fn begin() -> Self {
         let (held, holds) = hold();
         holds.await.unwrap();
         held
@@ -62,7 +66,7 @@ impl Held {
     }
 
     /// Lets the store go on, until it has done all it was given.
-    async fn end(self) {
+    pub(super) async fn end(self) {
         drop(self);
         tokio::task::spawn_blocking(|| ()).await.unwrap();
         others_go_on().await;
@@ -170,8 +174,8 @@ fn hears(events: &mut MatrixEventRx, app: &mut App) -> bool {
     queued
 }
 
-/// `what` is sent, and the store, which is in `root`, has done nothing for it yet.
-async fn sent(what: What, root: &Path, limits: Limits) -> (Stage, Held) {
+/// The room is open, and nothing is sent. The store is in `root`.
+async fn opened(root: &Path, limits: Limits) -> (Stage, UnboundedReceiver<MatrixCmd>) {
     let (server, taken) = server().await;
     let client = fake::client_with_databases(&server, &root.join("stores")).await;
     // As after an outage: what is queued waits, so that it is seen what the queue holds.
@@ -185,8 +189,22 @@ async fn sent(what: What, root: &Path, limits: Limits) -> (Stage, Held) {
     };
     timelines.handle(opens).await;
     timeline_where(&mut events, ROOM, 1, |_| true).await;
+    let (app, asked) = app_in(ROOM);
+    let stage = Stage {
+        server,
+        taken,
+        timelines,
+        events,
+        _watches: watches,
+        app,
+    };
+    (stage, asked)
+}
 
-    let (mut app, mut asked) = app_in(ROOM);
+/// `what` is sent, and the store has done nothing for it yet.
+async fn sent(what: What, root: &Path, limits: Limits) -> (Stage, Held) {
+    let (mut stage, mut asked) = opened(root, limits).await;
+    let app = &mut stage.app;
     match what {
         What::Text => {
             for c in WRITTEN.chars() {
@@ -203,14 +221,6 @@ async fn sent(what: What, root: &Path, limits: Limits) -> (Stage, Held) {
     }
     let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
     app.on_event(InputEvent::Key(enter));
-    let mut stage = Stage {
-        server,
-        taken,
-        timelines,
-        events,
-        _watches: watches,
-        app,
-    };
     assert!(!holds(&stage.app), "it is out");
 
     let store = Held::begin().await;
@@ -259,35 +269,35 @@ async fn stopped_after(pieces: usize, what: What, end: End, root: &Path) -> Came
         stage.app.on_worker_crashed(true);
     }
     let back = holds(&stage.app);
-    let Stage { server, taken, .. } = stage;
+    let next = fake::client_with_databases(&stage.server, &root.join("stores")).await;
+    let went = went_after(next, &stage.taken).await;
+    let sent = went.iter().any(|body| match what {
+        What::Text => body.contains(WRITTEN),
+        What::File => body.contains("notes.txt"),
+    });
+    Came { queued, back, sent }
+}
 
-    // The next session, with the same store.
-    let client = fake::client_with_databases(&server, &root.join("stores")).await;
+/// What the server has taken in the end, also from the next session, `client`.
+async fn went_after(client: Client, taken: &Mutex<Vec<String>>) -> Vec<String> {
     client.send_queue().set_enabled(true).await;
     let room = client.get_room(<&RoomId>::try_from(ROOM).unwrap()).unwrap();
     let last = RoomMessageEventContent::text_plain(AFTER_IT);
     room.send_queue().send(last.into()).await.unwrap();
     // The room's messages go out in their order: what waited is there before this one.
-    let is_there = |text: &str| taken.lock().unwrap().iter().any(|body| body.contains(text));
     let there = async {
-        while !is_there(AFTER_IT) {
+        let is_last = |body: &String| body.contains(AFTER_IT);
+        while !taken.lock().unwrap().iter().any(is_last) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     };
     let there = tokio::time::timeout(Duration::from_secs(20), there).await;
-    assert!(
-        there.is_ok(),
-        "the next session does not send, stopped after {pieces} pieces of work, back {back}"
-    );
-    let sent = match what {
-        What::Text => is_there(WRITTEN),
-        What::File => is_there("notes.txt"),
-    };
-    Came { queued, back, sent }
+    there.expect("the next session sends");
+    taken.lock().unwrap().clone()
 }
 
 /// Runs `future` with one thread for the store and one for everything else.
-fn with_a_slow_store<T>(future: impl Future<Output = T>) -> T {
+pub(super) fn with_a_slow_store<T>(future: impl Future<Output = T>) -> T {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(1)
