@@ -1104,10 +1104,8 @@ impl App {
                     return None;
                 }
                 if let Some((row, field)) = info.on_top.field() {
-                    let kind = match row {
-                        crate::manage::InfoRow::Topic => K::Prose,
-                        _ => K::Name,
-                    };
+                    let is_text = row == crate::manage::InfoRow::Topic;
+                    let kind = if is_text { K::Prose } else { K::Name };
                     return line(
                         T::InfoEdit(row),
                         kind,
