@@ -6,6 +6,7 @@ use matrix_sdk::ruma::{OwnedRoomId, RoomId};
 use serde_json::{Value, json};
 
 use super::{OLDER, back_from};
+use crate::matrix::direct::Door;
 use crate::matrix::left::LeftRooms;
 use crate::matrix::manage::tests::{commands, next_manage, told, unanswered};
 use crate::matrix::manage::{ManageCmd, ManageEvent, head};
@@ -88,7 +89,7 @@ async fn leaves(
     let mut warned = Vec::new();
     for room in leave {
         let room = client.get_room(<&RoomId>::try_from(*room).unwrap());
-        let details = head(&room.unwrap(), &settings, None, None, &[]).await;
+        let details = head(&room.unwrap(), &Door::default(), &settings, None, None, &[]).await;
         warned.push(details.older_rooms);
     }
     for room in leave {
