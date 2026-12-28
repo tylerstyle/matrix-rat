@@ -416,6 +416,7 @@ async fn the_first_message_after_a_start_goes_to_who_came_before_it() {
                 request: 1,
                 room_id: ROOM.to_owned(),
                 text: "hello".to_owned(),
+                key: None,
             })),
             First::Forwarded => handle.send(MatrixCmd::Forward {
                 from_room_id: ROOM.to_owned(),

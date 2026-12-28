@@ -35,6 +35,7 @@ use super::filetype;
 use super::proto::{
     self, Code, LineReader, Msg, Page, Read, Refusal, Request, RoomInfo, Trust, Upload,
 };
+use super::retry::RetryKey;
 use super::socket::{self, BindError, SocketFile};
 use crate::config::Config;
 use crate::logsafe;
@@ -121,7 +122,8 @@ pub struct Transfer {
     place: OwnedSemaphorePermit,
 }
 
-/// What a connection asks of the hub.
+/// What a connection asks of the hub. A `key`: the client may ask for the same again, and
+/// the message is to be there once.
 pub enum HubRequest {
     Rooms {
         reply: Reply<Vec<RoomInfo>>,
@@ -129,6 +131,7 @@ pub enum HubRequest {
     Send {
         room: String,
         text: String,
+        key: Option<RetryKey>,
         reply: Reply<String>,
     },
     Read {
@@ -144,6 +147,7 @@ pub enum HubRequest {
         room: String,
         event_id: String,
         text: String,
+        key: Option<RetryKey>,
         reply: Reply<String>,
     },
     Page {
@@ -158,6 +162,7 @@ pub enum HubRequest {
         event_id: String,
         signature: String,
         text: String,
+        key: Option<RetryKey>,
         reply: Reply<String>,
     },
     React {
@@ -1055,10 +1060,13 @@ impl Hub {
                     .collect();
                 let _ = reply.send(Ok(rooms));
             }
-            HubRequest::Send { room, text, reply } => {
-                let checked = proto::check_text(&text)
-                    .and_then(|()| self.resolve(&room))
-                    .and_then(|room_id| Ok((room_id, self.slot()?)));
+            HubRequest::Send {
+                room,
+                text,
+                key,
+                reply,
+            } => {
+                let checked = proto::check_text(&text).and_then(|()| self.begin(&room));
                 match checked {
                     Ok((room_id, request)) => {
                         // Made into a message by the worker, off this task.
@@ -1066,6 +1074,7 @@ impl Hub {
                             request,
                             room_id,
                             text: proto::clean_outgoing(&text),
+                            key,
                         }));
                         self.sends.insert(request, reply);
                     }
@@ -1097,6 +1106,7 @@ impl Hub {
                 room,
                 event_id,
                 text,
+                key,
                 reply,
             } => match proto::check_text(&text).and_then(|()| self.begin(&room)) {
                 Ok((room_id, request)) => {
@@ -1105,6 +1115,7 @@ impl Hub {
                         room_id,
                         event_id,
                         text: proto::clean_outgoing(&text),
+                        key,
                     }));
                     self.sends.insert(request, reply);
                 }
@@ -1136,6 +1147,7 @@ impl Hub {
                 event_id,
                 signature,
                 text,
+                key,
                 reply,
             } => match proto::check_signed(&signature, &text).and_then(|()| self.begin(&room)) {
                 Ok((room_id, request)) => {
@@ -1145,6 +1157,7 @@ impl Hub {
                         event_id,
                         signature,
                         text: proto::clean_outgoing(&text),
+                        key,
                     }));
                     self.edits.insert(request, (room_id, reply));
                 }
@@ -1434,10 +1447,20 @@ impl HubHandle {
         self.ask(limit, |reply| HubRequest::Rooms { reply }).await
     }
 
-    pub async fn send(&self, room: String, text: String) -> Result<String, Refusal> {
+    pub async fn send(
+        &self,
+        room: String,
+        text: String,
+        key: Option<RetryKey>,
+    ) -> Result<String, Refusal> {
         let limit = self.limits.ready + self.limits.answer;
-        self.ask(limit, |reply| HubRequest::Send { room, text, reply })
-            .await
+        self.ask(limit, |reply| HubRequest::Send {
+            room,
+            text,
+            key,
+            reply,
+        })
+        .await
     }
 
     pub async fn read(&self, room: String, limit: usize) -> Result<(String, Page), Refusal> {
@@ -1457,12 +1480,14 @@ impl HubHandle {
         room: String,
         event_id: String,
         text: String,
+        key: Option<RetryKey>,
     ) -> Result<String, Refusal> {
         let limit = self.limits.ready + self.limits.answer;
         self.ask(limit, |reply| HubRequest::Answer {
             room,
             event_id,
             text,
+            key,
             reply,
         })
         .await
@@ -1490,6 +1515,7 @@ impl HubHandle {
         event_id: String,
         signature: String,
         text: String,
+        key: Option<RetryKey>,
     ) -> Result<String, Refusal> {
         let limit = self.limits.ready + self.limits.answer;
         self.ask(limit, |reply| HubRequest::Edit {
@@ -1497,6 +1523,7 @@ impl HubHandle {
             event_id,
             signature,
             text,
+            key,
             reply,
         })
         .await
@@ -1669,7 +1696,7 @@ where
                 }
                 Err(refusal) => refuse(&mut writer, &refusal, &limits).await,
             },
-            Ok(Request::Send { room, text }) => match hub.send(room, text).await {
+            Ok(Request::Send { room, text, key }) => match hub.send(room, text, key).await {
                 Ok(event_id) => say(&mut writer, &proto::sent_line(&event_id), &limits).await,
                 Err(refusal) => refuse(&mut writer, &refusal, &limits).await,
             },
@@ -1689,7 +1716,8 @@ where
                 room,
                 event_id,
                 text,
-            }) => match hub.answer(room, event_id, text).await {
+                key,
+            }) => match hub.answer(room, event_id, text, key).await {
                 Ok(event_id) => say(&mut writer, &proto::sent_line(&event_id), &limits).await,
                 Err(refusal) => refuse(&mut writer, &refusal, &limits).await,
             },
@@ -1706,7 +1734,8 @@ where
                 event_id,
                 signature,
                 text,
-            }) => match hub.edit(room, event_id.clone(), signature, text).await {
+                key,
+            }) => match hub.edit(room, event_id.clone(), signature, text, key).await {
                 Ok(room_id) => {
                     let line = proto::edited_line(&room_id, &event_id);
                     say(&mut writer, &line, &limits).await
@@ -1880,6 +1909,7 @@ where
         signature,
         caption,
         reply_to,
+        key,
     } = about;
     let mut closed = hub.closed.clone();
     let taken = async {
@@ -1928,6 +1958,7 @@ where
         signature,
         caption: caption.as_deref().map(proto::clean_outgoing),
         reply_to,
+        key,
         place,
     });
     // The client waits for the answer and has nothing to say until then. Whatever comes

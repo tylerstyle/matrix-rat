@@ -28,7 +28,7 @@ use matrix_sdk::ruma::api::Direction;
 use matrix_sdk::ruma::api::error::ErrorKind;
 use matrix_sdk::ruma::events::reaction::{ReactionEventContent, SyncReactionEvent};
 use matrix_sdk::ruma::events::relation::{Annotation, RelationType};
-use matrix_sdk::ruma::events::room::message::{AddMentions, MessageType, RoomMessageEventContent};
+use matrix_sdk::ruma::events::room::message::{AddMentions, MessageType};
 use matrix_sdk::ruma::events::room::{EncryptedFile, MediaSource};
 use matrix_sdk::ruma::events::{AnySyncMessageLikeEvent, AnySyncTimelineEvent};
 use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedRoomId, UserId};
@@ -37,8 +37,12 @@ use matrix_sdk::{Client, Room};
 use super::super::collect::{self, InRoom, Said, Vouched};
 use super::super::media::{self, Refused};
 use super::super::safety::IgnoredSet;
-use super::{PAGE_TIMEOUT, READ_BUDGET, READ_PAGES, SEND_TIMEOUT, content_of, strict_doubt};
+use super::{
+    PAGE_TIMEOUT, READ_BUDGET, READ_PAGES, SEND_TIMEOUT, content_of, number, send_content,
+    strict_doubt,
+};
 use crate::agent::proto::{self, MediaHint, Msg, Page, Trust};
+use crate::agent::retry::RetryKey;
 use crate::model::{Message, Shield};
 use crate::rt;
 use crate::time::Instant;
@@ -596,20 +600,15 @@ pub(super) async fn fetch(client: &Client, file: &HeldFile) -> Result<Vec<u8>> {
     }
 }
 
-/// Sends `content` and waits for the server to accept it, not through the send queue:
-/// see `send_text`.
-async fn send(room: &Room, content: RoomMessageEventContent) -> Result<String> {
-    let sent = rt::timeout(SEND_TIMEOUT, room.send(content))
-        .await
-        .map_err(|_| anyhow!("timed out; the message may or may not have been sent"))?
-        .context("could not send")?;
-    Ok(sent.response.event_id.to_string())
-}
-
 /// Sends `text` as an answer to the message `id`. It goes to the room's main timeline,
 /// also when that message stands in a thread: nobody asked for the thread, and there
 /// fewer people would see it.
-pub(super) async fn reply(room: &Room, id: &str, text: &str) -> Result<String> {
+pub(super) async fn reply(
+    room: &Room,
+    id: &str,
+    text: &str,
+    key: Option<&RetryKey>,
+) -> Result<String> {
     let id = in_room(room, id).await?;
     let content = content_of(text)?;
     let reply = Reply {
@@ -621,7 +620,7 @@ pub(super) async fn reply(room: &Room, id: &str, text: &str) -> Result<String> {
         .await
         .map_err(|_| anyhow!("loading the message timed out"))?
         .context("could not answer this message")?;
-    send(room, content).await
+    send_content(room, content, key).await
 }
 
 /// Changes the message `id` to say `text`, if an agent that signs with `signature` may
@@ -631,6 +630,7 @@ pub(super) async fn edit(
     id: &str,
     signature: &str,
     text: &str,
+    key: Option<&RetryKey>,
     ignored: &IgnoredSet,
 ) -> Result<String> {
     let id = parsed(id)?;
@@ -643,7 +643,10 @@ pub(super) async fn edit(
         .await
         .map_err(|_| anyhow!("loading the message timed out"))?
         .context("could not edit this message")?;
-    let sent = rt::timeout(SEND_TIMEOUT, room.send(content))
+    let send = room
+        .send(content)
+        .with_transaction_id(number::of(room.room_id(), key));
+    let sent = rt::timeout(SEND_TIMEOUT, send)
         .await
         .map_err(|_| anyhow!("timed out; the message may or may not have been edited"))?
         .context("could not send the edit")?;

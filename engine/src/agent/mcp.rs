@@ -1823,8 +1823,8 @@ impl Server {
             .map_err(|err| self.told(err))?;
         self.look_first(&mut conn).await?;
         let event_id = match reply_to {
-            None => conn.send(&self.room(), &signed).await,
-            Some(answered) => conn.reply(&self.room(), answered, &signed).await,
+            None => conn.send(&self.room(), &signed, None).await,
+            Some(answered) => conn.reply(&self.room(), answered, &signed, None).await,
         }
         .map_err(|err| self.told(err))?;
         Ok(self.sent(event_id))
@@ -1874,6 +1874,7 @@ impl Server {
             signature: Some(&signature),
             caption: caption.as_deref(),
             reply_to,
+            key: None,
         };
         let (room_id, event_id) = client::give(&self.config.socket, &self.room(), with, file)
             .await
@@ -1897,6 +1898,7 @@ impl Server {
                 event_id,
                 &proto::signature(&self.config.name),
                 &signed,
+                None,
             )
             .await
             .map_err(|err| self.told(err))?;
