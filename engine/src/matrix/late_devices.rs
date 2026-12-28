@@ -11,7 +11,8 @@
 //! devices of the people where something waits, and the queues start within [`ANSWER`],
 //! whatever became of it. (The SDK asks as well, for people it has marked as changed, but as a
 //! part of sending: without an answer the message is held back or fails, and in the browser
-//! nothing ends the wait.) What is written once the queues go on has nobody asked for.
+//! nothing ends the wait.) What is written once the queues go on has nobody asked for. What goes
+//! out past the queues asks for its own room ([`LateDevices::ask_room`], see `direct`).
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -63,15 +64,30 @@ impl LateDevices {
         let rooms: Vec<Room> = rooms.filter(stopped).collect();
         if !rooms.is_empty() && !self.is_fenced() {
             // (The queues start all the same if that panics.)
-            let _panicked = catch_unwind_future(Box::pin(self.ask_in(client, &rooms))).await;
+            let _panicked = catch_unwind_future(Box::pin(self.ask_in(client, &rooms, None))).await;
         }
+    }
+
+    /// Before something goes out in `room` past its send queue, whatever that does: asks for the
+    /// devices of the people there, until `until` at the latest. Whether the server told all of
+    /// them.
+    pub(super) async fn ask_room(&self, room: &Room, until: Instant) -> bool {
+        if self.is_fenced() {
+            return false;
+        }
+        let (client, rooms) = (room.client(), std::slice::from_ref(room));
+        // (What is sent goes all the same if that panics.)
+        let asking = catch_unwind_future(Box::pin(self.ask_in(&client, rooms, Some(until))));
+        asking.await.unwrap_or(false)
     }
 
     /// Asks for those whose devices the SDK follows (it asks for others by itself), from the
     /// smallest room on: where few are, each counts. Where we are alone it asks for us, who may
-    /// have a new device, too.
-    async fn ask_in(&self, client: &Client, rooms: &[Room]) {
+    /// have a new device, too. Whether all of it was answered, `by` then if that is before
+    /// [`ANSWER`] is over.
+    async fn ask_in(&self, client: &Client, rooms: &[Room], by: Option<Instant>) -> bool {
         let until = Instant::now() + self.answer;
+        let until = by.map_or(until, |by| by.min(until));
         let (followed, store) = (self.crypto.followed().await, client.state_store());
         let mut people: Vec<Vec<OwnedUserId>> = Vec::new();
         for room in rooms {
@@ -90,14 +106,16 @@ impl LateDevices {
         let asking = self
             .crypto
             .ask_for_devices(client, &people, until, || self.is_fenced());
-        if let Err(why) = asking.await {
-            tracing::warn!(%why, "messages that waited go out without news of all devices");
+        let told = asking.await;
+        if let Err(why) = told {
+            tracing::warn!(%why, "messages go out without news of all devices");
         }
+        told.is_ok()
     }
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]
-mod tests {
+pub(super) mod tests {
     use matrix_sdk::config::SyncSettings;
     use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
     use matrix_sdk::ruma::{RoomId, UserId, device_id, user_id};
@@ -111,7 +129,7 @@ mod tests {
     use crate::matrix::spaces::fake;
 
     /// A room with these people and us in it.
-    fn room_of(encrypted: bool, people: &[&UserId]) -> Value {
+    pub(in crate::matrix) fn room_of(encrypted: bool, people: &[&UserId]) -> Value {
         let joins = |person: &&UserId| {
             let content = json!({ "membership": "join" });
             let mut event = fake::state("m.room.member", person.as_str(), content);
@@ -126,20 +144,20 @@ mod tests {
         fake::joined(false, state)
     }
 
-    type Answer = Box<dyn Fn(&fake::Request) -> fake::Reply + Send + Sync>;
+    pub(in crate::matrix) type Answer = Box<dyn Fn(&fake::Request) -> fake::Reply + Send + Sync>;
 
-    struct Stage {
-        server: fake::Server,
-        client: Client,
+    pub(in crate::matrix) struct Stage {
+        pub(in crate::matrix) server: fake::Server,
+        pub(in crate::matrix) client: Client,
         machine: OlmMachine,
-        devices: LateDevices,
-        fence: Arc<AtomicBool>,
+        pub(in crate::matrix) devices: LateDevices,
+        pub(in crate::matrix) fence: Arc<AtomicBool>,
     }
 
     impl Stage {
         /// Our client in `rooms`, whose queues are stopped, at a server that answers a question
         /// about devices with `answer` from then on.
-        async fn new(rooms: Value, answer: Answer) -> Self {
+        pub(in crate::matrix) async fn new(rooms: Value, answer: Answer) -> Self {
             let there = Arc::new(AtomicBool::new(false));
             let is_there = there.clone();
             let server = fake::Server::answering(
@@ -175,7 +193,7 @@ mod tests {
         }
 
         /// Whom the server was asked for, in each question since its request number `from`.
-        fn asked(&self, from: usize) -> Vec<Vec<String>> {
+        pub(in crate::matrix) fn asked(&self, from: usize) -> Vec<Vec<String>> {
             let requests = self.server.requests();
             let questions = requests[from..]
                 .iter()
@@ -230,7 +248,7 @@ mod tests {
         })
     }
 
-    fn nobody_has_any() -> fake::Reply {
+    pub(in crate::matrix) fn nobody_has_any() -> fake::Reply {
         fake::Reply::Json(json!({ "device_keys": {} }).to_string())
     }
 
@@ -286,6 +304,40 @@ mod tests {
         assert_eq!(ask(&["alone"]).await, [[fake::ME]]);
         stage.fence.store(true, Ordering::SeqCst);
         assert_eq!(ask(&all).await.len(), 0, "behind the fence");
+    }
+
+    /// What goes out past the send queue of its room does not depend on that: the people there are
+    /// asked for whether it runs or not. Whether the server told is said, and nobody is waited for
+    /// any longer than the caller can.
+    #[tokio::test]
+    async fn one_room_is_asked_for_whatever_its_send_queue_does() {
+        use fake::Reply;
+
+        for (answer, told) in [
+            (nobody_has_any as fn() -> Reply, true),
+            (|| Reply::Status(400, "{}".to_owned()), false),
+            (|| Reply::Never, false),
+        ] {
+            let them = user_id!("@them:localhost");
+            let rooms = json!({ "!r:localhost": room_of(true, &[them]) });
+            let stage = Stage::new(rooms, Box::new(move |_| answer())).await;
+            let room = stage.client.get_room(&id("r")).unwrap();
+            for runs in [false, true] {
+                room.send_queue().set_enabled(runs);
+                let from = stage.server.requests().len();
+                let started = Instant::now();
+                let asked = stage
+                    .devices
+                    .ask_room(&room, started + Duration::from_secs(1));
+                assert_eq!(asked.await, told, "{runs}");
+                assert!(started.elapsed() < Duration::from_secs(3));
+                assert_eq!(stage.asked(from), [[fake::ME, them.as_str()]], "{runs}");
+            }
+            stage.fence.store(true, Ordering::SeqCst);
+            let from = stage.server.requests().len();
+            assert!(!stage.devices.ask_room(&room, Instant::now() + ANSWER).await);
+            assert_eq!(stage.asked(from).len(), 0, "behind the fence");
+        }
     }
 
     /// 250 in one request, as the SDK does, and four requests. Whoever is in a small room is

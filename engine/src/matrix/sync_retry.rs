@@ -204,6 +204,8 @@ impl Silence {
 /// See the module's documentation.
 #[derive(Debug, Default)]
 pub(super) struct Retry {
+    /// See [`Self::starts`].
+    starts: u64,
     /// Failures since the sync last held for [`STEADY`].
     streak: u32,
     /// The last of those in a row that were the app's own ([`local`]).
@@ -301,6 +303,17 @@ impl Retry {
         self.answered_at.is_some()
     }
 
+    /// Whether the sync has answers now: one came since it was last started, and the next is not
+    /// overdue. Otherwise the server may know of people and devices that nobody here has heard of.
+    pub(super) fn is_through(&self) -> bool {
+        self.has_answered() && !self.silence.said
+    }
+
+    /// How often the sync was started again ([`Self::started`]).
+    pub(super) fn starts(&self) -> u64 {
+        self.starts
+    }
+
     /// The browser says at `now` that it has no network: whether the bar says offline from
     /// now on. At once, as there is nothing to wait for; it is through again as after any
     /// failure, once an answer has come and it has held.
@@ -320,6 +333,7 @@ impl Retry {
 
     /// The loop started the sync (again) at `now`, by itself or for [`Self::nudged`].
     pub(super) fn started(&mut self) {
+        self.starts += 1;
         self.answered_at = None;
         self.start_at = None;
     }
@@ -471,6 +485,27 @@ mod tests {
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
+    }
+
+    /// While the next answer is overdue nobody knows what the server has to tell, as after a
+    /// failure.
+    #[test]
+    fn the_sync_is_through_while_it_has_answers() {
+        let mut retry = Retry::default();
+        let now = Instant::now();
+        assert!(!retry.is_through());
+        retry.answered(now);
+        retry.silence.waits(now);
+        assert!(retry.is_through());
+        let due = retry.silence.next_due().unwrap();
+        assert!(retry.silence.noticed(due));
+        assert!(retry.has_answered() && !retry.is_through());
+        retry.silence.answered(due);
+        assert!(retry.is_through());
+        assert_eq!(retry.starts(), 0);
+        retry.started();
+        assert!(!retry.is_through());
+        assert_eq!(retry.starts(), 1);
     }
 
     /// Fails at `now` and goes on as the session loop does until the sync is started

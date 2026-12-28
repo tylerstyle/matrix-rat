@@ -52,7 +52,6 @@ use matrix_sdk_ui::room_list_service::State as ListState;
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
 
-use crate::time::Instant;
 use crate::{logsafe, rt};
 
 /// The rooms at a time whose next list is looked at once more, as many as
@@ -78,9 +77,8 @@ pub(super) struct LateMembers {
     known: Arc<Mutex<Known>>,
     /// The worker's write fence: nothing is saved while it is up.
     fenced: Arc<AtomicBool>,
-    /// The room list of the session, and until when something sent past the send queues
-    /// waits for it (see [`Self::before_sending`]).
-    list: Option<(Arc<RoomListService>, Instant)>,
+    /// The room list of the session.
+    list: Option<Arc<RoomListService>>,
     /// Somebody was saved ([`Self::saved`]).
     news: Arc<tokio::sync::Notify>,
     /// How long the next that looked at a room waits before it goes on into the send queue
@@ -234,17 +232,12 @@ pub(super) async fn list_is_up_to_date(list: &RoomListService, patience: Duratio
 }
 
 impl LateMembers {
-    /// For a session with this room `list`, begun now. What is sent past the send queues
-    /// waits for the list for `patience` from now on.
-    pub(super) fn new(
-        fenced: Arc<AtomicBool>,
-        list: Arc<RoomListService>,
-        patience: Duration,
-    ) -> Self {
+    /// For a session with this room `list`.
+    pub(super) fn new(fenced: Arc<AtomicBool>, list: Arc<RoomListService>) -> Self {
         Self {
             known: Arc::default(),
             fenced,
-            list: Some((list, Instant::now() + patience)),
+            list: Some(list),
             news: Arc::default(),
             #[cfg(test)]
             holds: Arc::default(),
@@ -282,7 +275,7 @@ impl LateMembers {
         // The tasks of an earlier run ended with it.
         self.known().awaited.clear();
         let mut looking = rt::JoinSet::new();
-        let mut list = self.list.as_ref().map(|(list, _)| list.state());
+        let mut list = self.list.as_ref().map(|list| list.state());
         loop {
             tokio::select! {
                 news = updates.recv() => match news {
@@ -584,21 +577,7 @@ impl LateMembers {
     /// Whether the room list is up to date.
     fn has_list(&self) -> bool {
         let list = self.list.as_ref();
-        list.is_none_or(|(list, _)| matches!(list.state().get(), ListState::Running))
-    }
-
-    /// Before something is encrypted in `room` that does not go through its send queue (what an
-    /// agent sends, a forwarded message): shortly after the start it waits for the room list, as
-    /// the queues do. (A reaction is not encrypted, and needs no look. Declining a call does not
-    /// wait: [`Self::look`].)
-    pub(super) async fn before_sending(&self, room: &Room) {
-        if let Some((list, until)) = &self.list {
-            let left = until.saturating_duration_since(Instant::now());
-            if !left.is_zero() {
-                list_is_up_to_date(list, left).await;
-            }
-        }
-        self.look(room).await;
+        list.is_none_or(|list| matches!(list.state().get(), ListState::Running))
     }
 
     /// Before something goes into the send queue of `room`. While that is held (after a start of

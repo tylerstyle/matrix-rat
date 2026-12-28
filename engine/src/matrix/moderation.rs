@@ -22,6 +22,7 @@ use matrix_sdk::ruma::{EventId, MilliSecondsSinceUnixEpoch, OwnedEventId};
 use matrix_sdk::{Client, Room, RoomState};
 
 use super::convert::day_label;
+use super::direct::{NotSent, Unsaid, Way};
 use super::manage;
 use super::safety::IgnoredSet;
 use super::{on_server, requests, search};
@@ -579,10 +580,12 @@ pub(super) async fn forward_message(
     to_room: &Room,
     event_id: &str,
     budget: Option<&super::media::ByteBudget>,
-) -> Result<(), String> {
+    way: Way,
+) -> Result<(), NotSent> {
     if to_room.state() != RoomState::Joined {
-        return Err("Join the target room before forwarding to it.".to_owned());
+        return Err("Join the target room before forwarding to it.".into());
     }
+    way.begins(to_room, "forward that message")?;
     let eid = EventId::parse(event_id).map_err(|_| "That is not a valid message ID.".to_owned())?;
     let loading = search::load_event_with_replacements(from_room, &eid);
     let (event, edits) = rt::timeout(requests::STEP, loading)
@@ -591,23 +594,23 @@ pub(super) async fn forward_message(
         .ok_or_else(|| "Could not find the message to forward.".to_owned())?;
 
     if event.kind.is_utd() {
-        return Err("Cannot forward an encrypted message that cannot be decrypted.".to_owned());
+        return Err("Cannot forward an encrypted message that cannot be decrypted.".into());
     }
     if is_event_redacted(&event) {
-        return Err("Cannot forward a deleted message.".to_owned());
+        return Err("Cannot forward a deleted message.".into());
     }
 
     match event.raw().deserialize() {
         Ok(AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomMessage(msg))) => {
             let SyncRoomMessageEvent::Original(orig) = msg else {
-                return Err("Cannot forward a deleted message.".to_owned());
+                return Err("Cannot forward a deleted message.".into());
             };
             let replaced = search::latest_replacement(&event, &edits)
                 .or_else(|| search::bundled_replacement(&event));
             let msgtype = replaced.unwrap_or_else(|| orig.content.msgtype.clone());
 
             if let Some(media) = extract_media_forward(&msgtype) {
-                let to_encrypted = encrypts(to_room, "media").await?;
+                let to_encrypted = encrypts(&way, to_room, "forward that media").await?;
                 let src_encrypted = source_is_encrypted(&media.source);
                 let thumb_matches = media
                     .thumbnail_source
@@ -615,20 +618,20 @@ pub(super) async fn forward_message(
                     .is_none_or(|t| source_is_encrypted(t) == to_encrypted);
                 if src_encrypted == to_encrypted && thumb_matches {
                     // Same encryption state: send standalone copy reusing the existing MXC blob.
-                    return send_on(to_room, RoomMessageEventContent::new(msgtype)).await;
+                    return send_on(way, to_room, RoomMessageEventContent::new(msgtype)).await;
                 }
                 // Cross-boundary forwarding: download decrypted bytes and re-upload appropriately.
-                forward_media_reupload(client, to_room, media, budget).await
+                forward_media_reupload(client, to_room, media, budget, way).await
             } else {
                 // Standalone copy: `RoomMessageEventContent::new` clears `relates_to` and `mentions`.
-                send_on(to_room, RoomMessageEventContent::new(msgtype)).await
+                send_on(way, to_room, RoomMessageEventContent::new(msgtype)).await
             }
         }
         Ok(AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::Sticker(sticker))) => {
             let SyncStickerEvent::Original(orig) = sticker else {
-                return Err("Cannot forward a deleted sticker.".to_owned());
+                return Err("Cannot forward a deleted sticker.".into());
             };
-            let to_encrypted = encrypts(to_room, "sticker").await?;
+            let to_encrypted = encrypts(&way, to_room, "forward that sticker").await?;
             #[expect(clippy::wildcard_enum_match_arm, reason = "foreign ruma MediaSource")]
             match MediaSource::from(orig.content.source.clone()) {
                 MediaSource::Plain(url) if !to_encrypted => {
@@ -638,7 +641,10 @@ pub(super) async fn forward_message(
                         url,
                     );
                     let (what, done) = ("forward that sticker", "the sticker was forwarded");
-                    manage::changed(FORWARD_TIMEOUT, what, done, to_room.send(content)).await
+                    let number = way.number.clone();
+                    let sending = to_room.send(content).with_transaction_id(number);
+                    way.send(to_room, FORWARD_TIMEOUT, what, done, sending)
+                        .await
                 }
                 source => {
                     let media = MediaForward {
@@ -662,29 +668,33 @@ pub(super) async fn forward_message(
                             is_animated: None,
                         }),
                     };
-                    forward_media_reupload(client, to_room, media, budget).await
+                    forward_media_reupload(client, to_room, media, budget, way).await
                 }
             }
         }
-        _ => Err("This message type cannot be forwarded.".to_owned()),
+        _ => Err("This message type cannot be forwarded.".into()),
     }
 }
 
-/// Whether the files in `to_room` are encrypted. While nobody can say so, that `what` does not go
-/// there: as it is, others than the people of the room might read it. (Of a text the SDK asks
-/// the same by itself before it sends it.)
-async fn encrypts(to_room: &Room, what: &str) -> Result<bool, String> {
-    on_server::encrypted(to_room).await.ok_or_else(|| {
-        format!(
-            "Could not forward that {what}: the server does not say whether that room is encrypted."
-        )
+/// Whether the files in `to_room` are encrypted. While nobody can say so, that does not go there
+/// which is to be sent (`what` could not be done): as it is, others than the people of the room
+/// might read it. (Of a text the SDK asks the same by itself before it sends it.)
+async fn encrypts(way: &Way, to_room: &Room, what: &'static str) -> Result<bool, String> {
+    let said = way.door.encrypted(to_room, on_server::ENCRYPTED).await;
+    said.map_err(|unsaid| match unsaid {
+        Unsaid::Blocked(_) => unsaid.told(what),
+        Unsaid::Late | Unsaid::Failed(_) => {
+            format!("Could not {what}: the server does not say whether that room is encrypted.")
+        }
     })
 }
 
 /// Sends the copy of a forwarded message.
-async fn send_on(to_room: &Room, copy: RoomMessageEventContent) -> Result<(), String> {
+async fn send_on(way: Way, to_room: &Room, copy: RoomMessageEventContent) -> Result<(), NotSent> {
     let (what, done) = ("forward that message", "the message was forwarded");
-    manage::changed(FORWARD_TIMEOUT, what, done, to_room.send(copy)).await
+    let sending = to_room.send(copy).with_transaction_id(way.number.clone());
+    way.send(to_room, FORWARD_TIMEOUT, what, done, sending)
+        .await
 }
 
 fn forward_declared_size(info: &AttachmentInfo) -> Option<u64> {
@@ -702,8 +712,9 @@ async fn forward_media_reupload(
     to_room: &Room,
     media: MediaForward,
     budget: Option<&super::media::ByteBudget>,
-) -> Result<(), String> {
-    forward_media_reupload_within(client, to_room, media, budget, FORWARD_LIMITS).await
+    way: Way,
+) -> Result<(), NotSent> {
+    forward_media_reupload_within(client, to_room, media, budget, way, FORWARD_LIMITS).await
 }
 
 /// [`forward_media_reupload`] within `limits` (the tests' are short).
@@ -712,8 +723,9 @@ async fn forward_media_reupload_within(
     to_room: &Room,
     media: MediaForward,
     budget: Option<&super::media::ByteBudget>,
+    way: Way,
     limits: ForwardLimits,
-) -> Result<(), String> {
+) -> Result<(), NotSent> {
     let max_bytes = (cfg!(target_family = "wasm") || budget.is_some())
         .then_some(super::media::BROWSER_FORWARD_MAX_BYTES);
     let declared_size = forward_declared_size(&media.info);
@@ -812,11 +824,12 @@ async fn forward_media_reupload_within(
     let config = AttachmentConfig::new()
         .info(media.info)
         .thumbnail(thumbnail)
-        .caption(caption);
+        .caption(caption)
+        .txn_id(way.number.clone());
     // The upload, and the message after it.
     let sending = to_room.send_attachment(&media.filename, &content_type, data, config);
     let (what, done) = ("forward that media", "it was forwarded");
-    manage::changed(limits.rest, what, done, sending).await
+    way.send(to_room, limits.rest, what, done, sending).await
 }
 
 #[cfg(test)]
@@ -835,6 +848,21 @@ mod tests {
     use std::panic::AssertUnwindSafe;
     use std::path::PathBuf;
     use std::time::Duration;
+
+    /// Out through a door that is always open.
+    fn way() -> super::Way {
+        super::Way {
+            door: Default::default(),
+            number: matrix_sdk::ruma::TransactionId::new(),
+        }
+    }
+
+    /// What it says if it fails.
+    async fn forward(client: &Client, from: &Room, to: &Room, id: &str) -> Result<(), String> {
+        super::forward_message(client, from, to, id, None, way())
+            .await
+            .map_err(|not_sent| not_sent.text)
+    }
 
     /// A file forwarded between an encrypted and an unencrypted room is downloaded as long
     /// as data comes, longer than the upload may take (it had a minute in all, as the
@@ -1001,15 +1029,29 @@ mod tests {
             idle: Duration::from_secs(1),
         };
 
-        let slow =
-            super::forward_media_reupload_within(&client, &to_room, media("drips"), None, limits)
-                .await;
+        let slow = super::forward_media_reupload_within(
+            &client,
+            &to_room,
+            media("drips"),
+            None,
+            way(),
+            limits,
+        )
+        .await
+        .map_err(|not_sent| not_sent.text);
         assert_eq!(slow, Ok(()), "a download that goes on is not cut");
 
         let started = std::time::Instant::now();
-        let stalled =
-            super::forward_media_reupload_within(&client, &to_room, media("stalls"), None, limits)
-                .await;
+        let stalled = super::forward_media_reupload_within(
+            &client,
+            &to_room,
+            media("stalls"),
+            None,
+            way(),
+            limits,
+        )
+        .await
+        .map_err(|not_sent| not_sent.text);
         assert_eq!(
             stalled,
             Err("Could not forward media: downloading failed or took too long.".to_owned())
@@ -1219,7 +1261,8 @@ mod tests {
         let r1 = to_room.clone();
         let b1 = budget.clone();
         let task = tokio::spawn(async move {
-            super::forward_media_reupload(&c1, &r1, make_media("small", Some(13)), Some(&b1)).await
+            super::forward_media_reupload(&c1, &r1, make_media("small", Some(13)), Some(&b1), way())
+                .await
         });
         tokio::time::sleep(Duration::from_millis(60)).await;
         assert!(
@@ -1236,9 +1279,11 @@ mod tests {
             &to_room,
             make_media("two", Some(15_000)),
             Some(&budget),
+            way(),
         )
         .await
-        .unwrap_err();
+        .unwrap_err()
+        .text;
         assert!(
             liar_err.contains("larger than its sender declared") && !liar_err.contains("up to 20"),
             "unexpected under-declared forward error: {liar_err}"
@@ -1250,9 +1295,11 @@ mod tests {
             &to_room,
             make_media("overbig", None),
             Some(&budget),
+            way(),
         )
         .await
-        .unwrap_err();
+        .unwrap_err()
+        .text;
         assert!(
             cap_err.contains("too large") && cap_err.contains("20 MB"),
             "unexpected browser-cap forward error: {cap_err}"
@@ -1270,7 +1317,7 @@ mod tests {
             UInt::from(240u32),
             "image/jpeg".to_owned(),
         ));
-        super::forward_media_reupload(&client, &to_room, native_media, None)
+        super::forward_media_reupload(&client, &to_room, native_media, None, way())
             .await
             .expect("native forward must stay unbounded");
         let mut got = uploaded_lens.lock().unwrap().clone();
@@ -1288,7 +1335,7 @@ mod tests {
             UInt::from(240u32),
             "image/jpeg".to_owned(),
         ));
-        super::forward_media_reupload(&client, &to_room, browser_thumb, Some(&budget))
+        super::forward_media_reupload(&client, &to_room, browser_thumb, Some(&budget), way())
             .await
             .expect("browser forward with oversized thumbnail drops thumbnail and succeeds");
         assert_eq!(*uploaded_lens.lock().unwrap(), vec![small_body.len()]);
@@ -1431,9 +1478,7 @@ mod tests {
         ];
         keep(&from, &kept).await;
         for id in ["$sealed", "$changed", "$open"] {
-            super::forward_message(&client, &from, &to, id, None)
-                .await
-                .unwrap();
+            forward(&client, &from, &to, id).await.unwrap();
         }
         server
             .requests()
@@ -1511,7 +1556,7 @@ mod tests {
         ];
         keep(&from, &kept).await;
         // (What this server answers is not that file.)
-        let forwarded = super::forward_message(&client, &from, &to, "$sealed", None).await;
+        let forwarded = forward(&client, &from, &to, "$sealed").await;
         assert!(forwarded.is_err());
         let requests = server.requests();
         let fetched: Vec<_> = requests
@@ -1630,9 +1675,10 @@ mod tests {
                     Box::pin(async { pin.await.map(drop) })
                 }
                 Some((_, "its bytes")) => {
-                    Box::pin(super::forward_media_reupload(&client, &to, media, None))
+                    let forward = super::forward_media_reupload(&client, &to, media, None, way());
+                    Box::pin(async { forward.await.map_err(|not_sent| not_sent.text) })
                 }
-                Some((_, id)) => Box::pin(super::forward_message(&client, &from, &to, id, None)),
+                Some((_, id)) => Box::pin(forward(&client, &from, &to, id)),
             };
             let asked = async {
                 while !server.requests().iter().any(|r| r.path.contains(silent)) {
@@ -1654,6 +1700,113 @@ mod tests {
             let says = format!("{says}: the server did not answer in time");
             assert_eq!(said, Err(says), "{command}");
         }
+    }
+
+    /// Of a big file that would be a lot.
+    #[tokio::test]
+    async fn nothing_is_fetched_for_a_forward_that_could_not_go_out() {
+        use super::super::spaces::fake;
+        use matrix_sdk::ruma::room_id;
+        use serde_json::json;
+
+        let rooms = json!({ "join": {
+            "!from:localhost": fake::joined(false, vec![]),
+            "!to:localhost": fake::joined(false, vec![]),
+        } });
+        let server = fake::Server::start(rooms).await;
+        let client = fake::impatient_client(&server, Duration::from_secs(5)).await;
+        let from = client.get_room(room_id!("!from:localhost")).unwrap();
+        let to = client.get_room(room_id!("!to:localhost")).unwrap();
+        let way = way();
+        way.door.end();
+        let asked = server.requests().len();
+        let not_sent = super::forward_message(&client, &from, &to, "$away", None, way);
+        let not_sent = not_sent.await.unwrap_err();
+        let why = "Could not forward that message: the session has ended";
+        assert_eq!(not_sent.text, why);
+        assert_eq!(server.requests().len(), asked, "something was fetched");
+    }
+
+    /// What the server says to that is written down, so the page that has the place now would find
+    /// its store written to.
+    #[tokio::test]
+    async fn nobody_waits_behind_the_write_fence_to_hear_whether_a_room_is_encrypted() {
+        use super::super::search::testing::Came::InTheClear;
+        use super::super::search::testing::{event, keep, message};
+        use super::super::spaces::fake;
+        use matrix_sdk::ruma::room_id;
+        use serde_json::json;
+
+        for (id, kind, what) in [
+            ("$picture", "m.room.message", "media"),
+            ("$sticker", "m.sticker", "sticker"),
+        ] {
+            let asks = |request: &fake::Request| request.path.contains("/state/m.room.encryption");
+            let rooms = json!({ "join": {
+                "!from:localhost": fake::joined(false, vec![]),
+                "!to:localhost": fake::joined(false, vec![]),
+            } });
+            let silent = Box::new(move |request: &_| asks(request).then_some(fake::Reply::Never));
+            let server = fake::Server::answering(rooms, silent).await;
+            let client = fake::waiting_client(&server).await;
+            let from = client.get_room(room_id!("!from:localhost")).unwrap();
+            let to = client.get_room(room_id!("!to:localhost")).unwrap();
+            let info = json!({ "mimetype": "image/png", "size": 5, "w": 1, "h": 1 });
+            let mut picture = message(
+                id,
+                json!({
+                    "msgtype": "m.image", "body": "a.png", "url": "mxc://localhost/a", "info": info,
+                }),
+            );
+            picture["type"] = json!(kind);
+            keep(&from, &[event(&picture, InTheClear)]).await;
+
+            let fence = tokio::sync::watch::Sender::new(false);
+            let way = super::Way {
+                door: super::super::direct::Door::behind(&fence),
+                ..way()
+            };
+            let forward = super::forward_message(&client, &from, &to, id, None, way);
+            let mut forward = std::pin::pin!(forward);
+            let is_asked = async {
+                while !server.requests().iter().any(asks) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::select! {
+                ended = &mut forward => panic!("{id}: {:?}", ended.map_err(|e| e.text)),
+                () = is_asked => {}
+            }
+            fence.send_replace(true);
+            let ended = crate::wakers::now(forward).await;
+            let not_sent = ended.expect("it is given up at once").unwrap_err();
+            let why = format!("Could not forward that {what}: another tab is in use");
+            assert_eq!(not_sent.text, why);
+        }
+    }
+
+    /// Nor does anybody ask it while the page is paused.
+    #[tokio::test]
+    async fn the_end_of_a_pause_comes_before_the_question_whether_a_room_is_encrypted() {
+        use super::super::spaces::fake;
+        use matrix_sdk::ruma::room_id;
+        use serde_json::json;
+
+        let none = fake::Reply::Status(404, r#"{"errcode":"M_NOT_FOUND","error":"none"}"#.into());
+        let asks = |request: &fake::Request| request.path.contains("/state/m.room.encryption");
+        let answer = Box::new(move |request: &_| asks(request).then(|| none.clone()));
+        let rooms = json!({ "join": { "!to:localhost": fake::joined(false, vec![]) } });
+        let server = fake::Server::answering(rooms, answer).await;
+        let client = fake::waiting_client(&server).await;
+        let to = client.get_room(room_id!("!to:localhost")).unwrap();
+        let way = way();
+        way.door.pause();
+        let mut said = std::pin::pin!(super::encrypts(&way, &to, "forward that media"));
+        let waits = tokio::time::timeout(Duration::from_millis(400), said.as_mut()).await;
+        assert!(waits.is_err(), "{waits:?}");
+        assert!(!server.requests().iter().any(asks));
+        way.door.resume(1);
+        assert_eq!(said.await, Ok(false));
     }
 
     /// A picture or a sticker goes as it is into a room that is not encrypted, and nowhere while
@@ -1737,7 +1890,7 @@ mod tests {
                     let requests = server.requests();
                     requests.iter().filter(|r| r.path.contains(what)).count()
                 };
-                let forward = super::forward_message(&client, &from, &to, id, None);
+                let forward = forward(&client, &from, &to, id);
                 let said = tokio::time::timeout(Duration::from_secs(20), forward)
                     .await
                     .unwrap_or_else(|_| panic!("{id}: waited for the server"));
@@ -2924,6 +3077,7 @@ mod tests {
                     from_room_id: src_room.clone(),
                     event_id: eid,
                     to_room_id: dst_room.clone(),
+                    number: None,
                 });
                 tokio::time::timeout(Duration::from_secs(60), async {
                     loop {

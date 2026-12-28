@@ -305,6 +305,7 @@ mod tests {
         MatrixCmd::EndPoll { .. } => MatrixCmd::EndPoll {
             room_id: ROOM.into(),
             poll_event_id: EVENT.into(),
+            number: Some("1".into()),
         },
         MatrixCmd::SendSticker { .. } => MatrixCmd::SendSticker {
             room_id: ROOM.into(),
@@ -335,6 +336,7 @@ mod tests {
             from_room_id: ROOM.into(),
             event_id: EVENT.into(),
             to_room_id: ROOM.into(),
+            number: Some("1".into()),
         },
         MatrixCmd::Retry { .. } => MatrixCmd::Retry { room_id: ROOM.into(), item: item() },
         MatrixCmd::Discard { .. } => MatrixCmd::Discard { room_id: ROOM.into(), item: item() },

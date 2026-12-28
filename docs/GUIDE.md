@@ -335,6 +335,8 @@ address, not yours. If you turn them on in the settings, you have two choices:
 
 - **Forward…** in the menu sends a copy to another room, without the thread or the message it answered.
   Into a room that is not encrypted, the copy goes unencrypted.
+  It goes out at once and needs a connection: nothing waits for later. If matrix-rat says that it does not
+  know whether the copy went, forward the message once more within ten minutes: it is there only once.
 - **Pin** is in the menu, too, if the room lets you. `P` lists what is pinned.
 - **Details** (`i`) show who wrote it and when, whether it was encrypted, who has read it, who reacted, and
   the earlier versions of an edited message. `v` there shows the raw event.
@@ -475,7 +477,7 @@ say. **Logging out deletes it.**
 whether they see the counts while it runs or only at the end.
 
 To vote, click an answer, or select the poll and press `o`. Vote again to change your mind. You can end your own
-poll from its menu, and edit it as long as nobody has voted.
+poll from its menu, and edit it as long as nobody has voted. The end needs a connection, too.
 
 ## Archive a room
 

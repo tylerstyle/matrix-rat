@@ -8,12 +8,12 @@
 use super::App;
 use crate::images::{BrowserAnim, Decoded};
 use crate::matrix::{
-    AgentEvent, Archived, BackupUpload, BigUploadCmd, BigUploadState, BigUploadUpdate,
+    AgentEvent, Archived, Attempt, BackupUpload, BigUploadCmd, BigUploadState, BigUploadUpdate,
     CatchOutcome, Catching, Change, CodeData, CollectCmd, CollectEvent, CustomEmoji, DevicesCmd,
-    DevicesEvent, DirectoryPage, EditHistory, EditVersion, EmoteCatalog, EmotePack, EventSource,
-    Fetching, GalleryEnd, GrantStep, GrantSupport, HistoryRun, Hold, IdentityCmd, IdentityEvent,
-    Interrupted, InviteFailed, KeywordsCmd, KeywordsEvent, ManageCmd, ManageEvent, MatrixCmd,
-    MatrixEvent, Notice, OwnProfile, OwnProfileAction, PastMessages, PreviewJoinRule,
+    DevicesEvent, DirectSend, DirectoryPage, EditHistory, EditVersion, EmoteCatalog, EmotePack,
+    EventSource, Fetching, GalleryEnd, GrantStep, GrantSupport, HistoryRun, Hold, IdentityCmd,
+    IdentityEvent, Interrupted, InviteFailed, KeywordsCmd, KeywordsEvent, ManageCmd, ManageEvent,
+    MatrixCmd, MatrixEvent, Notice, OwnProfile, OwnProfileAction, PastMessages, PreviewJoinRule,
     PreviewMembership, PublicRoom, PushCmd, PushEvent, QrLoginStep, ReactionSenders, ReauthKind,
     ReauthTarget, RecoveryKey, RecoveryOutcome, RecoveryStatus, Retried, RingingCall, RoomCategory,
     RoomDetails, RoomGuestAccess, RoomMember, RoomPreview, RoomSummary, SavedCmd, SavedEvent,
@@ -754,6 +754,17 @@ samples! {
         to_room_id: text(OTHER_ROOM),
         to_room_name: text("Other"),
         result: Ok(()),
+    }];
+    TryEnded => |_| vec![MatrixEvent::TryEnded {
+        attempt: Attempt {
+            send: DirectSend::Forward {
+                from_room_id: text(ROOM),
+                event_id: text("$went:localhost"),
+                to_room_id: text(OTHER_ROOM),
+            },
+            number: text("1"),
+        },
+        open: true,
     }];
     Devices => |asked| all(DEVICES, asked)
         .into_iter()

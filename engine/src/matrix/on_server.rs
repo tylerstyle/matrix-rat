@@ -58,8 +58,8 @@ impl fmt::Debug for NoState {
     }
 }
 
-/// How long the server gets to say whether a room is encrypted: windows wait for it.
-const ENCRYPTED: Duration = Duration::from_secs(5);
+/// How long the server gets to say whether a room is encrypted: windows and files wait for it.
+pub(super) const ENCRYPTED: Duration = Duration::from_secs(5);
 
 /// Whether `room` is encrypted, or `None` where nobody says. The server is only asked about
 /// a room of which the store does not know it, as just after joining.

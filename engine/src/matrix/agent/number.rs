@@ -39,4 +39,4 @@ pub(super) fn of(room: &RoomId, key: Option<&RetryKey>) -> OwnedTransactionId {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
