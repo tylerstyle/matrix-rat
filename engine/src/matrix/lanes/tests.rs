@@ -52,6 +52,7 @@ impl Stage {
         lanes.set_limits(Limits {
             stop: STOP,
             pieces: 3,
+            ..Limits::default()
         });
         let (events, told) = matrix_event_channel();
         Self {
@@ -295,7 +296,10 @@ async fn the_fence_that_comes_down_lets_every_lane_go_on_and_the_tokens_be_saved
             },
             {
                 let saved = saved.clone();
-                async move { Ok(saved.send(()).unwrap_or(())) }
+                async move {
+                    let _ = saved.send(());
+                    Ok(())
+                }
             },
         )
     };

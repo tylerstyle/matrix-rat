@@ -4,16 +4,26 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::tests::{fake_client_with_cache, live_timelines_of, timeline_where};
 use crate::format::Outgoing;
+use crate::matrix::lanes::Limits;
 use crate::matrix::spaces::fake;
 use crate::matrix::{MatrixCmd, MatrixEvent, MatrixEventRx};
+use crate::model::ItemRef;
 
 const ROOM: &str = "!order:localhost";
-/// A message of ours that is not at hand: the user jumps to it.
+/// Another room.
+const THERE: &str = "!there:localhost";
+/// A message of ours that is not at hand: the user jumps to it. A thread starts there, too.
 const OLD: &str = "$old:localhost";
+/// The last message in that thread.
+const LAST: &str = "$last:localhost";
+/// A message that the server is asked for and never sends.
+const NEVER: &str = "$never:localhost";
+/// A message of ours that has come back from the server, and its number in the send queue.
+const CAME: (&str, &str) = ("$came:localhost", "m1.2");
 const ROUNDS: usize = 20;
 /// How long the first of two texts is held right before the send queue: long enough for the second
 /// to get there, if it can. (By itself it does so once in some ten or twenty times.)
@@ -52,8 +62,22 @@ impl Stage {
                 });
                 return Some(fake::Reply::Json(around.to_string()));
             }
+            let last = super::tests::said(ROOM, LAST, fake::ME, "the last there", Some(OLD));
+            if path.contains("/relations/") {
+                return Some(fake::Reply::Json(json!({ "chunk": [last] }).to_string()));
+            }
             if path.contains("/event/") {
-                return Some(fake::Reply::Late(old.to_string()));
+                if path.contains("never") {
+                    return Some(fake::Reply::Never);
+                }
+                let sent = |id| super::tests::said(ROOM, id, fake::ME, "sent before", None);
+                let event = match path {
+                    _ if path.contains("last") => last,
+                    _ if path.contains("sent1") => sent("$sent1:localhost"),
+                    _ if path.contains("came") => sent(CAME.0),
+                    _ => old,
+                };
+                return Some(fake::Reply::Late(event.to_string()));
             }
             if fake::asks_for_the_limit(request) {
                 return Some(fake::Reply::Json(fake::UPLOADS.to_owned()));
@@ -70,7 +94,11 @@ impl Stage {
             let sent = json!({ "event_id": format!("$sent{}:localhost", log.len()) });
             Some(fake::Reply::Json(sent.to_string()))
         };
-        let rooms = json!({ "join": { ROOM: fake::joined(false, vec![]) } });
+        let mut here = fake::joined(false, vec![]);
+        let mut came = super::tests::said(ROOM, CAME.0, fake::ME, "came back", None);
+        came["unsigned"] = json!({ "transaction_id": CAME.1 });
+        here["timeline"]["events"] = json!([came]);
+        let rooms = json!({ "join": { ROOM: here, THERE: fake::joined(false, vec![]) } });
         let server = fake::Server::answering(rooms, Box::new(answer)).await;
         let client = fake_client_with_cache(&server.url).await;
         let (timelines, events, watches) =
@@ -102,18 +130,37 @@ impl Stage {
     }
 
     async fn second_was_first(&mut self) -> bool {
-        let both = async {
-            while self.taken.lock().unwrap().len() < 2 {
+        self.took(2).await;
+        let taken = self.taken.lock().unwrap();
+        assert_eq!(taken.iter().filter(|text| text.contains(THEN)).count(), 1);
+        taken[0].contains(THEN)
+    }
+
+    /// Every room and thread that something was sent in is open.
+    async fn settle_builds(&mut self) {
+        while !self.timelines.pending_builds.is_empty() {
+            let opened = self.timelines.next_opened().await.unwrap();
+            self.timelines.on_opened(opened).await;
+        }
+    }
+
+    /// The messages the server took, which are `n` at least.
+    async fn took(&mut self, n: usize) -> Vec<Value> {
+        let all = async {
+            while self.taken.lock().unwrap().len() < n {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         };
-        let both = tokio::time::timeout(Duration::from_secs(20), both).await;
-        if both.is_err() {
+        if tokio::time::timeout(Duration::from_secs(20), all)
+            .await
+            .is_err()
+        {
             let mut why = Vec::new();
             while let Ok(event) = self.events.try_recv() {
                 match event {
                     MatrixEvent::TextNotSent { reason, .. }
                     | MatrixEvent::FilesNotSent { reason, .. }
+                    | MatrixEvent::NotSent(reason)
                     | MatrixEvent::ActionFailed(reason) => why.push(reason),
                     _ => {}
                 }
@@ -121,11 +168,73 @@ impl Stage {
             for request in self.server.requests() {
                 eprintln!("{} {} {}", request.method, request.path, request.query);
             }
-            panic!("not both went out: {why:?}");
+            panic!("not all went out: {why:?}");
         }
         let taken = self.taken.lock().unwrap();
-        assert_eq!(taken.iter().filter(|text| text.contains(THEN)).count(), 1);
-        taken[0].contains(THEN)
+        let parsed = taken.iter().map(|body| serde_json::from_str(body).unwrap());
+        parsed.collect()
+    }
+
+    /// The next answers on `n` messages: the number, and why it was not sent.
+    async fn answers(&mut self, n: usize) -> Vec<(u64, Option<String>)> {
+        let mut answers = Vec::new();
+        while answers.len() < n {
+            let next = tokio::time::timeout(Duration::from_secs(20), self.events.recv()).await;
+            match next.expect("an answer").expect("the lanes go on") {
+                MatrixEvent::TextQueued(send) => answers.push((send, None)),
+                MatrixEvent::TextNotSent { send, reason } => answers.push((send, Some(reason))),
+                _ => {}
+            }
+        }
+        answers
+    }
+
+    /// The number of the message that waits to be sent in the room, or in the thread `root`.
+    async fn waits(&mut self, root: Option<&str>) -> ItemRef {
+        let key = crate::matrix::threads::key(ROOM, root);
+        let shown = async {
+            loop {
+                if let Some(timeline) = self.timelines.cached(&key) {
+                    let items = timeline.items().await;
+                    let mut items = items.iter().filter_map(|item| item.as_event());
+                    if let Some(id) = items.find_map(|item| item.transaction_id()) {
+                        return ItemRef::Transaction(id.to_string());
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let shown = tokio::time::timeout(Duration::from_secs(20), shown).await;
+        shown.expect("nothing waits to be sent")
+    }
+
+    /// Whether anything goes out.
+    async fn sends(&self, on: bool) {
+        self.timelines.client.send_queue().set_enabled(on).await;
+    }
+}
+
+fn in_thread(command: MatrixCmd) -> MatrixCmd {
+    MatrixCmd::InThread {
+        root: OLD.to_owned(),
+        command: Box::new(command),
+    }
+}
+
+fn answers(send: u64, to: &str, what: &str) -> MatrixCmd {
+    MatrixCmd::Send {
+        send,
+        room_id: ROOM.to_owned(),
+        message: text(what),
+        reply_to: Some(to.to_owned()),
+    }
+}
+
+fn changes(item: ItemRef) -> MatrixCmd {
+    MatrixCmd::Edit {
+        room_id: ROOM.to_owned(),
+        item,
+        message: text("better"),
     }
 }
 
@@ -182,6 +291,225 @@ async fn a_short_text_goes_out_before_the_one_written_after_it() {
         overtaken += usize::from(stage.overtaken(says("first this")).await);
     }
     never(overtaken);
+}
+
+/// A message that was jumped to is fetched once more for an answer to it, and for an edit of it.
+async fn overtaken_after_a_jump(first: impl Fn() -> MatrixCmd) -> usize {
+    let mut stage = Stage::open().await;
+    let jumps = MatrixCmd::OpenEvent {
+        room_id: ROOM.to_owned(),
+        event_id: OLD.to_owned(),
+        thread_root: None,
+        generation: 2,
+    };
+    stage.timelines.handle(jumps).await;
+    let opened = stage.timelines.next_opened().await.unwrap();
+    stage.timelines.on_opened(opened).await;
+    timeline_where(&mut stage.events, ROOM, 2, |all| {
+        super::tests::message_of(all, OLD).is_some()
+    })
+    .await;
+    let mut overtaken = 0;
+    for _ in 0..ROUNDS {
+        overtaken += usize::from(stage.overtaken(first()).await);
+    }
+    overtaken
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_goes_out_before_the_text_written_after_it() {
+    never(overtaken_after_a_jump(|| answers(0, OLD, "yes")).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_goes_out_before_the_text_written_after_it() {
+    let edit = || changes(ItemRef::Event(OLD.to_owned()));
+    never(overtaken_after_a_jump(edit).await);
+}
+
+/// The last message in the thread stands for the thread where nobody knows threads. Only its id is
+/// needed for that, and nothing is loaded.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_in_a_thread_goes_out_before_the_text_written_in_the_room_after_it() {
+    let mut stage = Stage::open().await;
+    let opens = MatrixCmd::OpenThread {
+        room_id: ROOM.to_owned(),
+        root: OLD.to_owned(),
+        generation: 2,
+    };
+    stage.timelines.handle(opens).await;
+    timeline_where(&mut stage.events, ROOM, 2, |all| {
+        super::tests::message_of(all, LAST).is_some()
+    })
+    .await;
+    let mut overtaken = 0;
+    for round in 0..ROUNDS {
+        overtaken += usize::from(stage.overtaken(in_thread(says("in there"))).await);
+        if round == 0 {
+            let taken = stage.took(2).await;
+            let there = taken.iter().find(|sent| sent["body"] == "in there");
+            let relation = json!({
+                "rel_type": "m.thread", "event_id": OLD, "is_falling_back": true,
+                "m.in_reply_to": { "event_id": LAST },
+            });
+            assert_eq!(there.unwrap()["m.relates_to"], relation);
+        }
+    }
+    never(overtaken);
+}
+
+/// The server never sends the message that is answered. The answer is given back in time, never
+/// sent without what it answers, and holds up its own room for that long only, and no other.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_to_a_message_that_does_not_come_is_given_back_in_time() {
+    let mut stage = Stage::open().await;
+    stage.timelines.lanes.set_limits(Limits {
+        original: Duration::from_millis(700),
+        ..Limits::default()
+    });
+    let there = MatrixCmd::Send {
+        send: 9,
+        room_id: THERE.to_owned(),
+        message: text("in another room"),
+        reply_to: None,
+    };
+    for command in [answers(7, NEVER, "yes"), says(THEN), there] {
+        stage.timelines.handle_in_session(command).await;
+    }
+    stage.settle_builds().await;
+    let why = "Could not send: the message you answer could not be loaded in time";
+    let heard = [(9, None), (7, Some(why.to_owned())), (0, None)];
+    assert_eq!(stage.answers(3).await, heard);
+    let taken = stage.took(2).await;
+    assert_eq!(taken[1]["body"], THEN);
+    assert_eq!(taken.len(), 2);
+}
+
+/// It goes out once, as it was changed, and still answers what it answered, in its thread.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_that_waits_is_changed_where_it_waits() {
+    let answered = json!({ "event_id": OLD });
+    let there = |falling_back: bool, to: &str| {
+        let mut there = json!({
+            "rel_type": "m.thread", "event_id": OLD, "m.in_reply_to": { "event_id": to },
+        });
+        // Left out where it is not so.
+        if falling_back {
+            there["is_falling_back"] = json!(true);
+        }
+        there
+    };
+    let cases = [
+        (None, says("so"), Value::Null),
+        (
+            None,
+            answers(0, OLD, "so"),
+            json!({ "m.in_reply_to": answered }),
+        ),
+        (Some(OLD), says("so"), there(true, OLD)),
+        (Some(OLD), answers(0, LAST, "so"), there(false, LAST)),
+    ];
+    for (thread, sends, relation) in cases {
+        let mut stage = Stage::open().await;
+        let at = |command| {
+            if thread.is_some() {
+                in_thread(command)
+            } else {
+                command
+            }
+        };
+        stage.sends(false).await;
+        stage.timelines.handle_in_session(at(sends)).await;
+        stage.settle_builds().await;
+        let item = stage.waits(thread).await;
+        stage.timelines.handle_in_session(at(changes(item))).await;
+        stage.timelines.lanes.empty().await;
+        stage.sends(true).await;
+        let taken = stage.took(1).await;
+        assert_eq!(taken[0]["body"], "better", "{relation}");
+        assert_eq!(taken[0]["m.relates_to"], relation);
+        assert!(taken[0].get("m.new_content").is_none(), "{relation}");
+    }
+}
+
+/// The same for a poll in a thread.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_poll_that_waits_in_a_thread_is_changed_there() {
+    let mut stage = Stage::open().await;
+    stage.sends(false).await;
+    let answers = vec!["one".to_owned(), "two".to_owned()];
+    let sends = MatrixCmd::SendPoll {
+        room_id: ROOM.to_owned(),
+        question: "which".to_owned(),
+        answers: answers.clone(),
+        disclosed: true,
+        max_selections: 1,
+    };
+    stage.timelines.handle_in_session(in_thread(sends)).await;
+    stage.settle_builds().await;
+    let item = stage.waits(Some(OLD)).await;
+    let changes = MatrixCmd::EditPoll {
+        room_id: ROOM.to_owned(),
+        item,
+        question: "which one".to_owned(),
+        answers,
+        disclosed: true,
+        max_selections: 1,
+    };
+    stage.timelines.handle_in_session(in_thread(changes)).await;
+    stage.timelines.lanes.empty().await;
+    stage.sends(true).await;
+    let taken = stage.took(1).await;
+    let poll = &taken[0]["org.matrix.msc3381.poll.start"];
+    assert_eq!(poll["question"]["org.matrix.msc1767.text"], "which one");
+    assert_eq!(taken[0]["m.relates_to"]["rel_type"], "m.thread");
+    assert_eq!(taken[0]["m.relates_to"]["event_id"], OLD);
+}
+
+/// It waits as the change of it is made ready, and is with the server when that is written.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_that_goes_out_as_it_is_changed_is_changed_at_the_server() {
+    let mut stage = Stage::open().await;
+    stage.sends(false).await;
+    stage.timelines.handle_in_session(says("first this")).await;
+    let item = stage.waits(None).await;
+    stage
+        .timelines
+        .late_members
+        .hold_next(Duration::from_millis(600));
+    stage.timelines.handle_in_session(changes(item)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    stage.sends(true).await;
+    let taken = stage.took(2).await;
+    assert_eq!(taken[0]["body"], "first this");
+    assert_eq!(taken[1]["m.new_content"]["body"], "better");
+    let replaces = json!({ "rel_type": "m.replace", "event_id": "$sent1:localhost" });
+    assert_eq!(taken[1]["m.relates_to"], replaces);
+}
+
+/// The app knows a message by its number in the send queue until it hears of the one from the
+/// server, and the change of it may be sent before that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_that_went_out_is_changed_by_its_number_in_the_queue_too() {
+    let mut stage = Stage::open().await;
+    stage.sends(false).await;
+    stage.timelines.handle_in_session(says("first this")).await;
+    let item = stage.waits(None).await;
+    stage.sends(true).await;
+    stage.took(1).await;
+    stage.timelines.handle_in_session(changes(item)).await;
+    let taken = stage.took(2).await;
+    assert_eq!(taken[1]["m.relates_to"]["event_id"], "$sent1:localhost");
+}
+
+/// The same for one that the server sent with a sync.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_that_came_back_is_changed_by_its_number_in_the_queue_too() {
+    let mut stage = Stage::open().await;
+    let item = ItemRef::Transaction(CAME.1.to_owned());
+    stage.timelines.handle_in_session(changes(item)).await;
+    let taken = stage.took(1).await;
+    assert_eq!(taken[0]["m.relates_to"]["event_id"], CAME.0);
 }
 
 /// The first is written while the room is being opened, the second right as it is open.

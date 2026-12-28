@@ -2,18 +2,89 @@
 //! message that is answered, the one that is changed) is asked here, where it can be given up: the
 //! SDK would ask for it itself, in the middle of the queueing.
 
-use anyhow::{Result, anyhow};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Result, anyhow, bail};
+use matrix_sdk::Client;
+use matrix_sdk::room::edit::EditedContent;
 use matrix_sdk::room::reply::{EnforceThread, Reply};
-use matrix_sdk::ruma::events::relation::Thread;
-use matrix_sdk::ruma::events::room::message::{
-    AddMentions, Relation, ReplyWithinThread, RoomMessageEventContent,
+use matrix_sdk::ruma::events::AnyMessageLikeEventContent;
+use matrix_sdk::ruma::events::poll::unstable_start::{
+    NewUnstablePollStartEventContent, UnstablePollStartContentBlock, UnstablePollStartEventContent,
 };
-use matrix_sdk::ruma::{EventId, OwnedEventId};
-use matrix_sdk_ui::timeline::Timeline;
+use matrix_sdk::ruma::events::relation::{Reply as Answers, Thread};
+use matrix_sdk::ruma::events::room::message::{
+    AddMentions, Relation, RelationWithoutReplacement, ReplyWithinThread, RoomMessageEventContent,
+    RoomMessageEventContentWithoutRelation,
+};
+use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedTransactionId};
+use matrix_sdk::send_queue::{RoomSendQueueUpdate, SendHandle, SendQueueUpdate};
+use matrix_sdk_ui::timeline::{EventTimelineItem, Timeline, TimelineItemContent};
+use tokio::sync::broadcast::error::RecvError;
 
 use super::{content, content_without_relation};
 use crate::format::Outgoing;
+use crate::locks::lock_or_recover;
 use crate::matrix::SdkResult;
+use crate::model::ItemRef;
+use crate::rt;
+
+/// How often it is looked whether it was heard that a message went out.
+const HEARD_LOOK: Duration = Duration::from_millis(50);
+/// How often at most, for one that is not there any more. It leaves the send queue a moment before
+/// that is heard.
+const HEARD_LOOKS: usize = 20;
+/// Of how many messages that went out it is kept what became of them.
+const WENT: usize = 500;
+
+/// What became of the messages that went out lately: the id each has from the server, by its number
+/// in the send queue. The timeline forgets that number at once, but whoever wants to change the
+/// message may know no other yet.
+#[derive(Clone, Default)]
+pub(super) struct Went(Arc<Mutex<VecDeque<(OwnedTransactionId, OwnedEventId)>>>);
+
+impl Went {
+    /// Listens to the send queue of `client`, for as long as there is one.
+    pub(super) fn listen(client: &Client) -> Self {
+        let went = Self::default();
+        let mut news = client.send_queue().subscribe();
+        let keeps = went.clone();
+        drop(rt::spawn(async move {
+            loop {
+                match news.recv().await {
+                    Ok(SendQueueUpdate {
+                        update:
+                            RoomSendQueueUpdate::SentEvent {
+                                transaction_id,
+                                event_id,
+                            },
+                        ..
+                    }) => keeps.keep(transaction_id, event_id),
+                    // (Of what was missed, the timeline knows when it comes back.)
+                    Ok(_) | Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => break,
+                }
+            }
+        }));
+        went
+    }
+
+    fn keep(&self, number: OwnedTransactionId, sent: OwnedEventId) {
+        let mut went = lock_or_recover(&self.0);
+        if went.len() == WENT {
+            went.pop_front();
+        }
+        went.push_back((number, sent));
+    }
+
+    fn sent_as(&self, number: &OwnedTransactionId) -> Option<OwnedEventId> {
+        let went = lock_or_recover(&self.0);
+        let found = went.iter().rev().find(|(theirs, _)| theirs == number);
+        found.map(|(_, sent)| sent.clone())
+    }
+}
 
 /// A message for the conversation of `timeline`: in the thread `thread`, where it is one, and as
 /// an answer to `reply_to`, which is loaded if it is not at hand.
@@ -61,4 +132,127 @@ async fn in_thread(timeline: &Timeline, root: OwnedEventId) -> Thread {
         .find_map(|item| item.as_event()?.event_id());
     let last = last.map_or_else(|| root.clone(), ToOwned::to_owned);
     Thread::plain(root, last)
+}
+
+/// What one of our messages is changed into.
+#[derive(Clone)]
+pub(super) enum New {
+    Message(RoomMessageEventContentWithoutRelation),
+    Poll {
+        fallback: String,
+        block: UnstablePollStartContentBlock,
+    },
+}
+
+/// A change of one of our messages, for the send queue.
+pub(super) enum Change {
+    /// The message is with the server: this goes there, too.
+    Sent(AnyMessageLikeEventContent),
+    /// The message waits to be sent: this takes its place.
+    Waits(SendHandle, AnyMessageLikeEventContent),
+}
+
+/// What changes `item`, a message of ours that `timeline` shows, into `new`. One that is with the
+/// server is loaded, if it is not at hand. `gone`: it is known to have left the send queue, also
+/// if `went` has not heard yet what became of it, which is waited for then.
+pub(super) async fn change(
+    timeline: &Timeline,
+    went: &Went,
+    item: &ItemRef,
+    new: New,
+    gone: bool,
+) -> Result<Change> {
+    let sent = match item {
+        ItemRef::Event(id) => event_id(id)?,
+        ItemRef::Transaction(id) => {
+            let id = OwnedTransactionId::from(id.as_str());
+            let mut looks = 0;
+            loop {
+                if let Some(sent) = went.sent_as(&id) {
+                    break sent;
+                }
+                match queued_as(timeline, &id).await {
+                    Some(item) => {
+                        if let Some(sent) = item.event_id() {
+                            break sent.to_owned();
+                        }
+                        if let Some(handle) = item.local_echo_send_handle()
+                            && !gone
+                        {
+                            let new = in_place_of(timeline, item.content(), new).await?;
+                            return Ok(Change::Waits(handle, new));
+                        }
+                    }
+                    None if looks == HEARD_LOOKS => bail!("that message is not here any more"),
+                    None => looks += 1,
+                }
+                rt::sleep(HEARD_LOOK).await;
+            }
+        }
+    };
+    let new = match new {
+        New::Message(message) => EditedContent::RoomMessage(message),
+        New::Poll { fallback, block } => EditedContent::PollStart {
+            fallback_text: fallback,
+            new_content: block,
+        },
+    };
+    let change = timeline.room().make_edit_event(&sent, new).await.sdk()?;
+    Ok(Change::Sent(change))
+}
+
+/// What `timeline` shows of the message that went into the send queue with the number `id`, which
+/// may have come back from the server since.
+async fn queued_as(timeline: &Timeline, id: &OwnedTransactionId) -> Option<EventTimelineItem> {
+    #[derive(serde::Deserialize)]
+    struct Unsigned {
+        transaction_id: Option<OwnedTransactionId>,
+    }
+    let came_back = |item: &EventTimelineItem| {
+        let raw = item.original_json()?;
+        let unsigned = raw.get_field::<Unsigned>("unsigned").ok()??;
+        unsigned.transaction_id
+    };
+    let items = timeline.items().await;
+    items
+        .iter()
+        .rev()
+        .filter_map(|item| item.as_event())
+        .filter(|item| item.is_own())
+        .find(|item| match item.transaction_id() {
+            Some(theirs) => theirs == id,
+            None => came_back(item).as_ref() == Some(id),
+        })
+        .cloned()
+}
+
+/// `new` in the place of a message that waits to be sent and says `old`: it stays in its thread,
+/// and the answer to what it answered.
+async fn in_place_of(
+    timeline: &Timeline,
+    old: &TimelineItemContent,
+    new: New,
+) -> Result<AnyMessageLikeEventContent> {
+    let answers = old.in_reply_to().map(|answered| answered.event_id);
+    let thread = match (old.thread_root(), &answers) {
+        (Some(root), Some(answered)) => Some(Thread::reply(root, answered.clone())),
+        (Some(root), None) => Some(in_thread(timeline, root).await),
+        (None, _) => None,
+    };
+    Ok(match new {
+        New::Message(message) if old.is_message() => {
+            let relation = match (thread, answers) {
+                (Some(thread), _) => Some(Relation::Thread(thread)),
+                (None, Some(answered)) => Some(Relation::Reply(Answers::with_event_id(answered))),
+                (None, None) => None,
+            };
+            message.with_relation(relation).into()
+        }
+        New::Poll { fallback, block } if old.is_poll() => {
+            let mut poll = NewUnstablePollStartEventContent::plain_text(fallback, block);
+            poll.relates_to = thread.map(RelationWithoutReplacement::Thread);
+            UnstablePollStartEventContent::New(poll).into()
+        }
+        New::Message(_) | New::Poll { .. } => bail!("that message is of another kind"),
+    })
 }

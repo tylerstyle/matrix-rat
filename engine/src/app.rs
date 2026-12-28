@@ -8302,6 +8302,9 @@ impl App {
             MatrixEvent::TextUnsure(send) => {
                 self.give_draft_back(drafts::Hand::Text(send), MAYBE_SENT);
             }
+            // Whoever logged out was asked before, and the login form is there by now.
+            MatrixEvent::NotSent(_) if self.logged_out => {}
+            MatrixEvent::NotSent(said) => self.show_toast(said),
             MatrixEvent::BigUpload(update) => self.on_big_upload(update),
             MatrixEvent::BigUploadsInterrupted { uploads, more } => {
                 self.on_big_uploads_interrupted(uploads, more);

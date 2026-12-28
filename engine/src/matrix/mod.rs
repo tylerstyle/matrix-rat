@@ -1588,6 +1588,10 @@ pub enum MatrixEvent {
     /// queue, and that took too long to wait for: it may go out with the next session. Its text
     /// goes back to its conversation all the same.
     TextUnsure(u64),
+    /// The session ended before something was in the send queue that has no text to go back to a
+    /// conversation (a vote, say), and this says so. What failed for another reason is an
+    /// [`Self::ActionFailed`].
+    NotSent(String),
     /// How a [`MatrixCmd::BigUpload`] goes.
     BigUpload(BigUploadUpdate),
     /// At the start of a session: big uploads that were under way when the last page of
@@ -2052,6 +2056,7 @@ impl MatrixEvent {
                 vec![Some(format!("send {send}")), text(reason)],
             ),
             Self::TextUnsure(send) => ("TextUnsure", vec![Some(format!("send {send}"))]),
+            Self::NotSent(said) => ("NotSent", vec![text(said)]),
             // A failure's reason may be the server's words: its `Debug` leaves it out.
             Self::BigUpload(update) => ("BigUpload", vec![Some(format!("{update:?}"))]),
             // The rooms and the names are the user's.
@@ -6458,6 +6463,11 @@ impl Owed {
     fn give(mut self, answer: MatrixEvent) {
         self.owed = None;
         let _ = self.events.send(answer);
+    }
+
+    /// There is nothing to answer.
+    fn nothing(mut self) {
+        self.owed = None;
     }
 
     /// From here on, stopping the work answers with `answer`.

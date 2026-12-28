@@ -316,6 +316,7 @@ fn late(generation: u64) -> Vec<MatrixEvent> {
             reason: "the session ended".into(),
         },
         MatrixEvent::TextUnsure(1),
+        MatrixEvent::NotSent("Could not vote: the connection stopped before it was sent".into()),
         MatrixEvent::BigUpload(BigUploadUpdate {
             upload: 1,
             attempt: 1,

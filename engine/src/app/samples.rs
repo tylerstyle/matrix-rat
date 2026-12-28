@@ -581,6 +581,7 @@ samples! {
         reason: text("Could not send"),
     }];
     TextUnsure => |asked| vec![MatrixEvent::TextUnsure(sent(asked))];
+    NotSent => |_| vec![MatrixEvent::NotSent(text("Could not vote"))];
     BigUpload => |asked| {
         let (upload, attempt) = asked
             .last(|command| match command {

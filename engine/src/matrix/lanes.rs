@@ -19,6 +19,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use anyhow::{Result, anyhow};
 use matrix_sdk::ruma::{OwnedRoomId, RoomId};
 use matrix_sdk::{BoxFuture, Room, SendOutsideWasm};
 use tokio::sync::watch;
@@ -41,6 +42,9 @@ const STOP_SPARE: Duration = Duration::from_millis(500);
 pub(super) struct Limits {
     /// How long a write that has begun may go on after the session has stopped.
     pub(super) stop: Duration,
+    /// How long the server has to send the message that something belongs to: the one that is
+    /// answered, or changed.
+    pub(super) original: Duration,
     /// How many pieces wait in one room at most.
     pub(super) pieces: usize,
 }
@@ -49,6 +53,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             stop: Duration::from_secs(2),
+            original: Duration::from_secs(10),
             pieces: 100,
         }
     }
@@ -108,6 +113,16 @@ impl Answer {
         self.owed.give(answer);
     }
 
+    /// It is in the send queue, and there is nothing to be said of it.
+    pub(super) fn done(self) {
+        self.owed.nothing();
+    }
+
+    /// What was to be written was not, after all: it is as it was before [`Turn::write`].
+    pub(super) fn nothing_written(&mut self) {
+        self.owe(Why::Stopped);
+    }
+
     /// Not sent, because of `why`, in words for the user.
     pub(super) fn refuse(mut self, why: String) {
         self.owe(Why::Because(why));
@@ -131,12 +146,21 @@ struct Piece {
 
 impl Lanes {
     pub(super) fn new(late_members: LateMembers, left: LeftRooms) -> Self {
+        let shared = Shared {
+            rooms: Mutex::default(),
+            under_way: watch::Sender::new(0),
+            stopped: watch::Sender::new(false),
+        };
+        #[cfg_attr(
+            target_family = "wasm",
+            expect(
+                clippy::arc_with_non_send_sync,
+                reason = "the browser has one thread, and what waits there is not `Send`"
+            )
+        )]
+        let shared = Arc::new(shared);
         Self {
-            shared: Arc::new(Shared {
-                rooms: Mutex::default(),
-                under_way: watch::Sender::new(0),
-                stopped: watch::Sender::new(false),
-            }),
+            shared,
             late_members,
             unfenced: Unfenced::never(),
             left,
@@ -272,6 +296,20 @@ impl Turn {
             () = has_stopped(&mut self.stopped) => None,
             made = work => Some(made),
         }
+    }
+
+    /// [`Self::ready`] for `work` that may have to ask the server for the message that is
+    /// answered or changed. It fails if that takes longer than [`Limits::original`]: `what` could
+    /// not be loaded then.
+    pub(super) async fn load<T>(
+        &mut self,
+        what: &str,
+        work: impl Future<Output = Result<T>>,
+    ) -> Option<Result<T>> {
+        let long = self.lanes.limits.original;
+        self.ready(rt::timeout(long, work))
+            .await
+            .map(|made| made.unwrap_or_else(|_| Err(anyhow!("{what} could not be loaded in time"))))
     }
 
     /// Does `work`, which puts something into the send queue of `room`, as soon as that may be.
