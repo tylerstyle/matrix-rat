@@ -708,6 +708,7 @@ mod tests {
         let text = screen(&mut app, &mut terminal);
         find(&text, CAROL);
         assert!(!text.contains(BOB));
+        drain_cmds(&mut commands);
         app.on_event(key(KeyCode::Delete));
         let sent = drain_cmds(&mut commands);
         assert!(matches!(

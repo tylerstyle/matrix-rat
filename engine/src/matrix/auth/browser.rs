@@ -1631,7 +1631,32 @@ pub(in crate::matrix) async fn left_queues(_paths: &Paths, user_id: &str) -> Vec
 pub(in crate::matrix) async fn open_queue(
     left: &LeftQueue,
 ) -> anyhow::Result<Option<std::sync::Arc<matrix_sdk_base::store::DynStateStore>>> {
-    let store = left.queue.store.as_str();
+    let passphrase = PageStorage::local()
+        .and_then(|local| old_logins::passphrase_of(&local, &left.queue))
+        .ok_or_else(|| anyhow!("its passphrase is gone"));
+    open_state_store_of(&left.queue.store, passphrase).await
+}
+
+/// The state store of the session that is saved here, and only that. `None` if it is not there.
+pub(in crate::matrix) async fn open_state_store(
+    _paths: &Paths,
+    passphrase: &str,
+) -> anyhow::Result<Option<std::sync::Arc<matrix_sdk_base::store::DynStateStore>>> {
+    let saved = PageStorage::local().map(|local| record::read(&local));
+    let Some(Saved::Record(saved)) = saved else {
+        return Err(anyhow!("the saved session cannot be read"));
+    };
+    let passphrase = zeroize::Zeroizing::new(passphrase.to_owned());
+    open_state_store_of(&saved.store, Ok(passphrase)).await
+}
+
+/// `store`: the name of the stores, which is that of its database, too.
+async fn open_state_store_of(
+    store: &str,
+    passphrase: anyhow::Result<zeroize::Zeroizing<String>>,
+) -> anyhow::Result<Option<std::sync::Arc<matrix_sdk_base::store::DynStateStore>>> {
+    // (Opened all the same, it would be made. Where one of the two is gone nobody can read the
+    // other: nothing is there any more.)
     let names = page::database_names().await;
     for database in record::state_databases(store) {
         let there = match &names {
@@ -1644,9 +1669,7 @@ pub(in crate::matrix) async fn open_queue(
             None => return Err(anyhow!("the browser does not say whether it is there")),
         }
     }
-    let passphrase = PageStorage::local()
-        .and_then(|local| old_logins::passphrase_of(&local, &left.queue))
-        .ok_or_else(|| anyhow!("its passphrase is gone"))?;
+    let passphrase = passphrase?;
     page::hold_idb_shared_lock().await;
     let store = matrix_sdk_indexeddb::IndexeddbStateStore::builder()
         .name(store.to_owned())

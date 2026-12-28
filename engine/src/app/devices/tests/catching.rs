@@ -683,8 +683,11 @@ fn the_question_before_a_logout_says_that_messages_are_caught() {
     let asked = |commands: &mut UnboundedReceiver<MatrixCmd>| {
         let sent = super::drain(commands);
         match sent.as_slice() {
-            [MatrixCmd::Devices(DevicesCmd::CatchesAfterLogout { request })] => *request,
-            other => panic!("not one question: {other:?}"),
+            [
+                MatrixCmd::Devices(DevicesCmd::CatchesAfterLogout { request }),
+                MatrixCmd::AskQueued { .. },
+            ] => *request,
+            other => panic!("not one question of each: {other:?}"),
         }
     };
     let said = |request, caught| devices(DevicesEvent::CatchesAfterLogout { request, caught });
@@ -693,6 +696,10 @@ fn the_question_before_a_logout_says_that_messages_are_caught() {
         // (The rows above are drawn too: not with what this machine has.)
         app.notes =
             crate::app::notes::NotesState::new(&Config::default(), &crate::probes::NothingHere);
+        app.on_matrix(MatrixEvent::Queued {
+            request: None,
+            queued: crate::matrix::Queued::Nothing,
+        });
         app.modal = Some(Modal::Settings(crate::modal::SettingsMenu::select_on(
             Setting::Logout,
             false,

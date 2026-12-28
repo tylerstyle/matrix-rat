@@ -666,6 +666,7 @@ impl App {
                 | MatrixCmd::SearchMessages { .. }
                 | MatrixCmd::CancelSearch
                 | MatrixCmd::WaitedTold
+                | MatrixCmd::AskQueued { .. }
                 | MatrixCmd::SearchHistory { .. }
                 | MatrixCmd::SaveDraft { .. }
                 | MatrixCmd::ForgetDrafts { .. }
@@ -983,6 +984,11 @@ mod tests {
     #[test]
     fn a_room_message_not_sent_counts_for_a_logout_while_a_thread_is_open() {
         let (mut app, _terminal, _) = connected();
+        app.on_matrix(MatrixEvent::Queued {
+            request: None,
+            queued: crate::matrix::Queued::Nothing,
+        });
+        assert_eq!(app.logout_losses(), None);
         app.rooms[0].messages.push(Message {
             state: crate::model::SendState::Failed,
             ..Message::default()

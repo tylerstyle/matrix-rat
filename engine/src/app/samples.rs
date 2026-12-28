@@ -319,6 +319,16 @@ samples! {
     LoggedIn => |_| vec![MatrixEvent::LoggedIn { user_id: text(ME) }];
     EarlierStores => |_| vec![MatrixEvent::EarlierStores(2)];
     DraftsCameBack => |_| vec![MatrixEvent::DraftsCameBack(Some(vec![(text("!waited:example.org"), None)]))];
+    Queued => |asked| {
+        let request = asked.last(|command| match command {
+            MatrixCmd::AskQueued { request } => Some(*request),
+            _ => None,
+        });
+        vec![MatrixEvent::Queued {
+            request,
+            queued: crate::matrix::Queued::Something(3),
+        }]
+    };
     LoggedOut => |_| vec![MatrixEvent::LoggedOut];
     Sync => |_| vec![MatrixEvent::Sync(SyncStatus::Synced)];
     SyncTrouble => |_| vec![MatrixEvent::SyncTrouble(SyncTrouble {

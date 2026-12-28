@@ -519,6 +519,10 @@ fn settings_at(selected: Setting, platform: Platform, size: (u16, u16)) -> Seat 
     app.on_matrix(MatrixEvent::LoggedIn {
         user_id: "@me:example.org".into(),
     });
+    app.on_matrix(MatrixEvent::Queued {
+        request: None,
+        queued: crate::matrix::Queued::Nothing,
+    });
     let mut seat = Seat::before(app, commands, size.0);
     seat.turn_to(size);
     let menu = SettingsMenu::select_on(selected, true, platform);

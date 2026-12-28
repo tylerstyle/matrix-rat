@@ -21,6 +21,7 @@ const SCENARIOS = {
   "waits-as-the-session-ends": {
     parts: ["ends-as-two-wait", "another-in-between", "logs-in-again", "starts-once-more"],
   },
+  "waits-for-a-login-again": { parts: ["expires-as-two-wait", "says-so-and-sends"] },
   "device-forgotten-by-the-server": { parts: ["forgotten-and-kept", "starts-with-its-keys"], uploads: 2 },
 };
 
