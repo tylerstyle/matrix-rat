@@ -6,6 +6,13 @@
 //! the first. So a client that means to repeat names a key of its own with the first try,
 //! and the same key with the next: `serve` makes the same number of it
 //! (`matrix::agent::number`), and the message is there once.
+//!
+//! The server does not compare what is sent. A key that comes back with another message
+//! would get the id of the old one, and the new one would be lost without a word. [`Used`]
+//! notices that for the keys that came since `serve` was started.
+
+use std::collections::VecDeque;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 use super::proto::Refusal;
 
@@ -13,6 +20,8 @@ use super::proto::Refusal;
 pub const MAX_RETRY_KEY: usize = 128;
 /// What a key may be, for those who choose one.
 pub const RETRY_KEY_RULE: &str = "1 to 128 characters of A-Z a-z 0-9 . _ ~ -";
+/// How many keys are remembered with what they were used for.
+const KEPT: usize = 1000;
 
 /// A key that was checked: there is no other way to one.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -41,6 +50,38 @@ impl RetryKey {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+/// `what` as one number, by which it is known again.
+pub fn mark(what: impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    what.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// What the last [`KEPT`] keys were used for, newest first: a mark of each key in its room,
+/// and one of what was sent with it. Neither can be read back.
+#[derive(Default)]
+pub struct Used(VecDeque<(u64, u64)>);
+
+impl Used {
+    /// Notes that `what` is sent to the room `room_id` with `key`. Refused if the key was
+    /// used there for something else.
+    pub fn note(&mut self, room_id: &str, key: &RetryKey, what: impl Hash) -> Result<(), Refusal> {
+        let (key, what) = (mark((room_id, key)), mark(what));
+        match self.0.iter().find(|(known, _)| *known == key) {
+            Some((_, sent)) if *sent != what => Err(Refusal::bad(
+                "this retry key was used for another message in this room: nothing was sent now. \
+                 Repeat a message exactly as it was, and take a new key for a new one",
+            )),
+            Some(_) => Ok(()),
+            None => {
+                self.0.truncate(KEPT - 1);
+                self.0.push_front((key, what));
+                Ok(())
+            }
+        }
     }
 }
 
@@ -84,5 +125,37 @@ mod tests {
     #[test]
     fn debug_shows_nothing_of_a_retry_key() {
         assert_eq!(format!("{:?}", key("launch-codes")), "RetryKey");
+    }
+
+    #[test]
+    fn a_key_that_was_used_for_something_else_in_the_room_is_refused() {
+        let mut used = Used::default();
+        let hello = ("send", "hello");
+        for _ in 0..3 {
+            used.note("!a", &key("1"), hello).unwrap();
+        }
+        // Another text, and the same text as an answer to a message.
+        for other in [("send", "hullo"), ("reply", "hello")] {
+            let refused = used.note("!a", &key("1"), other).unwrap_err();
+            assert_eq!(refused.code, Code::BadRequest);
+            assert!(refused.message.contains("a new key"), "{refused:?}");
+        }
+        // What was refused took nobody's place.
+        used.note("!a", &key("1"), hello).unwrap();
+        // Another key, and the same one in another room.
+        used.note("!a", &key("2"), ("send", "hullo")).unwrap();
+        used.note("!b", &key("1"), ("send", "hullo")).unwrap();
+    }
+
+    #[test]
+    fn only_so_many_keys_are_remembered_and_the_oldest_goes_first() {
+        let mut used = Used::default();
+        for n in 0..=KEPT {
+            used.note("!a", &key(&n.to_string()), n).unwrap();
+        }
+        assert_eq!(used.0.len(), KEPT);
+        used.note("!a", &key("1"), "other").unwrap_err();
+        used.note("!a", &key("0"), "other").unwrap();
+        assert_eq!(used.0.len(), KEPT);
     }
 }

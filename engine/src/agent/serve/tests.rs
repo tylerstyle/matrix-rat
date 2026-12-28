@@ -527,9 +527,10 @@ async fn what_names_a_message_reaches_the_worker_as_it_was_asked() {
 }
 
 /// What a client may repeat reaches the worker each time, with the key: the homeserver
-/// tells whether it has it already.
+/// tells whether it has it already. With another message the same key is refused, because
+/// the homeserver would take that one for the first.
 #[tokio::test]
-async fn a_key_goes_with_its_message() {
+async fn a_key_goes_with_its_message_and_with_no_other() {
     let history = vec![own("$1", "[a] one"), own("$2", "[a] two")];
     let world = World::start("once", history).await;
     let socket = world.socket();
@@ -558,7 +559,37 @@ async fn a_key_goes_with_its_message() {
     assert_eq!(world.keys(), [&keys[..], &keys[..]].concat());
 
     let mut conn = open().await;
-    // Without a key all is as ever.
+    let mut refused = vec![
+        conn.send(ROOM, "y", Some(&k1)).await.map(drop),
+        conn.send(ROOM, "x", Some(&k2)).await.map(drop),
+        conn.reply(ROOM, "$1", "y", Some(&k2)).await.map(drop),
+        conn.reply(ROOM, "$2", "x", Some(&k2)).await.map(drop),
+        conn.edit(ROOM, "$1", "[a] ", "[a] y", Some(&k3))
+            .await
+            .map(drop),
+        conn.edit(ROOM, "$2", "[a] ", "[a] x", Some(&k3))
+            .await
+            .map(drop),
+        conn.send(ROOM, "x", Some(&k4)).await.map(drop),
+    ];
+    let captioned = With {
+        caption: Some("this"),
+        ..with
+    };
+    let answering = With {
+        reply_to: Some("$1"),
+        ..with
+    };
+    for (with, bytes) in [(with, b"abd"), (captioned, b"abc"), (answering, b"abc")] {
+        refused.push(give(&socket, ROOM, with, file(bytes)).await.map(drop));
+    }
+    for (n, refused) in refused.into_iter().enumerate() {
+        let refusal = refusal(refused);
+        assert_eq!(refusal.code, Code::BadRequest, "{n}");
+        assert!(refusal.message.contains("nothing was sent"), "{refusal:?}");
+    }
+    assert_eq!(world.keys().len(), 8);
+    // The connection goes on, and without a key all is as ever.
     conn.send(ROOM, "x", None).await.unwrap();
     conn.send(ROOM, "x", None).await.unwrap();
     assert_eq!(world.keys()[8..], [None, None]);
@@ -2131,6 +2162,7 @@ fn the_debug_output_of_the_hub_holds_nothing_private() {
             key: Some(RetryKey::parse("key", "needle-2").unwrap()),
             place,
         }),
+        mark: Some(1),
         reply,
     });
     let secret = message(

@@ -9,7 +9,8 @@
 //!   send a text (also as an answer), read a room (its end, or what stands before a
 //!   message), watch a room and stop watching it, change a signed message of the
 //!   account's own, add a reaction, find and fetch the file of a message, and send a
-//!   file whose bytes the client gave.
+//!   file whose bytes the client gave. It remembers what each key was used for with
+//!   which a client may repeat a send ([`Used`]).
 //! - A **connection** ([`connection`]) reads request lines and writes answers; it
 //!   knows the hub only through [`HubHandle`].
 //! - The **accept loop** ([`accept`]) lets in this user's programs, a bounded number
@@ -21,6 +22,7 @@
 //! (they are held in memory; `serve` writes none to the disk and reads none from it).
 
 use std::collections::{HashMap, VecDeque};
+use std::hash::Hash;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,7 +37,7 @@ use super::filetype;
 use super::proto::{
     self, Code, LineReader, Msg, Page, Read, Refusal, Request, RoomInfo, Trust, Upload,
 };
-use super::retry::RetryKey;
+use super::retry::{self, RetryKey, Used};
 use super::socket::{self, BindError, SocketFile};
 use crate::config::Config;
 use crate::logsafe;
@@ -187,10 +189,12 @@ pub enum HubRequest {
         room: String,
         reply: Reply<String>,
     },
-    /// Send a file, all of whose bytes are there.
+    /// Send a file, all of whose bytes are there. `mark`: what it is known by again, if its
+    /// client may send it once more.
     Upload {
         room_id: String,
         file: Box<FileToSend>,
+        mark: Option<u64>,
         reply: Reply<String>,
     },
     /// Somebody who waited for an answer has gone: what was asked need not go on.
@@ -564,6 +568,8 @@ pub struct Hub {
     fetches: HashMap<u64, (Reply<Transfer>, OwnedSemaphorePermit)>,
     /// Files that are being sent. The worker has the place of each.
     uploads: HashMap<u64, Reply<String>>,
+    /// What the clients' retry keys were used for, in every session since the start.
+    used: Used,
     /// By room id.
     watched: HashMap<String, Watch>,
 }
@@ -623,6 +629,7 @@ impl Hub {
             finds: HashMap::new(),
             fetches: HashMap::new(),
             uploads: HashMap::new(),
+            used: Used::default(),
             watched: HashMap::new(),
         };
         (
@@ -1066,7 +1073,8 @@ impl Hub {
                 key,
                 reply,
             } => {
-                let checked = proto::check_text(&text).and_then(|()| self.begin(&room));
+                let checked = proto::check_text(&text)
+                    .and_then(|()| self.begin_sending(&room, key.as_ref(), ("send", &text)));
                 match checked {
                     Ok((room_id, request)) => {
                         // Made into a message by the worker, off this task.
@@ -1108,7 +1116,9 @@ impl Hub {
                 text,
                 key,
                 reply,
-            } => match proto::check_text(&text).and_then(|()| self.begin(&room)) {
+            } => match proto::check_text(&text)
+                .and_then(|()| self.begin_sending(&room, key.as_ref(), ("reply", &event_id, &text)))
+            {
                 Ok((room_id, request)) => {
                     self.matrix.send(MatrixCmd::Agent(AgentCmd::Reply {
                         request,
@@ -1149,7 +1159,9 @@ impl Hub {
                 text,
                 key,
                 reply,
-            } => match proto::check_signed(&signature, &text).and_then(|()| self.begin(&room)) {
+            } => match proto::check_signed(&signature, &text)
+                .and_then(|()| self.begin_sending(&room, key.as_ref(), ("edit", &event_id, &text)))
+            {
                 Ok((room_id, request)) => {
                     self.matrix.send(MatrixCmd::Agent(AgentCmd::Edit {
                         request,
@@ -1218,8 +1230,9 @@ impl Hub {
             HubRequest::Upload {
                 room_id,
                 file,
+                mark,
                 reply,
-            } => match self.begin(&room_id) {
+            } => match self.begin_sending(&room_id, file.key.as_ref(), ("upload", mark)) {
                 Ok((room_id, request)) => {
                     self.matrix.send(MatrixCmd::Agent(AgentCmd::Upload {
                         request,
@@ -1276,6 +1289,21 @@ impl Hub {
     fn begin(&mut self, room: &str) -> Result<(String, u64), Refusal> {
         let room_id = self.resolve(room)?;
         Ok((room_id, self.slot()?))
+    }
+
+    /// [`Self::begin`] for a message: `what` is sent, perhaps with a retry `key`, which must
+    /// not have been used for something else in that room.
+    fn begin_sending(
+        &mut self,
+        room: &str,
+        key: Option<&RetryKey>,
+        what: impl Hash,
+    ) -> Result<(String, u64), Refusal> {
+        let (room_id, request) = self.begin(room)?;
+        if let Some(key) = key {
+            self.used.note(&room_id, key, what)?;
+        }
+        Ok((room_id, request))
     }
 
     /// A number for a request to the worker, unless it is busy with too many.
@@ -1600,12 +1628,14 @@ impl HubHandle {
         &self,
         room_id: String,
         file: Box<FileToSend>,
+        mark: Option<u64>,
         until: Instant,
     ) -> Result<String, Refusal> {
         let limit = until.saturating_duration_since(Instant::now());
         self.ask(limit, |reply| HubRequest::Upload {
             room_id,
             file,
+            mark,
             reply,
         })
         .await
@@ -1961,10 +1991,14 @@ where
         key,
         place,
     });
+    let (file, mark) = match marked(file).await {
+        Ok(marked) => marked,
+        Err(refusal) => return refuse(writer, &refusal, limits).await,
+    };
     // The client waits for the answer and has nothing to say until then. Whatever comes
     // from it, its end above all, stops the sending.
     let sent = tokio::select! {
-        sent = hub.upload(room_id, file, until) => sent,
+        sent = hub.upload(room_id, file, mark, until) => sent,
         () = lines.stirs() => {
             hub.give_up().await;
             return false;
@@ -1982,6 +2016,21 @@ where
             refuse(writer, &refusal, limits).await
         }
     }
+}
+
+/// `file`, and what it is known by when it comes again, if its client means to repeat it.
+async fn marked(file: Box<FileToSend>) -> Result<(Box<FileToSend>, Option<u64>), Refusal> {
+    if file.key.is_none() {
+        return Ok((file, None));
+    }
+    // All of its bytes are looked at: off this thread.
+    tokio::task::spawn_blocking(move || {
+        let about = (&file.name, &file.signature, &file.caption, &file.reply_to);
+        let mark = retry::mark((about, &file.bytes));
+        (file, Some(mark))
+    })
+    .await
+    .map_err(|_| Refusal::failed("could not look at the file; nothing was sent"))
 }
 
 /// Waits until `serve` is stopping (or whoever would say so is gone).
