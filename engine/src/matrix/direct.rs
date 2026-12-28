@@ -22,6 +22,10 @@
 //!
 //! What the user is told if it fails, and what a second try needs then, is in `tries`.
 //!
+//! The bytes of a big file in the browser go up beside the queue as well (`big_upload`), but not the
+//! message about them. They are not for anybody yet, so they only wait until the door
+//! [opens](Door::opens).
+//!
 //! What this does not close:
 //! - A pause does not stop what is on its way already. A file is sent by the SDK in one go, upload
 //!   and message, so the message may go out after a pause that began during the upload.
@@ -283,12 +287,31 @@ impl Door {
         let session = *self.0.session.borrow();
         if session.over {
             Err(Blocked::Over)
-        } else if self.0.late_members.is_fenced() || self.0.fence.is_up() {
+        } else if self.is_fenced() {
             Err(Blocked::Fenced)
         } else if session.paused {
             Err(Blocked::Paused)
         } else {
             Ok(())
+        }
+    }
+
+    fn is_fenced(&self) -> bool {
+        self.0.late_members.is_fenced() || self.0.fence.is_up()
+    }
+
+    /// Ends when something may go out in this session, at once or whenever that is. This is for the
+    /// bytes of a big file: much has been done for them by then, and nobody waits for them at the
+    /// other end. A page that wakes up goes on with them before it has its place again, so they are
+    /// not refused then.
+    ///
+    /// It never ends once the session is over: whoever waits here is stopped with the session.
+    pub(super) async fn opens(&self) {
+        let mut session = self.0.session.subscribe();
+        // (An error would mean that the door is gone, which this holds.)
+        while session.wait_for(Session::goes_on).await.is_ok() && self.is_fenced() {
+            let fence = self.0.fence.clone();
+            fence.while_fenced(|| self.is_fenced()).await;
         }
     }
 

@@ -16,6 +16,9 @@
 //! before its message is in the send queue, nothing is sent; once it is there it goes,
 //! and the answer to the cancel says so ([`BigUploadState::Cancelled`]).
 //!
+//! While the page is paused, or another one has its place, no upload begins and no session is
+//! renewed for one: it waits ([`Door::opens`]). What is on its way then may arrive.
+//!
 //! The slices, the encryption, the upload's answer and the message are here, on both
 //! targets (natively only tests make a big file, [`MemoryIo`]); reading the browser's
 //! file, the `Blob` and the upload with XMLHttpRequest are in `browser`.
@@ -41,6 +44,7 @@ use matrix_sdk_base::crypto::AttachmentEncryptor;
 use matrix_sdk_ui::timeline::Timeline;
 use tokio::sync::oneshot;
 
+use super::direct::Door;
 use super::lanes::{Answer, Lanes, Rest, Turn};
 use super::rooms::to_send::placed;
 use super::{MatrixEvent, on_server};
@@ -265,8 +269,14 @@ impl BigUploads {
     /// noted as under way before this returns: a cancel, which the worker takes after
     /// it, then always finds the note to remove (noted by the upload's task, the note
     /// could come after the cancel, and stay). In `lanes` the message about the file waits for what
-    /// was sent in its room before.
-    pub(super) async fn start(&mut self, command: Started, timeline: Arc<Timeline>, lanes: Lanes) {
+    /// was sent in its room before; its bytes wait at the `door`.
+    pub(super) async fn start(
+        &mut self,
+        command: Started,
+        timeline: Arc<Timeline>,
+        lanes: Lanes,
+        door: Door,
+    ) {
         while self.tasks.try_join_next().is_some() {}
         self.running.retain(|_, running| {
             !running.task.is_finished() || running.control.step() == Step::Queued
@@ -302,7 +312,7 @@ impl BigUploads {
                     command,
                     &tell,
                     (&control, rest),
-                    (&lanes, &events, &under_way),
+                    (&door, &lanes, &events, &under_way),
                 )
                 .await;
                 let told = ended.unwrap_or_else(|reason| {
@@ -1005,7 +1015,7 @@ async fn send(
     command: Started,
     tell: &impl Fn(BigUploadState),
     (control, rest): (&Arc<Control>, Rest),
-    (lanes, events, under_way): (&Lanes, &crate::matrix::MatrixEventTx, &UnderWay),
+    (door, lanes, events, under_way): (&Door, &Lanes, &crate::matrix::MatrixEventTx, &UnderWay),
 ) -> Result<Option<BigUploadState>, String> {
     let room = timeline.room();
     if room.state() != matrix_sdk::RoomState::Joined {
@@ -1033,7 +1043,7 @@ async fn send(
             tell(BigUploadState::Uploading { sent, total });
         }
     };
-    let uri = upload_renewing(&mut io, client, content_type, progress).await?;
+    let uri = upload_renewing(&mut io, client, door, content_type, progress).await?;
     drop(io);
     let source = match gathered.keys {
         Some(keys) => MediaSource::Encrypted(Box::new(EncryptedFile::new(
@@ -1056,7 +1066,10 @@ async fn send(
                 .and_then(|v| v.thumbnail.as_ref())
         });
     let poster = match small_version {
-        Some(small) => poster(client, encrypted, small).await,
+        Some(small) => {
+            door.opens().await;
+            poster(client, encrypted, small).await
+        }
         None => None,
     };
     let (caption, mentions) = command
@@ -1133,18 +1146,24 @@ const NOT_QUEUED: &str = "the message about it could not be queued";
 async fn upload_renewing<I: Io>(
     io: &mut I,
     client: &Client,
+    door: &Door,
     content_type: &str,
     mut progress: impl FnMut(u64, u64),
 ) -> Result<OwnedMxcUri, String> {
+    door.opens().await;
     match io.upload(client, content_type, &mut progress).await {
         Ok(uri) => return Ok(uri),
         Err(UploadError::Failed(why)) => return Err(why),
         Err(UploadError::Unauthorized) => {}
     }
+    // (A page that has lost its place could not save the new tokens, and the old ones would be
+    // used up.)
+    door.opens().await;
     if let Err(err) = client.refresh_access_token().await {
         tracing::warn!(why = %logsafe::kind(&err), "could not renew the session for a big upload");
         return Err(SESSION_REFUSED.to_owned());
     }
+    door.opens().await;
     match io.upload(client, content_type, &mut progress).await {
         Ok(uri) => Ok(uri),
         Err(UploadError::Failed(why)) => Err(why),
@@ -2257,13 +2276,14 @@ mod tests {
             .build()
             .await
             .unwrap();
+        let open = Door::default();
         let uri = OwnedMxcUri::from("mxc://example.org/abc");
         let mut io = FakeIo {
             answers: vec![Ok(uri.clone())],
             ..FakeIo::default()
         };
         let mut told = Vec::new();
-        let done = upload_renewing(&mut io, &client, "video/mp4", |sent, total| {
+        let done = upload_renewing(&mut io, &client, &open, "video/mp4", |sent, total| {
             told.push((sent, total))
         })
         .await;
@@ -2278,7 +2298,7 @@ mod tests {
             ],
             ..FakeIo::default()
         };
-        let done = upload_renewing(&mut io, &client, ENCRYPTED_TYPE, |_, _| {}).await;
+        let done = upload_renewing(&mut io, &client, &open, ENCRYPTED_TYPE, |_, _| {}).await;
         assert_eq!(done, Err(SESSION_REFUSED.to_owned()));
         assert_eq!(io.uploads.len(), 1);
 
@@ -2286,7 +2306,7 @@ mod tests {
             answers: vec![Err(UploadError::Failed("too large for the server".into()))],
             ..FakeIo::default()
         };
-        let done = upload_renewing(&mut io, &client, ENCRYPTED_TYPE, |_, _| {}).await;
+        let done = upload_renewing(&mut io, &client, &open, ENCRYPTED_TYPE, |_, _| {}).await;
         assert_eq!(done, Err("too large for the server".to_owned()));
     }
 
@@ -2368,12 +2388,13 @@ mod tests {
             .await
             .unwrap();
 
+        let open = Door::default();
         let uri = OwnedMxcUri::from("mxc://example.org/renewed");
         let mut io = FakeIo {
             answers: vec![Err(UploadError::Unauthorized), Ok(uri.clone())],
             ..FakeIo::default()
         };
-        let done = upload_renewing(&mut io, &client, ENCRYPTED_TYPE, |_, _| {}).await;
+        let done = upload_renewing(&mut io, &client, &open, ENCRYPTED_TYPE, |_, _| {}).await;
         assert_eq!(done, Ok(uri));
         assert_eq!(
             io.tokens,
@@ -2388,6 +2409,74 @@ mod tests {
             1,
             "{asked:?}"
         );
+    }
+
+    /// The page is frozen while the first upload is on its way, and again while the session is
+    /// renewed: nothing goes on before it has its place again, and nothing is lost.
+    #[tokio::test]
+    async fn an_upload_is_neither_renewed_nor_begun_again_behind_the_write_fence() {
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Duration;
+
+        use matrix_sdk::authentication::matrix::MatrixSession;
+        use matrix_sdk::{AuthSession, SessionMeta, SessionTokens};
+        use serde_json::json;
+
+        use crate::matrix::spaces::fake;
+
+        let fence = tokio::sync::watch::Sender::new(false);
+        let freezes = fence.clone();
+        let renews = |request: &fake::Request| request.path.ends_with("/refresh");
+        let answer = move |request: &fake::Request| {
+            renews(request).then(|| {
+                freezes.send_replace(true);
+                let tokens = json!({ "access_token": "renewed", "refresh_token": "second" });
+                fake::Reply::Json(tokens.to_string())
+            })
+        };
+        let server = fake::Server::answering(json!({}), Box::new(answer)).await;
+        let client = Client::builder().homeserver_url(&server.url);
+        let client = client.build().await.unwrap();
+        let session = MatrixSession {
+            meta: SessionMeta {
+                user_id: "@me:localhost".try_into().unwrap(),
+                device_id: "STANDIN".into(),
+            },
+            tokens: SessionTokens {
+                access_token: "first".into(),
+                refresh_token: Some("refresh".into()),
+            },
+        };
+        let session = AuthSession::Matrix(session);
+        client.restore_session(session).await.unwrap();
+
+        let uri = OwnedMxcUri::from("mxc://localhost/renewed");
+        let mut io = FakeIo {
+            answers: vec![Err(UploadError::Unauthorized), Ok(uri.clone())],
+            ..FakeIo::default()
+        };
+        // (Twice for each upload.)
+        let told = AtomicUsize::new(0);
+        let progress = |_, _| {
+            if told.fetch_add(1, Ordering::SeqCst) == 0 {
+                fence.send_replace(true);
+            }
+        };
+        let renewed = || server.requests().iter().filter(|r| renews(r)).count();
+        let door = Door::behind(&fence);
+        let done = upload_renewing(&mut io, &client, &door, ENCRYPTED_TYPE, progress);
+        let mut done = std::pin::pin!(done);
+        for (renewals, uploads) in [(0, 1), (1, 1)] {
+            let waits = tokio::time::timeout(Duration::from_millis(500), done.as_mut()).await;
+            assert!(waits.is_err(), "{waits:?}");
+            assert_eq!(
+                (renewed(), told.load(Ordering::SeqCst)),
+                (renewals, 2 * uploads)
+            );
+            fence.send_replace(false);
+        }
+        assert_eq!(done.await, Ok(uri));
+        assert_eq!((renewed(), told.load(Ordering::SeqCst)), (1, 4));
     }
 
     /// Each upload's step decides what a cancel does, whichever of the task and the
@@ -2504,7 +2593,7 @@ mod tests {
                 reply_to: None,
                 metadata: Metadata::Keep,
             };
-            uploads.start(file, timeline, lanes).await;
+            uploads.start(file, timeline, lanes, Door::default()).await;
             let end = async {
                 loop {
                     let event = told.recv().await.expect("the worker goes on");
@@ -2525,6 +2614,100 @@ mod tests {
             assert_eq!(asked("/media/v3/upload"), uploaded, "{ends:?}");
             assert_eq!(asked(ASKS), 2, "{ends:?}");
         }
+    }
+
+    /// A pause holds up the bytes of a file, and those of a video's small picture, which go after
+    /// them. It goes when the pause is over.
+    #[tokio::test]
+    async fn a_big_file_waits_for_the_end_of_a_pause() {
+        use std::time::Duration;
+
+        use matrix_sdk::ruma::room_id;
+        use matrix_sdk_ui::timeline::RoomExt as _;
+        use serde_json::json;
+
+        use crate::files::{BrowserThumbnail, VideoMeta};
+        use crate::matrix::spaces::fake;
+
+        let door = Door::default();
+        door.pause();
+        let pauses = door.clone();
+        let rooms = json!({ "join": { "!room:localhost": fake::joined(false, vec![]) } });
+        let answer = move |request: &fake::Request| {
+            let path = request.path.as_str();
+            if path.contains("/state/m.room.encryption") {
+                let none = r#"{"errcode":"M_NOT_FOUND","error":"no"}"#;
+                Some(fake::Reply::Status(404, none.into()))
+            } else if fake::asks_for_the_limit(request) {
+                Some(fake::Reply::Json(fake::UPLOADS.into()))
+            } else if path.contains("/media/v3/upload") {
+                pauses.pause();
+                let uri = r#"{"content_uri":"mxc://localhost/big"}"#;
+                Some(fake::Reply::Json(uri.into()))
+            } else if path.contains("/send/") {
+                Some(fake::Reply::Json(r#"{"event_id":"$sent"}"#.into()))
+            } else {
+                None
+            }
+        };
+        let server = fake::Server::answering(rooms, Box::new(answer)).await;
+        let client = fake::impatient_client(&server, Duration::from_secs(10)).await;
+        let room = client.get_room(room_id!("!room:localhost")).unwrap();
+        let timeline = Arc::new(room.timeline().await.unwrap());
+        let (events, mut told) = crate::matrix::matrix_event_channel();
+        let lanes = Lanes::new(events.clone(), Default::default(), Default::default());
+        let mut uploads = BigUploads::new(client, events);
+        let small = BrowserThumbnail {
+            width: 320,
+            height: 568,
+            mime: "image/jpeg",
+            bytes: [0xff, 0xd8, 0xff, 0xe0, 1, 2, 3].as_slice().into(),
+            blurhash: None,
+        };
+        let video = picked("a.mov", "video/quicktime", &big_mov(SLICE)).with_video(VideoMeta {
+            width: 720,
+            height: 1280,
+            duration: None,
+            thumbnail: Some(small),
+        });
+        let file = Started {
+            upload: 1,
+            attempt: 1,
+            file: video,
+            caption: None,
+            thread: None,
+            reply_to: None,
+            metadata: Metadata::Keep,
+        };
+        uploads.start(file, timeline, lanes, door.clone()).await;
+        let mut sent = std::pin::pin!(async {
+            loop {
+                let event = told.recv().await.expect("the worker goes on");
+                if let MatrixEvent::BigUpload(BigUploadUpdate { state, .. }) = event {
+                    match state {
+                        BigUploadState::Encrypting | BigUploadState::Uploading { .. } => {}
+                        end => return end,
+                    }
+                }
+            }
+        });
+        for (starts, uploaded) in [(1, 0), (2, 1)] {
+            let waits = tokio::time::timeout(Duration::from_millis(700), sent.as_mut()).await;
+            assert!(waits.is_err(), "{waits:?}");
+            let requests = server.requests();
+            let bytes = requests
+                .iter()
+                .filter(|r| r.path.contains("/media/v3/upload"));
+            assert_eq!(bytes.count(), uploaded);
+            door.resume(starts);
+        }
+        let end = tokio::time::timeout(Duration::from_secs(20), sent).await;
+        assert_eq!(end.expect("it goes on"), BigUploadState::Sent);
+        let requests = server.requests();
+        let bytes = requests
+            .iter()
+            .filter(|r| r.path.contains("/media/v3/upload"));
+        assert_eq!(bytes.count(), 2);
     }
 
     /// The worker answers every cancel once: an upload on its way is stopped (its task

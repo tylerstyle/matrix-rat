@@ -2871,7 +2871,8 @@ impl Timelines {
                         metadata,
                     };
                     let lanes = self.lanes.clone();
-                    self.big_uploads.start(start, timeline, lanes).await;
+                    let door = self.door.clone();
+                    self.big_uploads.start(start, timeline, lanes, door).await;
                 }
                 Err(err) => {
                     tracing::warn!(why = %logsafe::kind_any(&err), "no timeline for a big upload");

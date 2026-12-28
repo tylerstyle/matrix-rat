@@ -142,6 +142,33 @@ async fn after_the_end_of_the_session_nothing_opens_the_door_again() {
     assert_eq!(stage.door.check_session(), Err(Blocked::Over));
 }
 
+/// A page that wakes up has first its place again and then goes on; or the other way round. Once the
+/// session is over there is nothing to wait for, and no end to it.
+#[tokio::test]
+async fn the_door_opens_when_the_pause_is_over_and_the_fence_down() {
+    let stage = Stage::quick().await;
+    let door = &stage.door;
+    assert!(now(pin!(door.opens())).await.is_some());
+    for fence_first in [true, false] {
+        stage.handle.arm_write_fence();
+        door.pause();
+        let mut opens = pin!(door.opens());
+        assert!(now(opens.as_mut()).await.is_none());
+        match fence_first {
+            true => stage.handle.disarm_write_fence(),
+            false => door.resume(1),
+        }
+        assert!(now(opens.as_mut()).await.is_none(), "{fence_first}");
+        match fence_first {
+            true => door.resume(1),
+            false => stage.handle.disarm_write_fence(),
+        }
+        assert!(now(opens).await.is_some(), "{fence_first}");
+    }
+    door.end();
+    assert!(now(pin!(door.opens())).await.is_none());
+}
+
 /// What takes its time before it can be sent may begin while the page is paused.
 #[tokio::test]
 async fn a_pause_does_not_keep_anything_from_being_made_ready() {
