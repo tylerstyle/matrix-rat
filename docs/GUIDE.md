@@ -242,6 +242,24 @@ goes nowhere until you pause for two seconds or click. That way it does not end 
 
 ### When a message does not go out
 
+What you send in a room goes out in the order you sent it, whatever it is: a text behind a picture waits until
+the picture is read. Other rooms do not wait for it. If something takes longer than a second before it is in the
+chat, the lower edge of the message box says so, and why: `2 messages wait: reading holiday.jpg`.
+
+It does not wait forever. A file that cannot be read any further for 15 seconds, or takes more than 30 seconds to
+be made ready after that, is given back to you. So is an answer or a change if the message it is about does not
+come from the server within 10 seconds. What is behind them goes on.
+
+A change of a message that could not be sent comes back into the message box as a change, once the box is empty and
+the message is on the screen. Until then only the running matrix-rat has it: it is gone when you close it, when
+your session ends, when you leave the room, or when the message is deleted. There is room for 20 changes that are
+on their way or wait for you. One more stays in the message box.
+
+If the connection stops while something is being sent, matrix-rat may not know whether it went, and says so: look
+in the chat before you send it again. You get a text back, and files if none of them went. If some did, attach the
+others again. A sticker, a poll or a vote does not come back. A big file in the browser stays in the chat with a
+`✕`, and you can try it again.
+
 | Behind the message | Means |
 |---|---|
 | `◌ sending`, `◌ waiting` | It is on its way, or waits for one before it |
@@ -253,6 +271,8 @@ If you are offline, messages wait and go out once you are back, even after a res
 On a `✕`, press `Enter` to try again or `Del` to throw it away. `Del` puts the text of a message back into
 the message box, but not a file, a sticker, a poll or an edit. **Until you have dealt with it, what you
 send after it in that room waits.**
+
+A file on its way from your disk cannot be cancelled while it is being read or waits for that.
 
 An edit, a deletion or a reaction can fail in the same way, also on somebody else's message.
 
@@ -344,6 +364,9 @@ says so at its end.
 
 The files wait above the message box. Add a caption if you like, then press `Enter`. The `✕` on a file, or
 `Backspace` in an empty box, takes it off again.
+
+You can go on writing at once: what you send next goes out after the files, in the
+[order you sent it](#when-a-message-does-not-go-out).
 
 A file can be as large as your server allows, and up to 100 MiB in the browser. If you close the
 browser page during a large upload, you have to attach the file again. The caption is kept, and the next start

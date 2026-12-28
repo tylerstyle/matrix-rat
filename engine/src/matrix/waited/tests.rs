@@ -170,6 +170,15 @@ impl Queue {
 
     /// A file as the SDK queues it: its preview first, then itself, then its message.
     async fn file(&mut self, content: Value) -> OwnedTransactionId {
+        self.file_beside(content, None).await
+    }
+
+    /// [`Self::file`], with `beside` kept beside its message, as this app does with its place.
+    async fn file_beside(
+        &mut self,
+        content: Value,
+        beside: Option<serde_json::Map<String, Value>>,
+    ) -> OwnedTransactionId {
         let at = self.at();
         let message = OwnedTransactionId::from(format!("txn{}", self.written));
         let cache_key = matrix_sdk::media::MediaRequestParameters {
@@ -194,7 +203,7 @@ impl Queue {
             local_echo: Box::new(serde_json::from_value(content).unwrap()),
             file_upload: preview.clone(),
             thumbnail_info: None,
-            extra_content: None,
+            extra_content: beside,
         };
         let own = ChildTransactionId::from(message.to_string());
         self.dependent_as(&preview, own, at, finish).await;
@@ -1541,4 +1550,31 @@ fn the_debug_output_of_what_waited_says_nothing_of_it() {
         ..Waited::default()
     };
     assert_eq!(format!("{waited:?}"), "Waited { .. }");
+}
+
+/// The place of a file is kept beside its message in the queue: its caption comes back in its
+/// thread, whether the file was still to be uploaded or only its message was left to be sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_caption_of_a_file_in_a_thread_comes_back_there() {
+    let folder = Folder::new("file-in-a-thread");
+    let mut old = folder.old(1, ME).await;
+    let file = |caption: &str| {
+        json!({
+            "msgtype": "m.file", "body": caption, "filename": "a.pdf", "url": "mxc://a/b",
+        })
+    };
+    let place = json!({ "m.relates_to": { "rel_type": "m.thread", "event_id": ROOT } });
+    let place = place.as_object().cloned();
+    old.file_beside(file("not up yet"), place.clone()).await;
+    let up = QueuedRequestKind::Event {
+        content: of(MESSAGE, file("is up")),
+        extra_content: place,
+    };
+    old.request(ROOM, up).await;
+
+    let client = session_in(&[ROOM]).await;
+    takes(&client, &folder).await;
+    let there = draft(&client, ROOM, Some(ROOT)).await;
+    assert_eq!(there, "not up yet\n\nis up");
+    assert_eq!(draft(&client, ROOM, None).await, "");
 }

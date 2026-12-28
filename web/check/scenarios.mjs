@@ -17,6 +17,7 @@ import { Browser } from "./piped-browser.mjs";
 // in all parts together.
 const SCENARIOS = {
   "joins-a-lively-room": { parts: ["joins-a-lively-room"] },
+  "sends-in-order": { parts: ["sends-in-order"] },
   "written-while-offline": { parts: ["written-while-offline"] },
   "another-account-after-a-logout": { parts: ["logs-out", "logs-in-after"], forgets: true },
   "waits-as-the-session-ends": {

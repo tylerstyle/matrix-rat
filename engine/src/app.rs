@@ -15,6 +15,7 @@ mod details;
 mod devices;
 mod doctor;
 mod drafts;
+mod edits_out;
 mod emoji_browser;
 mod emotes;
 mod external_editor;
@@ -69,6 +70,7 @@ mod samples;
 mod saved;
 pub mod search;
 mod selected;
+mod sends_wait;
 mod spaces;
 mod text_field;
 mod thread;
@@ -78,6 +80,7 @@ mod transcode;
 mod twice;
 mod typed;
 mod unread;
+mod unsure;
 mod verify;
 mod video;
 mod voice;
@@ -905,6 +908,8 @@ pub struct App {
     /// answers that sends were not sent are left to the crash's rescue, which gives all
     /// back at once, until the crash is told.
     worker_crashing: bool,
+    /// What the crashing worker was sending, and of which it is not known whether it went.
+    crash_unsure: Vec<&'static str>,
     /// Current lifecycle state of the background Matrix worker (`A4-1`).
     pub(crate) worker_state: WorkerState,
     /// Set once a worker crash occurs so the next `LoggedIn` always runs restart recovery.
@@ -1182,6 +1187,10 @@ pub struct App {
     pub(crate) waited: waited::ToTell,
     /// What waits to be sent now, in whichever room.
     pub(crate) queued: queued::Seen,
+    /// What waits before it is in the send queue, for longer than a moment.
+    pub(crate) sends_wait: sends_wait::SendsWait,
+    /// Changes of messages that the worker has, or that were not sent.
+    edits: edits_out::EditsOut,
     /// What of the unsent text is in the store, to have it back after a restart.
     drafts: drafts::Drafts,
     /// Offline drafts held outside `Drafts` so session resets (`NeedReauth`, `NeedLogin`,
@@ -1613,6 +1622,7 @@ impl App {
             is_demo: true,
             session_restarting: false,
             worker_crashing: false,
+            crash_unsure: Vec::new(),
             worker_state: WorkerState::Running,
             worker_restarted: false,
             worker_restart_requested: false,
@@ -1757,6 +1767,8 @@ impl App {
             big_uploads: Default::default(),
             waited: Default::default(),
             queued: Default::default(),
+            sends_wait: Default::default(),
+            edits: Default::default(),
             drafts: Default::default(),
             offline_drafts: Default::default(),
             explicit_logout: false,
@@ -1966,8 +1978,9 @@ impl App {
         self.chat_closed
     }
 
-    /// Whether the timeline call banner can currently be seen on screen.
-    fn call_banner_visible(&self) -> bool {
+    /// Whether the open chat is on the screen, with nothing over it: also what is part of it, as
+    /// its call banner and its message box.
+    fn chat_in_sight(&self) -> bool {
         !self.chat_closed
             && self.room_id().is_some()
             && !(crate::ui::one_pane(self, self.screen.width) && self.focus == Pane::Sidebar)
@@ -4194,6 +4207,7 @@ impl App {
         self.stash_sent_drafts_for_restart();
         let rescue = self.by_itself(Self::clear_in_flight_for_restart);
         self.worker_crashing = false;
+        let unsure = self.take_crash_unsure();
         self.worker_restarted = true;
         self.worker_restart_requested = false;
         if auto_restarting {
@@ -4211,11 +4225,20 @@ impl App {
                 }
                 (false, false) => "Connection stopped unexpectedly; restarting…",
             };
-            self.show_toast(msg);
+            if let Some(look) = unsure {
+                self.show_toast(format!(
+                    "Connection stopped unexpectedly; restarting. {look}"
+                ));
+            } else {
+                self.show_toast(msg);
+            }
         } else {
             self.worker_state = WorkerState::Stopped;
             self.sync = Some(SyncStatus::Stopped);
             match (rescue.returned_files, rescue.restored_text) {
+                _ if let Some(look) = &unsure => {
+                    self.show_toast(format!("Connection stopped. {look}"));
+                }
                 (true, true) => {
                     self.show_toast("Connection stopped; attached files and unsent message kept");
                 }
@@ -4241,11 +4264,16 @@ impl App {
         self.stash_sent_drafts_for_restart();
         let _ = self.by_itself(Self::clear_in_flight_for_restart);
         self.worker_crashing = false;
+        let unsure = self.take_crash_unsure();
         self.worker_restarted = true;
         self.worker_restart_requested = false;
         self.worker_state = WorkerState::Stopped;
         self.sync = Some(SyncStatus::Stopped);
-        self.show_toast(toast);
+        if let Some(look) = unsure {
+            self.show_toast(format!("{toast} {look}"));
+        } else {
+            self.show_toast(toast);
+        }
         self.dirty = true;
     }
 
@@ -4258,6 +4286,7 @@ impl App {
         self.matrix = Some(handle);
         self.session_restarting = false;
         self.worker_crashing = false;
+        self.crash_unsure.clear();
         self.worker_state = WorkerState::Restarting;
         self.worker_restart_requested = false;
         self.sync = Some(SyncStatus::Connecting);
@@ -4315,6 +4344,7 @@ impl App {
     /// modals). Returns which unsent work (files and/or text) was rescued.
     pub(crate) fn clear_in_flight_for_restart(&mut self) -> RestartRescue {
         self.saving.clear();
+        self.sends_wait.clear();
         self.confirm_large = None;
         self.timeline.loading_older = false;
         self.timeline.loading_newer = false;
@@ -4330,7 +4360,8 @@ impl App {
         self.pending_date_jump = None;
         self.complete.clear_pending_member_fetch();
         let returned_files = self.return_handed_files_on_restart();
-        let restored_text = self.give_sends_back_on_restart();
+        let restored_edit = self.keep_edits_on_restart();
+        let restored_text = self.give_sends_back_on_restart() || restored_edit;
         if self.big_uploads.fail_running_on_restart() {
             self.timeline_rev += 1;
         }
@@ -4640,6 +4671,8 @@ impl App {
             big_uploads,
             waited,
             queued,
+            sends_wait,
+            edits,
             drafts,
             offline_drafts,
             #[cfg(not(target_family = "wasm"))]
@@ -4791,8 +4824,9 @@ impl App {
 
             // Set by a logout and by the worker's end, and taken back by the next login
             // (`explicit_logout`) or by the next worker ([`Self::attach_worker`]).
-            explicit_logout: _,
+            explicit_logout,
             worker_crashing: _,
+            crash_unsure,
             worker_restart_requested: _,
 
             // For the login to come: what the user named at the start of the program.
@@ -4875,6 +4909,9 @@ impl App {
         big_uploads.clear();
         *waited = Default::default();
         *queued = Default::default();
+        crash_unsure.clear();
+        sends_wait.clear();
+        edits.end(*explicit_logout);
         drafts.clear();
         offline_drafts.clear_owner_if_empty();
         *unread = Default::default();
@@ -5364,7 +5401,7 @@ impl App {
 
     fn send(&mut self) {
         // Nothing is sent from under a recording: it is ended first, on purpose.
-        if self.recording_refuses_send() {
+        if self.recording_refuses_send() || self.edit_back_refuses_send() {
             return;
         }
         // Nor a stored draft that came into the composer in this very moment.
@@ -5445,6 +5482,7 @@ impl App {
                 }
                 ComposeMode::Edit(i) => match self.messages().get(i).and_then(|m| m.item.clone()) {
                     Some(item) => MatrixCmd::Edit {
+                        send,
                         room_id,
                         item,
                         message: outgoing,
@@ -5452,6 +5490,9 @@ impl App {
                     None => return self.show_toast("That message cannot be edited"),
                 },
             };
+            if matches!(&command, MatrixCmd::Edit { item, .. } if self.too_many_edits(item)) {
+                return;
+            }
             let mut handed = false;
             if matches!(command, MatrixCmd::Send { .. })
                 && let Some(scope) = self.attach_scope()
@@ -5459,6 +5500,9 @@ impl App {
                 let text = self.composer.text().to_owned();
                 self.hand_draft(drafts::Hand::Text(send), scope, text);
                 handed = true;
+            }
+            if let MatrixCmd::Edit { item, .. } = &command {
+                self.hand_edit(send, item.clone());
             }
             self.composer.take();
             self.clear_completion_marks();
@@ -6280,11 +6324,7 @@ impl App {
 
     /// Starts editing: the unsent draft is put aside and comes back afterwards.
     fn begin_edit(&mut self, index: usize, text: &str) {
-        let already_editing = matches!(self.compose_mode, ComposeMode::Edit(_));
-        if !already_editing {
-            self.edit_stash = Some(self.composer.take());
-        }
-        let (marks, had_mentions) = self
+        let marks = self
             .messages()
             .get(index)
             .map(|msg| {
@@ -6297,10 +6337,25 @@ impl App {
                 (marks, had)
             })
             .unwrap_or_default();
+        self.edit_in_composer(index, text, marks);
+        self.set_focus(Pane::Composer);
+    }
+
+    /// Puts `text` into the composer as a change of the message at `index`, with whom it
+    /// mentions, and whether that message mentioned somebody.
+    fn edit_in_composer(
+        &mut self,
+        index: usize,
+        text: &str,
+        (marks, had_mentions): (Vec<crate::complete::MentionMark>, bool),
+    ) {
+        let already_editing = matches!(self.compose_mode, ComposeMode::Edit(_));
+        if !already_editing {
+            self.edit_stash = Some(self.composer.take());
+        }
         self.stash_marks_for_edit(marks, had_mentions, already_editing);
         self.composer.set_text(text);
         self.compose_mode = ComposeMode::Edit(index);
-        self.set_focus(Pane::Composer);
     }
 
     /// Ends an edit (sent, cancelled or impossible) and brings the draft back.
@@ -6439,6 +6494,7 @@ impl App {
                 // Del again on it before the timeline shows it gone puts nothing back
                 // a second time.
                 let first = self.drafts.discard_once(&item);
+                self.edits.forget(&item);
                 self.send_matrix(MatrixCmd::Redact {
                     room_id,
                     item,
@@ -8293,7 +8349,7 @@ impl App {
             MatrixEvent::Verification(update) => self.on_verification(update),
             MatrixEvent::CrossSigningSetUp(result) => self.on_cross_signing_set_up(result),
             MatrixEvent::UploadLimit(bytes) => self.attach.limit = Some(bytes),
-            MatrixEvent::FilesNotSent { send, reason } => self.on_files_not_sent(send, reason),
+            MatrixEvent::FilesNotSent { send, reason } => self.on_files_not_sent(send, &reason),
             MatrixEvent::FileOfSend { send, at, result } => {
                 self.on_file_of_send(send, at, result);
             }
@@ -8301,12 +8357,28 @@ impl App {
             MatrixEvent::FilesPartlySent { send, from, reason } => {
                 self.on_files_partly_sent(send, from, &reason);
             }
+            MatrixEvent::FilesUnsure { send, from } => self.on_files_unsure(send, from),
             MatrixEvent::TextQueued(send) => self.draft_queued(drafts::Hand::Text(send)),
             // While the worker crashes, the crash's rescue gives it back with the others.
             MatrixEvent::TextNotSent { .. } if self.worker_crashing => {}
             MatrixEvent::TextNotSent { send, reason } => {
                 self.draft_not_sent(drafts::Hand::Text(send), &reason);
             }
+            MatrixEvent::TextUnsure(send) => self.on_text_unsure(send),
+            MatrixEvent::EditQueued(send) => self.on_edit_queued(send),
+            MatrixEvent::EditNotSent { send, reason } => self.on_edit_not_sent(send, &reason),
+            MatrixEvent::EditUnsure(send) => self.on_edit_unsure(send),
+            MatrixEvent::MessageWent { number, event_id } => {
+                self.on_message_went(number, event_id);
+            }
+            MatrixEvent::MessagesFound(found) => self.on_messages_found(found),
+            // Whoever logged out was asked before, and the login form is there by now.
+            MatrixEvent::NotSent(_) if self.logged_out => {}
+            // The toast of the crash follows at once.
+            MatrixEvent::NotSent(said) if self.worker_crashing => self.tell_until_read(&said),
+            MatrixEvent::NotSent(said) => self.show_toast(said),
+            MatrixEvent::AloneUnsure(what) => self.on_alone_unsure(what),
+            MatrixEvent::SendsWait { room_id, waiting } => self.on_sends_wait(room_id, waiting),
             MatrixEvent::BigUpload(update) => self.on_big_upload(update),
             MatrixEvent::BigUploadsInterrupted { uploads, more } => {
                 self.on_big_uploads_interrupted(uploads, more);
@@ -8440,7 +8512,7 @@ impl App {
                         thread: None,
                     });
                 }
-                if !self.call_banner_visible() {
+                if !self.chat_in_sight() {
                     self.show_toast(format!(
                         "Incoming call from {} in {}",
                         ring.caller, ring.room_name
@@ -8612,8 +8684,7 @@ impl App {
         for room_id in old.keys() {
             let replaced = self.is_left_out(room_id);
             if !replaced {
-                self.forget_room_drafts(room_id);
-                self.unread.forget(room_id);
+                self.forget_what_is_written_in(room_id);
             }
             self.end_work_in(room_id, replaced);
         }
@@ -8814,6 +8885,7 @@ impl App {
         let before = self.keys_place();
         self.look_at_unseen_draft(input);
         self.look_at_files_back(input);
+        self.look_at_edit_back(input);
         self.show_open_field(&event);
         self.typing_from = Some(self.composer_mark());
         self.first_room_used(&event);
@@ -10251,6 +10323,7 @@ impl App {
         self.release_count_notices(COUNT_NOTICE_WAIT);
         self.hear_late_drafts();
         self.save_idle_draft(drafts::IDLE);
+        self.edits_tick();
         self.first_room_tick();
         self.settle_unread_line();
         let over = self.toast.as_ref().is_some_and(|(text, since)| {
@@ -19369,7 +19442,7 @@ mod tests {
         let mut app = setup();
         app.screen = Rect::new(0, 0, 40, 24);
         app.set_focus(Pane::Sidebar);
-        assert!(!app.call_banner_visible());
+        assert!(!app.chat_in_sight());
         app.on_matrix(MatrixEvent::CallRinging(mk_ring("$r1")));
         assert_eq!(
             app.toast.as_ref().map(|(t, _)| t.as_str()),
@@ -19392,7 +19465,7 @@ mod tests {
             blurhash: None,
             animated: None,
         });
-        assert!(!app.call_banner_visible());
+        assert!(!app.chat_in_sight());
         app.on_matrix(MatrixEvent::CallRinging(mk_ring("$r2")));
         assert_eq!(
             app.toast.as_ref().map(|(t, _)| t.as_str()),
@@ -19404,7 +19477,7 @@ mod tests {
         app.screen = Rect::new(0, 0, 120, 30);
         app.set_focus(Pane::Timeline);
         app.help_open = true;
-        assert!(!app.call_banner_visible());
+        assert!(!app.chat_in_sight());
         app.on_matrix(MatrixEvent::CallRinging(mk_ring("$r3")));
         assert_eq!(
             app.toast.as_ref().map(|(t, _)| t.as_str()),
@@ -19417,7 +19490,7 @@ mod tests {
         app.set_focus(Pane::Timeline);
         app.perform(Action::OpenPalette);
         assert!(app.modal.is_some());
-        assert!(!app.call_banner_visible());
+        assert!(!app.chat_in_sight());
         app.on_matrix(MatrixEvent::CallRinging(mk_ring("$r4")));
         assert_eq!(
             app.toast.as_ref().map(|(t, _)| t.as_str()),
@@ -19428,7 +19501,7 @@ mod tests {
         let mut app = setup();
         let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
         redraw(&mut app, &mut terminal);
-        assert!(app.call_banner_visible());
+        assert!(app.chat_in_sight());
         app.on_matrix(MatrixEvent::CallRinging(mk_ring("$r5")));
         assert!(app.toast.is_none());
         redraw(&mut app, &mut terminal);

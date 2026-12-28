@@ -258,6 +258,11 @@ impl App {
         self.complete.close_popup();
     }
 
+    /// Whom the change in the composer mentions, and whether the message did before.
+    pub(super) fn marks_of_edit(&self) -> (Vec<MentionMark>, bool) {
+        (self.complete.marks.clone(), self.complete.edit_had_mentions)
+    }
+
     pub(super) fn restore_marks_after_edit(&mut self) {
         self.complete.marks = self.complete.edit_stash_marks.take().unwrap_or_default();
         self.complete.edit_had_mentions = false;

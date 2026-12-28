@@ -18,8 +18,9 @@ use std::time::Duration;
 use matrix_sdk::ruma::UserId;
 use matrix_sdk::ruma::api::client::room::create_room::v3::{Request as CreateRoom, RoomPreset};
 use matrix_sdk::ruma::api::client::state::get_state_event_for_key::v3::Request as StateOf;
-use matrix_sdk::ruma::events::StateEventType;
+use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
 use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
+use matrix_sdk::ruma::events::{InitialStateEvent, StateEventType};
 use matrix_sdk::{Client, Room};
 
 use crate::logsafe::kind;
@@ -33,6 +34,8 @@ use crate::time::Instant;
 mod browser;
 #[cfg(target_family = "wasm")]
 pub use browser::play;
+mod sending;
+pub(crate) use sending::sends_in_order;
 
 /// How long a scenario waits for one step at most.
 const AT_MOST: Duration = Duration::from_secs(40);
@@ -101,6 +104,14 @@ async fn make_room(client: &Client, request: CreateRoom) -> Result<Room, String>
     room.map_err(|err| format!("a room: {}", kind(&err)))
 }
 
+async fn encrypted_room(client: &Client) -> Result<Room, String> {
+    let mut create = CreateRoom::new();
+    create.preset = Some(RoomPreset::PrivateChat);
+    let encrypted = RoomEncryptionEventContent::with_recommended_defaults();
+    create.initial_state = vec![InitialStateEvent::with_empty_state_key(encrypted).to_raw_any()];
+    make_room(client, create).await
+}
+
 /// Invites ann, until her app has the invitation.
 async fn invite(room: &Room, ann: &UserId, app: &mut App) -> Result<(), String> {
     let invited = room.invite_user_by_id(ann).await;
@@ -110,6 +121,27 @@ async fn invite(room: &Room, ann: &UserId, app: &mut App) -> Result<(), String> 
         (room.category == RoomCategory::Invite).then_some(())
     };
     app.until("the invitation", is_invitation).await
+}
+
+async fn joins(app: &mut App, id: &str) -> Result<(), String> {
+    app.worker.send(MatrixCmd::Join {
+        room_id: id.to_owned(),
+    });
+    let is_joined = |event| {
+        let room = listed(event, id)?;
+        (room.category != RoomCategory::Invite).then_some(())
+    };
+    app.until("the join", is_joined).await
+}
+
+/// Opens a room that the app is in.
+async fn open(app: &mut App, id: &str) -> Result<(), String> {
+    app.worker.send(MatrixCmd::OpenRoom {
+        room_id: id.to_owned(),
+        generation: 1,
+    });
+    let is_open = |event| matches!(event, MatrixEvent::Timeline { .. }).then_some(());
+    app.until("the open room", is_open).await
 }
 
 /// Whether `who` is in the room, as the server has it.

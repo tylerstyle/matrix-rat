@@ -10,14 +10,17 @@ use std::time::Duration;
 use matrix_sdk::attachment::{
     AttachmentInfo, BaseAudioInfo, BaseFileInfo, BaseImageInfo, BaseVideoInfo, Thumbnail,
 };
+use matrix_sdk::ruma::UInt;
 use matrix_sdk::ruma::api::error::ErrorKind;
 use matrix_sdk::ruma::events::room::message::TextMessageEventContent;
-use matrix_sdk::ruma::{OwnedEventId, UInt};
 use matrix_sdk::{Client, QueueWedgeError};
 use matrix_sdk_ui::timeline::{AttachmentConfig, AttachmentSource, Timeline};
+use tokio::sync::watch;
 
 use super::MatrixEvent;
 use super::big_upload::SentNotes;
+use super::lanes::{Answer, Limits, Step, Turn, Why};
+use super::rooms::to_send::relation;
 use crate::files::Source;
 use crate::format::Outgoing;
 use crate::images::BlurHash;
@@ -26,6 +29,8 @@ use crate::picture_metadata::Metadata;
 use crate::rt::{self, JoinSet};
 use crate::text::{sanitize_line, truncate};
 use crate::upload::{self, NotReady, Prepared};
+#[cfg(not(target_family = "wasm"))]
+use crate::user_fs::UserPathError;
 
 /// How long sending waits to learn the server's size limit before going without.
 const LIMIT_WAIT: Duration = Duration::from_secs(5);
@@ -180,49 +185,66 @@ pub(super) fn prepare(
 
 /// Why one of `files`, a picture, cannot go with its metadata removed: the first there is.
 /// Looked at before the first of several is sent, as all of them are to stay in the
-/// composer then, and not only those from that one on. Each is looked at again when its
-/// turn comes; what else may be wrong with one is found then.
-async fn refused_for_metadata(files: &[OutgoingFile], limit: Option<u64>) -> Option<String> {
+/// composer then, and not only those from that one on. So they do where the look takes too
+/// long, as making it ready would. Each is looked at again when its turn comes; what else may
+/// be wrong with one is found then.
+async fn refused_for_metadata(
+    files: &[OutgoingFile],
+    limit: Option<u64>,
+    limits: Limits,
+) -> Option<String> {
     // The browser has no files on a disk, and reads none past the limit.
     #[cfg(target_family = "wasm")]
-    let _ = limit;
+    let _ = (limit, limits);
     for file in files {
+        #[cfg(not(target_family = "wasm"))]
+        let too_long = || Err(UserPathError::SlowDecode.of_file(&told_of(file, VOICE_TOLD)));
         let looked = match &file.source {
             #[cfg(not(target_family = "wasm"))]
             Source::Path(path) => {
                 let file = path.clone();
-                crate::user_fs::run_user_path_read_in_turn(
+                let looks = crate::user_fs::run_user_path_read_in_turn(
                     path.clone(),
-                    crate::user_fs::ReadBounds::for_upload(),
+                    crate::user_fs::ReadBounds::for_upload(limits.reading, limits.decoding),
                     move |progress| {
                         upload::can_be_cleaned(
                             &file,
                             limit,
                             || progress.opened(),
                             |n| progress.bytes(n),
+                            || progress.decoding(),
                         )
                     },
-                )
-                .await
-                .unwrap_or(Ok(()))
+                );
+                match looks.await {
+                    Ok(looked) => looked.map_err(|why| why.told()),
+                    Err(UserPathError::SlowDecode) => too_long(),
+                    Err(_) => Ok(()),
+                }
             }
             #[cfg(not(target_family = "wasm"))]
             Source::Bytes { .. } => {
                 let source = file.source.clone();
-                tokio::task::spawn_blocking(move || upload::bytes_can_be_cleaned(&source))
-                    .await
-                    .unwrap_or(Ok(()))
+                let looks =
+                    tokio::task::spawn_blocking(move || upload::bytes_can_be_cleaned(&source));
+                match rt::timeout(limits.decoding, looks).await {
+                    Ok(Ok(looked)) => looked.map_err(|why| why.told()),
+                    Ok(Err(_)) => Ok(()),
+                    Err(_) => too_long(),
+                }
             }
             // The browser has the page's thread only: the work is done in place.
             #[cfg(target_family = "wasm")]
             Source::Path(_) => Ok(()),
             #[cfg(target_family = "wasm")]
-            Source::Bytes { .. } => upload::bytes_can_be_cleaned(&file.source),
+            Source::Bytes { .. } => {
+                upload::bytes_can_be_cleaned(&file.source).map_err(|why| why.told())
+            }
             // Never among them: sent in slices (`super::big_upload`).
             Source::Picked(_) => Ok(()),
         };
         if let Err(why) = looked {
-            return Some(why.told());
+            return Some(why);
         }
     }
     None
@@ -235,24 +257,50 @@ pub struct Uploads {
     /// The background loop that learns the server's size limit; stopped immediately on
     /// exit so an offline retry sleep never delays shutdown.
     limit_task: JoinSet<()>,
-    /// Files being prepared and handed to the send queue. On shutdown we wait briefly
-    /// for these to finish so voice notes sent right before quitting reach the store;
-    /// dropping this aborts any that are still left.
-    sends: JoinSet<()>,
+    /// How many sends of files are on their way into the send queue, in the lanes of their
+    /// rooms. On shutdown we wait briefly for these to finish so voice notes sent right
+    /// before quitting reach the store.
+    under_way: watch::Sender<usize>,
     /// The notes of files of sends under way that waited their turn behind a big upload:
     /// what is left of them goes when a send is stopped.
     noted: Vec<SentNotes>,
-    /// Looks at a room's list of members before a file is queued there.
-    late_members: super::late_members::LateMembers,
 }
 
-/// Waits up to `wait` for every task in `tasks` to finish, then aborts and drains any
-/// that did not.
-async fn drain_set(tasks: &mut JoinSet<()>, wait: Duration) {
-    let drained = async { while tasks.join_next().await.is_some() {} };
-    if rt::timeout(wait, drained).await.is_err() {
-        tasks.abort_all();
-        while tasks.join_next().await.is_some() {}
+/// What a `MatrixCmd::SendFiles` holds.
+pub(super) struct Sent {
+    pub send: u64,
+    pub files: Vec<OutgoingFile>,
+    pub metadata: Metadata,
+    pub caption: Option<Outgoing>,
+    /// The thread it goes to, if it is not the room itself.
+    pub thread: Option<String>,
+    pub reply_to: Option<String>,
+    pub noted: Option<SentNotes>,
+}
+
+/// A send of files on its way into the send queue: a piece of its room's lane
+/// ([`super::lanes`]), which runs it ([`Self::run`]) and owes its answer ([`Self::answer`]).
+pub(super) struct Batch {
+    sent: Sent,
+    client: Client,
+    events: crate::matrix::MatrixEventTx,
+    prepare: Prepare,
+    _under_way: UnderWay,
+}
+
+/// One of [`Uploads::under_way`], for as long as this is kept.
+struct UnderWay(watch::Sender<usize>);
+
+impl UnderWay {
+    fn new(all: &watch::Sender<usize>) -> Self {
+        all.send_modify(|sends| *sends += 1);
+        Self(all.clone())
+    }
+}
+
+impl Drop for UnderWay {
+    fn drop(&mut self) {
+        self.0.send_modify(|sends| *sends -= 1);
     }
 }
 
@@ -288,14 +336,9 @@ impl Uploads {
             events,
             prepare: Arc::new(prepare),
             limit_task,
-            sends: JoinSet::new(),
+            under_way: watch::Sender::new(0),
             noted: Vec::new(),
-            late_members: Default::default(),
         }
-    }
-
-    pub(super) fn set_late_members(&mut self, late_members: super::late_members::LateMembers) {
-        self.late_members = late_members;
     }
 
     /// Files are made ready by `prepare` from now on.
@@ -304,207 +347,279 @@ impl Uploads {
         self.prepare = prepare;
     }
 
-    /// Waits up to `wait` for files already handed to `send` to reach the send queue,
+    /// Waits up to `wait` for files that are on their way into the send queue to reach it,
     /// stopping the limit-fetch loop immediately.
     pub async fn finish(&mut self, wait: Duration) {
         self.limit_task.abort_all();
-        drain_set(&mut self.sends, wait).await;
+        let mut under_way = self.under_way.subscribe();
+        let _ = rt::timeout(wait, under_way.wait_for(|sends| *sends == 0)).await;
     }
 
-    /// At the end of a session that is not let finish (a logout, a session the server
-    /// refused): nothing more is read, uploaded or queued. A send stopped this way
-    /// answers what it owes ([`MatrixEvent::FilesNotSent`] or
-    /// [`MatrixEvent::FilesPartlySent`]), and the notes left of its files that waited
-    /// their turn go: the app tells of those not sent.
+    /// At the end of a session, with its lanes: the notes left of files that waited their
+    /// turn go. The app tells of those not sent.
     pub async fn stop(&mut self) {
         self.limit_task.abort_all();
-        self.sends.abort_all();
         for noted in std::mem::take(&mut self.noted) {
             noted.forget_all().await;
         }
     }
 
-    /// Sends `files` in order. The caption and the reply belong to the first: if that
+    /// What sends the files of `sent`, in the lane of their room.
+    pub(super) fn batch(&mut self, sent: Sent) -> Batch {
+        self.noted.retain(|noted| !noted.is_done());
+        if let Some(noted) = &sent.noted {
+            self.noted.push(noted.clone());
+        }
+        Batch {
+            sent,
+            client: self.client.clone(),
+            events: self.events.clone(),
+            prepare: Arc::clone(&self.prepare),
+            _under_way: UnderWay::new(&self.under_way),
+        }
+    }
+}
+
+/// Why the files of `send` from `from` on were not sent, when those before went.
+fn not_sent(send: u64, from: usize) -> impl Fn(Why) -> MatrixEvent {
+    move |why| {
+        let reason = match why {
+            Why::Stopped => super::STOPPED.to_owned(),
+            Why::Unsure => return MatrixEvent::FilesUnsure { send, from },
+            Why::Because(why) => format!("Could not send: {why}"),
+        };
+        if from == 0 {
+            MatrixEvent::FilesNotSent { send, reason }
+        } else {
+            MatrixEvent::FilesPartlySent { send, from, reason }
+        }
+    }
+}
+
+impl Batch {
+    /// Stopped before the first file is in the send queue (the session ends), none was sent,
+    /// and they and their caption go back to the composer.
+    pub(super) fn answer(&self) -> Answer {
+        Answer::new(self.events.clone(), not_sent(self.sent.send, 0))
+    }
+
+    /// Sends the files in order. The caption and the reply belong to the first: if that
     /// one cannot be sent, none is ([`MatrixEvent::FilesNotSent`]). A later file that
     /// cannot be read is told of ([`MatrixEvent::FileOfSend`], as each one that is in the
     /// send queue) and the rest still goes, and then [`MatrixEvent::FilesSent`] says that the
     /// files are not needed any more. A file on the disk waits until fewer than
-    /// [`crate::user_fs::MAX_WORKER_USER_FS`] others are being read. Stopped
+    /// [`crate::user_fs::MAX_WORKER_USER_FS`] others are being read, and holds up its room
+    /// meanwhile; there is no limit to that. One that stands still is given up
+    /// ([`super::lanes::Limits`]). Stopped
     /// after the first is in the send queue, the files not reached yet are answered as
     /// not sent ([`MatrixEvent::FilesPartlySent`]). The note of a file that waited its
     /// turn (`noted`, [`SentNotes`]) goes as the file reaches the send queue or is
     /// refused, and those left go with the answer. With [`Metadata::Remove`] none is sent
     /// if any of them is a picture whose metadata cannot be removed.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "what the command holds, taken apart"
-    )]
-    pub fn send(
-        &mut self,
-        send: u64,
-        timeline: Arc<Timeline>,
-        files: Vec<OutgoingFile>,
-        metadata: Metadata,
-        caption: Option<Outgoing>,
-        reply_to: Option<OwnedEventId>,
-        noted: Option<SentNotes>,
+    pub(super) async fn run(
+        mut self,
+        mut turn: Turn,
+        timeline: Result<Arc<Timeline>, String>,
+        mut answer: Answer,
     ) {
-        while self.sends.try_join_next().is_some() {}
-        self.noted.retain(|noted| !noted.is_done());
-        if let Some(noted) = &noted {
-            self.noted.push(noted.clone());
+        if self.goes(&mut turn, timeline, &mut answer).await.is_none()
+            && let Some(noted) = &self.sent.noted
+        {
+            // Not sent, and the answer says why. Of files that the app was told of it does not
+            // expect a note at the next start, which would tell of them as lost. (After a stop
+            // [`Uploads::stop`] sees to that.)
+            let _ = turn.ready(noted.forget_all()).await;
         }
-        let client = self.client.clone();
-        let events = self.events.clone();
-        let prepare = Arc::clone(&self.prepare);
-        let late_members = self.late_members.clone();
+        drop(answer);
+    }
+
+    /// `None` if it ends early, as `answer` says then.
+    async fn goes(
+        &mut self,
+        turn: &mut Turn,
+        timeline: Result<Arc<Timeline>, String>,
+        answer: &mut Answer,
+    ) -> Option<()> {
+        let send = self.sent.send;
+        let none_sent = |answer: &mut Answer, reason| {
+            answer.owe(MatrixEvent::FilesNotSent { send, reason });
+            None
+        };
+        let timeline = match timeline {
+            Ok(timeline) => timeline,
+            Err(why) => return none_sent(answer, format!("Could not send: {why}")),
+        };
+        turn.at(Step::Limit);
+        let limit = turn.ready(server_limit(&self.client)).await?;
+        let files = std::mem::take(&mut self.sent.files);
         let count = files.len();
-        // Stopped before the first file is in the send queue (the session ends): none
-        // was sent, and they and their caption go back to the composer.
-        let answer = super::Owed::new(
-            events.clone(),
-            MatrixEvent::FilesNotSent {
+        if self.sent.metadata == Metadata::Remove && count > 1 {
+            let limits = turn.limits();
+            turn.at(Step::Metadata);
+            let looked = turn.ready(refused_for_metadata(&files, limit, limits));
+            if let Some(reason) = looked.await? {
+                tracing::warn!("a picture's metadata could not be removed; nothing was sent");
+                return none_sent(answer, reason);
+            }
+        }
+        for (n, file) in files.into_iter().enumerate() {
+            let result = match self.file(turn, &timeline, answer, file, limit).await? {
+                Err(reason) if n == 0 => return none_sent(answer, reason),
+                result => result,
+            };
+            // What was sent is not sent again, and what comes next was not sent yet.
+            let after_it = |answer: &mut Answer| {
+                if n + 1 < count {
+                    answer.next(not_sent(send, n + 1));
+                } else {
+                    answer.owe(MatrixEvent::FilesSent(send));
+                }
+            };
+            // It no longer waits, so its note goes, and a stop may come meanwhile. A
+            // file in the send queue is dealt with by then. A refused one is not: the
+            // app has not been told of it, and gets it back with those after it.
+            let queued = result.is_ok();
+            if queued {
+                after_it(answer);
+            } else {
+                answer.nothing_written();
+            }
+            if let Some(noted) = &self.sent.noted {
+                turn.ready(noted.forget(n)).await?;
+            }
+            // Told only now, and with no wait before the next is owed: of a file that
+            // the app was told of it does not expect a note at the next start, which
+            // would tell of it as lost.
+            let told = MatrixEvent::FileOfSend {
                 send,
-                reason: super::STOPPED.to_owned(),
-            },
-        );
-        self.sends.spawn(run_guarded_send(
-            answer,
-            move |mut answer| async move {
-                let limit = server_limit(&client).await;
-                if metadata == Metadata::Remove
-                    && count > 1
-                    && let Some(reason) = refused_for_metadata(&files, limit).await
-                {
-                    tracing::warn!("a picture's metadata could not be removed; nothing was sent");
-                    return none_sent(answer, send, reason, noted.as_ref()).await;
+                at: n,
+                result,
+            };
+            let _ = self.events.send(told);
+            if !queued {
+                after_it(answer);
+            }
+            turn.one_done();
+        }
+        Some(())
+    }
+
+    /// Puts `file` into the send queue, with what belongs to the first of them, if it is that:
+    /// or says why it cannot be sent. `None` if the session stops, or the room was left.
+    async fn file(
+        &mut self,
+        turn: &mut Turn,
+        timeline: &Timeline,
+        answer: &mut Answer,
+        file: OutgoingFile,
+        limit: Option<u64>,
+    ) -> Option<Result<(), String>> {
+        let limits = turn.limits();
+        turn.at(Step::Reading(told_of(&file, VOICE_TOLD_WITHIN)));
+        let ready = turn.ready(self.make_ready(file, limit, limits)).await?;
+        let (told, source, mime, config) = match ready {
+            Ok(ready) => ready,
+            Err(reason) => return Some(Err(reason)),
+        };
+        // Only ever with the first file, also if that cannot be sent.
+        let (caption, mentions) = self.sent.caption.take().map(caption_content).unzip();
+        let reply_to = self.sent.reply_to.take();
+        let thread = self.sent.thread.as_deref();
+        let cannot = |why: String| {
+            let told = upload::told_name(&told);
+            short(&format!("Could not send {told}: {why}"))
+        };
+        let relation = relation(timeline, thread, mentions.flatten(), reply_to.as_deref());
+        let (extra_content, mentions) = match turn.load("the message you answer", relation).await? {
+            Ok(said) => said,
+            Err(err) => {
+                tracing::warn!(why = %logsafe::kind_any(&err), "a file's place could not be made out");
+                return Some(Err(cannot(format!("{err:#}"))));
+            }
+        };
+        let AttachmentSource::Data { bytes, filename } = source else {
+            return Some(Err(cannot("it was not read".to_owned())));
+        };
+        let config = matrix_sdk::attachment::AttachmentConfig {
+            info: config.info,
+            thumbnail: config.thumbnail,
+            caption: caption.flatten(),
+            mentions,
+            extra_content,
+            ..Default::default()
+        };
+        let queue = timeline.room().send_queue();
+        let queued = queue.send_attachment(filename, mime, bytes, config);
+        let queued = turn.write(timeline.room(), answer, queued).await?;
+        Some(queued.map(drop).map_err(|err| {
+            tracing::warn!(why = %logsafe::kind(&err), "could not queue a file for sending");
+            cannot(err.to_string())
+        }))
+    }
+
+    /// Reads `file` and makes it ready, off the worker's loop; or why it cannot be sent.
+    async fn make_ready(
+        &self,
+        file: OutgoingFile,
+        limit: Option<u64>,
+        limits: Limits,
+    ) -> Result<Ready, String> {
+        let metadata = self.sent.metadata;
+        let prepare = Arc::clone(&self.prepare);
+        #[cfg(not(target_family = "wasm"))]
+        let ready = {
+            let name = told_of(&file, VOICE_TOLD);
+            match &file.source {
+                Source::Path(path) => crate::user_fs::run_user_path_read_in_turn(
+                    path.clone(),
+                    crate::user_fs::ReadBounds::for_upload(limits.reading, limits.decoding),
+                    move |progress| prepare(file, metadata, limit, Some(progress)),
+                )
+                .await
+                .map_err(|err| err.of_file(&name))?,
+                Source::Bytes { .. } | Source::Picked(_) => {
+                    let ready =
+                        tokio::task::spawn_blocking(move || prepare(file, metadata, limit, None));
+                    // (Nobody waits any more for what comes of it later.)
+                    rt::timeout(limits.decoding, ready)
+                        .await
+                        .map_err(|_| UserPathError::SlowDecode.of_file(&name))?
+                        .map_err(|err| {
+                            tracing::warn!(why = %logsafe::kind(&err), "preparing a file for sending failed");
+                            format!("{name} could not be sent")
+                        })?
                 }
-                let (mut caption, mut caption_mentions) =
-                    caption.map(caption_content).unwrap_or((None, None));
-                let mut reply_to = reply_to;
-                for (n, file) in files.into_iter().enumerate() {
-                    #[cfg(not(target_family = "wasm"))]
-                    let name = upload::told_name_of(&file.source);
-                    #[cfg(not(target_family = "wasm"))]
-                    let ready = match &file.source {
-                        Source::Path(path) => {
-                            let path = path.clone();
-                            let prepare = Arc::clone(&prepare);
-                            crate::user_fs::run_user_path_read_in_turn(
-                                path,
-                                crate::user_fs::ReadBounds::for_upload(),
-                                move |progress| prepare(file, metadata, limit, Some(progress)),
-                            )
-                            .await
-                            .map_err(|err| err.of_file(&name))
-                        }
-                        Source::Bytes { .. } | Source::Picked(_) => {
-                            let prepare = Arc::clone(&prepare);
-                            tokio::task::spawn_blocking(move || prepare(file, metadata, limit, None))
-                                .await
-                                .map_err(|err| {
-                                    tracing::warn!(why = %logsafe::kind(&err), "preparing a file for sending failed");
-                                    format!("{name} could not be sent")
-                                })
-                        }
-                    };
-                    // The browser has the page's thread only: the work is done in place.
-                    #[cfg(target_family = "wasm")]
-                    let ready = Ok::<_, String>(prepare(file, metadata, limit, None));
-                    let outcome = match ready {
-                        Ok(Ok((told, source, mime, mut config))) => {
-                            // Only ever with the first file.
-                            config.caption = caption.take();
-                            config.mentions = caption_mentions.take();
-                            config.in_reply_to = reply_to.take();
-                            late_members.before_queueing(timeline.room()).await;
-                            timeline
-                                .send_attachment(source, mime, config)
-                                .use_send_queue()
-                                .await
-                                .map_err(|err| {
-                                    tracing::warn!(why = %logsafe::kind(&err), "could not queue a file for sending");
-                                    short(&format!("Could not send {}: {err}", upload::told_name(&told)))
-                                })
-                        }
-                        // The reason names the file; the path stays out of the log.
-                        Ok(Err(NotReady::Reason(reason))) => {
-                            tracing::warn!("a file could not be prepared for sending");
-                            Err(short(&reason))
-                        }
-                        // Its words are ours, and what to do about it comes last in them:
-                        // bounded already, and not to be cut.
-                        Ok(Err(why @ NotReady::Metadata(_))) => {
-                            tracing::warn!("a picture's metadata could not be removed; it was not sent");
-                            Err(why.told())
-                        }
-                        Err(reason) => Err(reason),
-                    };
-                    let result = match outcome {
-                        Err(reason) if n == 0 => {
-                            return none_sent(answer, send, reason, noted.as_ref()).await;
-                        }
-                        result => result,
-                    };
-                    // The first is in the send queue, with the caption: stopped once this file
-                    // is dealt with, those after it were not sent.
-                    let after_it = || {
-                        if n + 1 < count {
-                            MatrixEvent::FilesPartlySent {
-                                send,
-                                from: n + 1,
-                                reason: super::STOPPED.to_owned(),
-                            }
-                        } else {
-                            MatrixEvent::FilesSent(send)
-                        }
-                    };
-                    // It no longer waits, so its note goes, and a stop may come meanwhile. A
-                    // file in the send queue is dealt with by then. A refused one is not: the
-                    // app has not been told of it, and gets it back with those after it.
-                    if result.is_ok() {
-                        answer.owe(after_it());
-                    }
-                    if let Some(noted) = &noted {
-                        noted.forget(n).await;
-                    }
-                    // Told only now, and with no wait before the next is owed: of a file that
-                    // the app was told of it does not expect a note at the next start, which
-                    // would tell of it as lost.
-                    let _ = events.send(MatrixEvent::FileOfSend { send, at: n, result });
-                    answer.owe(after_it());
-                    // What belonged to the first file goes with no other.
-                    caption = None;
-                    caption_mentions = None;
-                    reply_to = None;
-                }
-                answer.give(MatrixEvent::FilesSent(send));
-            },
-        ));
+            }
+        };
+        // The browser has the page's thread only: the work is done in place.
+        #[cfg(target_family = "wasm")]
+        let ready = {
+            let _ = limits;
+            prepare(file, metadata, limit, None)
+        };
+        ready.map_err(|why| match why {
+            // The reason names the file; the path stays out of the log.
+            NotReady::Reason(reason) => {
+                tracing::warn!("a file could not be prepared for sending");
+                short(&reason)
+            }
+            // Its words are ours, and what to do about it comes last in them:
+            // bounded already, and not to be cut.
+            NotReady::Metadata(_) => {
+                tracing::warn!("a picture's metadata could not be removed; it was not sent");
+                why.told()
+            }
+        })
     }
 }
 
-/// None of the files of `send` goes, for `reason`. The app is told once their notes are gone,
-/// or by a stop meanwhile: of files that it was told of it does not expect a note at the next
-/// start, which would tell of them as lost.
-async fn none_sent(mut answer: super::Owed, send: u64, reason: String, noted: Option<&SentNotes>) {
-    answer.owe(MatrixEvent::FilesNotSent { send, reason });
-    if let Some(noted) = noted {
-        noted.forget_all().await;
+/// The name of `file` for the user. A recording's file has one of this app's making, and is
+/// called `voice`.
+fn told_of(file: &OutgoingFile, voice: &str) -> String {
+    match file.voice {
+        Some(_) => voice.to_owned(),
+        None => upload::told_name_of(&file.source),
     }
-}
-
-/// Runs a `SendFiles` batch under `run_or_reply_on_panic`, so that a panic in it is not
-/// taken for the worker's: unwinding drops the batch's `answer`, which tells what the
-/// stop left. Before the first file is in the send queue none was sent, and the files
-/// go back to the composer; after it, those after the last one queued, so that what was
-/// sent is not sent twice.
-async fn run_guarded_send<F, Fut>(answer: super::Owed, work: F)
-where
-    F: FnOnce(super::Owed) -> Fut,
-    Fut: std::future::Future<Output = ()>,
-{
-    crate::reply_guard::run_or_reply_on_panic("upload::send_files", work(answer), || {}).await;
 }
 
 /// The largest file the server takes, if it says so in time.
@@ -1418,27 +1533,30 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn shutting_down_waits_for_quick_uploads_and_aborts_stuck_ones_within_the_bound() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let done = Arc::new(AtomicBool::new(false));
-        let mark = Arc::clone(&done);
-        let mut tasks = JoinSet::new();
-        tasks.spawn(async move {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            mark.store(true, Ordering::SeqCst);
-        });
-        drain_set(&mut tasks, Duration::from_secs(1)).await;
-        assert!(done.load(Ordering::SeqCst));
-        assert!(tasks.is_empty());
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutting_down_waits_for_files_on_their_way_but_not_for_long() {
+        use crate::matrix::rooms::tests::fake_client_with_cache;
+        use crate::matrix::spaces::fake;
 
-        // A stuck task is aborted once the bound expires instead of hanging exit.
-        let mut stuck = JoinSet::new();
-        stuck.spawn(std::future::pending());
-        let started = tokio::time::Instant::now();
-        drain_set(&mut stuck, Duration::from_millis(40)).await;
-        assert!(started.elapsed() < Duration::from_secs(1));
-        assert!(stuck.is_empty());
+        let server = fake::Server::start(serde_json::json!({})).await;
+        let client = fake_client_with_cache(&server.url).await;
+        let (events, _told) = crate::matrix::matrix_event_channel();
+        let mut uploads = Uploads::new(client, events);
+        let quick = UnderWay::new(&uploads.under_way);
+        let goes = Duration::from_millis(50);
+        tokio::spawn(async move {
+            tokio::time::sleep(goes).await;
+            drop(quick);
+        });
+        let started = std::time::Instant::now();
+        uploads.finish(Duration::from_secs(10)).await;
+        assert!((goes..Duration::from_secs(5)).contains(&started.elapsed()));
+
+        // One that is stuck is waited for no longer than this.
+        let _stuck = UnderWay::new(&uploads.under_way);
+        let started = std::time::Instant::now();
+        uploads.finish(Duration::from_millis(40)).await;
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     /// Sends a text file and a picture through the worker and waits until the server
@@ -2128,54 +2246,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// A panic in a `SendFiles` batch before the first file is in the send
-    /// queue answers `FilesNotSent`, so the files go back to the composer; after it, the
-    /// answer owed from there on (the files after the last one queued), so that what was
-    /// sent is not sent twice. Nothing more is said.
+    /// A panic in a `SendFiles` batch before the first file is in the send queue answers
+    /// `FilesNotSent`, so the files go back to the composer; after it, the answer owed from
+    /// there on (the files after the last one queued), so that what was sent is not sent
+    /// twice. The session goes on, and is not said to have stopped.
     #[tokio::test]
-    async fn guarded_send_branches_on_first_sent_flag_on_panic() {
-        let stopped = |send| MatrixEvent::FilesNotSent {
-            send,
-            reason: super::super::STOPPED.to_owned(),
+    async fn a_panic_in_a_send_of_files_answers_for_those_that_did_not_go() {
+        let after = |queued: usize| async move {
+            let (tx, mut rx) = crate::matrix::matrix_event_channel();
+            let mut answer = Answer::new(tx, not_sent(41, 0));
+            crate::reply_guard::run_or_reply_on_panic(
+                "a test",
+                async move {
+                    if queued > 0 {
+                        answer.next(not_sent(41, queued));
+                    }
+                    panic!("synthetic panic after {queued} files");
+                },
+                || {},
+            )
+            .await;
+            let told = rx.try_recv().unwrap();
+            assert!(rx.try_recv().is_err());
+            told
         };
-        // 1. Panic before the first file is sent: none was.
-        let (tx, mut rx) = crate::matrix::matrix_event_channel();
-        run_guarded_send(
-            super::super::Owed::new(tx, stopped(41)),
-            |answer| async move {
-                let _answer = answer;
-                panic!("synthetic panic on first file");
-            },
-        )
-        .await;
-        assert!(matches!(
-            rx.try_recv(),
-            Ok(MatrixEvent::FilesNotSent { send: 41, .. })
-        ));
-        assert!(rx.try_recv().is_err());
-
-        // 2. Panic after the first file was sent: the rest were not.
-        let (tx, mut rx) = crate::matrix::matrix_event_channel();
-        run_guarded_send(
-            super::super::Owed::new(tx, stopped(42)),
-            |mut answer| async move {
-                answer.owe(MatrixEvent::FilesPartlySent {
-                    send: 42,
-                    from: 1,
-                    reason: super::super::STOPPED.to_owned(),
-                });
-                panic!("synthetic panic on second file");
-            },
-        )
-        .await;
-        assert!(matches!(
-            rx.try_recv(),
-            Ok(MatrixEvent::FilesPartlySent {
-                send: 42,
+        match after(0).await {
+            MatrixEvent::FilesNotSent { send: 41, reason } => {
+                assert_eq!(reason, "Could not send: unexpected error");
+            }
+            other => panic!("{other:?}"),
+        }
+        match after(1).await {
+            MatrixEvent::FilesPartlySent {
+                send: 41,
                 from: 1,
-                ..
-            })
-        ));
-        assert!(rx.try_recv().is_err());
+                reason,
+            } => assert_eq!(reason, "Could not send: unexpected error"),
+            other => panic!("{other:?}"),
+        }
     }
 }

@@ -308,7 +308,20 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     }
     let in_thread = app.thread_open();
     let title = if in_thread { "Thread reply" } else { "Message" };
-    let block = super::pane_block(app, Pane::Composer, title);
+    let mut block = super::pane_block(app, Pane::Composer, title);
+    if let Some(said) = app.sends_wait_here() {
+        // Between the corners, with a space on each side.
+        let width = usize::from(area.width.saturating_sub(4));
+        let line = if crate::text::width(&said.wide) <= width {
+            said.wide
+        } else {
+            truncate(&said.narrow, width)
+        };
+        block = block.title_bottom(Line::from(Span::styled(
+            format!(" {line} "),
+            app.theme.style(Role::Muted),
+        )));
+    }
     let inner = block.inner(area);
     frame.render_widget(block, area);
     app.hits.add(area, HitId::Pane(Pane::Composer));

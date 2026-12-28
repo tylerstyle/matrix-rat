@@ -35,6 +35,7 @@ mod invite;
 #[cfg(not(target_family = "wasm"))]
 mod keyring;
 mod keywords;
+mod lanes;
 mod late_devices;
 mod late_members;
 mod latest;
@@ -87,6 +88,7 @@ mod still_joined;
 mod stores;
 mod sync_retry;
 mod threads;
+mod unfenced;
 mod unwedge;
 mod upload;
 mod verify;
@@ -150,6 +152,7 @@ pub use recovery::{Recovered, RecoveryKey, RecoveryOutcome};
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use keyring::KeyringError;
 pub use keywords::{KeywordsCmd, KeywordsEvent, MAX_KEYWORDS, shown_keywords};
+pub use lanes::{Step as LaneStep, Waiting};
 #[cfg(any(test, feature = "fuzzing"))]
 pub use manage::RoomSettingsPower;
 pub use manage::{
@@ -176,6 +179,7 @@ pub(crate) use sdk_error::CopiedError;
 use sdk_error::SdkResult;
 pub use search::SearchHit;
 pub use search_history::HistoryRun;
+use unfenced::Unfenced;
 // For the log's word for it (`crate::logsafe`).
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use session::PlainHttp;
@@ -337,8 +341,9 @@ pub enum MatrixCmd {
         generation: u64,
     },
     /// A new message (or a reply). Answered with [`MatrixEvent::TextQueued`] once the
-    /// send queue holds it, or with [`MatrixEvent::TextNotSent`] if it never got there:
-    /// until then its text is still the draft of its conversation.
+    /// send queue holds it, with [`MatrixEvent::TextNotSent`] if it never got there, or with
+    /// [`MatrixEvent::TextUnsure`] if that is not known: until then its text is still the
+    /// draft of its conversation.
     Send {
         /// The app's number for this send; the answer carries it.
         send: u64,
@@ -347,7 +352,11 @@ pub enum MatrixCmd {
         /// Event id of the message being replied to.
         reply_to: Option<String>,
     },
+    /// A change of a message of ours. Answered as a [`MatrixCmd::Send`] is, with
+    /// [`MatrixEvent::EditQueued`], [`MatrixEvent::EditNotSent`] or [`MatrixEvent::EditUnsure`].
     Edit {
+        /// The app's number for this change, among those of its messages.
+        send: u64,
         room_id: String,
         item: ItemRef,
         message: Outgoing,
@@ -1595,7 +1604,8 @@ pub enum MatrixEvent {
     /// which keeps its own copy (a later file that could not be was told of by
     /// [`MatrixEvent::FileOfSend`]): none of them is needed on disk any more. Every
     /// `SendFiles` is answered by
-    /// this, by [`MatrixEvent::FilesNotSent`] or by [`MatrixEvent::FilesPartlySent`].
+    /// this, by [`MatrixEvent::FilesNotSent`], by [`MatrixEvent::FilesPartlySent`] or by
+    /// [`MatrixEvent::FilesUnsure`].
     FilesSent(u64),
     /// A [`MatrixCmd::SendFiles`] stopped part-way (the session ended) after its first
     /// file, with the caption and the reply, was in the send queue: what is there goes
@@ -1615,6 +1625,47 @@ pub enum MatrixEvent {
     TextNotSent {
         send: u64,
         reason: String,
+    },
+    /// The session ended while the message of a [`MatrixCmd::Send`] was being put into the send
+    /// queue, and that took too long to wait for: it may go out with the next session. Its text
+    /// goes back to its conversation all the same.
+    TextUnsure(u64),
+    /// The change of a [`MatrixCmd::Edit`] (by its number) is in the send queue.
+    EditQueued(u64),
+    /// It was not sent, and why: what was written goes back, as a change of that message.
+    EditNotSent {
+        send: u64,
+        reason: String,
+    },
+    /// The session ended while it was being put into the send queue: it may go out all the same.
+    EditUnsure(u64),
+    /// A message of ours, known by its `number` in the send queue until then, is with the server,
+    /// which calls it `event_id`.
+    MessageWent {
+        number: String,
+        event_id: String,
+    },
+    /// Messages of ours that a timeline shows by what the server calls them, each once: the number
+    /// it had in the send queue, and that id. [`Self::MessageWent`] was not said of all of them.
+    MessagesFound(Vec<(String, String)>),
+    /// As [`Self::TextUnsure`], for a [`MatrixCmd::SendFiles`]: its file at `from`, counted from the
+    /// first, was being put into the send queue. Those before it are there, and those after it are not.
+    FilesUnsure {
+        send: u64,
+        from: usize,
+    },
+    /// The session ended before something was in the send queue that has no text to go back to a
+    /// conversation (a vote, say), and this says so. What failed for another reason is an
+    /// [`Self::ActionFailed`].
+    NotSent(String),
+    /// As [`Self::TextUnsure`], for something that has no text to go back to a conversation:
+    /// `your vote`, say.
+    AloneUnsure(&'static str),
+    /// What was sent in a room waits for longer than a moment before it is in the send queue,
+    /// and for what; or (`None`) no longer. The last one counts.
+    SendsWait {
+        room_id: String,
+        waiting: Option<Waiting>,
     },
     /// How a [`MatrixCmd::BigUpload`] goes.
     BigUpload(BigUploadUpdate),
@@ -2079,6 +2130,26 @@ impl MatrixEvent {
                 "TextNotSent",
                 vec![Some(format!("send {send}")), text(reason)],
             ),
+            Self::TextUnsure(send) => ("TextUnsure", vec![Some(format!("send {send}"))]),
+            Self::EditQueued(send) => ("EditQueued", vec![Some(format!("send {send}"))]),
+            Self::EditNotSent { send, reason } => (
+                "EditNotSent",
+                vec![Some(format!("send {send}")), text(reason)],
+            ),
+            Self::EditUnsure(send) => ("EditUnsure", vec![Some(format!("send {send}"))]),
+            Self::MessageWent { number, event_id } => {
+                ("MessageWent", vec![id(number), id(event_id)])
+            }
+            Self::MessagesFound(found) => (
+                "MessagesFound",
+                vec![Some(format!("{} messages", found.len()))],
+            ),
+            Self::FilesUnsure { from, .. } => ("FilesUnsure", vec![Some(format!("from {from}"))]),
+            Self::NotSent(said) => ("NotSent", vec![text(said)]),
+            Self::AloneUnsure(what) => ("AloneUnsure", vec![Some((*what).to_owned())]),
+            Self::SendsWait { room_id, waiting } => {
+                ("SendsWait", vec![id(room_id), Some(format!("{waiting:?}"))])
+            }
             // A failure's reason may be the server's words: its `Debug` leaves it out.
             Self::BigUpload(update) => ("BigUpload", vec![Some(format!("{update:?}"))]),
             // The rooms and the names are the user's.
@@ -2395,8 +2466,8 @@ pub struct MatrixHandle {
     /// `UnknownToken`, and shutdown cannot write to shared stores or `mr.session`.
     fenced: std::sync::Arc<std::sync::atomic::AtomicBool>,
     fence_notify: std::sync::Arc<tokio::sync::Notify>,
-    /// The fence came down ([`Self::disarm_write_fence`]): for the session's `token_saver`.
-    unfenced: std::sync::Arc<tokio::sync::Notify>,
+    /// The fence came down ([`Self::disarm_write_fence`]): for everyone with an [`Unfenced`].
+    unfenced: tokio::sync::watch::Sender<()>,
     #[cfg(not(target_family = "wasm"))]
     client_slot: ActiveClientSlot,
 }
@@ -2411,7 +2482,7 @@ impl MatrixHandle {
                 commands,
                 fenced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
-                unfenced: std::sync::Arc::new(tokio::sync::Notify::new()),
+                unfenced: tokio::sync::watch::Sender::new(()),
                 #[cfg(not(target_family = "wasm"))]
                 client_slot: ActiveClientSlot::default(),
             },
@@ -2459,7 +2530,7 @@ impl MatrixHandle {
             .store(false, std::sync::atomic::Ordering::SeqCst);
         #[cfg(target_family = "wasm")]
         session::set_browser_write_fenced(false);
-        self.unfenced.notify_one();
+        self.unfenced.send_replace(());
     }
 
     /// Whether this handle's write fence is currently armed.
@@ -2699,8 +2770,8 @@ pub fn spawn_with(paths: Paths, options: WorkerOptions) -> (MatrixHandle, Matrix
     let fence_notify = std::sync::Arc::new(tokio::sync::Notify::new());
     let worker_fenced = std::sync::Arc::clone(&fenced);
     let worker_notify = std::sync::Arc::clone(&fence_notify);
-    let unfenced = std::sync::Arc::new(tokio::sync::Notify::new());
-    let worker_unfenced = std::sync::Arc::clone(&unfenced);
+    let unfenced = tokio::sync::watch::Sender::new(());
+    let worker_unfenced = Unfenced::of(&unfenced);
     let active_guard = WorkerActiveGuard::enter();
     #[cfg(not(target_family = "wasm"))]
     let client_slot = ActiveClientSlot::default();
@@ -3015,8 +3086,7 @@ struct Worker {
     events: crate::matrix::MatrixEventTx,
     fenced: std::sync::Arc<std::sync::atomic::AtomicBool>,
     fence_notify: std::sync::Arc<tokio::sync::Notify>,
-    /// [`MatrixHandle::disarm_write_fence`] was called.
-    unfenced: std::sync::Arc<tokio::sync::Notify>,
+    unfenced: Unfenced,
     /// The session that the server ended last.
     ended: Ended,
     #[cfg(not(target_family = "wasm"))]
@@ -3551,6 +3621,7 @@ impl Worker {
                 // A message or files: there is no session to send them in, and they
                 // go back to their conversation.
                 command @ (MatrixCmd::Send { .. }
+                | MatrixCmd::Edit { .. }
                 | MatrixCmd::SendFiles { .. }
                 | MatrixCmd::BigUpload(BigUploadCmd::Start { .. })
                 | MatrixCmd::InThread { .. }) => {
@@ -3794,7 +3865,7 @@ impl Worker {
             };
             let fenced = std::sync::Arc::clone(&self.fenced);
             let events = self.events.clone();
-            let again = std::sync::Arc::clone(&self.unfenced);
+            let again = self.unfenced.clone();
             crate::reply_guard::SupervisedTask::new("session::token_saver", move |set, save_now| {
                 let changes = client.subscribe_to_session_changes();
                 let saving = saving.clone();
@@ -3803,7 +3874,7 @@ impl Worker {
                 set.spawn(keep_tokens_saved_with_initial(
                     changes,
                     save_now,
-                    std::sync::Arc::clone(&again),
+                    again.clone(),
                     move || {
                         let saving = saving.clone();
                         let fenced = std::sync::Arc::clone(&fenced);
@@ -4038,7 +4109,7 @@ impl Worker {
             self.emit(MatrixEvent::BigUploadsInterrupted { uploads, more });
         }
         let direct_chats = own_lists::DirectChats::default();
-        let mut timelines = rooms::Timelines::new(
+        let timelines = rooms::Timelines::new(
             client.clone(),
             self.events.clone(),
             ignored.clone(),
@@ -4050,8 +4121,12 @@ impl Worker {
         .with_write_fence(std::sync::Arc::clone(&self.fenced))
         .with_bridges(bridges.clone(), bridge_fetcher.clone())
         .with_late_members(late_members.clone())
+        .with_unfenced(self.unfenced.clone())
         .with_read_here(read_here)
         .with_queues(send_retries.asks());
+        // On the heap: whatever this loop holds itself is on the stack below every command it
+        // handles.
+        let mut timelines = Box::new(timelines);
         let mut people_mgr = people::People::start(
             client.clone(),
             self.events.clone(),
@@ -5058,6 +5133,9 @@ impl Worker {
                     Some(MatrixCmd::AskQueued { request }) => {
                         let (client, events) = (client.clone(), self.events.clone());
                         let listed = timelines.listed_drafts();
+                        // (Asked before the send queue is: what goes over from one to the other
+                        // meanwhile is found in both, not in none.)
+                        let before = timelines.alone_waits();
                         // (It comes each second while the question stands.)
                         while session_tasks.try_join_next().is_some() {}
                         session_tasks.spawn(async move {
@@ -5065,7 +5143,7 @@ impl Worker {
                             let (queued, drafts) = look.await;
                             let _ = events.send(MatrixEvent::Queued {
                                 request: Some(request),
-                                queued,
+                                queued: queued.or_before(before),
                                 drafts,
                             });
                         });
@@ -5594,6 +5672,13 @@ fn refuse_command_during_restart(command: MatrixCmd, events: &crate::matrix::Mat
                 reason: RESTARTING.to_owned(),
             });
         }
+        // And a change to its message (`App::on_edit_not_sent`).
+        MatrixCmd::Edit { send, .. } => {
+            let _ = events.send(MatrixEvent::EditNotSent {
+                send,
+                reason: RESTARTING.to_owned(),
+            });
+        }
         MatrixCmd::Collect(cmd) => match cmd {
             CollectCmd::Archive { request, .. } => {
                 let _ = events.send(MatrixEvent::Collect(CollectEvent::Archived {
@@ -5619,8 +5704,7 @@ fn refuse_command_during_restart(command: MatrixCmd, events: &crate::matrix::Mat
             }
             CollectCmd::Cancel => {}
         },
-        MatrixCmd::Edit { .. }
-        | MatrixCmd::Redact { .. }
+        MatrixCmd::Redact { .. }
         | MatrixCmd::ToggleReaction { .. }
         | MatrixCmd::Retry { .. }
         | MatrixCmd::Discard { .. }
@@ -6168,7 +6252,7 @@ async fn keep_tokens_saved<F: Future<Output = TokensSave>>(
     tell: impl Fn(bool),
     retry: Duration,
 ) {
-    let again = std::sync::Arc::default();
+    let again = Unfenced::never();
     keep_tokens_saved_with_initial(changes, false, again, save, tell, retry).await;
 }
 
@@ -6183,7 +6267,7 @@ async fn keep_tokens_saved<F: Future<Output = TokensSave>>(
 async fn keep_tokens_saved_with_initial<F: Future<Output = TokensSave>>(
     mut changes: tokio::sync::broadcast::Receiver<SessionChange>,
     mut save_now: bool,
-    again: std::sync::Arc<tokio::sync::Notify>,
+    mut again: Unfenced,
     mut save: impl FnMut() -> F,
     tell: impl Fn(bool),
     retry: Duration,
@@ -6208,7 +6292,7 @@ async fn keep_tokens_saved_with_initial<F: Future<Output = TokensSave>>(
             // at the same moment, and one save answers both.
             let change = tokio::select! {
                 biased;
-                () = again.notified() => {
+                () = again.again() => {
                     if !owed {
                         continue;
                     }
@@ -6514,9 +6598,15 @@ impl Owed {
         }
     }
 
-    fn give(mut self, answer: MatrixEvent) {
+    /// Of something that says by itself what becomes of it: it is only counted.
+    fn nothing(events: crate::matrix::MatrixEventTx) -> Self {
+        events.answer_owed();
+        Self { events, owed: None }
+    }
+
+    /// From here on, stopping the work answers nothing.
+    fn owe_nothing(&mut self) {
         self.owed = None;
-        let _ = self.events.send(answer);
     }
 
     /// From here on, stopping the work answers with `answer`.
@@ -6630,8 +6720,8 @@ async fn log_in_by_code(
 /// A message or files handed over while there is no session to send them in (before a
 /// login, while one is under way, or while a failed session waits to start again) are
 /// answered at once, so that they go back to their conversation (see
-/// [`MatrixEvent::TextNotSent`], [`MatrixEvent::FilesNotSent`]; a big upload fails, to
-/// be tried again). Other commands are left alone: whether `command` was answered.
+/// [`MatrixEvent::TextNotSent`], [`MatrixEvent::EditNotSent`], [`MatrixEvent::FilesNotSent`];
+/// a big upload fails, to be tried again). Other commands are left alone: whether `command` was answered.
 fn refuse_send(events: &crate::matrix::MatrixEventTx, command: &MatrixCmd, reason: &str) -> bool {
     let inner = if let MatrixCmd::InThread { command, .. } = command {
         command.as_ref()
@@ -6641,6 +6731,11 @@ fn refuse_send(events: &crate::matrix::MatrixEventTx, command: &MatrixCmd, reaso
     // Only what sends is answered; the rest waits for nothing.
     let answer = if let MatrixCmd::Send { send, .. } = inner {
         MatrixEvent::TextNotSent {
+            send: *send,
+            reason: reason.to_owned(),
+        }
+    } else if let MatrixCmd::Edit { send, .. } = inner {
+        MatrixEvent::EditNotSent {
             send: *send,
             reason: reason.to_owned(),
         }
@@ -7420,7 +7515,7 @@ mod tests {
             events,
             fenced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
-            unfenced: std::sync::Arc::new(tokio::sync::Notify::new()),
+            unfenced: Unfenced::never(),
             #[cfg(not(target_family = "wasm"))]
             client_slot: ActiveClientSlot::default(),
             ended: Ended::default(),
@@ -8264,7 +8359,7 @@ mod tests {
                 set.spawn(keep_tokens_saved_with_initial(
                     rx,
                     save_now,
-                    Arc::default(),
+                    Unfenced::never(),
                     move || {
                         let saves = Arc::clone(&saves);
                         let attempts = Arc::clone(&attempts);
@@ -8815,6 +8910,26 @@ mod tests {
             event.describe(),
             "TextNotSent(send 3, Could not send: refused by example.org)"
         );
+        let command = MatrixCmd::Edit {
+            send: 4,
+            room_id: "!room:example.org".into(),
+            item: crate::model::ItemRef::Event("$event:example.org".into()),
+            message: crate::format::parse("secret words"),
+        };
+        assert_eq!(format!("{command:?}"), "Edit");
+        let event = MatrixEvent::EditNotSent {
+            send: 4,
+            reason: "Could not edit: refused by example.org".into(),
+        };
+        assert_eq!(format!("{event:?}"), "EditNotSent(send 4)");
+        let event = MatrixEvent::MessageWent {
+            number: "a number".into(),
+            event_id: "$event:example.org".into(),
+        };
+        assert_eq!(format!("{event:?}"), "MessageWent");
+        let event =
+            MatrixEvent::MessagesFound(vec![("a number".into(), "$event:example.org".into())]);
+        assert_eq!(format!("{event:?}"), "MessagesFound(1 messages)");
         let event = MatrixEvent::DraftNotSaved {
             room_id: "!room:example.org".into(),
             thread: Some("$root:example.org".into()),
@@ -8895,6 +9010,32 @@ mod tests {
             reason: "notes.txt: stopped".into(),
         };
         assert_eq!(format!("{event:?}"), "FilesPartlySent(from 1)");
+        for event in [
+            MatrixEvent::EditQueued(3),
+            MatrixEvent::EditUnsure(3),
+            MatrixEvent::AloneUnsure("your vote"),
+        ] {
+            let told = format!("{event:?}");
+            let plain = [
+                "EditQueued(send 3)",
+                "EditUnsure(send 3)",
+                "AloneUnsure(your vote)",
+            ];
+            assert!(plain.contains(&told.as_str()), "{told}");
+        }
+        let event = MatrixEvent::FilesUnsure { send: 3, from: 1 };
+        assert_eq!(format!("{event:?}"), "FilesUnsure(from 1)");
+        let event = MatrixEvent::SendsWait {
+            room_id: "!secret:example.org".to_owned(),
+            waiting: Some(Waiting {
+                messages: vec![(None, 2), (Some("$secret".to_owned()), 1)],
+                first: Some("$secret".to_owned()),
+                step: LaneStep::Reading("secret.jpg".to_owned()),
+            }),
+        };
+        let shown = format!("{event:?}");
+        assert!(shown.contains("3 for Reading"), "{shown}");
+        assert!(!shown.contains("secret"), "{shown}");
         // One file of a send: which place, and whether it goes, never its name.
         for (result, told) in [
             (Ok(()), "ok: true"),
@@ -8916,6 +9057,7 @@ mod tests {
                 name: "secret plans.mp4".into(),
                 size: 5,
                 waiting: false,
+                maybe_sent: false,
             }],
             more: 2,
         };
@@ -11069,7 +11211,7 @@ mod tests {
         fenced: std::sync::Arc<std::sync::atomic::AtomicBool>,
         saves: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         told: std::sync::Arc<std::sync::Mutex<Vec<bool>>>,
-        again: std::sync::Arc<tokio::sync::Notify>,
+        again: tokio::sync::watch::Sender<()>,
         saver: tokio::task::JoinHandle<()>,
     }
 
@@ -11082,11 +11224,11 @@ mod tests {
             let fenced = Arc::new(AtomicBool::new(true));
             let saves = Arc::new(AtomicUsize::new(0));
             let told = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let again = Arc::new(tokio::sync::Notify::new());
+            let again = tokio::sync::watch::Sender::new(());
             let saver = tokio::spawn(keep_tokens_saved_with_initial(
                 changes,
                 false,
-                again.clone(),
+                Unfenced::of(&again),
                 {
                     let (fenced, saves) = (fenced.clone(), saves.clone());
                     move || {
@@ -11147,7 +11289,7 @@ mod tests {
 
             saver.fence_down();
             if asked {
-                saver.again.notify_one();
+                saver.again.send_replace(());
                 tokio::time::sleep(Duration::from_millis(1)).await;
             } else {
                 tokio::time::sleep(TOKENS_RETRY).await;
@@ -11168,7 +11310,7 @@ mod tests {
             let saver = FencedSaver::start();
             tokio::time::sleep(TOKENS_RETRY * 5).await;
             saver.fence_down();
-            saver.again.notify_one();
+            saver.again.send_replace(());
             tokio::time::sleep(TOKENS_RETRY * 5).await;
             assert_eq!(saver.saves(), 1);
             saver.end().await;
@@ -11183,7 +11325,7 @@ mod tests {
         saver.fence_down();
         tokio::time::sleep(TOKENS_RETRY * 2).await;
         assert_eq!(saver.saves(), 1, "the refreshed tokens");
-        saver.again.notify_one();
+        saver.again.send_replace(());
         tokio::time::sleep(TOKENS_RETRY * 5).await;
         assert_eq!(saver.saves(), 1, "nothing was put off");
         // The next news is saved as ever.
@@ -11683,6 +11825,12 @@ mod tests {
             reply_to: None,
             noted: Vec::new(),
         };
+        let change = |send: u64| MatrixCmd::Edit {
+            send,
+            room_id: "!room:localhost".into(),
+            item: ItemRef::Event("$ours:localhost".into()),
+            message: crate::format::parse("better"),
+        };
         let in_thread = |command: MatrixCmd| MatrixCmd::InThread {
             root: "$root:localhost".into(),
             command: Box::new(command),
@@ -11697,6 +11845,9 @@ mod tests {
                         | MatrixEvent::FilesNotSent { send, reason } => {
                             assert_eq!(reason, "Could not send: not connected");
                             answered.push(format!("not sent {send}"));
+                        }
+                        MatrixEvent::EditNotSent { send, .. } => {
+                            answered.push(format!("not changed {send}"));
                         }
                         MatrixEvent::BigUpload(update) => {
                             assert_eq!(
@@ -11721,6 +11872,8 @@ mod tests {
         handle.send(in_thread(send(6)));
         handle.send(files(7));
         handle.send(in_thread(files(8)));
+        handle.send(change(11));
+        handle.send(in_thread(change(12)));
         handle.send(MatrixCmd::BigUpload(BigUploadCmd::Start {
             metadata: Metadata::Keep,
             upload: 1,
@@ -11731,12 +11884,14 @@ mod tests {
             reply_to: None,
         }));
         assert_eq!(
-            answers(&mut events, 5).await,
+            answers(&mut events, 7).await,
             [
                 "not sent 5",
                 "not sent 6",
                 "not sent 7",
                 "not sent 8",
+                "not changed 11",
+                "not changed 12",
                 "upload 1 failed"
             ]
         );
@@ -13955,7 +14110,7 @@ mod tests {
                 events,
                 fenced: fenced.clone(),
                 fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
-                unfenced: std::sync::Arc::new(tokio::sync::Notify::new()),
+                unfenced: Unfenced::never(),
                 ended: Ended::default(),
                 client_slot: ActiveClientSlot::default(),
             };
@@ -14745,7 +14900,7 @@ mod tests {
             events: events_tx,
             fenced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
-            unfenced: std::sync::Arc::new(tokio::sync::Notify::new()),
+            unfenced: Unfenced::never(),
             ended: Ended::default(),
             client_slot: slot.clone(),
         };
@@ -14909,7 +15064,7 @@ mod tests {
             events: events_tx,
             fenced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
-            unfenced: std::sync::Arc::new(tokio::sync::Notify::new()),
+            unfenced: Unfenced::never(),
             #[cfg(not(target_family = "wasm"))]
             client_slot: ActiveClientSlot::default(),
             ended: Ended::default(),
@@ -14997,7 +15152,7 @@ mod tests {
         let saver = tokio::spawn(keep_tokens_saved_with_initial(
             changes,
             true,
-            Arc::default(),
+            Unfenced::never(),
             || std::future::ready(TokensSave::Saved),
             move |saved| told_clone.lock().unwrap().push(saved),
             Duration::from_millis(20),
@@ -15133,7 +15288,7 @@ mod tests {
             events: events_tx,
             fenced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
-            unfenced: std::sync::Arc::new(tokio::sync::Notify::new()),
+            unfenced: Unfenced::never(),
             ended: Ended::default(),
             client_slot: ActiveClientSlot::default(),
         };
@@ -15326,7 +15481,7 @@ mod tests {
             events,
             fenced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
-            unfenced: std::sync::Arc::new(tokio::sync::Notify::new()),
+            unfenced: Unfenced::never(),
             ended: Ended::default(),
             client_slot: ActiveClientSlot::default(),
         };
