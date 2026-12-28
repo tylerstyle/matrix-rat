@@ -14,7 +14,7 @@ use matrix_sdk::ruma::{OwnedRoomId, RoomId};
 use matrix_sdk_ui::timeline::{RoomExt as _, Timeline};
 use tokio::task::JoinHandle;
 
-use super::tests::say;
+use super::tests::{invite, say};
 use super::*;
 use crate::matrix::identity::tests::new_identity;
 use crate::matrix::manage::{Change, ManageCmd, ManageEvent, RoomJoinRule};
@@ -41,7 +41,7 @@ async fn room_with_a_past(owner: &Client) -> Room {
     ];
     let room = owner.create_room(create).await.unwrap();
     tokio::time::timeout(Duration::from_secs(30), async {
-        while past_messages(&room).await != PastMessages::Shareable {
+        while past_messages(&room, &Door::default()).await != PastMessages::Shareable {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
@@ -596,7 +596,10 @@ async fn after_a_reset_of_her_own_identity_ann_verifies_bob_anew_before_he_reads
     assert_eq!(doubt(&room, &bob.id).await, None);
 
     ann.resets().await;
-    assert_eq!(past_messages(&room).await, PastMessages::Shareable);
+    assert_eq!(
+        past_messages(&room, &Door::default()).await,
+        PastMessages::Shareable
+    );
     is_refused(&ann, &room, &mut bob).await;
     verify(&ann, &bob).await;
     goes_through(&ann, &room, &bob).await;

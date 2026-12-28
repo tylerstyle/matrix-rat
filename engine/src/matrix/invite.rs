@@ -36,6 +36,7 @@ use matrix_sdk::ruma::events::room::member::MembershipState;
 use matrix_sdk::{Client, HttpError, Room, RoomState};
 use matrix_sdk_base::crypto::{CryptoStoreError, OlmError, SessionRecipientCollectionError};
 
+use super::direct::Door;
 use super::manage::{explain, failed, room};
 use super::on_server::{self, NoState};
 use super::own_lists::{DirectChats, NotChanged};
@@ -310,9 +311,10 @@ enum Invitation {
     Unknown,
 }
 
-/// What someone invited to `room` now can read of its past.
-pub(super) async fn past_messages(room: &Room) -> PastMessages {
-    match rt::timeout(LOOK, look(room)).await {
+/// What someone invited to `room` now can read of its past. Not known where the server would have
+/// to be asked while the write fence of `door` is up.
+pub(super) async fn past_messages(room: &Room, door: &Door) -> PastMessages {
+    match rt::timeout(LOOK, look(room, door)).await {
         Ok(past) => past,
         Err(_) => {
             tracing::debug!(why = %crate::logsafe::TIMED_OUT, "could not tell what a room shows of its past");
@@ -321,7 +323,7 @@ pub(super) async fn past_messages(room: &Room) -> PastMessages {
     }
 }
 
-async fn look(room: &Room) -> PastMessages {
+async fn look(room: &Room, door: &Door) -> PastMessages {
     // As the SDK decides it: a room that does not say shows its history, by the
     // specification, and so does one with a setting nobody here knows.
     let visibility = room.history_visibility_or_default();
@@ -331,11 +333,10 @@ async fn look(room: &Room) -> PastMessages {
     if visibility == HistoryVisibility::Invited {
         return PastMessages::FromInvite;
     }
-    match room.latest_encryption_state().await {
-        Ok(state) if state.is_encrypted() => {}
-        Ok(state) if state.is_unknown() => return PastMessages::Unknown,
-        Ok(_) => return PastMessages::Open,
-        Err(err) => return unknown(&err),
+    match door.encrypted_now(room, LOOK).await {
+        Ok(true) => {}
+        Ok(false) => return PastMessages::Open,
+        Err(_) => return PastMessages::Unknown,
     }
     let encryption = room.client().encryption();
     match encryption.get_user_identity(room.own_user_id()).await {
@@ -448,8 +449,10 @@ pub(super) async fn doubt(room: &Room, user_id: &str) -> Option<Doubt> {
 ///
 /// The server can take an invitation and its answer be lost. So before it is said that
 /// nobody was invited, the server is asked whether they are, unless it refused.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn invite(
     client: &Client,
+    door: &Door,
     room_id: &str,
     user_id: &str,
     asked: Asked,
@@ -464,7 +467,7 @@ pub(super) async fn invite(
         .map_err(|_| InviteFailed::itself(format!("Could not {what}: that is not a user ID.")))?;
     // Looked at again, whatever the popup said: where nothing can be shared, the SDK's way
     // would still ask the backup, or fail for want of a verified device.
-    if share && past_messages(&room).await == PastMessages::Shareable {
+    if share && past_messages(&room, door).await == PastMessages::Shareable {
         // Opened before the person is looked at, so that no change falls in between.
         let updates = match client.encryption().user_identities_stream().await {
             Ok(updates) => updates,
@@ -1078,6 +1081,23 @@ pub(in crate::matrix) mod tests {
         )
     }
 
+    /// [`super::invite`] while no write fence goes up.
+    pub(in crate::matrix) async fn invite(
+        client: &Client,
+        room_id: &str,
+        user_id: &str,
+        asked: Asked,
+        share: bool,
+        despite: Option<&Doubt>,
+        budget: Duration,
+    ) -> Result<PastShared, InviteFailed> {
+        let door = Door::default();
+        super::invite(
+            client, &door, room_id, user_id, asked, share, despite, budget,
+        )
+        .await
+    }
+
     fn is_invitation(request: &Request) -> bool {
         request.method == "POST" && request.path.ends_with(&format!("/rooms/{ROOM}/invite"))
     }
@@ -1219,7 +1239,10 @@ pub(in crate::matrix) mod tests {
         let encryption = client.encryption();
         encryption.bootstrap_cross_signing(None).await.unwrap();
         say(room, "before").await;
-        assert_eq!(past_messages(room).await, PastMessages::Shareable);
+        assert_eq!(
+            past_messages(room, &Door::default()).await,
+            PastMessages::Shareable
+        );
     }
 
     pub(in crate::matrix) async fn say(room: &Room, text: &str) {
@@ -1287,7 +1310,11 @@ pub(in crate::matrix) mod tests {
         ] {
             let shown = format!("{state:?}");
             let (_server, _client, room) = alice_in(state, None, |_| None).await;
-            assert_eq!(past_messages(&room).await, expected, "{shown}");
+            assert_eq!(
+                past_messages(&room, &Door::default()).await,
+                expected,
+                "{shown}"
+            );
         }
     }
 
@@ -1360,7 +1387,10 @@ pub(in crate::matrix) mod tests {
         let me = <&UserId>::try_from(fake::ME).unwrap();
         client.encryption().request_user_identity(me).await.unwrap();
         say(&room, "before").await;
-        assert_eq!(past_messages(&room).await, PastMessages::Unverified);
+        assert_eq!(
+            past_messages(&room, &Door::default()).await,
+            PastMessages::Unverified
+        );
         let result = invite(&client, ROOM, BOB, Asked::Invite, true, None, BUDGET).await;
         assert_eq!(result, Ok(PastShared::No));
         assert_eq!(count(&server, is_invitation), 1);

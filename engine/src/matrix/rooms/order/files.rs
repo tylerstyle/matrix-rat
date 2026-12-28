@@ -438,7 +438,7 @@ impl Stage {
     }
 
     /// Everything that the server takes once nothing is on its way any more: `n` messages.
-    async fn took_no_more_than(&mut self, n: usize) -> Vec<Value> {
+    pub(super) async fn took_no_more_than(&mut self, n: usize) -> Vec<Value> {
         self.took(n).await;
         self.timelines.lanes.empty().await;
         tokio::time::sleep(Duration::from_millis(100)).await;

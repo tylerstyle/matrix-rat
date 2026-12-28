@@ -101,6 +101,8 @@ fn goes(command: &MatrixCmd) -> Goes {
         | MatrixCmd::SearchMessages { .. }
         | MatrixCmd::CancelSearch
         | MatrixCmd::WaitedTold
+        // (Only a file that is in no queue yet.)
+        | MatrixCmd::TakeFileOut { .. }
         | MatrixCmd::AskQueued { .. }
         | MatrixCmd::SearchHistory { .. }
         | MatrixCmd::IgnoreUser { .. }

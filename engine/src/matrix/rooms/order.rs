@@ -21,6 +21,7 @@ mod alone;
 mod deletion;
 mod files;
 mod on_a_server;
+mod taken_out;
 mod went;
 
 const ROOM: &str = "!order:localhost";
