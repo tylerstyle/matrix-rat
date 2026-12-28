@@ -7774,6 +7774,63 @@ mod tests {
         assert_eq!(sent(&mut commands).len(), 1);
     }
 
+    /// The words in the window of `screen`, whose lines wrap: of each line the longest part.
+    fn in_the_window(screen: &str) -> String {
+        let lines = screen.lines().map(|line| {
+            let parts = line.split('│').map(str::trim);
+            parts.max_by_key(|part| part.chars().count()).unwrap_or("")
+        });
+        let words: Vec<&str> = lines.flat_map(str::split_whitespace).collect();
+        words.join(" ")
+    }
+
+    /// `/leave` asks before the room's details are there: an Enter that answers that does not
+    /// leave older versions of which nothing was said.
+    #[test]
+    fn a_question_to_leave_is_asked_again_when_older_versions_turn_out_to_go_along() {
+        const OLDER: &str = "· its older versions are left, too ·";
+        for older_rooms in [false, true] {
+            let clock = GivenClock::start();
+            let (mut app, mut terminal, mut commands) = connected();
+            app.focus = Pane::Composer;
+            app.composer.set_text("/leave");
+            app.on_event(key(KeyCode::Enter));
+            assert!(matches!(
+                sent(&mut commands).as_slice(),
+                [ManageCmd::Info { .. }]
+            ));
+            let words = in_the_window(&screen(&mut app, &mut terminal));
+            assert!(words.contains("again to leave, Esc to stay"), "{words}");
+            assert!(!words.contains(OLDER), "{words}");
+            let details = RoomDetails {
+                older_rooms,
+                ..details()
+            };
+            answer(
+                &mut app,
+                ManageEvent::Info {
+                    room_id: ROOM.into(),
+                    result: Ok(Box::new(details)),
+                },
+            );
+            screen(&mut app, &mut terminal);
+            clock.pass(GUARD);
+            app.on_event(key(KeyCode::Enter));
+            // Where nothing else is left than was said, that was the answer.
+            assert_eq!(sent(&mut commands).len(), usize::from(!older_rooms));
+            if older_rooms {
+                let words = in_the_window(&screen(&mut app, &mut terminal));
+                assert!(words.contains(OLDER), "{words}");
+                assert_eq!(app.window_asks(), Some(About::Row(Confirm::Leave)));
+                app.on_event(key(KeyCode::Enter));
+                assert!(matches!(
+                    sent(&mut commands).as_slice(),
+                    [ManageCmd::Leave { .. }]
+                ));
+            }
+        }
+    }
+
     /// Only where there are such versions, and whole in the smallest window.
     #[test]
     fn the_question_before_leaving_says_that_older_versions_go_along() {
@@ -7810,13 +7867,7 @@ mod tests {
                     Some(About::Row(Confirm::Leave)),
                     "{what}"
                 );
-                // Of each line the window's part, which is the longest: the question wraps.
-                let lines = text.lines().map(|line| {
-                    let parts = line.split('│').map(str::trim);
-                    parts.max_by_key(|part| part.chars().count()).unwrap_or("")
-                });
-                let words: Vec<&str> = lines.flat_map(str::split_whitespace).collect();
-                let words = words.join(" ");
+                let words = in_the_window(&text);
                 assert!(
                     words.contains("Enter again to leave, Esc to stay ·"),
                     "{what}"
