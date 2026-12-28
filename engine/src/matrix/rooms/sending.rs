@@ -349,9 +349,7 @@ impl Timelines {
             Why::Stopped => MatrixEvent::NotSent(format!(
                 "{failed}: the connection stopped before it was sent"
             )),
-            Why::Unsure => MatrixEvent::NotSent(format!(
-                "It is not known whether {what} was sent. Look before you send it again"
-            )),
+            Why::Unsure => MatrixEvent::AloneUnsure(what),
             Why::Because(why) => MatrixEvent::ActionFailed(format!("{failed}: {why}")),
         })
         .alone()

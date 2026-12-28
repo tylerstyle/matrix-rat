@@ -236,6 +236,11 @@ impl AttachState {
             || self.handed.values().any(|handed| handed.scope.0 == room_id)
     }
 
+    /// Whether the files of `send` are with the worker, which has not said yet what became of them.
+    pub(super) fn is_out(&self, send: u64) -> bool {
+        self.handed.contains_key(&send)
+    }
+
     /// The files waiting in `scope`.
     pub fn files(&self, scope: Option<&Scope>) -> &[Chosen] {
         scope
@@ -1648,7 +1653,7 @@ impl App {
     /// The files of `send` wait again, with their caption. The user is told `said`.
     pub(super) fn files_back(&mut self, send: u64, said: &str) {
         // While the worker crashes, the crash's rescue gives them back with the others.
-        if self.worker_crashing && self.attach.handed.contains_key(&send) {
+        if self.worker_crashing && self.attach.is_out(send) {
             return;
         }
         let hand = super::drafts::Hand::Files(send);

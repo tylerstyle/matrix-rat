@@ -1655,6 +1655,9 @@ pub enum MatrixEvent {
     /// conversation (a vote, say), and this says so. What failed for another reason is an
     /// [`Self::ActionFailed`].
     NotSent(String),
+    /// As [`Self::TextUnsure`], for something that has no text to go back to a conversation:
+    /// `your vote`, say.
+    AloneUnsure(&'static str),
     /// What was sent in a room waits for longer than a moment before it is in the send queue,
     /// and for what; or (`None`) no longer. The last one counts.
     SendsWait {
@@ -2136,6 +2139,7 @@ impl MatrixEvent {
             }
             Self::FilesUnsure { from, .. } => ("FilesUnsure", vec![Some(format!("from {from}"))]),
             Self::NotSent(said) => ("NotSent", vec![text(said)]),
+            Self::AloneUnsure(what) => ("AloneUnsure", vec![Some((*what).to_owned())]),
             Self::SendsWait { room_id, waiting } => {
                 ("SendsWait", vec![id(room_id), Some(format!("{waiting:?}"))])
             }
@@ -8995,6 +8999,19 @@ mod tests {
             reason: "notes.txt: stopped".into(),
         };
         assert_eq!(format!("{event:?}"), "FilesPartlySent(from 1)");
+        for event in [
+            MatrixEvent::EditQueued(3),
+            MatrixEvent::EditUnsure(3),
+            MatrixEvent::AloneUnsure("your vote"),
+        ] {
+            let told = format!("{event:?}");
+            let plain = [
+                "EditQueued(send 3)",
+                "EditUnsure(send 3)",
+                "AloneUnsure(your vote)",
+            ];
+            assert!(plain.contains(&told.as_str()), "{told}");
+        }
         let event = MatrixEvent::FilesUnsure { send: 3, from: 1 };
         assert_eq!(format!("{event:?}"), "FilesUnsure(from 1)");
         let event = MatrixEvent::SendsWait {

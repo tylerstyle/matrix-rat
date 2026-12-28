@@ -599,6 +599,7 @@ samples! {
     }];
     FilesUnsure => |asked| vec![MatrixEvent::FilesUnsure { send: files(asked), from: 0 }];
     NotSent => |_| vec![MatrixEvent::NotSent(text("Could not vote"))];
+    AloneUnsure => |_| vec![MatrixEvent::AloneUnsure("your vote")];
     SendsWait => |asked| vec![MatrixEvent::SendsWait {
         room_id: draft_scope(asked).0,
         waiting: Some(crate::matrix::Waiting {

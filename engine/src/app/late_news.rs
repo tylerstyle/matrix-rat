@@ -329,6 +329,7 @@ fn late(generation: u64) -> Vec<MatrixEvent> {
         },
         MatrixEvent::FilesUnsure { send: 1, from: 0 },
         MatrixEvent::NotSent("Could not vote: the connection stopped before it was sent".into()),
+        MatrixEvent::AloneUnsure("your vote"),
         MatrixEvent::SendsWait {
             room_id: a(),
             waiting: Some(crate::matrix::Waiting {

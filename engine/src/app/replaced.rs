@@ -58,9 +58,8 @@ fn joined(category: RoomCategory) -> bool {
 
 impl App {
     /// The room list without the rooms that continue in a room we are in. The open room
-    /// stays while it is open, and so does an old room just asked for, and one with a
-    /// voice message being recorded for it, files waiting there, a send from there not
-    /// answered yet or a big upload there.
+    /// stays while it is open, and so does an old room just asked for, and one that something of
+    /// the user's is on its way to (see `outgoing_for`).
     pub(super) fn leave_out_replaced(&mut self, summaries: Vec<RoomSummary>) -> Vec<RoomSummary> {
         // A room left out that is not even in the worker's list any more is gone (left,
         // forgotten): its drafts go with it, as those of any room that goes.
@@ -73,8 +72,7 @@ impl App {
             .collect();
         for room_id in gone {
             self.replaced.hidden.remove(&room_id);
-            self.forget_room_drafts(&room_id);
-            self.unread.forget(&room_id);
+            self.forget_what_is_written_in(&room_id);
             self.end_work_in(&room_id, false);
         }
         let superseded = crate::replaced::superseded(summaries.iter().map(|summary| {
@@ -111,6 +109,13 @@ impl App {
         listed
     }
 
+    /// Room `room_id` is gone: what the user wrote for it goes with it, and its unread mark.
+    pub(super) fn forget_what_is_written_in(&mut self, room_id: &str) {
+        self.forget_room_drafts(room_id);
+        self.edits.forget_room(room_id);
+        self.unread.forget(room_id);
+    }
+
     /// Room `room_id` left the list (`replaced`: left out as an old room, else gone):
     /// its gallery closes (a view: nothing is lost). A voice message being recorded for
     /// a room that is gone is discarded, as there is nowhere for it to go; an old room
@@ -128,14 +133,16 @@ impl App {
     /// Something of the user's is on its way to room `room_id`: a voice message being
     /// recorded for it, files waiting there to be sent (a saved voice message among
     /// them), a send from there not answered yet (a failed one gives its files back
-    /// to the room's list of waiting files, which a room left out would drop), or a big
+    /// to the room's list of waiting files, which a room left out would drop), a big
     /// upload there, running or failed (a failed one in a room no longer listed would
-    /// be dropped, with no way to try it again). An old room stays listed until it is
-    /// sent or discarded, so that nothing is lost.
+    /// be dropped, with no way to try it again), or a change of a message there, on its way
+    /// or kept as it was not sent. An old room stays listed until it is sent or discarded,
+    /// so that nothing is lost.
     fn outgoing_for(&self, room_id: &str) -> bool {
         self.recording_in(room_id)
             || self.attach.outgoing_in(room_id)
             || self.big_uploads.in_room(room_id)
+            || self.edits.in_room(room_id)
     }
 
     /// Room `room_id` as if it had been left out of the list as replaced without
@@ -490,6 +497,48 @@ mod tests {
         app.perform(Action::GoToNewRoom);
         assert_eq!(app.room().map(|room| room.id.as_str()), Some(NEW));
         assert_eq!(listed(&app), [OTHER, NEW]);
+    }
+
+    /// A change of a message in the old room that is on its way, or was not sent, has nowhere
+    /// else to come back to; and it goes with the room.
+    #[test]
+    fn an_old_room_stays_listed_while_a_change_of_a_message_there_is_not_sent() {
+        let (mut app, mut commands) = connected();
+        let there = summary(OTHER, "Other", RoomCategory::Room);
+        app.on_matrix(MatrixEvent::Rooms(vec![old_room(), there.clone()]));
+        open(&mut app, OLD);
+        app.rooms[0].messages = vec![crate::model::Message {
+            item: Some(crate::model::ItemRef::Event("$ours".into())),
+            own: true,
+            ..Default::default()
+        }];
+        app.set_focus(crate::action::Pane::Composer);
+        app.edit_message(0);
+        app.composer.set_text("better");
+        app.perform(Action::Send);
+        let send = std::iter::from_fn(|| commands.try_recv().ok()).find_map(|command| {
+            let MatrixCmd::Edit { send, .. } = command else {
+                return None;
+            };
+            Some(send)
+        });
+        let send = send.expect("the change goes to the worker");
+        let new = new_room(RoomCategory::Room);
+        app.on_matrix(MatrixEvent::Rooms(vec![old_room(), there.clone(), new]));
+        open(&mut app, OTHER);
+        app.on_tick();
+        assert_eq!(listed(&app), [OLD, OTHER, NEW]);
+        app.on_matrix(MatrixEvent::EditNotSent {
+            send,
+            reason: "Could not edit: no answer".into(),
+        });
+        app.on_tick();
+        assert_eq!(listed(&app), [OLD, OTHER, NEW]);
+        assert!(app.edits.any());
+
+        app.left_out_for_test(OLD);
+        app.on_matrix(MatrixEvent::Rooms(vec![there]));
+        assert!(!app.edits.any(), "it goes with the room");
     }
 
     /// Leaving a kept old room any other way than to the new room (a key for the next

@@ -908,8 +908,8 @@ pub struct App {
     /// answers that sends were not sent are left to the crash's rescue, which gives all
     /// back at once, until the crash is told.
     worker_crashing: bool,
-    /// Of something that the crashing worker was sending it is not known whether it went.
-    crash_unsure: bool,
+    /// What the crashing worker was sending, and of which it is not known whether it went.
+    crash_unsure: Vec<&'static str>,
     /// Current lifecycle state of the background Matrix worker (`A4-1`).
     pub(crate) worker_state: WorkerState,
     /// Set once a worker crash occurs so the next `LoggedIn` always runs restart recovery.
@@ -1622,7 +1622,7 @@ impl App {
             is_demo: true,
             session_restarting: false,
             worker_crashing: false,
-            crash_unsure: false,
+            crash_unsure: Vec::new(),
             worker_state: WorkerState::Running,
             worker_restarted: false,
             worker_restart_requested: false,
@@ -1978,8 +1978,9 @@ impl App {
         self.chat_closed
     }
 
-    /// Whether the timeline call banner can currently be seen on screen.
-    fn call_banner_visible(&self) -> bool {
+    /// Whether the open chat is on the screen, with nothing over it: also what is part of it, as
+    /// its call banner and its message box.
+    fn chat_in_sight(&self) -> bool {
         !self.chat_closed
             && self.room_id().is_some()
             && !(crate::ui::one_pane(self, self.screen.width) && self.focus == Pane::Sidebar)
@@ -4235,7 +4236,7 @@ impl App {
             self.worker_state = WorkerState::Stopped;
             self.sync = Some(SyncStatus::Stopped);
             match (rescue.returned_files, rescue.restored_text) {
-                _ if let Some(look) = unsure => {
+                _ if let Some(look) = &unsure => {
                     self.show_toast(format!("Connection stopped. {look}"));
                 }
                 (true, true) => {
@@ -4285,7 +4286,7 @@ impl App {
         self.matrix = Some(handle);
         self.session_restarting = false;
         self.worker_crashing = false;
-        self.crash_unsure = false;
+        self.crash_unsure.clear();
         self.worker_state = WorkerState::Restarting;
         self.worker_restart_requested = false;
         self.sync = Some(SyncStatus::Connecting);
@@ -4910,7 +4911,7 @@ impl App {
         big_uploads.clear();
         *waited = Default::default();
         *queued = Default::default();
-        *crash_unsure = false;
+        crash_unsure.clear();
         sends_wait.clear();
         edits.end(*explicit_logout);
         drafts.clear();
@@ -5491,6 +5492,9 @@ impl App {
                     None => return self.show_toast("That message cannot be edited"),
                 },
             };
+            if matches!(&command, MatrixCmd::Edit { item, .. } if self.too_many_edits(item)) {
+                return;
+            }
             let mut handed = false;
             if matches!(command, MatrixCmd::Send { .. })
                 && let Some(scope) = self.attach_scope()
@@ -8371,7 +8375,10 @@ impl App {
             }
             // Whoever logged out was asked before, and the login form is there by now.
             MatrixEvent::NotSent(_) if self.logged_out => {}
+            // The toast of the crash follows at once.
+            MatrixEvent::NotSent(said) if self.worker_crashing => self.tell_until_read(&said),
             MatrixEvent::NotSent(said) => self.show_toast(said),
+            MatrixEvent::AloneUnsure(what) => self.on_alone_unsure(what),
             MatrixEvent::SendsWait { room_id, waiting } => self.on_sends_wait(room_id, waiting),
             MatrixEvent::BigUpload(update) => self.on_big_upload(update),
             MatrixEvent::BigUploadsInterrupted { uploads, more } => {
@@ -8506,7 +8513,7 @@ impl App {
                         thread: None,
                     });
                 }
-                if !self.call_banner_visible() {
+                if !self.chat_in_sight() {
                     self.show_toast(format!(
                         "Incoming call from {} in {}",
                         ring.caller, ring.room_name
@@ -8678,9 +8685,7 @@ impl App {
         for room_id in old.keys() {
             let replaced = self.is_left_out(room_id);
             if !replaced {
-                self.forget_room_drafts(room_id);
-                self.edits.forget_room(room_id);
-                self.unread.forget(room_id);
+                self.forget_what_is_written_in(room_id);
             }
             self.end_work_in(room_id, replaced);
         }
@@ -19438,7 +19443,7 @@ mod tests {
         let mut app = setup();
         app.screen = Rect::new(0, 0, 40, 24);
         app.set_focus(Pane::Sidebar);
-        assert!(!app.call_banner_visible());
+        assert!(!app.chat_in_sight());
         app.on_matrix(MatrixEvent::CallRinging(mk_ring("$r1")));
         assert_eq!(
             app.toast.as_ref().map(|(t, _)| t.as_str()),
@@ -19461,7 +19466,7 @@ mod tests {
             blurhash: None,
             animated: None,
         });
-        assert!(!app.call_banner_visible());
+        assert!(!app.chat_in_sight());
         app.on_matrix(MatrixEvent::CallRinging(mk_ring("$r2")));
         assert_eq!(
             app.toast.as_ref().map(|(t, _)| t.as_str()),
@@ -19473,7 +19478,7 @@ mod tests {
         app.screen = Rect::new(0, 0, 120, 30);
         app.set_focus(Pane::Timeline);
         app.help_open = true;
-        assert!(!app.call_banner_visible());
+        assert!(!app.chat_in_sight());
         app.on_matrix(MatrixEvent::CallRinging(mk_ring("$r3")));
         assert_eq!(
             app.toast.as_ref().map(|(t, _)| t.as_str()),
@@ -19486,7 +19491,7 @@ mod tests {
         app.set_focus(Pane::Timeline);
         app.perform(Action::OpenPalette);
         assert!(app.modal.is_some());
-        assert!(!app.call_banner_visible());
+        assert!(!app.chat_in_sight());
         app.on_matrix(MatrixEvent::CallRinging(mk_ring("$r4")));
         assert_eq!(
             app.toast.as_ref().map(|(t, _)| t.as_str()),
@@ -19497,7 +19502,7 @@ mod tests {
         let mut app = setup();
         let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
         redraw(&mut app, &mut terminal);
-        assert!(app.call_banner_visible());
+        assert!(app.chat_in_sight());
         app.on_matrix(MatrixEvent::CallRinging(mk_ring("$r5")));
         assert!(app.toast.is_none());
         redraw(&mut app, &mut terminal);

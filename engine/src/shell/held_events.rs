@@ -119,6 +119,7 @@ fn snapshot_of(event: &MatrixEvent) -> Option<Snapshot<'_>> {
         | MatrixEvent::MessageWent { .. }
         | MatrixEvent::FilesUnsure { .. }
         | MatrixEvent::NotSent(_)
+        | MatrixEvent::AloneUnsure(_)
         | MatrixEvent::SendsWait { .. }
         | MatrixEvent::BigUpload(_)
         | MatrixEvent::BigUploadsInterrupted { .. }
