@@ -150,9 +150,8 @@ impl Need {
         self.asked.as_ref().map(|asked| asked.until)
     }
 
-    /// The room is switched off: what was asked counted for the messages that have gone, unless
-    /// `it_lasts`.
-    pub(super) fn goes_off(&mut self, it_lasts: bool) {
+    /// What was asked no longer counts, unless `it_lasts` and there was an answer.
+    fn is_used_up(&mut self, it_lasts: bool) {
         if self.this_time_only || !it_lasts {
             self.done = 0;
             self.this_time_only = false;
@@ -186,6 +185,21 @@ impl Room {
             answers,
             until: Some(now + pause.copied().unwrap_or_default()),
         });
+    }
+
+    /// Whether it is on, or something in it waits for nothing but the sync, the list and its people.
+    pub(super) fn is_on_its_way(&self) -> bool {
+        self.on.is_some() || self.waits_since.is_some()
+    }
+
+    /// The next message is another one, and may be written much later: only what somebody would have
+    /// told of a change still counts for it.
+    pub(super) fn answers_are_used_up(&mut self, sync_is_up: bool) {
+        // Without the sync nobody tells of new devices.
+        self.devices.is_used_up(sync_is_up);
+        // Nor of new members. But once for each number has to do, as each look at the server costs
+        // everybody new keys.
+        self.members.is_used_up(true);
     }
 
     pub(super) fn has_waited_long_enough(&self) -> bool {

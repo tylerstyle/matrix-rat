@@ -345,15 +345,23 @@ impl Rules {
         })
     }
 
-    /// Waits no longer for the answers about people whose time is up at `now`, whether or not they
-    /// ever come.
+    /// What is over by `now`. It comes before anything else, as the message that is heard of next may
+    /// be written at this very moment.
     fn gives_up(&mut self, now: Instant) {
+        let sync_is_up = matches!(self.sync, Sync::Up);
         for room in self.rooms.values_mut() {
+            // Nobody waits any longer for an answer whose time is up, whether or not it ever comes.
             match room.devices.gives_up(now) {
                 Some(GivenUp::Silent(number)) => self.silent = self.silent.max(number),
                 Some(GivenUp::NoNetwork) | None => {}
             }
             room.members.gives_up(now);
+            // The message that the answers were for was thrown away or refused, or something else
+            // holds it now. (While the room waits they stay: one that was left out would be asked for
+            // again and again until the members were looked at.)
+            if !room.is_on_its_way() {
+                room.answers_are_used_up(sync_is_up);
+            }
         }
     }
 
@@ -384,11 +392,8 @@ impl Rules {
                 go_on.push((id.clone(), true));
             } else if !may && room.on.take().is_some() {
                 go_off.push((id.clone(), false));
-                // With the sync down nobody tells of new devices. What was asked counted for the
-                // messages that have gone.
-                room.devices.goes_off(matches!(self.sync, Sync::Up));
-                // (The members once for each number, as each blind look costs everybody new keys.)
-                room.members.goes_off(true);
+                // The messages have gone that the answers were for.
+                room.answers_are_used_up(matches!(self.sync, Sync::Up));
             }
             if let Some(on) = &mut room.on {
                 // Once all is well again, the next outage is waited for like any other.

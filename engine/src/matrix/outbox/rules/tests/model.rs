@@ -16,11 +16,11 @@ pub(super) enum Event {
         /// Because it had waited for the longest time.
         waited_long_enough: bool,
     },
-    SwitchedOff {
-        room: OwnedRoomId,
-        /// Whether the sync was down then.
-        down: bool,
-    },
+    SwitchedOff(OwnedRoomId),
+    /// From here on the room is on, or something in it waits for the sync, the list or its people.
+    Begins(OwnedRoomId),
+    /// From here on it is off, and nothing waits in it, or something waits for another reason.
+    Rests(OwnedRoomId),
     /// The room, which is on, has got all that it had waited for.
     HasAll(OwnedRoomId),
     /// The rules no longer know the room.
@@ -322,7 +322,7 @@ impl Model {
                     room: id,
                     waited_long_enough,
                 } if id == room => on = Some((index, *waited_long_enough)),
-                Event::SwitchedOff { room: id, .. } if id == room => on = None,
+                Event::SwitchedOff(id) if id == room => on = None,
                 Event::HasAll(id) if id == room => on = on.map(|(since, _)| (since, false)),
                 Event::Heard(Input::Slept) => on = on.map(|(since, _)| (since, false)),
                 _ => {}
@@ -356,7 +356,7 @@ impl Model {
                     on = Some(index);
                     continue;
                 }
-                Event::SwitchedOff { room: id, .. } if id == room => {
+                Event::SwitchedOff(id) if id == room => {
                     on = None;
                     continue;
                 }
@@ -498,6 +498,17 @@ impl Model {
         })
     }
 
+    /// Whether `room` was at rest right before the event `at` of the history.
+    fn rests(&self, room: &RoomId, at: usize) -> bool {
+        let before = self.events().take(at);
+        let before = before.filter_map(|(_, _, event)| match event {
+            Event::Begins(id) if id == room => Some(false),
+            Event::Rests(id) if id == room => Some(true),
+            _ => None,
+        });
+        before.last().unwrap_or(true)
+    }
+
     /// Whether `room` need not wait for these any more, and whether a question is under way.
     fn seen_to(
         &self,
@@ -530,15 +541,16 @@ impl Model {
                     continue;
                 }
             };
-            // What was looked up counts until the room goes off, and longer only if somebody would
-            // have told of a change.
-            let is_over = self.events().skip(end).any(|(_, _, event)| match event {
-                Event::SwitchedOff { room: id, down } if id == room => {
-                    !lasts || people == People::Devices && *down
-                }
-                _ => false,
-            });
-            if !is_over {
+            // It counts for as long as somebody would tell of a change. Without that, for the messages
+            // that go now, and those that wait for it: until the room is switched off or comes to rest.
+            let lasts = lasts && (people == People::Members || session.down.is_none());
+            let mut later = self.events().skip(end);
+            let is_over = self.rests(room, end)
+                || later.any(|(_, _, event)| match event {
+                    Event::SwitchedOff(id) | Event::Rests(id) => id == room,
+                    _ => false,
+                });
+            if lasts || !is_over {
                 return (true, false);
             }
         }
@@ -721,17 +733,14 @@ impl Model {
         self.on(room).is_some_and(|(_, long)| long)
     }
 
-    pub(super) fn is_down(&self) -> bool {
-        self.session().down.is_some()
-    }
-
     /// Whether nobody tells who comes into the rooms.
     pub(super) fn is_blind(&self) -> bool {
-        self.is_down() || self.session().old.is_some()
+        let session = self.session();
+        session.down.is_some() || session.old.is_some()
     }
 
-    /// The owner has turned its switches: notes who waits for the sync, the list or its people, and who
-    /// has all of it now.
+    /// The owner has turned its switches: notes who waits for the sync, the list or its people, who has
+    /// all of it now, and where there is nothing to do.
     pub(super) fn note_who_waits(&mut self, rooms: &[OwnedRoomId], now: Instant, fenced: bool) {
         for room in rooms {
             let waits = self.queue(room).0 == Queue::Ready
@@ -743,6 +752,11 @@ impl Model {
                 self.waits_since.entry(room.clone()).or_insert(now);
             } else {
                 self.waits_since.remove(room);
+            }
+            let rests = !waits && !self.is_on(room);
+            if rests != self.rests(room, self.history.len()) {
+                let event = if rests { Event::Rests } else { Event::Begins };
+                self.add(now, event(room.clone()));
             }
             if self.has_waited_long_enough(room) && self.hold(room, now, fenced, false).is_none() {
                 self.add(now, Event::HasAll(room.clone()));

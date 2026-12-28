@@ -127,7 +127,6 @@ impl Play {
             let names = self.names(&skipped);
             self.steps.push(format!("  fenced before: {names}"));
         }
-        let down = self.model.is_down();
         for ((room, expected), was_on) in self.rooms.clone().into_iter().zip(expected).zip(before) {
             let switched = switches.iter().find(|(id, _)| *id == room);
             match (was_on, expected) {
@@ -146,13 +145,15 @@ impl Play {
                 (true, None) => {
                     let goes_off = switched.is_some_and(|(_, on)| !*on);
                     self.check(goes_off, "a room is not switched off");
-                    self.model.add(self.now, Event::SwitchedOff { room, down });
+                    self.model.add(self.now, Event::SwitchedOff(room));
                 }
                 (true, Some(_)) | (false, None) => {
                     self.check(switched.is_none(), "a room is switched");
                 }
             }
         }
+        self.model
+            .note_who_waits(&self.rooms, self.now, self.fenced);
         for room in known {
             if !self.rules.rooms.contains_key(&room) {
                 let may = self.model.may_be_forgotten(&room, self.now);
@@ -160,8 +161,6 @@ impl Play {
                 self.model.add(self.now, Event::Forgotten(room));
             }
         }
-        self.model
-            .note_who_waits(&self.rooms, self.now, self.fenced);
         switches.len()
     }
 

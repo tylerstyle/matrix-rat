@@ -670,3 +670,119 @@ fn a_first_look_that_came_to_nothing_is_had_again_for_every_room() {
         |asked: &Question| matches!(asked, Question::Waiting { everywhere, .. } if *everywhere);
     assert!(world.asked.iter().any(is_for_all));
 }
+
+impl World {
+    /// The user throws away what waits in the room.
+    fn is_thrown_away(&mut self) {
+        self.hear(Input::Changed(here()));
+        self.is_looked_up(Queue::Empty);
+    }
+}
+
+/// What was asked for is asked for this message. Where it never goes, that is not to be taken for an
+/// answer to the next one, which may be written hours later.
+#[test]
+fn a_question_without_an_answer_does_not_count_for_a_message_after_the_one_that_was_thrown_away() {
+    let mut world = World::calm();
+    world.hear(Input::NetworkGone);
+    world.wait(LIST_PATIENCE);
+    assert_eq!(world.asked_for_members().len(), 1);
+    world.is_thrown_away();
+    assert!(world.rules.rooms.contains_key(&here()), "it is asked about");
+    world.wait(ANSWER);
+    assert!(world.rules.rooms.is_empty());
+    world.hear(Input::Wrote(here()));
+    assert_eq!(world.says(), "people");
+    assert_eq!(world.asked_for_members().len(), 1);
+}
+
+#[test]
+fn a_room_that_was_left_out_is_asked_for_again_if_its_message_never_went() {
+    let ways: [(Step, Step); 2] = [
+        (
+            |world| world.is_thrown_away(),
+            |world| world.hear(Input::Wrote(here())),
+        ),
+        (
+            |world| world.hear(Input::Refused(here())),
+            |world| {
+                world.hear(Input::TryAgain(here()));
+                world.is_looked_up(Queue::Ready);
+            },
+        ),
+    ];
+    for (stops, goes_on) in ways {
+        let mut world = World::calm();
+        world.hear(Input::NetworkGone);
+        world.hear(Input::Answered);
+        world.devices_are(Devices::LeftOut);
+        assert_eq!(world.says(), "people");
+        stops(&mut world);
+        world.members_were_looked_at();
+        goes_on(&mut world);
+        assert_eq!(world.says(), "people");
+        assert!(world.asks_for_devices());
+    }
+}
+
+/// Nobody tells of a new device meanwhile.
+#[test]
+fn without_the_sync_devices_do_not_count_for_a_message_after_the_one_that_was_thrown_away() {
+    let mut world = World::calm();
+    world.hear(Input::NoAnswer);
+    world.devices_are_known();
+    world.is_thrown_away();
+    world.members_were_looked_at();
+    world.wait(seconds(60));
+    world.hear(Input::Wrote(here()));
+    assert_eq!(world.says(), "people");
+    assert!(world.asks_for_devices());
+    assert_eq!(world.asked_for_members(), [], "once in an outage has to do");
+}
+
+/// The fence comes up at the very moment when the room would have gone on.
+#[test]
+fn a_question_without_an_answer_does_not_count_after_the_fence() {
+    let mut world = World::calm();
+    world.hear(Input::MembersUnsure);
+    assert_eq!(world.asked_for_members().len(), 1);
+    world.now += ANSWER;
+    world.fenced = true;
+    world.turn();
+    world.now += seconds(60);
+    world.fenced = false;
+    world.turn();
+    assert_eq!(world.says(), "people");
+    assert_eq!(world.asked_for_members().len(), 1);
+}
+
+/// It would be asked for again and again until the members were looked at.
+#[test]
+fn a_room_that_was_left_out_is_asked_for_only_once_while_it_waits_for_its_members() {
+    let mut world = World::calm();
+    world.hear(Input::NetworkGone);
+    world.hear(Input::Answered);
+    world.devices_are(Devices::LeftOut);
+    for _ in 0..3 {
+        world.wait(seconds(1));
+        world.hear(Input::Wrote(here()));
+        assert_eq!(world.says(), "people");
+        assert_eq!(world.asked_for_devices(), []);
+    }
+    world.members_were_looked_at();
+    assert!(world.is_on(&here()));
+}
+
+/// Nobody had a turn between the end of the question and the message.
+#[test]
+fn a_message_at_the_moment_when_the_time_of_an_older_question_is_up_has_one_of_its_own() {
+    let mut world = World::calm();
+    world.hear(Input::MembersUnsure);
+    let asked = world.now;
+    assert_eq!(world.asked_for_members().len(), 1);
+    world.is_thrown_away();
+    world.now = asked + ANSWER;
+    world.hear_at_once(Input::Wrote(here()));
+    assert_eq!(world.says(), "people");
+    assert_eq!(world.asked_for_members().len(), 1);
+}
