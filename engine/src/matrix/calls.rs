@@ -289,7 +289,7 @@ impl Calls {
                         }
 
                         let room_id = room.room_id().to_string();
-                        let room_name = super::room_display_name(&room);
+                        let room_name = super::names::room_name(&room).await;
                         let caller = super::search::member_name(&room, &orig.sender).await;
 
                         match action {

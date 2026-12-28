@@ -416,7 +416,7 @@ async fn resolve_hit(
     }
     let thread_root = extract_thread_root(&event);
 
-    let room_name = cached_room_name(&room, room_names);
+    let room_name = cached_room_name(&room, room_names).await;
     let sender = cached_sender_name(&room, &sender_id, sender_names).await;
     let date = event
         .timestamp()
@@ -635,12 +635,12 @@ fn replacement(event: &Raw<AnySyncTimelineEvent>) -> Option<Replacement> {
 }
 
 #[cfg(any(not(target_family = "wasm"), test))]
-fn cached_room_name(room: &Room, cache: &mut HashMap<OwnedRoomId, String>) -> String {
+async fn cached_room_name(room: &Room, cache: &mut HashMap<OwnedRoomId, String>) -> String {
     let id = room.room_id().to_owned();
     if let Some(name) = cache.get(&id) {
         return name.clone();
     }
-    let clean = crate::text::sanitize_line(&super::room_display_name(room));
+    let clean = crate::text::sanitize_line(&super::names::room_name(room).await);
     cache.insert(id, clean.clone());
     clean
 }

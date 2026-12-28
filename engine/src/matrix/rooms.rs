@@ -2193,7 +2193,7 @@ impl Timelines {
                     crate::reply_guard::run_or_reply_on_panic(
                         "rooms::forward_message",
                         async move {
-                            let raw_name = super::room_display_name(&to_room);
+                            let raw_name = super::names::room_name(&to_room).await;
                             let to_room_name = crate::text::sanitize_line(&raw_name);
                             late_members.before_sending(&to_room).await;
                             let result = super::moderation::forward_message(

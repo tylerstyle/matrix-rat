@@ -313,9 +313,11 @@ impl App {
     pub(super) fn here(&self) -> Option<Here> {
         let mut number = DefaultHasher::new();
         match &self.modal {
-            // ("Decline" is another question than "Leave", or "Withdraw request".)
+            // ("Decline" is another question than "Leave", or "Withdraw request", and so is
+            // leaving older versions, too: the details may say so only after it was asked.)
             Some(Modal::RoomInfo(info)) => {
-                (info.typed(), info.invited(), info.knocked()).hash(&mut number);
+                let older = info.details.as_ref().is_some_and(|it| it.older_rooms);
+                (info.typed(), info.invited(), info.knocked(), older).hash(&mut number);
             }
             Some(Modal::Keywords(popup)) => popup.input.as_str().hash(&mut number),
             // (Once no chat is being made any more, it is typed there for another try.)

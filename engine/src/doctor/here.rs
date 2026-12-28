@@ -5,7 +5,7 @@
 use std::ffi::OsStr;
 use std::path::Path;
 
-use super::{Audio, Facts, Recording, Report, Summary, unbound};
+use super::{Audio, Facts, Recording, Report, Summary, enter_here, unbound};
 use crate::config::{Config, ImageMode};
 use crate::keymap::Keymap;
 use crate::matrix::SecretStoreMode;
@@ -102,6 +102,7 @@ fn command_line_facts(
     Facts {
         size,
         keyboard_enhanced: asked.map(|asked| asked.keyboard_enhanced),
+        enter_here: enter_here(&keymap),
         focus_reports: None,
         mouse: config.mouse,
         image_mode: config.images,
@@ -157,6 +158,7 @@ impl Facts {
             multiplexer: crate::images::in_multiplexer(),
             ssh: crate::portal::in_ssh_session(),
             keyboard_enhanced: None,
+            enter_here: String::new(),
             focus_reports: None,
             mouse: true,
             image_mode: ImageMode::Auto,
@@ -185,6 +187,7 @@ impl Facts {
             editor_set: crate::editor::command_from_env().is_ok(),
             secret_store: SecretStoreMode::File,
             own_theme: false,
+            security: None,
             key_preset: String::new(),
             key_problems: 0,
             unbound: Vec::new(),
