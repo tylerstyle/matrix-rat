@@ -32,6 +32,7 @@ use matrix_sdk_ui::room_list_service::RoomListItem;
 
 use super::late_members::Saved;
 use super::left::LeftRooms;
+use super::safety::safe_mxc;
 use crate::rt;
 use crate::text::{is_blank, sanitize_line};
 
@@ -167,7 +168,7 @@ fn direct_with(room: &Room) -> Vec<(OwnedUserId, String)> {
 pub(super) struct Known {
     /// What the room is called after them.
     name: String,
-    /// The picture of the only other one, as it was sent: any address.
+    /// The picture of the only other one, if they sent an address of one: anything else is none.
     pub picture: Option<OwnedMxcUri>,
 }
 
@@ -235,7 +236,11 @@ async fn by_members(room: &Room) -> Option<Read> {
     let others: Vec<_> = others.collect();
     let people = read.people.saturating_sub(bots.len() as u64);
     let picture = match others[..] {
-        [only] if people <= 2 => only.avatar_url().map(ToOwned::to_owned),
+        [only] if people <= 2 => {
+            let address = only.avatar_url();
+            let address = address.filter(|address| safe_mxc(address).is_some());
+            address.map(ToOwned::to_owned)
+        }
         _ => None,
     };
     let known = others.iter().map(|member| {
@@ -653,20 +658,24 @@ mod tests {
         }
     }
 
-    /// Where the server sends the invitation with the room, the SDK has the name by itself.
+    /// Where the server sends the invitation with the room, the SDK has the name by itself. An
+    /// address of something else is no picture, and the list is not made again for it.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_picture_is_something_to_show_also_when_the_name_was_there() {
-        let bob = pictured(member(BOB, "invite", "Bob Rat"), PICTURE);
-        let mut chat = fake::joined(false, vec![bob]);
-        chat["summary"] = summary(1, 1);
-        let (_server, client) = client_with(vec![json!({ CHAT: chat })], |_| Vec::new()).await;
-        let chat = room(&client, CHAT);
-        assert_eq!(sdk(&chat).as_deref(), Some("Bob Rat"));
-        let mut names = Names::default();
-        names.look(std::iter::once(&*chat), true);
-        assert!(reads(&mut names).await);
-        assert_eq!(names.of(&chat), "Bob Rat");
-        assert!(names.known(&chat).unwrap().picture.is_some());
+        for (address, shown) in [(PICTURE, true), ("https://elsewhere.example/bob", false)] {
+            let bob = pictured(member(BOB, "invite", "Bob Rat"), address);
+            let mut chat = fake::joined(false, vec![bob]);
+            chat["summary"] = summary(1, 1);
+            let (_server, client) = client_with(vec![json!({ CHAT: chat })], |_| Vec::new()).await;
+            let chat = room(&client, CHAT);
+            assert_eq!(sdk(&chat).as_deref(), Some("Bob Rat"));
+            let mut names = Names::default();
+            names.look(std::iter::once(&*chat), true);
+            assert_eq!(reads(&mut names).await, shown, "{address}");
+            assert_eq!(names.of(&chat), "Bob Rat");
+            let picture = &names.known(&chat).unwrap().picture;
+            assert_eq!(picture.is_some(), shown, "{address}");
+        }
     }
 
     /// Somebody else is invited in place of the one the chat was called after, and then that
