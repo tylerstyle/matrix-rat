@@ -282,31 +282,24 @@ impl Listed {
         named.extend(known.asking.iter().flat_map(|asking| asking.found.clone()));
         drop(known);
         named.extend(also);
-        let (mut seen, mut places) = (HashSet::new(), Vec::new());
-        for place in named {
-            if !seen.insert(place.clone()) {
-                continue;
-            }
-            // (Held for one place at a time: a draft may be waiting to be stored.)
-            let mut known = self.known.lock().await;
-            // (No build writes ids into a list that are none.)
-            let is_one = super::ids(&place).is_ok();
-            if is_one && !read_in(store, &place).await?.trim().is_empty() {
-                places.push(place);
-            } else if !self.fenced()
-                && let Err(err) = known.forget(store, |named| *named == place).await
-            {
-                // (Nothing is found there the next time either.)
-                tracing::warn!(why = %logsafe::kind_any(&err), "could not take a draft off the list");
-            }
-        }
+        let mut looked = Looked::default();
+        self.look_at(store, named, &mut looked).await?;
         loop {
             let mut known = self.known.lock().await;
-            if known.list(store).await?.rooms_asked {
-                return Ok(There { places, all: true });
+            let list = known.list(store).await?;
+            if list.rooms_asked {
+                // (Another call may have found out about the last of them while this one was
+                // looking.)
+                let more = looked.lacks(&list.places);
+                if more.is_empty() {
+                    return Ok(looked.there(true));
+                }
+                drop(known);
+                self.look_at(store, more, &mut looked).await?;
+                continue;
             }
             if Instant::now() >= until {
-                return Ok(There { places, all: false });
+                return Ok(looked.there(false));
             }
             if known.asking.is_none() {
                 known.list(store).await?.made_room = false;
@@ -321,19 +314,51 @@ impl Listed {
             let Some(room) = asking.left.last() else {
                 let found = std::mem::take(&mut asking.found);
                 known.asking = None;
-                let all = self.all_were_asked(&mut known, store, found).await;
-                return Ok(There { places, all });
+                let all = self.all_were_asked(&mut known, store, &found).await;
+                drop(known);
+                // (Of the rooms that another call has asked.)
+                let more = looked.lacks(&found);
+                self.look_at(store, more, &mut looked).await?;
+                return Ok(looked.there(all));
             };
             let place = (room.to_string(), None);
             let has_one = !read_in(store, &place).await?.trim().is_empty();
             asking.left.pop();
             if has_one {
                 asking.found.push(place.clone());
-                if !seen.contains(&place) {
-                    places.push(place);
+                if looked.at.insert(place.clone()) {
+                    looked.places.push(place);
                 }
             }
         }
+    }
+
+    /// Which of `named` have a draft, but for those it has `looked` at before. The others need not
+    /// be on the list.
+    async fn look_at(
+        &self,
+        store: &DynStateStore,
+        named: Vec<Place>,
+        looked: &mut Looked,
+    ) -> Result<()> {
+        for place in named {
+            if !looked.at.insert(place.clone()) {
+                continue;
+            }
+            // (Held for one place at a time: a draft may be waiting to be stored.)
+            let mut known = self.known.lock().await;
+            // (No build writes ids into a list that are none.)
+            let is_one = super::ids(&place).is_ok();
+            if is_one && !read_in(store, &place).await?.trim().is_empty() {
+                looked.places.push(place);
+            } else if !self.fenced()
+                && let Err(err) = known.forget(store, |named| *named == place).await
+            {
+                // (Nothing is found there the next time either.)
+                tracing::warn!(why = %logsafe::kind_any(&err), "could not take a draft off the list");
+            }
+        }
+        Ok(())
     }
 
     /// Every room was asked, and these have a draft: they go on the list. Whether these and all
@@ -342,15 +367,16 @@ impl Listed {
         &self,
         known: &mut Known,
         store: &DynStateStore,
-        found: Vec<Place>,
+        found: &[Place],
     ) -> bool {
-        let mut all = true;
+        // (Nothing is written down any more, and the next call would have to ask again.)
         if self.fenced() {
-            return all;
+            return false;
         }
+        let mut all = true;
         let ends = |list: &mut List| {
             let mut more = false;
-            for place in &found {
+            for place in found {
                 more |= list.add(place);
             }
             // One that was asked may have left the list meanwhile, or now: the next call begins
@@ -371,6 +397,27 @@ pub(in crate::matrix) struct There {
     pub places: Vec<Place>,
     /// Else there was no time to ask every room, and there may be more.
     pub all: bool,
+}
+
+/// How far one call of [`Listed::places`] has come.
+#[derive(Default)]
+struct Looked {
+    at: HashSet<Place>,
+    /// Those of them that have a draft.
+    places: Vec<Place>,
+}
+
+impl Looked {
+    /// Those of `places` that it has not looked at.
+    fn lacks(&self, places: &[Place]) -> Vec<Place> {
+        let more = places.iter().filter(|place| !self.at.contains(*place));
+        more.cloned().collect()
+    }
+
+    fn there(self, all: bool) -> There {
+        let places = self.places;
+        There { places, all }
+    }
 }
 
 /// Whether a room the account is in like that can have a draft: one that was left has none any
@@ -607,6 +654,49 @@ mod tests {
         let there = named(&listed, &client, none(), false).await;
         assert_eq!(there, (both, true));
         assert!(stored(&client).await.rooms_asked);
+    }
+
+    /// Two may look at the same time, for each question about a logout looks anew. They ask the
+    /// rooms together, so one may hear that all were asked while it is still at something else, or
+    /// before it knows what the other has found: it says that these are all only once it has them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_that_look_at_once_both_find_all_drafts() {
+        let thread = |n: usize| place(ROOM, Some(&format!("$none{n}:localhost")));
+        for busy in [0, 1, 20] {
+            let client = session().await;
+            let store = client.state_store();
+            let both = HashSet::from([place(ROOM, None), place(OTHER, None)]);
+            for place in &both {
+                keep(store, place, "of an older build").await;
+            }
+            let listed = Listed::default();
+            // (They wait in line for it, so that from here on it is always the other's turn.)
+            let line = listed.known.lock().await;
+            let also = (0..busy).map(thread).collect();
+            let one = named(&listed, &client, also, true);
+            let other = named(&listed, &client, Vec::new(), true);
+            let begin = async { drop(line) };
+            let (one, other, ()) = tokio::join!(one, other, begin);
+            for (places, all) in [one, other] {
+                assert!(all, "{busy}");
+                assert_eq!(places.len(), both.len(), "{busy}");
+                assert_eq!(HashSet::from_iter(places), both, "{busy}");
+            }
+        }
+    }
+
+    /// Another page has the session now: this one writes nothing down, and does not say that it
+    /// has.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_page_that_lost_the_session_does_not_say_that_all_rooms_were_asked() {
+        let client = session().await;
+        let mut listed = Listed::default();
+        listed.set_write_fence(Arc::new(AtomicBool::new(true)));
+        for _ in 0..2 {
+            let there = named(&listed, &client, Vec::new(), true).await;
+            assert_eq!(there, (Vec::new(), false));
+        }
+        assert!(!stored(&client).await.rooms_asked);
     }
 
     /// A place whose draft is gone goes from the list, in the store too: else those of long ago
