@@ -16,7 +16,7 @@ use tokio::sync::watch;
 use super::Input;
 use super::gate::{Gate, Shut};
 use super::looks::AsksForPeople;
-use super::owner::{Clock, Ended, Owner, Timer, Told};
+use super::owner::{Clock, Ended, Owner, Timer, Told, moves};
 use super::rules::session::Session;
 use crate::matrix::{MatrixEvent, MatrixEventTx, sync_retry};
 use crate::reply_guard::TASK_RESTART_BACKOFFS;
@@ -31,21 +31,60 @@ pub(super) const NOTHING_GOES: &str = if cfg!(target_family = "wasm") {
     "Nothing can be sent any more until matrix-rat is started again. What waits is kept."
 };
 
+/// The same for what is not even begun because of that.
+pub(in crate::matrix) const BROKEN: &str = if cfg!(target_family = "wasm") {
+    "nothing can be sent any more until this page is loaded again"
+} else {
+    "nothing can be sent any more until matrix-rat is started again"
+};
+
 /// How long the owner may take at the end of a session to let go of the store.
 const END: Duration = Duration::from_secs(1);
 
 /// For whoever has something to tell the owner, or wants to know whether anything can be sent.
 #[derive(Clone)]
-pub(in crate::matrix) struct Outbox(Arc<Shared>);
+pub(in crate::matrix) struct Outbox(pub(super) Arc<Shared>);
 
-struct Shared {
-    gate: Arc<Gate>,
-    told: UnboundedSender<Told>,
-    session: watch::Receiver<Session>,
-    events: MatrixEventTx,
+pub(super) struct Shared {
+    pub(super) gate: Arc<Gate>,
+    pub(super) session: watch::Receiver<Session>,
+    /// The way to the owner, and to the user once the owner is gone. `None`: there is none, and none is
+    /// missed ([`Outbox::nobody`]).
+    pub(super) owner: Option<(UnboundedSender<Told>, MatrixEventTx)>,
 }
 
 impl Outbox {
+    /// For what is used without a session: all is known, everything may go, and nobody turns a
+    /// switch.
+    pub(in crate::matrix) fn nobody() -> Self {
+        Self::nobody_behind(watch::channel(false).1)
+    }
+
+    /// The same behind this write fence.
+    pub(in crate::matrix) fn nobody_behind(fence: watch::Receiver<bool>) -> Self {
+        let session = watch::channel(Session::of_nobody()).1;
+        Self::over(Gate::of_nobody(fence), session, None)
+    }
+
+    #[cfg_attr(
+        target_family = "wasm",
+        expect(
+            clippy::arc_with_non_send_sync,
+            reason = "the browser runs on one thread, and the client holds JS handles that are not Send, while natively the owner's task shares the gate"
+        )
+    )]
+    fn over(
+        gate: Gate,
+        session: watch::Receiver<Session>,
+        owner: Option<(UnboundedSender<Told>, MatrixEventTx)>,
+    ) -> Self {
+        Self(Arc::new(Shared {
+            gate: Arc::new(gate),
+            session,
+            owner,
+        }))
+    }
+
     /// Tells the owner what happened. (A pause, and that the session is over, are told by the
     /// [`Keeper`].)
     pub(in crate::matrix) fn tell(&self, input: Input) {
@@ -62,22 +101,83 @@ impl Outbox {
         self.0.gate.why_shut()
     }
 
+    /// Why nothing will be sent any more in this session, in words, if that is so. Whoever puts
+    /// something into a queue asks this: it would wait there without a word.
+    pub(in crate::matrix) fn broken_for_good(&self) -> Option<&'static str> {
+        (self.why_shut() == Some(Shut::BrokenForGood)).then_some(BROKEN)
+    }
+
+    /// Whether the write fence is up: nothing may be written to the store then.
+    pub(in crate::matrix) fn is_fenced(&self) -> bool {
+        self.0.gate.is_fenced()
+    }
+
+    /// Ends when the write fence is down, maybe at once.
+    pub(in crate::matrix) async fn while_fenced(&self) {
+        let mut moves = self.moves();
+        while self.is_fenced() {
+            moves.next().await;
+        }
+    }
+
+    /// Ends when it is up, maybe at once.
+    pub(in crate::matrix) async fn until_fenced(&self) {
+        let mut moves = self.moves();
+        while !self.is_fenced() {
+            moves.next().await;
+        }
+    }
+
+    /// For whoever waits until something can be sent, or until nothing can be.
+    pub(in crate::matrix) fn moves(&self) -> Moves {
+        let (fence, shut) = self.0.gate.changed_by();
+        let mut session = self.session();
+        session.mark_unchanged();
+        Moves {
+            fence,
+            shut,
+            session,
+        }
+    }
+
     /// What is known of the session, for whoever sends something past the queues.
     pub(in crate::matrix) fn session(&self) -> watch::Receiver<Session> {
         self.0.session.clone()
     }
 
     fn send(&self, told: Told) {
-        if self.0.told.send(told).is_err() {
+        if let Some((owner, _)) = &self.0.owner
+            && owner.send(told).is_err()
+        {
             self.is_broken_for_good();
         }
     }
 
     /// The owner is gone, and the session is not over: from now on nothing goes. That is told once.
     fn is_broken_for_good(&self) {
-        if self.0.gate.breaks_for_good() {
-            let notice = MatrixEvent::ActionFailed(NOTHING_GOES.to_owned());
-            let _ = self.0.events.send(notice);
+        if self.0.gate.breaks_for_good()
+            && let Some((_, events)) = &self.0.owner
+        {
+            let _ = events.send(MatrixEvent::ActionFailed(NOTHING_GOES.to_owned()));
+        }
+    }
+}
+
+/// What may change the answer of [`Outbox::why_shut`], and what is known of the session. Made before
+/// that is asked, it misses nothing that happens after.
+pub(in crate::matrix) struct Moves {
+    fence: watch::Receiver<bool>,
+    shut: watch::Receiver<Option<Shut>>,
+    session: watch::Receiver<Session>,
+}
+
+impl Moves {
+    /// Ends when one of them has changed since this last ended.
+    pub(in crate::matrix) async fn next(&mut self) {
+        tokio::select! {
+            () = moves(&mut self.fence) => {}
+            () = moves(&mut self.shut) => {}
+            () = moves(&mut self.session) => {}
         }
     }
 }
@@ -90,8 +190,6 @@ pub(in crate::matrix) struct Manner {
     pub(in crate::matrix) pauses: &'static [Duration],
     pub(super) restarts: &'static [Duration],
     pub(super) clock: Clock,
-    /// See [`Self::that_only_notes`].
-    pub(super) only_notes: bool,
 }
 
 impl Manner {
@@ -101,15 +199,6 @@ impl Manner {
             pauses,
             restarts: &TASK_RESTART_BACKOFFS,
             clock: Arc::new(|| (Instant::now(), SystemTime::now())),
-            only_notes: false,
-        }
-    }
-
-    /// The owner turns no switch, and notes only what it would do ([`Gate::that_only_notes`]).
-    pub(in crate::matrix) fn that_only_notes(self) -> Self {
-        Self {
-            only_notes: true,
-            ..self
         }
     }
 }
@@ -138,13 +227,6 @@ pub(in crate::matrix) struct Keeper {
 impl Keeper {
     /// For the session of `client`. All rooms are off from now on, and stay off until
     /// [`Self::begin`]. What is told before that waits. `fence` says whether the write fence is up.
-    #[cfg_attr(
-        target_family = "wasm",
-        expect(
-            clippy::arc_with_non_send_sync,
-            reason = "the browser runs on one thread, and the client holds JS handles that are not Send, while natively the owner's task shares the gate"
-        )
-    )]
     pub(in crate::matrix) async fn new(
         client: Client,
         fence: watch::Receiver<bool>,
@@ -154,19 +236,9 @@ impl Keeper {
         let (told, waits) = unbounded_channel();
         let now = (manner.clock)().0;
         let (session, sees) = watch::channel(Session::new(now, manner.patience));
-        let gate = if manner.only_notes {
-            Gate::that_only_notes(client, fence.clone())
-        } else {
-            Gate::new(client, fence.clone()).await
-        };
-        let gate = Arc::new(gate);
+        let gate = Gate::new(client, fence.clone()).await;
         Self {
-            outbox: Outbox(Arc::new(Shared {
-                gate,
-                told,
-                session: sees,
-                events,
-            })),
+            outbox: Outbox::over(gate, sees, Some((told, events))),
             manner,
             fence,
             timer: Timer::default(),
@@ -196,7 +268,6 @@ impl Keeper {
             return;
         };
         let gate = self.outbox.0.gate.clone();
-        gate.begin();
         let owner = Owner {
             client,
             gate,
@@ -285,3 +356,6 @@ impl Drop for Keeper {
         }
     }
 }
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests;

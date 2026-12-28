@@ -58,7 +58,7 @@ async fn a_sticker_a_poll_and_a_vote_go_out_before_the_text_written_after_them()
     ] {
         let mut overtaken = 0;
         for _ in 0..ROUNDS {
-            stage.timelines.late_members.hold_next(HELD);
+            stage.timelines.lanes.hold_next(HELD);
             overtaken += usize::from(stage.overtaken(command()).await);
         }
         all.push((name, overtaken));
@@ -114,10 +114,7 @@ async fn whatever_is_written_while_the_room_opens_goes_out_in_the_order_it_was_w
 async fn a_sticker_a_poll_and_a_vote_that_were_not_sent_at_the_end_say_so() {
     let mut stage = Stage::open().await;
     // The first holds up the others.
-    stage
-        .timelines
-        .late_members
-        .hold_next(Duration::from_secs(30));
+    stage.timelines.lanes.hold_next(Duration::from_secs(30));
     for command in [says("first"), sticker(), poll(), vote()] {
         stage.timelines.handle_in_session(command).await;
     }
@@ -147,7 +144,7 @@ async fn what_the_app_does_not_know_of_is_known_to_wait_until_it_is_queued() {
     for alone in [sticker(), poll(), vote()] {
         let mut stage = Stage::open().await;
         assert!(!stage.timelines.alone_waits());
-        stage.timelines.late_members.hold_next(HELD);
+        stage.timelines.lanes.hold_next(HELD);
         stage.timelines.handle_in_session(says("first")).await;
         assert!(!stage.timelines.alone_waits(), "the app has its text");
         stage.timelines.handle_in_session(alone).await;

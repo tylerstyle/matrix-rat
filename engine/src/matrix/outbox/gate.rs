@@ -32,16 +32,15 @@ pub(super) struct Gate {
     /// Whether the write fence is up.
     fence: watch::Receiver<bool>,
     state: Mutex<State>,
-    /// Whether the session is over, for one who waits for it.
-    over: watch::Sender<bool>,
-    /// It notes which rooms would be on, and turns no switch: `send_retry` still does.
-    only_notes: bool,
+    /// Why it is shut, whatever the fence does: for those who wait for that to change.
+    shut: watch::Sender<Option<Shut>>,
 }
 
 struct State {
     /// `None` once the session is over: somebody may have the gate for longer, and must not keep the
-    /// stores open with it.
+    /// stores open with it. (And where there is none from the beginning: [`Gate::of_nobody`].)
     client: Option<Client>,
+    over: bool,
     /// The owner has begun. Before that, what still waits from an earlier session may just be taken
     /// back out of the queues.
     begun: bool,
@@ -50,9 +49,8 @@ struct State {
     /// How many pauses there were.
     pauses: u64,
     broken: Broken,
-    /// Every room that is on. (Nobody else turns one on, so there are no others.) `None` where that
-    /// is only noted.
-    on: BTreeMap<OwnedRoomId, Option<RoomSendQueue>>,
+    /// Every room that is on. (Nobody else turns one on, so there are no others.)
+    on: BTreeMap<OwnedRoomId, RoomSendQueue>,
 }
 
 /// Whether the owner has broken down.
@@ -71,8 +69,9 @@ pub(in crate::matrix) enum Shut {
     Over,
     /// The owner has broken down too often. Nothing is sent before the app is started again.
     BrokenForGood,
-    Broken,
     Fenced,
+    /// The owner has broken down, and is started again in a moment.
+    Broken,
     Paused,
     NotBegun,
 }
@@ -88,32 +87,35 @@ pub(super) enum Opened {
 
 impl Gate {
     /// Turns everything off. The gate lets nobody through before [`Self::begin`].
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "this is the gate, and nobody else has a hand on a switch"
+    )]
     pub(super) async fn new(client: Client, fence: watch::Receiver<bool>) -> Self {
         client.send_queue().set_enabled(false).await;
-        Self::over_all(client, fence)
+        Self::over_all_of(Some(client), fence)
     }
 
-    /// Notes only which rooms would be on.
-    pub(super) fn that_only_notes(client: Client, fence: watch::Receiver<bool>) -> Self {
-        Self {
-            only_notes: true,
-            ..Self::over_all(client, fence)
-        }
+    /// Without a session: it has no room to turn on, and only the fence shuts it.
+    pub(super) fn of_nobody(fence: watch::Receiver<bool>) -> Self {
+        let gate = Self::over_all_of(None, fence);
+        gate.begin();
+        gate
     }
 
-    fn over_all(client: Client, fence: watch::Receiver<bool>) -> Self {
+    fn over_all_of(client: Option<Client>, fence: watch::Receiver<bool>) -> Self {
         Self {
             fence,
             state: Mutex::new(State {
-                client: Some(client),
+                client,
+                over: false,
                 begun: false,
                 paused: None,
                 pauses: 0,
                 broken: Broken::No,
                 on: BTreeMap::new(),
             }),
-            over: watch::Sender::new(false),
-            only_notes: false,
+            shut: watch::Sender::new(Some(Shut::NotBegun)),
         }
     }
 
@@ -123,8 +125,25 @@ impl Gate {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Has `change` happen, turns everything off if the gate is shut by it, and tells those who wait.
+    fn changes<T>(&self, change: impl FnOnce(&mut State) -> T) -> T {
+        let mut state = self.lock();
+        let result = change(&mut state);
+        let shut = state.why_shut();
+        if shut.is_some() {
+            state.turn_all_off();
+        }
+        // Under the lock, so that what is told last is what holds.
+        self.shut.send_if_modified(|told| {
+            let is_new = *told != shut;
+            *told = shut;
+            is_new
+        });
+        result
+    }
+
     pub(super) fn begin(&self) {
-        self.lock().begun = true;
+        self.changes(|state| state.begun = true);
     }
 
     /// Nothing may be written to the store, and nothing be sent that the page after this one may send
@@ -138,22 +157,11 @@ impl Gate {
     }
 
     fn why_shut_in(&self, state: &State) -> Option<Shut> {
-        if state.client.is_none() {
-            return Some(Shut::Over);
-        }
-        match state.broken {
-            Broken::ForGood => return Some(Shut::BrokenForGood),
-            Broken::ForNow => return Some(Shut::Broken),
-            Broken::No => {}
-        }
-        if self.is_fenced() {
-            Some(Shut::Fenced)
-        } else if state.paused.is_some() {
-            Some(Shut::Paused)
-        } else if !state.begun {
-            Some(Shut::NotBegun)
-        } else {
-            None
+        match state.why_shut() {
+            // Nothing takes these back.
+            Some(shut @ (Shut::Over | Shut::BrokenForGood)) => Some(shut),
+            _ if self.is_fenced() => Some(Shut::Fenced),
+            shut => shut,
         }
     }
 
@@ -173,23 +181,19 @@ impl Gate {
         let Some(known) = known else {
             return Opened::NoSuchRoom;
         };
-        if self.only_notes {
-            state.on.insert(room.to_owned(), None);
-            return Opened::Yes;
-        }
         let queue = known.send_queue();
         // Noted first, so that whoever shuts the gate next misses none.
-        state.on.insert(room.to_owned(), Some(queue.clone()));
+        state.on.insert(room.to_owned(), queue.clone());
         // Also if the SDK should have it on already: after a failure nobody can say.
-        queue.set_enabled(true);
+        turn(&queue, true);
         Opened::Yes
     }
 
     /// Switches `room` off. (One that is not on here is left alone: to ask the SDK for its queue makes
     /// it begin its work there.)
     pub(super) fn close(&self, room: &RoomId) {
-        if let Some(Some(queue)) = self.lock().on.remove(room) {
-            queue.set_enabled(false);
+        if let Some(queue) = self.lock().on.remove(room) {
+            turn(&queue, false);
         }
     }
 
@@ -201,8 +205,8 @@ impl Gate {
         let state = self.lock();
         let is_open = self.why_shut_in(&state).is_none();
         rooms.retain(|room| {
-            let on = state.on.get(room).map(Option::as_ref);
-            is_open && on.is_none_or(|on| on.is_some_and(|on| !on.is_enabled()))
+            let on = state.on.get(room);
+            is_open && on.is_none_or(|on| !on.is_enabled())
         });
         rooms
     }
@@ -210,10 +214,10 @@ impl Gate {
     /// The app is paused: nothing is on when this returns, and nothing goes on. No word is needed from
     /// the owner for it.
     pub(super) fn pause(&self) {
-        let mut state = self.lock();
-        state.pauses += 1;
-        state.paused = Some(state.pauses);
-        state.turn_all_off();
+        self.changes(|state| {
+            state.pauses += 1;
+            state.paused = Some(state.pauses);
+        });
     }
 
     /// The number of the pause that is on.
@@ -224,60 +228,63 @@ impl Gate {
     /// The pause `number` is over. `false` if it is not the one that is on: the app was paused again
     /// before the owner heard that it goes on, and stays paused.
     pub(super) fn resume(&self, number: u64) -> bool {
-        self.lock().paused.take_if(|on| *on == number).is_some()
+        self.changes(|state| state.paused.take_if(|on| *on == number).is_some())
     }
 
     /// The owner has broken down.
     pub(super) fn breaks(&self) {
-        let mut state = self.lock();
-        if state.broken == Broken::No {
-            state.broken = Broken::ForNow;
-        }
-        state.turn_all_off();
+        self.changes(|state| {
+            if state.broken == Broken::No {
+                state.broken = Broken::ForNow;
+            }
+        });
     }
 
     /// The owner is there again.
     pub(super) fn is_mended(&self) {
-        let mut state = self.lock();
-        if state.broken == Broken::ForNow {
-            state.broken = Broken::No;
-        }
+        self.changes(|state| {
+            if state.broken == Broken::ForNow {
+                state.broken = Broken::No;
+            }
+        });
     }
 
     /// The owner does not come back. `false` if that is known, or is as it should be: the session is
     /// over.
     pub(super) fn breaks_for_good(&self) -> bool {
-        let mut state = self.lock();
-        let is_news = state.client.is_some() && state.broken != Broken::ForGood;
-        state.broken = Broken::ForGood;
-        state.turn_all_off();
-        is_news
+        self.changes(|state| {
+            let is_news = !state.over && state.broken != Broken::ForGood;
+            state.broken = Broken::ForGood;
+            is_news
+        })
     }
 
     /// The session is over. Nothing takes that back.
     pub(super) fn ends(&self) {
-        let mut state = self.lock();
-        state.turn_all_off();
-        let client = state.client.take();
-        drop(state);
-        self.over.send_replace(true);
+        let client = self.changes(|state| {
+            state.over = true;
+            state.client.take()
+        });
         // (Maybe the last one there is, and then a lot goes with it. Nobody is to wait for that.)
         drop(client);
     }
 
     pub(super) fn is_over(&self) -> bool {
-        self.lock().client.is_none()
+        self.lock().over
     }
 
     /// Ends when the session is over, also if it is already.
     pub(super) async fn until_over(&self) {
+        let mut shut = self.shut.subscribe();
         // (An error would say that nobody is left to end it. The one who does is here.)
-        let _ = self.over.subscribe().wait_for(|is_over| *is_over).await;
+        let _ = shut.wait_for(|shut| *shut == Some(Shut::Over)).await;
     }
 
-    #[cfg(test)]
-    pub(super) fn only_notes(&self) -> bool {
-        self.only_notes
+    /// Changes when the gate is shut or opened, by the fence and by anything else.
+    pub(super) fn changed_by(&self) -> (watch::Receiver<bool>, watch::Receiver<Option<Shut>>) {
+        let mut fence = self.fence.clone();
+        fence.mark_unchanged();
+        (fence, self.shut.subscribe())
     }
 
     #[cfg(test)]
@@ -286,11 +293,34 @@ impl Gate {
     }
 }
 
+/// Every switch of a room is turned here (`clippy.toml` refuses it anywhere else).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "this is the gate, and nobody else has a hand on a switch"
+)]
+fn turn(queue: &RoomSendQueue, on: bool) {
+    queue.set_enabled(on);
+}
+
 impl State {
+    /// Why nobody is let through, whatever the fence does.
+    fn why_shut(&self) -> Option<Shut> {
+        if self.over {
+            return Some(Shut::Over);
+        }
+        match self.broken {
+            Broken::ForGood => Some(Shut::BrokenForGood),
+            Broken::ForNow => Some(Shut::Broken),
+            Broken::No if self.paused.is_some() => Some(Shut::Paused),
+            Broken::No if !self.begun => Some(Shut::NotBegun),
+            Broken::No => None,
+        }
+    }
+
     /// (What is on its way to the server arrives all the same.)
     fn turn_all_off(&mut self) {
-        for queue in std::mem::take(&mut self.on).into_values().flatten() {
-            queue.set_enabled(false);
+        for queue in std::mem::take(&mut self.on).into_values() {
+            turn(&queue, false);
         }
     }
 }

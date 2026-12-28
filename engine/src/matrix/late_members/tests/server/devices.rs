@@ -133,3 +133,49 @@ async fn a_device_that_is_new_since_an_outage_can_read_what_waited_in_it() {
     stage.end().await;
     assert_eq!(unread, [""; 0]);
 }
+
+/// Nothing waited in the outage. What is written right after it is the first to go, and the server need
+/// not have told of the device by then.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a local homeserver"]
+async fn a_device_that_is_new_since_an_outage_can_read_the_first_message_after_it() {
+    let way = Way::new().await;
+    let mut stage = Stage::at("devices-after", way.url.clone()).await;
+    let room = stage.room("Devices").await;
+    let there = stage.bob_joins(&room).await;
+    stage.bob_writes(&there, "bob is here", true).await;
+    stage.open(&room).await;
+    stage.write(&room, "before").await;
+    assert!(stage.bob_reads("before").await);
+    let mut unread = Vec::new();
+    for round in 0..3 {
+        for paused in [false, true] {
+            let text = format!("round {round}, paused: {paused}");
+            while stage.events.try_recv().is_ok() {}
+            if paused {
+                stage.ann.send(MatrixCmd::PauseSync);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            } else {
+                way.cut.send_replace(true);
+                wait_for(&mut stage.events, "the failure", |e| {
+                    matches!(e, MatrixEvent::SyncTrouble(_))
+                })
+                .await;
+            }
+            let device = Device::new(&stage.bobs).await;
+            if paused {
+                stage.ann.send(MatrixCmd::ResumeSync);
+            } else {
+                way.cut.send_replace(false);
+            }
+            stage.write(&room, &text).await;
+            if !device.reads(&text).await {
+                unread.push(text);
+            }
+            // Ann knows of the logout, and has nothing under way.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+    stage.end().await;
+    assert_eq!(unread, [""; 0]);
+}

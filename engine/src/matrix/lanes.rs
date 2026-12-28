@@ -1,6 +1,6 @@
 //! What is written in a room goes into its send queue in the order it was written in: each room
 //! has a lane, and in a lane one piece comes after the other. A room that has to wait (for a
-//! list of members, for its store) holds back no other.
+//! message that is answered, for its store) holds back no other.
 //!
 //! A piece first makes itself ready ([`Turn::ready`]), and then hands what it has to the send
 //! queue ([`Turn::write`]). Up to that moment it can be given up, and at the end of the session
@@ -29,9 +29,8 @@ use matrix_sdk::ruma::{OwnedRoomId, RoomId};
 use matrix_sdk::{BoxFuture, SendOutsideWasm};
 use tokio::sync::{Notify, watch};
 
-use super::Unfenced;
-use super::late_members::LateMembers;
 use super::left::LeftRooms;
+use super::outbox::Outbox;
 use crate::locks::lock_or_recover;
 use crate::rt;
 use crate::time::Instant;
@@ -91,12 +90,14 @@ impl Default for Limits {
 #[derive(Clone)]
 pub(super) struct Lanes {
     shared: Arc<Shared>,
-    /// It knows, too, whether the worker may write.
-    late_members: LateMembers,
-    unfenced: Unfenced,
+    /// It knows whether the worker may write, and whether anything will be sent.
+    outbox: Outbox,
     left: LeftRooms,
     limits: Limits,
     events: super::MatrixEventTx,
+    /// How long the next that is about to write is held up ([`Self::hold_next`]).
+    #[cfg(test)]
+    holds: Arc<Mutex<Option<Duration>>>,
 }
 
 struct Shared {
@@ -169,11 +170,7 @@ struct Piece {
 }
 
 impl Lanes {
-    pub(super) fn new(
-        events: super::MatrixEventTx,
-        late_members: LateMembers,
-        left: LeftRooms,
-    ) -> Self {
+    pub(super) fn new(events: super::MatrixEventTx, outbox: Outbox, left: LeftRooms) -> Self {
         let shared = Shared {
             rooms: Mutex::default(),
             under_way: watch::Sender::new(0),
@@ -189,26 +186,37 @@ impl Lanes {
         let shared = Arc::new(shared);
         Self {
             shared,
-            late_members,
-            unfenced: Unfenced::never(),
+            outbox,
             left,
             limits: Limits::default(),
             events,
+            #[cfg(test)]
+            holds: Arc::default(),
         }
     }
 
-    pub(super) fn set_late_members(&mut self, late_members: LateMembers) {
-        self.late_members = late_members;
-    }
-
-    /// Where it hears that the worker may write again.
-    pub(super) fn set_unfenced(&mut self, unfenced: Unfenced) {
-        self.unfenced = unfenced;
+    pub(super) fn set_outbox(&mut self, outbox: Outbox) {
+        self.outbox = outbox;
     }
 
     #[cfg(test)]
     pub(super) fn set_limits(&mut self, limits: Limits) {
         self.limits = limits;
+    }
+
+    /// Holds the next that is about to write up for `long`: whatever is written after it could
+    /// overtake it there.
+    #[cfg(test)]
+    pub(super) fn hold_next(&self, long: Duration) {
+        *self.holds.lock().unwrap() = Some(long);
+    }
+
+    #[cfg(test)]
+    async fn may_be_held(&self) {
+        let held = self.holds.lock().unwrap().take();
+        if let Some(long) = held {
+            rt::sleep(long).await;
+        }
     }
 
     fn rooms(&self) -> MutexGuard<'_, Rooms> {
@@ -226,6 +234,9 @@ impl Lanes {
         // more.
         if *self.shared.stopped.borrow() {
             return Some(Why::Stopped);
+        }
+        if let Some(why) = self.outbox.broken_for_good() {
+            return Some(Why::Because(why.to_owned()));
         }
         let most = self.limits.pieces;
         rooms.get(room).filter(|lane| lane.waiting.len() >= most)?;

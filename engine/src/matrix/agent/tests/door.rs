@@ -10,6 +10,7 @@ use super::super::{AgentCmd, AgentEvent, answer};
 use super::{agent_of, next};
 use crate::matrix::direct::{Door, GivenUp};
 use crate::matrix::left::LeftRooms;
+use crate::matrix::outbox::ByHand;
 use crate::matrix::spaces::fake;
 
 const REACT: (&str, Sending) = ("react", |request, _| AgentCmd::React {
@@ -65,10 +66,10 @@ async fn nothing_is_sent_once_the_fence_went_up_while_it_was_made_ready() {
 async fn a_message_waits_for_the_end_of_a_pause() {
     let server = playing(|_| None).await;
     let client = fake::impatient_client(&server, Duration::from_secs(10)).await;
-    let door = Door::default();
-    door.pause();
+    let session = ByHand::quick();
+    session.pause();
     let (agent, mut events) = agent_of(client, &LeftRooms::default());
-    let mut agent = agent.with_door(door.clone());
+    let mut agent = agent.with_door(Door::of(&session));
     let (_, react) = REACT;
     agent.handle(react(1, None));
     let why = refused(&mut events).await;
@@ -78,7 +79,7 @@ async fn a_message_waits_for_the_end_of_a_pause() {
     agent.handle(send(2, None));
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!server.requests().iter().any(sends));
-    door.resume(1);
+    session.resume();
     match next(&mut events).await {
         AgentEvent::Sent { request: 2, result } => assert_eq!(result.as_deref(), Ok("$sent")),
         other => panic!("not what became of it: {other:?}"),

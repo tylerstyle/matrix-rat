@@ -1,7 +1,7 @@
 //! The facts the owner of the switches knows, and what follows from them.
 //!
-//! [`Rules::hear`] takes in what happened and decides nothing. [`Rules::holds`] says why a room may
-//! not send, and changes nothing. At the start, after each thing that was heard, and at the moment
+//! [`Rules::hear`] takes in what happened and decides nothing. [`Rules::hold_of`] says why a room
+//! may not send, and changes nothing. At the start, after each thing that was heard, and at the moment
 //! that [`Rules::next`] names, the owner asks two things: [`Rules::switches`], which switches to
 //! turn, and then [`Rules::questions`], what it is to have looked up. In this order: a room that goes
 //! off may have to be asked about again.
@@ -367,15 +367,6 @@ impl Rules {
         }
     }
 
-    /// The rooms with a message that can go.
-    #[cfg(all(test, not(target_family = "wasm")))]
-    pub(super) fn waiting(&self) -> Vec<OwnedRoomId> {
-        let ready = |(id, room): (&OwnedRoomId, &Room)| {
-            matches!(room.queue, Queue::Ready).then(|| id.clone())
-        };
-        self.rooms.iter().filter_map(ready).collect()
-    }
-
     /// The facts that are the same for every room.
     pub(super) fn session(&self) -> &Session {
         &self.session
@@ -396,6 +387,10 @@ impl Rules {
     ///
     /// The order is another than that of the holds. Without a connection it is no use to know that a
     /// message is tried again in ten seconds.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "nobody tells the user of it yet")
+    )]
     pub(super) fn waits_for(&self, room: &RoomId, now: Instant, fenced: bool) -> Option<Why> {
         let room = self.rooms.get(room)?;
         if self.session.held_with_all(fenced).is_some() || room.on.is_some() {
@@ -471,6 +466,7 @@ impl Rules {
 
     /// Why `room` may not send at `now`. `fenced`: whether the store may not be written to. The
     /// caller reads that at this very moment, as it can change without anybody being told.
+    #[cfg(test)]
     pub(super) fn holds(&self, room: &RoomId, now: Instant, fenced: bool) -> Option<Hold> {
         let unknown = Room::default();
         self.hold_of(self.rooms.get(room).unwrap_or(&unknown), now, fenced)

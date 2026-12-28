@@ -3305,6 +3305,7 @@ pub(super) mod tests {
     };
 
     use super::*;
+    use crate::matrix::outbox::ByHand;
     use crate::matrix::{DevicesCmd, DevicesEvent, MatrixCmd, MatrixHandle, SessionTrust, spawn};
     use crate::paths::Paths;
 
@@ -5875,11 +5876,12 @@ pub(super) mod tests {
             (true, "this tab is paused"),
             (false, "another tab is in use"),
         ] {
-            let door = Door::behind(&tokio::sync::watch::Sender::new(!paused));
+            let fence = tokio::sync::watch::Sender::new(!paused);
+            let session = ByHand::new(&fence, std::time::Duration::ZERO);
             if paused {
-                door.pause();
+                session.pause();
             }
-            let mut asking = AskingBob::start_at(&["join"], door).await;
+            let mut asking = AskingBob::start_at(&["join"], Door::of(&session)).await;
             let ended = loop {
                 let stage = asking.next().await.stage;
                 if stage.is_final() {

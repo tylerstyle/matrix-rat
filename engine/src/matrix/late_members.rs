@@ -20,23 +20,28 @@
 //!   lacks. [`LateMembers::look_again`] looks once more when a list came.
 //! - That a list is missing is saved, or a restart before the next message would lose it.
 //! - What was never heard (an answer missed here, a list that was wrong before) shows in the
-//!   server's counts: [`LateMembers::look`] holds them against the store before something is
-//!   written.
+//!   server's counts: [`LateMembers::compare`] holds them against the store when a room is opened,
+//!   when an answer brings something of it, and when somebody may have been missed.
 //! - While the sync is down, nobody hears who comes. What goes out then all the same has the list
 //!   asked for first, once for each time the sync is down.
 //!
+//! When somebody may have been missed is not known here. Whoever sends says so ([`LateMembers::see_to`]):
+//! the owner of the send queues (`outbox`) before it lets a room go on, and the door (`direct`) before
+//! something goes out past them. While all is well nobody looks at a room for a message.
+//!
 //! All of it is bounded, for a server that never agrees with itself: see [`TRIES`] and
-//! [`LateMembers::look`].
+//! [`LateMembers::compare`].
 //!
 //! What stays: beyond the hundred rooms at the top of the list, the counts may be old when what
 //! waited goes out; one who came and one who went while nothing was heard do not show in them;
-//! and while a sync hangs unnoticed (a computer woken from sleep), its last answer counts as
-//! current.
+//! and until it is noticed that a sync hangs, its last answer counts as current. (That the computer
+//! slept is noticed at once.)
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+#[cfg(test)]
 use std::time::Duration;
 
 use matrix_sdk::deserialized_responses::{RawAnySyncOrStrippedState, TimelineEvent};
@@ -68,7 +73,7 @@ const PEOPLE: usize = 200;
 /// on its way when they came; the next was asked for after it.
 const TRIES: u8 = 2;
 
-/// The rooms of which it is remembered what was looked at (see [`LateMembers::look`] and
+/// The rooms of which it is remembered what was looked at (see [`LateMembers::compare`] and
 /// [`LateMembers::see_to`]).
 const COMPARED: usize = 5000;
 
@@ -97,8 +102,6 @@ struct Known {
     /// The rooms written in, or about to be, with the server's counts (joined, invited) that
     /// the list of each was last held against.
     compared: HashMap<OwnedRoomId, Option<(u64, u64)>>,
-    /// How often the room list came up to date.
-    lists: u64,
     /// The rooms whose list was given up because nobody told who came, each with the highest number
     /// by which that was asked for ([`LateMembers::see_to`]).
     seen_to: HashMap<OwnedRoomId, u64>,
@@ -222,21 +225,6 @@ async fn stored(room: &Room, memberships: RoomMemberships) -> Option<u64> {
     Some(people.await.ok()?.len() as u64)
 }
 
-/// Waits until the room list is up to date, for `patience` at most: the first answer after a
-/// start of the sync brings the rooms at its top, and the next (which waits for no news) a
-/// hundred of them. A stopped or failed sync takes the list out of that state.
-pub(super) async fn list_is_up_to_date(list: &RoomListService, patience: Duration) {
-    let mut state = list.state();
-    let runs = async {
-        while !matches!(state.get(), ListState::Running) {
-            if state.next().await.is_none() {
-                return;
-            }
-        }
-    };
-    let _ = rt::timeout(patience, runs).await;
-}
-
 impl LateMembers {
     /// For a session with this room `list`.
     pub(super) fn new(fenced: Arc<AtomicBool>, list: Arc<RoomListService>) -> Self {
@@ -277,9 +265,8 @@ impl LateMembers {
         }
     }
 
-    /// Holds the next that looks at a room up for `long`: before the room's list is given up
-    /// ([`Self::see_to`]), or between its look and the send queue, where whatever is written after it
-    /// could overtake it.
+    /// Holds the next that looks at a room up for `long`, before the room's list is given up
+    /// ([`Self::see_to`]).
     #[cfg(test)]
     pub(super) fn hold_next(&self, long: Duration) {
         *self.holds.lock().unwrap() = Some(long);
@@ -308,7 +295,6 @@ impl LateMembers {
         // The tasks of an earlier run ended with it.
         self.known().awaited.clear();
         let mut looking = rt::JoinSet::new();
-        let mut list = self.list.as_ref().map(|list| list.state());
         loop {
             tokio::select! {
                 news = updates.recv() => match news {
@@ -332,11 +318,6 @@ impl LateMembers {
                     }
                     Err(RecvError::Closed) => return,
                 },
-                Some(state) = async { list.as_mut()?.next().await } => {
-                    if matches!(state, ListState::Running) {
-                        self.known().lists += 1;
-                    }
-                }
                 _ = looking.join_next(), if !looking.is_empty() => {}
             }
         }
@@ -585,12 +566,6 @@ impl LateMembers {
         }
     }
 
-    /// Looks at the list of `room`, for which something is encrypted now.
-    pub(super) async fn look(&self, room: &Room) {
-        self.compare(room).await;
-        self.ask_without_the_room_list(room).await;
-    }
-
     /// Sees to it that what is encrypted next for `room` is for everybody who is in there.
     ///
     /// While nobody tells who comes (`blind`: the sync is down, or came to no answer in time) the
@@ -625,48 +600,10 @@ impl LateMembers {
         }
     }
 
-    /// Something is encrypted for `room` now: if the room list is not up to date the room is seen to
-    /// ([`Self::see_to`]), once until it is again.
-    async fn ask_without_the_room_list(&self, room: &Room) {
-        let number = {
-            let known = self.known();
-            (!self.has_list()).then_some(known.lists + 1)
-        };
-        if let Some(number) = number {
-            self.see_to(room, number, true).await;
-        }
-    }
-
     /// Whether the room list is up to date.
     fn has_list(&self) -> bool {
         let list = self.list.as_ref();
         list.is_none_or(|list| matches!(list.state().get(), ListState::Running))
-    }
-
-    /// Before something goes into the send queue of `room`. While that is held (after a start of
-    /// the sync) it does not go out yet, and is looked at once more before it does
-    /// (`send_retry::Starter`).
-    ///
-    /// A look at a big room takes a moment. That nothing written next overtakes what waits for it is
-    /// up to `lanes`.
-    pub(super) async fn before_queueing(&self, room: &Room) {
-        self.compare(room).await;
-        // (Asked after that: the queues may have been started meanwhile.)
-        if room.send_queue().is_enabled() {
-            self.ask_without_the_room_list(room).await;
-        }
-        #[cfg(test)]
-        self.may_be_held().await;
-    }
-
-    /// [`Self::look`], for every room in which something waits that goes out now.
-    pub(super) async fn look_where_something_waits(&self, client: &Client) {
-        let rooms = client.state_store().load_rooms_with_unsent_requests().await;
-        for room_id in rooms.unwrap_or_default() {
-            if let Some(room) = client.get_room(&room_id) {
-                self.look(&room).await;
-            }
-        }
     }
 
     /// The list of `room` counts as missing from now on, also after a restart.

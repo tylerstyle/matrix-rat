@@ -1,7 +1,6 @@
 //! Somebody comes back to the app, where a message has failed a moment before.
 
 use super::*;
-use crate::matrix::outbox::held_beside;
 
 /// No test waits for this one.
 static PAUSE: [Duration; 1] = [Duration::from_secs(600)];
@@ -93,7 +92,6 @@ async fn what_failed_just_before_goes_when_somebody_comes_back() {
         stage.the_sync_answers().await;
         stage.turns.refuses.store(false, Ordering::SeqCst);
         let from = stage.server.requests().len();
-        let noted = held_beside(&stage.server.url).len();
         stage.goes_away_and_comes(back, &handle, &mut events).await;
         stage.lists_before_the_message(from).await;
         let asked = stage.server.requests();
@@ -102,10 +100,56 @@ async fn what_failed_just_before_goes_when_somebody_comes_back() {
             asked[from..message].iter().any(is_for_bobs_devices),
             "{back:?}"
         );
-        // Nor would the owner of the queues have held it for that.
-        let held = || held_beside(&stage.server.url);
-        stage.until("the note", || held().len() > noted).await;
-        assert!(!held()[noted].contains("failed"), "{back:?}");
+        stop(handle, events).await;
+    });
+    join_all(runs).await;
+}
+
+/// Somebody comes back, and more than once, just as the sync is started anew after a failure. It is not
+/// started once more then, and its answers count: whoever writes now does not wait for another sync.
+#[tokio::test(flavor = "multi_thread")]
+async fn whoever_comes_back_while_the_sync_begins_holds_no_message_up() {
+    let runs = (0..8).map(async |n| {
+        let stage = Stage::new(&format!("begins-{n}"), Tells::ByTheCountAlone).await;
+        let (handle, mut events) = stage.with_bob().await;
+        stage.turns.down.store(true, Ordering::SeqCst);
+        while events.try_recv().is_ok() {}
+        wait_for(&mut events, "the failure", |e| {
+            matches!(e, MatrixEvent::SyncTrouble(_))
+        })
+        .await;
+        stage.turns.down.store(false, Ordering::SeqCst);
+        for _ in 0..50 {
+            handle.send(MatrixCmd::NudgeSync);
+            handle.send(MatrixCmd::ResumeSync);
+        }
+        let from = stage.server.requests().len();
+        write(&handle);
+        stage.lists_before_the_message(from).await;
+        stop(handle, events).await;
+    });
+    join_all(runs).await;
+}
+
+/// Nothing waited meanwhile. Bob may have a new device all the same, and the server need not say so at
+/// once: his devices are asked for with the first message after each return, and not with the next.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_message_after_each_return_has_the_devices_asked_for() {
+    let runs = WAYS.map(async |back| {
+        let stage = Stage::new(&format!("first-{back:?}"), Tells::ByTheCountAlone).await;
+        let (handle, mut events) = stage.with_bob().await;
+        for _ in 0..2 {
+            stage.goes_away_and_comes(back, &handle, &mut events).await;
+            for is_first in [true, false] {
+                let from = stage.server.requests().len();
+                write(&handle);
+                stage.lists_before_the_message(from).await;
+                let asked = stage.server.requests();
+                let message = from + asked[from..].iter().position(is_message).unwrap();
+                let is_asked_for = asked[from..message].iter().any(is_for_bobs_devices);
+                assert_eq!(is_asked_for, is_first, "{back:?}");
+            }
+        }
         stop(handle, events).await;
     });
     join_all(runs).await;

@@ -123,7 +123,6 @@ where
             if rt::timeout(*pause, self.gate.until_over()).await.is_ok() {
                 return Ended::Over;
             }
-            self.gate.is_mended();
         }
     }
 
@@ -138,6 +137,11 @@ where
         if self.gate.pause_number().is_some() {
             run.rules.hear(Input::Paused, run.now);
         }
+        // Whoever is let through has to find what these rules know, which is nothing, and not what was
+        // known before.
+        tell_of_the_session(&self.session, &run.rules);
+        self.gate.begin();
+        self.gate.is_mended();
         let mut heard = Heard::Time(None);
         loop {
             if let Some(ended) = run.turn(heard) {
@@ -179,8 +183,6 @@ struct Run<'a, People, Lists, List> {
     now: Instant,
     nap: Nap,
     pace: Pace,
-    #[cfg(all(test, not(target_family = "wasm")))]
-    beside: beside::Beside,
 }
 
 impl<'a, People, Lists, List> Run<'a, People, Lists, List>
@@ -205,8 +207,6 @@ where
             now,
             nap: Nap::new(now, wall),
             pace: Pace::new(now),
-            #[cfg(all(test, not(target_family = "wasm")))]
-            beside: beside::Beside::new(&owner.client, now),
         }
     }
 
@@ -245,10 +245,6 @@ where
         if self.has_slept(wall, overdue) {
             self.rules.hear(Input::Slept, now);
         }
-        #[cfg(all(test, not(target_family = "wasm")))]
-        if self.owner.gate.only_notes() {
-            self.beside.hears(&heard, now);
-        }
         match heard {
             Heard::Time(_) | Heard::Fence => {}
             Heard::Told(told) => self.takes_in(told),
@@ -274,20 +270,9 @@ where
             }
         }
         self.turns_switches();
-        #[cfg(all(test, not(target_family = "wasm")))]
-        if self.owner.gate.only_notes() {
-            let (client, fenced) = (&self.owner.client, self.fenced);
-            self.beside.turned(client, &self.rules, now, fenced);
-        }
         // Before anybody is asked by one of its numbers: if the owner breaks down after that, the next
         // one must know them.
-        self.owner.session.send_if_modified(|told| {
-            let is_new = told != self.rules.session();
-            if is_new {
-                *told = self.rules.session().clone();
-            }
-            is_new
-        });
+        tell_of_the_session(&self.owner.session, &self.rules);
         // Whoever has shut the gate since tells of it, and that is heard next. Nobody is to be asked
         // for a message that cannot go.
         if self.owner.gate.why_shut().is_none() {
@@ -387,10 +372,21 @@ where
     }
 }
 
-/// Ends when the fence has moved since it was last looked at.
-async fn moves(fence: &mut watch::Receiver<bool>) {
-    if fence.changed().await.is_err() {
-        // Nobody is left who could move it.
+/// Has everybody see what the `rules` know of the session, if that is new.
+pub(super) fn tell_of_the_session(all: &watch::Sender<Session>, rules: &Rules) {
+    all.send_if_modified(|told| {
+        let is_new = told != rules.session();
+        if is_new {
+            told.clone_from(rules.session());
+        }
+        is_new
+    });
+}
+
+/// Ends when `what` has changed since it was last looked at.
+pub(super) async fn moves<T>(what: &mut watch::Receiver<T>) {
+    if what.changed().await.is_err() {
+        // Nobody is left who could change it.
         std::future::pending::<()>().await;
     }
 }
@@ -497,9 +493,5 @@ impl Pace {
     }
 }
 
-#[cfg(all(test, not(target_family = "wasm")))]
-mod beside;
-#[cfg(all(test, not(target_family = "wasm")))]
-pub(in crate::matrix) use beside::held_beside;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests;

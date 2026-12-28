@@ -116,6 +116,34 @@ async fn an_owner_that_begins_anew_asks_by_numbers_that_nobody_has_heard() {
     assert!(members.is_sorted_by(|one, next| one.number < next.number));
 }
 
+/// What goes out past the queues asks the gate, and then what is known of the session. Once the gate is
+/// open again, that must not be what the owner knew that broke down.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owner_that_begins_anew_says_what_it_knows_before_anybody_is_let_through() {
+    let world = World::all_is_well_until_it_breaks(ONCE_A_SECOND).await;
+    let before = world.outage();
+    let (session, outbox) = (world.outbox.session(), world.outbox.clone());
+    let (tells, is_looked_at) = tokio::sync::oneshot::channel();
+    let looks = tokio::task::spawn_blocking(move || {
+        // As long as somebody looks at it, nothing new can be said of the session.
+        let seen = session.borrow();
+        tells.send(()).unwrap();
+        let since = Instant::now();
+        while outbox.why_shut().is_none() && since.elapsed() < LONG {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(ONCE_A_SECOND[0] + QUIET);
+        let how = outbox.why_shut();
+        drop(seen);
+        how
+    });
+    is_looked_at.await.unwrap();
+    world.breaks_until(Shut::Broken).await;
+    assert_eq!(looks.await.unwrap(), Some(Shut::Broken));
+    world.is_there_again().await;
+    assert!(world.outage() > before);
+}
+
 /// To give up what is being looked up takes a moment, and nothing is to go in it.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_gate_is_shut_before_the_looks_are_given_up() {

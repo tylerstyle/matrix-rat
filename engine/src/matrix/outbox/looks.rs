@@ -8,13 +8,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use matrix_sdk::ruma::{OwnedRoomId, RoomId};
-use matrix_sdk::{Client, RoomState, SendOutsideWasm, SyncOutsideWasm};
+use matrix_sdk::{Client, Room, RoomState, SendOutsideWasm, SyncOutsideWasm};
 use matrix_sdk_base::store::{
     DependentQueuedRequest, DependentQueuedRequestKind, DynStateStore, StoreError,
 };
 
 use super::{Devices, Input, Question, Queue};
 use crate::crash::catch_unwind_future;
+use crate::matrix::late_devices::LateDevices;
+use crate::matrix::late_members::LateMembers;
 
 /// Who finds out about the people in rooms.
 pub(in crate::matrix) trait AsksForPeople:
@@ -49,16 +51,33 @@ pub(in crate::matrix) trait AsksForPeople:
     ) -> impl Future<Output = ()> + SendOutsideWasm;
 }
 
-/// Asks nobody, and says at once that all is known: `send_retry` still asks.
+/// In a session: the server is asked for the devices, and the members are looked at as the session
+/// remembers them.
 #[derive(Clone)]
-pub(in crate::matrix) struct AsksNobody;
+pub(in crate::matrix) struct People {
+    pub(in crate::matrix) client: Client,
+    pub(in crate::matrix) devices: LateDevices,
+    pub(in crate::matrix) members: LateMembers,
+}
 
-impl AsksForPeople for AsksNobody {
+impl People {
+    fn rooms(&self, ids: &[OwnedRoomId]) -> Vec<Room> {
+        let rooms = ids.iter().filter_map(|id| self.client.get_room(id));
+        rooms.collect()
+    }
+}
+
+impl AsksForPeople for People {
     async fn devices(self, rooms: Vec<OwnedRoomId>) -> Vec<(Vec<OwnedRoomId>, Devices)> {
-        vec![(rooms, Devices::Known)]
+        let rooms = self.rooms(&rooms);
+        self.devices.ask_about(&rooms, None).await
     }
 
-    async fn members(self, _: Vec<OwnedRoomId>, _: u64, _: bool) {}
+    async fn members(self, rooms: Vec<OwnedRoomId>, number: u64, blind: bool) {
+        for room in self.rooms(&rooms) {
+            self.members.see_to(&room, number, blind).await;
+        }
+    }
 }
 
 /// The answers to `question`. (Which of the rooms that are on went off, the owner sees for itself when

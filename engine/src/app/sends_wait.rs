@@ -33,7 +33,6 @@ fn step_words(step: &Step) -> String {
         Step::Metadata => "looking at the pictures".to_owned(),
         Step::Reading(name) => format!("reading {}", sanitize_line(name)),
         Step::Fence => "another tab is in use".to_owned(),
-        Step::Members => "looking who is in the room".to_owned(),
         Step::Earlier => "waiting for an earlier change".to_owned(),
         Step::Writing => "saving it".to_owned(),
     }

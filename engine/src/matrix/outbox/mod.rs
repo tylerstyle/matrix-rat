@@ -48,7 +48,8 @@
 //!   that costs everybody new keys. Who joins after that can read only what is sent after the return.
 //! - An answer of the sync that had come before a sleep and is read after it counts as one of now. The
 //!   next answer puts that right, for the messages after it.
-//! - What does not go through a send queue (forwarding, the end of a poll) is not switched here.
+//! - What does not go through a send queue (forwarding, the end of a poll) has no switch. Before it
+//!   goes out it asks here whether it may, and waits for the same things: see `direct`.
 //!
 //! # Where to find what
 //!
@@ -62,13 +63,6 @@
 //!
 //! What the rules count on in the SDK is tried in `sdk_tests`. `LateMembers` decides how the members
 //! of a room are looked at, and what of it is remembered. The rules only say when a look is due.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "it only notes so far what it would do, beside `send_retry`; that the session loop leaves the switches to it is next"
-    )
-)]
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -88,12 +82,17 @@ mod sdk_tests;
 mod seen;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod stage;
-
-pub(super) use handle::{Keeper, Manner, Outbox, is_up_to_date};
-pub(super) use looks::AsksNobody;
 #[cfg(all(test, not(target_family = "wasm")))]
-pub(super) use owner::held_beside;
+mod testing;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod worker_tests;
+
+pub(super) use gate::Shut;
+pub(super) use handle::{BROKEN, Keeper, Manner, Outbox, is_up_to_date};
+pub(super) use looks::People;
 pub(super) use seen::SyncSeen;
+#[cfg(all(test, not(target_family = "wasm")))]
+pub(super) use testing::ByHand;
 
 /// Why a room may not send now. Of several reasons it is the first in this order.
 ///
@@ -199,7 +198,8 @@ pub(super) enum Input {
 
     // The sync
     /// The sync is about to be started, or to be stopped and started anew. An answer that comes before
-    /// [`Self::Began`] is one of the sync before.
+    /// [`Self::Began`] is one of the sync before. So only who knows that a sync begins after this may
+    /// say it.
     Restarts,
     /// The new sync has begun.
     Began,

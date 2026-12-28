@@ -6,8 +6,8 @@ use matrix_sdk::ruma::RoomId;
 use tokio::sync::{mpsc, oneshot};
 
 use super::{Answer, Lanes, Limits, Rest, Step, Turn, Waiting, Why};
-use crate::matrix::late_members::LateMembers;
 use crate::matrix::left::{LeftRooms, testing::Server};
+use crate::matrix::outbox::Outbox;
 use crate::matrix::{
     MatrixEvent, MatrixEventRx, MatrixEventTx, MatrixHandle, Unfenced,
     keep_tokens_saved_with_initial, matrix_event_channel, save_unless_fenced,
@@ -31,19 +31,17 @@ struct Stage {
 
 impl Stage {
     async fn new() -> Self {
-        Self::with(LateMembers::default()).await
+        Self::with(Outbox::nobody()).await
     }
 
     /// With a handle that raises and takes down the write fence.
     async fn behind_a_fence() -> (Self, MatrixHandle) {
         let (handle, _) = MatrixHandle::for_test();
-        let mut stage = Self::with(LateMembers::fenced_by(handle.fenced.clone())).await;
-        let unfenced = Unfenced::of(&handle.fence_is_up);
-        stage.lanes.set_unfenced(unfenced);
-        (stage, handle)
+        let outbox = Outbox::nobody_behind(handle.fence_is_up.subscribe());
+        (Self::with(outbox).await, handle)
     }
 
-    async fn with(late_members: LateMembers) -> Self {
+    async fn with(outbox: Outbox) -> Self {
         let server = Server {
             joined: vec![HERE, THERE],
             ..Server::default()
@@ -51,7 +49,7 @@ impl Stage {
         let client = server.client().await;
         let left = LeftRooms::default();
         let (events, told) = matrix_event_channel();
-        let mut lanes = Lanes::new(events.clone(), late_members, left.clone());
+        let mut lanes = Lanes::new(events.clone(), outbox, left.clone());
         lanes.set_limits(Limits {
             stop: STOP,
             pieces: 3,

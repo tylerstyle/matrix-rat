@@ -13,7 +13,6 @@ use super::*;
 use crate::matrix::agent::{Agent, AgentCmd, AgentEvent};
 use crate::matrix::calls::Calls;
 use crate::matrix::direct::Door;
-use crate::matrix::fence::Unfenced;
 use crate::matrix::left::testing::BOB;
 use crate::matrix::outbox;
 use crate::matrix::rooms::tests::{
@@ -23,6 +22,7 @@ use crate::matrix::spaces::fake;
 use crate::matrix::{MatrixCmd, MatrixEvent};
 use crate::time::Instant;
 
+mod queues;
 mod server;
 mod worker;
 
@@ -103,6 +103,9 @@ async fn stage(
         Box::new(move |request| {
             if request.path.ends_with("/members") {
                 return Some(lists(asked.fetch_add(1, Ordering::SeqCst)));
+            }
+            if request.path.ends_with("/keys/query") {
+                return Some(fake::nobody_has_a_device(request));
             }
             if request.method == "PUT" && request.path.contains("/send/") {
                 let sent = json!({ "event_id": "$sent:localhost" });
@@ -461,8 +464,8 @@ async fn an_answer_worked_in_late_is_put_right_by_the_next() {
     assert!(late.known().awaited.is_empty());
 }
 
-/// The counts changed and nobody heard, as after a missed answer: whatever is written in the room
-/// that is open has them looked at first.
+/// The counts changed in an answer that was missed: whatever is written in the room after that has them
+/// looked at first.
 #[tokio::test(flavor = "multi_thread")]
 async fn whatever_is_written_in_an_open_room_goes_to_who_came_unheard() {
     let (server, room, late) =
@@ -470,7 +473,16 @@ async fn whatever_is_written_in_an_open_room_goes_to_who_came_unheard() {
     let client = room.client();
     let (timelines, mut events, _watches) =
         live_timelines_of(client.clone(), &crate::matrix::left::LeftRooms::default());
-    let mut timelines = timelines.with_late_members(late);
+    let people = outbox::People {
+        client: client.clone(),
+        devices: Default::default(),
+        members: late.clone(),
+    };
+    let (nobody, _) = crate::matrix::matrix_event_channel();
+    let keeper = outbox::Keeper::at_work(people, &[], nobody).await;
+    let session = keeper.outbox().session();
+    let late = late.telling(keeper.outbox());
+    let mut timelines = timelines.with_late_members(late.clone());
     timelines
         .handle(MatrixCmd::OpenRoom {
             room_id: ROOM.to_owned(),
@@ -506,6 +518,11 @@ async fn whatever_is_written_in_an_open_room_goes_to_who_came_unheard() {
     .enumerate()
     {
         client.sync_once(SyncSettings::default()).await.unwrap();
+        let before = session.borrow().list_no();
+        late.missed_some();
+        while session.borrow().list_no() == before {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
         timelines.handle(command).await;
         let sent = || {
             let asked = server.requests();
@@ -523,20 +540,19 @@ async fn whatever_is_written_in_an_open_room_goes_to_who_came_unheard() {
     }
 }
 
-/// The end of a poll does not wait in the send queue, and the queue may be held while the sync is
+/// The end of a poll does not wait in the send queue, and the room may be off while the sync is
 /// down: the list is asked for all the same.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_end_of_a_poll_asks_for_the_list_while_the_queue_is_held() {
-    let (server, room, mut late) =
+    let (server, room, late) =
         stage(true, 1, |_| fake::Reply::Json(list(&[(fake::ME, "join")]))).await;
-    // One that is never started.
-    let rooms = RoomListService::new(room.client()).await.unwrap();
-    late.list = Some(Arc::new(rooms));
     let (timelines, mut events, _watches) =
         live_timelines_of(room.client(), &crate::matrix::left::LeftRooms::default());
-    let mut timelines = timelines
-        .with_late_members(late.clone())
-        .with_door(Door::that_looks_at(late.clone()));
+    // (No sync ever answers in it.)
+    let session = outbox::ByHand::quick();
+    let (outbox, devices) = (session.outbox(), Default::default());
+    let door = Door::new(outbox, late.clone(), devices, Default::default());
+    let mut timelines = timelines.with_late_members(late).with_door(door);
     timelines
         .handle(MatrixCmd::OpenRoom {
             room_id: ROOM.to_owned(),
@@ -544,8 +560,6 @@ async fn the_end_of_a_poll_asks_for_the_list_while_the_queue_is_held() {
         })
         .await;
     timeline_where(&mut events, ROOM, 1, |_| true).await;
-    // The room was opened while the room list was up to date.
-    late.known().lists += 1;
     about_to_send(&room).await;
     let asked_before = lists_asked_for(&server);
     room.send_queue().set_enabled(false);
@@ -593,11 +607,12 @@ async fn a_call_is_not_declined_while_nothing_may_go_out() {
     let (server, room, _late) =
         stage(true, 1, |_| fake::Reply::Json(list(&[(fake::ME, "join")]))).await;
     for paused in [false, true] {
-        let door = Door::behind(&tokio::sync::watch::Sender::new(!paused));
+        let fence = tokio::sync::watch::Sender::new(!paused);
+        let session = outbox::ByHand::new(&fence, Duration::ZERO);
         if paused {
-            door.pause();
+            session.pause();
         }
-        let (mut calls, mut said) = calls_through(&room, door).await;
+        let (mut calls, mut said) = calls_through(&room, Door::of(&session)).await;
         let (began, from) = (Instant::now(), server.requests().len());
         calls.decline_call(ROOM.to_owned(), "$ring".to_owned());
         match said.recv().await {
@@ -618,19 +633,13 @@ async fn a_call_is_not_declined_while_nothing_may_go_out() {
 /// does not wait for the room list, but has the list of members asked for.
 #[tokio::test]
 async fn a_call_is_declined_at_once_and_the_list_asked_for_while_the_room_list_is_not_there() {
-    let (server, room, mut late) =
+    let (server, room, late) =
         stage(true, 1, |_| fake::Reply::Json(list(&[(fake::ME, "join")]))).await;
-    // One that is never started, and would be waited for longer than a decline may take.
-    let rooms = Arc::new(RoomListService::new(room.client()).await.unwrap());
-    let hour = Duration::from_secs(60 * 60);
-    late.list = Some(rooms.clone());
-    let door = Door::new(
-        Some((rooms, hour)),
-        late,
-        Default::default(),
-        Default::default(),
-        Unfenced::never(),
-    );
+    // The sync never answers, and would be waited for longer than a decline may take.
+    let fence = tokio::sync::watch::Sender::new(false);
+    let session = outbox::ByHand::new(&fence, Duration::from_secs(60 * 60));
+    let (outbox, devices) = (session.outbox(), Default::default());
+    let door = Door::new(outbox, late, devices, Default::default());
     let (mut calls, mut said) = calls_through(&room, door).await;
     calls.decline_call(ROOM.to_owned(), "$ring".to_owned());
     match said.recv().await {
@@ -721,7 +730,8 @@ async fn a_list_fetched_while_the_sync_is_down_is_not_held_against_older_counts(
     late.list = Some(Arc::new(rooms));
     room.mark_members_missing();
     for _ in 0..3 {
-        late.look(&room).await;
+        late.see_to(&room, 1, true).await;
+        late.compare(&room).await;
         about_to_send(&room).await;
         assert_eq!(lists_asked_for(&server), 2);
     }
@@ -863,10 +873,15 @@ async fn that_news_of_the_members_were_missed_is_told_to_the_owner_of_the_send_q
     let client = room.client();
     let (_fence, is_up) = tokio::sync::watch::channel(false);
     let (events, _events) = crate::matrix::matrix_event_channel();
-    let manner = outbox::Manner::new(Duration::from_secs(10), &[]).that_only_notes();
+    let manner = outbox::Manner::new(Duration::from_secs(10), &[]);
     let mut keeper = outbox::Keeper::new(client.clone(), is_up, events, manner).await;
     let mut session = keeper.outbox().session();
-    keeper.begin(client.clone(), outbox::AsksNobody, || {
+    let people = outbox::People {
+        client: client.clone(),
+        devices: Default::default(),
+        members: late.clone(),
+    };
+    keeper.begin(client.clone(), people, || {
         futures::stream::pending::<bool>()
     });
     let within = Duration::from_secs(5);

@@ -6,6 +6,7 @@ use std::sync::mpsc;
 use super::*;
 use crate::files::PickedFile;
 use crate::matrix::direct::Door;
+use crate::matrix::outbox::ByHand;
 use crate::matrix::rooms::stopped::{Held, with_a_slow_store};
 use crate::matrix::{BigUploadCmd, BigUploadState, OutgoingFile};
 use crate::picture_metadata::Metadata;
@@ -398,9 +399,9 @@ impl Stage {
     /// Something is written that waits for a while, and a big file is behind it.
     async fn a_big_file_waits(&mut self) {
         let held = Duration::from_millis(1000);
-        self.timelines.late_members.hold_next(held);
+        self.timelines.lanes.hold_next(held);
         self.timelines.handle_in_session(says("first this")).await;
-        // (It is the first to be looked at the room for.)
+        // (It is the first that gets there.)
         tokio::time::sleep(Duration::from_millis(50)).await;
         self.timelines.handle_in_session(begins(1)).await;
         self.uploaded(1).await;
@@ -451,14 +452,14 @@ impl Stage {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_big_file_is_not_uploaded_while_the_session_is_paused() {
     let mut stage = Stage::open().await;
-    let door = Door::default();
-    door.pause();
-    stage.timelines = stage.timelines.with_door(door.clone());
+    let session = ByHand::quick();
+    session.pause();
+    stage.timelines = stage.timelines.with_door(Door::of(&session));
     stage.timelines.handle_in_session(begins(1)).await;
     tokio::time::sleep(LONG).await;
     let upload = |request: &fake::Request| request.path.ends_with("/media/v3/upload");
     assert!(!stage.server.requests().iter().any(upload));
-    door.resume(1);
+    session.resume();
     stage.uploaded(1).await;
     assert_eq!(stage.upload_ends().await, (1, BigUploadState::Sent));
 }

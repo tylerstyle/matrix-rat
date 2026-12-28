@@ -78,6 +78,20 @@ impl Session {
         }
     }
 
+    /// Where there is no session to speak of: nothing was missed, and nobody waits for anything.
+    pub(in crate::matrix::outbox) fn of_nobody() -> Self {
+        Self {
+            patience: Duration::ZERO,
+            over: false,
+            paused: false,
+            sync: Sync::Up,
+            list: List::Fresh,
+            outage: 0,
+            list_no: 0,
+            silent: 0,
+        }
+    }
+
     /// This one takes the place of `before`, whose rules broke down. Its numbers go on above those: who
     /// was asked by one of them remembers it, and does nothing when the same number comes again.
     pub(super) fn counts_on_from(&mut self, before: &Self) {
@@ -85,12 +99,23 @@ impl Session {
         self.list_no = before.list_no + 1;
     }
 
-    pub(in crate::matrix) fn is_over(&self) -> bool {
+    pub(in crate::matrix::outbox) fn is_over(&self) -> bool {
         self.over
     }
 
+    pub(in crate::matrix) fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    /// See [`Self::outage`], the field: whoever was asked for by this number has nothing new to tell
+    /// until it rises.
     pub(in crate::matrix) fn outage(&self) -> u64 {
         self.outage
+    }
+
+    /// See [`Self::list_no`], the field.
+    pub(in crate::matrix) fn list_no(&self) -> u64 {
+        self.list_no
     }
 
     /// What holds every room, for as long as it takes.
@@ -103,6 +128,24 @@ impl Session {
             Some(Hold::Paused)
         } else {
             None
+        }
+    }
+
+    /// Until when somebody who waits since `since` has to wait at `now`, until it is known again who is
+    /// in which room. `None`: not at all.
+    pub(in crate::matrix) fn waits_for_the_list(
+        &self,
+        now: Instant,
+        since: Instant,
+    ) -> Option<Instant> {
+        match self.held_for_the_list(now, Some(since))? {
+            Hold::Down { until } | Hold::List { until } => Some(until),
+            // (Not among what is waited for here.)
+            Hold::Over
+            | Hold::Fenced
+            | Hold::Paused
+            | Hold::Failed { .. }
+            | Hold::People { .. } => None,
         }
     }
 
@@ -131,7 +174,7 @@ impl Session {
     }
 
     /// Whether anybody waits for an answer about devices, in this outage.
-    pub(super) fn waits_for_devices(&self) -> bool {
+    pub(in crate::matrix) fn waits_for_devices(&self) -> bool {
         self.silent < self.outage
     }
 

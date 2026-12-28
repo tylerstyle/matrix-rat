@@ -7,8 +7,8 @@ use std::sync::atomic::AtomicBool;
 use super::*;
 use crate::files::PickedFile;
 use crate::matrix::big_upload::take_interrupted;
-use crate::matrix::late_members::LateMembers;
-use crate::matrix::{BigUploadCmd, BigUploadState, MatrixHandle, Unfenced};
+use crate::matrix::outbox::Outbox;
+use crate::matrix::{BigUploadCmd, BigUploadState, MatrixHandle};
 use crate::picture_metadata::Metadata;
 
 /// What became of the file.
@@ -54,9 +54,8 @@ async fn stopped_after(pieces: usize, crash: bool, root: &Path) -> Ended {
     let (mut stage, _asked) = opened(root, limits).await;
     // The message waits until the file is with the server.
     let (handle, _commands) = MatrixHandle::for_test();
-    let lanes = &mut stage.timelines.lanes;
-    lanes.set_late_members(LateMembers::fenced_by(handle.fenced.clone()));
-    lanes.set_unfenced(Unfenced::of(&handle.fence_is_up));
+    let outbox = Outbox::nobody_behind(handle.fence_is_up.subscribe());
+    stage.timelines.lanes.set_outbox(outbox);
     handle.arm_write_fence();
     stage.timelines.handle_in_session(begins()).await;
     let uploaded = async {

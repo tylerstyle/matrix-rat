@@ -27,8 +27,6 @@ pub enum Step {
     Reading(String),
     /// This tab may not write now: another one does.
     Fence,
-    /// Who is in the room.
-    Members,
     /// Something else is being changed in the room's send queue.
     Earlier,
     /// It is being written.
@@ -44,7 +42,6 @@ impl std::fmt::Debug for Step {
             Self::Metadata => "Metadata",
             Self::Reading(_) => "Reading",
             Self::Fence => "Fence",
-            Self::Members => "Members",
             Self::Earlier => "Earlier",
             Self::Writing => "Writing",
         })

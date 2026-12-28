@@ -14,11 +14,11 @@ use tokio::sync::{Semaphore, watch};
 use crate::files::{BrowserThumbnail, PickedFile, VideoMeta};
 use crate::matrix::big_upload::{BigUploads, Started};
 use crate::matrix::direct::Door;
-use crate::matrix::fence::Unfenced;
 use crate::matrix::lanes::Lanes;
 use crate::matrix::late_devices::LateDevices;
 use crate::matrix::late_members::LateMembers;
 use crate::matrix::left::LeftRooms;
+use crate::matrix::outbox::ByHand;
 use crate::matrix::spaces::fake;
 use crate::matrix::{BigUploadState, MatrixEvent, MatrixEventRx, matrix_event_channel};
 use crate::movie::tests::iphone_mov;
@@ -38,6 +38,7 @@ struct Stage {
     timeline: Arc<Timeline>,
     lanes: Lanes,
     door: Door,
+    session: Arc<ByHand>,
     fence: watch::Sender<bool>,
     left: LeftRooms,
     uploads: BigUploads,
@@ -50,18 +51,18 @@ impl Stage {
     /// `happens` is told of each request for the file, and may have an answer to it. Otherwise the
     /// room is not encrypted, and the server takes everything.
     async fn new(
-        happens: impl Fn(&fake::Request, &Door) -> Option<fake::Reply> + Send + Sync + 'static,
+        happens: impl Fn(&fake::Request, &ByHand) -> Option<fake::Reply> + Send + Sync + 'static,
     ) -> Self {
         let (fence, left) = (watch::Sender::new(false), LeftRooms::default());
+        let session = Arc::new(ByHand::new(&fence, Duration::ZERO));
         let door = Door::new(
-            None,
+            session.outbox(),
             LateMembers::default(),
             LateDevices::default(),
             left.clone(),
-            Unfenced::of(&fence),
         );
         let is_open = Arc::new(AtomicBool::new(false));
-        let (at, open) = (door.clone(), is_open.clone());
+        let (at, open) = (session.clone(), is_open.clone());
         let answer = move |request: &fake::Request| {
             let path = request.path.as_str();
             if !open.load(Ordering::SeqCst) {
@@ -98,10 +99,11 @@ impl Stage {
         Self {
             before: server.requests().len(),
             uploads: BigUploads::new(client, events_tx.clone()),
-            lanes: Lanes::new(events_tx, Default::default(), Default::default()),
+            lanes: Lanes::new(events_tx, session.outbox(), Default::default()),
             server,
             timeline,
             door,
+            session,
             fence,
             left,
             events,
@@ -174,19 +176,19 @@ impl Stage {
 /// and while the bytes go up. The file goes when all that is over.
 #[tokio::test]
 async fn a_big_file_waits_for_the_end_of_a_pause() {
-    let pauses = |request: &fake::Request, door: &Door| {
+    let pauses = |request: &fake::Request, session: &ByHand| {
         if request.path.contains(ASKS) || request.path.contains(UPLOAD) {
-            door.pause();
+            session.pause();
         }
         None
     };
     let mut stage = Stage::new(pauses).await;
-    stage.door.pause();
+    stage.session.pause();
     stage.start().await;
-    for (starts, so_far) in [(1, (0, 0)), (2, (1, 0)), (3, (1, 1))] {
+    for so_far in [(0, 0), (1, 0), (1, 1)] {
         stage.waits().await;
         assert_eq!((stage.asked(ASKS), stage.asked(UPLOAD)), so_far);
-        stage.door.resume(starts);
+        stage.session.resume();
     }
     assert_eq!(stage.ends_soon().await, BigUploadState::Sent);
     assert_eq!((stage.asked(ASKS), stage.asked(UPLOAD)), (1, 2));
@@ -199,7 +201,7 @@ async fn whether_the_room_of_a_big_file_is_encrypted_is_asked_again_after_the_wr
     let way = Arc::new(Semaphore::new(0));
     let (held, first) = (way.clone(), AtomicBool::new(true));
     // (It says otherwise later, so that it can be told which of the answers was heard.)
-    let holds = move |request: &fake::Request, _: &Door| {
+    let holds = move |request: &fake::Request, _: &ByHand| {
         let encrypted = r#"{"algorithm":"m.megolm.v1.aes-sha2"}"#.to_owned();
         let holds = request.path.contains(ASKS) && first.swap(false, Ordering::SeqCst);
         holds.then(|| fake::Reply::Held(held.clone(), encrypted))
@@ -228,22 +230,22 @@ async fn whether_the_room_of_a_big_file_is_encrypted_is_asked_again_after_the_wr
 #[tokio::test]
 async fn nothing_is_done_for_a_big_file_whose_room_was_left_while_it_waited() {
     for waits_after in [None, Some(ASKS), Some(UPLOAD)] {
-        let pauses = move |request: &fake::Request, door: &Door| {
+        let pauses = move |request: &fake::Request, session: &ByHand| {
             if waits_after.is_some_and(|after| request.path.contains(after)) {
-                door.pause();
+                session.pause();
             }
             None
         };
         let mut stage = Stage::new(pauses).await;
         if waits_after.is_none() {
-            stage.door.pause();
+            stage.session.pause();
         }
         stage.start().await;
         stage.waits().await;
         assert_eq!(waits_after.is_none(), stage.asked("") == 0);
         let before = stage.server.requests().len();
         stage.left.mark(stage.timeline.room().room_id());
-        stage.door.resume(1);
+        stage.session.resume();
         let gone = "you are not in this room any more".to_owned();
         let label = format!("{waits_after:?}");
         assert_eq!(
