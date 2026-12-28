@@ -1201,7 +1201,7 @@ def _is_test_only_cfg(attrs: str) -> bool:
         if c == "test" or _TEST_OR_FUZZ_ANY_RE.fullmatch(c):
             return True
         if c.startswith("all(") and c.endswith(")"):
-            inner = re.sub(r"not\([^)]*\)", "", c[4:-1])
+            inner = re.sub(r"(?:not|any)\([^)]*\)", "", c[4:-1])
             if re.search(r"\btest\b", inner):
                 return True
     return False
@@ -1325,6 +1325,8 @@ class BundledFontGlyphTests(unittest.TestCase):
                 'mod fuzz_only;\n'
                 '#[cfg(any(test, target_family = "wasm"))]\n'
                 'mod wasm_prod;\n'
+                '#[cfg(all(any(test, target_family = "wasm"), unix))]\n'
+                'mod wasm_or_test_unix;\n'
                 '#[cfg(test)]\n'
                 'mod tests;\n',
                 encoding="utf-8",
@@ -1363,9 +1365,13 @@ class BundledFontGlyphTests(unittest.TestCase):
             )
             (ui_dir / "fuzz_only.rs").write_text('const NOPE3: &str = "☤";\n', encoding="utf-8")
             (ui_dir / "wasm_prod.rs").write_text('const WASM: &str = "◉";\n', encoding="utf-8")
+            (ui_dir / "wasm_or_test_unix.rs").write_text(
+                'const WASM_UNIX: &str = "◎";\n',
+                encoding="utf-8",
+            )
 
             glyphs = scan_ui_non_ascii_glyphs(ui_dir)
-            self.assertEqual(glyphs, {"┊", "◈", "◇", "◉"})
+            self.assertEqual(glyphs, {"┊", "◈", "◇", "◉", "◎"})
 
     def test_bundled_fonts_cover_ui_glyphs(self) -> None:
         fonts_dir = REPO_ROOT / "web" / "assets" / "fonts"
