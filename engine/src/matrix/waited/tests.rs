@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::atomic::AtomicUsize;
 
 use matrix_sdk::ruma::UInt;
@@ -1073,7 +1074,7 @@ async fn where_not_all_rooms_could_be_asked_nobody_knows_what_waits() {
 fn a_draft_comes_back_for_certain_where_there_is_room_for_all() {
     let thread = |n: usize| place(ROOM, Some(&format!("$root{n}:localhost")));
     let mut list = List::default();
-    for n in 0..SURE_PLACES {
+    for n in 0..MAX_PLACES {
         list.add(&thread(n));
     }
     assert!(comes_back(&list, &thread(0), "short"));
@@ -1092,8 +1093,30 @@ fn a_draft_comes_back_for_certain_where_there_is_room_for_all() {
         ..Found::default()
     });
     assert!(back.untold.unsent.is_empty() && back.texts.len() == 1);
-    list.add(&thread(SURE_PLACES));
+    list.add(&thread(MAX_PLACES));
     assert!(!comes_back(&list, &thread(0), "short"));
+}
+
+/// Texts wait in as many rooms as can be, and as many others have a draft: all of them come back,
+/// and one more of either keeps none of the other out.
+#[test]
+fn what_waited_and_the_drafts_do_not_take_each_others_room() {
+    let of = |kind: &str, most: usize| -> Vec<(Place, String)> {
+        let place = |n: usize| place(&format!("!{kind}{n}:x"), None);
+        (0..most).map(|n| (place(n), kind.to_owned())).collect()
+    };
+    for (waited, drafts, counted) in [(0, 0, 0), (1, 0, 1), (0, 1, 1)] {
+        let back = Back::of(Found {
+            texts: of("waited", MAX_PLACES + waited),
+            drafts: of("draft", MAX_PLACES + drafts),
+            ..Found::default()
+        });
+        assert_eq!(back.untold.unsent.texts, counted);
+        for kind in ["waited", "draft"] {
+            let its = back.texts.iter().filter(|(_, text)| text == kind);
+            assert_eq!(its.count(), MAX_PLACES, "{kind}");
+        }
+    }
 }
 
 /// Of drafts there may be as many, and each may be as long, as what comes back is allowed to be.
@@ -1220,22 +1243,28 @@ async fn what_many_sessions_leave_for_one_room_is_bounded() {
 async fn no_more_rooms_than_so_many_get_a_draft_and_the_rest_is_counted() {
     let folder = Folder::new("rooms");
     let room = |n: usize| format!("!room{n}:localhost");
-    let half = MAX_PLACES / 2 + 10;
-    for (at, rooms) in [(1, half..2 * half), (2, 0..half)] {
+    let third = MAX_NOTED / 3 + 7;
+    for at in 1..=3 {
         let mut old = folder.old(at, ME).await;
-        for n in rooms {
-            old.text(&room(n), "hello").await;
+        for n in 0..third {
+            old.text(&room((3 - at) * third + n), "hello").await;
         }
     }
     let client = session_in(&[]).await;
     let untold = takes(&client, &folder).await.expect("it is told");
     assert_eq!((untold.texts.len(), untold.unsent.texts), (MAX_PLACES, 20));
+    let texts: usize = untold.texts.iter().map(|(_, texts)| texts).sum();
+    assert_eq!(texts, MAX_NOTED);
+    // (Of each the app has to know that something came back there.)
+    let named = untold.texts.iter().map(|(place, _)| place);
+    let named: HashSet<&Place> = named.chain(&untold.drafts).collect();
+    assert_eq!(named.len(), MAX_NOTED);
     let places = read_note(client.state_store()).await.unwrap().places;
-    assert_eq!(places.len(), MAX_PLACES);
+    assert_eq!(places.len(), MAX_NOTED);
 
     told(&client, &AtomicBool::new(false)).await;
     sends_draft(&client, &room(0)).await;
-    folder.old(3, ME).await.text(ROOM, "one more").await;
+    folder.old(4, ME).await.text(ROOM, "one more").await;
     let untold = takes(&client, &folder).await.expect("it is told");
     assert_eq!((untold.texts.len(), untold.unsent.texts), (1, 0));
     assert_eq!(draft(&client, ROOM, None).await, "one more");
@@ -1243,35 +1272,61 @@ async fn no_more_rooms_than_so_many_get_a_draft_and_the_rest_is_counted() {
     assert!(!places.contains(&place(&room(0), None)) && places.contains(&place(ROOM, None)));
 }
 
+/// A draft that came back and is gone since leaves the whole note: so there are never more that the
+/// app is still to hear of than there are places.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_draft_that_is_gone_leaves_the_whole_note() {
+    let folder = Folder::new("leaves");
+    let client = session_in(&[ROOM, OTHER]).await;
+    keeps_draft(&client, ROOM, "begun").await;
+    let both = vec![place(ROOM, None), place(OTHER, None)];
+    let mut note = Note {
+        places: both.clone(),
+        untold: Some(Untold {
+            drafts: both,
+            ..Untold::default()
+        }),
+        ..Note::default()
+    };
+    let stores = failing(&client, &folder);
+    note.forget_empty(&stores).await.unwrap();
+    assert_eq!(note.places, [place(ROOM, None)]);
+    assert!(note.untold.unwrap().drafts == note.places);
+}
+
 /// The longest note there can be is one that is read again: ids are 255 bytes at most, each of
 /// which may be one that JSON writes as six.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_longest_note_is_read_again() {
     let client = session_in(&[]).await;
-    let id = |n: usize| format!("{n:03}{}", "\u{1}".repeat(252));
-    let places: Vec<Place> = (0..MAX_PLACES).map(|n| (id(n), Some(id(n)))).collect();
+    let id = |n: usize| format!("{n:04}{}", "\u{1}".repeat(251));
+    let thread = |n: usize| (id(n), Some(id(n)));
     let mut note = Note::default();
     let mut untold = Untold::default();
-    for place in &places {
-        untold.count(place.clone(), 1);
+    for n in 0..MAX_PLACES {
+        untold.count(thread(n), 1);
     }
     // Whatever was not told adds up, over many sessions.
-    untold.count(("!one more".to_owned(), None), 2);
-    assert_eq!(
-        (untold.texts.len(), untold.texts[MAX_PLACES - 1].1),
-        (MAX_PLACES, 3)
-    );
+    untold.count(thread(MAX_PLACES), usize::MAX - 1);
+    assert_eq!(untold.texts.len(), MAX_PLACES);
+    assert_eq!(untold.texts[MAX_PLACES - 1].1, usize::MAX);
+    assert!(untold.drafts == [thread(MAX_PLACES)]);
+    for n in 0..2 * MAX_NOTED {
+        untold.only_a_draft(&thread(n));
+    }
+    assert_eq!(untold.drafts.len(), MAX_NOTED);
     note.untold = Some(untold);
-    note.places = places;
+    note.places = (0..MAX_NOTED).map(thread).collect();
     // (A name is the device's, and the number of its folder.)
+    note.rest = (0..MAX_TAKEN * 2).map(|n| (id(n), id(n))).collect();
     note.takes((0..MAX_TAKEN * 2).map(id));
     note.takes((0..3).map(id));
-    assert_eq!(note.taken.len(), MAX_TAKEN);
+    assert_eq!((note.taken.len(), note.rest.len()), (MAX_TAKEN, MAX_TAKEN));
     assert_eq!(note.taken[..3], [id(0), id(1), id(2)]);
 
     let store = client.state_store();
     write_note(store, &note).await.unwrap();
-    assert_eq!(read_note(store).await.unwrap().places.len(), MAX_PLACES);
+    assert_eq!(read_note(store).await.unwrap().places.len(), MAX_NOTED);
 
     // One that could not be read is not written: the one before stays.
     note.taken = vec!["x".repeat(MAX_NOTE_BYTES)];

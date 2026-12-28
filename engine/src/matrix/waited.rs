@@ -63,9 +63,13 @@ use crate::time::Instant;
 
 /// Where the [`Note`] is kept in the store of the session that took the texts.
 const NOTE: &[u8] = b"matrix-rat.waited";
-/// The most of the note that is written and read: more than it can hold with [`MAX_PLACES`],
-/// even if every byte of their ids (255 at most) is one that JSON writes as six.
-const MAX_NOTE_BYTES: usize = 4 * 1024 * 1024;
+/// The most of the note that is written and read: more than it can hold, even if every byte of the
+/// ids (255 at most) is one that JSON writes as six. A place has two of them, which makes 3 KiB.
+/// It is there up to 2,500 times: [`MAX_NOTED`] places, as many whose draft was not told yet, and
+/// [`MAX_PLACES`] whose texts were not. The names of stores ([`MAX_TAKEN`]) and of rooms beside
+/// them are less than another 0.5 MiB.
+/// (A build before 1.9.5 reads 4 MiB, which no ids of a real server come near.)
+const MAX_NOTE_BYTES: usize = 10 * 1024 * 1024;
 /// The most text of an old store that comes back into one draft, in bytes: no message can be
 /// longer than this. Texts past it are counted.
 const MAX_DRAFT: usize = 64 * 1024;
@@ -73,12 +77,12 @@ const MAX_DRAFT: usize = 64 * 1024;
 const MAX_WHOLE: usize = 4 * MAX_DRAFT;
 /// The longest draft that comes back whatever waited above it.
 const MAX_SURE: usize = MAX_WHOLE - MAX_DRAFT - 2;
-/// The most rooms and threads that get a draft, of all old stores together. Texts for others
-/// are counted.
+/// The most rooms and threads of an old store whose texts come back, and the most whose drafts do.
+/// Each has a limit of its own, so that neither keeps the other out: the app relies on the drafts
+/// ([`comes_back`]). What is for others is counted.
 const MAX_PLACES: usize = 500;
-/// With no more drafts than this on its list there is room for all of them in the next store,
-/// beside the places where something waited.
-const SURE_PLACES: usize = MAX_PLACES - 100;
+/// The most places in the note, of all old stores together: all of one, whatever it has.
+const MAX_NOTED: usize = 2 * MAX_PLACES;
 /// The most names of old stores in the note, two for each. Not half of them can be there at once
 /// (`storage::ASIDE_MOST`, `record::PREVIOUS_MOST`): the oldest names are of no more use.
 const MAX_TAKEN: usize = 100;
@@ -101,9 +105,10 @@ const LOOK_INTO_ROOMS: Duration = Duration::from_secs(1);
 pub(crate) type Place = (String, Option<String>);
 
 /// Whether `text`, stored as the draft of `place` in a session that has ended, is a draft in the
-/// next one for certain, by what is `listed` in its store.
+/// next one for certain, by what is `listed` in its store. (That store is looked into before any
+/// older one, and the places on its list before any others.)
 pub(super) fn comes_back(listed: &List, place: &Place, text: &str) -> bool {
-    text.len() <= MAX_SURE && listed.names(place) && listed.len() <= SURE_PLACES
+    text.len() <= MAX_SURE && listed.names(place) && listed.len() <= MAX_PLACES
 }
 
 /// What the user is told of what waited, after [`MatrixEvent::CaughtUp`]. The app says it and
@@ -146,8 +151,8 @@ pub struct Unsent {
     pub polls: usize,
     pub stickers: usize,
     pub others: usize,
-    /// Texts there was no more room for ([`MAX_DRAFT`], [`MAX_WHOLE`], [`MAX_PLACES`]). Their
-    /// old store has them still.
+    /// Texts there was no more room for ([`MAX_DRAFT`], [`MAX_WHOLE`], [`MAX_PLACES`],
+    /// [`MAX_NOTED`]). Their old store has them still.
     pub texts: usize,
 }
 
@@ -225,6 +230,7 @@ impl Note {
             }
         }
         self.taken.truncate(MAX_TAKEN);
+        self.rest.retain(|name, _| self.taken.contains(name));
     }
 
     /// Forgets the places whose draft was sent or deleted since.
@@ -233,6 +239,9 @@ impl Note {
             if !stores.draft(&place).await?.trim().is_empty() {
                 self.places.push(place);
             }
+        }
+        if let Some(untold) = &mut self.untold {
+            untold.drafts.retain(|place| self.places.contains(place));
         }
         Ok(())
     }
@@ -257,29 +266,30 @@ impl Untold {
         self.texts.is_empty() && self.unsent.is_empty() && self.drafts.is_empty()
     }
 
+    /// (All of them are among [`Note::places`].)
     fn only_a_draft(&mut self, place: &Place) {
         let known = self.texts.iter().any(|(other, _)| other == place);
-        if !known && !self.drafts.contains(place) && !self.is_full() {
+        if !known && !self.drafts.contains(place) && self.drafts.len() < MAX_NOTED {
             self.drafts.push(place.clone());
         }
     }
 
-    fn is_full(&self) -> bool {
-        self.texts.len() + self.drafts.len() >= MAX_PLACES
-    }
-
     fn count(&mut self, place: Place, more: usize) {
-        self.drafts.retain(|other| *other != place);
-        let at = self.texts.iter().position(|(other, _)| *other == place);
-        let last = self.texts.len().checked_sub(1);
-        match at.or(last.filter(|_| self.is_full())) {
-            Some(at) => self.texts[at].1 = self.texts[at].1.saturating_add(more),
-            None => self.texts.push((place, more)),
+        if let Some((_, texts)) = self.texts.iter_mut().find(|(other, _)| *other == place) {
+            *texts = texts.saturating_add(more);
+        } else if self.texts.len() < MAX_PLACES {
+            self.drafts.retain(|other| *other != place);
+            self.texts.push((place, more));
+        } else if let Some((_, rest)) = self.texts.last_mut() {
+            *rest = rest.saturating_add(more);
+            // (That something came back there the app has to know all the same.)
+            self.only_a_draft(&place);
         }
     }
 
     /// What was to go into the draft of `place` has no room there.
     fn has_no_room(&mut self, place: &Place) {
+        self.drafts.retain(|other| other != place);
         let at = self.texts.iter().position(|(other, _)| other == place);
         let texts = at.map_or(0, |at| self.texts.remove(at).1);
         // (A draft that had come back before, and was told then, is one, too.)
@@ -464,14 +474,14 @@ async fn put_all(
     let names = [name.to_owned(), only_drafts_of(name)];
     next.takes(names.into_iter().chain(before));
     let Back { texts, mut untold } = Back::of(found);
-    if next.places.len() + texts.len() > MAX_PLACES {
+    if next.places.len() + texts.len() > MAX_NOTED {
         next.forget_empty(stores).await?;
     }
     let mut writes = Vec::new();
     for (place, text) in texts {
         let there = stores.draft(&place).await?;
         let noted = next.places.contains(&place);
-        let room = noted || next.places.len() < MAX_PLACES;
+        let room = noted || next.places.len() < MAX_NOTED;
         let Some(whole) = with_above(&there, &text).filter(|_| room) else {
             untold.has_no_room(&place);
             continue;
@@ -845,7 +855,8 @@ impl Back {
         back.untold.unsent.add(&found.unsent);
         let mut waited: Vec<(Place, String)> = Vec::new();
         for (place, text) in found.texts {
-            match back.put_below(&place, &text, MAX_DRAFT) {
+            let room = back.texts.len() < MAX_PLACES;
+            match back.put_below(&place, &text, room, MAX_DRAFT) {
                 true => {
                     back.untold.count(place.clone(), 1);
                     waited.push((place, text));
@@ -857,19 +868,23 @@ impl Back {
             back = Self::default();
         }
         // A draft is what the user goes on with: below what they had sent already.
+        let mut drafts = 0;
         for (place, text) in found.drafts {
             let text = without_waiting(&waited, &place, &text);
-            if !text.trim().is_empty() && !back.put_below(&place, text, MAX_WHOLE) {
-                back.untold.unsent.count(Kind::Text);
+            if text.trim().is_empty() {
+                continue;
+            }
+            match back.put_below(&place, text, drafts < MAX_PLACES, MAX_WHOLE) {
+                true => drafts += 1,
+                false => back.untold.unsent.count(Kind::Text),
             }
         }
         back
     }
 
-    /// Puts `text` below what `place` has, as long as that is not longer than `most` then. False
-    /// if there is no room for it.
-    fn put_below(&mut self, place: &Place, text: &str, most: usize) -> bool {
-        let places = self.texts.len();
+    /// Puts `text` below what `place` has, as long as that is not longer than `most` then; if it
+    /// has nothing yet, only where there is `room` for another place. False if it does not fit.
+    fn put_below(&mut self, place: &Place, text: &str, room: bool, most: usize) -> bool {
         match self.texts.iter_mut().find(|(other, _)| other == place) {
             Some((_, above)) => {
                 let text = not_first(text);
@@ -879,7 +894,7 @@ impl Back {
                 above.push_str("\n\n");
                 above.push_str(text);
             }
-            None if places >= MAX_PLACES || text.len() > most => return false,
+            None if !room || text.len() > most => return false,
             None => self.texts.push((place.clone(), text.to_owned())),
         }
         true
