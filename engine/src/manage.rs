@@ -5,6 +5,8 @@
 // cannot panic inside a letter, not sliced; a slice that is sure to fit says why.
 #![cfg_attr(not(test), warn(clippy::string_slice))]
 
+use std::collections::HashMap;
+
 use matrix_sdk::ruma::matrix_uri::MatrixId;
 use matrix_sdk::ruma::{EventId, MatrixToUri, MatrixUri, RoomAliasId, RoomId, ServerName, UserId};
 
@@ -2460,6 +2462,9 @@ pub struct InfoPopup {
     pub busy: Option<&'static str>,
     /// Which answer ends `busy`.
     pub pending: Option<Pending>,
+    /// By room of this space: the number of the newest request known here to suggest it, or
+    /// no longer.
+    pub suggested: HashMap<String, u64>,
     /// A row to select once it is there: some only exist when the details are in.
     pub wanted: Option<InfoRow>,
     /// Counts replacements of the room details so the row list knows when to rebuild.
@@ -2506,6 +2511,7 @@ impl InfoPopup {
             guests: Asked::default(),
             busy: None,
             pending: None,
+            suggested: HashMap::new(),
             wanted: None,
             details_rev: 0,
             rows_cache: std::cell::RefCell::new(None),
@@ -2796,8 +2802,19 @@ impl InfoPopup {
             .map_or(&[], |space| space.children.as_slice())
     }
 
-    /// The room `child_id` of this space is suggested from now on, or no longer.
-    pub fn suggest(&mut self, child_id: &str, on: bool) {
+    /// The server answered `request`: `taken`, and then the room `child_id` of this space is
+    /// suggested from now on, or no longer. Not if something newer is known of that room: the
+    /// answer to what an earlier window on the space asked for may come after it.
+    pub fn suggest(&mut self, request: u64, child_id: &str, on: bool, taken: bool) {
+        let newest = self.suggested.get(child_id).copied().unwrap_or_default();
+        if request < newest {
+            return;
+        }
+        if !taken {
+            self.suggested.remove(child_id);
+            return;
+        }
+        self.suggested.insert(child_id.to_owned(), request);
         let space = self.details.as_mut().and_then(|it| it.space.as_mut());
         let children = space.map_or(&mut [][..], |space| &mut space.children[..]);
         if let Some(child) = children.iter_mut().find(|child| child.room_id == child_id) {
