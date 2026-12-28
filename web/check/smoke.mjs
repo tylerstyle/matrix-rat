@@ -4985,50 +4985,6 @@ if (part("viewport")) {
     narrowSb.visible && narrowSb.widthCells === 6 && narrowSb.heightRows === 3,
     `${sizeNote(narrowG)}, line=${JSON.stringify(narrowKb.line)}, arrows=${JSON.stringify(narrowKb.arrowWidths)}/${JSON.stringify(narrowKb.arrowGaps)}, sendBlock=${narrowSb.widthCells}x${narrowSb.heightRows}`);
 
-  // A finger on the key bar comes to the app as the key it stands for, not as a click. Two quick
-  // taps on ↵ ask, and answer nothing; one more a moment later is the answer. (The demo leaves no
-  // room, but its question is closed by a yes.)
-  await page.pressBar("palette", 141);
-  await page.waitText("Command palette", 5000);
-  await page.cmd("Input.insertText", { text: "room info" });
-  await sleep(150);
-  await page.key("Enter", "Enter", 13);
-  const infoOpen = await page.waitText("Room info", 5000);
-  await page.key("End", "End", 35);
-  await page.waitText("Leave room", 5000);
-  const leavePt = await page.find("Leave room");
-  if (leavePt) await page.tap(leavePt[0], leavePt[1], 142);
-  const rowAsks = await page.waitText("Tap again", 5000);
-  // (The arrows take the question back and leave the row as it was, selected.)
-  await page.pressBar("up", 143);
-  await page.pressBar("down", 144);
-  const takenBack = await page.waitGone("Tap again", 5000);
-  await sleep(800);
-  const enterPt = (await page.keybarState()).keys.enter;
-  let doubleTap = { ms: Infinity, asks: false };
-  // On a busy machine the taps may come too far apart to be a double tap: then once more.
-  for (let i = 0; i < 5 && infoOpen && rowAsks && takenBack && doubleTap.ms > 600; i++) {
-    if (i > 0) {
-      await page.pressBar("up", 145);
-      await page.pressBar("down", 146);
-      await sleep(800);
-    }
-    const from = Date.now();
-    await page.tap(enterPt[0], enterPt[1], 147);
-    await sleep(60);
-    await page.tap(enterPt[0], enterPt[1], 148);
-    const ms = Date.now() - from;
-    await sleep(200);
-    doubleTap = { ms, asks: (await page.text()).includes("Tap again") };
-  }
-  await sleep(800);
-  const stillAsks = (await page.text()).includes("Tap again");
-  await page.tap(enterPt[0], enterPt[1], 149);
-  const answered = await page.waitGone("Tap again", 5000);
-  ok("phone key bar: two quick taps by finger on ↵ only ask before a room is left, one more a moment later answers",
-    infoOpen && rowAsks && takenBack && doubleTap.ms <= 600 && doubleTap.asks && stillAsks && answered,
-    JSON.stringify({ infoOpen, rowAsks, takenBack, doubleTap, stillAsks, answered }));
-
   // Safe-area insets (Emulation.setSafeAreaInsetsOverride): #term lies inside the insets,
   // #bar and #overlay clear the top/side/bottom insets, #field.mr-field-overlay stays on
   // the composer's grid cells, and tapping a room still selects the right room.
@@ -7031,12 +6987,14 @@ if (part("kb")) {
   await kb.key("Escape", "Escape", 27);
   await kb.waitGone("Question", 5000);
   const isProse = (f) => f.autocorrect === "on" && f.spellcheck === "true" && f.autocapitalize === "sentences";
-  ok("OnePlus O5: a tap on a field's label (Create a room: Topic, Name; the poll: Answer 1, Question) focuses #field-line with prose attrs",
+  // A name is not corrected: a keyboard does that at Enter, unseen.
+  const isName = (f) => f.autocorrect === "off" && f.spellcheck === "false" && f.autocapitalize === "sentences";
+  ok("OnePlus O5: a tap on a field's label (Create a room: Topic, Name; the poll: Answer 1, Question) focuses #field-line with prose attrs, those of a name for Name",
     o5Room && o5Topic.blurred && o5Topic.active === "field-line" && o5Topic.placeholder === "Topic" && isProse(o5Topic) &&
-    o5Name.blurred && o5Name.active === "field-line" && o5Name.placeholder === "Name" && isProse(o5Name) &&
+    o5Name.blurred && o5Name.active === "field-line" && o5Name.placeholder === "Name" && isName(o5Name) &&
     o5Poll && o5Answer.blurred && o5Answer.active === "field-line" && o5Answer.placeholder === "Answer" && isProse(o5Answer) &&
     o5Question.blurred && o5Question.active === "field-line" && o5Question.placeholder === "Question" && isProse(o5Question),
-    `topic=${o5Topic.active}/${o5Topic.placeholder}/${o5Topic.autocorrect}, name=${o5Name.active}/${o5Name.placeholder}, answer=${o5Answer.active}/${o5Answer.placeholder}, question=${o5Question.active}/${o5Question.placeholder}`);
+    `topic=${o5Topic.active}/${o5Topic.placeholder}/${o5Topic.autocorrect}, name=${o5Name.active}/${o5Name.placeholder}/${o5Name.autocorrect}, answer=${o5Answer.active}/${o5Answer.placeholder}, question=${o5Question.active}/${o5Question.placeholder}`);
 
   // Fix 1 (Report C): at OnePlus geometry (384x725, 15px, 41 cols, 25-col composer box),
   // a full 25-char line "Select these words please" must NOT wrap onto line 2 or scroll
@@ -28150,6 +28108,29 @@ if (sessionUrl && part("new-chat")) {
       await insert(" anybody");
       closed.goesOn = await page.waitFor((t) => t.includes("not for anybody") && !t.includes("your message"),
         "typing on takes the question back", 5000);
+      // Two quick taps by finger on Esc of the key bar only ask: the page brings each as the key
+      // it stands for, not as a click. (On a busy machine they may come too far apart to be a
+      // double tap: then once more.)
+      const twice = { ms: Infinity };
+      for (let i = 0; i < 5 && twice.ms > 600; i++) {
+        await sleep(800);
+        const esc = (await page.keybarState()).keys?.esc;
+        if (!esc) break;
+        const from = Date.now();
+        await page.tap(esc[0], esc[1], touchId++);
+        await sleep(60);
+        await page.tap(esc[0], esc[1], touchId++);
+        twice.ms = Date.now() - from;
+        twice.asks = await asksAgain();
+        await sleep(400);
+        twice.kept = (await page.text()).includes("not for anybody");
+        await insert(" yet");
+        twice.goesOn = await page.waitFor((t) => t.includes(" yet") && !t.includes("your message"),
+          "typing on takes the question back once more", 5000);
+        if (!twice.kept) break;
+      }
+      ok("new-chat: two quick taps by finger on Esc of the key bar ask before the message goes, and keep it",
+        twice.ms <= 600 && all({ asks: twice.asks, kept: twice.kept, goesOn: twice.goesOn }), JSON.stringify(twice));
       // The phone's Back, twice: the first asks, and what the second closes is there by then.
       const phoneBack = () => page.eval("window.__mrCloseWatcherSpy.watchers.at(-1).requestClose()");
       const watchers = () => page.eval(`(() => {
