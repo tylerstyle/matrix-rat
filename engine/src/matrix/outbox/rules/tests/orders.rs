@@ -11,6 +11,8 @@ use super::*;
 /// thousand would take about nine seconds without optimisation.)
 const ORDERS: u64 = 300;
 
+const TWICE: &str = "two questions of the same kind in one turn";
+
 /// Numbers that are the same at every run (splitmix64).
 struct Dice(u64);
 
@@ -178,15 +180,18 @@ impl Play {
                     everywhere,
                     ..
                 } => {
+                    self.check(looked_at.is_none(), TWICE);
                     looked_at = Some((rooms.clone(), on.clone(), *everywhere));
                     ("look into", rooms)
                 }
                 Question::Devices { rooms, .. } => {
+                    self.check(asked_for.is_empty(), TWICE);
                     asked_for.clone_from(rooms);
                     ("devices", rooms)
                 }
                 Question::Members { rooms, blind, .. } => {
                     self.check(*blind == self.model.is_blind(), "blind or not");
+                    self.check(to_be_seen.is_empty(), TWICE);
                     to_be_seen.clone_from(rooms);
                     ("members", rooms)
                 }
