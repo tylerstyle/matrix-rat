@@ -111,6 +111,7 @@ impl MatrixCmd {
             | Self::OpenThread { .. }
             | Self::InThread { .. }
             | Self::SendFiles { .. }
+            | Self::TakeFileOut { .. }
             | Self::BigUpload(_)
             | Self::FetchMembers { .. }
             | Self::SaveDraft { .. }
@@ -413,6 +414,7 @@ mod tests {
             metadata: Metadata::Keep,
             noted: Vec::new(),
         },
+        MatrixCmd::TakeFileOut { .. } => MatrixCmd::TakeFileOut { send: 3, at: 0 },
         MatrixCmd::BigUpload(_) => MatrixCmd::BigUpload(BigUploadCmd::Told),
         MatrixCmd::FetchMembers { .. } => MatrixCmd::FetchMembers { room_id: ROOM.into() },
         MatrixCmd::KeepDrafts { .. } => MatrixCmd::KeepDrafts {

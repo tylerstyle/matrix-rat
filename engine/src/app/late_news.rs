@@ -305,6 +305,11 @@ fn late(generation: u64) -> Vec<MatrixEvent> {
             at: 0,
             result: refused(),
         },
+        MatrixEvent::FileTakenOut {
+            send: 1,
+            at: 0,
+            taken: true,
+        },
         MatrixEvent::FilesSent(1),
         MatrixEvent::FilesPartlySent {
             send: 1,

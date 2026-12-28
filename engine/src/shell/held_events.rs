@@ -108,6 +108,7 @@ fn snapshot_of(event: &MatrixEvent) -> Option<Snapshot<'_>> {
         | MatrixEvent::UploadLimit(_)
         | MatrixEvent::FilesNotSent { .. }
         | MatrixEvent::FileOfSend { .. }
+        | MatrixEvent::FileTakenOut { .. }
         | MatrixEvent::FilesSent(_)
         | MatrixEvent::FilesPartlySent { .. }
         | MatrixEvent::TextQueued(_)

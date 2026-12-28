@@ -46,7 +46,8 @@ pub type Scope = (String, Option<String>);
 /// caption is kept with the drafts (`drafts::Hand::Files`).
 struct Handed {
     scope: Scope,
-    files: Vec<Chosen>,
+    /// Without those that the user took out again.
+    files: Vec<Option<Chosen>>,
     /// The first of `files` that the worker has not told of yet: those before it are in the
     /// send queue, or were refused and are back in the composer.
     from: usize,
@@ -65,7 +66,7 @@ impl Handed {
     fn new(scope: Scope, files: Vec<Chosen>) -> Self {
         Self {
             scope,
-            files,
+            files: files.into_iter().map(Some).collect(),
             from: 0,
             refused: None,
         }
@@ -73,13 +74,13 @@ impl Handed {
 
     /// The worker reads files of it from the disk.
     fn reads_disk(&self) -> bool {
-        on_disk(&self.files)
+        on_disk(self.files.iter().flatten())
     }
 }
 
 /// Whether any of `files` is read from this machine's disk.
-fn on_disk(files: &[Chosen]) -> bool {
-    files.iter().any(|file| file.path().is_some())
+fn on_disk<'a>(files: impl IntoIterator<Item = &'a Chosen>) -> bool {
+    files.into_iter().any(|file| file.path().is_some())
 }
 
 /// Files that came back into the composer by themselves, one of a send that goes on without
@@ -359,19 +360,15 @@ impl AttachState {
     /// every room's composer and in-flight worker sends (`Source::Picked` files stay
     /// outside wasm memory and count as 0).
     pub(crate) fn in_memory_bytes(&self) -> u64 {
-        let sum_slice = |files: &[Chosen]| -> u64 {
-            files
-                .iter()
-                .filter_map(|file| match &file.source {
-                    Source::Bytes { data, .. } => Some(data.len() as u64),
-                    Source::Path(_) | Source::Picked(_) => None,
-                })
-                .fold(0u64, u64::saturating_add)
-        };
+        let handed = self.handed.values().flat_map(|handed| &handed.files);
         self.pending
             .values()
-            .map(|files| sum_slice(files))
-            .chain(self.handed.values().map(|handed| sum_slice(&handed.files)))
+            .flatten()
+            .chain(handed.flatten())
+            .filter_map(|file| match &file.source {
+                Source::Bytes { data, .. } => Some(data.len() as u64),
+                Source::Path(_) | Source::Picked(_) => None,
+            })
             .fold(0u64, u64::saturating_add)
     }
 
@@ -1555,7 +1552,7 @@ impl App {
         let Some(handed) = self.attach.handed.get_mut(&send) else {
             return;
         };
-        let Some(file) = handed.files.get(at).cloned() else {
+        let Some(file) = handed.files.get(at).cloned().flatten() else {
             return;
         };
         handed.from = handed.from.max(at.saturating_add(1));
@@ -1569,11 +1566,9 @@ impl App {
             self.show_big_uploads();
         }
         let Some((count, first)) = refused else {
-            // The caption is in the send queue with the first file: no draft any more, though
-            // the others may take a while.
-            if at == 0 {
-                self.draft_queued(super::drafts::Hand::Files(send));
-            }
+            // The caption is in the send queue with the first file that went: no draft any more,
+            // though the others may take a while.
+            self.draft_queued(super::drafts::Hand::Files(send));
             return;
         };
         if self.logged_out {
@@ -1604,6 +1599,35 @@ impl App {
             (n, true) => format!("{n} files came back. {first}"),
             (n, false) => format!("{n} files are back in their conversation. {first}"),
         });
+    }
+
+    /// What became of Del on the file at `at` of `send`, which was with the worker.
+    pub(super) fn on_file_taken_out(&mut self, send: u64, at: usize, taken: bool) {
+        // (The files of a send that is answered came back, or went.)
+        let Some(handed) = self.attach.handed.get_mut(&send) else {
+            return;
+        };
+        let told_of = at < handed.from;
+        let Some(file) = handed.files.get_mut(at).filter(|_| !told_of) else {
+            return;
+        };
+        if !taken {
+            // (Unless Del came twice, and the first was in time.)
+            if file.is_some() {
+                self.show_toast("This file is being read; it can be cancelled after that");
+            }
+            return;
+        }
+        let Some(file) = file.take() else {
+            return;
+        };
+        // Files that went stay there until the whole send is answered.
+        let emptied = handed.files.iter().all(Option::is_none);
+        if emptied {
+            self.attach.handed.remove(&send);
+        }
+        self.big_uploads.take_out(send, at);
+        self.file_taken_out(&file.name, emptied.then_some(send));
     }
 
     /// `file` has just come back into the composer of `scope`, the open conversation.
@@ -1673,7 +1697,7 @@ impl App {
         if self.rooms.iter().any(|room| room.id == handed.scope.0) {
             self.attach.leaving_anyway = false;
             let waiting = self.attach.pending.entry(handed.scope).or_default();
-            for file in handed.files {
+            for file in handed.files.into_iter().flatten() {
                 if !waiting.iter().any(|other| other.source == file.source) {
                     waiting.push(file);
                 }
@@ -1714,7 +1738,7 @@ impl App {
             if self.rooms.iter().any(|room| room.id == handed.scope.0) {
                 self.attach.leaving_anyway = false;
                 let waiting = self.attach.pending.entry(handed.scope.clone()).or_default();
-                for file in handed.files.into_iter().skip(handed.from) {
+                for file in handed.files.into_iter().skip(handed.from).flatten() {
                     self.big_uploads.not_lost(send, &handed.scope, &file);
                     if !waiting.iter().any(|other| other.source == file.source) {
                         waiting.push(file);
@@ -1750,7 +1774,7 @@ impl App {
         if !self.worker_crashing {
             return;
         }
-        for file in handed.files.iter().take(to).skip(handed.from) {
+        for file in handed.files.iter().take(to).skip(handed.from).flatten() {
             self.big_uploads.not_lost(send, &handed.scope, file);
         }
     }
@@ -1794,15 +1818,15 @@ impl App {
             return;
         };
         self.draft_queued(super::drafts::Hand::Files(send));
-        let count = handed.files.len();
+        let count = handed.files.iter().flatten().count();
         // Not after a logout (the user knows), nor for a room that was left meanwhile.
         let tell = !self.logged_out && self.rooms.iter().any(|room| room.id == handed.scope.0);
         // Their files are let go, pasted pictures among them.
         self.sweep_attachments();
         // How many were not sent, not how many went: one before `from` that could not be
         // sent was told of on its own, and is back in the composer already.
-        let unsent = count.saturating_sub(from);
-        if tell {
+        let unsent = handed.files.iter().skip(from).flatten().count();
+        if tell && unsent > 0 {
             self.show_toast(said(unsent, count));
         }
         // The send is settled: a big upload picked after its files may start.
@@ -3499,19 +3523,6 @@ mod tests {
         assert_eq!(label(&app), ["◌ sending", "◌ sending"]);
         let shown = screen(&mut app, 80, 24);
         assert!(shown.contains("◌ sending"), "{shown}");
-        app.timeline.selected = Some(app.messages().len() - 1);
-        assert!(!app.selected_big_upload_running());
-        let facts = crate::menu::MessageFacts {
-            connected: true,
-            ..Default::default()
-        };
-        let read = app.messages().last().unwrap();
-        assert!(crate::menu::message_items(read, facts, &app.keymap).is_empty());
-        app.perform(Action::Delete);
-        assert_eq!(
-            toast(&app),
-            "This file is being read; it can be cancelled after that"
-        );
         told_of(&mut app, fifth, 0, None);
         assert_eq!(
             stand_ins(&app),
@@ -3522,6 +3533,111 @@ mod tests {
         assert_eq!(names(&app), ["two.txt"]);
         app.on_matrix(MatrixEvent::FilesSent(fifth));
         assert!(sent(&mut commands).is_empty());
+    }
+
+    /// Del on the stand-in at `at` of those shown: what the worker is asked to take out.
+    fn deletes(
+        app: &mut App,
+        commands: &mut UnboundedReceiver<MatrixCmd>,
+        at: usize,
+    ) -> Vec<(u64, usize)> {
+        let messages = app.messages().iter().enumerate();
+        let mut stand_ins = messages.filter(|(_, message)| message.local.is_some());
+        app.timeline.selected = Some(stand_ins.nth(at).unwrap().0);
+        app.perform(Action::Focus(Pane::Timeline));
+        app.perform(Action::Delete);
+        std::iter::from_fn(|| commands.try_recv().ok())
+            .filter_map(|command| match command {
+                MatrixCmd::TakeFileOut { send, at } => Some((send, at)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Whether a file that is with the worker is read already, only the worker knows. The app asks
+    /// it, and does what it says: a file that is out is gone, one that is read stays.
+    #[test]
+    fn a_file_with_the_worker_is_taken_out_if_the_worker_says_so() {
+        let scratch = Scratch::new("app-taken-out");
+        let (mut app, mut commands) = connected();
+        for n in 1..=4 {
+            send_files(&mut app, &scratch, &[&format!("clip-{n}.bin")], "");
+        }
+        let files = ["one.txt", "two.txt", "three.txt"];
+        let send = send_files(&mut app, &scratch, &files, "all\nof them");
+        assert_eq!(sent(&mut commands).len(), 5);
+        let shown = |app: &App| -> Vec<String> {
+            stand_ins(app).into_iter().map(|(body, _)| body).collect()
+        };
+        let all = shown(&app);
+        assert_eq!(all.len(), 3);
+        app.timeline.selected = Some(app.messages().len() - 1);
+        app.perform(Action::Focus(Pane::Timeline));
+        let facts = crate::menu::MessageFacts {
+            connected: true,
+            ..Default::default()
+        };
+        let last = app.messages().last().unwrap();
+        let items = crate::menu::message_items(last, facts, &app.keymap);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].label, "Cancel upload");
+        let hints = screen(&mut app, 120, 24);
+        assert!(hints.contains("cancel upload"), "{hints}");
+
+        let taken_out = |app: &mut App, at, taken| {
+            let send = app.attach.last_send();
+            app.on_matrix(MatrixEvent::FileTakenOut { send, at, taken });
+        };
+        // It is read by now.
+        assert_eq!(deletes(&mut app, &mut commands, 0), [(send, 0)]);
+        assert_eq!(shown(&app), all, "the worker has not answered yet");
+        taken_out(&mut app, 0, false);
+        assert_eq!(shown(&app), all);
+        assert_eq!(
+            toast(&app),
+            "This file is being read; it can be cancelled after that"
+        );
+        // It was not, and the caption goes with the next.
+        app.toast = None;
+        for _ in 0..2 {
+            assert_eq!(deletes(&mut app, &mut commands, 0), [(send, 0)]);
+        }
+        taken_out(&mut app, 0, true);
+        let said = "one.txt: upload cancelled, nothing was sent";
+        assert_eq!(toast(&app), said);
+        taken_out(&mut app, 0, false);
+        assert_eq!(toast(&app), said, "the second Del says nothing of its own");
+        let left = ["📎 two.txt · 5 B\nall\nof them", "📎 three.txt · 5 B"];
+        assert_eq!(shown(&app), left);
+        assert!(app.composer.is_empty());
+        // One that went by the time the worker hears of it.
+        assert_eq!(deletes(&mut app, &mut commands, 0), [(send, 1)]);
+        told_of(&mut app, send, 1, None);
+        app.toast = None;
+        taken_out(&mut app, 1, false);
+        assert!(app.toast.is_none());
+        // The caption went with it.
+        assert_eq!(deletes(&mut app, &mut commands, 0), [(send, 2)]);
+        taken_out(&mut app, 2, true);
+        assert!(shown(&app).is_empty() && app.composer.is_empty());
+        app.on_matrix(MatrixEvent::FilesSent(send));
+        assert_eq!(toast(&app), "three.txt: upload cancelled, nothing was sent");
+        assert!(names(&app).is_empty() && app.composer.is_empty());
+        assert!(!app.attach.handed.contains_key(&send));
+
+        // The session ended at the same moment as the last one was taken out: what the worker
+        // says of the rest is of no file that is left.
+        let send = send_files(&mut app, &scratch, &["four.txt", "five.txt"], "");
+        told_of(&mut app, send, 0, None);
+        taken_out(&mut app, 1, true);
+        app.toast = None;
+        app.on_matrix(MatrixEvent::FilesPartlySent {
+            send,
+            from: 1,
+            reason: "The connection stopped".to_owned(),
+        });
+        assert!(app.toast.is_none());
+        assert!(names(&app).is_empty());
     }
 
     /// The answer about a whole send takes its stand-ins away, also if the worker told of none

@@ -1724,7 +1724,9 @@ impl Timelines {
             // And for files, through the send queue or in slices: the big uploads' wait
             // for a timeline, inline here, was what took a command in a thread past the
             // worker thread's stack (see `the_futures_of_handling_a_command_stay_small`).
-            command @ (MatrixCmd::SendFiles { .. } | MatrixCmd::BigUpload(_)) => {
+            command @ (MatrixCmd::SendFiles { .. }
+            | MatrixCmd::TakeFileOut { .. }
+            | MatrixCmd::BigUpload(_)) => {
                 Box::pin(self.handle_files(command)).await;
             }
             MatrixCmd::OpenRoom {
@@ -2825,6 +2827,11 @@ impl Timelines {
                     noted,
                 };
                 self.send_files(&room_id, sent).await;
+            }
+            MatrixCmd::TakeFileOut { send, at } => {
+                if let Some(noted) = self.uploads.take_out(send, at, &self.lanes) {
+                    noted.forget(at).await;
+                }
             }
             MatrixCmd::BigUpload(BigUploadCmd::Start {
                 upload,

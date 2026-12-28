@@ -57,7 +57,7 @@ impl Held {
     }
 
     /// Lets the store do what it was given so far, and everybody go on who waited for that.
-    async fn one(&mut self) {
+    pub(super) async fn one(&mut self) {
         let (next, holds) = hold();
         let _ = self.go.send(());
         holds.await.unwrap();

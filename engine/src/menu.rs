@@ -500,7 +500,7 @@ pub fn message_items(message: &Message, facts: MessageFacts, keys: &Keymap) -> V
     }
     // A big file of ours on its way (`app::big_upload`): no message yet, only what can
     // be done with the upload.
-    if let Some(local) = message.local {
+    if message.local.is_some() {
         return match message.state {
             SendState::Failed => {
                 let mut items = Vec::new();
@@ -515,7 +515,6 @@ pub fn message_items(message: &Message, facts: MessageFacts, keys: &Keymap) -> V
                 items.push(Item::action(keys, "Discard", Timeline, Action::Delete));
                 items
             }
-            SendState::Sending | SendState::Sent if local.reading => Vec::new(),
             SendState::Sending | SendState::Sent => {
                 vec![Item::action(
                     keys,
