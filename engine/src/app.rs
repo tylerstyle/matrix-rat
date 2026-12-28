@@ -3749,7 +3749,7 @@ impl App {
     }
 
     /// What a logout at the login screen loses beside what it always says there: what
-    /// still waits to be sent, and the stores of earlier logins.
+    /// still waits to be sent, drafts, and the stores of earlier logins.
     pub(crate) fn losses_at_login(&self) -> Option<String> {
         let unsent = self.unsent_words();
         let unsent = unsent.map(|(some, them)| format!("{some}: logging out drops {them}."));
@@ -3781,7 +3781,7 @@ impl App {
     }
 
     /// What a logout loses that the user may not know of, for its confirmation:
-    /// messages not sent yet (or a change to one, or a file on its way), where key
+    /// messages not sent yet (or a change to one, or a file on its way), drafts, where key
     /// backup is known not to be on, the keys of what can be read here, and the stores
     /// set aside at earlier logins of the account. None when it loses only what the
     /// setting's hint says.
@@ -7804,6 +7804,7 @@ impl App {
                 self.reset_session();
                 self.first_room.login_again_asked(room_open);
                 self.devices.pending_key = shown_key;
+                self.note_whose_login_ended(&target.user_id);
                 let form = LoginForm::reauth(target, reason).browser_login(self.browser_login);
                 self.open_modal(Modal::Login(form));
             }
@@ -7837,7 +7838,11 @@ impl App {
             }
             MatrixEvent::EarlierStores(count) => self.earlier_stores = count,
             MatrixEvent::DraftsCameBack(places) => self.on_drafts_came_back(places),
-            MatrixEvent::Queued { request, queued } => self.on_queued(request, queued),
+            MatrixEvent::Queued {
+                request,
+                queued,
+                drafts,
+            } => self.on_queued(request, queued, drafts),
             MatrixEvent::SessionSaved(saved) => {
                 if !saved && !self.session_unsaved {
                     self.show_toast(SESSION_UNSAVED_LONG);

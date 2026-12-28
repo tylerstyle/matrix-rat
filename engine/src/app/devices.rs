@@ -3220,6 +3220,7 @@ pub(super) mod tests {
         app.on_matrix(MatrixEvent::Queued {
             request: None,
             queued: crate::matrix::Queued::Nothing,
+            drafts: Vec::new(),
         });
         assert_eq!(app.logout_losses(), None);
         let text = screen(&mut app, &mut terminal);

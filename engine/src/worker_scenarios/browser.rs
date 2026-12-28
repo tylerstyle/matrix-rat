@@ -439,15 +439,30 @@ async fn on_the_server(cast: &Cast, id: &str) -> Result<usize, String> {
 
 /// What the app says before a logout: whether something waits to be sent.
 async fn queued(app: &mut App) -> Result<Queued, String> {
+    let (queued, _) = queued_and_drafts(app).await?;
+    Ok(queued)
+}
+
+/// The same, and how many rooms and threads have a draft.
+async fn queued_and_drafts(app: &mut App) -> Result<(Queued, usize), String> {
     app.worker.send(MatrixCmd::AskQueued { request: 1 });
     let said = |event| match event {
         MatrixEvent::Queued {
             request: Some(1),
             queued,
-        } => Some(queued),
+            drafts,
+        } => Some((queued, drafts.len())),
         _ => None,
     };
     app.until("whether something waits", said).await
+}
+
+/// A logout would drop the three that ann began, and nothing else.
+async fn three_are_counted(app: &mut App) -> Result<(), String> {
+    match queued_and_drafts(app).await? {
+        (Queued::Nothing, 3) => Ok(()),
+        (queued, n) => Err(format!("a logout would drop: {queued:?}, and {n} drafts")),
+    }
 }
 
 /// Ann writes two messages without a connection, and her session is signed out meanwhile, from
@@ -679,6 +694,7 @@ async fn begins_three(cast: &Cast, app: &mut App) -> Result<String, String> {
 async fn ends_unopened(cast: &Cast, app: &mut App) -> Result<String, String> {
     let elsewhere = log_in_elsewhere(cast, &cast.ann).await?;
     let [_, _, other] = three_places(app, &elsewhere).await?;
+    three_are_counted(app).await?;
     let all = elsewhere.devices().await;
     let all = all.map_err(|err| format!("the devices: {}", kind(&err)))?;
     let others = all.devices.into_iter();
@@ -714,9 +730,7 @@ async fn all_three_are_there(cast: &Cast, app: &mut App) -> Result<String, Strin
             return Err(format!("the draft of {what} is {there:?}"));
         }
     }
-    if queued(app).await? != Queued::Nothing {
-        return Err("a logout would say that something waits".to_owned());
-    }
+    three_are_counted(app).await?;
     Ok("all three are drafts in their places".to_owned())
 }
 
@@ -748,6 +762,7 @@ async fn queued_at_login(app: &mut App) -> Result<Queued, String> {
         MatrixEvent::Queued {
             request: None,
             queued,
+            ..
         } if asks => Some(Ok(queued)),
         _ => None,
     };

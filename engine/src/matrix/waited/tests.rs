@@ -841,7 +841,7 @@ async fn whether_something_waits_is_said_only_where_it_can_be_read() {
         data_dir: folder.session_file(1).with_file_name(""),
         ..folder.paths.clone()
     };
-    let asked = async |passphrase| Queued::of_ended(&paths, passphrase, false).await;
+    let asked = async |passphrase| Queued::of_ended(&paths, passphrase, false).await.0;
     assert_eq!(asked(PASSPHRASE).await, Queued::Nothing);
     assert!(!paths.store_dir().exists(), "none is made");
     let mut old = folder.old(1, ME).await;
@@ -853,14 +853,75 @@ async fn whether_something_waits_is_said_only_where_it_can_be_read() {
     assert_eq!(asked(PASSPHRASE).await, Queued::Something(2));
     // A tab that may not write leaves the stores alone.
     let fenced = Queued::of_ended(&paths, PASSPHRASE, true).await;
-    assert_eq!(fenced, Queued::Unknown);
+    assert_eq!(fenced, (Queued::Unknown, Vec::new()));
     // The folder cannot be looked into.
     let paths = Paths {
         data_dir: folder.session_file(1),
         ..paths.clone()
     };
     let unseen = Queued::of_ended(&paths, PASSPHRASE, false).await;
-    assert_eq!(unseen, Queued::Unknown);
+    assert_eq!(unseen, (Queued::Unknown, Vec::new()));
+}
+
+/// Of a session that waits for a login again, and of one that runs: beside what waits also the
+/// rooms and threads that have a draft, whoever stored it. Those that were sent since are none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_logout_hears_of_all_drafts_with_what_waits() {
+    let folder = Folder::new("asked-for-drafts");
+    let paths = Paths {
+        data_dir: folder.session_file(1).with_file_name(""),
+        ..folder.paths.clone()
+    };
+    let (room, other) = (place(ROOM, None), place(OTHER, None));
+    let (thread, noted) = (place(ROOM, Some(ROOT)), place(OTHER, Some("$noted:x")));
+    let all = [&room, &other, &thread, &noted].map(Clone::clone);
+    let sorted = |mut places: Vec<Place>| {
+        places.sort();
+        places
+    };
+    let note = Note {
+        places: vec![noted.clone(), place(OTHER, Some("$sent:x"))],
+        ..Note::default()
+    };
+
+    let mut old = folder.old(1, ME).await;
+    old.text(ROOM, "it waits").await;
+    old.is_in(&[ROOM, OTHER]).await;
+    old.draft(&thread, "of a thread", true).await;
+    old.draft(&room, "listed", true).await;
+    old.draft(&other, "of a build that has no list", false)
+        .await;
+    old.draft(&noted, "it waited before", false).await;
+    write_note(&old.store, &note).await.unwrap();
+    let (queued, drafts) = Queued::of_ended(&paths, PASSPHRASE, false).await;
+    assert_eq!(queued, Queued::Something(1));
+    assert_eq!(sorted(drafts), sorted(all.to_vec()));
+
+    let client = session_in(&[ROOM, OTHER]).await;
+    let (store, listed) = (client.state_store(), Listed::default());
+    let fence = AtomicBool::new(false);
+    assert_eq!(
+        Queued::of_session(&client, &listed, &fence).await,
+        (Queued::Nothing, Vec::new())
+    );
+    let keeps = async |place: &Place, text: &str| {
+        let kept = write_in(store, place, text.to_owned());
+        listed.with(store, place, kept).await.unwrap();
+    };
+    write_note(store, &note).await.unwrap();
+    write_in(store, &noted, "it waited".to_owned())
+        .await
+        .unwrap();
+    for place in [&thread, &room, &other] {
+        keeps(place, "begun").await;
+    }
+    let (queued, drafts) = Queued::of_session(&client, &listed, &fence).await;
+    assert_eq!(queued, Queued::Nothing);
+    assert_eq!(sorted(drafts), sorted(all.to_vec()));
+    keeps(&room, "").await;
+    let (_, drafts) = Queued::of_session(&client, &listed, &fence).await;
+    assert_eq!(drafts.len(), 3);
+    assert!(!drafts.contains(&room));
 }
 
 /// The message went out between the two looks: what was done to it still waits.

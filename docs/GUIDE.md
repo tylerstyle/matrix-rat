@@ -254,8 +254,8 @@ tells you how many there were. If the session had only expired and you log in ag
 usual. (On a Tuwunel server up to version 2.1.1, a session you signed out counts as expired, too.)
 
 **Logging out drops what has not been sent**, in every room, and your drafts with it. The question before it
-says how many messages wait, also in rooms you have not opened since the start. If matrix-rat cannot tell, it
-says that some may wait.
+says how many messages wait and how many drafts there are, also in rooms you have not opened since the start.
+If matrix-rat cannot tell, it says that some messages may wait.
 
 Others see that you are typing only while you really type. Typing notices and read receipts can be turned
 off in the [settings](SETTINGS.md).

@@ -3710,6 +3710,31 @@ fn a_draft_that_both_the_app_and_the_store_have_kept_is_there_once() {
     }
 }
 
+/// So it is where the new store takes nothing at first: what it tells then is the draft as both
+/// had kept it, and the user has written on.
+#[test]
+fn a_draft_that_both_have_kept_is_there_once_though_the_store_was_full() {
+    for thread in [false, true] {
+        let mut run = Run::new(thread);
+        run.answer();
+        run.type_text(", longer");
+        run.store.full = true;
+        run.new_device_with_the_drafts(true);
+        run.work();
+        run.app.after_a_pause();
+        run.type_text("!");
+        run.answer();
+        let now = format!("{OLD}, longer!");
+        assert_eq!(run.composer(), now, "{thread}");
+        run.store.full = false;
+        run.pause();
+        run.app.retry_unsaved_drafts(Duration::ZERO);
+        run.work();
+        assert_eq!(run.held(), now, "{thread}");
+        assert_eq!(run.after_a_restart(), now, "{thread}");
+    }
+}
+
 /// The disk was full as the session ended, or the app was killed: the old store has the draft
 /// as it was before. Then both are there, for nothing says which of them the user wants.
 #[test]

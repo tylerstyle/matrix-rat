@@ -140,7 +140,8 @@ impl Conversation {
         self.first = Arc::new(First {
             text: OnceCell::new_with(Some(text.to_owned())),
             told: told.into(),
-            ..First::default()
+            #[cfg(test)]
+            failing: self.first.failing.clone(),
         });
     }
 }

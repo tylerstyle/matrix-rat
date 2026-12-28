@@ -44,7 +44,7 @@ use matrix_sdk_base::store::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::drafts::list::{self, List};
+use super::drafts::list::{self, Ask, List, Listed};
 use super::drafts::{holds, read_in, write_in};
 use super::{MatrixEvent, MatrixEventTx, left, session};
 use crate::format::written_again;
@@ -52,6 +52,7 @@ use crate::logsafe;
 use crate::model::MsgKind;
 use crate::paths::Paths;
 use crate::rt;
+use crate::time::Instant;
 
 /// Where the [`Note`] is kept in the store of the session that took the texts.
 const NOTE: &[u8] = b"matrix-rat.waited";
@@ -77,8 +78,12 @@ const ALL_STORES: Duration = Duration::from_secs(20);
 /// very many of them these must not keep back what waited.
 const ROOMS_ASKED: Duration = Duration::from_secs(3);
 
-/// So long the app waits at most to hear whether something is in the queue.
-const LOOK: Duration = Duration::from_secs(3);
+/// So long the app waits at most to hear whether something is in the queue, and where there are
+/// drafts. (It asks again after five.)
+const LOOK: Duration = Duration::from_secs(4);
+/// So much of that is for the rooms that no list of drafts names, which are asked once: the
+/// next look goes on with them.
+const LOOK_INTO_ROOMS: Duration = Duration::from_secs(1);
 
 /// A room, and in it the thread that starts at that event.
 pub(crate) type Place = (String, Option<String>);
@@ -610,39 +615,66 @@ impl Queued {
         (something, all.iter().filter(|one| one.is_message()).count())
     }
 
-    /// What the running session has.
-    pub(super) async fn of_session(client: &Client) -> Self {
-        Self::in_time(Self::of(client.state_store())).await
-    }
-
-    /// What a session has that waits for a login again: it has no client. A tab that may not
-    /// write (`fenced`) opens no store, and does not know.
-    pub(super) async fn of_ended(paths: &Paths, passphrase: &str, fenced: bool) -> Self {
-        if fenced {
-            return Self::Unknown;
-        }
+    /// What the running session has, and the rooms and threads that have a draft, by what is
+    /// `listed` there. If one of the two cannot be read nobody knows what waits: a draft is
+    /// a message that is not sent, too.
+    pub(super) async fn of_session(
+        client: &Client,
+        listed: &Listed,
+        fence: &AtomicBool,
+    ) -> (Self, Vec<Place>) {
         let look = async {
-            let Some(store) = session::open_state_store(paths, passphrase).await? else {
-                return Ok(Self::Nothing);
-            };
-            let queued = Self::of(&store).await;
-            let _ = store.close().await;
-            queued
+            let store = client.state_store();
+            let queued = Self::of(store).await?;
+            // (A build that kept no list brought drafts back for these.)
+            let also = read_note(store).await?.places;
+            let until = Instant::now() + LOOK_INTO_ROOMS;
+            let drafts = listed.places(client, also, until, fence).await?;
+            Ok((queued, drafts))
         };
         Self::in_time(look).await
     }
 
-    async fn in_time(look: impl Future<Output = Result<Self>>) -> Self {
+    /// The same of a session that waits for a login again: it has no client. A tab that may
+    /// not write (`fenced`) opens no store, and does not know.
+    pub(super) async fn of_ended(
+        paths: &Paths,
+        passphrase: &str,
+        fenced: bool,
+    ) -> (Self, Vec<Place>) {
+        if fenced {
+            return (Self::Unknown, Vec::new());
+        }
+        let look = async {
+            let Some(store) = session::open_state_store(paths, passphrase).await? else {
+                return Ok((Self::Nothing, Vec::new()));
+            };
+            let found = async {
+                let queued = Self::of(&store).await?;
+                let also = read_note(&store).await?.places;
+                let until = Instant::now() + LOOK_INTO_ROOMS;
+                let drafts = list::all_in(&store, also, Ask::Once, until).await?;
+                let drafts = drafts.into_iter().map(|(place, _)| place).collect();
+                Ok((queued, drafts))
+            };
+            let found = found.await;
+            let _ = store.close().await;
+            found
+        };
+        Self::in_time(look).await
+    }
+
+    async fn in_time(look: impl Future<Output = Result<(Self, Vec<Place>)>>) -> (Self, Vec<Place>) {
         match rt::timeout(LOOK, look).await {
-            Ok(Ok(queued)) => return queued,
+            Ok(Ok(found)) => return found,
             Ok(Err(err)) => {
-                tracing::warn!(why = %logsafe::kind_any(&err), "could not look into the send queue");
+                tracing::warn!(why = %logsafe::kind_any(&err), "could not look for what is not sent");
             }
             Err(_) => {
-                tracing::warn!(why = %logsafe::TIMED_OUT, "could not look into the send queue");
+                tracing::warn!(why = %logsafe::TIMED_OUT, "could not look for what is not sent");
             }
         }
-        Self::Unknown
+        (Self::Unknown, Vec::new())
     }
 }
 
@@ -807,7 +839,7 @@ async fn read(
     }
     let note = read_note(store).await?;
     found.drafts = match all_drafts {
-        true => list::all_in(store, note.places, until).await?,
+        true => list::all_in(store, note.places, Ask::All, until).await?,
         false => list::those_of(store, note.places).await?,
     };
     found.untold = note.untold;

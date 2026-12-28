@@ -22,7 +22,7 @@ use super::{
 use crate::action::Action;
 use crate::app::App;
 use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
-use crate::matrix::drafts::list::all_in;
+use crate::matrix::drafts::list::{Ask, all_in};
 use crate::matrix::spaces::fake::{self, Reply};
 use crate::matrix::verify::tests::worker_paths;
 use crate::matrix::waited::Place;
@@ -735,7 +735,7 @@ async fn drafts_at(root: &Path) -> Vec<(Place, String)> {
     let store = open_state_store(&paths, &passphrase).await.unwrap();
     let store = store.expect("there is one");
     let soon = crate::time::Instant::now() + Duration::from_secs(60);
-    let mut drafts = all_in(&store, Vec::new(), soon).await.unwrap();
+    let mut drafts = all_in(&store, Vec::new(), Ask::All, soon).await.unwrap();
     store.close().await.unwrap();
     drafts.sort();
     drafts
@@ -851,6 +851,48 @@ async fn drafts_of_conversations_that_were_not_opened_come_back_after_the_end() 
         let once = taken.iter().filter(|it| it.contains(BEGUN));
         assert_eq!(once.count(), 1, "{way}");
     }
+}
+
+/// "Log out" in the settings names the drafts of all rooms and threads, though two of the three
+/// were not opened since the start, and counts as they are written, sent and deleted. So it does
+/// at the login screen once the session has expired, also at the next start there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_logout_names_all_drafts_before_it_and_at_the_login_screen() {
+    let (stage, mut alice) = has_begun_three("named").await;
+    let says = async |alice: &mut Person, words: &str| {
+        alice.app.perform(Action::OpenSettings);
+        alice
+            .until("the answer", |app| app.queued.is_answered())
+            .await;
+        let losses = alice.app.logout_losses().unwrap_or_default();
+        assert!(losses.contains(words), "{losses}");
+        alice.app.modal = None;
+    };
+    says(&mut alice, "3 drafts are not sent yet").await;
+    alice.has_drafted(OTHER, ELSEWHERE).await;
+    says(&mut alice, "3 drafts are not sent yet").await;
+    alice.sends().await;
+    alice.until("it to go out", |_| stage.has(ELSEWHERE)).await;
+    says(&mut alice, "2 drafts are not sent yet").await;
+    alice.types("one more");
+    says(&mut alice, "3 drafts are not sent yet").await;
+
+    *stage.turns.ended.lock().unwrap() = Some(Ended::Softly);
+    alice.worker.send(MatrixCmd::NudgeSync);
+    for start in 0..2 {
+        alice.until("the login screen", at_the_login).await;
+        alice
+            .until("the answer", |app| app.queued.is_answered())
+            .await;
+        let says = alice.app.logout_offer();
+        assert!(
+            says.contains("3 drafts are not sent yet"),
+            "{start}: {says}"
+        );
+        alice.quits().await;
+        alice = Person::starts(&stage.root);
+    }
+    alice.quits().await;
 }
 
 /// What was typed or deleted just as the session ended is so after the next login, though the

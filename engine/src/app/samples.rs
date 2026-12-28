@@ -327,6 +327,7 @@ samples! {
         vec![MatrixEvent::Queued {
             request,
             queued: crate::matrix::Queued::Something(3),
+            drafts: vec![(text(OTHER_ROOM), None)],
         }]
     };
     LoggedOut => |_| vec![MatrixEvent::LoggedOut];

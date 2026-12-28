@@ -997,6 +997,11 @@ impl Timelines {
         self.stored_drafts.firsts()
     }
 
+    /// Where the session has drafts.
+    pub fn listed_drafts(&self) -> drafts::list::Listed {
+        self.stored_drafts.listed.clone()
+    }
+
     /// Tells the UI the stored draft of a room (or of the thread a command is being
     /// handled for) when it is opened for the first time. Runs off the worker loop so
     /// SQLite draft reads never stall commands (`A4-8`).

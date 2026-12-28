@@ -326,6 +326,14 @@ async fn drafts_in_two_rooms_and_a_thread_come_back_after_a_sign_out() {
         ann.app.set_reopen_room(plain.clone());
         ann.until("the rooms", has_rooms).await;
         assert_eq!(ann.app.open_room_id(), Some(&*plain));
+        // Before a logout they are named, though two of them were not opened.
+        ann.app.perform(Action::OpenSettings);
+        ann.until("the answer", |app| app.queued.is_answered())
+            .await;
+        let says = ann.app.logout_losses().unwrap_or_default();
+        let words = format!("{} drafts are not sent yet", all.len());
+        assert!(says.contains(&words), "{says}");
+        ann.app.modal = None;
         stage.signs_the_app_out().await;
         ann.worker.send(MatrixCmd::NudgeSync);
         ann.until("the login screen", at_the_login).await;

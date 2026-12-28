@@ -262,6 +262,8 @@ It asks once more before it does so, and says what you would lose:
 - **"3 messages are not sent yet: logging out drops them."** This counts every room, also one you have not opened, and files,
   stickers and polls too. Go back, and wait until they are out. "Some messages", without a number, may be an edit, a
   deletion, a reaction or a vote, or something that is just being handed over. If it says that some messages **may** not be sent yet, matrix-rat cannot tell; treat it the same way.
+- **"2 drafts are not sent yet: logging out drops them."** These are texts that you have begun, in every room and thread, also one you
+  have not opened since the start. With both it says "3 messages and 2 drafts". A message that you are editing is not counted.
 - **Encrypted messages may not open again**, because key backup is not on. [Set it up](ENCRYPTION.md#recovery-key-and-key-backup) first.
 - **Earlier logins** of the same account that are [kept here](#getting-an-earlier-login-back) go as well.
 

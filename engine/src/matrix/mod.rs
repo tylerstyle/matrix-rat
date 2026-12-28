@@ -1366,6 +1366,8 @@ pub enum MatrixEvent {
     Queued {
         request: Option<u64>,
         queued: Queued,
+        /// The rooms and threads that have a draft in the store. None with `Unknown`.
+        drafts: Vec<(String, Option<String>)>,
     },
     /// The user logged out (`MatrixCmd::Logout`) and the session's files here are
     /// gone. What the account kept in the app's storage (saved messages, kept notes)
@@ -3189,9 +3191,13 @@ impl Worker {
                     // And what waits to be sent. (A daemon has no form.)
                     if self.options.take_waited {
                         let fenced = self.is_fenced();
-                        let queued = Queued::of_ended(&self.paths, &passphrase, fenced).await;
-                        let request = None;
-                        self.emit(MatrixEvent::Queued { request, queued });
+                        let look = Queued::of_ended(&self.paths, &passphrase, fenced);
+                        let (queued, drafts) = look.await;
+                        self.emit(MatrixEvent::Queued {
+                            request: None,
+                            queued,
+                            drafts,
+                        });
                     }
                     let first = browser_login_back(&self.events, true);
                     match self
@@ -5052,12 +5058,17 @@ impl Worker {
                     Some(MatrixCmd::WaitedTold) => waited::told(client, &self.fenced).await,
                     Some(MatrixCmd::AskQueued { request }) => {
                         let (client, events) = (client.clone(), self.events.clone());
+                        let (listed, fence) = (timelines.listed_drafts(), self.fenced.clone());
                         // (It comes each second while the question stands.)
                         while session_tasks.try_join_next().is_some() {}
                         session_tasks.spawn(async move {
-                            let queued = Queued::of_session(&client).await;
-                            let request = Some(request);
-                            let _ = events.send(MatrixEvent::Queued { request, queued });
+                            let look = Queued::of_session(&client, &listed, &fence);
+                            let (queued, drafts) = look.await;
+                            let _ = events.send(MatrixEvent::Queued {
+                                request: Some(request),
+                                queued,
+                                drafts,
+                            });
                         });
                     }
                     Some(MatrixCmd::CancelSearch) => searcher.cancel(),
@@ -8919,6 +8930,7 @@ mod tests {
         let event = MatrixEvent::Queued {
             request: Some(7),
             queued: Queued::Something(4711),
+            drafts: vec![("!room:example.org".into(), Some("$root".into()))],
         };
         assert_eq!(format!("{event:?}"), "Queued(Something)");
         assert_eq!(event.describe(), "Queued(Something)");
