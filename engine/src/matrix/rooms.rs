@@ -8,10 +8,14 @@ use std::time::Duration;
 use anyhow::{Result, anyhow, bail};
 use futures::{StreamExt, pin_mut};
 use matrix_sdk::ruma::api::client::receipt::create_receipt::v3::ReceiptType;
-use matrix_sdk::ruma::events::Mentions;
+use matrix_sdk::ruma::events::poll::unstable_response::UnstablePollResponseEventContent;
+use matrix_sdk::ruma::events::poll::unstable_start::{
+    NewUnstablePollStartEventContent, UnstablePollStartEventContent,
+};
 use matrix_sdk::ruma::events::room::message::{
     RoomMessageEventContent, RoomMessageEventContentWithoutRelation,
 };
+use matrix_sdk::ruma::events::{AnyMessageLikeEventContent, Mentions};
 use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedTransactionId, OwnedUserId, RoomId, UserId};
 use matrix_sdk::{Client, Room, RoomMemberships, SendOutsideWasm};
 use matrix_sdk_ui::eyeball_im::{Vector, VectorDiff};
@@ -297,9 +301,7 @@ pub struct Timelines {
     read_here: super::notify::ReadHere,
     /// Has a room's send queue started once more, by the session loop.
     queues: super::send_retry::Asks,
-    /// Votes and edits of polls on their way to the send queue, which the end of a poll waits
-    /// for.
-    poll_changes: polls::Changes,
+    /// Polls that were ended here.
     ended_polls: polls::Ended,
 }
 
@@ -364,7 +366,6 @@ impl Timelines {
             read_here: Default::default(),
             // (Nobody listens before `with_queues`.)
             queues: unbounded_channel().0,
-            poll_changes: polls::Changes::default(),
             ended_polls: polls::Ended::default(),
             events,
         }
@@ -1268,6 +1269,51 @@ impl Timelines {
             },
         );
         None
+    }
+
+    /// Puts `content`, which has no text to give back, into the lane of the room `room_id`: through
+    /// the timeline `detached`, or the live one. The words are those of [`Self::told_alone`].
+    fn alone_in_lane(
+        &mut self,
+        detached: Option<Arc<Timeline>>,
+        room_id: &str,
+        (failed, what): (&'static str, &'static str),
+        content: Result<AnyMessageLikeEventContent>,
+    ) {
+        let answer = self.told_alone(failed, what);
+        let content = match content {
+            Ok(content) => content,
+            Err(err) => return answer.refuse(format!("{err:#}")),
+        };
+        self.in_lane_through(
+            detached,
+            room_id,
+            answer,
+            move |mut turn, timeline, mut answer| async move {
+                let queue = timeline.send(content);
+                let queued = turn.write(timeline.room(), &mut answer, queue).await;
+                tell_alone(queued.map(|queued| queued.sdk().map(|_| ())), answer);
+            },
+        );
+    }
+
+    /// Told once everything that was sent in the room `room_id` until now is in the send queue, or
+    /// will not be. (Dropped where that cannot be said: the session stopped, or too much waits.)
+    fn all_queued_so_far(&self, room_id: &str) -> oneshot::Receiver<()> {
+        let (tell, told) = oneshot::channel();
+        if let Ok(room) = self.room(room_id) {
+            let nothing = Answer::elsewhere(self.events.clone());
+            self.lanes.push(
+                room.room_id(),
+                None,
+                0,
+                nothing,
+                move |_turn, _answer| async move {
+                    let _ = tell.send(());
+                },
+            );
+        }
+        told
     }
 
     /// The answer of something that has no text to give back. `failed` begins what is said if it
@@ -3056,16 +3102,9 @@ impl Timelines {
                 size,
                 mime,
             } => {
-                self.with_timeline(
-                    &room_id,
-                    "Could not send sticker",
-                    move |timeline| async move {
-                        let content = sticker_content(&name, url, dimensions, size, mime)?;
-                        timeline.send(content.into()).await.sdk()?;
-                        Ok(())
-                    },
-                )
-                .await;
+                let sticker = sticker_content(&name, url, dimensions, size, mime);
+                let words = ("Could not send sticker", "the sticker");
+                self.alone_in_lane(None, &room_id, words, sticker.map(Into::into));
             }
             MatrixCmd::SendPoll {
                 room_id,
@@ -3074,18 +3113,13 @@ impl Timelines {
                 disclosed,
                 max_selections,
             } => {
-                self.with_timeline(&room_id, "Could not start poll", move |timeline| async move {
-                    let (block, fallback) =
-                        poll_start_block(&question, &answers, disclosed, max_selections)?;
-                    let content = matrix_sdk::ruma::events::poll::unstable_start::UnstablePollStartEventContent::New(
-                        matrix_sdk::ruma::events::poll::unstable_start::NewUnstablePollStartEventContent::plain_text(
-                            fallback, block,
-                        ),
-                    );
-                    timeline.send(content.into()).await.sdk()?;
-                    Ok(())
-                })
-                .await;
+                let poll = poll_start_block(&question, &answers, disclosed, max_selections);
+                let poll = poll.map(|(block, fallback)| {
+                    let poll = NewUnstablePollStartEventContent::plain_text(fallback, block);
+                    UnstablePollStartEventContent::New(poll).into()
+                });
+                let words = ("Could not start poll", "the poll");
+                self.alone_in_lane(None, &room_id, words, poll);
             }
             MatrixCmd::EditPoll {
                 room_id,
@@ -3095,17 +3129,12 @@ impl Timelines {
                 disclosed,
                 max_selections,
             } => {
-                let begun = match &item {
-                    ItemRef::Event(poll) => Some(self.poll_changes.begin(poll)),
-                    ItemRef::Transaction(_) => None,
-                };
                 let answer = self.told_alone("Could not edit poll", "your change of the poll");
                 let went = self.went.clone();
                 self.in_lane_shown(
                     &room_id,
                     answer,
                     move |mut turn, timeline, mut answer| async move {
-                        let _begun = begun;
                         let new = poll_start_block(&question, &answers, disclosed, max_selections);
                         let changed = match new {
                             Ok((block, fallback)) => {
@@ -3123,24 +3152,18 @@ impl Timelines {
                 poll_event_id,
                 answers,
             } => {
-                let change = self.poll_changes.begin(&poll_event_id);
-                self.with_active_timeline(&room_id, "Could not vote", move |timeline| async move {
-                    let _change = change;
-                    let poll_id = EventId::parse(&poll_event_id)
-                        .map_err(|_| anyhow!("invalid poll event id"))?;
-                    let content = matrix_sdk::ruma::events::poll::unstable_response::UnstablePollResponseEventContent::new(
-                        answers, poll_id,
-                    );
-                    timeline.send(content.into()).await.sdk()?;
-                    Ok(())
-                })
-                .await;
+                let vote = EventId::parse(&poll_event_id)
+                    .map(|poll| UnstablePollResponseEventContent::new(answers, poll).into())
+                    .map_err(|_| anyhow!("invalid poll event id"));
+                let shown = self.shown_detached(&room_id);
+                let words = ("Could not vote", "your vote");
+                self.alone_in_lane(shown, &room_id, words, vote);
             }
             MatrixCmd::EndPoll {
                 room_id,
                 poll_event_id,
             } => {
-                let before = self.poll_changes.of(&poll_event_id);
+                let before = self.all_queued_so_far(&room_id);
                 let ended = self.ended_polls.clone();
                 let late_members = self.late_members.clone();
                 self.with_active_timeline(

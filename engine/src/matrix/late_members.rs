@@ -81,8 +81,6 @@ pub(super) struct LateMembers {
     /// The room list of the session, and until when something sent past the send queues
     /// waits for it (see [`Self::before_sending`]).
     list: Option<(Arc<RoomListService>, Instant)>,
-    /// Held while a room is looked at for something that is to be queued.
-    turn: Arc<tokio::sync::Mutex<()>>,
     /// How long the next that looked at a room waits before it goes on into the send queue
     /// ([`Self::hold_next`]).
     #[cfg(test)]
@@ -225,7 +223,6 @@ impl LateMembers {
             known: Arc::default(),
             fenced,
             list: Some((list, Instant::now() + patience)),
-            turn: Arc::default(),
             #[cfg(test)]
             holds: Arc::default(),
         }
@@ -570,16 +567,14 @@ impl LateMembers {
     /// the sync) it does not go out yet, and is looked at once more before it does
     /// (`send_retry::Starter`).
     ///
-    /// One after the other: a look at a big room takes a moment, and what is written next must
-    /// not overtake what waits for it.
+    /// A look at a big room takes a moment. That nothing written next overtakes what waits for it is
+    /// up to `lanes`.
     pub(super) async fn before_queueing(&self, room: &Room) {
-        let turn = self.turn.lock().await;
         self.compare(room).await;
         // (Asked after that: the queues may have been started meanwhile.)
         if room.send_queue().is_enabled() {
             self.ask_without_the_room_list(room).await;
         }
-        drop(turn);
         #[cfg(test)]
         {
             let held = self.holds.lock().unwrap().take();

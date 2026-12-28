@@ -15,6 +15,7 @@ use crate::matrix::spaces::fake;
 use crate::matrix::{MatrixCmd, MatrixEvent, MatrixEventRx};
 use crate::model::ItemRef;
 
+mod alone;
 mod files;
 
 const ROOM: &str = "!order:localhost";
