@@ -88,6 +88,7 @@ mod threads;
 mod unwedge;
 mod upload;
 mod verify;
+pub(crate) mod waited;
 use stores::measure_stores;
 
 #[cfg(test)]
@@ -128,7 +129,7 @@ pub use devices::{
 #[cfg(any(test, feature = "fuzzing"))]
 pub use directory::PreviewJoinRule;
 pub use directory::{DirectoryPage, PreviewMembership, PublicRoom, RoomPreview};
-pub(crate) use drafts::below_stored;
+pub(crate) use drafts::{below_stored, holds};
 #[cfg(any(test, feature = "fuzzing"))]
 pub use emotes::EmotePack;
 pub(crate) use emotes::clean_shortcode;
@@ -189,6 +190,7 @@ pub use verify::{
     Answer, BackupStatus, DeviceTrust, Identity, SET_UP_ELSEWHERE, SasEmoji, Security,
     SetUpOutcome, THIS_DEVICE_FIRST, VerifyCmd, VerifyStage, VerifyUpdate,
 };
+pub use waited::{Unsent, Waited};
 
 use std::time::Duration;
 
@@ -618,6 +620,8 @@ pub enum MatrixCmd {
     /// around the send queue (`big_upload`). In a thread when it comes in an
     /// [`MatrixCmd::InThread`].
     BigUpload(BigUploadCmd),
+    /// The app has told the user what waited in earlier sessions ([`Waited`]).
+    WaitedTold,
     /// Load joined members (once per room open) for `@` completions.
     FetchMembers {
         room_id: String,
@@ -971,6 +975,7 @@ impl MatrixCmd {
                     Some(format!("{command:?}")),
                 ],
             ),
+            Self::WaitedTold => ("WaitedTold", vec![]),
             Self::FetchMembers { room_id } => ("FetchMembers", vec![id(room_id)]),
             Self::Manage(command) => ("Manage", vec![Some(command.shown(ids))]),
             Self::ReauthPassword { .. } => ("ReauthPassword", vec![]),
@@ -1325,6 +1330,11 @@ pub enum MatrixEvent {
     LoggedIn {
         user_id: String,
     },
+    /// Before `LoggedIn`: the store has got drafts for these rooms and threads, of texts that
+    /// waited when an earlier session ended ([`Waited`]). Whatever is kept for them, here or in
+    /// the drafts file, was written before anybody knew of that: it goes below, and takes the
+    /// place of nothing there. None: there may be some anywhere, the store could not tell.
+    DraftsCameBack(Option<Vec<(String, Option<String>)>>),
     /// After `LoggedIn`: how many stores set aside at earlier logins of the same account
     /// are kept here. A logout deletes them with the session, so its confirmation says
     /// so; those of other accounts stay.
@@ -1570,6 +1580,8 @@ pub enum MatrixEvent {
         uploads: Vec<Interrupted>,
         more: usize,
     },
+    /// What waited to be sent when an earlier session ended for good ([`waited`]).
+    Waited(Waited),
     /// Joined members and `@room` permission for a room, used for `@` completions.
     /// The members come in the order of their names (see `App::on_room_members`).
     RoomMembers {
@@ -2030,6 +2042,9 @@ impl MatrixEvent {
                     uploads.len().saturating_add(*more)
                 ))],
             ),
+            // Neither the rooms nor how much it was.
+            Self::Waited(_) => ("Waited", vec![]),
+            Self::DraftsCameBack(_) => ("DraftsCameBack", vec![]),
             // Member display names and user ids are omitted from the log.
             Self::RoomMembers {
                 room_id,
@@ -2423,6 +2438,9 @@ pub struct WorkerOptions {
     /// Look after the device that catches messages while the account is logged out
     /// (`dehydrated`). Only the app: a daemon has no use for it, nor a way to ask.
     pub catch_messages: bool,
+    /// Bring back what waited to be sent when an earlier session ended ([`waited`]). Only the
+    /// app: a daemon has nobody to look at a draft, and leaves it to the app.
+    pub take_waited: bool,
     /// How long a running sync may go without an answer before it counts as stalled
     /// ([`SYNC_STALL`]; shorter in tests).
     pub sync_stall: Duration,
@@ -2461,6 +2479,7 @@ impl WorkerOptions {
             search_history,
             recovery_hint: true,
             catch_messages: true,
+            take_waited: true,
             sync_stall: SYNC_STALL,
             sync_patience: sync_retry::PATIENCE,
             list_patience: LIST_PATIENCE,
@@ -2483,6 +2502,7 @@ impl WorkerOptions {
             search_history: false,
             recovery_hint: false,
             catch_messages: false,
+            take_waited: false,
             sync_stall: SYNC_STALL,
             sync_patience: sync_retry::PATIENCE,
             list_patience: LIST_PATIENCE,
@@ -3794,6 +3814,23 @@ impl Worker {
         };
         let mut entries = room_list_entries(&room_list);
 
+        // What still waited when an earlier session ended comes back as drafts, before the app
+        // or the first answer has anything to do with the store.
+        // (On the heap: see `the_future_of_the_session_loop_stays_small`.)
+        let mut waited = None;
+        if self.options.take_waited {
+            let fenced = || waited::fenced(&self.fenced);
+            let taken = Box::pin(waited::take(client, &self.paths, &user_id, &fenced)).await;
+            if taken
+                .came_back
+                .as_ref()
+                .is_none_or(|places| !places.is_empty())
+            {
+                self.emit(MatrixEvent::DraftsCameBack(taken.came_back));
+            }
+            waited = taken.untold;
+        }
+
         // Emit `LoggedIn` only after `SyncService::build()` and `all_rooms()` both
         // succeeded so an early setup failure never falsely tells `App` it logged in
         // (`A4-4`).
@@ -4147,6 +4184,10 @@ impl Worker {
         let mut session_tasks = rt::JoinSet::new();
         if caught_up_at_start {
             session_tasks.spawn(latest::make_up(client.clone()));
+            if let Some(untold) = waited.take() {
+                let events = self.events.clone();
+                session_tasks.spawn(waited::tell(client.clone(), untold, events));
+            }
         }
         // Once a session: whether the server has this device's keys, and they are signed
         // ([`own_keys::after_start`]), and in the browser the old logins (`auth::old_logins`).
@@ -4607,6 +4648,10 @@ impl Worker {
                             calls.set_caught_up();
                             session_tasks.spawn(latest::make_up(client.clone()));
                             self.emit(MatrixEvent::CaughtUp);
+                            if let Some(untold) = waited.take() {
+                                let events = self.events.clone();
+                                session_tasks.spawn(waited::tell(client.clone(), untold, events));
+                            }
                         }
                     }
                     report = history.next() => history.on_report(report),
@@ -4885,6 +4930,7 @@ impl Worker {
                     Some(MatrixCmd::SearchMessages { generation, query }) => {
                         searcher.start(generation, query);
                     }
+                    Some(MatrixCmd::WaitedTold) => waited::told(client, &self.fenced).await,
                     Some(MatrixCmd::CancelSearch) => searcher.cancel(),
                     Some(MatrixCmd::SearchHistory { enabled }) => {
                         // Kept for the next session too.
@@ -5489,6 +5535,7 @@ fn refuse_command_during_restart(command: MatrixCmd, events: &crate::matrix::Mat
         | MatrixCmd::SaveDraft { .. }
         | MatrixCmd::ForgetDrafts { .. }
         | MatrixCmd::CancelSearch
+        | MatrixCmd::WaitedTold
         | MatrixCmd::CancelUserSearch
         | MatrixCmd::CancelDirectorySearch
         | MatrixCmd::CancelAudio
@@ -6928,6 +6975,10 @@ impl Previews {
         changed
     }
 }
+
+/// What the SDK calls a room of which it knows neither a name nor another member: so may one
+/// that has just come into the list, for a moment.
+pub(crate) const UNNAMED_ROOM: &str = "Empty Room";
 
 /// The room's name as the SDK knows it, without mutating its cache.
 ///
@@ -8707,6 +8758,20 @@ mod tests {
             more: 2,
         };
         assert_eq!(format!("{event:?}"), "BigUploadsInterrupted(3 uploads)");
+        let event = MatrixEvent::Waited(Waited {
+            rooms: vec![("!room:example.org".into(), 2)],
+            gone: 1,
+            ..Waited::default()
+        });
+        assert_eq!(format!("{event:?}"), "Waited");
+        assert_eq!(event.describe(), "Waited");
+        assert_eq!(format!("{:?}", MatrixCmd::WaitedTold), "WaitedTold");
+        let place = ("!room:example.org".into(), Some("$root".into()));
+        for places in [None, Some(vec![place])] {
+            let event = MatrixEvent::DraftsCameBack(places);
+            assert_eq!(format!("{event:?}"), "DraftsCameBack");
+            assert_eq!(event.describe(), "DraftsCameBack");
+        }
         let bridges_ev = MatrixEvent::RoomBridges {
             room_id: "!room:example.org".into(),
             networks: vec!["Signal".into()],
@@ -9859,7 +9924,7 @@ mod tests {
             .unwrap();
         assert!(room.cached_display_name().is_none());
 
-        assert_eq!(room_display_name(&room), "Empty Room");
+        assert_eq!(room_display_name(&room), UNNAMED_ROOM);
         assert!(
             room.cached_display_name().is_none(),
             "reading a provisional name must not write cached_display_name"

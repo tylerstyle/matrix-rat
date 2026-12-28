@@ -1,0 +1,853 @@
+//! What still waited in the send queue when a session ended for good. The login after that
+//! gets stores of its own, and the old ones are set aside with their queue, which nobody sends
+//! any more. So the texts in it come back as drafts, each in its room or thread, and what
+//! cannot be a draft is counted: the app says it once ([`Waited`]).
+//!
+//! At no moment is a text without a place. The old store keeps what it has. Its drafts are
+//! written into the new store first, then the note there ([`Note`]), which names it as taken,
+//! and only once that is written the old store is marked; only then the next one is opened. A
+//! start that ends in between, or cannot write one of them, leaves that store to the next start,
+//! which does all of it again: what a draft holds already does not come a second time
+//! ([`with_above`]), and a store the note names is not read again, should the mark be all that
+//! is missing.
+//!
+//! The app may have kept drafts for the same places, or the drafts file: they were written
+//! before anybody knew of these. So it is told that there is something new
+//! ([`MatrixEvent::DraftsCameBack`]) before it hears of the session.
+//!
+//! Of an old store only the state store is opened, never a client on it, which would send.
+//! One that does not open is left as it is, without a mark, and does not stop the session.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use anyhow::{Result, anyhow};
+use matrix_sdk::ruma::events::AnyMessageLikeEventContent;
+use matrix_sdk::ruma::events::room::message::{MessageType, Relation, RoomMessageEventContent};
+use matrix_sdk::ruma::{
+    EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedRoomId, OwnedTransactionId, RoomId,
+};
+use matrix_sdk::{Client, ComposerDraft, ComposerDraftType, RoomState};
+use matrix_sdk_base::store::{
+    DependentQueuedRequest, DependentQueuedRequestKind, DynStateStore, QueuedRequest,
+    QueuedRequestKind, SerializableEventContent,
+};
+use matrix_sdk_base::{StateStoreDataKey, StateStoreDataValue};
+use serde::{Deserialize, Serialize};
+
+use super::drafts::holds;
+use super::{MatrixEvent, MatrixEventTx, left, session};
+use crate::format::written_again;
+use crate::logsafe;
+use crate::model::MsgKind;
+use crate::paths::Paths;
+use crate::rt;
+
+/// Where the [`Note`] is kept in the store of the session that took the texts.
+const NOTE: &[u8] = b"matrix-rat.waited";
+/// The most of the note that is written and read: more than it can hold with [`MAX_PLACES`],
+/// even if every byte of their ids (255 at most) is one that JSON writes as six.
+const MAX_NOTE_BYTES: usize = 4 * 1024 * 1024;
+/// The most text of an old store that comes back into one draft, in bytes: no message can be
+/// longer than this. Texts past it are counted.
+const MAX_DRAFT: usize = 64 * 1024;
+/// The longest a draft becomes by what comes back, with what was there already.
+const MAX_WHOLE: usize = 4 * MAX_DRAFT;
+/// The most rooms and threads that get a draft, of all old stores together. Texts for others
+/// are counted.
+const MAX_PLACES: usize = 500;
+/// The most old stores the note names. Not a fifth of them can be there at once
+/// (`storage::ASIDE_MOST`, `record::PREVIOUS_MOST`): the oldest names are of no more use.
+const MAX_TAKEN: usize = 100;
+/// So long the start of a session waits for one old store, and for all of them: a keyring may
+/// be waiting for its password. Those left are read at the next start.
+const ONE_STORE: Duration = Duration::from_secs(8);
+const ALL_STORES: Duration = Duration::from_secs(20);
+
+/// A room, and in it the thread that starts at that event.
+pub(crate) type Place = (String, Option<String>);
+
+/// What the user is told of what waited, after [`MatrixEvent::CaughtUp`]. The app says it and
+/// answers with [`super::MatrixCmd::WaitedTold`]; until then every start tells it.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Waited {
+    /// The rooms where texts are back as drafts, and how many in each.
+    pub rooms: Vec<(String, usize)>,
+    /// How many texts came back in rooms the account is not in any more.
+    pub gone: usize,
+    pub unsent: Unsent,
+    /// The session they were written in did not end just now: a build that did not look into
+    /// the queue set its store aside.
+    pub earlier: bool,
+}
+
+/// Hand-written: neither the rooms nor how much it was.
+impl std::fmt::Debug for Waited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Waited").finish_non_exhaustive()
+    }
+}
+
+/// How much waited that did not come back.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Unsent {
+    pub files: usize,
+    pub changes: usize,
+    pub deletions: usize,
+    pub reactions: usize,
+    pub votes: usize,
+    pub polls: usize,
+    pub stickers: usize,
+    pub others: usize,
+    /// Texts there was no more room for ([`MAX_DRAFT`], [`MAX_WHOLE`], [`MAX_PLACES`]). Their
+    /// old store has them still.
+    pub texts: usize,
+}
+
+impl Unsent {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn count(&mut self, kind: Kind) {
+        let count = match kind {
+            Kind::File => &mut self.files,
+            Kind::Change => &mut self.changes,
+            Kind::Deletion => &mut self.deletions,
+            Kind::Reaction => &mut self.reactions,
+            Kind::Vote => &mut self.votes,
+            Kind::Poll => &mut self.polls,
+            Kind::Sticker => &mut self.stickers,
+            Kind::Other => &mut self.others,
+            Kind::Text => &mut self.texts,
+        };
+        *count = count.saturating_add(1);
+    }
+
+    fn add(&mut self, other: &Self) {
+        for (count, more) in [
+            (&mut self.files, other.files),
+            (&mut self.changes, other.changes),
+            (&mut self.deletions, other.deletions),
+            (&mut self.reactions, other.reactions),
+            (&mut self.votes, other.votes),
+            (&mut self.polls, other.polls),
+            (&mut self.stickers, other.stickers),
+            (&mut self.others, other.others),
+            (&mut self.texts, other.texts),
+        ] {
+            *count = count.saturating_add(more);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    File,
+    Change,
+    Deletion,
+    Reaction,
+    Vote,
+    Poll,
+    Sticker,
+    Other,
+    Text,
+}
+
+/// What the store of a session says of the texts it took from older ones.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Note {
+    /// The stores whose texts are here ([`session::LeftQueue::name`]), the newest first.
+    pub(crate) taken: Vec<String>,
+    /// Where they are. Should this session end for good as well, those still unsent go on to
+    /// the next one from here.
+    pub(crate) places: Vec<Place>,
+    /// What the app has not said yet.
+    pub(crate) untold: Option<Untold>,
+}
+
+impl Note {
+    fn takes(&mut self, names: impl Iterator<Item = String>) {
+        for name in names {
+            if !self.taken.contains(&name) {
+                self.taken.push(name);
+            }
+        }
+        self.taken.truncate(MAX_TAKEN);
+    }
+
+    /// Forgets the places whose draft was sent or deleted since.
+    async fn forget_empty(&mut self, stores: &impl Stores) -> Result<()> {
+        for place in std::mem::take(&mut self.places) {
+            if !stores.draft(&place).await?.trim().is_empty() {
+                self.places.push(place);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// [`Waited`] before it is known which rooms the account is in.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Untold {
+    /// Where texts came back, and how many. (Past [`MAX_PLACES`] the last one counts the rest.)
+    texts: Vec<(Place, usize)>,
+    unsent: Unsent,
+    earlier: bool,
+}
+
+impl Untold {
+    fn is_empty(&self) -> bool {
+        self.texts.is_empty() && self.unsent.is_empty()
+    }
+
+    fn count(&mut self, place: Place, more: usize) {
+        let at = self.texts.iter().position(|(other, _)| *other == place);
+        let full = self.texts.len() >= MAX_PLACES;
+        match at.or(self.texts.len().checked_sub(1).filter(|_| full)) {
+            Some(at) => self.texts[at].1 = self.texts[at].1.saturating_add(more),
+            None => self.texts.push((place, more)),
+        }
+    }
+
+    /// What was to go into the draft of `place` has no room there.
+    fn has_no_room(&mut self, place: &Place) {
+        let at = self.texts.iter().position(|(other, _)| other == place);
+        let texts = at.map_or(0, |at| self.texts.remove(at).1);
+        // (A draft that had come back before, and was told then, is one, too.)
+        self.unsent.texts = self.unsent.texts.saturating_add(texts.max(1));
+    }
+
+    fn add(&mut self, other: Self) {
+        self.earlier |= other.earlier;
+        self.unsent.add(&other.unsent);
+        for (place, more) in other.texts {
+            self.count(place, more);
+        }
+    }
+}
+
+/// What the start of a session works on: its own store, and those set aside before it.
+pub(crate) trait Stores {
+    /// One that was set aside.
+    type Aside;
+
+    /// Those nobody has looked into yet, the oldest first.
+    async fn asides(&self) -> Vec<Self::Aside>;
+    /// What the [`Note`] calls it.
+    fn name<'a>(&self, aside: &'a Self::Aside) -> &'a str;
+    async fn look_into(&self, aside: &Self::Aside) -> Look;
+    /// What waited in it is in the session's store: no start looks into it again.
+    async fn mark(&self, aside: &Self::Aside);
+
+    async fn note(&self) -> Result<Note>;
+    async fn write_note(&self, note: &Note) -> Result<()>;
+    /// The draft of `place`; empty if there is none.
+    async fn draft(&self, place: &Place) -> Result<String>;
+    async fn write_draft(&self, place: &Place, text: String) -> Result<()>;
+
+    /// Another page has the session: nothing more may be written.
+    fn fenced(&self) -> bool;
+}
+
+/// What a look into a store set aside gives.
+pub(crate) enum Look {
+    Found(Box<Found>),
+    /// It has no database (the browser removed it, say).
+    Gone,
+    Unreadable,
+    /// It may open the next time: a keyring was waiting for its password, say.
+    TookTooLong,
+}
+
+/// What the start of a session has brought back.
+pub(crate) struct Taken {
+    /// Where the store has drafts that nobody knows of ([`MatrixEvent::DraftsCameBack`]). None
+    /// if that cannot be told: there may be some anywhere.
+    pub(crate) came_back: Option<Vec<Place>>,
+    /// What the user is to be told ([`tell`]).
+    pub(crate) untold: Option<Untold>,
+}
+
+/// Brings back what waited in the stores set aside at earlier logins of this account, as far
+/// as that was not done yet. At the start of a session, before the app or the sync has anything
+/// to do with its store, and before old logins are removed. Once it is `fenced`, nothing more is
+/// written.
+pub(super) async fn take(
+    client: &Client,
+    paths: &Paths,
+    user_id: &str,
+    fenced: &(dyn Fn() -> bool + Sync),
+) -> Taken {
+    let stores = OfSession {
+        client,
+        paths,
+        user_id,
+        fenced,
+        began: crate::time::Instant::now(),
+    };
+    bring_back(&stores).await
+}
+
+/// See [`take`].
+pub(crate) async fn bring_back(stores: &impl Stores) -> Taken {
+    let mut note = match stores.note().await {
+        Ok(note) => note,
+        // Without it nobody knows what was taken already, nor whether anybody saw it.
+        Err(err) => {
+            tracing::warn!(why = %logsafe::kind_any(&err), "could not read the note of what waited");
+            return Taken {
+                came_back: None,
+                untold: None,
+            };
+        }
+    };
+    let mut came_back = Vec::new();
+    // From the newest to the oldest, each above what is there: so the texts stand in the order
+    // they were written, and what the user has begun since stands below them.
+    for aside in stores.asides().await.into_iter().rev() {
+        let name = stores.name(&aside);
+        // (Else all that is missing is the mark. Or a page that ended in the middle of a login
+        // has left two entries for one store.)
+        if !note.taken.iter().any(|taken| taken == name) {
+            let found = match stores.look_into(&aside).await {
+                Look::Found(found) => *found,
+                // One that can never be read must not keep the older ones from being.
+                Look::Gone | Look::Unreadable => continue,
+                // Its texts belong below those of the older ones: these wait with it.
+                Look::TookTooLong => break,
+            };
+            // Until the note is written the store counts as not looked into: the next start
+            // does all of it again.
+            let next = match put_all(stores, &note, name, found, &mut came_back).await {
+                Ok(next) => next,
+                Err(err) => {
+                    tracing::warn!(why = %logsafe::kind_any(&err), "could not store what waited as drafts");
+                    break;
+                }
+            };
+            if stores.fenced() {
+                break;
+            }
+            if let Err(err) = stores.write_note(&next).await {
+                tracing::warn!(why = %logsafe::kind_any(&err), "could not note what waited");
+                break;
+            }
+            note = next;
+        }
+        if stores.fenced() {
+            break;
+        }
+        stores.mark(&aside).await;
+    }
+    let untold = note
+        .untold
+        .filter(|untold| !untold.is_empty() && !stores.fenced());
+    // (Also where an earlier start has put them there, and ended before anybody saw them.)
+    let earlier = untold.iter().flat_map(|untold| &untold.texts);
+    came_back.extend(earlier.map(|(place, _)| place.clone()));
+    came_back.sort_unstable();
+    came_back.dedup();
+    Taken {
+        came_back: Some(came_back),
+        untold,
+    }
+}
+
+/// Puts what `found` has into the session's store, each text above what is there. The note as
+/// it is to be then; into `came_back` goes where one is written.
+async fn put_all(
+    stores: &impl Stores,
+    note: &Note,
+    name: &str,
+    mut found: Found,
+    came_back: &mut Vec<Place>,
+) -> Result<Note> {
+    let mut next = note.clone();
+    let before = std::mem::take(&mut found.taken).into_iter();
+    next.takes(std::iter::once(name.to_owned()).chain(before));
+    let Back { texts, mut untold } = Back::of(found);
+    if next.places.len() + texts.len() > MAX_PLACES {
+        next.forget_empty(stores).await?;
+    }
+    for (place, text) in texts {
+        let there = stores.draft(&place).await?;
+        let noted = next.places.contains(&place);
+        let room = noted || next.places.len() < MAX_PLACES;
+        let Some(whole) = with_above(&there, &text).filter(|_| room) else {
+            untold.has_no_room(&place);
+            continue;
+        };
+        if whole != there {
+            if stores.fenced() {
+                return Err(anyhow!("another page has the session"));
+            }
+            came_back.push(place.clone());
+            stores.write_draft(&place, whole).await?;
+        }
+        if !noted {
+            next.places.push(place);
+        }
+    }
+    if !untold.is_empty() {
+        next.untold.get_or_insert_default().add(untold);
+    }
+    Ok(next)
+}
+
+/// The store of the session that `client` has, and those set aside in `paths`.
+struct OfSession<'a> {
+    client: &'a Client,
+    paths: &'a Paths,
+    user_id: &'a str,
+    fenced: &'a (dyn Fn() -> bool + Sync),
+    began: crate::time::Instant,
+}
+
+impl Stores for OfSession<'_> {
+    type Aside = session::LeftQueue;
+
+    async fn asides(&self) -> Vec<session::LeftQueue> {
+        session::left_queues(self.paths, self.user_id).await
+    }
+
+    fn name<'a>(&self, aside: &'a session::LeftQueue) -> &'a str {
+        &aside.name
+    }
+
+    async fn look_into(&self, aside: &session::LeftQueue) -> Look {
+        let Some(rest) = ALL_STORES.checked_sub(self.began.elapsed()) else {
+            return Look::TookTooLong;
+        };
+        match rt::timeout(ONE_STORE.min(rest), read_left(aside)).await {
+            Ok(Ok(Some(found))) => Look::Found(Box::new(found)),
+            Ok(Ok(None)) => Look::Gone,
+            Ok(Err(err)) => {
+                tracing::warn!(why = %logsafe::kind_any(&err), "could not look into a store set aside");
+                Look::Unreadable
+            }
+            Err(_) => {
+                tracing::warn!(why = %logsafe::TIMED_OUT, "could not look into a store set aside");
+                Look::TookTooLong
+            }
+        }
+    }
+
+    async fn mark(&self, aside: &session::LeftQueue) {
+        if !session::mark_queue_taken(aside).await {
+            tracing::warn!("could not mark a store set aside as looked into");
+        }
+    }
+
+    async fn note(&self) -> Result<Note> {
+        read_note(self.client.state_store()).await
+    }
+
+    async fn write_note(&self, note: &Note) -> Result<()> {
+        write_note(self.client.state_store(), note).await
+    }
+
+    async fn draft(&self, place: &Place) -> Result<String> {
+        draft(self.client.state_store(), place).await
+    }
+
+    async fn write_draft(&self, place: &Place, text: String) -> Result<()> {
+        let (room, root) = ids(place)?;
+        let draft = ComposerDraft {
+            plain_text: text,
+            html_text: None,
+            draft_type: ComposerDraftType::NewMessage,
+            attachments: Vec::new(),
+        };
+        let key = StateStoreDataKey::ComposerDraft(&room, root.as_deref());
+        let value = StateStoreDataValue::ComposerDraft(draft);
+        self.client.state_store().set_kv_data(key, value).await?;
+        Ok(())
+    }
+
+    fn fenced(&self) -> bool {
+        (self.fenced)()
+    }
+}
+
+/// Whether this worker, or the whole page, may not write any more.
+pub(super) fn fenced(fence: &AtomicBool) -> bool {
+    fence.load(Ordering::SeqCst) || super::is_browser_write_fenced_any()
+}
+
+/// The app has said it: no start says it again. Which stores were taken stays in the note.
+pub(super) async fn told(client: &Client, fence: &AtomicBool) {
+    let store = client.state_store();
+    let written = async {
+        let mut note = read_note(store).await?;
+        if note.untold.take().is_none() || fenced(fence) {
+            return Ok(());
+        }
+        write_note(store, &note).await
+    };
+    if let Err(err) = written.await {
+        tracing::warn!(why = %logsafe::kind_any(&err), "could not note that what waited was told");
+    }
+}
+
+/// Tells the app what waited, once the first answer of the server is in. The room list may
+/// still be coming then: of a room that is not in it, the server is asked.
+pub(super) async fn tell(client: Client, untold: Untold, events: MatrixEventTx) {
+    let joined = |room: &str| {
+        RoomId::parse(room)
+            .ok()
+            .and_then(|id| client.get_room(&id))
+            .is_some_and(|room| room.state() == RoomState::Joined)
+    };
+    let mut rooms: BTreeMap<String, usize> = BTreeMap::new();
+    for ((room, _), texts) in untold.texts {
+        let there = rooms.entry(room).or_default();
+        *there = there.saturating_add(texts);
+    }
+    let listed = match rooms.keys().all(|room| joined(room)) {
+        true => None,
+        false => left::server_joined(&client).await,
+    };
+    let mut waited = Waited {
+        unsent: untold.unsent,
+        earlier: untold.earlier,
+        ..Waited::default()
+    };
+    for (room, texts) in rooms {
+        // Without an answer nothing is said of having left it.
+        let gone = !joined(&room)
+            && listed
+                .as_ref()
+                .is_some_and(|listed| !RoomId::parse(&room).is_ok_and(|id| listed.contains(&id)));
+        match gone {
+            true => waited.gone = waited.gone.saturating_add(texts),
+            false => waited.rooms.push((room, texts)),
+        }
+    }
+    let _ = events.send(MatrixEvent::Waited(waited));
+}
+
+async fn read_note(store: &DynStateStore) -> Result<Note> {
+    let Some(bytes) = store.get_custom_value(NOTE).await? else {
+        return Ok(Note::default());
+    };
+    if bytes.len() > MAX_NOTE_BYTES {
+        return Err(anyhow!("the note is too long"));
+    }
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+async fn write_note(store: &DynStateStore, note: &Note) -> Result<()> {
+    let bytes = serde_json::to_vec(note)?;
+    // (It could not be read again.)
+    if bytes.len() > MAX_NOTE_BYTES {
+        return Err(anyhow!("the note is too long"));
+    }
+    store.set_custom_value_no_read(NOTE, bytes).await?;
+    Ok(())
+}
+
+fn ids((room, thread): &Place) -> Result<(OwnedRoomId, Option<OwnedEventId>)> {
+    let room = RoomId::parse(room).map_err(|_| anyhow!("invalid room id"))?;
+    let root = thread.as_deref().map(EventId::parse).transpose();
+    Ok((room, root.map_err(|_| anyhow!("invalid event id"))?))
+}
+
+async fn draft(store: &DynStateStore, place: &Place) -> Result<String> {
+    let (room, root) = ids(place)?;
+    let key = StateStoreDataKey::ComposerDraft(&room, root.as_deref());
+    let draft = store.get_kv_data(key).await?;
+    let draft = draft.and_then(StateStoreDataValue::into_composer_draft);
+    Ok(draft.map(|draft| draft.plain_text).unwrap_or_default())
+}
+
+/// `there`, the draft of a place, with `text` above it. If it is in there already (a start
+/// before this one ended half way), nothing changes. `None` if that is too long.
+fn with_above(there: &str, text: &str) -> Option<String> {
+    if there.trim().is_empty() {
+        return Some(text.to_owned());
+    }
+    if holds(there, text) {
+        return Some(there.to_owned());
+    }
+    let whole = format!("{text}\n\n{}", not_first(there));
+    (whole.len() <= MAX_WHOLE).then_some(whole)
+}
+
+/// What an old store has.
+#[derive(Default)]
+pub(crate) struct Found {
+    /// The texts that waited, as they were written, in that order.
+    pub(crate) texts: Vec<(Place, String)>,
+    pub(crate) unsent: Unsent,
+    /// The drafts it had taken over itself and that were still there, one for each place.
+    pub(crate) drafts: Vec<(Place, String)>,
+    /// What was not said of those.
+    pub(crate) untold: Option<Untold>,
+    /// The stores it had taken them from.
+    pub(crate) taken: Vec<String>,
+    /// See [`Waited::earlier`].
+    pub(crate) earlier: bool,
+}
+
+/// `text` as it is written below another one: `//` stands for a `/` only where a message
+/// begins.
+fn not_first(text: &str) -> &str {
+    match text.starts_with("//") {
+        true => &text[1..],
+        false => text,
+    }
+}
+
+/// What comes back of an old store. The same each time it is read: nothing changes that store
+/// any more.
+#[derive(Default)]
+struct Back {
+    /// For each place, what goes into its draft.
+    texts: Vec<(Place, String)>,
+    untold: Untold,
+}
+
+impl Back {
+    fn of(found: Found) -> Self {
+        let mut back = Self {
+            texts: Vec::new(),
+            untold: found.untold.unwrap_or_default(),
+        };
+        back.untold.earlier |= found.earlier;
+        back.untold.unsent.add(&found.unsent);
+        for (place, text) in found.texts {
+            match back.put_below(&place, &text) {
+                true => back.untold.count(place, 1),
+                false => back.untold.unsent.count(Kind::Text),
+            }
+        }
+        // A draft is what the user goes on with: below what they had sent already.
+        for (place, text) in found.drafts {
+            if !back.put_below(&place, &text) {
+                back.untold.unsent.count(Kind::Text);
+            }
+        }
+        back
+    }
+
+    /// False if there is no room for it.
+    fn put_below(&mut self, place: &Place, text: &str) -> bool {
+        let places = self.texts.len();
+        match self.texts.iter_mut().find(|(other, _)| other == place) {
+            Some((_, above)) => {
+                let text = not_first(text);
+                if above.len() + 2 + text.len() > MAX_DRAFT {
+                    return false;
+                }
+                above.push_str("\n\n");
+                above.push_str(text);
+            }
+            None if places >= MAX_PLACES || text.len() > MAX_DRAFT => return false,
+            None => self.texts.push((place.clone(), text.to_owned())),
+        }
+        true
+    }
+}
+
+/// What the old store has; `None` if it is not there.
+async fn read_left(left: &session::LeftQueue) -> Result<Option<Found>> {
+    let Some(store) = session::open_queue(left).await? else {
+        return Ok(None);
+    };
+    let read = read(&store).await;
+    // What fails to close goes with the last handle on it, here.
+    let _ = store.close().await;
+    let mut found = read?;
+    found.earlier = !left.ended_here;
+    Ok(Some(found))
+}
+
+async fn read(store: &Arc<DynStateStore>) -> Result<Found> {
+    let mut found = Found::default();
+    for room in store.load_rooms_with_unsent_requests().await? {
+        let requests = store.load_send_queue_requests(&room).await?;
+        let dependents = store.load_dependent_queued_requests(&room).await?;
+        for one in waiting(requests, dependents) {
+            one.goes_into(room.as_str(), &mut found);
+        }
+    }
+    let note = read_note(store).await?;
+    for place in note.places {
+        // (No build writes ids into it that are none.)
+        if ids(&place).is_err() {
+            continue;
+        }
+        let draft = draft(store, &place).await?;
+        if !draft.trim().is_empty() {
+            found.drafts.push((place, draft));
+        }
+    }
+    found.untold = note.untold;
+    found.taken = note.taken;
+    Ok(found)
+}
+
+/// One thing the user did that waited, with everything they did to it since.
+struct Waiting {
+    /// What its message is known by in the queue; of a file, not that of its uploads.
+    id: OwnedTransactionId,
+    at: MilliSecondsSinceUnixEpoch,
+    what: What,
+    reactions: usize,
+}
+
+enum What {
+    Message(Box<RoomMessageEventContent>),
+    Counted(Kind),
+}
+
+impl What {
+    fn of(content: &SerializableEventContent) -> Self {
+        let kind = match content.deserialize() {
+            Ok(AnyMessageLikeEventContent::RoomMessage(message)) => match message.relates_to {
+                Some(Relation::Replacement(_)) => Kind::Change,
+                _ => return Self::Message(Box::new(message)),
+            },
+            _ => match content.raw().1 {
+                "m.reaction" => Kind::Reaction,
+                "m.sticker" => Kind::Sticker,
+                "m.poll.start" | "org.matrix.msc3381.poll.start" => Kind::Poll,
+                "m.poll.response" | "org.matrix.msc3381.poll.response" => Kind::Vote,
+                _ => Kind::Other,
+            },
+        };
+        Self::Counted(kind)
+    }
+}
+
+impl Waiting {
+    /// `content` is what the user made of it.
+    fn change(&mut self, content: &SerializableEventContent) {
+        let What::Message(before) = &mut self.what else {
+            return;
+        };
+        if let Ok(AnyMessageLikeEventContent::RoomMessage(after)) = content.deserialize() {
+            before.msgtype = after.msgtype;
+        }
+    }
+
+    fn goes_into(self, room: &str, found: &mut Found) {
+        for _ in 0..self.reactions {
+            found.unsent.count(Kind::Reaction);
+        }
+        let message = match self.what {
+            What::Message(message) => message,
+            What::Counted(kind) => return found.unsent.count(kind),
+        };
+        let (file, text) = match &message.msgtype {
+            MessageType::Text(text) => (false, written_again(MsgKind::Text, &text.body)),
+            MessageType::Notice(text) => (false, written_again(MsgKind::Notice, &text.body)),
+            MessageType::Emote(text) => (false, written_again(MsgKind::Emote, &text.body)),
+            MessageType::Image(file) => (true, caption(file.caption())),
+            MessageType::File(file) => (true, caption(file.caption())),
+            MessageType::Video(file) => (true, caption(file.caption())),
+            MessageType::Audio(file) => (true, caption(file.caption())),
+            MessageType::Location(_)
+            | MessageType::ServerNotice(_)
+            | MessageType::VerificationRequest(_)
+            | _ => return found.unsent.count(Kind::Other),
+        };
+        if file {
+            found.unsent.count(Kind::File);
+        }
+        if let Some(text) = text {
+            let thread = match &message.relates_to {
+                Some(Relation::Thread(thread)) => Some(thread.event_id.to_string()),
+                _ => None,
+            };
+            found.texts.push(((room.to_owned(), thread), text));
+        }
+    }
+}
+
+fn caption(text: Option<&str>) -> Option<String> {
+    written_again(MsgKind::Text, text?)
+}
+
+/// What waited in a room, in the order it was written. A file is several requests in the
+/// queue (its preview, itself, its message), and what the user did to something that was
+/// being sent is one of its own, beside it.
+fn waiting(requests: Vec<QueuedRequest>, dependents: Vec<DependentQueuedRequest>) -> Vec<Waiting> {
+    let mut all: Vec<Waiting> = Vec::new();
+    let add = |all: &mut Vec<Waiting>, id: OwnedTransactionId, at, what| {
+        all.push(Waiting {
+            id,
+            at,
+            what,
+            reactions: 0,
+        });
+    };
+    for request in requests {
+        let at = request.created_at;
+        match request.kind {
+            QueuedRequestKind::Event { content, .. } => {
+                add(&mut all, request.transaction_id, at, What::of(&content));
+            }
+            QueuedRequestKind::MediaUpload { related_to, .. } => {
+                if !all.iter().any(|one| one.id == related_to) {
+                    add(&mut all, related_to, at, What::Counted(Kind::File));
+                }
+            }
+            QueuedRequestKind::Redaction { .. } => {
+                let what = What::Counted(Kind::Deletion);
+                add(&mut all, request.transaction_id, at, what);
+            }
+        }
+    }
+    for dependent in dependents {
+        let at = dependent.created_at;
+        let own = OwnedTransactionId::from(&*dependent.own_transaction_id);
+        let parent = dependent.parent_transaction_id;
+        let its =
+            |all: &[Waiting], id: &OwnedTransactionId| all.iter().position(|one| one.id == *id);
+        match dependent.kind {
+            DependentQueuedRequestKind::FinishUpload { local_echo, .. } => {
+                match its(&all, &own) {
+                    Some(file) => all[file].what = What::Message(local_echo),
+                    // Its uploads are done.
+                    None => add(&mut all, own, at, What::Message(local_echo)),
+                }
+            }
+            DependentQueuedRequestKind::UploadFileOrThumbnail { related_to, .. } => {
+                if its(&all, &related_to).is_none() {
+                    add(&mut all, related_to, at, What::Counted(Kind::File));
+                }
+            }
+            DependentQueuedRequestKind::EditEvent { new_content, .. } => {
+                match its(&all, &parent) {
+                    Some(changed) => all[changed].change(&new_content),
+                    // What is changed was sent.
+                    None => add(&mut all, own, at, What::Counted(Kind::Change)),
+                }
+            }
+            DependentQueuedRequestKind::RedactEventWithReason { .. } => {
+                match its(&all, &parent) {
+                    // Deleted before it went: it is as if it had not been written.
+                    Some(deleted) => drop(all.remove(deleted)),
+                    None => add(&mut all, own, at, What::Counted(Kind::Deletion)),
+                }
+            }
+            DependentQueuedRequestKind::ReactEvent { .. } => match its(&all, &parent) {
+                Some(to) => all[to].reactions += 1,
+                None => add(&mut all, own, at, What::Counted(Kind::Reaction)),
+            },
+        }
+    }
+    // The queue gives a message whose file is up before all others.
+    all.sort_by_key(|one| one.at);
+    all
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests;

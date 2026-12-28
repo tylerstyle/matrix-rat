@@ -19,7 +19,7 @@ use crate::matrix::{
     RoomDetails, RoomGuestAccess, RoomMember, RoomPreview, RoomSummary, SavedCmd, SavedEvent,
     SearchHit, Security, ServerBackup, Session, SessionList, SessionTrust, SetUpOutcome,
     SourceKind, SpaceEdit, SpaceSummary, StickerItem, SyncStatus, SyncTrouble, ThreadPage,
-    UnreadText, UserMatch, UserProfile, UserSharedRoom, VerifyStage, VerifyUpdate,
+    UnreadText, UserMatch, UserProfile, UserSharedRoom, VerifyStage, VerifyUpdate, Waited,
 };
 use crate::model::{Message, PinnedMessage, Reaction, RoomPower, ThreadInfo};
 
@@ -318,6 +318,7 @@ samples! {
     NewLogin => |_| vec![MatrixEvent::NewLogin];
     LoggedIn => |_| vec![MatrixEvent::LoggedIn { user_id: text(ME) }];
     EarlierStores => |_| vec![MatrixEvent::EarlierStores(2)];
+    DraftsCameBack => |_| vec![MatrixEvent::DraftsCameBack(Some(vec![(text("!waited:example.org"), None)]))];
     LoggedOut => |_| vec![MatrixEvent::LoggedOut];
     Sync => |_| vec![MatrixEvent::Sync(SyncStatus::Synced)];
     SyncTrouble => |_| vec![MatrixEvent::SyncTrouble(SyncTrouble {
@@ -327,6 +328,11 @@ samples! {
         reload: true,
     })];
     CaughtUp => |_| vec![MatrixEvent::CaughtUp];
+    // Of a room that is not listed yet: until it is, nothing is said of it.
+    Waited => |_| vec![MatrixEvent::Waited(Waited {
+        rooms: vec![(text("!waited:example.org"), 2)],
+        ..Waited::default()
+    })];
     Rooms => |_| vec![MatrixEvent::Rooms(vec![
         room(ROOM, "Lunch", RoomCategory::Room),
         room(OTHER_ROOM, "Other", RoomCategory::Favourite),

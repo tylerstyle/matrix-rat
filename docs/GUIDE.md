@@ -248,7 +248,7 @@ If your session ends for good while messages wait, because you signed it out fro
 are not sent. After the next login with the same account, each text is a draft in its room or thread again.
 Files, reactions, edits and the like cannot come back, nor more text than fits into a draft. matrix-rat
 tells you how many there were. If the session had only expired and you log in again, everything goes out as
-usual.
+usual. (On a Tuwunel server up to version 2.1.1, a session you signed out counts as expired, too.)
 
 **Logging out drops what has not been sent**, in every room, and your drafts with it. The question before it
 says how many messages wait, also in rooms you have not opened since the start. If matrix-rat cannot tell, it

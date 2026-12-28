@@ -47,6 +47,8 @@ mod not_kept_tests;
 mod stop_tests;
 #[cfg(test)]
 mod tls_front;
+#[cfg(test)]
+mod waiting_tests;
 
 const DEVICE_NAME: &str = "matrix-rat";
 /// Shown to the user by the homeserver during a browser login.
@@ -72,6 +74,15 @@ struct Saved {
     /// that holds its passphrase now ([`aside_keyring_profile`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     keyring_profile: Option<String>,
+    /// Whether what waited in the send queue came back in a later session
+    /// ([`mark_queue_taken`]). `false` from the end of a session on, none where an older build
+    /// ended it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    queue_taken: Option<bool>,
+    /// When it was set aside, in milliseconds since 1970: later than any other here
+    /// ([`date_aside`]). None if an older build did it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    set_aside_at: Option<u64>,
 }
 
 /// The keyring entry of the passphrase `saved` names (where it is not in the file).
@@ -1237,6 +1248,23 @@ fn keep_carried(disk: &OnDisk, file: &Path, carried: &Carried) -> Result<()> {
     write_saved(disk, file, &saved)
 }
 
+/// Notes when `aside` was set aside. A number that is free again is given to the next one, so
+/// it does not tell which is older; the date does, also if the clock was set back.
+fn date_aside(disk: &OnDisk, paths: &Paths, aside: &Path) -> Result<()> {
+    let others = set_aside_paths(disk, paths).into_iter();
+    let others = others.filter_map(|files| read_saved(disk, &files)?.set_aside_at);
+    let now = u64::try_from(jiff::Timestamp::now().as_millisecond()).unwrap_or_default();
+    let at = others
+        .max()
+        .map_or(now, |last| now.max(last.saturating_add(1)));
+    write_field(
+        disk,
+        &aside.join("session.json"),
+        "set_aside_at",
+        Some(at.into()),
+    )
+}
+
 /// A new login is a new device, so it starts from empty stores. The previous stores hold
 /// encryption keys that may exist nowhere else, so they are set aside in `aside` (from
 /// [`aside_for`]), not deleted, and with them the session file that opens them (its
@@ -1279,6 +1307,11 @@ fn move_aside_store(
             let _ = std::fs::rename(aside.join("store"), &store);
             let _ = std::fs::remove_dir(aside);
             return Err(err).context("could not keep the passphrase of the old stores");
+        }
+        // (Without a date it counts as older than all that have one. One without a session file
+        // cannot be opened: how old it is makes no difference.)
+        if aside.join("session.json").exists() && date_aside(disk, paths, aside).is_err() {
+            tracing::warn!("could not date a store set aside");
         }
         sync_dir(disk, aside);
         true
@@ -1326,6 +1359,108 @@ pub async fn own_earlier_stores(paths: &Paths, user_id: &str) -> usize {
     on_disk(move |disk| own_set_asides(disk, &files, &user).len()).await
 }
 
+/// A store set aside whose send queue was not looked into yet (`matrix::waited`).
+pub(super) struct LeftQueue {
+    /// What the store that took its texts calls it.
+    pub name: String,
+    /// Its session ended in this build, not in an older one.
+    pub ended_here: bool,
+    files: Paths,
+}
+
+/// Those of the account `user_id`, the oldest first: the ones without a date, which an older
+/// build has set aside, by their numbers, then the others by theirs.
+pub(super) async fn left_queues(paths: &Paths, user_id: &str) -> Vec<LeftQueue> {
+    let paths = paths.clone();
+    let user = user_id.to_owned();
+    on_disk(move |disk| {
+        let asides = own_set_asides(disk, &paths, &user).into_iter();
+        let asides = asides.filter_map(|files| Some((read_saved(disk, &files)?, files)));
+        let mut asides: Vec<_> = asides.collect();
+        asides.sort_by_key(|(saved, _)| saved.set_aside_at);
+        asides
+            .into_iter()
+            .filter_map(|(saved, files)| {
+                if saved.queue_taken == Some(true) {
+                    return None;
+                }
+                let folder = files.data_dir.file_name()?.to_string_lossy();
+                // With the device: a folder moved away by hand leaves its name to the next.
+                let device = saved.auth.target(&saved.homeserver).device_id;
+                Some(LeftQueue {
+                    name: format!("{device}/{folder}"),
+                    ended_here: saved.queue_taken == Some(false),
+                    files,
+                })
+            })
+            .collect()
+    })
+    .await
+}
+
+/// The state store with the queue, and only that: a client on it would send. `None` if it is
+/// not there.
+pub(super) async fn open_queue(
+    left: &LeftQueue,
+) -> Result<Option<std::sync::Arc<matrix_sdk_base::store::DynStateStore>>> {
+    open_queue_with(left, &SecretServiceKeyring::new()).await
+}
+
+async fn open_queue_with<K: KeyringBackend>(
+    left: &LeftQueue,
+    keyring: &K,
+) -> Result<Option<std::sync::Arc<matrix_sdk_base::store::DynStateStore>>> {
+    let files = left.files.clone();
+    let (there, saved) = on_disk(move |disk| {
+        let database = files
+            .store_dir()
+            .join(matrix_sdk::STATE_STORE_DATABASE_NAME);
+        (database.is_file(), read_saved(disk, &files))
+    })
+    .await;
+    // (Opened all the same, it would be made.)
+    if !there {
+        return Ok(None);
+    }
+    let saved = saved.ok_or_else(|| anyhow!("its session file cannot be read"))?;
+    let passphrase = match &saved.passphrase {
+        Some(passphrase) => passphrase.clone(),
+        None => keyring
+            .read(&saved_key(&saved, &left.files.profile))
+            .await?
+            .ok_or_else(|| anyhow!("its passphrase is not in the keyring"))?,
+    };
+    let passphrase = zeroize::Zeroizing::new(passphrase);
+    let config = store_config_in(&left.files.store_dir(), &passphrase);
+    let store = matrix_sdk::SqliteStateStore::open_with_config(&config).await?;
+    let store = matrix_sdk_base::store::IntoStateStore::into_state_store(store);
+    Ok(Some(store))
+}
+
+/// Notes at a store set aside that what waited in it is in a newer one: no start looks into it
+/// again. The rest of its session file stays as it is, with what this build does not know.
+/// Whether it was written.
+pub(super) async fn mark_queue_taken(left: &LeftQueue) -> bool {
+    let file = left.files.session_file();
+    on_disk(move |disk| write_field(disk, &file, "queue_taken", Some(true.into())).is_ok()).await
+}
+
+/// Writes one field of a session file, or takes it out.
+fn write_field(
+    disk: &OnDisk,
+    file: &Path,
+    field: &str,
+    to: Option<serde_json::Value>,
+) -> Result<()> {
+    let mut fields: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&std::fs::read(file)?)?;
+    match to {
+        Some(to) => fields.insert(field.to_owned(), to),
+        None => fields.remove(field),
+    };
+    write_private(disk, file, &serde_json::to_vec_pretty(&fields)?)
+}
+
 /// Marks the saved session ended, for when the server no longer accepts it: its tokens
 /// go, but the session file stays, with the passphrase of the stores (or the keyring
 /// entry that holds it, which stays too), until the next login sets both aside together.
@@ -1363,6 +1498,8 @@ fn mark_ended(disk: &OnDisk, paths: &Paths, target: Option<ReauthTarget>) {
         soft_logout: false,
         auth: SavedAuth::Ended { target },
         keyring_profile: saved.keyring_profile,
+        queue_taken: Some(false),
+        set_aside_at: None,
     };
     if write_saved(disk, &path, &ended).is_err() {
         tracing::warn!("could not mark the session ended");
@@ -1551,6 +1688,8 @@ pub async fn save_tokens(
         soft_logout: false,
         auth,
         keyring_profile: keyring_profile.filter(|_| in_keyring).map(str::to_owned),
+        queue_taken: None,
+        set_aside_at: None,
     };
     let path = paths.session_file();
     on_disk(move |disk| {
@@ -1629,6 +1768,8 @@ pub async fn mark_soft_logout(paths: &Paths, active: &ActiveSession) -> Result<(
             target: active.target.clone(),
         },
         keyring_profile: active.keyring_profile.clone().filter(|_| active.in_keyring),
+        queue_taken: None,
+        set_aside_at: None,
     };
     let path = paths.session_file();
     on_disk(move |disk| write_saved(disk, &path, &saved)).await
@@ -1737,6 +1878,15 @@ async fn restore_with_slot<K: KeyringBackend>(
     // the store until a login sets both aside.
     if matches!(saved.auth, SavedAuth::Ended { .. }) {
         return RestoreOutcome::NoSession;
+    }
+
+    // Its store was set aside once and moved back by hand: what waits in it from now on was
+    // taken by nobody.
+    if saved.queue_taken == Some(true) {
+        let file = path.clone();
+        if on_disk(move |disk| write_field(disk, &file, "queue_taken", None).is_err()).await {
+            tracing::warn!("could not take the mark of a store set aside off a session");
+        }
     }
 
     let target = saved.auth.target(&saved.homeserver);
@@ -2216,6 +2366,8 @@ impl<'a, K: KeyringBackend> Place<'a, K> {
                 soft_logout: false,
                 auth: login.auth,
                 keyring_profile: None,
+                queue_taken: None,
+                set_aside_at: None,
             };
             let files = self.paths.clone();
             on_disk(move |disk| -> Result<()> {
@@ -2313,6 +2465,8 @@ async fn commit_preserved_reauth<K: KeyringBackend>(
             soft_logout: false,
             auth,
             keyring_profile: kept_profile.clone().filter(|_| in_keyring),
+            queue_taken: None,
+            set_aside_at: None,
         };
         let files = paths.clone();
         on_disk(move |disk| -> Result<()> {
@@ -3084,6 +3238,8 @@ mod tests {
             soft_logout: false,
             auth: legacy_auth,
             keyring_profile: None,
+            queue_taken: None,
+            set_aside_at: None,
         };
         // Legacy files on disk had no `soft_logout` key at all: verify deserialization without it.
         let mut legacy_val = serde_json::to_value(&legacy_full).unwrap();
@@ -3106,6 +3262,8 @@ mod tests {
             soft_logout: true,
             auth: SavedAuth::Reauth { target },
             keyring_profile: None,
+            queue_taken: None,
+            set_aside_at: None,
         };
         let encoded = serde_json::to_string(&soft).unwrap();
         assert!(!encoded.contains("passphrase"));
@@ -3140,6 +3298,8 @@ mod tests {
                 target: target.clone(),
             },
             keyring_profile: None,
+            queue_taken: None,
+            set_aside_at: None,
         };
         write_saved(&DISK, &paths.session_file(), &saved).unwrap();
 
@@ -3365,6 +3525,73 @@ mod tests {
             None,
         )
         .unwrap()
+    }
+
+    /// There is no date for a store without a session file, and nothing is wrong with that.
+    #[test]
+    fn a_store_without_a_session_file_is_set_aside_without_a_warning() {
+        let paths = temp_paths("aside-no-session");
+        let session = paths.session_file();
+        for (n, with_session) in [(1, false), (2, true)] {
+            std::fs::create_dir_all(paths.store_dir()).unwrap();
+            if with_session {
+                // (One that cannot be read has no place for a date either: that is said.)
+                std::fs::write(&session, "damaged").unwrap();
+            }
+            let log = crate::logging::logged("warn", || assert!(set_aside_now(&paths)));
+            assert_eq!(log.contains("could not date"), with_session, "{log}");
+            let kept = aside_dir(&paths, n).join("session.json");
+            assert_eq!(kept.exists(), with_session);
+        }
+        let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
+    }
+
+    /// The stores set aside stand in the order in which that was done, whatever numbers they
+    /// have: a number that is free again is given to the next one. Those an older build left
+    /// have no date, and stand first, by their numbers.
+    #[tokio::test]
+    async fn old_queues_stand_in_the_order_they_were_set_aside_in() {
+        let paths = temp_paths("aside-order");
+        let begin = |device: &str| {
+            std::fs::create_dir_all(paths.store_dir()).unwrap();
+            let session = serde_json::json!({
+                "homeserver": OFFLINE,
+                "auth": { "kind": "ended", "target": {
+                    "homeserver": OFFLINE, "user_id": "@alice:localhost",
+                    "device_id": device, "kind": "password",
+                }},
+            });
+            std::fs::write(paths.session_file(), session.to_string()).unwrap();
+        };
+        let order = async || {
+            let left = left_queues(&paths, "@alice:localhost").await;
+            let devices = left.iter().map(|one| one.name.split('/').next().unwrap());
+            devices.map(str::to_owned).collect::<Vec<_>>()
+        };
+        for device in ["A", "B", "C"] {
+            begin(device);
+            assert!(set_aside_now(&paths));
+        }
+        assert_eq!(order().await, ["A", "B", "C"]);
+        std::fs::remove_dir_all(aside_dir(&paths, 1)).unwrap();
+        begin("D");
+        assert!(set_aside_now(&paths));
+        assert!(aside_dir(&paths, 1).is_dir(), "the number is given again");
+        assert_eq!(order().await, ["B", "C", "D"]);
+
+        // As an older build wrote it.
+        let file = aside_dir(&paths, 3).join("session.json");
+        write_field(&DISK, &file, "set_aside_at", None).unwrap();
+        assert_eq!(order().await, ["C", "B", "D"]);
+
+        // The clock was set back since: the next one is the last all the same.
+        let file = aside_dir(&paths, 1).join("session.json");
+        let later = Some(9_000_000_000_000_u64.into());
+        write_field(&DISK, &file, "set_aside_at", later).unwrap();
+        begin("E");
+        assert!(set_aside_now(&paths));
+        assert_eq!(order().await, ["C", "B", "D", "E"]);
+        let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
     }
 
     /// The identity key of the device whose store is in `paths`, opened with what its
@@ -3798,6 +4025,8 @@ mod tests {
             soft_logout: false,
             auth: SavedAuth::Reauth { target: old_target },
             keyring_profile: None,
+            queue_taken: None,
+            set_aside_at: None,
         };
         write_saved(&DISK, &paths.session_file(), &old).unwrap();
         assert!(!paths.store_dir().exists());

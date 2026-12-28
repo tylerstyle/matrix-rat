@@ -783,6 +783,8 @@ impl Hub {
             | MatrixEvent::TextNotSent { .. }
             | MatrixEvent::BigUpload(_)
             | MatrixEvent::BigUploadsInterrupted { .. }
+            | MatrixEvent::Waited(_)
+            | MatrixEvent::DraftsCameBack(_)
             | MatrixEvent::RoomMembers { .. }
             | MatrixEvent::Manage(_)
             | MatrixEvent::SearchHistory(_)

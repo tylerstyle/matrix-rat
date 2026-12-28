@@ -406,6 +406,7 @@ fields!(App {
     big_uploads,
     drafts,
     offline_drafts,
+    waited,
     explicit_logout,
     #[cfg(not(target_family = "wasm"))]
     pending_drafts_load_user,
@@ -1747,11 +1748,16 @@ const STAYS: &[Stays] = &[
             "offline_drafts.active_owner",
             "offline_drafts.by_owner",
             "offline_drafts.file_due",
-            "offline_drafts.first_told",
             "offline_drafts.kept_chats",
             "storage: saved",
             "storage: saved.other-account",
         ],
+    },
+    Stays {
+        when: When::ForItsAccount,
+        why: "what the account's new stores held of their own: no text of its drafts file, \
+              which is older, may take the place of what came back there",
+        fields: &["offline_drafts.new_stores"],
     },
 ];
 
@@ -1856,10 +1862,16 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
             "offline_drafts.applied_file_owner",
             "offline_drafts.file_changed",
             "offline_drafts.file_is_last",
+            "offline_drafts.file_is_written",
             "offline_drafts.file_locked",
             "offline_drafts.file_waits",
             "offline_drafts.unmerged_file",
         ],
+    ),
+    (
+        "the same, of the store that a run began with: each session here begins at a login \
+         screen, with a store of its own",
+        &["offline_drafts.first_told"],
     ),
     (
         "for the shell, as its fellow of the recorder is in `STAYS`: the word to stop is in it",

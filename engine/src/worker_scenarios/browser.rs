@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
+use matrix_sdk::room::MessagesOptions;
 use matrix_sdk::ruma::api::client::uiaa::{
     AuthData, MatrixUserIdentifier, Password, UserIdentifier,
 };
@@ -14,7 +15,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 
 use super::*;
-use crate::matrix::{OwnKeys, SecretStoreMode, WorkerOptions, spawn_with};
+use crate::matrix::{OwnKeys, SecretStoreMode, Waited, WorkerOptions, spawn_with};
 use crate::model::MsgKind;
 use crate::paths::Paths;
 
@@ -47,6 +48,10 @@ pub async fn play(name: &str, cast: &str) -> Result<String, String> {
         "written-while-offline" => written_while_offline(&cast, &mut app).await,
         "logs-out" => logs_out(&cast, &mut app).await,
         "logs-in-after" => logs_in_after(&cast, &mut app).await,
+        "ends-as-two-wait" => ends_as_two_wait(&cast, &mut app).await,
+        "another-in-between" => another_in_between(&cast, &mut app).await,
+        "logs-in-again" => logs_in_again(&cast, &mut app).await,
+        "starts-once-more" => starts_once_more(&cast, &mut app).await,
         "forgotten-and-kept" => forgotten_and_kept(&cast, &mut app).await,
         "starts-with-its-keys" => starts_with_its_keys(&cast, &mut app).await,
         _ => Err("there is no scenario of this name".to_owned()),
@@ -341,6 +346,167 @@ async fn forget_the_app(
     let gone = elsewhere.delete_devices(&apps, proof).await;
     gone.map(drop)
         .map_err(|err| format!("the sign-out: {}", kind(&err)))
+}
+
+/// The room where ann's messages wait, and what they say.
+const WAITS: &str = "where it waits";
+const WAITED: [&str; 2] = ["the first", "the second"];
+
+async fn login_screen(app: &mut App) -> Result<(), String> {
+    let asks = |event| matches!(event, MatrixEvent::NeedLogin { .. }).then_some(());
+    app.until("the login screen", asks).await
+}
+
+/// Goes on until the app has caught up and lists the room `name`, and has said what waited, if
+/// it is to say that. The room, and what was said.
+async fn shows(
+    app: &mut App,
+    name: &str,
+    says_it: bool,
+) -> Result<(String, Option<Waited>), String> {
+    let (mut caught_up, mut id, mut waited) = (false, None, None);
+    let seen = |event| {
+        match event {
+            MatrixEvent::CaughtUp => caught_up = true,
+            MatrixEvent::Waited(said) => waited = Some(said),
+            MatrixEvent::Rooms(listed) => {
+                let named = listed.into_iter().find(|room| room.name == name);
+                id = named.map(|room| room.id).or(id.take());
+            }
+            _ => {}
+        }
+        let all = caught_up && id.is_some() && (waited.is_some() || !says_it);
+        all.then(|| id.take().map(|id| (id, waited.take())))?
+    };
+    app.until("the app with its rooms", seen).await
+}
+
+/// Opens a room, and gives the draft that is stored for it.
+async fn draft(app: &mut App, id: &str) -> Result<String, String> {
+    app.worker.send(MatrixCmd::OpenRoom {
+        room_id: id.to_owned(),
+        generation: 1,
+    });
+    let stored = |event| match event {
+        MatrixEvent::Draft {
+            room_id,
+            thread: None,
+            text,
+        } if room_id == id => Some(Ok(text)),
+        MatrixEvent::Waited(_) => Some(Err("it was said again".to_owned())),
+        _ => None,
+    };
+    app.until("the draft", stored).await?
+}
+
+/// Ann writes two messages without a connection, and her session is signed out meanwhile, from
+/// another device of hers, which ends it for good (on Tuwunel, too: see `/refresh` in
+/// web/check/scenarios.mjs). The page is loaded anew after each of the four parts.
+async fn ends_as_two_wait(cast: &Cast, app: &mut App) -> Result<String, String> {
+    let elsewhere = log_in_elsewhere(cast, &cast.ann).await?;
+    // (The driver has one, too, with which it gives the account back in the end.)
+    let others = devices_of(&elsewhere).await?;
+    log_in(app, cast, &cast.ann).await?;
+    let mut create = CreateRoom::new();
+    create.name = Some(WAITS.to_owned());
+    let room = make_room(&elsewhere, create).await?;
+    let id = room.room_id().to_string();
+    app.until("ann's room", |event| listed(event, &id)).await?;
+    open(app, &id).await?;
+    stage("cut").await?;
+    for text in WAITED {
+        write(app, &id, text).await?;
+    }
+    forget_the_app(cast, &elsewhere, &others).await?;
+    stage("mend").await?;
+    app.worker.send(MatrixCmd::NudgeSync);
+    login_screen(app).await?;
+    Ok("signed out".to_owned())
+}
+
+/// Bob logs in at the same browser: he hears nothing of what waits. He logs out again.
+async fn another_in_between(cast: &Cast, app: &mut App) -> Result<String, String> {
+    login_screen(app).await?;
+    let bob = log_in_elsewhere(cast, &cast.bob).await?;
+    let mut create = CreateRoom::new();
+    create.name = Some("bob's own".to_owned());
+    make_room(&bob, create).await?;
+    app.worker.send(MatrixCmd::LoginPassword {
+        homeserver: cast.homeserver.clone(),
+        username: cast.bob.id.localpart().to_owned(),
+        password: cast.bob.password.clone().into(),
+    });
+    let (id, waited) = shows(app, "bob's own", false).await?;
+    if waited.is_some() || !draft(app, &id).await?.is_empty() {
+        return Err("bob was told what waits".to_owned());
+    }
+    app.worker.send(MatrixCmd::Logout);
+    let is_out = |event| match event {
+        MatrixEvent::LoggedOut => Some(Ok(())),
+        // (It can come late: the server may have to be asked.)
+        MatrixEvent::Waited(_) => Some(Err("bob was told what waits".to_owned())),
+        _ => None,
+    };
+    app.until("the logout", is_out).await??;
+    Ok("bob was here".to_owned())
+}
+
+/// Ann logs in again: both messages are the draft of their room, and she is told.
+async fn logs_in_again(cast: &Cast, app: &mut App) -> Result<String, String> {
+    login_screen(app).await?;
+    app.worker.send(MatrixCmd::LoginPassword {
+        homeserver: cast.homeserver.clone(),
+        username: cast.ann.id.localpart().to_owned(),
+        password: cast.ann.password.clone().into(),
+    });
+    let (id, waited) = shows(app, WAITS, true).await?;
+    let expected = Waited {
+        rooms: vec![(id.clone(), WAITED.len())],
+        ..Waited::default()
+    };
+    if waited != Some(expected) {
+        return Err("something else was said of what waited".to_owned());
+    }
+    let there = draft(app, &id).await?;
+    if there != WAITED.join("\n\n") {
+        return Err(format!("the draft is {there:?}"));
+    }
+    app.worker.send(MatrixCmd::WaitedTold);
+    Ok(there)
+}
+
+/// The page starts with that session: the draft is there, nothing is said any more, and neither
+/// message went out by itself.
+async fn starts_once_more(cast: &Cast, app: &mut App) -> Result<String, String> {
+    let (id, waited) = shows(app, WAITS, false).await?;
+    if waited.is_some() {
+        return Err("it was said again".to_owned());
+    }
+    let there = draft(app, &id).await?;
+    if there != WAITED.join("\n\n") {
+        return Err(format!("the draft is {there:?}"));
+    }
+    let elsewhere = log_in_elsewhere(cast, &cast.ann).await?;
+    let room = RoomId::parse(&id)
+        .ok()
+        .and_then(|id| elsewhere.get_room(&id));
+    let room = room.ok_or("the room is not there")?;
+    let sent = room.messages(MessagesOptions::backward()).await;
+    let sent = sent.map_err(|err| format!("the messages: {}", kind(&err)))?;
+    let went_out = sent.chunk.iter().any(|event| {
+        let event = event.raw().json().get();
+        WAITED.iter().any(|text| event.contains(text))
+    });
+    if went_out {
+        return Err("a message went out by itself".to_owned());
+    }
+    // (It could have come late: the server was asked twice since.)
+    while let Ok(event) = app.events.try_recv() {
+        if matches!(event, MatrixEvent::Waited(_)) {
+            return Err("it was said again".to_owned());
+        }
+    }
+    Ok(format!("{WAITED:?} are one draft"))
 }
 
 /// Bob, on a device that is new, writes in the room `id`, and the app can read it. What it says

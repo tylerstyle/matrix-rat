@@ -46,7 +46,7 @@ pub(super) const NO_ACCOUNT: &str = "The demo has no account to do this with.";
 pub(super) const NO_INVITING: &str = "You are not allowed to invite people here";
 /// How many windows wait at most to tell what became of an invitation: more than anybody
 /// has on its way at once.
-const TELL_LATER_MAX: usize = 16;
+pub(super) const TELL_LATER_MAX: usize = 16;
 /// How far Page Up and Page Down go in the text of a confirmation.
 const UPGRADE_PAGE: usize = 5;
 

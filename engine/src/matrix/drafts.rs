@@ -39,6 +39,22 @@ pub fn below_stored(stored: &str, written: &str) -> String {
     }
 }
 
+/// Whether `draft` is one of the texts `text` was put together from (a blank line between them), or it all.
+/// Blanks at the ends of either make no difference.
+pub fn holds(text: &str, draft: &str) -> bool {
+    let (text, draft) = (text.trim(), draft.trim());
+    if draft.is_empty() {
+        return text.is_empty();
+    }
+    let blank = |c: char| c != '\n' && c.is_whitespace();
+    text.match_indices(draft).any(|(at, _)| {
+        let before = text[..at].trim_end_matches(blank);
+        let after = text[at + draft.len()..].trim_start_matches(blank);
+        (before.is_empty() || before.ends_with("\n\n"))
+            && (after.is_empty() || after.starts_with("\n\n"))
+    })
+}
+
 /// What the store held for a conversation before the session wrote anything there: for the
 /// UI, and for the drafts that go below it.
 #[derive(Default)]

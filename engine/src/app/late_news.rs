@@ -329,6 +329,10 @@ fn late(generation: u64) -> Vec<MatrixEvent> {
             }],
             more: 0,
         },
+        MatrixEvent::Waited(crate::matrix::Waited {
+            rooms: vec![(a(), 1)],
+            ..Default::default()
+        }),
         MatrixEvent::RoomMembers {
             room_id: a(),
             members: vec![crate::complete::Member {

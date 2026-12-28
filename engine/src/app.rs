@@ -80,6 +80,7 @@ mod unread;
 mod verify;
 mod video;
 mod voice;
+mod waited;
 
 pub(crate) use attach::Scope;
 pub use attach::{AttachState, ReloadLoses};
@@ -1173,6 +1174,8 @@ pub struct App {
     pub(crate) attach: attach::AttachState,
     /// Big files of ours on their way in the browser, around the send queue.
     pub(crate) big_uploads: big_upload::BigUploads,
+    /// What waited to be sent when an earlier session ended.
+    pub(crate) waited: waited::ToTell,
     /// What of the unsent text is in the store, to have it back after a restart.
     drafts: drafts::Drafts,
     /// Offline drafts held outside `Drafts` so session resets (`NeedReauth`, `NeedLogin`,
@@ -1360,6 +1363,7 @@ impl std::fmt::Debug for App {
             .field("logged_out", &self.logged_out)
             .field("explicit_logout", &self.explicit_logout)
             .field("offline_drafts", &self.offline_drafts)
+            .field("waited", &self.waited)
             .field("saving", &self.saving.len())
             .field("saved", &self.saved.len())
             .field("color_scheme", &self.color_scheme)
@@ -1744,6 +1748,7 @@ impl App {
             threads: Default::default(),
             attach: Default::default(),
             big_uploads: Default::default(),
+            waited: Default::default(),
             drafts: Default::default(),
             offline_drafts: Default::default(),
             explicit_logout: false,
@@ -4631,6 +4636,7 @@ impl App {
             threads,
             attach,
             big_uploads,
+            waited,
             drafts,
             offline_drafts,
             #[cfg(not(target_family = "wasm"))]
@@ -4864,6 +4870,7 @@ impl App {
         attach.clear();
         // The worker stops them with the session.
         big_uploads.clear();
+        *waited = Default::default();
         drafts.clear();
         offline_drafts.clear_owner_if_empty();
         *unread = Default::default();
@@ -6423,7 +6430,7 @@ impl App {
                         && message.poll.is_none()
                         && !message.send_lost
                 })
-                .and_then(|message| written_again(message.kind, &message.body));
+                .and_then(|message| crate::format::written_again(message.kind, &message.body));
             if let (Some(item), Some(room_id)) = (item, self.room_id()) {
                 // Del again on it before the timeline shows it gone puts nothing back
                 // a second time.
@@ -7718,6 +7725,8 @@ impl App {
                 // The logout is done; what one from the form for a login again deletes.
                 | MatrixEvent::LoggedOut
                 | MatrixEvent::EarlierStores(_)
+                // What the store of the login that comes has.
+                | MatrixEvent::DraftsCameBack(_)
                 // The worker's own state. (`Error`: a login went well, and its session does
                 // not start.)
                 | MatrixEvent::SessionRestarting
@@ -7746,6 +7755,7 @@ impl App {
                 self.composer.set_selection(None);
                 let untold = self.qr_login_to_tell();
                 self.stash_for_session_reset(false);
+                self.offline_drafts.a_new_store_comes();
                 self.reset_session();
                 self.remove_notes_file();
                 // The session ended for good: a login again is a new device, and may be
@@ -7818,6 +7828,7 @@ impl App {
                 }
             }
             MatrixEvent::EarlierStores(count) => self.earlier_stores = count,
+            MatrixEvent::DraftsCameBack(places) => self.on_drafts_came_back(places),
             MatrixEvent::SessionSaved(saved) => {
                 if !saved && !self.session_unsaved {
                     self.show_toast(SESSION_UNSAVED_LONG);
@@ -7986,6 +7997,7 @@ impl App {
                 self.maybe_open_startup_target();
                 self.follow_first_room();
                 self.tell_interrupted_uploads();
+                self.tell_waited();
             }
             MatrixEvent::Recovery(status) => {
                 // The latest word counts: a device that got its keys meanwhile (by a
@@ -8279,6 +8291,7 @@ impl App {
             MatrixEvent::BigUploadsInterrupted { uploads, more } => {
                 self.on_big_uploads_interrupted(uploads, more);
             }
+            MatrixEvent::Waited(waited) => self.on_waited(waited),
             MatrixEvent::RoomMembers {
                 room_id,
                 members,
@@ -10187,6 +10200,7 @@ impl App {
         self.older_retry_tick(crate::time::Instant::now());
         self.verify_tick();
         self.tell_later_tick();
+        self.waited_tick();
         self.made_chat_tick();
         // Also after a window closed by itself (`on_event` sees the others close).
         self.gallery_back();
@@ -10396,25 +10410,6 @@ fn only_shown_colors(theme: &mut Theme, truecolor: bool, no_color: bool) {
     }
     if no_color {
         theme.strip_colors();
-    }
-}
-
-/// A message of ours as it is typed to be sent again: an action as `/me`, a notice as
-/// `/notice`, and text that begins with `/` escaped (`//`), so that it is sent as text
-/// and not run as a command. Nothing for other kinds, or for no text.
-fn written_again(kind: MsgKind, body: &str) -> Option<String> {
-    if body.trim().is_empty() {
-        return None;
-    }
-    match kind {
-        MsgKind::Emote => Some(format!("/me {body}")),
-        MsgKind::Notice => Some(format!("/notice {body}")),
-        MsgKind::Text if body.trim_start().starts_with('/') => {
-            Some(format!("/{}", body.trim_start()))
-        }
-        MsgKind::Text => Some(body.to_owned()),
-        // Not written by anyone: nothing to write again.
-        MsgKind::System | MsgKind::Redacted | MsgKind::Undecryptable | MsgKind::ReadMarker => None,
     }
 }
 
@@ -18114,6 +18109,13 @@ mod tests {
         app.queue_big_upload(&scope, &film, None, None, None);
         app.pump_big_uploads();
         app.show_big_uploads();
+        app.waited.waits = Some((
+            crate::matrix::Waited {
+                rooms: vec![("!hidden-room:private.example".into(), 1)],
+                ..Default::default()
+            },
+            Instant::now(),
+        ));
         app.on_big_upload(crate::matrix::BigUploadUpdate {
             upload: 2,
             attempt: 1,

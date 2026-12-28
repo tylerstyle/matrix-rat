@@ -469,7 +469,7 @@ impl App {
     /// For the tests, where no time passes: the user looks at what has changed, and presses
     /// nothing meanwhile.
     #[cfg(test)]
-    pub(super) fn after_a_pause(&mut self) {
+    pub(crate) fn after_a_pause(&mut self) {
         self.time_passes(WORD_PAUSE);
         self.settle_rows();
     }

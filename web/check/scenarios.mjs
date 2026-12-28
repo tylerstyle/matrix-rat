@@ -18,6 +18,9 @@ const SCENARIOS = {
   "joins-a-lively-room": { parts: ["joins-a-lively-room"] },
   "written-while-offline": { parts: ["written-while-offline"] },
   "another-account-after-a-logout": { parts: ["logs-out", "logs-in-after"], forgets: true },
+  "waits-as-the-session-ends": {
+    parts: ["ends-as-two-wait", "another-in-between", "logs-in-again", "starts-once-more"],
+  },
   "device-forgotten-by-the-server": { parts: ["forgotten-and-kept", "starts-with-its-keys"], uploads: 2 },
 };
 
@@ -128,6 +131,8 @@ const ELSEWHERE = "/elsewhere";
 // What the app asked for and has no whole answer to, and whether its way is cut.
 const underway = new Set();
 let cut = false;
+// The scenario that is played.
+let played = "";
 // The app's device is signed out elsewhere, and the app keeps it. "ended": until it logs in
 // again, the server's answers say so (as those of Tuwunel up to 2.1.1 do, on any server).
 // "lost": its first question for its own keys finds none (Continuwuity gives those of a device
@@ -170,8 +175,20 @@ const STAGE = {
   "/stage/looked": () => keyLooks || new Promise((done) => lookers.push(done)),
 };
 
-// (`body`: what was read of the question already, all of it.)
-function handOn(ask, answer, body) {
+// The refresh of a device that was signed out. Tuwunel says "forbidden", which does not tell
+// that the device is gone, and with which the app asks to log in on it again and keeps its
+// store. Told as the specification has it, the session has ended for good on every server: that
+// is what this one scenario is about, and nothing else is told so.
+const REFRESH = /^\/_matrix\/client\/[^/]+\/refresh$/;
+const isGone = (ask, said) =>
+  played === "waits-as-the-session-ends" &&
+  said.statusCode === 403 &&
+  ask.method === "POST" &&
+  REFRESH.test(ask.url.split("?")[0]);
+
+// `ofTheApp`: not what somebody else asks (`ELSEWHERE`). `body`: what was read of the question
+// already, all of it.
+function handOn(ask, answer, ofTheApp, body) {
   const token = /^Bearer (.+)$/.exec(ask.headers.authorization ?? "")?.[1];
   if (token) secrets.add(token);
   noteIds(ask.url.replace(/%[0-9a-f]{2}/gi, (one) => String.fromCharCode(parseInt(one.slice(1), 16))));
@@ -184,6 +201,11 @@ function handOn(ask, answer, body) {
     said.on("data", (piece) => all.push(piece));
     said.on("end", () => noteIds(Buffer.concat(all).toString()));
     said.on("error", () => answer.destroy());
+    if (ofTheApp && isGone(ask, said)) {
+      said.resume();
+      answer.writeHead(401, { "Content-Type": "application/json" });
+      return answer.end(JSON.stringify({ errcode: "M_UNKNOWN_TOKEN", error: "no such token" }));
+    }
     answer.writeHead(said.statusCode, said.headers);
     said.pipe(answer);
   });
@@ -209,13 +231,13 @@ async function readFirst(path, ask, answer) {
       for (const done of lookers.splice(0)) done();
     });
   }
-  if (!own) return handOn(ask, answer, body);
+  if (!own) return handOn(ask, answer, true, body);
   return answer.writeHead(own[0], { "Content-Type": "application/json" }).end(JSON.stringify(own[1]));
 }
 const site = http.createServer((ask, answer) => {
   if (ask.url.startsWith(`${ELSEWHERE}/`)) {
     ask.url = ask.url.slice(ELSEWHERE.length);
-    return handOn(ask, answer);
+    return handOn(ask, answer, false);
   }
   const path = ask.url.split("?")[0];
   if (path.startsWith("/_matrix/") || path.startsWith("/.well-known/")) {
@@ -225,7 +247,7 @@ const site = http.createServer((ask, answer) => {
     if (forgotten === "ended" || READ.some((end) => path.endsWith(end))) {
       return readFirst(path, ask, answer).catch(() => answer.destroy());
     }
-    return handOn(ask, answer);
+    return handOn(ask, answer, true);
   }
   if (Object.hasOwn(STAGE, path)) {
     const done = (status) => () => answer.writeHead(status).end();
@@ -289,7 +311,7 @@ function stillThere(first, later, who) {
 // What was seen in the end; it throws if that is not as it should be.
 async function play(name, cast) {
   const { parts, forgets, uploads } = SCENARIOS[name];
-  [cut, looks, forgotten, keyUploads] = [false, [], "", 0];
+  [cut, looks, played, forgotten, keyUploads] = [false, [], name, "", 0];
   let seen;
   for (const part of parts) {
     [keyLooks, lookers] = [0, []];

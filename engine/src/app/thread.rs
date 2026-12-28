@@ -665,6 +665,7 @@ impl App {
                 | MatrixCmd::ReauthBrowser
                 | MatrixCmd::SearchMessages { .. }
                 | MatrixCmd::CancelSearch
+                | MatrixCmd::WaitedTold
                 | MatrixCmd::SearchHistory { .. }
                 | MatrixCmd::SaveDraft { .. }
                 | MatrixCmd::ForgetDrafts { .. }

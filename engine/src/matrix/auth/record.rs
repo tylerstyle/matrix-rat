@@ -76,6 +76,11 @@ pub(crate) struct Record {
     /// before 1.9.2 set aside, until it is dated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub set_aside_at: Option<u64>,
+    /// Whether what waited in the send queue came back in a later session
+    /// ([`old_logins::mark_queue_taken`]). `false` from the end of a session on, none where
+    /// an older build ended it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_taken: Option<bool>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -551,6 +556,7 @@ impl Record {
             soft_logout: false,
             ended: false,
             set_aside_at: None,
+            queue_taken: None,
         }
     }
 
@@ -619,6 +625,7 @@ impl Record {
         self.ended = true;
         self.soft_logout = false;
         self.tokens = None;
+        self.queue_taken = Some(false);
     }
 
     /// Refreshed tokens (or a renewed login's) of this session's account and device;
@@ -868,6 +875,12 @@ pub(crate) fn stores_exist(names: &[String], store: &str) -> bool {
 /// The name of the crypto store's database of the stores named `store`.
 pub(crate) fn crypto_database(store: &str) -> String {
     format!("{store}::matrix-sdk-crypto")
+}
+
+/// The databases of the state store of the stores named `store`, which has the send queue: its
+/// own, and the one with the key of that. Opened without one of them, it would be made.
+pub(crate) fn state_databases(store: &str) -> [String; 2] {
+    [store.to_owned(), format!("{store}::matrix-sdk-state")]
 }
 
 /// The browser's name for opening a database at a lower version than its own.

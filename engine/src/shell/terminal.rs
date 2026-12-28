@@ -1149,7 +1149,7 @@ fn apply_loaded_pending_drafts(
             crate::app::PendingDraftsLoad::Missing
             | crate::app::PendingDraftsLoad::OtherOwner
             | crate::app::PendingDraftsLoad::DamagedSetAside,
-        ) => app.no_pending_drafts_file(),
+        ) => app.no_pending_drafts_file(user_id),
         Err(()) => {
             tracing::warn!("timed out or failed reading pending offline drafts");
             // Prevent a later quit write from overwriting an unreadable/unread file.

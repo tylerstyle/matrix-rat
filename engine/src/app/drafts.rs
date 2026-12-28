@@ -23,7 +23,7 @@ use super::typed::Input;
 use super::{App, ComposeMode};
 use crate::action::{Action, Pane};
 use crate::keymap::Context;
-use crate::matrix::{MatrixCmd, below_stored};
+use crate::matrix::{MatrixCmd, below_stored, holds};
 use crate::model::ItemRef;
 #[cfg(test)]
 use crate::model::RoomKind;
@@ -165,6 +165,19 @@ impl OwnerOfflineDrafts {
     }
 }
 
+/// What the stores of an account had that it got in this run, each after a session that ended
+/// for good. (Of the store before them this run may have kept drafts, and the drafts file is
+/// older than these.)
+#[derive(Default)]
+struct NewStore {
+    /// What they held of their own for the conversations this run was told of: not what this
+    /// run put there. The user may not have seen it, and no text of the drafts file takes its
+    /// place.
+    held: HashMap<Scope, String>,
+    /// The conversations whose draft in the one there is now was told.
+    told: HashSet<Scope>,
+}
+
 /// Offline drafts held on `App` outside `Drafts` so session resets (`NeedReauth`,
 /// `NeedLogin`, `Blocked`) never discard unsent drafts. Only an explicit user logout
 /// clears them; only a `LoggedIn` for the matching account flushes them into the store.
@@ -190,16 +203,27 @@ pub struct OfflineDrafts {
     file_waits: HashMap<Scope, OfflineDraft>,
     /// The store has taken drafts of that file: it is to hold `file_waits` only, or to go.
     file_changed: bool,
+    /// The shell has got what the file is to hold and has not asked again, so it may still be
+    /// writing it.
+    file_is_written: bool,
     /// The account whose file may still be read in this run.
     file_due: Option<String>,
-    /// While that is so: what the store held for the conversations the user was shown its
-    /// draft of. A text of the file that is in there was stored by an earlier run, which
-    /// ended before it could remove the file. Empty where only this run is known to have
-    /// written.
+    /// While that is so: what the store this run began with held for the conversations the user
+    /// was shown its draft of. A text of the file that is in there was stored by an earlier
+    /// run, which ended before it could remove the file. Empty where only this run is known to
+    /// have written. What a new store tells is not in it ([`Self::new_stores`]): the file knows
+    /// nothing of that, and takes the place of none of it.
     first_told: HashMap<Scope, String>,
     /// The app was quit without a session, and the file is written: what an earlier one
     /// still says of its store changes nothing in it.
     file_is_last: bool,
+    /// A session has ended for good in this run, so the store of the next one is a new one:
+    /// see [`Self::a_new_store_comes`].
+    store_is_new: bool,
+    /// Where the store there was has got drafts since: see [`Self::drafts_came_back`].
+    came_back: HashSet<Scope>,
+    /// What the new stores of each account had of their own.
+    new_stores: HashMap<String, NewStore>,
     /// True when the on-disk file belongs to a newer version, could not be read within
     /// the timeout, or could not be set aside; quitting will not overwrite it.
     file_locked: bool,
@@ -232,9 +256,13 @@ impl std::fmt::Debug for OfflineDrafts {
             .field("file_applied", &self.applied_file_owner.is_some())
             .field("file_waits", &self.file_waits.len())
             .field("file_changed", &self.file_changed)
+            .field("file_is_written", &self.file_is_written)
             .field("file_due", &self.file_due.is_some())
             .field("first_told", &self.first_told.len())
             .field("file_is_last", &self.file_is_last)
+            .field("store_is_new", &self.store_is_new)
+            .field("came_back", &self.came_back.len())
+            .field("new_stores", &self.new_stores.len())
             .field("file_locked", &self.file_locked)
             .field(
                 "unmerged_file",
@@ -252,7 +280,11 @@ impl OfflineDrafts {
         self.applied_file_owner = None;
         self.file_waits.clear();
         self.file_changed = false;
+        self.file_is_written = false;
         self.file_is_last = false;
+        self.store_is_new = false;
+        self.came_back.clear();
+        self.new_stores.clear();
         self.no_file_due();
         self.file_locked = false;
         self.unmerged_file = None;
@@ -273,7 +305,9 @@ impl OfflineDrafts {
     fn written_before_the_file<'a>(&mut self, scopes: impl Iterator<Item = &'a Scope>) {
         if self.file_due.is_some() {
             for scope in scopes {
-                self.first_told.entry(scope.clone()).or_default();
+                if !self.is_new(scope) {
+                    self.first_told.entry(scope.clone()).or_default();
+                }
             }
         }
     }
@@ -284,14 +318,19 @@ impl OfflineDrafts {
         self.first_told = HashMap::new();
     }
 
-    /// Whether `text` of the file was in the store before this run began: the user was shown
-    /// it, and whatever they did with it since stays so.
-    fn was_stored_before(&self, scope: &Scope, text: &str) -> bool {
+    /// Whether nothing on the disk takes the place of what came back into the store: no file is
+    /// left that this run has not read, and what it changes in one is written. (One that cannot
+    /// be read may be at the next start.)
+    pub(super) fn file_is_settled(&self) -> bool {
+        self.file_due.is_none() && !self.file_changed && !self.file_is_written
+    }
+
+    /// Whether `text` of the file was in the store as it told its draft: the user was shown it,
+    /// and whatever they did with it since stays so.
+    fn was_stored_before(&self, owner: &str, scope: &Scope, text: &str) -> bool {
+        let first = self.first_told.get(scope).map_or("", String::as_str);
         !text.trim().is_empty()
-            && self
-                .first_told
-                .get(scope)
-                .is_some_and(|first| holds(first, text))
+            && (holds(first, text) || holds(self.held_by_new_stores(owner, scope), text))
     }
 
     /// `draft` of `scope` goes to the store, or is kept until there is a worker. True if the
@@ -398,6 +437,148 @@ impl OfflineDrafts {
         if !bucket.dirty.contains_key(&scope) {
             bucket.resend_only.entry(scope).or_insert(draft);
         }
+    }
+
+    /// Whether the store may have something for `scope` that nobody has seen: it is not the one
+    /// this run began with, or has got a draft there since.
+    fn is_new(&self, scope: &Scope) -> bool {
+        self.store_is_new || self.came_back.contains(scope)
+    }
+
+    /// The next login, of whichever account, has a new store. What it holds then nobody has
+    /// seen: the texts that waited to be sent when the old session ended (`matrix::waited`). So
+    /// every draft that is kept goes below what the new one has, and takes the place of
+    /// nothing there; also those of the drafts file, whenever that is read
+    /// ([`Self::with_file`]).
+    pub(super) fn a_new_store_comes(&mut self) {
+        self.store_is_new = true;
+        self.came_back.clear();
+        for store in self.new_stores.values_mut() {
+            store.told.clear();
+        }
+        self.goes_below(|_| true);
+    }
+
+    /// The store there is has got a draft for each of `places`, by the same way: so it is there
+    /// as with a new one.
+    fn drafts_came_back(&mut self, places: Vec<Scope>) {
+        for store in self.new_stores.values_mut() {
+            store.told.retain(|scope| !places.contains(scope));
+        }
+        self.goes_below(|scope| places.contains(scope));
+        self.came_back.extend(places);
+    }
+
+    /// What is kept for the conversations `of` goes below what the store has for them.
+    fn goes_below(&mut self, of: impl Fn(&Scope) -> bool) {
+        // (A run that is killed leaves the file as it is, and the next one goes by it.)
+        let outdated = |(scope, draft): (&Scope, &OfflineDraft)| of(scope) && !draft.below_stored;
+        self.file_changed |= self.file_waits.iter().any(outdated);
+        let kept = self.by_owner.values_mut();
+        let kept = kept.flat_map(|bucket| [&mut bucket.dirty, &mut bucket.resend_only]);
+        for drafts in kept.chain([&mut self.file_waits]) {
+            for (_, draft) in drafts.iter_mut().filter(|(scope, _)| of(scope)) {
+                draft.below_stored = true;
+            }
+        }
+    }
+
+    /// The new store of `owner` told `text` for `scope`, which this run has not written there
+    /// since it was told the last time. `here`: the draft of `scope` without that.
+    fn told_by_new_store(&mut self, owner: Option<&str>, scope: &Scope, text: &str, here: &str) {
+        let Some(owner) = owner.filter(|_| self.is_new(scope)) else {
+            return;
+        };
+        let store = self.new_stores.entry(owner.to_owned()).or_default();
+        if !store.told.insert(scope.clone()) {
+            return;
+        }
+        // (After its session was confirmed again it tells with it what this run put below.)
+        let kept = self.first_told.get(scope).filter(|kept| !kept.is_empty());
+        let without = kept.and_then(|kept| text.strip_suffix(kept.as_str())?.strip_suffix("\n\n"));
+        let part = without.unwrap_or(text);
+        let held = store.held.entry(scope.clone()).or_default();
+        // What an older one held is the draft's as long as the user has it. Then this run has put
+        // it into this one, and `part` is without it. What they have sent, deleted or changed
+        // since is no draft any more.
+        match holds(here, held) {
+            true => *held = above(part, held),
+            false => part.clone_into(held),
+        }
+    }
+
+    /// What the new stores of `owner` held of their own for `scope`, as far as they told it.
+    fn held_by_new_stores(&self, owner: &str, scope: &Scope) -> &str {
+        let store = self.new_stores.get(owner);
+        store
+            .and_then(|store| store.held.get(scope))
+            .map_or("", String::as_str)
+    }
+
+    /// The draft of `scope` as it is if nobody has touched it: what the new stores held, above
+    /// what the first one did.
+    fn as_told(&self, owner: &str, scope: &Scope) -> String {
+        let held = self.held_by_new_stores(owner, scope);
+        let first = self.first_told.get(scope).map_or("", String::as_str);
+        match holds(held, first) {
+            true => held.to_owned(),
+            false => above(held, first),
+        }
+    }
+
+    /// Whether `text`, the draft of `scope`, is one that was told, and nobody has touched it.
+    fn is_as_told(&self, owner: &str, scope: &Scope, text: &str) -> bool {
+        let first = self.first_told.get(scope);
+        first.is_some_and(|first| first == text)
+            || !text.is_empty()
+                && (self.held_by_new_stores(owner, scope) == text
+                    || self.as_told(owner, scope) == text)
+    }
+
+    /// `text`, which the drafts file has for `scope`, with what stays of `untouched`, the draft
+    /// there that nobody has touched. `below_stored`: what the file says, which speaks of the
+    /// store of its time. Of a draft that new stores had a part in, only what this run kept from
+    /// that one gives way.
+    fn with_file(
+        &self,
+        owner: &str,
+        scope: &Scope,
+        untouched: &str,
+        text: String,
+        below_stored: bool,
+    ) -> String {
+        let held = self.held_by_new_stores(owner, scope);
+        // (The same words can have waited to be sent.)
+        let joined = |stays: &str| match holds(stays, &text) {
+            true => stays.to_owned(),
+            false => above(stays, &text),
+        };
+        if below_stored {
+            return joined(untouched);
+        }
+        if held.is_empty() {
+            return text;
+        }
+        // (Where the first one told none, the first that was told is a new one's.)
+        let first = self.first_told.get(scope).map_or("", String::as_str);
+        let stays = match untouched.strip_suffix(first) {
+            Some("") if !holds(held, first) => "",
+            Some(above) if !first.is_empty() && !holds(held, first) => {
+                above.strip_suffix("\n\n").unwrap_or(untouched)
+            }
+            _ => untouched,
+        };
+        joined(stays)
+    }
+
+    /// Whether `text` cannot take the place of what the store has for `scope`: it is a new one,
+    /// and holds what this run was not told, or what is not in `text`.
+    fn stays_below(&self, owner: &str, scope: &Scope, text: &str) -> bool {
+        let told = |store: &NewStore| store.told.contains(scope);
+        let held = self.held_by_new_stores(owner, scope);
+        self.is_new(scope)
+            && (!self.new_stores.get(owner).is_some_and(told)
+                || !held.is_empty() && !holds(text, held))
     }
 
     /// The store of `owner` is gone with its session: what was thought to be in it is to be
@@ -835,22 +1016,6 @@ pub(super) fn above(upper: &str, lower: &str) -> String {
     } else {
         format!("{upper}\n\n{lower}")
     }
-}
-
-/// Whether `draft` is one of the texts `text` was put together from ([`above`]), or it all.
-/// Blanks at the ends of either make no difference.
-fn holds(text: &str, draft: &str) -> bool {
-    let (text, draft) = (text.trim(), draft.trim());
-    if draft.is_empty() {
-        return text.is_empty();
-    }
-    let blank = |c: char| c != '\n' && c.is_whitespace();
-    text.match_indices(draft).any(|(at, _)| {
-        let before = text[..at].trim_end_matches(blank);
-        let after = text[at + draft.len()..].trim_start_matches(blank);
-        (before.is_empty() || before.ends_with("\n\n"))
-            && (after.is_empty() || after.starts_with("\n\n"))
-    })
 }
 
 /// Whether `text` is a slash command (excluding `//...`, which sends a literal `/`) and
@@ -2145,6 +2310,12 @@ impl App {
         self.offline_drafts.file_waits.clear();
         self.offline_drafts.applied_file_owner = Some(user_id.to_owned());
         let in_file = drafts.len();
+        // It speaks of a store that is gone: a run that is killed before the new one has these
+        // must not leave it so to the next.
+        let outdated = drafts.iter().any(|draft| {
+            let scope = (draft.room_id.clone(), draft.thread.clone());
+            !draft.below_stored && self.offline_drafts.is_new(&scope)
+        });
         for draft in drafts {
             if !draft.room_id.is_empty() {
                 let scope = (draft.room_id, draft.thread);
@@ -2157,7 +2328,7 @@ impl App {
         }
         self.offline_drafts.no_file_due();
         let waits = self.offline_drafts.file_waits.len();
-        self.offline_drafts.file_changed = waits == 0 || waits < in_file;
+        self.offline_drafts.file_changed = waits == 0 || waits < in_file || outdated;
         true
     }
 
@@ -2169,7 +2340,7 @@ impl App {
     /// user made of that. (`draft.below_stored`: they had not seen it, and both stay.)
     fn merge_file_draft(&mut self, owner: &str, scope: Scope, draft: OfflineDraft) {
         let OfflineDraft { text, below_stored } = draft;
-        if self.offline_drafts.was_stored_before(&scope, &text) {
+        if self.offline_drafts.was_stored_before(owner, &scope, &text) {
             return;
         }
         let open = self.draft_scope().as_ref() == Some(&scope);
@@ -2177,10 +2348,9 @@ impl App {
             self.note_draft();
         }
         let older = self.take_untouched(&scope, open);
-        let text = match below_stored {
-            true => above(&older, &text),
-            false => text,
-        };
+        let kept = &self.offline_drafts;
+        let text = kept.with_file(owner, &scope, &older, text, below_stored);
+        let below_stored = below_stored || kept.stays_below(owner, &scope, &text);
         if !below_stored {
             // The store's was in view as it was written. It may be on its way here.
             self.drafts.told.insert(scope.clone());
@@ -2222,13 +2392,16 @@ impl App {
     /// command or an edit it stays: the user gets both back.)
     fn take_untouched(&mut self, scope: &Scope, open: bool) -> String {
         let ours = self.drafts.sent_by_us.contains_key(scope) || (open && self.drafts.touched);
-        let first = self.offline_drafts.first_told.get(scope);
-        let stored = match self.drafts.stored.get(scope) {
+        let kept = &self.offline_drafts;
+        let owner = self.user_id.as_deref().unwrap_or_default();
+        // (While it refuses what it was given, what it said to hold is older than that.)
+        let refused = self.drafts.unsaved.contains_key(scope);
+        let stored = match self.drafts.stored.get(scope).filter(|_| !refused) {
             // (Or what they wrote is gone again.)
-            Some(stored) if !ours || first == Some(stored) => stored.clone(),
+            Some(stored) if !ours || kept.is_as_told(owner, scope, stored) => stored.clone(),
             Some(_) => String::new(),
             // The store refused it since.
-            None => first.cloned().unwrap_or_default(),
+            None => kept.as_told(owner, scope),
         };
         if !open {
             if stored.is_empty() {
@@ -2288,24 +2461,30 @@ impl App {
         self.offline_drafts.mark_file_locked();
     }
 
-    /// The account that just logged in has no `pending-drafts.json`.
+    /// `user_id`, who has logged in, has no `pending-drafts.json`. (If another account has
+    /// logged in since, its file is still to be read.)
     #[cfg(not(target_family = "wasm"))]
-    pub fn no_pending_drafts_file(&mut self) {
-        self.offline_drafts.clear_file_locked();
-        self.offline_drafts.no_file_due();
+    pub fn no_pending_drafts_file(&mut self, user_id: &str) {
+        if self.offline_drafts.file_due.as_deref() == Some(user_id) {
+            self.offline_drafts.clear_file_locked();
+            self.offline_drafts.no_file_due();
+        }
     }
 
     /// What `pending-drafts.json` is to hold from now on, once for each change: the drafts of
     /// it that the store has not said it holds, as they are now. Without any it can go. (One
     /// that stayed there though it is stored would be put over what became of it, if this run
-    /// is killed.) Never while the file there is one that is left alone.
+    /// is killed.) Never while the file there is one that is left alone. It is asked for once
+    /// the change before is done.
     #[cfg(not(target_family = "wasm"))]
     pub fn take_pending_drafts_left(&mut self) -> Option<PendingDraftsFile> {
+        self.offline_drafts.file_is_written = false;
         let changed = std::mem::take(&mut self.offline_drafts.file_changed);
         if !changed || self.offline_drafts.file_locked {
             return None;
         }
         let owner = self.offline_drafts.applied_file_owner.clone()?;
+        self.offline_drafts.file_is_written = true;
         let left = self.offline_drafts.file_waits.clone();
         Some(PendingDraftsFile::new(owner, left))
     }
@@ -2450,13 +2629,15 @@ impl App {
                     below_stored,
                 } = draft;
                 let scope = (room_id, thread);
-                if scope.0.is_empty() || self.offline_drafts.was_stored_before(&scope, &text) {
+                if scope.0.is_empty()
+                    || self.offline_drafts.was_stored_before(&owner, &scope, &text)
+                {
                     continue;
                 }
                 // Nobody has touched it (see `take_untouched`), be it that this run has put it
                 // into a new store as it was.
-                let first = self.offline_drafts.first_told.get(&scope);
-                let untouched = |text: &String| first == Some(text);
+                let kept = &self.offline_drafts;
+                let untouched = |text: &String| kept.is_as_told(&owner, &scope, text);
                 // This run's own draft there is in the store by now, and is not written in
                 // plain text: it stays, and the file's goes below it.
                 let resent = resend_only.get(&scope).map(|draft| &draft.text);
@@ -2468,21 +2649,23 @@ impl App {
                     Entry::Occupied(mut written) => {
                         let written = written.get_mut();
                         if untouched(&written.text) {
-                            written.text = match below_stored {
-                                true => above(&written.text, &text),
-                                false => text,
-                            };
+                            written.text =
+                                kept.with_file(&owner, &scope, &written.text, text, below_stored);
                         } else if !holds(&written.text, &text) {
                             written.text = above(&text, &written.text);
                         }
-                        written.below_stored &= below_stored;
+                        written.below_stored &=
+                            below_stored || kept.stays_below(&owner, &scope, &written.text);
                     }
                     Entry::Vacant(_) if ours && text.trim().is_empty() => {}
                     Entry::Vacant(free) => {
-                        free.insert(OfflineDraft {
-                            text,
-                            below_stored: below_stored || ours,
-                        });
+                        // (What nobody has touched is in the store, and goes with it.)
+                        let whole = kept.as_told(&owner, &scope);
+                        let whole = kept.with_file(&owner, &scope, &whole, text.clone(), false);
+                        let below_stored =
+                            below_stored || ours || kept.stays_below(&owner, &scope, &whole);
+                        let text = if below_stored { text } else { whole };
+                        free.insert(OfflineDraft { text, below_stored });
                     }
                 }
             }
@@ -2597,6 +2780,24 @@ impl App {
         }
     }
 
+    /// The store has got drafts for `places` that nobody knows of, before the session that begins
+    /// with it says anything ([`MatrixEvent::DraftsCameBack`]). What it told before is not all it
+    /// has there any more: it tells again, and until then whatever is written goes below it.
+    /// (None: nobody knows where, so it is as with a new store.)
+    ///
+    /// [`MatrixEvent::DraftsCameBack`]: crate::matrix::MatrixEvent::DraftsCameBack
+    pub(super) fn on_drafts_came_back(&mut self, places: Option<Vec<Scope>>) {
+        let Some(places) = places else {
+            self.drafts.told.clear();
+            self.offline_drafts.a_new_store_comes();
+            return;
+        };
+        for scope in &places {
+            self.drafts.told.remove(scope);
+        }
+        self.offline_drafts.drafts_came_back(places);
+    }
+
     /// The worker tells the stored draft of `scope`. While the user types there in the shell's
     /// own field it waits for a pause ([`TYPING_PAUSE`]). For the app it is on its way until
     /// then: what is stored meanwhile goes below it, as whenever it comes late.
@@ -2655,7 +2856,7 @@ impl App {
         }
         // (A tick, which may bring it, draws nothing by itself.)
         self.dirty = true;
-        if self.offline_drafts.file_due.is_some() {
+        if self.offline_drafts.file_due.is_some() && !self.offline_drafts.is_new(&scope) {
             self.offline_drafts
                 .first_told
                 .entry(scope.clone())
@@ -2669,10 +2870,17 @@ impl App {
             Some(above) if !written.is_empty() => above.strip_suffix("\n\n").unwrap_or(&text),
             _ => &text,
         };
+        let open = self.draft_scope().as_ref() == Some(&scope);
+        let here = match open {
+            true => self.draft_text(&scope),
+            false => self.waiting_draft(&scope).unwrap_or_default(),
+        };
+        let owner = self.user_id.as_deref();
+        self.offline_drafts
+            .told_by_new_store(owner, &scope, unseen, &here);
         self.drafts
             .stored
             .insert(scope.clone(), below_stored(&text, &written));
-        let open = self.draft_scope().as_ref() == Some(&scope);
         if open {
             self.merge_saved_draft(&scope, unseen, false);
             if let Some(came) = &mut self.drafts.unseen
@@ -2915,7 +3123,7 @@ pub fn load_pending_drafts_for_user(path: &Path, user_id: &str) -> PendingDrafts
 }
 
 #[cfg(test)]
-mod late;
+pub(super) mod late;
 #[cfg(test)]
 mod orders;
 
@@ -2948,9 +3156,13 @@ crate::app::fresh::fields!(OfflineDrafts {
     applied_file_owner,
     file_waits,
     file_changed,
+    file_is_written,
     file_due,
     first_told,
     file_is_last,
+    store_is_new,
+    came_back,
+    new_stores,
     file_locked,
     unmerged_file,
     kept_chats,
