@@ -68,8 +68,8 @@ pub(super) struct Rules {
     /// it ends, after a sleep, and at a pause. At the beginning, too, as somebody may write before the
     /// sync is back.
     outage: u64,
-    /// The number for the members. It rises with [`Self::outage`], and also when the room list gets out
-    /// of date, when it is up to date again, and when news of the members were missed.
+    /// The number for the members. It rises with [`Self::outage`], when news of the members were missed,
+    /// and, with the sync up, when the room list gets out of date and when it is up to date again.
     list_no: u64,
     /// The highest number of an outage whose question for devices had no answer in time. Nobody
     /// waits for another answer in it.
@@ -200,7 +200,7 @@ impl Rules {
                 if !self.is_of_the_sync_before(now) && matches!(self.list, List::Old { .. }) {
                     self.list = List::Fresh;
                     // Only now does it say who has come: what was seen in the old one is not enough.
-                    self.list_no += 1;
+                    self.list_changed();
                 }
             }
             Input::List(false) => self.list_is_old(now),
@@ -641,11 +641,20 @@ impl Rules {
         }
     }
 
+    /// The list of rooms got out of date or up to date again, so its members are to be looked at once
+    /// more. While the sync is down that is no news: whoever is asked about then is asked about at the
+    /// server, once in the outage, and again after it.
+    fn list_changed(&mut self) {
+        if matches!(self.sync, Sync::Up) {
+            self.list_no += 1;
+        }
+    }
+
     /// The room list no longer says what the server knows. In an outage this holds the rooms no
     /// longer than the outage does.
     fn list_is_old(&mut self, now: Instant) {
         if matches!(self.list, List::Fresh) {
-            self.list_no += 1;
+            self.list_changed();
             self.list = List::Old {
                 until: match self.sync {
                     Sync::Up => None,

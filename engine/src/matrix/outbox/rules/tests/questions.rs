@@ -550,3 +550,28 @@ fn nobody_is_asked_while_all_is_held() {
     world.turn();
     assert!(!world.asked.is_empty());
 }
+
+/// Each time costs everybody in the room new keys. In an outage the list may get out of date and up
+/// to date again, and that is no reason: nobody has heard anything since.
+#[test]
+fn in_one_outage_the_members_are_asked_for_once_whatever_the_list_does() {
+    let mut world = World::calm();
+    world.hear(Input::NoAnswer);
+    let mut blind = world.asked_for_blindly();
+    world.people_are_known();
+    world.is_sent();
+    world.hear(Input::NetworkGone);
+    for input in [Input::List(false), Input::List(true)] {
+        world.hear(input);
+        world.wait(LIST_PATIENCE);
+        world.hear(Input::Wrote(here()));
+        assert!(world.asks_for_devices());
+        blind.extend(world.asked_for_blindly());
+        world.people_are_known();
+        world.is_sent();
+    }
+    assert_eq!(blind, [true]);
+    world.hear(Input::Answered);
+    world.hear(Input::Wrote(here()));
+    assert_eq!(world.asked_for_blindly(), [false]);
+}

@@ -133,10 +133,7 @@ impl Model {
                     session.down = Some(Some(until));
                     if matches!(input, Input::Restarts) {
                         trusted_from = Some(at + LIST_PATIENCE);
-                        if session.old.is_none() {
-                            session.old = Some(until);
-                            session.members_from = index;
-                        }
+                        session.old.get_or_insert(until);
                     }
                 }
                 Input::Began => trusted_from = None,
@@ -150,17 +147,20 @@ impl Model {
                     session.answers.push((index, ended));
                 }
                 Input::List(true) if is_trusted => {
-                    if session.old.take().is_some() {
+                    // (With the sync down, nobody has heard more than before.)
+                    if session.old.take().is_some() && session.down.is_none() {
                         session.members_from = index;
                     }
                 }
                 Input::Answered | Input::List(true) => {}
-                Input::List(false) => {
-                    if session.old.is_none() {
-                        session.old = Some(session.down.flatten().unwrap_or(at + LIST_PATIENCE));
+                Input::List(false) if session.old.is_none() => {
+                    let until = session.down.flatten().unwrap_or(at + LIST_PATIENCE);
+                    session.old = Some(until);
+                    if session.down.is_none() {
                         session.members_from = index;
                     }
                 }
+                Input::List(false) => {}
                 Input::MembersUnsure => session.members_from = index,
                 Input::Wrote(_)
                 | Input::Changed(_)
