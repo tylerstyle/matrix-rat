@@ -3952,7 +3952,6 @@ impl Worker {
         let late_members = late_members::LateMembers::new(
             std::sync::Arc::clone(&self.fenced),
             sync.room_list_service(),
-            self.options.list_patience,
         );
         let late_devices =
             late_devices::LateDevices::new(active.crypto.clone(), self.fenced.clone());
@@ -4213,7 +4212,7 @@ impl Worker {
             left.clone(),
             self.options.metadata,
         )
-        .with_late_members(late_members.clone());
+        .with_door(door.clone());
         let mut collector = collect::Collector::new(
             client.clone(),
             self.events.clone(),

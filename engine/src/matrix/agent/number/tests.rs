@@ -17,7 +17,7 @@ use super::*;
 use crate::matrix::left::LeftRooms;
 use crate::matrix::spaces::fake;
 
-const ROOM: &str = "!room:localhost";
+pub(in crate::matrix::agent) const ROOM: &str = "!room:localhost";
 
 fn key(key: &str) -> RetryKey {
     RetryKey::parse("key", key).unwrap()
@@ -45,13 +45,27 @@ fn a_key_makes_the_same_number_in_its_room_and_another_one_everywhere_else() {
     assert_ne!(of(here, None), own);
 }
 
-/// A homeserver with one room, which holds `$1` of the account's own. The answer to the
-/// first message that is sent never comes.
+/// A homeserver as [`playing`] has it. The answer to the first message that is sent never comes.
 async fn forgetful() -> fake::Server {
     let cut = AtomicBool::new(false);
+    playing(move |request| {
+        let sends = request.method == "PUT" && request.path.contains("/send/");
+        (sends && !cut.swap(true, Ordering::SeqCst)).then_some(fake::Reply::Cut)
+    })
+    .await
+}
+
+/// A homeserver with one room, which is not encrypted and holds `$1` of the account's own. `first`
+/// sees each request before it, and may answer in its place.
+pub(in crate::matrix::agent) async fn playing(
+    first: impl Fn(&fake::Request) -> Option<fake::Reply> + Send + Sync + 'static,
+) -> fake::Server {
     let mut rooms = json!({ "join": {} });
     rooms["join"][ROOM] = fake::joined(false, Vec::new());
     let answer = move |request: &fake::Request| {
+        if let Some(answer) = first(request) {
+            return Some(answer);
+        }
         let path = request.path.as_str();
         let answer = if path.ends_with("/config") && path.contains("/media/") {
             json!({ "m.upload.size": 1 << 20 })
@@ -66,9 +80,6 @@ async fn forgetful() -> fake::Server {
         } else if path.contains("/relations/") || path.ends_with("/members") {
             json!({ "chunk": [] })
         } else if request.method == "PUT" && path.contains("/send/") {
-            if !cut.swap(true, Ordering::SeqCst) {
-                return Some(fake::Reply::Cut);
-            }
             json!({ "event_id": "$sent" })
         } else if path.contains("/rooms/") {
             // The room is not encrypted, for one.
@@ -83,9 +94,9 @@ async fn forgetful() -> fake::Server {
 }
 
 /// What a client can send, as the request number `request`.
-type Sending = fn(u64, Option<RetryKey>) -> AgentCmd;
+pub(in crate::matrix::agent) type Sending = fn(u64, Option<RetryKey>) -> AgentCmd;
 
-const SENDINGS: [(&str, Sending); 4] = [
+pub(in crate::matrix::agent) const SENDINGS: [(&str, Sending); 4] = [
     ("send", |request, key| AgentCmd::Send {
         request,
         room_id: ROOM.into(),

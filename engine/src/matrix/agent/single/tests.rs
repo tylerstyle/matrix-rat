@@ -17,6 +17,27 @@ use crate::agent::proto::Trust;
 use crate::matrix::spaces::fake;
 use crate::model::UtdWhy;
 
+// Through a door that is open.
+
+async fn reply(room: &Room, id: &str, text: &str, key: Option<&RetryKey>) -> Result<String> {
+    super::reply(&Door::default(), room, id, text, key).await
+}
+
+async fn edit(
+    room: &Room,
+    id: &str,
+    signature: &str,
+    text: &str,
+    key: Option<&RetryKey>,
+    ignored: &IgnoredSet,
+) -> Result<String> {
+    super::edit(&Door::default(), room, id, signature, text, key, ignored).await
+}
+
+async fn react(room: &Room, id: &str, key: &str, ignored: &IgnoredSet) -> Result<bool> {
+    super::react(&Door::default(), room, id, key, ignored).await
+}
+
 const ANN: &str = "@ann:localhost";
 const EVE: &str = "@eve:localhost";
 

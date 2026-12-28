@@ -74,7 +74,6 @@ async fn end_of_poll_asks_for_new_devices_after_an_outage() {
 
 /// After an outage, an agent send into an encrypted room asks for new devices first.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "an agent does not ask for new devices yet"]
 async fn agent_send_asks_for_new_devices_after_an_outage() {
     let stage = Stage::new("agent-devices", true, true).await;
     stage.turns.late_lists.store(true, Ordering::SeqCst);

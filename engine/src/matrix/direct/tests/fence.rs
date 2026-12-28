@@ -17,7 +17,6 @@ fn is_unsure_wording(why: &str) -> bool {
 /// (answering as unsure before the upload finishes) and send no room event even after the
 /// fence comes down.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "the upload of an agent is not given up at the write fence yet"]
 async fn agent_upload_held_when_fenced_sends_nothing() {
     let stage = Stage::new("agent-upload-fence", true, true).await;
     let (handle, mut events) = stage.log_in(false).await;

@@ -9,6 +9,11 @@ use tokio::sync::Semaphore;
 use super::*;
 use crate::matrix::spaces::fake;
 
+/// Through a door that is open.
+async fn send(room: &Room, file: FileToSend, metadata: Metadata) -> Result<String> {
+    super::send(&Door::default(), room, file, metadata).await
+}
+
 const ROOM: &str = "!room:localhost";
 const ANN: &str = "@ann:localhost";
 

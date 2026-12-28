@@ -20,6 +20,7 @@ use crate::matrix::rooms::tests::{
 };
 use crate::matrix::spaces::fake;
 use crate::matrix::{MatrixCmd, MatrixEvent};
+use crate::time::Instant;
 
 mod server;
 mod worker;
@@ -529,7 +530,7 @@ async fn the_end_of_a_poll_asks_for_the_list_while_the_queue_is_held() {
         stage(true, 1, |_| fake::Reply::Json(list(&[(fake::ME, "join")]))).await;
     // One that is never started.
     let rooms = RoomListService::new(room.client()).await.unwrap();
-    late.list = Some((Arc::new(rooms), Instant::now()));
+    late.list = Some(Arc::new(rooms));
     let (timelines, mut events, _watches) =
         live_timelines_of(room.client(), &crate::matrix::left::LeftRooms::default());
     let mut timelines = timelines
@@ -616,7 +617,7 @@ async fn a_call_is_declined_at_once_and_the_list_asked_for_while_the_room_list_i
     // One that is never started, and would be waited for longer than a decline may take.
     let rooms = Arc::new(RoomListService::new(room.client()).await.unwrap());
     let hour = Duration::from_secs(60 * 60);
-    late.list = Some((rooms.clone(), Instant::now() + hour));
+    late.list = Some(rooms.clone());
     let door = Door::new(
         Some((rooms, hour)),
         late,
@@ -678,10 +679,10 @@ async fn a_list_fetched_while_the_sync_is_down_is_not_held_against_older_counts(
     .await;
     // One that is never started.
     let rooms = RoomListService::new(room.client()).await.unwrap();
-    late.list = Some((Arc::new(rooms), Instant::now()));
+    late.list = Some(Arc::new(rooms));
     room.mark_members_missing();
     for _ in 0..3 {
-        late.before_sending(&room).await;
+        late.look(&room).await;
         about_to_send(&room).await;
         assert_eq!(lists_asked_for(&server), 2);
     }
