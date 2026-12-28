@@ -128,7 +128,7 @@ impl Sent {
             ..Limits::default()
         });
         lanes.set_late_members(LateMembers::fenced_by(fence.fenced.clone()));
-        lanes.set_unfenced(Unfenced::of(&fence.unfenced));
+        lanes.set_unfenced(Unfenced::of(&fence.fence_is_up));
         if behind {
             fence.arm_write_fence();
             stage.timelines.handle_in_session(says(BEFORE)).await;

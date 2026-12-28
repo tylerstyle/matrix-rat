@@ -272,6 +272,7 @@ fields!(App {
     session_restarting,
     worker_crashing,
     crash_unsure,
+    direct_retries,
     worker_state,
     worker_restarted,
     worker_restart_requested,

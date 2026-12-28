@@ -16,12 +16,12 @@ use matrix_sdk::ruma::events::room::message::{AddMentions, TextMessageEventConte
 use matrix_sdk_ui::timeline::AttachmentSource;
 use tokio::sync::OwnedSemaphorePermit;
 
+use super::super::direct::{Door, PATIENCE};
 use super::super::upload;
-use super::{number, single};
+use super::{answer, may_go, number, single};
 use crate::agent::filetype;
 use crate::agent::retry::RetryKey;
 use crate::picture_metadata::Metadata;
-use crate::rt;
 use crate::text::truncate;
 use crate::upload::NotReady;
 
@@ -53,7 +53,12 @@ impl std::fmt::Debug for FileToSend {
 
 /// Sends `file` to `room` and waits for the server to accept it; the id of its event. A
 /// picture goes without its metadata if `metadata` says so, or it does not go.
-pub(super) async fn send(room: &Room, file: FileToSend, metadata: Metadata) -> Result<String> {
+pub(super) async fn send(
+    door: &Door,
+    room: &Room,
+    file: FileToSend,
+    metadata: Metadata,
+) -> Result<String> {
     let FileToSend {
         name,
         bytes,
@@ -104,12 +109,12 @@ pub(super) async fn send(room: &Room, file: FileToSend, metadata: Metadata) -> R
         txn_id: Some(number::of(room.room_id(), key.as_ref())),
         ..Default::default()
     };
-    let sent = rt::timeout(
-        UPLOAD_TIMEOUT,
-        room.send_attachment(filename, &mime, bytes, config),
-    )
-    .await
-    .map_err(|_| anyhow!("timed out; the file may or may not have been sent"))?
+    let send = room.send_attachment(filename, &mime, bytes, config);
+    may_go(door.before_direct(room, PATIENCE).await)?;
+    let sent = answer(
+        door.send(UPLOAD_TIMEOUT, send.into_future()).await,
+        "the file may or may not have been sent",
+    )?
     .context("could not send the file")?;
     Ok(sent.event_id.to_string())
 }

@@ -14,6 +14,7 @@ use serde_json::json;
 
 use super::tests::{fake_client_with_cache, live_timelines_of, message_of, said, timeline_where};
 use crate::format::Outgoing;
+use crate::matrix::direct::Door;
 use crate::matrix::spaces::fake;
 use crate::matrix::{MatrixCmd, MatrixEvent};
 use crate::model::{ItemRef, Message, MsgKind, SendState};
@@ -214,6 +215,17 @@ impl Stage {
             .iter()
             .filter(|request| request.method == "PUT" && refused.matches(request))
             .count()
+    }
+
+    /// Waits for the first of these. (What the timeline shows may be ahead of what is sent.)
+    async fn until_sent(&self, refused: Refused) {
+        let sent = async {
+            while self.sent(refused) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        let sent = tokio::time::timeout(std::time::Duration::from_secs(15), sent);
+        sent.await.expect("it is sent");
     }
 }
 
@@ -472,6 +484,62 @@ async fn a_refused_reaction_is_taken_back_by_toggling_it() {
             .any(|request| request.path.contains("/redact/")),
         "a reaction that never went out is not deleted on the server"
     );
+}
+
+/// A reaction that the server has is taken back at once, past the queue: not while nothing may go
+/// out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reaction_is_not_taken_back_while_nothing_may_go_out() {
+    let mut stage = Stage::new(Refused::Deletion, 0).await;
+    let fence = tokio::sync::watch::Sender::new(false);
+    let door = Door::behind(&fence);
+    stage.timelines = stage.timelines.with_door(door.clone());
+    let toggle = || MatrixCmd::ToggleReaction {
+        room_id: ROOM.to_owned(),
+        item: ItemRef::Event(BOBS.to_owned()),
+        key: "👍".to_owned(),
+        shortcode: None,
+    };
+    stage.handle(toggle()).await;
+    stage
+        .until(|messages| message_of(messages, BOBS).is_some_and(|m| !m.reactions.is_empty()))
+        .await;
+    stage.until_sent(Refused::Reaction).await;
+    // (The timeline hears of the answer a moment later.)
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    for paused in [true, false] {
+        if paused {
+            door.pause();
+        } else {
+            fence.send_replace(true);
+        }
+        stage.handle(toggle()).await;
+        let refused = async {
+            loop {
+                if let MatrixEvent::ActionFailed(said) = stage.events.recv().await.unwrap() {
+                    break said;
+                }
+            }
+        };
+        let refused = tokio::time::timeout(std::time::Duration::from_secs(15), refused);
+        let said = refused.await.expect("nobody said that it stays");
+        let why = match paused {
+            true => "this tab is paused",
+            false => "another tab is in use",
+        };
+        assert_eq!(said, format!("Could not remove the reaction: {why}"));
+        door.resume(1);
+    }
+    assert_eq!(stage.sent(Refused::Deletion), 0);
+
+    fence.send_replace(false);
+    stage.handle(toggle()).await;
+    stage
+        .until(|messages| message_of(messages, BOBS).is_some_and(|m| m.reactions.is_empty()))
+        .await;
+    stage.until_sent(Refused::Deletion).await;
+    assert_eq!(stage.sent(Refused::Deletion), 1);
 }
 
 /// A reaction that failed for now (503, here on bob's message) stops the room's queue,

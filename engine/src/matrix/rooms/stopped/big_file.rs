@@ -56,7 +56,7 @@ async fn stopped_after(pieces: usize, crash: bool, root: &Path) -> Ended {
     let (handle, _commands) = MatrixHandle::for_test();
     let lanes = &mut stage.timelines.lanes;
     lanes.set_late_members(LateMembers::fenced_by(handle.fenced.clone()));
-    lanes.set_unfenced(Unfenced::of(&handle.unfenced));
+    lanes.set_unfenced(Unfenced::of(&handle.fence_is_up));
     handle.arm_write_fence();
     stage.timelines.handle_in_session(begins()).await;
     let uploaded = async {

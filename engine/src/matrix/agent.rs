@@ -41,6 +41,7 @@ pub use upload::FileToSend;
 
 use super::MatrixEvent;
 use super::convert::Repeats;
+use super::direct::{Blocked, Door, GivenUp, PATIENCE};
 use super::paging::{self, PageError};
 use super::safety::IgnoredSet;
 use crate::agent::proto::{self, Msg, Page};
@@ -393,8 +394,8 @@ pub struct Agent {
     events: crate::matrix::MatrixEventTx,
     ignored: watch::Receiver<IgnoredSet>,
     left: super::left::LeftRooms,
-    /// Looks at a room's list of members before something is sent there.
-    late_members: super::late_members::LateMembers,
+    /// Asked right before something is sent.
+    door: Door,
     /// What becomes of the metadata of pictures ([`super::WorkerOptions::metadata`]).
     metadata: Metadata,
     /// By room id: the task that tells a watched room's news.
@@ -418,7 +419,7 @@ impl Agent {
             events,
             ignored,
             left,
-            late_members: Default::default(),
+            door: Default::default(),
             metadata,
             watchers: HashMap::new(),
             tasks: JoinSet::new(),
@@ -426,11 +427,8 @@ impl Agent {
         }
     }
 
-    pub(super) fn with_late_members(
-        mut self,
-        late_members: super::late_members::LateMembers,
-    ) -> Self {
-        self.late_members = late_members;
+    pub(super) fn with_door(mut self, door: Door) -> Self {
+        self.door = door;
         self
     }
 
@@ -464,10 +462,9 @@ impl Agent {
                 text,
                 key,
             } => {
-                let late_members = self.late_members.clone();
+                let door = self.door.clone();
                 let work = async move |room: Room, _| {
-                    late_members.before_sending(&room).await;
-                    single::reply(&room, &event_id, &text, key.as_ref()).await
+                    single::reply(&door, &room, &event_id, &text, key.as_ref()).await
                 };
                 self.run(request, &room_id, "answer", work, |request, result| {
                     AgentEvent::Sent { request, result }
@@ -495,10 +492,10 @@ impl Agent {
                 text,
                 key,
             } => {
-                let late_members = self.late_members.clone();
+                let door = self.door.clone();
                 let work = async move |room: Room, ignored: IgnoredSet| {
-                    late_members.before_sending(&room).await;
-                    single::edit(&room, &event_id, &signature, &text, key.as_ref(), &ignored).await
+                    let (event_id, key) = (&event_id, key.as_ref());
+                    single::edit(&door, &room, event_id, &signature, &text, key, &ignored).await
                 };
                 self.run(request, &room_id, "edit", work, |request, result| {
                     AgentEvent::Sent { request, result }
@@ -510,10 +507,9 @@ impl Agent {
                 event_id,
                 key,
             } => {
-                // Without `before_sending`: the SDK sends a reaction in the clear in an encrypted
-                // room, too, so there is no key that somebody could miss.
+                let door = self.door.clone();
                 let work = async move |room: Room, ignored: IgnoredSet| {
-                    single::react(&room, &event_id, &key, &ignored).await
+                    single::react(&door, &room, &event_id, &key, &ignored).await
                 };
                 self.run(request, &room_id, "react", work, |request, result| {
                     AgentEvent::Reacted { request, result }
@@ -542,11 +538,9 @@ impl Agent {
                 file,
             } => {
                 let metadata = self.metadata;
-                let late_members = self.late_members.clone();
-                let work = async move |room: Room, _| {
-                    late_members.before_sending(&room).await;
-                    upload::send(&room, *file, metadata).await
-                };
+                let door = self.door.clone();
+                let work =
+                    async move |room: Room, _| upload::send(&door, &room, *file, metadata).await;
                 let task = self.run(request, &room_id, "upload", work, |request, result| {
                     AgentEvent::Sent { request, result }
                 });
@@ -603,10 +597,9 @@ impl Agent {
             }
         };
         let events = self.events.clone();
-        let late_members = self.late_members.clone();
+        let door = self.door.clone();
         self.tasks.spawn(async move {
-            late_members.before_sending(&room).await;
-            let result = send_text(&room, &text, key.as_ref()).await;
+            let result = send_text(&door, &room, &text, key.as_ref()).await;
             if let Err(err) = &result {
                 tracing::warn!(why = %logsafe::kind_any(err), "agent: could not send");
             }
@@ -771,13 +764,14 @@ fn content_of(text: &str) -> Result<RoomMessageEventContent> {
 
 /// Sends `text` and waits for the server to accept it. Not through the send queue:
 /// the caller wants to know now, not to have it tried again later.
-async fn send_text(room: &Room, text: &str, key: Option<&RetryKey>) -> Result<String> {
-    send_content(room, content_of(text)?, key).await
+async fn send_text(door: &Door, room: &Room, text: &str, key: Option<&RetryKey>) -> Result<String> {
+    send_content(door, room, content_of(text)?, key).await
 }
 
 /// The same for a message that is made already; also with a `key` that its client may come
 /// back with.
 async fn send_content(
+    door: &Door,
     room: &Room,
     content: RoomMessageEventContent,
     key: Option<&RetryKey>,
@@ -785,11 +779,26 @@ async fn send_content(
     let send = room
         .send(content)
         .with_transaction_id(number::of(room.room_id(), key));
-    let sent = rt::timeout(SEND_TIMEOUT, send)
-        .await
-        .map_err(|_| anyhow!("timed out; the message may or may not have been sent"))?
-        .context("could not send")?;
+    may_go(door.before_direct(room, PATIENCE).await)?;
+    let sent = answer(
+        door.send(SEND_TIMEOUT, send.into_future()).await,
+        "the message may or may not have been sent",
+    )?
+    .context("could not send")?;
     Ok(sent.response.event_id.to_string())
+}
+
+/// What the client is told if the door lets nothing out: that nothing was sent.
+fn may_go(open: Result<(), Blocked>) -> Result<()> {
+    open.map_err(|blocked| anyhow!("nothing was sent: {blocked}"))
+}
+
+/// What the server answered to something that was sent, or that nobody knows (`unsure`).
+fn answer<T>(sent: Result<T, GivenUp>, unsure: &'static str) -> Result<T> {
+    sent.map_err(|given_up| match given_up {
+        GivenUp::TimedOut => anyhow!("timed out; {unsure}"),
+        GivenUp::Fenced => anyhow!("{}; {unsure}", Blocked::Fenced),
+    })
 }
 
 /// The latest `limit` messages of `room`, oldest first. Older ones are loaded (from
@@ -1278,6 +1287,8 @@ pub(super) mod tests {
     use super::*;
     use crate::matrix::left::LeftRooms;
     use crate::matrix::left::testing::Server;
+
+    mod door;
 
     pub(in crate::matrix) fn agent_of(
         client: Client,

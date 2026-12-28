@@ -5,6 +5,7 @@ use std::sync::mpsc;
 
 use super::*;
 use crate::files::PickedFile;
+use crate::matrix::direct::Door;
 use crate::matrix::rooms::stopped::{Held, with_a_slow_store};
 use crate::matrix::{BigUploadCmd, BigUploadState, OutgoingFile};
 use crate::picture_metadata::Metadata;
@@ -444,6 +445,22 @@ impl Stage {
         assert_eq!(taken.len(), n);
         taken
     }
+}
+
+/// Its bytes do not go through the queue, and nothing else would hold them back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_big_file_is_not_uploaded_while_the_session_is_paused() {
+    let mut stage = Stage::open().await;
+    let door = Door::default();
+    door.pause();
+    stage.timelines = stage.timelines.with_door(door.clone());
+    stage.timelines.handle_in_session(begins(1)).await;
+    tokio::time::sleep(LONG).await;
+    let upload = |request: &fake::Request| request.path.ends_with("/media/v3/upload");
+    assert!(!stage.server.requests().iter().any(upload));
+    door.resume(1);
+    stage.uploaded(1).await;
+    assert_eq!(stage.upload_ends().await, (1, BigUploadState::Sent));
 }
 
 /// The message about a big file goes in its turn, too, once the file is with the server. Until it

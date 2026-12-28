@@ -49,6 +49,9 @@ pub const TIMED_OUT: Why = Why::Word("timed out");
 /// there.
 pub const PLAIN_HTTP: Why = Why::Network("the server points to an unencrypted address");
 
+/// The server answered, and nobody can read what. It may have done what it was asked.
+pub const UNREADABLE_ANSWER: Why = Why::Word("unreadable answer");
+
 /// When nothing in the error is known.
 const OTHER: Why = Why::Word("other");
 
@@ -457,7 +460,7 @@ fn http(err: &matrix_sdk::HttpError) -> Why {
     }
     match err {
         H::Reqwest(err) => network(err),
-        H::Api(_) => Why::Word("unreadable answer"),
+        H::Api(_) => UNREADABLE_ANSWER,
         H::IntoHttp(_) => Why::Word("request not built"),
         H::RefreshToken(err) => token_refresh(err),
         H::Cached(err) => http(err),
@@ -516,10 +519,11 @@ fn network(err: &matrix_sdk::reqwest::Error) -> Why {
     // reqwest in the browser (over `fetch`) does not tell a failed connection apart.
     #[cfg(target_family = "wasm")]
     let connect = false;
+    if connect && !err.is_timeout() {
+        return Why::Network("no connection");
+    }
     Why::Network(if err.is_timeout() {
         "timed out"
-    } else if connect {
-        "no connection"
     } else if err.is_body() || err.is_decode() {
         "broken answer"
     } else {

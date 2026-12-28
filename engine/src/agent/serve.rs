@@ -826,6 +826,7 @@ impl Hub {
             | MatrixEvent::PinnedEvents { .. }
             | MatrixEvent::PinnedList { .. }
             | MatrixEvent::ForwardResult { .. }
+            | MatrixEvent::TryEnded { .. }
             | MatrixEvent::Devices(_)
             | MatrixEvent::Keywords(_)
             | MatrixEvent::Push(_)

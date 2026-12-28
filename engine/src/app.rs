@@ -13,6 +13,7 @@ mod complete;
 mod crash;
 mod details;
 mod devices;
+mod direct_retry;
 mod doctor;
 mod drafts;
 mod edits_out;
@@ -910,6 +911,8 @@ pub struct App {
     worker_crashing: bool,
     /// What the crashing worker was sending, and of which it is not known whether it went.
     crash_unsure: Vec<&'static str>,
+    /// What went out past the send queue and may be at the server although it failed.
+    direct_retries: direct_retry::DirectRetries,
     /// Current lifecycle state of the background Matrix worker (`A4-1`).
     pub(crate) worker_state: WorkerState,
     /// Set once a worker crash occurs so the next `LoggedIn` always runs restart recovery.
@@ -1623,6 +1626,7 @@ impl App {
             session_restarting: false,
             worker_crashing: false,
             crash_unsure: Vec::new(),
+            direct_retries: Default::default(),
             worker_state: WorkerState::Running,
             worker_restarted: false,
             worker_restart_requested: false,
@@ -2957,10 +2961,16 @@ impl App {
             && !self.is_logged_out()
             && (self.user_id.is_some() || self.matrix.is_some())
             && !self.caught_up
-            && !matches!(
-                self.sync,
-                Some(SyncStatus::Offline | SyncStatus::Error(_) | SyncStatus::Stopped)
-            )
+            && !self.connection_lost()
+    }
+
+    /// Whether the app knows that nothing reaches the server now. (Where a request only waits for
+    /// its answer it does not.)
+    pub(crate) fn connection_lost(&self) -> bool {
+        matches!(
+            self.sync,
+            Some(SyncStatus::Offline | SyncStatus::Error(_) | SyncStatus::Stopped)
+        )
     }
 
     /// Asks the Matrix worker to wake or restart sync when returning from background or
@@ -4827,6 +4837,7 @@ impl App {
             explicit_logout,
             worker_crashing: _,
             crash_unsure,
+            direct_retries,
             worker_restart_requested: _,
 
             // For the login to come: what the user named at the start of the program.
@@ -4910,6 +4921,7 @@ impl App {
         *waited = Default::default();
         *queued = Default::default();
         crash_unsure.clear();
+        direct_retries.clear();
         sends_wait.clear();
         edits.end(*explicit_logout);
         drafts.clear();
@@ -8477,6 +8489,7 @@ impl App {
             } => {
                 self.on_forward_result(to_room_id, to_room_name, result);
             }
+            MatrixEvent::TryEnded { attempt, open } => self.direct_retries.ended(attempt, open),
             MatrixEvent::Devices(event) => self.on_devices_event(event),
             MatrixEvent::Keywords(event) => self.on_keywords_event(event),
             MatrixEvent::Push(event) => self.on_push_event(event),

@@ -23,6 +23,7 @@ use matrix_sdk_ui::timeline::{
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{oneshot, watch};
 
+use super::direct::{DirectSend, Door, Try};
 use super::lanes::Lanes;
 use super::paging::{self, PageError, Paging};
 use super::safety::{IgnoredSet, is_ignored_in};
@@ -281,6 +282,8 @@ pub struct Timelines {
     direct_chats: super::own_lists::DirectChats,
     /// Looks at a room's list of members before something is sent there.
     late_members: super::late_members::LateMembers,
+    /// Where whatever is sent past the send queues asks first.
+    door: Door,
     /// What is sent, room by room, in the order it was written in.
     lanes: Lanes,
     /// What became of the messages that went out lately.
@@ -353,6 +356,7 @@ impl Timelines {
             left,
             direct_chats: Default::default(),
             late_members,
+            door: Door::default(),
             read_here: Default::default(),
             // (Nobody listens before `with_queues`.)
             queues: unbounded_channel().0,
@@ -387,6 +391,11 @@ impl Timelines {
     ) -> Self {
         self.lanes.set_late_members(late_members.clone());
         self.late_members = late_members;
+        self
+    }
+
+    pub(super) fn with_door(mut self, door: Door) -> Self {
+        self.door = door;
         self
     }
 
@@ -2088,6 +2097,7 @@ impl Timelines {
                 from_room_id,
                 event_id,
                 to_room_id,
+                number,
             } => {
                 let from_room = match self.room(&from_room_id) {
                     Ok(room) => room,
@@ -2095,7 +2105,7 @@ impl Timelines {
                         let _ = self.events.send(MatrixEvent::ForwardResult {
                             to_room_id,
                             to_room_name: String::new(),
-                            result: Err(err.to_string()),
+                            result: Err(format!("Could not forward that message: {err}")),
                         });
                         return;
                     }
@@ -2106,7 +2116,7 @@ impl Timelines {
                         let _ = self.events.send(MatrixEvent::ForwardResult {
                             to_room_id,
                             to_room_name: String::new(),
-                            result: Err(err.to_string()),
+                            result: Err(format!("Could not forward that message: {err}")),
                         });
                         return;
                     }
@@ -2114,8 +2124,14 @@ impl Timelines {
                 let client = self.client.clone();
                 let events = self.events.clone();
                 let budget = self.media.budget_handle();
-                let late_members = self.late_members.clone();
-                let events_fail = events.clone();
+                let send = DirectSend::Forward {
+                    from_room_id,
+                    event_id: event_id.clone(),
+                    to_room_id: to_room_id.clone(),
+                };
+                let this_try = Try::new(send, number);
+                let way = this_try.way(&self.door);
+                let (events_fail, try_fail) = (events.clone(), this_try.clone());
                 let to_room_id_fail = to_room_id.clone();
                 self.spawn_action(async move {
                     crate::reply_guard::run_or_reply_on_panic(
@@ -2123,15 +2139,16 @@ impl Timelines {
                         async move {
                             let raw_name = super::names::room_name(&to_room).await;
                             let to_room_name = crate::text::sanitize_line(&raw_name);
-                            late_members.before_sending(&to_room).await;
                             let result = super::moderation::forward_message(
                                 &client,
                                 &from_room,
                                 &to_room,
                                 &event_id,
                                 budget.as_ref(),
+                                way,
                             )
                             .await;
+                            let result = this_try.ended(result, &events);
                             let _ = events.send(MatrixEvent::ForwardResult {
                                 to_room_id,
                                 to_room_name,
@@ -2139,10 +2156,12 @@ impl Timelines {
                             });
                         },
                         move || {
+                            let failed = Err("Could not forward that message.".into());
+                            let result = try_fail.ended(failed, &events_fail);
                             let _ = events_fail.send(MatrixEvent::ForwardResult {
                                 to_room_id: to_room_id_fail,
                                 to_room_name: String::new(),
-                                result: Err("Could not forward that message.".to_owned()),
+                                result,
                             });
                         },
                     )
@@ -2692,7 +2711,13 @@ impl Timelines {
                     None => "Could not react",
                 };
                 let queues = self.queues.clone();
+                let door = self.door.clone();
                 self.spawn(what, async move {
+                    // (It is not given up halfway: the SDK would not put it back then.)
+                    if ours == Some(false) {
+                        door.check_live(timeline.room())
+                            .map_err(|blocked| anyhow!(blocked))?;
+                    }
                     timeline
                         .toggle_reaction_with_extra_content(&target?, &key, extra)
                         .await
@@ -2851,7 +2876,8 @@ impl Timelines {
                         metadata,
                     };
                     let lanes = self.lanes.clone();
-                    self.big_uploads.start(start, timeline, lanes).await;
+                    let door = self.door.clone();
+                    self.big_uploads.start(start, timeline, lanes, door).await;
                 }
                 Err(err) => {
                     tracing::warn!(why = %logsafe::kind_any(&err), "no timeline for a big upload");
@@ -2927,18 +2953,31 @@ impl Timelines {
             MatrixCmd::EndPoll {
                 room_id,
                 poll_event_id,
+                number,
             } => {
                 let before = self.all_queued_so_far(&room_id);
                 let ended = self.ended_polls.clone();
-                let late_members = self.late_members.clone();
+                let send = DirectSend::PollEnd {
+                    room_id: room_id.clone(),
+                    poll_event_id: poll_event_id.clone(),
+                };
+                let this_try = Try::new(send, number);
+                let way = this_try.way(&self.door);
+                let events = self.events.clone();
                 self.with_active_timeline(
                     &room_id,
                     "Could not end poll",
                     move |timeline| async move {
                         let poll_id = EventId::parse(&poll_event_id)
                             .map_err(|_| anyhow!("invalid poll event id"))?;
-                        polls::end(&timeline, &poll_id, before, &late_members).await?;
-                        ended.add(poll_event_id);
+                        let end = polls::end(&timeline, &poll_id, before, way).await;
+                        match this_try.ended(end, &events) {
+                            Ok(()) => ended.add(poll_event_id),
+                            // (Not as an error of this, which would be "could not" for all.)
+                            Err(text) => {
+                                let _ = events.send(MatrixEvent::ActionFailed(text));
+                            }
+                        }
                         Ok(())
                     },
                 )
@@ -15140,6 +15179,7 @@ pub(super) mod tests {
                 from_room_id: "!src:localhost".to_owned(),
                 to_room_id: "!dst:localhost".to_owned(),
                 event_id: "$src1:localhost".to_owned(),
+                number: None,
             })
             .await;
 
