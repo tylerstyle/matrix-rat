@@ -7774,6 +7774,64 @@ mod tests {
         assert_eq!(sent(&mut commands).len(), 1);
     }
 
+    /// Only where there are such versions, and whole in the smallest window.
+    #[test]
+    fn the_question_before_leaving_says_that_older_versions_go_along() {
+        const OLDER: &str = "· its older versions are left, too ·";
+        for (width, height) in [(41, 12), (80, 24)] {
+            for (older_rooms, space) in [(false, false), (true, false), (false, true), (true, true)]
+            {
+                let (mut app, _terminal, mut commands) = connected();
+                with_info(&mut app, &mut commands);
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                if let Some(Modal::RoomInfo(info)) = &mut app.modal {
+                    info.space = space;
+                }
+                let details = RoomDetails {
+                    older_rooms,
+                    ..details()
+                };
+                answer(
+                    &mut app,
+                    ManageEvent::Info {
+                        room_id: ROOM.into(),
+                        result: Ok(Box::new(details)),
+                    },
+                );
+                if let Some(Modal::RoomInfo(info)) = &mut app.modal {
+                    info.select(InfoRow::Leave);
+                }
+                screen(&mut app, &mut terminal);
+                app.on_event(key(KeyCode::Enter));
+                let text = screen(&mut app, &mut terminal);
+                let what = format!("{width}x{height}, {older_rooms}, {space}: {text}");
+                assert_eq!(
+                    app.window_asks(),
+                    Some(About::Row(Confirm::Leave)),
+                    "{what}"
+                );
+                // Of each line the window's part, which is the longest: the question wraps.
+                let lines = text.lines().map(|line| {
+                    let parts = line.split('│').map(str::trim);
+                    parts.max_by_key(|part| part.chars().count()).unwrap_or("")
+                });
+                let words: Vec<&str> = lines.flat_map(str::split_whitespace).collect();
+                let words = words.join(" ");
+                assert!(
+                    words.contains("Enter again to leave, Esc to stay ·"),
+                    "{what}"
+                );
+                assert_eq!(words.contains(OLDER), older_rooms, "{what}");
+                let more = if space {
+                    "the rooms in it are not left"
+                } else {
+                    "this device forgets the room"
+                };
+                assert!(words.contains(more), "{what}");
+            }
+        }
+    }
+
     #[test]
     fn long_filters_and_narrow_rows_stay_inside_the_popup() {
         let (mut app, _terminal, mut commands) = connected();

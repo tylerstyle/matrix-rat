@@ -3306,16 +3306,24 @@ impl InfoPopup {
     /// The question before leaving: the keys first, so that a narrow window cuts the
     /// explanation and not them. `Self::confirm_keys` is the part that must fit.
     pub fn leave_confirm(&self, touch: bool) -> String {
-        let ask = if self.invited() {
-            "to decline, Esc to keep it"
-        } else if self.knocked() {
-            "to withdraw, Esc to keep waiting"
-        } else if self.space {
-            "to leave, Esc to stay · the rooms in it are not left"
-        } else {
-            "to leave, Esc to stay · this device forgets the room"
+        let again = enter_or_tap(touch);
+        if self.invited() {
+            return format!("{again} again to decline, Esc to keep it");
+        }
+        if self.knocked() {
+            return format!("{again} again to withdraw, Esc to keep waiting");
+        }
+        // What else is left stands before what is good to know.
+        let older = match &self.details {
+            Some(details) if details.older_rooms => " · its older versions are left, too",
+            Some(_) | None => "",
         };
-        format!("{} again {ask}", enter_or_tap(touch))
+        let more = if self.space {
+            "the rooms in it are not left"
+        } else {
+            "this device forgets the room"
+        };
+        format!("{again} again to leave, Esc to stay{older} · {more}")
     }
 
     /// The user opens or closes "Room settings". What stands below has other numbers then.

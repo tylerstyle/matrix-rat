@@ -1114,6 +1114,8 @@ pub struct RoomDetails {
     pub space: Option<SpaceDetails>,
     /// The room was closed with a tombstone (upgraded, or replaced otherwise).
     pub tombstoned: bool,
+    /// Whoever leaves the room leaves older versions of it, too (see `leaving::older_rooms`).
+    pub older_rooms: bool,
     /// The room's version (`"10"`), cleaned for the screen, if known.
     pub version: Option<String>,
     /// The room's permissions (its power levels, or its creation, which names its
@@ -3670,6 +3672,7 @@ async fn head(
         },
         newcomers_read_past,
         tombstoned: room.is_tombstoned(),
+        older_rooms: !leaving::older_rooms(room).is_empty(),
         version: room
             .version()
             .map(|version| truncate(&sanitize_line(version.as_str()), 32)),
