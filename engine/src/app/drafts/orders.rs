@@ -1383,8 +1383,8 @@ impl World {
     }
 
     /// The worker writes the last of the drafts into the store of the session that has just
-    /// ended, as far as it can, and says which that has for certain (`matrix::drafts::put_last`,
-    /// `matrix::Ended`).
+    /// ended, as far as it can, and says which that has for certain (`matrix::drafts::last::put`,
+    /// `matrix::ended`).
     fn last_drafts(&mut self, for_good: bool, marked: bool, firsts: &HashMap<Scope, First>) {
         let last = self.queue.iter().find_map(|command| match command {
             MatrixCmd::KeepDrafts { drafts, .. } => Some(drafts.clone()),

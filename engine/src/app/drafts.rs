@@ -477,58 +477,6 @@ impl OfflineDrafts {
         self.came_back.extend(places);
     }
 
-    /// The store of the session of `owner` that has ended has the drafts of `places` as it was
-    /// given them, and the next session gets them from there: from now on it is the only one that
-    /// has them. (Kept here as well, a text would have two owners. As soon as the user changed one
-    /// of the two, nobody could tell any more that it is the same.) What is kept of these places
-    /// since, or beside that, stays, below it. Gives where there was a draft, or none.
-    fn let_go(&mut self, owner: &str, places: Vec<Scope>) -> Vec<(Scope, bool)> {
-        let given = self.given.as_mut().filter(|(of, _)| of == owner);
-        let Some((_, given)) = given else {
-            return Vec::new();
-        };
-        let taken = places.into_iter();
-        let taken = taken.filter_map(|scope| Some((given.remove(&scope)?, scope)));
-        let taken: Vec<(String, Scope)> = taken.collect();
-        let there: HashMap<Scope, bool> = self.there(owner).collect();
-        let file = self.is_file_applied_for(owner);
-        let mut came_back = Vec::new();
-        for (text, scope) in &taken {
-            if let Some(kept) = self.by_owner.get_mut(owner) {
-                for drafts in [&mut kept.dirty, &mut kept.resend_only] {
-                    if drafts.get(scope).is_some_and(|draft| draft.text == *text) {
-                        drafts.remove(scope);
-                    }
-                }
-                let waits = kept.pending_restore.get(scope);
-                if waits.is_some_and(|waits| holds(text, waits)) {
-                    kept.pending_restore.remove(scope);
-                }
-            }
-            if let Some(draft) = self.file_waits.get_mut(scope).filter(|_| file) {
-                let above = draft.text.strip_suffix(text.as_str());
-                match above.and_then(|above| above.strip_suffix("\n\n")) {
-                    _ if draft.text == *text => drop(self.file_waits.remove(scope)),
-                    // The app was being closed: a text that only the file had was put above it.
-                    Some(above) => draft.text = above.to_owned(),
-                    None => {}
-                }
-                self.file_changed = true;
-            }
-            // (A draft that nobody has touched may still give way to that of the file.)
-            if !self.is_as_told(owner, scope, text) {
-                came_back.push(scope.clone());
-            }
-        }
-        self.prune_owner(owner);
-        self.drafts_came_back(came_back);
-        let there = taken.into_iter().filter_map(|(_, scope)| {
-            let is_one = *there.get(&scope)?;
-            Some((scope, is_one))
-        });
-        there.collect()
-    }
-
     /// What is kept for the conversations `of` goes below what the store has for them.
     fn goes_below(&mut self, of: impl Fn(&Scope) -> bool) {
         // (A run that is killed leaves the file as it is, and the next one goes by it.)
@@ -659,26 +607,6 @@ impl OfflineDrafts {
                 self.no_wait_for(scope);
             }
         }
-    }
-
-    /// What is kept of the drafts of `owner`, as [`App::drafts_here`] says it.
-    fn there(&self, owner: &str) -> impl Iterator<Item = (Scope, bool)> {
-        let kept = self.by_owner.get(owner).into_iter();
-        let kept = kept.flat_map(|kept| kept.resend_only.iter().chain(&kept.dirty));
-        kept.filter_map(|(scope, draft)| {
-            let is_one = !draft.text.trim().is_empty();
-            (is_one || !draft.below_stored).then(|| (scope.clone(), is_one))
-        })
-    }
-
-    /// The conversations of `owner` whose draft is kept as sent or deleted, and whether they
-    /// were not told what the store held.
-    fn gone(&self, owner: &str) -> Vec<(Scope, bool)> {
-        let kept = self.by_owner.get(owner).into_iter();
-        let kept = kept.flat_map(|kept| kept.dirty.iter().chain(&kept.resend_only));
-        let gone = kept.filter(|(_, draft)| draft.text.is_empty());
-        gone.map(|(scope, draft)| (scope.clone(), draft.below_stored))
-            .collect()
     }
 
     /// The draft of `scope` that is kept for the next worker of `owner`.
@@ -2054,39 +1982,6 @@ impl App {
         each.collect()
     }
 
-    /// What the app knows of drafts by itself: for each conversation where it has one, or has
-    /// seen what the store had, whether there is one now. Elsewhere the store knows better.
-    /// `ended`: the account whose session ended, at the login screen.
-    pub(crate) fn drafts_here(&self, ended: Option<&str>) -> Vec<(Scope, bool)> {
-        if let Some(owner) = ended {
-            return self.offline_drafts.there(owner).collect();
-        }
-        let open = self.draft_scope();
-        let rooms = self.rooms.iter().filter(|room| !room.draft.is_empty());
-        let mut scopes: HashSet<Scope> = rooms.map(|room| (room.id.clone(), None)).collect();
-        let threads = self.threads.drafts.keys().cloned();
-        scopes.extend(threads.map(|(room, root)| (room, Some(root))));
-        scopes.extend(self.drafts.aside.keys().cloned());
-        scopes.extend(self.attach.stashes().cloned());
-        scopes.extend(self.drafts.told.iter().cloned());
-        if let Some((room, Some(_))) = &open {
-            scopes.insert((room.clone(), None));
-        }
-        scopes.extend(open.clone());
-        let here = scopes.into_iter().filter_map(|scope| {
-            let text = match open.as_ref() == Some(&scope) {
-                true => self.draft_text(&scope),
-                false => self.waiting_draft(&scope)?,
-            };
-            // (Without one here, the store may have one that is still on its way.)
-            let is_one = !text.trim().is_empty();
-            (is_one || self.drafts.told.contains(&scope)).then_some((scope, is_one))
-        });
-        let refused = self.refused_drafts().into_iter();
-        let refused = refused.map(|(scope, text)| (scope, !text.trim().is_empty()));
-        here.chain(refused).collect()
-    }
-
     /// `text`, the draft of `scope`, was handed to the worker in the send `hand`.
     pub(super) fn hand_draft(&mut self, hand: Hand, scope: Scope, text: String) {
         if text.trim().is_empty() {
@@ -2355,64 +2250,7 @@ impl App {
             };
             self.record_offline(scope, merged);
         }
-        let mut last = self.last_drafts(&owner);
-        for (scope, below_stored) in gone {
-            if self.offline_drafts.kept(Some(&owner), &scope).is_none() {
-                last.push(Self::last_draft(&scope, String::new(), below_stored));
-            }
-        }
-        last
-    }
-
-    /// What is kept of the drafts of `owner`.
-    fn last_drafts(&self, owner: &str) -> Vec<LastDraft> {
-        let Some(kept) = self.offline_drafts.by_owner.get(owner) else {
-            return Vec::new();
-        };
-        let older = kept.resend_only.iter();
-        let older = older.filter(|(scope, _)| !kept.dirty.contains_key(*scope));
-        let kept = kept.dirty.iter().chain(older);
-        kept.map(|(scope, it)| Self::last_draft(scope, it.text.clone(), it.below_stored))
-            .collect()
-    }
-
-    fn last_draft(scope: &Scope, text: String, below_stored: bool) -> LastDraft {
-        LastDraft {
-            room_id: scope.0.clone(),
-            thread: scope.1.clone(),
-            text,
-            below_stored,
-        }
-    }
-
-    /// The server has ended the session: the worker writes the last of its drafts into its
-    /// store ([`MatrixCmd::KeepDrafts`]), so that whatever brings them back from there, on a
-    /// new device or once the page is loaded anew, does not bring back what was before.
-    pub(super) fn tell_last_drafts(&mut self, drafts: Vec<LastDraft>) {
-        self.offline_drafts.given = None;
-        if let (Some(matrix), Some(owner)) = (&self.matrix, &self.user_id)
-            && !drafts.is_empty()
-        {
-            let given = drafts.iter().map(|draft| {
-                let scope = (draft.room_id.clone(), draft.thread.clone());
-                (scope, draft.text.clone())
-            });
-            self.offline_drafts.given = Some((owner.clone(), given.collect()));
-            matrix.send(MatrixCmd::KeepDrafts {
-                user_id: owner.clone(),
-                drafts,
-            });
-        }
-    }
-
-    /// What became of that ([`MatrixEvent::DraftsKept`]): these drafts are the store's alone
-    /// from now on. All others stay here, for the next session's.
-    ///
-    /// [`MatrixEvent::DraftsKept`]: crate::matrix::MatrixEvent::DraftsKept
-    pub(super) fn on_drafts_kept(&mut self, user_id: &str, places: Vec<Scope>) {
-        for (scope, is_one) in self.offline_drafts.let_go(user_id, places) {
-            self.queued.draft_is_kept(scope, is_one);
-        }
+        self.last_drafts(&owner, gone)
     }
 
     /// Flushes every offline draft belonging to the logged-in account to the live
@@ -3300,6 +3138,9 @@ pub fn load_pending_drafts_for_user(path: &Path, user_id: &str) -> PendingDrafts
     file.drafts.truncate(PENDING_DRAFTS_MAX_ENTRIES);
     PendingDraftsLoad::Ready(file.drafts)
 }
+
+mod known;
+mod last;
 
 #[cfg(test)]
 pub(super) mod late;

@@ -10,6 +10,7 @@ use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
 use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
 use matrix_sdk::{Client, Room};
 
+use super::drafts::drafts_at;
 use super::*;
 use crate::action::Pane;
 use crate::matrix::chaos::{Fault, Proxy, Rule, Tokens};

@@ -6,7 +6,7 @@
 //! The drafts of the old store come back with them, each below what waited in its place, for the
 //! user wrote it last; of them nothing is said, as after any other start. But only of a store
 //! whose session this build saw end ([`session::LeftQueue::gives_drafts`]): it has the last of
-//! them all then ([`super::drafts::put_last`]). In one that an older build left there are
+//! them all then ([`super::drafts::last::put`]). In one that an older build left there are
 //! drafts that were sent or deleted since, and the app had its own of the others. Of that only
 //! those come back that it had taken over itself ([`Note::places`]). And a build that knows
 //! nothing of these drafts may take what waited, and leave them: then they are still to come
