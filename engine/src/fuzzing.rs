@@ -1216,9 +1216,10 @@ fn agent_lines(line: &str) {
     let retry = |key: &Option<RetryKey>| {
         key.as_ref().is_none_or(|key| {
             (1..=MAX_RETRY_KEY).contains(&key.as_str().len())
-                && !key.as_str().contains(|c: char| {
-                    !c.is_ascii() || c.is_ascii_control() || " /?#%".contains(c)
-                })
+                && key
+                    .as_str()
+                    .chars()
+                    .all(|c| matches!(c, 'A'..='Z' | 'a'..='z' | '0'..='9' | '.' | '_' | '~' | '-'))
         })
     };
     match Request::parse(line) {
