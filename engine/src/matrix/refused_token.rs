@@ -17,22 +17,23 @@
 //! marks there when it first needs them, and has none of its own until then. A file is more than
 //! one request, each upload and then the message, and each can have the mark: all are looked at.
 
-use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use matrix_sdk::ruma::RoomId;
 use matrix_sdk::{Client, QueueWedgeError, StoreError};
 
-use super::waited::fenced;
 use crate::{logsafe, rt};
 
 /// So long the start of a session waits for this. What is left then has its mark until the next
 /// start, or until the user tries it again.
 const LIMIT: Duration = Duration::from_secs(5);
 
-/// Takes the mark off all that waits in the store of `client`. Nothing is written while the
-/// `fence` is up.
-pub(super) async fn take_marks_off(client: &Client, fence: &AtomicBool) {
+/// Takes the mark off all that waits in the store of `client`. Once it is `fenced`, nothing is
+/// written there any more, nor read.
+pub(super) async fn take_marks_off(client: &Client, fenced: &(dyn Fn() -> bool + Sync)) {
+    if fenced() {
+        return;
+    }
     let every_room = async {
         let rooms = client
             .state_store()
@@ -40,8 +41,11 @@ pub(super) async fn take_marks_off(client: &Client, fence: &AtomicBool) {
             .await?;
         let mut failed = None;
         for room in rooms {
+            if fenced() {
+                break;
+            }
             // (One room that cannot be read does not keep the others back.)
-            failed = in_room(client, &room, fence).await.err().or(failed);
+            failed = in_room(client, &room, fenced).await.err().or(failed);
         }
         failed.map_or(Ok(()), Err)
     };
@@ -53,13 +57,17 @@ pub(super) async fn take_marks_off(client: &Client, fence: &AtomicBool) {
     tracing::warn!(%why, "could not free all that was refused with an old token");
 }
 
-async fn in_room(client: &Client, room: &RoomId, fence: &AtomicBool) -> Result<(), StoreError> {
+async fn in_room(
+    client: &Client,
+    room: &RoomId,
+    fenced: &(dyn Fn() -> bool + Sync),
+) -> Result<(), StoreError> {
     let store = client.state_store();
     for request in store.load_send_queue_requests(room).await? {
         if !matches!(request.error, Some(QueueWedgeError::ExpiredAccessToken)) {
             continue;
         }
-        if fenced(fence) {
+        if fenced() {
             break;
         }
         store
@@ -71,6 +79,8 @@ async fn in_room(client: &Client, room: &RoomId, fence: &AtomicBool) -> Result<(
 
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use matrix_sdk::media::{MediaFormat, MediaRequestParameters};
     use matrix_sdk::ruma::events::AnyMessageLikeEventContent;
     use matrix_sdk::ruma::events::room::MediaSource;
@@ -109,21 +119,22 @@ mod tests {
         marks.collect()
     }
 
-    /// In each room, and at an upload as at a message; any other mark stays. Behind the fence
-    /// all of them do.
-    #[tokio::test]
-    async fn only_the_mark_of_an_old_token_is_taken_off() {
+    fn rooms() -> [&'static RoomId; 2] {
+        [room_id!("!one:localhost"), room_id!("!two:localhost")]
+    }
+
+    /// The same waits in each of the [`rooms`]: two with the mark of an old token, then the others.
+    async fn waiting() -> (fake::Server, Client) {
         let server = fake::Server::start(json!({})).await;
         let client = fake::client(&server).await;
         let store = client.state_store();
-        let rooms = [room_id!("!one:localhost"), room_id!("!two:localhost")];
         let old_token = || Some(QueueWedgeError::ExpiredAccessToken);
         let refused = || {
             Some(QueueWedgeError::GenericApiError {
                 msg: "no".to_owned(),
             })
         };
-        for room in rooms {
+        for room in rooms() {
             let queue = [
                 (upload(), old_token()),
                 (text(), old_token()),
@@ -140,19 +151,36 @@ mod tests {
                 marked.await.unwrap();
             }
         }
-        let before = marks(&client, rooms[0]).await;
-        assert_eq!(before.iter().flatten().count(), 4);
+        (server, client)
+    }
 
-        take_marks_off(&client, &AtomicBool::new(true)).await;
-        for room in rooms {
-            assert_eq!(marks(&client, room).await, before);
+    /// In each room, and at an upload as at a message; any other mark stays.
+    #[tokio::test]
+    async fn only_the_mark_of_an_old_token_is_taken_off() {
+        let (_server, client) = waiting().await;
+        let mut expected = marks(&client, rooms()[0]).await;
+        assert_eq!(expected.iter().flatten().count(), 4);
+        take_marks_off(&client, &|| false).await;
+        expected[..2].fill(None);
+        for room in rooms() {
+            assert_eq!(marks(&client, room).await, expected);
         }
+    }
 
-        take_marks_off(&client, &AtomicBool::new(false)).await;
-        let mut after = before;
-        after[..2].fill(None);
-        for room in rooms {
-            assert_eq!(marks(&client, room).await, after);
+    /// It is looked at in the beginning, at each room and before each mark. Of the eight marks
+    /// there are, so many are left if it goes up at each of these looks, and if it never does.
+    #[tokio::test]
+    async fn no_mark_is_taken_off_once_the_fence_is_up() {
+        for (goes_up_at, left) in (1..).zip([8, 8, 8, 7, 6, 6, 5, 4]) {
+            let (_server, client) = waiting().await;
+            let looks = AtomicUsize::new(0);
+            let fenced = || looks.fetch_add(1, Ordering::SeqCst) + 1 >= goes_up_at;
+            take_marks_off(&client, &fenced).await;
+            let mut there = 0;
+            for room in rooms() {
+                there += marks(&client, room).await.iter().flatten().count();
+            }
+            assert_eq!(there, left, "up at look {goes_up_at}");
         }
     }
 }
