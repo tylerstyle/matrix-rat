@@ -181,6 +181,33 @@ async fn what_the_door_does_not_let_out_is_said_to_be_not_sent_and_keeps_its_num
     }
 }
 
+/// Whether the room is encrypted is asked once the page goes on, and not at all if it does not.
+#[tokio::test]
+async fn while_the_page_is_paused_nobody_asks_whether_a_room_is_encrypted() {
+    for goes_on in [true, false] {
+        let sent = || fake::Reply::Json(r#"{"event_id":"$sent"}"#.into());
+        let (server, room) = stage(sent, None).await;
+        let from = server.requests().len();
+        let door = Door::default();
+        door.pause();
+        let mut trying = pin!(tried(&room, &door, false));
+        let waits = tokio::time::timeout(Duration::from_millis(400), trying.as_mut()).await;
+        assert!(waits.is_err(), "{waits:?}");
+        assert_eq!(server.requests().len(), from, "the server was asked");
+        if goes_on {
+            door.resume(1);
+            assert_eq!(trying.await, (false, None));
+        } else {
+            tokio::time::pause();
+            let (open, says) = trying.await;
+            tokio::time::resume();
+            let why = "Could not send it: this tab is paused";
+            assert_eq!((open, says.as_deref()), (true, Some(why)));
+            assert_eq!(server.requests().len(), from, "the server was asked");
+        }
+    }
+}
+
 /// Before the message goes out the server is asked whether the room is encrypted, and what it says
 /// is written down: not once the write fence is up. That nothing was sent is known then, and it is
 /// not known of a message that was on its way.
