@@ -1946,7 +1946,7 @@ impl Flow {
             // Some time went by: they may have logged in only now.
             identity = unless_cancelled(answers, identity_of(client, user_id)).await??;
         }
-        unless_cancelled(answers, know_member(&chat, user_id)).await?;
+        unless_cancelled(answers, know_member(&chat, user_id, &self.door)).await?;
         self.show(VerifyStage::Waiting);
         // (If the chat was forgotten or unmarked meanwhile, the SDK starts another, without its
         // turn in `direct_chats`, but in the list that the server has.)
@@ -2837,14 +2837,14 @@ async fn membership(room: &Room, user_id: &UserId) -> Result<Option<MembershipSt
 /// too few and take them for all: the server tells of the room before everybody is invited,
 /// and a list fetched in that moment counts as the whole one. The person missing in it could
 /// read nothing sent there, and would be invited a second time, which the server refuses.
-pub(super) async fn know_member(room: &Room, user_id: &UserId) {
+pub(super) async fn know_member(room: &Room, user_id: &UserId, door: &Door) {
     let known = rt::timeout(super::requests::STEP, async {
         for pause in KNOW_MEMBER_PAUSES {
             rt::sleep(pause).await;
             room.mark_members_missing();
-            if let Err(err) = room.sync_members().await {
+            if let Err(unsaid) = door.load_members(room, super::requests::STEP).await {
                 tracing::warn!(
-                    why = %crate::logsafe::kind(&err),
+                    why = %unsaid.why(),
                     "could not fetch the members of a direct chat"
                 );
             }
@@ -5731,7 +5731,7 @@ pub(super) mod tests {
         assert_eq!(inviting::count(&server, inviting::is_to_device), 0);
 
         let bob = <&UserId>::try_from(inviting::BOB).unwrap();
-        know_member(&room, bob).await;
+        know_member(&room, bob, &Door::default()).await;
         inviting::say(&room, "for Bob").await;
         assert_eq!(inviting::count(&server, inviting::is_to_device), 1);
     }

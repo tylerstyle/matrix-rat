@@ -21,6 +21,7 @@ use tokio::sync::{Notify, watch};
 
 use super::MatrixEvent;
 use super::creators::Made;
+use super::direct::Door;
 use super::left::LeftRooms;
 use super::manage::{
     Failed, MemberRole, MemberStatus, RoomMember, build_member, changed, failed, numeric_level,
@@ -799,11 +800,15 @@ impl SharedRoomChecks {
 
 /// Per-room cooldown preventing broken or timed-out rooms from stalling every subsequent popup.
 #[derive(Clone, Default)]
-struct MemberSyncCooldown(Arc<Mutex<HashMap<String, Instant>>>);
+struct MemberSyncCooldown {
+    failed: Arc<Mutex<HashMap<String, Instant>>>,
+    /// The members of the rooms are loaded behind it.
+    door: Door,
+}
 
 impl MemberSyncCooldown {
     fn is_cooling_down(&self, room_id: &str, now: Instant) -> bool {
-        let Ok(guard) = self.0.lock() else {
+        let Ok(guard) = self.failed.lock() else {
             return false;
         };
         guard
@@ -812,7 +817,7 @@ impl MemberSyncCooldown {
     }
 
     fn record_failure(&self, room_id: String, now: Instant) {
-        let Ok(mut guard) = self.0.lock() else {
+        let Ok(mut guard) = self.failed.lock() else {
             return;
         };
         guard.retain(|_, at| now.saturating_duration_since(*at) < SHARED_ROOM_COOLDOWN);
@@ -829,7 +834,7 @@ impl MemberSyncCooldown {
     }
 
     fn clear(&self, room_id: &str) {
-        if let Ok(mut guard) = self.0.lock() {
+        if let Ok(mut guard) = self.failed.lock() {
             guard.remove(room_id);
         }
     }
@@ -850,12 +855,13 @@ pub struct People {
 }
 
 impl People {
-    pub fn start(
+    pub(super) fn start(
         client: Client,
         events: crate::matrix::MatrixEventTx,
         own_refresh: Arc<watch::Sender<u64>>,
         own_room_names: OwnRoomNames,
         left: LeftRooms,
+        door: Door,
     ) -> Self {
         let sync_poke = Arc::new(Notify::new());
         let task_client = client.clone();
@@ -890,7 +896,10 @@ impl People {
             events,
             sync_poke,
             own_room_names,
-            shared_cooldown: MemberSyncCooldown::default(),
+            shared_cooldown: MemberSyncCooldown {
+                door,
+                ..MemberSyncCooldown::default()
+            },
             shared_checks: SharedRoomChecks::default(),
             sync_task,
             tasks: JoinSet::new(),
@@ -1156,8 +1165,9 @@ async fn fetch_user_profile(
     }
 
     let ctx = match (room_id, own_user.as_deref()) {
-        (Some(rid), Some(own_id)) => {
-            context_room_info(client, left, rid, &parsed, now, own_id, own_room_names).await
+        (Some(rid), Some(_)) => {
+            let door = &cooldown.door;
+            context_room_info(client, left, rid, &parsed, now, own_room_names, door).await
         }
         _ => ContextRoomInfo::default(),
     };
@@ -1372,7 +1382,11 @@ async fn member_on_server(room: &Room, target: &UserId) -> OnServer {
 
 /// The same where the server did not say it: from the store, or from the whole list of a small
 /// room whose members are not there yet. And whether nobody could say it.
-async fn resolve_context_member(room: &Room, target: &UserId) -> (Option<ResolvedMember>, bool) {
+async fn resolve_context_member(
+    room: &Room,
+    target: &UserId,
+    door: &Door,
+) -> (Option<ResolvedMember>, bool) {
     if let Ok(Some(member)) = room.get_member_no_sync(target).await {
         return (Some(member_from_local(&member)), false);
     }
@@ -1383,14 +1397,24 @@ async fn resolve_context_member(room: &Room, target: &UserId) -> (Option<Resolve
         let joined = room.joined_members_count();
         let count = joined.saturating_add(room.invited_members_count());
         if joined > 0 && count <= SHARED_ROOM_MAX_MEMBERS {
-            return match rt::timeout(KEYS_TIMEOUT, room.get_member(target)).await {
-                Ok(Ok(Some(member))) => (Some(member_from_local(&member)), false),
-                Ok(Ok(None)) => (None, false),
-                Ok(Err(_)) | Err(_) => (None, true),
+            return match member_from_list(room, target, door).await {
+                Some(member) => (member.as_ref().map(member_from_local), false),
+                None => (None, true),
             };
         }
     }
     (None, true)
+}
+
+/// `target` in `room`, by its whole list, which is loaded if it is not there: `Some(None)` if they
+/// are not on it, `None` if nobody could say it.
+async fn member_from_list(
+    room: &Room,
+    target: &UserId,
+    door: &Door,
+) -> Option<Option<matrix_sdk::room::RoomMember>> {
+    door.load_members(room, KEYS_TIMEOUT).await.ok()?;
+    room.get_member_no_sync(target).await.ok()
 }
 
 async fn build_shared_room(room: &Room, state: RoomState) -> UserSharedRoom {
@@ -1474,12 +1498,13 @@ async fn context_room_info(
     room_id: &str,
     target: &UserId,
     now: OnServer,
-    own: &UserId,
     own_room_names: &OwnRoomNames,
+    door: &Door,
 ) -> ContextRoomInfo {
     let Ok(room) = resolve_room(client, room_id) else {
         return ContextRoomInfo::default();
     };
+    let own = room.own_user_id();
     let rname = room_name(&room).await;
     // A room left here can look joined while it is not (see `super::left`).
     let state = if left.gone(&room) {
@@ -1498,7 +1523,7 @@ async fn context_room_info(
     let (resolved, failed) = match now.member {
         SingleMemberFetch::Found(member) => (Some(member), false),
         SingleMemberFetch::NotFound => (None, false),
-        SingleMemberFetch::Failed => resolve_context_member(&room, target).await,
+        SingleMemberFetch::Failed => resolve_context_member(&room, target, door).await,
     };
     let Some(resolved) = resolved else {
         return ContextRoomInfo {
@@ -1588,25 +1613,28 @@ async fn context_room_info(
     }
 }
 
-async fn fallback_check_room(room: &Room, target: &UserId, mode: FallbackMode) -> FallbackCheck {
+async fn fallback_check_room(
+    room: &Room,
+    target: &UserId,
+    mode: FallbackMode,
+    door: &Door,
+) -> FallbackCheck {
     let matched = match mode {
-        FallbackMode::SyncMembers => {
-            match rt::timeout(KEYS_TIMEOUT, room.get_member(target)).await {
-                Ok(Ok(Some(member)))
-                    if matches!(
-                        *member.membership(),
-                        MembershipState::Join | MembershipState::Invite
-                    ) =>
-                {
-                    Some((
-                        clean_name(member.display_name()),
-                        member.avatar_url().and_then(safety::safe_mxc),
-                    ))
-                }
-                Ok(Ok(_)) => None,
-                Ok(Err(_)) | Err(_) => return FallbackCheck::Failed,
+        FallbackMode::SyncMembers => match member_from_list(room, target, door).await {
+            Some(Some(member))
+                if matches!(
+                    *member.membership(),
+                    MembershipState::Join | MembershipState::Invite
+                ) =>
+            {
+                Some((
+                    clean_name(member.display_name()),
+                    member.avatar_url().and_then(safety::safe_mxc),
+                ))
             }
-        }
+            Some(_) => None,
+            None => return FallbackCheck::Failed,
+        },
         FallbackMode::SingleStateEvent => match fetch_single_member_state(room, target).await {
             SingleMemberFetch::Found(m)
                 if matches!(
@@ -1787,7 +1815,7 @@ async fn collect_shared_rooms(
                 if Instant::now() >= until {
                     return (cand.room_id, FallbackCheck::Failed);
                 }
-                let check = fallback_check_room(&room, target, cand.mode);
+                let check = fallback_check_room(&room, target, cand.mode, &cooldown.door);
                 let outcome = rt::timeout_at(until, check).await;
                 (cand.room_id, outcome.unwrap_or(FallbackCheck::Failed))
             })
@@ -2190,7 +2218,7 @@ fn profile_error(err: &matrix_sdk::Error) -> String {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::matrix::left::testing::{BOB, BOB_PICTURE, ME, Server};
+    use crate::matrix::left::testing::{BOB, BOB_PICTURE, Server};
     use crate::matrix::spaces::fake::{self, Reply};
     use matrix_sdk::ruma::events::room::member::RoomMemberEventContent;
     use matrix_sdk::ruma::room_id;
@@ -2206,7 +2234,7 @@ pub(super) mod tests {
         .client()
         .await;
         let bob = <&UserId>::try_from(BOB).unwrap();
-        let me = <&UserId>::try_from(ME).unwrap();
+        let door = Door::default();
         let cooldown = MemberSyncCooldown::default();
         let checks = SharedRoomChecks::default();
         let names = OwnRoomNames::default();
@@ -2227,7 +2255,8 @@ pub(super) mod tests {
         let own = load_own_profile(&client, &left, &names).await;
         assert!(own.room_names.contains_key(room.as_str()));
         let now = OnServer::default();
-        let context = context_room_info(&client, &left, room.as_str(), bob, now, me, &names).await;
+        let context =
+            context_room_info(&client, &left, room.as_str(), bob, now, &names, &door).await;
         assert!(context.shared_room.is_some());
 
         left.mark(room);
@@ -2247,7 +2276,8 @@ pub(super) mod tests {
         let own = load_own_profile(&client, &left, &names).await;
         assert!(own.room_names.is_empty());
         let now = OnServer::default();
-        let context = context_room_info(&client, &left, room.as_str(), bob, now, me, &names).await;
+        let context =
+            context_room_info(&client, &left, room.as_str(), bob, now, &names, &door).await;
         assert!(context.shared_room.is_none() && context.member == Membership::Gone);
     }
 
@@ -3150,7 +3180,7 @@ pub(super) mod tests {
         for i in 0..(SHARED_ROOM_COOLDOWN_CAP + 10) {
             cooldown.record_failure(format!("!r{i}:hs"), later + Duration::from_millis(i as u64));
         }
-        let guard = cooldown.0.lock().unwrap();
+        let guard = cooldown.failed.lock().unwrap();
         assert!(!guard.contains_key("!old:hs"));
         assert_eq!(guard.len(), SHARED_ROOM_COOLDOWN_CAP);
     }
