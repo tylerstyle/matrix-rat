@@ -1440,9 +1440,11 @@ pub(super) async fn open_state_store(
 ) -> Result<Option<std::sync::Arc<matrix_sdk_base::store::DynStateStore>>> {
     let dir = files.store_dir();
     let database = dir.join(matrix_sdk::STATE_STORE_DATABASE_NAME);
-    // (Opened all the same, it would be made.)
-    if !on_disk(move |_| database.is_file()).await {
-        return Ok(None);
+    // (Opened all the same, it would be made.) Where nobody can tell, it is not "not there".
+    match on_disk(move |_| std::fs::metadata(&database)).await {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
     }
     let config = store_config_in(&dir, passphrase);
     let store = matrix_sdk::SqliteStateStore::open_with_config(&config).await?;

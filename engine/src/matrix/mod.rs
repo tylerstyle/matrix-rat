@@ -3100,7 +3100,8 @@ impl Worker {
                     self.emit(MatrixEvent::EarlierStores(earlier));
                     // And what waits to be sent. (A daemon has no form.)
                     if self.options.take_waited {
-                        let queued = Queued::of_ended(&self.paths, &passphrase).await;
+                        let fenced = self.is_fenced();
+                        let queued = Queued::of_ended(&self.paths, &passphrase, fenced).await;
                         let request = None;
                         self.emit(MatrixEvent::Queued { request, queued });
                     }
@@ -4953,6 +4954,8 @@ impl Worker {
                     Some(MatrixCmd::WaitedTold) => waited::told(client, &self.fenced).await,
                     Some(MatrixCmd::AskQueued { request }) => {
                         let (client, events) = (client.clone(), self.events.clone());
+                        // (It comes each second while the question stands.)
+                        while session_tasks.try_join_next().is_some() {}
                         session_tasks.spawn(async move {
                             let queued = Queued::of_session(&client).await;
                             let request = Some(request);

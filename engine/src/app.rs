@@ -7095,7 +7095,7 @@ impl App {
         self.prune_pending_pastes();
         if has_logout {
             // Before the user is there: the answer takes a moment.
-            self.ask_queued();
+            self.ask_queued_anew();
         }
     }
 

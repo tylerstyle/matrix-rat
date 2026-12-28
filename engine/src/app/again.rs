@@ -3760,6 +3760,7 @@ fn the_login_s_logout_that_comes_to_lose_messages_has_to_be_read_again() {
         (Queued::Nothing, Queued::Something(1), false),
         (Queued::Unknown, Queued::Something(1), false),
         (Queued::Something(1), Queued::Something(2), false),
+        (Queued::Something(2), Queued::Something(1), false),
         (Queued::Something(1), Queued::Nothing, true),
     ] {
         let mut screen = login_again(LOGIN_AGAIN[0], 0);

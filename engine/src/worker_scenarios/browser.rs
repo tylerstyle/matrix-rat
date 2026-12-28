@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
+use matrix_sdk::deserialized_responses::TimelineEvent;
 use matrix_sdk::room::MessagesOptions;
 use matrix_sdk::ruma::api::client::uiaa::{
     AuthData, MatrixUserIdentifier, Password, UserIdentifier,
@@ -401,6 +402,22 @@ async fn draft(app: &mut App, id: &str) -> Result<String, String> {
     app.until("the draft", stored).await?
 }
 
+/// How many of the messages that waited the server has in the room `id`.
+async fn on_the_server(cast: &Cast, id: &str) -> Result<usize, String> {
+    let elsewhere = log_in_elsewhere(cast, &cast.ann).await?;
+    let room = RoomId::parse(id)
+        .ok()
+        .and_then(|id| elsewhere.get_room(&id));
+    let room = room.ok_or("the room is not there")?;
+    let sent = room.messages(MessagesOptions::backward()).await;
+    let sent = sent.map_err(|err| format!("the messages: {}", kind(&err)))?;
+    let is_one = |event: &&TimelineEvent| {
+        let event = event.raw().json().get();
+        WAITED.iter().any(|text| event.contains(text))
+    };
+    Ok(sent.chunk.iter().filter(is_one).count())
+}
+
 /// What the app says before a logout: whether something waits to be sent.
 async fn queued(app: &mut App) -> Result<Queued, String> {
     app.worker.send(MatrixCmd::AskQueued { request: 1 });
@@ -511,18 +528,7 @@ async fn starts_once_more(cast: &Cast, app: &mut App) -> Result<String, String> 
     if there != WAITED.join("\n\n") {
         return Err(format!("the draft is {there:?}"));
     }
-    let elsewhere = log_in_elsewhere(cast, &cast.ann).await?;
-    let room = RoomId::parse(&id)
-        .ok()
-        .and_then(|id| elsewhere.get_room(&id));
-    let room = room.ok_or("the room is not there")?;
-    let sent = room.messages(MessagesOptions::backward()).await;
-    let sent = sent.map_err(|err| format!("the messages: {}", kind(&err)))?;
-    let went_out = sent.chunk.iter().any(|event| {
-        let event = event.raw().json().get();
-        WAITED.iter().any(|text| event.contains(text))
-    });
-    if went_out {
+    if on_the_server(cast, &id).await? > 0 {
         return Err("a message went out by itself".to_owned());
     }
     // (It could have come late: the server was asked twice since.)
@@ -597,7 +603,11 @@ async fn says_so_and_sends(cast: &Cast, app: &mut App) -> Result<String, String>
     let (mut is_draft, mut there) = (None, Vec::new());
     let are_sent = |event| {
         match event {
-            MatrixEvent::Draft { text, .. } => is_draft = Some(!text.is_empty()),
+            MatrixEvent::Draft {
+                room_id,
+                thread: None,
+                text,
+            } if room_id == id => is_draft = Some(!text.is_empty()),
             MatrixEvent::Timeline { messages, .. } => {
                 let sent = |message: &&Message| matches!(message.item, Some(ItemRef::Event(_)));
                 let ours = messages.iter().filter(sent).map(|message| &message.body);
@@ -617,7 +627,10 @@ async fn says_so_and_sends(cast: &Cast, app: &mut App) -> Result<String, String>
     if there != WAITED {
         return Err(format!("sent as {there:?}"));
     }
-    Ok(format!("{WAITED:?} went out after the login"))
+    match on_the_server(cast, &id).await? {
+        n if n == WAITED.len() => Ok(format!("{WAITED:?} went out after the login")),
+        n => Err(format!("{n} messages are on the server")),
+    }
 }
 
 /// Bob, on a device that is new, writes in the room `id`, and the app can read it. What it says
