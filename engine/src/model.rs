@@ -244,6 +244,8 @@ pub struct LocalUpload {
     /// Its turn has come: the worker reads it (`"◌ sending"`). Nothing can be done with it
     /// until its message is in the send queue.
     pub reading: bool,
+    /// Its message may have been sent, or not: which is not known.
+    pub unsure: bool,
 }
 
 /// Who deleted a message, and why.
@@ -1080,6 +1082,8 @@ impl Message {
     /// What is shown after a message of ours that could not be sent.
     pub fn failed_label(&self) -> String {
         match &self.send_error {
+            // (It says so by itself.)
+            Some(reason) if self.local.is_some_and(|local| local.unsure) => format!("✕ {reason}"),
             Some(reason) => format!("✕ not sent: {reason}"),
             None => "✕ not sent".to_owned(),
         }

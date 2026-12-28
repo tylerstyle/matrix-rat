@@ -328,8 +328,10 @@ fn late(generation: u64) -> Vec<MatrixEvent> {
             number: "1".into(),
             event_id: "$1".into(),
         },
+        MatrixEvent::MessagesFound(vec![("1".into(), "$1".into())]),
         MatrixEvent::FilesUnsure { send: 1, from: 0 },
         MatrixEvent::NotSent("Could not vote: the connection stopped before it was sent".into()),
+        MatrixEvent::AloneUnsure("your vote"),
         MatrixEvent::SendsWait {
             room_id: a(),
             waiting: Some(crate::matrix::Waiting {
@@ -349,6 +351,7 @@ fn late(generation: u64) -> Vec<MatrixEvent> {
                 name: "plans.mp4".into(),
                 size: 5,
                 waiting: false,
+                maybe_sent: false,
             }],
             more: 0,
         },

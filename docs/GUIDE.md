@@ -228,8 +228,14 @@ left in a thread is found once you have opened that thread.
 Drafts are kept in the encrypted store. **There is one exception:** if the terminal app ends while it cannot
 reach that store, because the connection had stopped or the disk was full, it writes
 them to `pending-drafts.json` in the profile's data folder. That is **plain text**, readable by your user
-only. The next start with the same account puts the drafts back and removes the file. Logging out removes
-it, too. The file holds one account: if another one has to write it first, the drafts in it are lost.
+only. The next start with the same account puts the drafts back and removes the file. The file holds one
+account. If another one has to write it, the drafts of the first are kept beside it until that account is back.
+
+It also holds no more than 500 drafts and 16 MiB. The longest ones beyond that are not put back: they are in
+`pending-drafts.json.kept` beside it, and matrix-rat tells you so at the next start. Copy out what you need and
+delete that file.
+
+**Log out** deletes all of these files, also those of another account that was in this profile before.
 
 If the screen changes by itself while you type, because your session ended, say, the rest of what you type
 goes nowhere until you pause for two seconds or click. That way it does not end up in the wrong place.
@@ -240,13 +246,19 @@ What you send in a room goes out in the order you sent it, whatever it is: a tex
 the picture is read. Other rooms do not wait for it. If something takes longer than a second before it is in the
 chat, the lower edge of the message box says so, and why: `2 messages wait: reading holiday.jpg`.
 
-It does not wait forever. A file that cannot be read any further for 15 seconds, and an answer whose original does
-not come from the server within 10 seconds, are given back to you, and what is behind them goes on.
-A change of a message that could not be sent comes back into the message box as a change, once the box is empty and
-the message is on the screen. It is kept until you log out or close matrix-rat.
+It does not wait forever. A file that cannot be read any further for 15 seconds, or takes more than 30 seconds to
+be made ready after that, is given back to you. So is an answer or a change if the message it is about does not
+come from the server within 10 seconds. What is behind them goes on.
 
-If the connection stops while something is being sent, matrix-rat may not know whether it went. It gives you the
-text or the file back and says so: look in the chat before you send it again.
+A change of a message that could not be sent comes back into the message box as a change, once the box is empty and
+the message is on the screen. Until then only the running matrix-rat has it: it is gone when you close it, when
+your session ends, when you leave the room, or when the message is deleted. There is room for 20 changes that are
+on their way or wait for you. One more stays in the message box.
+
+If the connection stops while something is being sent, matrix-rat may not know whether it went, and says so: look
+in the chat before you send it again. You get a text back, and files if none of them went. If some did, attach the
+others again. A sticker, a poll or a vote does not come back. A big file in the browser stays in the chat with a
+`✕`, and you can try it again.
 
 | Behind the message | Means |
 |---|---|
@@ -259,6 +271,8 @@ If you are offline, messages wait and go out once you are back, even after a res
 On a `✕`, press `Enter` to try again or `Del` to throw it away. `Del` puts the text of a message back into
 the message box, but not a file, a sticker, a poll or an edit. **Until you have dealt with it, what you
 send after it in that room waits.**
+
+A file on its way from your disk cannot be cancelled while it is being read or waits for that.
 
 An edit, a deletion or a reaction can fail in the same way, also on somebody else's message.
 

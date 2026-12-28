@@ -438,12 +438,16 @@ pub fn can_be_cleaned(
     limit: Option<u64>,
     on_opened: impl FnMut() -> bool,
     on_progress: impl FnMut(usize) -> bool,
+    mut on_decoding: impl FnMut() -> bool,
 ) -> Result<(), NotReady> {
     let name = display_name(path);
     let picture = |head: &[u8]| picture_metadata::what(&name, None, head) != What::Other;
     let Ok(bytes) = read(path, &name, limit, picture, on_opened, on_progress) else {
         return Ok(());
     };
+    if !on_decoding() {
+        return Ok(());
+    }
     picture_metadata::check(&name, None, &bytes)
         .map_err(|picture_metadata::CannotClean| NotReady::Metadata(name))
 }
@@ -1133,6 +1137,7 @@ mod tests {
                     read.set(read.get() + n);
                     true
                 },
+                || true,
             );
             (looked, read.get())
         };
@@ -1147,6 +1152,20 @@ mod tests {
         assert_eq!(read(&path), (Ok(()), 1 << 20));
         assert_eq!(read(&scratch.0.join("missing.heic")).0, Ok(()));
         // Whoever waited for it gave up.
-        assert_eq!(can_be_cleaned(&path, None, || false, |_| true), Ok(()));
+        let given_up = can_be_cleaned(&path, None, || false, |_| true, || true);
+        assert_eq!(given_up, Ok(()));
+        // The work on what was read has a limit of its own, from when it begins.
+        let begun = std::cell::Cell::new(0);
+        let looked = can_be_cleaned(
+            &path,
+            None,
+            || true,
+            |_| begun.get() == 0,
+            || {
+                begun.set(begun.get() + 1);
+                true
+            },
+        );
+        assert_eq!((looked, begun.get()), (Ok(()), 1));
     }
 }

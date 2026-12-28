@@ -1177,9 +1177,42 @@ async fn load_pending_drafts_bounded(
     .ok_or(())
 }
 
-/// What a read of `pending-drafts.json` sends back: the account it was read for, and
-/// what was found.
-type PendingDraftsLoaded = (String, Result<crate::app::PendingDraftsLoad, ()>);
+/// The files with drafts that an earlier run left beside `pending-drafts.json` for want of room in
+/// it, of which the user is told now. Asked at the start only, and bounded as well: at a quit
+/// nobody could read it.
+async fn left_out_drafts_bounded(
+    path: &std::path::Path,
+    owner: String,
+    loaded: &Result<crate::app::PendingDraftsLoad, ()>,
+) -> Vec<String> {
+    match loaded {
+        Ok(
+            crate::app::PendingDraftsLoad::Ready(_)
+            | crate::app::PendingDraftsLoad::Missing
+            | crate::app::PendingDraftsLoad::DamagedSetAside,
+        ) => {}
+        // They are those of another account, or the folder does not answer.
+        Ok(crate::app::PendingDraftsLoad::OtherOwner | crate::app::PendingDraftsLoad::Locked)
+        | Err(()) => return Vec::new(),
+    }
+    let path = path.to_path_buf();
+    rt::timeout(
+        PENDING_DRAFTS_IO_TIMEOUT,
+        tokio::task::spawn_blocking(move || crate::app::keep_left_out_drafts(&path, &owner)),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .unwrap_or_default()
+}
+
+/// What a read of `pending-drafts.json` sends back: the account it was read for,
+/// what was found, and the files with drafts beside it ([`left_out_drafts_bounded`]).
+type PendingDraftsLoaded = (
+    String,
+    Result<crate::app::PendingDraftsLoad, ()>,
+    Vec<String>,
+);
 
 /// The terminal's `pending-drafts.json` work, all of it off the UI loop: the load once
 /// an account is `LoggedIn`, what is left of it as the store takes its drafts, the removal
@@ -1193,7 +1226,7 @@ struct PendingDraftsIo {
     in_flight: bool,
     tasks: rt::JoinSet<()>,
     /// What changes the file, one after the other: a late write must not bring back what
-    /// was removed since.
+    /// was removed since. Nor is it read meanwhile, as that may put another one in its place.
     change: rt::JoinSet<()>,
 }
 
@@ -1216,6 +1249,7 @@ impl PendingDraftsIo {
     fn start_requested(&mut self, app: &mut App) {
         self.change_file(app);
         if !self.in_flight
+            && self.change.is_empty()
             && let Some(user_id) = app.take_pending_drafts_load_user()
         {
             self.in_flight = true;
@@ -1223,23 +1257,26 @@ impl PendingDraftsIo {
             let back = self.back.clone();
             self.tasks.spawn(async move {
                 let loaded = load_pending_drafts_bounded(&read_path, user_id.clone()).await;
-                let _ = back.send((user_id, loaded));
+                let left_out = left_out_drafts_bounded(&read_path, user_id.clone(), &loaded).await;
+                let _ = back.send((user_id, loaded, left_out));
             });
         }
         reap_shell_join_set("shell::pending_drafts", &mut self.tasks);
     }
 
     /// A load came back: merged into the app, which hands its drafts to the worker.
-    fn on_loaded(&mut self, app: &mut App, (user_id, loaded): PendingDraftsLoaded) {
+    fn on_loaded(&mut self, app: &mut App, (user_id, loaded, left_out): PendingDraftsLoaded) {
         self.in_flight = false;
+        let damaged = matches!(loaded, Ok(crate::app::PendingDraftsLoad::DamagedSetAside));
         apply_loaded_pending_drafts(app, &user_id, loaded);
+        app.tell_of_drafts_not_back(&user_id, damaged, &left_out);
     }
 
     /// Removes the file after a logout, or leaves in it what the store does not hold yet,
-    /// once the change before is done.
+    /// once the change before is done, or the load.
     fn change_file(&mut self, app: &mut App) {
         reap_shell_join_set("shell::pending_drafts", &mut self.change);
-        if !self.change.is_empty() {
+        if self.in_flight || !self.change.is_empty() {
             return;
         }
         let path = self.path.clone();
@@ -1304,10 +1341,12 @@ async fn leave_pending_drafts_bounded(
     let _ = rt::timeout(
         PENDING_DRAFTS_IO_TIMEOUT,
         tokio::task::spawn_blocking(move || {
-            if left.drafts.is_empty() {
-                remove_or_set_aside_pending_drafts_sync(&path, &left.owner);
-            } else {
+            // (Their file, though that of another account may have taken its place since.)
+            let theirs = crate::app::bring_back_pending_drafts(&path, &left.owner);
+            if !left.drafts.is_empty() {
                 crate::app::write_pending_drafts(&path, &left);
+            } else if theirs {
+                remove_or_set_aside_pending_drafts_sync(&path, &left.owner);
             }
         }),
     )
@@ -4292,6 +4331,230 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The next start with the account tells of drafts that did not fit into the drafts file, once.
+    /// A run in between that only reads the file as it closes says nothing, and leaves that to
+    /// the next. Of a file that cannot be read the user is told as well.
+    #[tokio::test]
+    async fn a_start_tells_of_drafts_that_are_not_back() {
+        use super::{App, Config, PendingDraftsIo};
+        use crate::matrix::{MatrixEvent, MatrixHandle};
+        use crate::modal::Modal;
+
+        let dir = crate::notify::tests::TempDir::new("pending-drafts-not-back");
+        let file = dir.0.join("pending-drafts.json");
+        let app = || {
+            let (matrix, _commands) = MatrixHandle::for_test();
+            let mut app = App::new_in_scheme(
+                &Config::default(),
+                Box::new(crate::storage::MemStorage::default()),
+                Box::new(crate::probes::TestProbes::default()),
+                Some(matrix),
+                crate::theme::ColorScheme::Dark,
+            );
+            app.on_matrix(MatrixEvent::LoggedIn {
+                user_id: "@alice:x".to_owned(),
+            });
+            app
+        };
+        // What a start says once it has read the file.
+        let starts = async || {
+            let (mut app, mut io) = (app(), PendingDraftsIo::new(file.clone()));
+            io.start_requested(&mut app);
+            let loaded = io.loaded.recv().await.expect("the load answers");
+            io.on_loaded(&mut app, loaded);
+            match app.modal.take() {
+                Some(Modal::Toast(note)) => note.text.clone(),
+                _ => String::new(),
+            }
+        };
+        // As 1.9.4 wrote it, which knew no limit.
+        let draft = |n| format!(r#"{{"room_id":"!{n}:x","thread":null,"text":"draft {n}"}}"#);
+        let drafts: Vec<String> = (0..501).map(draft).collect();
+        let drafts = drafts.join(",");
+        let written = format!(r#"{{"version":1,"owner":"@alice:x","drafts":[{drafts}]}}"#);
+        std::fs::write(&file, written).unwrap();
+
+        // Without a worker the file is read at the quit alone.
+        let mut down = app();
+        down.on_worker_crashed(false);
+        let mut io = PendingDraftsIo::new(file.clone());
+        io.start_requested(&mut down);
+        assert!(!io.in_flight);
+        io.finish_at_quit(&mut down).await;
+        super::persist_pending_drafts_on_quit(&mut down, &file).await;
+        let there = |end: &str| dir.0.join(format!("pending-drafts.json{end}")).exists();
+        assert!(there("") && there(".left-out") && !there(".kept"));
+
+        let said = starts().await;
+        assert!(said.contains("pending-drafts.json.kept"), "{said}");
+        assert!(there(".kept") && !there(".left-out"));
+        assert_eq!(starts().await, "", "it was told already");
+
+        std::fs::write(&file, "{").unwrap();
+        let said = starts().await;
+        assert!(said.contains("pending-drafts.json.damaged"), "{said}");
+        assert_eq!(starts().await, "");
+
+        // The folder takes its time, and the session is over before it has answered: neither the
+        // login form nor the next account hears of these files.
+        for another in [false, true] {
+            std::fs::write(&file, "{").unwrap();
+            std::fs::write(dir.0.join("pending-drafts.json.left-out"), "texts").unwrap();
+            let (mut app, mut io) = (app(), PendingDraftsIo::new(file.clone()));
+            io.start_requested(&mut app);
+            let loaded = io.loaded.recv().await.expect("the load answers");
+            app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+            let bob_comes = |app: &mut App| {
+                app.on_matrix(MatrixEvent::LoggedIn {
+                    user_id: "@bob:x".to_owned(),
+                });
+            };
+            if another {
+                bob_comes(&mut app);
+            }
+            io.on_loaded(&mut app, loaded);
+            if !another {
+                assert!(matches!(app.modal, Some(Modal::Login(_))));
+                bob_comes(&mut app);
+            }
+            app.on_tick();
+            assert!(app.modal.is_none(), "{another}");
+        }
+    }
+
+    /// The session of one account ends, another one logs in, and both quit with a draft that could
+    /// not be stored. Each has their own back, as often as they come, and only that.
+    #[tokio::test]
+    async fn the_drafts_of_two_accounts_come_back_to_each() {
+        use super::{App, Config};
+        use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
+
+        let dir = crate::notify::tests::TempDir::new("pending-drafts-two-accounts");
+        let file = dir.0.join("pending-drafts.json");
+        let room = RoomSummary {
+            id: "!a:x".to_owned(),
+            name: "Room A".to_owned(),
+            category: RoomCategory::Room,
+            notifications: 0,
+            preview: None,
+            server_notifications: 0,
+            mention: false,
+            mentions: 0,
+            unread: false,
+            marked_unread: false,
+            avatar: None,
+            alias: None,
+            direct: false,
+            muted: false,
+            encrypted: true,
+            call_participants: 0,
+            lineage: Default::default(),
+        };
+        // What is put back for `user`, who then quits without a worker.
+        let runs = async |user: &str, writes: Option<&str>| {
+            let (matrix, mut commands) = MatrixHandle::for_test();
+            let mut app = App::new_in_scheme(
+                &Config::default(),
+                Box::new(crate::storage::MemStorage::default()),
+                Box::new(crate::probes::TestProbes::default()),
+                Some(matrix),
+                crate::theme::ColorScheme::Dark,
+            );
+            app.on_matrix(MatrixEvent::LoggedIn {
+                user_id: user.to_owned(),
+            });
+            app.on_matrix(MatrixEvent::Rooms(vec![room.clone()]));
+            reconcile_pending_drafts_on_login(&mut app, &file).await;
+            let mut back = Vec::new();
+            while let Ok(command) = commands.try_recv() {
+                if let MatrixCmd::SaveDraft { text, .. } = command {
+                    back.push(text);
+                }
+            }
+            app.on_worker_crashed(false);
+            if let Some(text) = writes {
+                app.composer.set_text(text);
+            }
+            super::persist_pending_drafts_on_quit(&mut app, &file).await;
+            back
+        };
+        let nothing: [&str; 0] = [];
+        assert_eq!(runs("@alice:x", Some("of alice")).await, nothing);
+        assert_eq!(runs("@bob:x", Some("of bob")).await, nothing);
+        for _ in 0..2 {
+            assert_eq!(runs("@alice:x", None).await, ["of alice"]);
+            assert_eq!(runs("@bob:x", None).await, ["of bob"]);
+        }
+    }
+
+    /// The store has the drafts of one account, and by then the file of another has taken the
+    /// place of theirs: theirs goes, and that one is still there. So it is if they have none.
+    #[tokio::test]
+    async fn only_the_file_of_the_account_itself_goes_once_its_drafts_are_stored() {
+        let of = |owner: &str| {
+            format!(
+                r#"{{"version":1,"owner":"{owner}","drafts":[{{"room_id":"!a:x","thread":null,"text":"text"}}]}}"#
+            )
+        };
+        for has_one in [true, false] {
+            let dir = crate::notify::tests::TempDir::new("pending-drafts-whose");
+            let file = dir.0.join("pending-drafts.json");
+            std::fs::write(&file, of("@bob:x")).unwrap();
+            if has_one {
+                let beside = dir.0.join("pending-drafts.json.other-account");
+                std::fs::write(beside, of("@alice:x")).unwrap();
+            }
+            let mut left: crate::app::PendingDraftsFile =
+                serde_json::from_str(&of("@alice:x")).unwrap();
+            left.drafts.clear();
+            super::leave_pending_drafts_bounded(file, left).await;
+            let there = std::fs::read_dir(&dir.0).unwrap();
+            let there = there.map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap());
+            assert_eq!(there.collect::<Vec<_>>(), [of("@bob:x")]);
+        }
+    }
+
+    /// A read may put another file in the place of `pending-drafts.json`, and a change is made
+    /// for the one that was there: never both at once.
+    #[tokio::test]
+    async fn the_drafts_file_is_never_read_and_changed_at_once() {
+        use super::{App, Config, PendingDraftsIo};
+        use crate::matrix::{MatrixEvent, MatrixHandle};
+
+        let dir = crate::notify::tests::TempDir::new("pending-drafts-in-turn");
+        let (matrix, _commands) = MatrixHandle::for_test();
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(matrix),
+            crate::theme::ColorScheme::Dark,
+        );
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        let mut io = PendingDraftsIo::new(dir.0.join("pending-drafts.json"));
+        let (ends, ended) = tokio::sync::oneshot::channel::<()>();
+        io.change.spawn(async move {
+            let _ = ended.await;
+        });
+        io.start_requested(&mut app);
+        assert!(!io.in_flight, "the change comes first");
+        drop(ends);
+        io.changed().await;
+        io.start_requested(&mut app);
+        assert!(io.in_flight);
+
+        // The file is to go as the read is under way.
+        app.on_matrix(MatrixEvent::LoggedOut);
+        io.start_requested(&mut app);
+        assert!(io.change.is_empty(), "the read comes first");
+        let loaded = io.loaded.recv().await.expect("the load answers");
+        io.on_loaded(&mut app, loaded);
+        io.start_requested(&mut app);
+        assert!(!io.change.is_empty());
     }
 
     /// The session has ended, and the app is closed at the login screen before the worker has

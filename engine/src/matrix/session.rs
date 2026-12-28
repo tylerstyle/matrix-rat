@@ -5459,6 +5459,12 @@ mod tests {
         let drafts = paths.pending_drafts_file();
         let damaged = paths.data_dir.join("pending-drafts.json.damaged");
         let half = paths.data_dir.join("pending-drafts.json.4242-0.new");
+        // Drafts that the file had no room for, and those of another account: plain text as well.
+        let beside = [".left-out", ".kept", ".kept.1", ".other-account"]
+            .map(|end| paths.data_dir.join(format!("pending-drafts.json{end}")));
+        for file in &beside {
+            std::fs::write(file, b"texts").unwrap();
+        }
         std::fs::write(&drafts, b"{}").unwrap();
         std::fs::write(&damaged, b"bad").unwrap();
         std::fs::write(&half, b"partial").unwrap();
@@ -5468,6 +5474,10 @@ mod tests {
 
         assert!(!drafts.exists(), "logout must remove pending-drafts.json");
         assert!(!damaged.exists(), "logout must remove set-aside drafts");
+        assert!(
+            !beside.iter().any(|file| file.exists()),
+            "logout must remove every file with drafts beside it"
+        );
         assert!(
             !half.exists(),
             "logout must remove half-written temp drafts"

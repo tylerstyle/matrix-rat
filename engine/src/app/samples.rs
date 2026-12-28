@@ -597,8 +597,12 @@ samples! {
         number: text("number"),
         event_id: text("$went:localhost"),
     }];
+    MessagesFound => |_| vec![MatrixEvent::MessagesFound(vec![
+        (text("number"), text("$went:localhost")),
+    ])];
     FilesUnsure => |asked| vec![MatrixEvent::FilesUnsure { send: files(asked), from: 0 }];
     NotSent => |_| vec![MatrixEvent::NotSent(text("Could not vote"))];
+    AloneUnsure => |_| vec![MatrixEvent::AloneUnsure("your vote")];
     SendsWait => |asked| vec![MatrixEvent::SendsWait {
         room_id: draft_scope(asked).0,
         waiting: Some(crate::matrix::Waiting {
@@ -636,6 +640,7 @@ samples! {
             name: text("holiday.mp4"),
             size: 200_000_000,
             waiting: true,
+            maybe_sent: false,
         }],
         more: 1,
     }];

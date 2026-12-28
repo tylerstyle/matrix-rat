@@ -5,6 +5,7 @@ use std::sync::mpsc;
 
 use super::*;
 use crate::files::PickedFile;
+use crate::matrix::rooms::stopped::{Held, with_a_slow_store};
 use crate::matrix::{BigUploadCmd, BigUploadState, OutgoingFile};
 use crate::picture_metadata::Metadata;
 use crate::upload::tests::{Scratch, bytes, png};
@@ -286,8 +287,101 @@ async fn a_picture_that_takes_too_long_to_be_made_ready_is_given_back() {
     assert_eq!(stage.took(1).await.len(), 1);
 }
 
+/// Before the first of several files goes, the metadata of each picture is looked at. What takes
+/// too long then is not begun once more: nothing is sent, and all come back.
+#[test]
+fn files_whose_metadata_takes_too_long_to_look_at_are_given_back_at_once() {
+    with_a_slow_store(async {
+        let mut stage = Stage::open().await;
+        stage.timelines.lanes.set_limits(Limits {
+            decoding: Duration::from_millis(50),
+            ..Limits::default()
+        });
+        let readied = Arc::new(AtomicBool::new(false));
+        let was = readied.clone();
+        let prepare = move |file, metadata, limit, progress| {
+            was.store(true, Ordering::SeqCst);
+            crate::matrix::upload::prepare(file, metadata, limit, progress)
+        };
+        stage.timelines.uploads.prepare_with(Arc::new(prepare));
+        let command = MatrixCmd::SendFiles {
+            metadata: Metadata::Remove,
+            send: 1,
+            room_id: ROOM.to_owned(),
+            files: vec![
+                bytes("photo.jpg", "image/jpeg", b"\xff\xd8").into(),
+                notes(),
+            ],
+            caption: None,
+            reply_to: None,
+            noted: Vec::new(),
+        };
+        // The one thread there is to look at files, too, is busy for as long as it takes.
+        let busy = Held::begin().await;
+        stage.timelines.handle_in_session(command).await;
+        let why = "photo.jpg took too long to process".to_owned();
+        assert_eq!(stage.answers(1).await, [(1, Some(why))]);
+        busy.end().await;
+        assert!(!readied.load(Ordering::SeqCst));
+    });
+}
+
+/// The file of a recording has a name that the user has never seen.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_voice_message_is_never_called_by_the_name_of_its_file() {
+    let scratch = Scratch::new("voice-told");
+    let file = scratch.file("matrix-rat-4711.ogg", b"OggS");
+    let mut stage = Stage::open().await;
+    stage.timelines.lanes.set_limits(Limits {
+        reading: LONG,
+        moment: Duration::ZERO,
+        ..Limits::default()
+    });
+    stage
+        .timelines
+        .uploads
+        .prepare_with(Arc::new(|file, metadata, limit, progress| {
+            if let Some(progress) = &progress {
+                progress.opened();
+            }
+            std::thread::sleep(LONG * 2);
+            crate::matrix::upload::prepare(file, metadata, limit, None)
+        }));
+    let voice = OutgoingFile {
+        source: crate::upload::Source::Path(file),
+        voice: Some(crate::matrix::VoiceMeta {
+            duration: Duration::from_secs(1),
+            waveform: vec![1],
+        }),
+    };
+    let command = sends(1, ROOM, voice, None);
+    stage.timelines.handle_in_session(command).await;
+    let mut read = None;
+    let why = loop {
+        let next = tokio::time::timeout(Duration::from_secs(20), stage.events.recv()).await;
+        match next.expect("an answer").expect("the lanes go on") {
+            MatrixEvent::SendsWait {
+                waiting: Some(waiting),
+                ..
+            } => {
+                if let crate::matrix::LaneStep::Reading(name) = waiting.step {
+                    read = Some(name);
+                }
+            }
+            MatrixEvent::FilesNotSent { reason, .. } => break reason,
+            _ => {}
+        }
+    };
+    assert_eq!(read.as_deref(), Some("the voice message"));
+    assert_eq!(why, "The voice message: reading it is too slow");
+}
+
 /// Begins to send a big file, which goes around the send queue.
 fn begins(attempt: u32) -> MatrixCmd {
+    answers_with_a_big_file(attempt, BOBS)
+}
+
+fn answers_with_a_big_file(attempt: u32, to: &str) -> MatrixCmd {
     MatrixCmd::BigUpload(BigUploadCmd::Start {
         metadata: Metadata::Keep,
         upload: 4,
@@ -295,7 +389,7 @@ fn begins(attempt: u32) -> MatrixCmd {
         room_id: ROOM.to_owned(),
         file: PickedFile::from_bytes("big.pdf", "application/pdf", vec![7; 5_000]),
         caption: Some(text("a caption")),
-        reply_to: Some(BOBS.to_owned()),
+        reply_to: Some(to.to_owned()),
     })
 }
 
@@ -386,4 +480,31 @@ async fn a_big_file_that_is_begun_anew_is_sent_once() {
     let taken = stage.took_no_more_than(2).await;
     assert_eq!(taken[0]["body"], "first this");
     assert_eq!(taken[1]["filename"], "big.pdf");
+}
+
+/// A big file is cancelled, or begun anew, while its message waits for the server to send what it
+/// answers. Nothing waits for that any more, neither what is sent next nor the file itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_waits_behind_a_big_file_that_was_cancelled() {
+    let limits = Limits {
+        original: Duration::from_secs(60),
+        ..Limits::default()
+    };
+    for again in [false, true] {
+        let mut stage = Stage::open().await;
+        stage.timelines.lanes.set_limits(limits);
+        let command = answers_with_a_big_file(1, NEVER);
+        stage.timelines.handle_in_session(command).await;
+        stage.uploaded(1).await;
+        let next = if again {
+            begins(2)
+        } else {
+            MatrixCmd::BigUpload(BigUploadCmd::Cancel { upload: 4 })
+        };
+        stage.timelines.handle_in_session(next).await;
+        stage.timelines.handle_in_session(says(THEN)).await;
+        let taken = stage.took_no_more_than(1 + usize::from(again)).await;
+        let texts = taken.iter().filter(|text| text["body"] == THEN).count();
+        assert_eq!(texts, 1, "{taken:?}");
+    }
 }

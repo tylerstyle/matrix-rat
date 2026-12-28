@@ -2,7 +2,7 @@
 //! message that is answered, the one that is changed) is asked here, where it can be given up: the
 //! SDK would ask for it itself, in the middle of the queueing.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,7 +21,8 @@ use matrix_sdk::ruma::events::room::message::{
 use matrix_sdk::ruma::events::{AnyMessageLikeEventContent, Mentions};
 use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedTransactionId};
 use matrix_sdk::send_queue::{RoomSendQueueUpdate, SendHandle, SendQueueUpdate};
-use matrix_sdk_ui::timeline::{EventTimelineItem, Timeline, TimelineItemContent};
+use matrix_sdk_ui::eyeball_im::Vector;
+use matrix_sdk_ui::timeline::{EventTimelineItem, Timeline, TimelineItem, TimelineItemContent};
 use tokio::sync::broadcast::error::RecvError;
 
 use super::content_without_relation;
@@ -40,58 +41,97 @@ const HEARD_LOOKS: usize = 20;
 const RELATES_TO: &str = "m.relates_to";
 /// Of how many messages that went out it is kept what became of them.
 const WENT: usize = 500;
+/// How many of our messages that a timeline shows are looked at, the newest first.
+const LOOKED_AT: usize = 50;
 
 /// What became of the messages that went out lately: the id each has from the server, by its number
 /// in the send queue. The timeline forgets that number at once, but whoever wants to change the
 /// message may know no other yet.
-#[derive(Clone, Default)]
-pub(super) struct Went(Arc<Mutex<VecDeque<(OwnedTransactionId, OwnedEventId)>>>);
+///
+/// The app is told, too ([`MatrixEvent::MessageWent`]): it may keep a change of such a message.
+/// What is not heard here is found in the timeline ([`Found`]).
+#[derive(Clone)]
+pub(super) struct Went {
+    lately: Arc<Mutex<VecDeque<(OwnedTransactionId, OwnedEventId)>>>,
+    events: MatrixEventTx,
+}
 
 impl Went {
-    /// Listens to the send queue of `client`, until the task it does that in is stopped, and tells
-    /// the app, too ([`MatrixEvent::MessageWent`]).
+    /// Listens to the send queue of `client`, until the task it does that in is stopped.
     pub(super) fn listen(client: &Client, events: MatrixEventTx) -> (Self, rt::JoinHandle<()>) {
-        let went = Self::default();
+        let went = Self {
+            lately: Arc::default(),
+            events,
+        };
         let mut news = client.send_queue().subscribe();
-        let keeps = went.clone();
-        let listens = rt::spawn(async move {
-            loop {
-                match news.recv().await {
-                    Ok(SendQueueUpdate {
-                        update:
-                            RoomSendQueueUpdate::SentEvent {
-                                transaction_id,
-                                event_id,
-                            },
-                        ..
-                    }) => {
-                        let _ = events.send(MatrixEvent::MessageWent {
-                            number: transaction_id.to_string(),
-                            event_id: event_id.to_string(),
-                        });
-                        keeps.keep(transaction_id, event_id);
-                    }
-                    // (Of what was missed, the timeline knows when it comes back.)
-                    Ok(_) | Err(RecvError::Lagged(_)) => {}
-                    Err(RecvError::Closed) => break,
-                }
-            }
-        });
+        let hears = went.clone();
+        let listens = rt::spawn(async move { while hears.hear(news.recv().await) {} });
         (went, listens)
     }
 
-    fn keep(&self, number: OwnedTransactionId, sent: OwnedEventId) {
-        let mut went = lock_or_recover(&self.0);
-        if went.len() == WENT {
-            went.pop_front();
+    /// False once there is nothing more to come.
+    fn hear(&self, news: Result<SendQueueUpdate, RecvError>) -> bool {
+        match news {
+            Ok(SendQueueUpdate {
+                update:
+                    RoomSendQueueUpdate::SentEvent {
+                        transaction_id,
+                        event_id,
+                    },
+                ..
+            }) => self.tell(transaction_id, event_id),
+            // More may be sent at once than the send queue keeps the news of.
+            Ok(_) | Err(RecvError::Lagged(_)) => {}
+            Err(RecvError::Closed) => return false,
         }
-        went.push_back((number, sent));
+        true
+    }
+
+    fn tell(&self, number: OwnedTransactionId, sent: OwnedEventId) {
+        let _ = self.events.send(MatrixEvent::MessageWent {
+            number: number.to_string(),
+            event_id: sent.to_string(),
+        });
+        let mut lately = lock_or_recover(&self.lately);
+        if lately.len() == WENT {
+            lately.pop_front();
+        }
+        lately.push_back((number, sent));
     }
 
     fn sent_as(&self, number: &OwnedTransactionId) -> Option<OwnedEventId> {
-        let went = lock_or_recover(&self.0);
-        let found = went.iter().rev().find(|(theirs, _)| theirs == number);
+        let lately = lock_or_recover(&self.lately);
+        let found = lately.iter().rev().find(|(theirs, _)| theirs == number);
         found.map(|(_, sent)| sent.clone())
+    }
+}
+
+/// Which of our messages a timeline shows by the id from the server. The app may know one by its
+/// number in the send queue still, for a change that it keeps: nobody heard that the message went
+/// out if the worker was started again right then, or if too many went at once ([`Went`]).
+///
+/// This has the ids that were found last, so that each is told of once.
+#[derive(Default)]
+pub(super) struct Found(HashSet<OwnedEventId>);
+
+impl Found {
+    /// What is new among `items`: the number and the id of each.
+    pub(super) fn look(&mut self, items: &Vector<Arc<TimelineItem>>) -> Vec<(String, String)> {
+        let events = items.iter().rev().filter_map(|item| item.as_event());
+        let ours = events.filter(|item| item.is_own());
+        let sent = ours.filter_map(|item| Some((item, item.event_id()?.to_owned())));
+        let mut news = Vec::new();
+        let mut found = HashSet::new();
+        for (item, id) in sent.take(LOOKED_AT) {
+            if !self.0.contains(&id)
+                && let Some(number) = number_of(item)
+            {
+                news.push((number.to_string(), id.to_string()));
+            }
+            found.insert(id);
+        }
+        self.0 = found;
+        news
     }
 }
 
@@ -249,26 +289,28 @@ pub(super) async fn change(
 /// What `timeline` shows of the message that went into the send queue with the number `id`, which
 /// may have come back from the server since.
 async fn queued_as(timeline: &Timeline, id: &OwnedTransactionId) -> Option<EventTimelineItem> {
-    #[derive(serde::Deserialize)]
-    struct Unsigned {
-        transaction_id: Option<OwnedTransactionId>,
-    }
-    let came_back = |item: &EventTimelineItem| {
-        let raw = item.original_json()?;
-        let unsigned = raw.get_field::<Unsigned>("unsigned").ok()??;
-        unsigned.transaction_id
-    };
     let items = timeline.items().await;
     items
         .iter()
         .rev()
         .filter_map(|item| item.as_event())
         .filter(|item| item.is_own())
-        .find(|item| match item.transaction_id() {
-            Some(theirs) => theirs == id,
-            None => came_back(item).as_ref() == Some(id),
-        })
+        .find(|item| number_of(item).as_ref() == Some(id))
         .cloned()
+}
+
+/// The number that `item`, a message of ours, had or has in the send queue. The server sends it
+/// back with the message, to the device that sent it.
+fn number_of(item: &EventTimelineItem) -> Option<OwnedTransactionId> {
+    #[derive(serde::Deserialize)]
+    struct Unsigned {
+        transaction_id: Option<OwnedTransactionId>,
+    }
+    if let Some(number) = item.transaction_id() {
+        return Some(number.to_owned());
+    }
+    let unsigned = item.original_json()?.get_field::<Unsigned>("unsigned");
+    unsigned.ok()??.transaction_id
 }
 
 /// `new` in the place of a message that waits to be sent and says `old`: it stays in its thread,

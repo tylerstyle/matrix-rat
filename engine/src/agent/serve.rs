@@ -799,8 +799,10 @@ impl Hub {
             | MatrixEvent::EditNotSent { .. }
             | MatrixEvent::EditUnsure(_)
             | MatrixEvent::MessageWent { .. }
+            | MatrixEvent::MessagesFound(_)
             | MatrixEvent::FilesUnsure { .. }
             | MatrixEvent::NotSent(_)
+            | MatrixEvent::AloneUnsure(_)
             | MatrixEvent::SendsWait { .. }
             | MatrixEvent::BigUpload(_)
             | MatrixEvent::BigUploadsInterrupted { .. }

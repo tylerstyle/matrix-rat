@@ -732,8 +732,8 @@ impl Timelines {
 }
 
 /// A worker that unwinds (a panic) drops its timelines without the wait of `stop`: their
-/// tasks stop all the same. The uploads' tasks stop as their sets are dropped, and a file
-/// being sent is answered as not sent then.
+/// tasks stop all the same. What is being written in a lane ends by itself, within the moment
+/// that `stop` would wait for it, and answers then.
 impl Drop for Timelines {
     fn drop(&mut self) {
         // The timelines hold all the work that owes the app an answer (`Owed`): parked
@@ -2883,7 +2883,7 @@ impl Timelines {
                 }
             },
             MatrixCmd::BigUpload(BigUploadCmd::Cancel { upload }) => {
-                self.big_uploads.cancel(upload).await;
+                self.big_uploads.cancel(upload, &self.lanes).await;
             }
             MatrixCmd::BigUpload(BigUploadCmd::Waiting { room_id, files }) => {
                 self.big_uploads.note_waiting(&room_id, files).await;
@@ -5001,6 +5001,7 @@ struct RoomForwardHooks {
     reuse: super::convert::Reuse,
     requests: super::asked::Requests,
     ended_polls: polls::EndedRx,
+    found: to_send::Found,
     read_threads: threads::ReadThreads,
     asked: HashSet<OwnedEventId>,
     reply_fetches: rt::JoinSet<()>,
@@ -5169,7 +5170,10 @@ impl RoomForwardHooks {
         )
         .await;
         self.ended_polls.mark(&mut messages);
+        let found = self.found.look(items);
+        // (The timeline first: from then on the app calls none of them by its number.)
         events.send(self.snapshot(items, marks, messages)).is_ok()
+            && (found.is_empty() || events.send(MatrixEvent::MessagesFound(found)).is_ok())
     }
 }
 
@@ -5384,6 +5388,7 @@ async fn forward(
         reuse: super::convert::Reuse::default(),
         requests: super::asked::Requests::default(),
         ended_polls,
+        found: to_send::Found::default(),
         read_threads: threads::ReadThreads::default(),
         asked: HashSet::new(),
         reply_fetches: rt::JoinSet::new(),

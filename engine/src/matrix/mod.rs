@@ -1651,6 +1651,9 @@ pub enum MatrixEvent {
         number: String,
         event_id: String,
     },
+    /// Messages of ours that a timeline shows by what the server calls them, each once: the number
+    /// it had in the send queue, and that id. [`Self::MessageWent`] was not said of all of them.
+    MessagesFound(Vec<(String, String)>),
     /// As [`Self::TextUnsure`], for a [`MatrixCmd::SendFiles`]: its file at `from`, counted from the
     /// first, was being put into the send queue. Those before it are there, and those after it are not.
     FilesUnsure {
@@ -1661,6 +1664,9 @@ pub enum MatrixEvent {
     /// conversation (a vote, say), and this says so. What failed for another reason is an
     /// [`Self::ActionFailed`].
     NotSent(String),
+    /// As [`Self::TextUnsure`], for something that has no text to go back to a conversation:
+    /// `your vote`, say.
+    AloneUnsure(&'static str),
     /// What was sent in a room waits for longer than a moment before it is in the send queue,
     /// and for what; or (`None`) no longer. The last one counts.
     SendsWait {
@@ -2146,8 +2152,13 @@ impl MatrixEvent {
             Self::MessageWent { number, event_id } => {
                 ("MessageWent", vec![id(number), id(event_id)])
             }
+            Self::MessagesFound(found) => (
+                "MessagesFound",
+                vec![Some(format!("{} messages", found.len()))],
+            ),
             Self::FilesUnsure { from, .. } => ("FilesUnsure", vec![Some(format!("from {from}"))]),
             Self::NotSent(said) => ("NotSent", vec![text(said)]),
+            Self::AloneUnsure(what) => ("AloneUnsure", vec![Some((*what).to_owned())]),
             Self::SendsWait { room_id, waiting } => {
                 ("SendsWait", vec![id(room_id), Some(format!("{waiting:?}"))])
             }
@@ -3636,6 +3647,7 @@ impl Worker {
                 // A message or files: there is no session to send them in, and they
                 // go back to their conversation.
                 command @ (MatrixCmd::Send { .. }
+                | MatrixCmd::Edit { .. }
                 | MatrixCmd::SendFiles { .. }
                 | MatrixCmd::BigUpload(BigUploadCmd::Start { .. })
                 | MatrixCmd::InThread { .. }) => {
@@ -8980,6 +8992,9 @@ mod tests {
             open: true,
         };
         assert_eq!(format!("{event:?}"), "TryEnded(Attempt(Forward), open)");
+        let event =
+            MatrixEvent::MessagesFound(vec![("a number".into(), "$event:example.org".into())]);
+        assert_eq!(format!("{event:?}"), "MessagesFound(1 messages)");
         let event = MatrixEvent::DraftNotSaved {
             room_id: "!room:example.org".into(),
             thread: Some("$root:example.org".into()),
@@ -9060,6 +9075,19 @@ mod tests {
             reason: "notes.txt: stopped".into(),
         };
         assert_eq!(format!("{event:?}"), "FilesPartlySent(from 1)");
+        for event in [
+            MatrixEvent::EditQueued(3),
+            MatrixEvent::EditUnsure(3),
+            MatrixEvent::AloneUnsure("your vote"),
+        ] {
+            let told = format!("{event:?}");
+            let plain = [
+                "EditQueued(send 3)",
+                "EditUnsure(send 3)",
+                "AloneUnsure(your vote)",
+            ];
+            assert!(plain.contains(&told.as_str()), "{told}");
+        }
         let event = MatrixEvent::FilesUnsure { send: 3, from: 1 };
         assert_eq!(format!("{event:?}"), "FilesUnsure(from 1)");
         let event = MatrixEvent::SendsWait {
@@ -9094,6 +9122,7 @@ mod tests {
                 name: "secret plans.mp4".into(),
                 size: 5,
                 waiting: false,
+                maybe_sent: false,
             }],
             more: 2,
         };
@@ -11880,6 +11909,12 @@ mod tests {
             reply_to: None,
             noted: Vec::new(),
         };
+        let change = |send: u64| MatrixCmd::Edit {
+            send,
+            room_id: "!room:localhost".into(),
+            item: ItemRef::Event("$ours:localhost".into()),
+            message: crate::format::parse("better"),
+        };
         let in_thread = |command: MatrixCmd| MatrixCmd::InThread {
             root: "$root:localhost".into(),
             command: Box::new(command),
@@ -11894,6 +11929,9 @@ mod tests {
                         | MatrixEvent::FilesNotSent { send, reason } => {
                             assert_eq!(reason, "Could not send: not connected");
                             answered.push(format!("not sent {send}"));
+                        }
+                        MatrixEvent::EditNotSent { send, .. } => {
+                            answered.push(format!("not changed {send}"));
                         }
                         MatrixEvent::BigUpload(update) => {
                             assert_eq!(
@@ -11918,6 +11956,8 @@ mod tests {
         handle.send(in_thread(send(6)));
         handle.send(files(7));
         handle.send(in_thread(files(8)));
+        handle.send(change(11));
+        handle.send(in_thread(change(12)));
         handle.send(MatrixCmd::BigUpload(BigUploadCmd::Start {
             metadata: Metadata::Keep,
             upload: 1,
@@ -11928,12 +11968,14 @@ mod tests {
             reply_to: None,
         }));
         assert_eq!(
-            answers(&mut events, 5).await,
+            answers(&mut events, 7).await,
             [
                 "not sent 5",
                 "not sent 6",
                 "not sent 7",
                 "not sent 8",
+                "not changed 11",
+                "not changed 12",
                 "upload 1 failed"
             ]
         );

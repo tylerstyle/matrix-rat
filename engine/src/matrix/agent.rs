@@ -1290,7 +1290,7 @@ pub(super) mod tests {
 
     mod door;
 
-    pub(super) fn agent_of(
+    pub(in crate::matrix) fn agent_of(
         client: Client,
         left: &LeftRooms,
     ) -> (Agent, crate::matrix::MatrixEventRx) {
@@ -1302,7 +1302,7 @@ pub(super) mod tests {
         )
     }
 
-    pub(super) async fn next(events: &mut crate::matrix::MatrixEventRx) -> AgentEvent {
+    pub(in crate::matrix) async fn next(events: &mut crate::matrix::MatrixEventRx) -> AgentEvent {
         let event = tokio::time::timeout(Duration::from_secs(20), events.recv())
             .await
             .expect("an answer in time")

@@ -16,10 +16,12 @@ use crate::matrix::spaces::fake;
 use crate::matrix::{MatrixCmd, MatrixEvent, MatrixEventRx};
 use crate::model::ItemRef;
 
+mod agent;
 mod alone;
 mod deletion;
 mod files;
 mod on_a_server;
+mod went;
 
 const ROOM: &str = "!order:localhost";
 /// Another room.

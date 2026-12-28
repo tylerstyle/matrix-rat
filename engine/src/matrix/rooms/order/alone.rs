@@ -152,7 +152,7 @@ async fn what_the_app_does_not_know_of_is_known_to_wait_until_it_is_queued() {
         assert!(!stage.timelines.alone_waits(), "the app has its text");
         stage.timelines.handle_in_session(alone).await;
         assert!(stage.timelines.alone_waits());
-        stage.took(2).await;
+        stage.timelines.lanes.empty().await;
         assert!(!stage.timelines.alone_waits());
     }
 }
