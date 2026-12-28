@@ -2293,7 +2293,11 @@ impl App {
                     }
                 }
             }
-            ManageEvent::Left { room_id, result } => {
+            ManageEvent::Left {
+                room_id,
+                was,
+                result,
+            } => {
                 let shown = match &mut self.modal {
                     Some(Modal::RoomInfo(info)) if info.room_id == room_id => {
                         info.answered(Pending::Leave);
@@ -2315,10 +2319,7 @@ impl App {
                         if shown {
                             self.close_manage();
                         }
-                        self.show_toast(match name {
-                            Some(name) => format!("Left {name}"),
-                            None => "Left the room".to_owned(),
-                        });
+                        self.show_toast(crate::manage::left_text(was, name.as_deref()));
                     }
                     Err(error) => match &mut self.modal {
                         Some(Modal::RoomInfo(info)) if shown => info.error = Some(error),
@@ -6417,6 +6418,7 @@ mod tests {
             &mut app,
             ManageEvent::Left {
                 room_id: ROOM.into(),
+                was: PreviewMembership::Joined,
                 result: Err("Could not leave: the server could not be reached".into()),
             },
         );
@@ -6429,6 +6431,7 @@ mod tests {
             &mut app,
             ManageEvent::Left {
                 room_id: ROOM.into(),
+                was: PreviewMembership::Joined,
                 result: Ok(()),
             },
         );
@@ -6445,6 +6448,67 @@ mod tests {
             RoomCategory::Person,
         )]));
         assert_eq!(app.room().unwrap().id, CHAT);
+    }
+
+    #[test]
+    fn the_notice_says_declined_of_an_invitation_and_withdrawn_of_a_request_to_join() {
+        use PreviewMembership::{Banned, Invited, Joined, Knocked, None as NotThere};
+        let gave_up = |was, answered: &dyn Fn(&mut App)| {
+            let (mut app, _terminal, mut commands) = connected();
+            app.on_matrix(MatrixEvent::Rooms(vec![
+                summary(ROOM, "Rats", RoomCategory::Room),
+                summary("!inv:example.org", "Party", RoomCategory::Invite),
+                summary("!ask:example.org", "Party", RoomCategory::Knock),
+            ]));
+            let id = match was {
+                Invited => "!inv:example.org",
+                Knocked => "!ask:example.org",
+                Joined | Banned | NotThere => ROOM,
+            };
+            let at = app.rooms.iter().position(|room| room.id == id).unwrap();
+            app.perform(Action::OpenRoom(at));
+            app.perform(Action::LeaveRoom);
+            app.on_event(key(KeyCode::Enter));
+            app.is_seen();
+            app.on_event(key(KeyCode::Enter));
+            assert!(matches!(
+                sent(&mut commands).last(),
+                Some(ManageCmd::Leave { room_id }) if room_id == id
+            ));
+            answered(&mut app);
+            answer(
+                &mut app,
+                ManageEvent::Left {
+                    room_id: id.into(),
+                    was,
+                    result: Ok(()),
+                },
+            );
+            assert!(app.modal.is_none());
+            app.toast.take().unwrap().0
+        };
+        let closes = |app: &mut App| app.on_event(key(KeyCode::Esc));
+        // The window was closed, and the list has dropped the room before the answer came.
+        let gone = |app: &mut App| {
+            app.on_event(key(KeyCode::Esc));
+            app.on_matrix(MatrixEvent::Rooms(Vec::new()));
+        };
+        for (was, named, nameless) in [
+            (Joined, "Left Rats", "Left the room"),
+            (Invited, "Declined Party", "Invitation declined"),
+            (
+                Knocked,
+                "Join request withdrawn: Party",
+                "Join request withdrawn",
+            ),
+            // Out of it already, as from another device.
+            (NotThere, "Left Rats", "Left the room"),
+            (Banned, "Left Rats", "Left the room"),
+        ] {
+            assert_eq!(gave_up(was, &|_| {}), named);
+            assert_eq!(gave_up(was, &closes), named);
+            assert_eq!(gave_up(was, &gone), nameless);
+        }
     }
 
     #[test]
@@ -7149,6 +7213,7 @@ mod tests {
             &mut app,
             ManageEvent::Left {
                 room_id: CHAT.into(),
+                was: PreviewMembership::Joined,
                 result: Ok(()),
             },
         );
@@ -7359,6 +7424,7 @@ mod tests {
             &mut app,
             ManageEvent::Left {
                 room_id: leaving,
+                was: PreviewMembership::Joined,
                 result: Ok(()),
             },
         );

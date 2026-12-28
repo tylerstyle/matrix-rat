@@ -36,6 +36,7 @@ use tokio::sync::{Notify, watch};
 use super::MatrixEvent;
 use super::access::{KnownRules, RoomAllow, RoomGuestAccess};
 use super::crypto_handle::CryptoHandle;
+use super::directory::{PreviewMembership, map_room_state};
 use super::invite::{Asked, Doubt, InviteFailed, PastMessages, PastShared};
 use super::on_server;
 use super::own_lists::DirectChats;
@@ -593,6 +594,9 @@ pub enum ManageEvent {
     NoDirectChat { request: u64, user_id: String },
     Left {
         room_id: String,
+        /// What we were in the room when that began: an invitation is declined, and a request
+        /// to join withdrawn.
+        was: PreviewMembership,
         result: Result<(), String>,
     },
     Done {
@@ -1489,6 +1493,9 @@ impl Manager {
                     left: self.left.clone(),
                 };
                 let room_fail = room_id.clone();
+                let there = RoomId::parse(&room_id).ok();
+                let there = there.and_then(|room_id| client.get_room(&room_id));
+                let was = map_room_state(there.map(|room| room.state()));
                 let limit = Limit::changes(TASK_BUDGET, "you left the room");
                 self.spawn_guarded_task(
                     "manage::leave",
@@ -1496,10 +1503,15 @@ impl Manager {
                     async move {
                         let result = leave(&client, &direct, &leaving, &room_id).await;
                         let result = result.map_err(|err| limit.told(err));
-                        emit(ManageEvent::Left { room_id, result });
+                        emit(ManageEvent::Left {
+                            room_id,
+                            was,
+                            result,
+                        });
                     },
                     ManageEvent::Left {
                         room_id: room_fail,
+                        was,
                         result: Err("Could not leave the room.".to_owned()),
                     },
                 );
@@ -6435,7 +6447,9 @@ pub(super) mod tests {
 
     async fn left(events: &mut crate::matrix::MatrixEventRx, wanted: &str) {
         loop {
-            if let ManageEvent::Left { room_id, result } = next_manage(events).await
+            if let ManageEvent::Left {
+                room_id, result, ..
+            } = next_manage(events).await
                 && room_id == wanted
             {
                 result.unwrap();
@@ -6812,7 +6826,10 @@ pub(super) mod tests {
                 room_id: id.clone(),
             });
             loop {
-                if let ManageEvent::Left { room_id, result } = next_manage(&mut events).await {
+                if let ManageEvent::Left {
+                    room_id, result, ..
+                } = next_manage(&mut events).await
+                {
                     assert_eq!(&room_id, id);
                     result.unwrap();
                     break;

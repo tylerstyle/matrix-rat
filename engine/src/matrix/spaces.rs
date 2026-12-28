@@ -1350,7 +1350,9 @@ mod tests {
                 room_id: id.clone(),
             });
             loop {
-                if let ManageEvent::Left { room_id, result } = next_manage(&mut events).await
+                if let ManageEvent::Left {
+                    room_id, result, ..
+                } = next_manage(&mut events).await
                     && room_id == *id
                 {
                     result.unwrap();

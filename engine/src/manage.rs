@@ -498,6 +498,25 @@ pub fn invited_text(accepted: bool, past: crate::matrix::PastShared) -> &'static
     }
 }
 
+/// What the user is told when they are out of the room `name`, if that is still known, in
+/// which they `was`: only who was in a room has left it.
+pub fn left_text(was: crate::matrix::PreviewMembership, name: Option<&str>) -> String {
+    use crate::matrix::PreviewMembership;
+    match (was, name) {
+        (PreviewMembership::Invited, Some(name)) => format!("Declined {name}"),
+        (PreviewMembership::Invited, None) => "Invitation declined".to_owned(),
+        (PreviewMembership::Knocked, Some(name)) => format!("Join request withdrawn: {name}"),
+        (PreviewMembership::Knocked, None) => "Join request withdrawn".to_owned(),
+        (
+            PreviewMembership::Joined | PreviewMembership::Banned | PreviewMembership::None,
+            Some(name),
+        ) => format!("Left {name}"),
+        (PreviewMembership::Joined | PreviewMembership::Banned | PreviewMembership::None, None) => {
+            "Left the room".to_owned()
+        }
+    }
+}
+
 /// What the user is told when an invitation or accepted join request went out without
 /// past messages: `not_shared` when the room stopped allowing sharing while the popup was
 /// open, otherwise because the switch had gone off by itself and stayed off.
