@@ -9216,11 +9216,14 @@ mod tests {
         });
         assert_eq!(format!("{late:?}"), "LateNotice(highlight: true)");
         assert_eq!(late.describe(), "LateNotice(highlight: true)");
-        // What `serve` asks for and is told: no room, no text, no event, no reason.
+        // What `serve` asks for and is told: no room, no text, no event, no reason, and
+        // nothing of the key with which a client may repeat it.
+        let key = || crate::agent::retry::RetryKey::parse("key", "secret-plan").ok();
         let command = MatrixCmd::Agent(AgentCmd::Send {
             request: 4,
             room_id: "!room:example.org".into(),
             text: "the secret plan for example.org".into(),
+            key: key(),
         });
         assert_eq!(format!("{command:?}"), "Agent(Send(request 4))");
         assert_eq!(
@@ -9237,6 +9240,7 @@ mod tests {
             event_id: "$event:example.org".into(),
             signature: "[builder of example.org] ".into(),
             text: "[builder of example.org] the secret plan".into(),
+            key: key(),
         });
         assert_eq!(format!("{command:?}"), "Agent(Edit(request 5))");
         let place = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
@@ -9249,6 +9253,7 @@ mod tests {
                 signature: Some("[builder of example.org] ".into()),
                 caption: Some("[builder of example.org] the secret plan".into()),
                 reply_to: Some("$event:example.org".into()),
+                key: key(),
                 place: place.try_acquire_owned().unwrap(),
             }),
         });
@@ -13463,6 +13468,7 @@ mod tests {
                             signature: None,
                             caption: None,
                             reply_to: None,
+                            key: None,
                             place: places.try_acquire_owned().unwrap(),
                         }),
                     }));

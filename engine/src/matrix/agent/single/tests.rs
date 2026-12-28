@@ -600,9 +600,9 @@ async fn a_message_that_is_not_the_rooms_is_not_found() {
     let room = room_of(&server).await;
     for id in ["$none", "$forbidden", "$swapped", "$elsewhere", "no id"] {
         assert_eq!(why(find(&room, id, &ignored).await), NO_SUCH, "{id}");
-        assert_eq!(why(reply(&room, id, "x").await), NO_SUCH, "{id}");
+        assert_eq!(why(reply(&room, id, "x", None).await), NO_SUCH, "{id}");
         assert_eq!(why(react(&room, id, "ok", &ignored).await), NO_SUCH, "{id}");
-        let edited = edit(&room, id, "[a] ", "[a] x", &ignored).await;
+        let edited = edit(&room, id, "[a] ", "[a] x", None, &ignored).await;
         assert_eq!(why(edited), NO_SUCH, "{id}");
         assert_eq!(why(page(&room, id, 5, &ignored).await), NO_SUCH, "{id}");
     }
@@ -769,7 +769,7 @@ async fn no_end_of_edits_by_others_brings_back_no_older_file() {
     // What an agent said can be changed.
     let server = self::server(flooded(fake::ME, text("[a] 50 %"), others)).await;
     let room = room_of(&server).await;
-    edit(&room, "$1", "[a] ", "[a] done", &ignored)
+    edit(&room, "$1", "[a] ", "[a] done", None, &ignored)
         .await
         .unwrap();
     assert_eq!(sent(&server, "m.room.message").len(), 1);
@@ -835,7 +835,9 @@ async fn an_answer_names_its_message_and_goes_into_no_thread() {
         let server = server(holding(ANN, content, Vec::new())).await;
         let room = room_of(&server).await;
         assert_eq!(
-            reply(&room, "$1", "[a] the **second**").await.unwrap(),
+            reply(&room, "$1", "[a] the **second**", None)
+                .await
+                .unwrap(),
             "$sent"
         );
         let sent = sent(&server, "m.room.message");
@@ -854,9 +856,16 @@ async fn an_edit_replaces_the_text_of_a_signed_message_and_of_no_other() {
     let ignored = IgnoredSet::default();
     let server = server(holding(fake::ME, text("[builder] 50 %"), Vec::new())).await;
     let room = room_of(&server).await;
-    let id = edit(&room, "$1", "[builder] ", "[builder] **done**", &ignored)
-        .await
-        .unwrap();
+    let id = edit(
+        &room,
+        "$1",
+        "[builder] ",
+        "[builder] **done**",
+        None,
+        &ignored,
+    )
+    .await
+    .unwrap();
     assert_eq!(id, "$sent");
     let edits = sent(&server, "m.room.message");
     assert_eq!(edits.len(), 1);
@@ -867,7 +876,7 @@ async fn an_edit_replaces_the_text_of_a_signed_message_and_of_no_other() {
     );
     // Another agent of the same account.
     assert!(
-        edit(&room, "$1", "[other] ", "[other] x", &ignored)
+        edit(&room, "$1", "[other] ", "[other] x", None, &ignored)
             .await
             .is_err()
     );
@@ -876,7 +885,7 @@ async fn an_edit_replaces_the_text_of_a_signed_message_and_of_no_other() {
     let server = self::server(holding(ANN, text("[builder] 50 %"), Vec::new())).await;
     let room = room_of(&server).await;
     assert!(
-        edit(&room, "$1", "[builder] ", "[builder] x", &ignored)
+        edit(&room, "$1", "[builder] ", "[builder] x", None, &ignored)
             .await
             .is_err()
     );
@@ -1190,7 +1199,7 @@ async fn the_server_is_asked_about_the_key_backup_only_to_say_why() {
     let room = room_of(&server).await;
     let told = why(react(&room, "$1", "ok", &ignored).await);
     assert!(told.contains("cannot be read here"), "{told}");
-    let told = why(edit(&room, "$1", "bot", "new", &ignored).await);
+    let told = why(edit(&room, "$1", "bot", "new", None, &ignored).await);
     assert!(told.contains("cannot be read here"), "{told}");
     assert_eq!(backup_asked(&server), 0);
     let message = find(&room, "$1", &ignored).await.unwrap().message;

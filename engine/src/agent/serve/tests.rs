@@ -10,8 +10,9 @@ use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 use super::*;
-use crate::agent::client::{ClientError, Conn, Listener, Told};
+use crate::agent::client::{ClientError, Conn, Listener, Told, With, give};
 use crate::agent::proto::Item;
+use crate::agent::take::Taken;
 use crate::agent::testing::{
     ANN, BOT, Dir, EVE, Fake, OTHER_ROOM, OTHER_ROOM_NAME, ROOM, ROOM_NAME, World, doubted,
     message, own, picture, quick, room,
@@ -206,7 +207,10 @@ async fn without_the_rooms_a_request_is_refused_after_a_while() {
     };
     let mut fake = Fake::start("notready", limits).await;
     let mut conn = Conn::open(&fake.socket).await.unwrap();
-    assert_eq!(refusal(conn.send(ROOM, "hello").await).code, Code::NotReady);
+    assert_eq!(
+        refusal(conn.send(ROOM, "hello", None).await).code,
+        Code::NotReady
+    );
     assert!(fake.asked_nothing());
     // Once they are there, the same connection is served.
     fake.tell(MatrixEvent::Rooms(vec![room(ROOM, ROOM_NAME)]));
@@ -264,12 +268,13 @@ async fn send_finds_the_room_and_tells_what_became_of_the_message() {
         ("#general", "!general:example.org"),
     ] {
         let text = "**done** with /etc/hosts";
-        let (sent, ()) = tokio::join!(conn.send(asked, text), async {
+        let (sent, ()) = tokio::join!(conn.send(asked, text, None), async {
             match fake.asked().await {
                 AgentCmd::Send {
                     request,
                     room_id,
                     text: sent,
+                    key: None,
                 } => {
                     assert_eq!(room_id, expected, "{asked}");
                     // As it was given: the worker makes the message of it.
@@ -292,7 +297,7 @@ async fn send_finds_the_room_and_tells_what_became_of_the_message() {
         ("/unknown thing", "/unknown thing"),
         ("a\u{1b}[2Jb\tc\nd\u{202e}", "a[2Jb\tc\nd"),
     ] {
-        let (sent, ()) = tokio::join!(conn.send(ROOM, text), async {
+        let (sent, ()) = tokio::join!(conn.send(ROOM, text, None), async {
             match fake.asked().await {
                 AgentCmd::Send {
                     request,
@@ -328,20 +333,20 @@ async fn send_finds_the_room_and_tells_what_became_of_the_message() {
         (long_id.as_str(), Code::NotFound),
         ("Unclean", Code::NotFound),
     ] {
-        let refused = refusal(conn.send(asked, "hello").await);
+        let refused = refusal(conn.send(asked, "hello", None).await);
         assert_eq!(refused.code, code, "{asked}");
         // The refusal names no room: not the twins, not their ids.
         assert!(!refused.message.contains("twin"), "{}", refused.message);
         assert!(!refused.message.contains('!'), "{}", refused.message);
     }
     assert_eq!(
-        refusal(conn.send(ROOM, "  \n ").await).code,
+        refusal(conn.send(ROOM, "  \n ", None).await).code,
         Code::BadRequest
     );
     assert!(fake.asked_nothing());
 
     // A failure of the Matrix side is told, cleaned.
-    let (sent, ()) = tokio::join!(conn.send(ROOM, "hello"), async {
+    let (sent, ()) = tokio::join!(conn.send(ROOM, "hello", None), async {
         match fake.asked().await {
             AgentCmd::Send { request, .. } => {
                 fake.tell(MatrixEvent::Agent(AgentEvent::Sent {
@@ -357,7 +362,7 @@ async fn send_finds_the_room_and_tells_what_became_of_the_message() {
     assert_eq!(refused.message, "M_FORBIDDEN: not allowed here");
     // An event id that cannot be handed out as it is, is not handed out changed.
     for bad in ["$with\nbreak".to_owned(), format!("${}", "e".repeat(300))] {
-        let (sent, ()) = tokio::join!(conn.send(ROOM, "hello"), async {
+        let (sent, ()) = tokio::join!(conn.send(ROOM, "hello", None), async {
             match fake.asked().await {
                 AgentCmd::Send { request, .. } => {
                     fake.tell(MatrixEvent::Agent(AgentEvent::Sent {
@@ -453,7 +458,10 @@ async fn what_names_a_message_reaches_the_worker_as_it_was_asked() {
     let mut conn = Conn::open(&world.socket()).await.unwrap();
 
     // Cleaned like the text of a send.
-    let answer = conn.reply(ROOM_NAME, "$1", "yes\u{1b}[1m").await.unwrap();
+    let answer = conn
+        .reply(ROOM_NAME, "$1", "yes\u{1b}[1m", None)
+        .await
+        .unwrap();
     assert_eq!(world.replies(), [("$1".to_owned(), "yes[1m".to_owned())]);
     let (room_id, read) = conn.read(ROOM, 1).await.unwrap();
     assert_eq!(room_id, ROOM);
@@ -480,7 +488,7 @@ async fn what_names_a_message_reaches_the_worker_as_it_was_asked() {
     assert!(page.start, "{page:?}");
 
     let room_id = conn
-        .edit(ROOM_NAME, "$2", "[builder] ", "[builder] 2")
+        .edit(ROOM_NAME, "$2", "[builder] ", "[builder] 2", None)
         .await
         .unwrap();
     assert_eq!(room_id, ROOM);
@@ -498,7 +506,7 @@ async fn what_names_a_message_reaches_the_worker_as_it_was_asked() {
 
     // A message that is not in the room, and one of another room.
     assert_eq!(
-        refusal(conn.reply(ROOM, "$none", "x").await).code,
+        refusal(conn.reply(ROOM, "$none", "x", None).await).code,
         Code::Failed
     );
     assert_eq!(
@@ -510,11 +518,120 @@ async fn what_names_a_message_reaches_the_worker_as_it_was_asked() {
         Code::Failed
     );
     assert_eq!(
-        refusal(conn.edit("Nowhere", "$2", "[a] ", "[a] x").await).code,
+        refusal(conn.edit("Nowhere", "$2", "[a] ", "[a] x", None).await).code,
         Code::NotFound
     );
     assert_eq!(world.reactions().len(), 1);
     assert!(world.odd().is_empty());
+    world.stop().await;
+}
+
+/// What a client may repeat reaches the worker each time, with the key: the homeserver
+/// tells whether it has it already. With another message the same key is refused, because
+/// the homeserver would take that one for the first.
+#[tokio::test]
+async fn a_key_goes_with_its_message_and_with_no_other() {
+    let history = vec![own("$1", "[a] one"), own("$2", "[a] two")];
+    let world = World::start("once", history).await;
+    let socket = world.socket();
+    let key = |key: &str| RetryKey::parse("key", key).unwrap();
+    let (k1, k2, k3, k4) = (key("k1"), key("k2"), key("k3"), key("k4"));
+    let open = async || Conn::open(&socket).await.unwrap();
+    let file = |bytes: &[u8]| Taken {
+        name: "a.txt".into(),
+        bytes: bytes.to_vec(),
+    };
+    let with = With {
+        key: Some(&k4),
+        ..With::default()
+    };
+    // (By name and by id it is one room.)
+    for room in [ROOM_NAME, ROOM] {
+        let mut conn = open().await;
+        conn.send(room, "x", Some(&k1)).await.unwrap();
+        conn.reply(room, "$1", "x", Some(&k2)).await.unwrap();
+        conn.edit(room, "$1", "[a] ", "[a] x", Some(&k3))
+            .await
+            .unwrap();
+        give(&socket, room, with, file(b"abc")).await.unwrap();
+    }
+    let keys = ["k1", "k2", "k3", "k4"].map(|key| Some(key.to_owned()));
+    assert_eq!(world.keys(), [&keys[..], &keys[..]].concat());
+
+    let mut conn = open().await;
+    let mut refused = vec![
+        conn.send(ROOM, "y", Some(&k1)).await.map(drop),
+        conn.send(ROOM, "x", Some(&k2)).await.map(drop),
+        conn.reply(ROOM, "$1", "y", Some(&k2)).await.map(drop),
+        conn.reply(ROOM, "$2", "x", Some(&k2)).await.map(drop),
+        conn.edit(ROOM, "$1", "[a] ", "[a] y", Some(&k3))
+            .await
+            .map(drop),
+        conn.edit(ROOM, "$2", "[a] ", "[a] x", Some(&k3))
+            .await
+            .map(drop),
+        conn.send(ROOM, "x", Some(&k4)).await.map(drop),
+    ];
+    let captioned = With {
+        caption: Some("this"),
+        ..with
+    };
+    let answering = With {
+        reply_to: Some("$1"),
+        ..with
+    };
+    for (with, bytes) in [(with, b"abd"), (captioned, b"abc"), (answering, b"abc")] {
+        refused.push(give(&socket, ROOM, with, file(bytes)).await.map(drop));
+    }
+    let renamed = Taken {
+        name: "b.txt".into(),
+        bytes: b"abc".to_vec(),
+    };
+    refused.push(give(&socket, ROOM, with, renamed).await.map(drop));
+    for (n, refused) in refused.into_iter().enumerate() {
+        let refusal = refusal(refused);
+        assert_eq!(refusal.code, Code::BadRequest, "{n}");
+        assert!(refusal.message.contains("nothing was sent"), "{refusal:?}");
+    }
+    assert_eq!(world.keys().len(), 8);
+    // The connection goes on, and without a key all is as ever.
+    conn.send(ROOM, "x", None).await.unwrap();
+    conn.send(ROOM, "x", None).await.unwrap();
+    assert_eq!(world.keys()[8..], [None, None]);
+    assert!(world.odd().is_empty());
+    world.stop().await;
+}
+
+/// What is compared is what goes out: a character that is taken out of every text on its
+/// way makes no other message, whichever of the four it is.
+#[tokio::test]
+async fn a_key_is_good_for_all_that_goes_out_the_same() {
+    let world = World::start("once-clean", vec![own("$1", "[a] one")]).await;
+    let socket = world.socket();
+    let key = |key: &str| RetryKey::parse("key", key).unwrap();
+    let (k1, k2, k3, k4) = (key("k1"), key("k2"), key("k3"), key("k4"));
+    let mut conn = Conn::open(&socket).await.unwrap();
+    for text in ["[a] x", "[a] x\u{202e}", "[a] \u{1b}x"] {
+        let sent = conn.send(ROOM, text, Some(&k1)).await;
+        assert!(sent.is_ok(), "send {text:?}: {sent:?}");
+        let sent = conn.reply(ROOM, "$1", text, Some(&k2)).await;
+        assert!(sent.is_ok(), "reply {text:?}: {sent:?}");
+        let sent = conn.edit(ROOM, "$1", "[a] ", text, Some(&k3)).await;
+        assert!(sent.is_ok(), "edit {text:?}: {sent:?}");
+        let with = With {
+            caption: Some(text),
+            key: Some(&k4),
+            ..With::default()
+        };
+        let file = Taken {
+            name: "a.txt".into(),
+            bytes: b"abc".to_vec(),
+        };
+        let sent = give(&socket, ROOM, with, file).await;
+        assert!(sent.is_ok(), "upload {text:?}: {sent:?}");
+    }
+    assert_eq!(world.sent(), ["[a] x"; 3]);
+    assert_eq!(world.keys().len(), 12);
     world.stop().await;
 }
 
@@ -531,7 +648,7 @@ async fn an_edit_that_is_not_signed_never_reaches_the_worker() {
         ("[builder] ", "[other] x"),
         ("[builder] ", "[builder] "),
     ] {
-        let refused = refusal(conn.edit(ROOM, "$1", signature, text).await);
+        let refused = refusal(conn.edit(ROOM, "$1", signature, text, None).await);
         assert_eq!(refused.code, Code::BadRequest, "{signature:?} {text:?}");
     }
     for key in ["", "two words", "\u{1b}"] {
@@ -783,6 +900,7 @@ fn about(bytes: usize) -> Upload {
         signature: None,
         caption: None,
         reply_to: None,
+        key: None,
     }
 }
 
@@ -1113,6 +1231,7 @@ async fn a_session_that_starts_again_ends_what_was_asked_of_the_one_before() {
             event_id: event_id.clone(),
             signature: "[a] ".into(),
             text: "[a] x".into(),
+            key: None,
         }),
         ask(Request::React {
             room: room.clone(),
@@ -1701,7 +1820,7 @@ async fn when_the_session_ends_everyone_is_told_and_stopping_removes_the_socket(
     let mut fake = Fake::ready("ends", quick()).await;
     let mut listener = listening(&mut fake, Vec::new()).await;
     let mut conn = Conn::open(&fake.socket).await.unwrap();
-    let (sent, ()) = tokio::join!(conn.send(ROOM, "hello"), async {
+    let (sent, ()) = tokio::join!(conn.send(ROOM, "hello", None), async {
         assert!(matches!(fake.asked().await, AgentCmd::Send { .. }));
         // The server no longer takes the session.
         fake.tell(MatrixEvent::NeedLogin {
@@ -1774,7 +1893,7 @@ async fn a_session_that_starts_again_is_watched_again_and_tells_only_what_is_new
 
     // A send is on its way when the worker starts its session again (after an error).
     let mut conn = Conn::open(&fake.socket).await.unwrap();
-    let (sent, ()) = tokio::join!(conn.send(ROOM, "hello"), async {
+    let (sent, ()) = tokio::join!(conn.send(ROOM, "hello", None), async {
         assert!(matches!(fake.asked().await, AgentCmd::Send { .. }));
         fake.tell(MatrixEvent::LoggedIn {
             user_id: BOT.into(),
@@ -1866,7 +1985,7 @@ async fn stopping_tells_those_who_wait_and_those_who_listen() {
     idle.rooms().await.unwrap();
     let socket = fake.socket.clone();
     let began = std::time::Instant::now();
-    let (sent, ()) = tokio::join!(asking.send(ROOM, "hello"), async {
+    let (sent, ()) = tokio::join!(asking.send(ROOM, "hello", None), async {
         // The worker has the send and never answers it; then `serve` is stopped.
         assert!(matches!(fake.asked().await, AgentCmd::Send { .. }));
         fake.stop().await;
@@ -2013,6 +2132,7 @@ fn the_debug_output_of_the_hub_holds_nothing_private() {
     hub.on_request(HubRequest::Send {
         room: "Secret Garden".into(),
         text: "the launch codes".into(),
+        key: Some(RetryKey::parse("key", "needle").unwrap()),
         reply,
     });
     held.push(format!("{hub:?}"));
@@ -2044,6 +2164,7 @@ fn the_debug_output_of_the_hub_holds_nothing_private() {
         event_id: event_id.into(),
         signature: "[needle] ".into(),
         text: "[needle] the launch codes".into(),
+        key: Some(RetryKey::parse("key", "needle-1").unwrap()),
         reply,
     });
     let (reply, _reacting) = oneshot::channel();
@@ -2076,8 +2197,10 @@ fn the_debug_output_of_the_hub_holds_nothing_private() {
             signature: Some("[needle] ".into()),
             caption: Some("[needle] the launch codes".into()),
             reply_to: Some(event_id.into()),
+            key: Some(RetryKey::parse("key", "needle-2").unwrap()),
             place,
         }),
+        mark: Some(1),
         reply,
     });
     let secret = message(
