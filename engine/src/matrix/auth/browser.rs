@@ -1654,7 +1654,7 @@ pub(in crate::matrix) async fn open_state_store(
     passphrase: &str,
 ) -> anyhow::Result<Option<std::sync::Arc<matrix_sdk_base::store::DynStateStore>>> {
     let stores = PageStorage::local();
-    let stores = stores.and_then(|local| record::stores_with(&local, passphrase));
+    let stores = stores.and_then(|local| record::stores_of_ended(&local, passphrase));
     let Some(stores) = stores else {
         return Err(anyhow!("that session is not the saved one"));
     };
