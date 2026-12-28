@@ -1101,6 +1101,123 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// We left a room, an answer that was on its way brought it back, which the list does not
+    /// show, and then we joined it again. That is no news to the SDK's list of rooms. The name is
+    /// read all the same, and at once: the session looks again whenever members came, but here
+    /// those of two other rooms are on their way, which can take minutes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_room_that_was_left_and_is_back_has_its_name_at_once() {
+        const SLOW: [&str; 2] = ["!slow1:localhost", "!slow2:localhost"];
+        let back = Arc::new(AtomicUsize::new(0));
+        let step = back.clone();
+        let create = || fake::state("m.room.create", "", json!({ "room_version": "10" }));
+        let sync = fake::syncing(move |at| {
+            // Named by the server is only a bot, so the SDK does no more than count.
+            let bots = json!({ "service_members": [BOT] });
+            let chat = json!({
+                "initial": true,
+                "joined_count": 2,
+                "invited_count": 1,
+                "heroes": [{ "user_id": BOT }],
+                "timeline": [],
+                "required_state": [
+                    create(),
+                    fake::state("io.element.functional_members", "", bots),
+                    member(fake::ME, "join", "Alice"),
+                    member(BOT, "join", "The bridge"),
+                    member(BOB, "invite", "Bob Rat"),
+                ],
+            });
+            match at {
+                0 => {
+                    let mut rooms = json!({ CHAT: chat });
+                    for room in SLOW {
+                        // Without a word that we are in it: its members are asked for.
+                        rooms[room] = json!({
+                            "initial": true,
+                            "name": "Slow",
+                            "timeline": [],
+                            "required_state": [create()],
+                        });
+                    }
+                    Some(rooms)
+                }
+                1 if step.load(Ordering::SeqCst) == 1 => Some(json!({ CHAT: chat })),
+                _ => None,
+            }
+        });
+        let server = fake::Server::answering(
+            json!({}),
+            Box::new(move |request| {
+                // Those of the chat are asked for as well when the session looks for our own
+                // membership before the SDK has saved it. They must not keep a place.
+                if is_for_members(request, CHAT) {
+                    let bot = member(BOT, "join", "The bridge");
+                    let bob = member(BOB, "invite", "Bob Rat");
+                    return Some(fake::Reply::Json(members(CHAT, vec![bot, bob])));
+                }
+                if request.path.ends_with("/members") {
+                    return Some(fake::Reply::Never);
+                }
+                if request.path.contains("/join/") {
+                    return Some(fake::Reply::Json(json!({ "room_id": CHAT }).to_string()));
+                }
+                sync(request)
+            }),
+        )
+        .await;
+        let until = async |what: &str, came: &dyn Fn(&fake::Request) -> bool| {
+            let wait = async {
+                while !server.requests().iter().any(came) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            let wait = tokio::time::timeout(Duration::from_secs(20), wait).await;
+            if wait.is_err() {
+                let asked = server.requests().into_iter().map(|request| request.path);
+                let asked: Vec<_> = asked.filter(|path| path.ends_with("/members")).collect();
+                panic!("not asked: {what}, only for the members of {asked:?}");
+            }
+        };
+        let root = crate::matrix::test_folder("names-back");
+        let options = WorkerOptions::agent(SecretStoreMode::File);
+        let (handle, mut events) = spawn_with(worker_paths(&root, "names-back"), options);
+        handle.send(MatrixCmd::LoginPassword {
+            homeserver: server.url.clone(),
+            username: "alice".into(),
+            password: String::from("pw").into(),
+        });
+        listed(&mut events, CHAT, "Bob Rat", None).await;
+        for room in SLOW {
+            until(room, &|request| is_for_members(request, room)).await;
+        }
+        let room_id = CHAT.to_owned();
+        handle.send(MatrixCmd::Manage(ManageCmd::Leave { room_id }));
+        wait_for(&mut events, "that it was left", |event| {
+            matches!(
+                event,
+                MatrixEvent::Manage(ManageEvent::Left { result: Ok(()), .. })
+            )
+        })
+        .await;
+        back.store(1, Ordering::SeqCst);
+        // The answer was taken in when the next one is asked for, and a moment later the
+        // session has seen to it.
+        until("the next answer", &|r| r.query.contains("pos=2")).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        handle.send(MatrixCmd::Manage(ManageCmd::Join {
+            request: 1,
+            target: CHAT.to_owned(),
+            via: Vec::new(),
+        }));
+        let named = listed(&mut events, CHAT, "Bob Rat", None);
+        let named = tokio::time::timeout(Duration::from_secs(10), named).await;
+        assert!(named.is_ok(), "it waits for the members of the others");
+        handle.send(MatrixCmd::Shutdown);
+        while events.recv().await.is_some() {}
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// Alice starts a direct chat with somebody who does not accept it: her room list has the
     /// person's name and picture, and so has that of a device that logs in later. Both have the
     /// next one's when the first declines and she invites somebody else.
