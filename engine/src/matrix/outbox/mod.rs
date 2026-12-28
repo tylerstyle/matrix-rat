@@ -137,6 +137,7 @@ pub(super) enum Devices {
 
 /// Something the owner has to have looked up. That takes a moment, so it is done beside the owner,
 /// and what comes of it is an [`Input`] with the same number.
+#[cfg_attr(test, derive(Clone))]
 #[derive(PartialEq, Eq)]
 pub(super) enum Question {
     /// What lies in the queues of `rooms`? Answered with [`Input::Waiting`].
@@ -165,6 +166,7 @@ pub(super) enum Question {
 }
 
 /// Something that happened. It says what is so, and nothing of what should follow from it.
+#[cfg_attr(test, derive(Clone))]
 pub(super) enum Input {
     // The session
     /// The session has ended. Nothing takes this back.

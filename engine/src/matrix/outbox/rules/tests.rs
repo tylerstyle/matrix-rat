@@ -10,6 +10,8 @@ use crate::matrix::send_retry::PAUSES;
 
 mod failures;
 mod limits;
+mod model;
+mod orders;
 mod questions;
 mod reasons;
 mod switches;
@@ -208,19 +210,25 @@ impl World {
     /// Why nothing goes out in the room, or that it goes.
     fn says(&self) -> &'static str {
         match self.hold() {
-            Some(Hold::Over) => "over",
-            Some(Hold::Fenced) => "fenced",
-            Some(Hold::Paused) => "paused",
-            Some(Hold::Failed { .. }) => "failed",
-            Some(Hold::Down { .. }) => "down",
-            Some(Hold::List { .. }) => "list",
-            Some(Hold::People { .. }) => "people",
+            Some(hold) => word(hold),
             None => match self.rules.rooms.get(&here()).map(|room| room.queue) {
                 Some(Queue::Ready) => "goes",
                 Some(Queue::Blocked) => "blocked",
                 Some(Queue::Empty) | None => "empty",
             },
         }
+    }
+}
+
+fn word(hold: Hold) -> &'static str {
+    match hold {
+        Hold::Over => "over",
+        Hold::Fenced => "fenced",
+        Hold::Paused => "paused",
+        Hold::Failed { .. } => "failed",
+        Hold::Down { .. } => "down",
+        Hold::List { .. } => "list",
+        Hold::People { .. } => "people",
     }
 }
 

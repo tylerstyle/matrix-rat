@@ -1,0 +1,666 @@
+//! The same rules once more, slow and simple.
+//!
+//! The model keeps everything that has happened, and works out each answer from the beginning. It
+//! has no numbers that rise: a question counts if it was handed out after the last moment that made
+//! it necessary. So where it agrees with [`Rules`], two ways of thinking agree.
+
+use super::*;
+
+/// One thing that happened, in the order of the history.
+pub(super) enum Event {
+    Begun,
+    Heard(Input),
+    Asked(Question),
+    SwitchedOn {
+        room: OwnedRoomId,
+        /// Because it had waited for the longest time.
+        waited_long_enough: bool,
+    },
+    SwitchedOff {
+        room: OwnedRoomId,
+        /// Whether the sync was down then.
+        down: bool,
+    },
+    /// The room, which is on, has got all that it had waited for.
+    HasAll(OwnedRoomId),
+    /// The rules no longer know the room.
+    Forgotten(OwnedRoomId),
+}
+
+pub(super) struct Model {
+    history: Vec<(Instant, Event)>,
+    /// Since when each room waits for the sync, the list or its people, and for nothing else.
+    waits_since: BTreeMap<OwnedRoomId, Instant>,
+}
+
+/// What the history says of the session.
+struct Session {
+    over: bool,
+    paused: bool,
+    /// The sync is down, and holds the rooms until then, if it does.
+    down: Option<Option<Instant>>,
+    /// The list is old, and holds the rooms until then.
+    old: Option<Instant>,
+    /// Where in the history new devices may last have been missed.
+    devices_from: usize,
+    /// The same for new members.
+    members_from: usize,
+    /// Where the answers are that count, and whether they ended an outage.
+    answers: Vec<(usize, bool)>,
+}
+
+impl Session {
+    /// New devices and new members may have been missed until here.
+    fn nobody_told_at(&mut self, index: usize) {
+        self.devices_from = index;
+        self.members_from = index;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum People {
+    Devices,
+    Members,
+}
+
+impl Model {
+    pub(super) fn new(now: Instant) -> Self {
+        Self {
+            history: vec![(now, Event::Begun)],
+            waits_since: BTreeMap::new(),
+        }
+    }
+
+    pub(super) fn add(&mut self, now: Instant, event: Event) {
+        self.history.push((now, event));
+    }
+
+    fn events(&self) -> impl DoubleEndedIterator<Item = (usize, Instant, &Event)> {
+        let events = self.history.iter().enumerate();
+        events.map(|(index, (at, event))| (index, *at, event))
+    }
+
+    fn session(&self) -> Session {
+        let begun = self.history[0].0;
+        let mut session = Session {
+            over: false,
+            paused: false,
+            down: Some(Some(begun + LIST_PATIENCE)),
+            old: Some(begun + LIST_PATIENCE),
+            devices_from: 0,
+            members_from: 0,
+            answers: Vec::new(),
+        };
+        // Answers before this are of the sync before.
+        let mut trusted_from: Option<Instant> = None;
+        for (index, at, event) in self.events() {
+            let Event::Heard(input) = event else {
+                continue;
+            };
+            let is_trusted = trusted_from.is_none_or(|from| at >= from);
+            match input {
+                Input::Over => session.over = true,
+                Input::Paused => {
+                    if !session.paused {
+                        session.nobody_told_at(index);
+                    }
+                    session.paused = true;
+                }
+                Input::Resumed => session.paused = false,
+                Input::NoAnswer => {
+                    if session.down.is_none() {
+                        session.nobody_told_at(index);
+                        session.down = Some(None);
+                    }
+                }
+                Input::Restarts | Input::NetworkGone | Input::Slept => {
+                    let is_new = session.down.is_none() || matches!(input, Input::Slept);
+                    if is_new {
+                        session.nobody_told_at(index);
+                        session.down = None;
+                    }
+                    let until = session.down.flatten().unwrap_or(at + LIST_PATIENCE);
+                    session.down = Some(Some(until));
+                    if matches!(input, Input::Restarts) {
+                        trusted_from = Some(at + LIST_PATIENCE);
+                        if session.old.is_none() {
+                            session.old = Some(until);
+                            session.members_from = index;
+                        }
+                    }
+                }
+                Input::Began => trusted_from = None,
+                Input::Answered if is_trusted => {
+                    let ended = session.down.take().is_some();
+                    if ended {
+                        trusted_from = None;
+                        session.nobody_told_at(index);
+                        session.old = session.old.map(|_| at + LIST_PATIENCE);
+                    }
+                    session.answers.push((index, ended));
+                }
+                Input::List(true) if is_trusted => {
+                    if session.old.take().is_some() {
+                        session.members_from = index;
+                    }
+                }
+                Input::Answered | Input::List(true) => {}
+                Input::List(false) => {
+                    if session.old.is_none() {
+                        session.old = Some(session.down.flatten().unwrap_or(at + LIST_PATIENCE));
+                        session.members_from = index;
+                    }
+                }
+                Input::MembersUnsure => session.members_from = index,
+                Input::Wrote(_)
+                | Input::Changed(_)
+                | Input::NewsLost
+                | Input::Failed(_)
+                | Input::Refused(_)
+                | Input::TryAgain(_)
+                | Input::Left(_)
+                | Input::Waiting { .. }
+                | Input::Devices { .. }
+                | Input::Members { .. } => {}
+            }
+        }
+        session
+    }
+
+    /// The looks into the queues that were answered in time: where the question is, and where the
+    /// answer.
+    fn looks(&self) -> Vec<(usize, usize)> {
+        let mut looks = Vec::new();
+        let mut open: Option<(usize, Instant, u64)> = None;
+        for (index, at, event) in self.events() {
+            match event {
+                Event::Asked(Question::Waiting { number, .. }) => {
+                    open = Some((index, at, *number));
+                }
+                Event::Heard(Input::Waiting { number, .. }) => {
+                    let is_it = |(_, asked_at, asked): &mut (usize, Instant, u64)| {
+                        asked == number && at < *asked_at + LOOK_TAKES
+                    };
+                    if let Some((asked, ..)) = open.take_if(is_it) {
+                        looks.push((asked, index));
+                    }
+                }
+                _ => {}
+            }
+        }
+        looks
+    }
+
+    /// Whether a look is under way at `now`, or the last came to nothing less than a minute ago.
+    fn is_looking(&self, now: Instant) -> bool {
+        let asked = |event: &Event| matches!(event, Event::Asked(Question::Waiting { .. }));
+        let last = self.events().rev().find(|(_, _, event)| asked(event));
+        let Some((last, asked_at, _)) = last else {
+            return false;
+        };
+        let answered = self.looks().into_iter().find(|(asked, _)| *asked == last);
+        match answered.map(|(_, heard)| &self.history[heard]) {
+            Some((_, Event::Heard(Input::Waiting { found: Some(_), .. }))) => false,
+            Some((at, _)) => now < *at + LOOK,
+            None => now < asked_at + LOOK_TAKES + LOOK,
+        }
+    }
+
+    /// What lies in the queue of `room`, whether that is to be looked up, and whether there were
+    /// ever news of it.
+    fn queue(&self, room: &RoomId) -> (Queue, bool, bool) {
+        let looks = self.looks();
+        let (mut queue, mut unsure, mut known) = (Queue::Empty, false, false);
+        let mut last_news = 0;
+        for (index, _, event) in self.events() {
+            match event {
+                Event::Heard(Input::Wrote(id)) if id == room => {
+                    if queue == Queue::Empty {
+                        queue = Queue::Ready;
+                    }
+                    (known, last_news) = (true, index);
+                }
+                Event::Heard(Input::Changed(id) | Input::Failed(id) | Input::TryAgain(id))
+                    if id == room =>
+                {
+                    (unsure, known, last_news) = (true, true, index);
+                }
+                Event::Heard(Input::Refused(id)) if id == room => {
+                    (queue, unsure) = (Queue::Blocked, false);
+                    (known, last_news) = (true, index);
+                }
+                Event::Heard(Input::Left(id)) if id == room && known => {
+                    (queue, unsure, last_news) = (Queue::Empty, false, index);
+                }
+                Event::Heard(Input::NewsLost) if known => (unsure, last_news) = (true, index),
+                Event::Asked(Question::Waiting { rooms, .. }) => {
+                    unsure |= rooms.iter().any(|id| id == room);
+                }
+                Event::Heard(Input::Waiting {
+                    found: Some(found), ..
+                }) => {
+                    let Some((asked, _)) = looks.iter().find(|(_, heard)| *heard == index) else {
+                        continue;
+                    };
+                    let is_everywhere = matches!(
+                        self.history[*asked].1,
+                        Event::Asked(Question::Waiting {
+                            everywhere: true,
+                            ..
+                        })
+                    );
+                    if last_news < *asked && (unsure || is_everywhere && !known) {
+                        queue = found.get(room).copied().unwrap_or_default();
+                        unsure = false;
+                        known |= queue != Queue::Empty;
+                    }
+                }
+                Event::Forgotten(id) if id == room => known = false,
+                _ => {}
+            }
+        }
+        (queue, unsure, known)
+    }
+
+    /// Since when `room` is on, and whether it does not wait for what it lacks, as it had waited for
+    /// the longest time.
+    fn on(&self, room: &RoomId) -> Option<(usize, bool)> {
+        let mut on = None;
+        for (index, _, event) in self.events() {
+            match event {
+                Event::SwitchedOn {
+                    room: id,
+                    waited_long_enough,
+                } if id == room => on = Some((index, *waited_long_enough)),
+                Event::SwitchedOff { room: id, .. } if id == room => on = None,
+                Event::HasAll(id) if id == room => on = on.map(|(since, _)| (since, false)),
+                Event::Heard(Input::Slept) => on = on.map(|(since, _)| (since, false)),
+                _ => {}
+            }
+        }
+        on
+    }
+
+    /// Where in the history the room was last left or forgotten.
+    fn gone(&self, room: &RoomId) -> usize {
+        let is_gone = |event: &Event| match event {
+            Event::Heard(Input::Left(id)) | Event::Forgotten(id) => id == room,
+            _ => false,
+        };
+        let last = self.events().rev().find(|(_, _, event)| is_gone(event));
+        last.map_or(0, |(index, ..)| index)
+    }
+
+    /// The last failure of `room`: when, how long it holds the room, and where in the history.
+    fn failure(&self, room: &RoomId) -> Option<(Instant, Duration, usize)> {
+        let looks = self.looks();
+        let mut last: Option<(Instant, Duration, usize)> = None;
+        let mut in_a_row = 0;
+        let gone = self.gone(room);
+        // Where the room was switched on, while it is.
+        let mut on = None;
+        for (index, at, event) in self.events() {
+            let is_missed = match event {
+                Event::SwitchedOn { room: id, .. } if id == room => {
+                    on = Some(index);
+                    continue;
+                }
+                Event::SwitchedOff { room: id, .. } if id == room => {
+                    on = None;
+                    continue;
+                }
+                Event::Heard(Input::Failed(id)) if id == room => false,
+                Event::Heard(Input::Waiting {
+                    found: Some(_),
+                    still,
+                    ..
+                }) if still.iter().any(|id| id == room) => {
+                    let look = looks.iter().find(|(_, heard)| *heard == index);
+                    if !look.is_some_and(|(asked, _)| on.is_some_and(|on| on < *asked)) {
+                        continue;
+                    }
+                    true
+                }
+                _ => continue,
+            };
+            if index < gone {
+                continue;
+            }
+            let is_new_row = last.is_none_or(|(before, ..)| at - before >= seconds(120));
+            in_a_row = if is_new_row { 1 } else { in_a_row + 1 };
+            let pause = match (is_missed, in_a_row) {
+                (false, 1) => 5,
+                (false, 2) => 10,
+                (false, 3) => 20,
+                (false, 4) => 40,
+                _ => 60,
+            };
+            last = Some((at, seconds(pause), index));
+        }
+        last
+    }
+
+    fn is_held_by_a_failure(&self, room: &RoomId, now: Instant, session: &Session) -> bool {
+        let Some((at, pause, failed)) = self.failure(room) else {
+            return false;
+        };
+        let is_a_try =
+            |event: &Event| matches!(event, Event::Heard(Input::TryAgain(id)) if id == room);
+        if self.history[failed..]
+            .iter()
+            .any(|(_, event)| is_a_try(event))
+        {
+            return false;
+        }
+        match session.answers.iter().find(|(index, _)| *index > failed) {
+            // It failed for the outage.
+            Some((_, true)) => false,
+            Some((_, false)) => now < at + pause,
+            None => true,
+        }
+    }
+
+    /// The questions for the people that were handed out since `from`: where, when, the number and
+    /// the rooms.
+    fn questions(
+        &self,
+        people: People,
+        from: usize,
+    ) -> impl Iterator<Item = (usize, Instant, u64, &[OwnedRoomId])> {
+        self.events()
+            .skip(from + 1)
+            .filter_map(move |(index, at, event)| match event {
+                Event::Asked(Question::Devices { number, rooms }) if people == People::Devices => {
+                    Some((index, at, *number, &rooms[..]))
+                }
+                Event::Asked(Question::Members { number, rooms, .. })
+                    if people == People::Members =>
+                {
+                    Some((index, at, *number, &rooms[..]))
+                }
+                _ => None,
+            })
+    }
+
+    /// How the question at `asked` ended for `room` by `now`: where in the history, and whether the
+    /// answer lasts. `Err`: it is still under way, or nobody answered it (`true`).
+    fn end_of(
+        &self,
+        room: &RoomId,
+        people: People,
+        (asked, asked_at, number): (usize, Instant, u64),
+        now: Instant,
+    ) -> Result<(usize, bool), bool> {
+        let mut no_network = false;
+        let mut end = self.history.len();
+        for (index, at, event) in self.events().skip(asked + 1) {
+            if at >= asked_at + ANSWER {
+                end = index;
+                break;
+            }
+            let is_it = |id: &u64, rooms: &[OwnedRoomId]| {
+                *id == number && rooms.iter().any(|id| id == room)
+            };
+            match event {
+                Event::Heard(Input::Devices {
+                    number,
+                    rooms,
+                    answer,
+                }) if people == People::Devices && is_it(number, rooms) => match answer {
+                    Devices::Known => return Ok((index, true)),
+                    Devices::LeftOut | Devices::Silent => return Ok((index, false)),
+                    Devices::NoNetwork => no_network = true,
+                },
+                Event::Heard(Input::Members { number, rooms })
+                    if people == People::Members && is_it(number, rooms) =>
+                {
+                    return Ok((index, true));
+                }
+                _ => {}
+            }
+        }
+        if now < asked_at + ANSWER {
+            Err(false)
+        } else if no_network {
+            Ok((end, false))
+        } else {
+            Err(true)
+        }
+    }
+
+    /// Whether the server left a question for devices without an answer since `from`.
+    fn is_silent(&self, from: usize, now: Instant) -> bool {
+        self.questions(People::Devices, from).any(|(asked, at, number, rooms)| {
+            let is_told = self.events().skip(asked).any(|(_, _, event)| {
+                matches!(event, Event::Heard(Input::Devices { number: of, answer: Devices::Silent, .. }) if *of == number)
+            });
+            is_told
+                || rooms.iter().any(|room| {
+                    // (Nobody waits for it in a room that was left meanwhile.)
+                    let gone = self.gone(room);
+                    let is_gone = gone > asked && self.history[gone].0 < at + ANSWER;
+                    !is_gone && self.end_of(room, People::Devices, (asked, at, number), now) == Err(true)
+                })
+        })
+    }
+
+    /// Whether `room` need not wait for these any more, and whether a question is under way.
+    fn seen_to(
+        &self,
+        room: &RoomId,
+        people: People,
+        now: Instant,
+        session: &Session,
+    ) -> (bool, bool) {
+        let from = match people {
+            People::Devices => session.devices_from,
+            People::Members => session.members_from,
+        };
+        if people == People::Devices && self.is_silent(from, now) {
+            return (true, false);
+        }
+        let mut is_under_way = false;
+        for (asked, at, number, rooms) in self.questions(people, from.max(self.gone(room))) {
+            if !rooms.iter().any(|id| id == room) {
+                continue;
+            }
+            let (end, lasts) = match self.end_of(room, people, (asked, at, number), now) {
+                Ok(end) => end,
+                Err(true) => {
+                    let is_later = |(_, later, _): &(usize, Instant, &Event)| *later >= at + ANSWER;
+                    let end = self.events().find(is_later);
+                    (end.map_or(self.history.len(), |(index, ..)| index), false)
+                }
+                Err(false) => {
+                    is_under_way = true;
+                    continue;
+                }
+            };
+            // What was looked up counts until the room goes off, and longer only if somebody would
+            // have told of a change.
+            let is_over = self.events().skip(end).any(|(_, _, event)| match event {
+                Event::SwitchedOff { room: id, down } if id == room => {
+                    !lasts || people == People::Devices && *down
+                }
+                _ => false,
+            });
+            if !is_over {
+                return (true, false);
+            }
+        }
+        (false, is_under_way)
+    }
+
+    /// Why `room` may not send: the word for it, as [`World::says`] has it. `capped`: it goes once it
+    /// has waited for the longest time. Otherwise this is what it lacks, however long it has waited.
+    fn hold(
+        &self,
+        room: &RoomId,
+        now: Instant,
+        fenced: bool,
+        capped: bool,
+    ) -> Option<&'static str> {
+        let session = self.session();
+        if session.over {
+            return Some("over");
+        }
+        if fenced {
+            return Some("fenced");
+        }
+        if session.paused {
+            return Some("paused");
+        }
+        if self.is_held_by_a_failure(room, now, &session) {
+            return Some("failed");
+        }
+        if capped && self.on(room).is_some_and(|(_, long)| long) {
+            return None;
+        }
+        let waited = now - self.waits_since.get(room).copied().unwrap_or(now);
+        let may_wait = |longest| !capped || waited < seconds(longest);
+        if session.down.flatten().is_some_and(|until| now < until) && may_wait(36) {
+            return Some("down");
+        }
+        if session.old.is_some_and(|until| now < until) && may_wait(36) {
+            return Some("list");
+        }
+        let is_seen_to = |people| self.seen_to(room, people, now, &session).0;
+        let all = is_seen_to(People::Devices) && is_seen_to(People::Members);
+        (!all && may_wait(40)).then_some("people")
+    }
+
+    pub(super) fn says(&self, room: &RoomId, now: Instant, fenced: bool) -> Option<&'static str> {
+        self.hold(room, now, fenced, true)
+    }
+
+    /// Whether `room` is to be on, and whether it is only because it has waited for so long.
+    pub(super) fn may_send(&self, room: &RoomId, now: Instant, fenced: bool) -> Option<bool> {
+        let is_ready = self.queue(room).0 == Queue::Ready;
+        let may = is_ready && self.hold(room, now, fenced, true).is_none();
+        may.then(|| match self.on(room) {
+            Some((_, long)) => long,
+            None => self.hold(room, now, fenced, false).is_some(),
+        })
+    }
+
+    /// Whether `room` waits only for the time being: something waits there, and it is neither
+    /// stopped nor after a failure.
+    pub(super) fn is_free_but_for_news(&self, room: &RoomId, now: Instant, fenced: bool) -> bool {
+        let is_ready = self.queue(room).0 == Queue::Ready;
+        let hold = self.hold(room, now, fenced, true);
+        is_ready && matches!(hold, None | Some("down" | "list" | "people"))
+    }
+
+    /// The rooms whose people are to be asked for now.
+    pub(super) fn to_ask_for(
+        &self,
+        rooms: &[OwnedRoomId],
+        now: Instant,
+        fenced: bool,
+    ) -> [Vec<OwnedRoomId>; 2] {
+        let session = self.session();
+        [People::Devices, People::Members].map(|people| {
+            let is_to = |room: &&OwnedRoomId| {
+                self.queue(room).0 == Queue::Ready
+                    && self.hold(room, now, fenced, !self.has_waited_long_enough(room))
+                        == Some("people")
+                    && self.seen_to(room, people, now, &session) == (false, false)
+            };
+            rooms.iter().filter(is_to).cloned().collect()
+        })
+    }
+
+    /// The rooms whose queues are to be looked into now, if anybody is to look.
+    pub(super) fn to_look_at(
+        &self,
+        rooms: &[OwnedRoomId],
+        now: Instant,
+        fenced: bool,
+    ) -> Vec<OwnedRoomId> {
+        let session = self.session();
+        if session.over || session.paused || fenced || self.is_looking(now) {
+            return Vec::new();
+        }
+        let is_to = |room: &&OwnedRoomId| {
+            // The last time that somebody knew it is on: when it went on, or by a look since.
+            let is_old = self.on(room).is_some_and(|(on, _)| {
+                let looks = self.looks().into_iter().filter(|(asked, _)| {
+                    matches!(&self.history[*asked].1, Event::Asked(Question::Waiting { rooms, .. }) if rooms.contains(room))
+                });
+                let looks = looks.filter_map(|(asked, heard)| match &self.history[heard].1 {
+                    // (Unless there were news of it in between.)
+                    Event::Heard(Input::Waiting { found: Some(_), .. }) => {
+                        self.has_no_news(room, asked, heard).then_some(heard)
+                    }
+                    _ => None,
+                });
+                let seen = looks.max().unwrap_or(0).max(on);
+                now >= self.history[seen].0 + LOOK
+            });
+            self.queue(room).1 || is_old
+        };
+        rooms.iter().filter(is_to).cloned().collect()
+    }
+
+    fn has_no_news(&self, room: &RoomId, from: usize, to: usize) -> bool {
+        !self.history[from..to].iter().any(|(_, event)| match event {
+            Event::Heard(
+                Input::Wrote(id)
+                | Input::Changed(id)
+                | Input::Failed(id)
+                | Input::Refused(id)
+                | Input::TryAgain(id)
+                | Input::Left(id),
+            ) => id == room,
+            Event::Heard(Input::NewsLost) => true,
+            _ => false,
+        })
+    }
+
+    /// Whether nothing is lost when the room is forgotten.
+    pub(super) fn may_be_forgotten(&self, room: &RoomId, now: Instant) -> bool {
+        let (queue, unsure, _) = self.queue(room);
+        // Whatever is known of its people is asked for once, and not with every message.
+        let session = self.session();
+        let is_seen_to = |people| self.seen_to(room, people, now, &session).0;
+        let is_silent = self.is_silent(session.devices_from, now);
+        let is_known = !is_silent && is_seen_to(People::Devices) || is_seen_to(People::Members);
+        let is_quiet = self
+            .failure(room)
+            .is_none_or(|(at, ..)| now - at >= seconds(120));
+        queue == Queue::Empty && !unsure && !is_known && is_quiet && self.on(room).is_none()
+    }
+
+    fn has_waited_long_enough(&self, room: &RoomId) -> bool {
+        self.on(room).is_some_and(|(_, long)| long)
+    }
+
+    pub(super) fn is_down(&self) -> bool {
+        self.session().down.is_some()
+    }
+
+    /// Whether nobody tells who comes into the rooms.
+    pub(super) fn is_blind(&self) -> bool {
+        self.is_down() || self.session().old.is_some()
+    }
+
+    /// The owner has turned its switches: notes who waits for the sync, the list or its people, and who
+    /// has all of it now.
+    pub(super) fn note_who_waits(&mut self, rooms: &[OwnedRoomId], now: Instant, fenced: bool) {
+        for room in rooms {
+            let waits = self.queue(room).0 == Queue::Ready
+                && matches!(
+                    self.says(room, now, fenced),
+                    Some("down" | "list" | "people")
+                );
+            if waits {
+                self.waits_since.entry(room.clone()).or_insert(now);
+            } else {
+                self.waits_since.remove(room);
+            }
+            if self.has_waited_long_enough(room) && self.hold(room, now, fenced, false).is_none() {
+                self.add(now, Event::HasAll(room.clone()));
+            }
+        }
+    }
+}
