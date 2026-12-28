@@ -113,7 +113,7 @@ impl PreviewJoinRule {
     }
 }
 
-/// Local account membership in a previewed room, if any.
+/// Local account membership in a room that is previewed or was left, if any.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PreviewMembership {
     #[default]
@@ -407,7 +407,7 @@ fn map_join_rule_summary(summary: Option<&JoinRuleSummary>) -> PreviewJoinRule {
     }
 }
 
-fn map_room_state(state: Option<RoomState>) -> PreviewMembership {
+pub(super) fn map_room_state(state: Option<RoomState>) -> PreviewMembership {
     match state {
         Some(RoomState::Joined) => PreviewMembership::Joined,
         Some(RoomState::Invited) => PreviewMembership::Invited,

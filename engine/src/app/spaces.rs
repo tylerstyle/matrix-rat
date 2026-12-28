@@ -277,8 +277,8 @@ impl App {
         self.edit_space(space_id, child.room_id, SpaceEdit::Remove);
     }
 
-    /// Space (or the " suggest " button) on a room of the space: suggested on or off,
-    /// shown at once; the server's answer corrects it if need be.
+    /// Space (or the " suggest " button) on a room of the space: suggested on or off. The
+    /// window says so once the server has it ([`Self::on_space_edited`]).
     pub(super) fn toggle_child_suggested(&mut self) {
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
             return;
@@ -295,16 +295,10 @@ impl App {
         let Some(InfoRow::Child(index)) = info.current() else {
             return;
         };
-        let Some(child) = info
-            .details
-            .as_mut()
-            .and_then(|details| details.space.as_mut())
-            .and_then(|space| space.children.get_mut(index))
-        else {
+        let Some(child) = info.children().get(index) else {
             return;
         };
-        child.suggested = !child.suggested;
-        let (child_id, on) = (child.room_id.clone(), child.suggested);
+        let (child_id, on) = (child.room_id.clone(), !child.suggested);
         let space_id = info.room_id.clone();
         self.edit_space(space_id, child_id, SpaceEdit::Suggest(on));
     }
@@ -496,6 +490,9 @@ impl App {
                 SpaceEdit::Suggest(_) => "Saving…",
             };
             info.wait_for(Pending::Space(request), busy);
+            if let SpaceEdit::Suggest(_) = edit {
+                info.suggested.insert(child_id.clone(), request);
+            }
         }
         self.manage(ManageCmd::EditSpace {
             request,
@@ -515,7 +512,15 @@ impl App {
     ) {
         // Only the view that asked takes the answer; any other just hears of it.
         let asked = match &mut self.modal {
-            Some(Modal::RoomInfo(info)) => info.answered(Pending::Space(request)),
+            Some(Modal::RoomInfo(info)) => {
+                // What the server took is so in any window on this space.
+                if let SpaceEdit::Suggest(on) = edit
+                    && info.room_id == space_id
+                {
+                    info.suggest(request, child_id, on, result.is_ok());
+                }
+                info.answered(Pending::Space(request))
+            }
             _ => false,
         };
         let result = result.map(|()| self.space_edit_text(space_id, child_id, edit));
@@ -535,7 +540,7 @@ impl App {
             (Ok(done), None) => self.show_toast(done),
             (Err(error), Some(info)) => {
                 info.error = Some(error);
-                // What was shown ahead of the answer is not true; look again.
+                // The space may have changed since the window was opened; look again.
                 let room_id = info.room_id.clone();
                 self.manage(ManageCmd::Info { room_id });
             }
@@ -1233,13 +1238,106 @@ mod tests {
     }
 
     #[test]
-    fn suggested_is_shown_at_once_and_late_answers_touch_only_who_asked() {
+    fn suggested_is_shown_once_the_server_has_it() {
+        let (mut app, mut terminal, mut commands) = connected();
+        with_space_info(&mut app, &mut commands, true);
+        select(&mut app, InfoRow::Child(0));
+        let shown = |app: &mut App, terminal: &mut Terminal<TestBackend>, on: bool| {
+            assert_eq!(info(app).children()[0].suggested, on);
+            let screen = screen(app, terminal);
+            let row = screen.lines().find(|line| line.contains("› Rats"));
+            assert_eq!(row.unwrap().contains("suggested"), on, "{screen}");
+        };
+        let edited = |app: &App, on, result: Result<(), &str>| ManageEvent::SpaceEdited {
+            request: last_request(app),
+            space_id: SPACE.into(),
+            child_id: RATS.into(),
+            edit: SpaceEdit::Suggest(on),
+            result: result.map_err(str::to_owned),
+        };
+        // Offline nothing is sent, so nothing changes.
+        app.session_restarting = true;
+        app.on_event(key(KeyCode::Char(' ')));
+        assert!(sent(&mut commands).is_empty());
+        let toast = app.toast.take().unwrap().0;
+        assert!(toast.starts_with("Not connected"), "{toast}");
+        shown(&mut app, &mut terminal, false);
+        app.session_restarting = false;
+
+        for on in [true, false] {
+            // Asked for, and not taken: it stays as it was.
+            app.on_event(key(KeyCode::Char(' ')));
+            let asked = described(&mut commands);
+            assert!(asked[0].ends_with(&format!("Suggest({on}))")), "{asked:?}");
+            assert_eq!(info(&app).busy, Some("Saving…"));
+            shown(&mut app, &mut terminal, !on);
+            let no = edited(&app, on, Err("Could not suggest the room"));
+            answer(&mut app, no);
+            let error = info(&app).error.as_deref();
+            assert_eq!(error, Some("Could not suggest the room"));
+            shown(&mut app, &mut terminal, !on);
+            sent(&mut commands);
+            // Taken.
+            app.on_event(key(KeyCode::Char(' ')));
+            shown(&mut app, &mut terminal, !on);
+            let yes = edited(&app, on, Ok(()));
+            answer(&mut app, yes);
+            assert!(info(&app).error.is_none());
+            shown(&mut app, &mut terminal, on);
+            sent(&mut commands);
+        }
+    }
+
+    /// Suggested, the window closed and opened again, and no longer suggested there: the
+    /// answer to the first comes last.
+    #[test]
+    fn an_older_answer_does_not_turn_suggested_back() {
+        for taken in [true, false] {
+            let (mut app, _terminal, mut commands) = connected();
+            let edited = |request, on, result: Result<(), &str>| ManageEvent::SpaceEdited {
+                request,
+                space_id: SPACE.into(),
+                child_id: RATS.into(),
+                edit: SpaceEdit::Suggest(on),
+                result: result.map_err(str::to_owned),
+            };
+            with_space_info(&mut app, &mut commands, true);
+            select(&mut app, InfoRow::Child(0));
+            app.on_event(key(KeyCode::Char(' ')));
+            let first = last_request(&app);
+            sent(&mut commands);
+            app.on_event(key(KeyCode::Esc));
+            assert!(app.modal.is_none());
+
+            with_space_info(&mut app, &mut commands, true);
+            if let Some(Modal::RoomInfo(info)) = &mut app.modal {
+                let space = info.details.as_mut().unwrap().space.as_mut();
+                space.unwrap().children[0].suggested = true;
+            }
+            select(&mut app, InfoRow::Child(0));
+            app.on_event(key(KeyCode::Char(' ')));
+            let asked = described(&mut commands);
+            assert!(asked[0].ends_with("Suggest(false))"), "{asked:?}");
+            let second = last_request(&app);
+            assert_ne!(first, second);
+            if taken {
+                answer(&mut app, edited(second, false, Ok(())));
+                assert!(!info(&app).children()[0].suggested);
+            } else {
+                answer(&mut app, edited(second, false, Err("Could not do it")));
+            }
+            answer(&mut app, edited(first, true, Ok(())));
+            assert_eq!(info(&app).children()[0].suggested, !taken);
+        }
+    }
+
+    #[test]
+    fn late_answers_touch_only_who_asked() {
         let (mut app, _terminal, mut commands) = connected();
         with_space_info(&mut app, &mut commands, true);
         select(&mut app, InfoRow::Child(0));
         app.on_event(key(KeyCode::Char(' ')));
         let request = last_request(&app);
-        assert!(info(&app).children()[0].suggested);
         assert_eq!(
             described(&mut commands),
             [format!(

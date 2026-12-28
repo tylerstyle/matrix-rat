@@ -6,9 +6,10 @@ use matrix_sdk::ruma::{OwnedRoomId, RoomId};
 use serde_json::{Value, json};
 
 use super::{OLDER, back_from};
+use crate::matrix::PreviewMembership;
 use crate::matrix::left::LeftRooms;
 use crate::matrix::manage::tests::{commands, next_manage};
-use crate::matrix::manage::{ManageCmd, ManageEvent};
+use crate::matrix::manage::{ManageCmd, ManageEvent, head};
 use crate::matrix::spaces::fake::{self, Reply};
 
 mod server;
@@ -45,6 +46,10 @@ fn replaced_by(next: &str) -> Value {
 #[derive(Debug)]
 struct After {
     told: Vec<Result<(), String>>,
+    /// What we were in each of them.
+    was: Vec<PreviewMembership>,
+    /// Whether the window on each said before that older versions of it go along.
+    warned: Vec<bool>,
     /// The rooms that the server was asked to let us out of, in that order, and those that it was
     /// asked to forget.
     left: Vec<String>,
@@ -79,14 +84,25 @@ async fn leaves(
     let known = LeftRooms::default();
     let (manager, mut events) = commands(&client, &known).await;
     let mut manager = manager.with_crypto(inside);
+    let settings = client.notification_settings().await;
+    let mut warned = Vec::new();
+    for room in leave {
+        let room = client.get_room(<&RoomId>::try_from(*room).unwrap());
+        let details = head(&room.unwrap(), &settings, None, None, &[]).await;
+        warned.push(details.older_rooms);
+    }
     for room in leave {
         let room_id = (*room).to_owned();
         manager.handle(ManageCmd::Leave { room_id });
     }
-    let mut told = Vec::new();
+    let (mut told, mut was) = (Vec::new(), Vec::new());
     while told.len() < leave.len() {
-        if let ManageEvent::Left { result, .. } = next_manage(&mut events).await {
+        if let ManageEvent::Left {
+            result, was: there, ..
+        } = next_manage(&mut events).await
+        {
             told.push(result);
+            was.push(there);
         }
     }
     manager.stop();
@@ -102,6 +118,8 @@ async fn leaves(
     };
     After {
         told,
+        was,
+        warned,
         left: asked("/leave"),
         forgotten: asked("/forget").into_iter().collect(),
         stay: ids_that(&|id| {
@@ -119,14 +137,16 @@ fn as_usual(_room: &str) -> Option<Reply> {
 /// Whatever the invitation says came before the room, and whatever that room says.
 #[tokio::test]
 async fn declining_an_invitation_or_taking_a_request_back_is_about_that_room_alone() {
-    for (was, room) in [
-        ("invite", fake::invited(false)),
-        ("knock", fake::knocked(false)),
+    for (was, room, expected) in [
+        ("invite", fake::invited(false), PreviewMembership::Invited),
+        ("knock", fake::knocked(false), PreviewMembership::Knocked),
     ] {
         for before in [fake::joined(false, vec![]), replaced_by(R1)] {
             let rooms = json!({ was: { R1: after(R0, room.clone()) }, "join": { R0: before } });
             let seen = leaves(&rooms, &[R1], as_usual).await;
             assert_eq!(seen.told, [Ok(())], "{was}");
+            assert_eq!(seen.was, [expected], "{was}");
+            assert_eq!(seen.warned, [false], "{was}");
             assert_eq!(seen.left, [R1], "{was}");
             assert_eq!(seen.forgotten, set([R1]), "{was}");
             assert_eq!(seen.stay, set([R0]), "{was}");
@@ -207,6 +227,8 @@ async fn a_room_takes_the_older_ones_along_as_far_as_each_names_the_one_after_it
         stay.retain(|room| !goes.contains(&room.as_str()));
         let seen = leaves(&rooms, &goes[..1], as_usual).await;
         assert_eq!(seen.told, [Ok(())], "{what}");
+        assert_eq!(seen.was, [PreviewMembership::Joined], "{what}");
+        assert_eq!(seen.warned, [goes.len() > 1], "{what}");
         assert_eq!(seen.left, goes, "{what}");
         let goes: BTreeSet<String> = goes.iter().map(|&room| room.to_owned()).collect();
         assert_eq!(seen.stay, stay, "{what}");

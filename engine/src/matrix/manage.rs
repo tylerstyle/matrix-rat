@@ -36,6 +36,7 @@ use tokio::sync::{Notify, watch};
 use super::MatrixEvent;
 use super::access::{KnownRules, RoomAllow, RoomGuestAccess};
 use super::crypto_handle::CryptoHandle;
+use super::directory::{PreviewMembership, map_room_state};
 use super::invite::{Asked, Doubt, InviteFailed, PastMessages, PastShared};
 use super::on_server;
 use super::own_lists::DirectChats;
@@ -593,6 +594,9 @@ pub enum ManageEvent {
     NoDirectChat { request: u64, user_id: String },
     Left {
         room_id: String,
+        /// What we were in the room when that began: an invitation is declined, and a request
+        /// to join withdrawn.
+        was: PreviewMembership,
         result: Result<(), String>,
     },
     Done {
@@ -1110,6 +1114,8 @@ pub struct RoomDetails {
     pub space: Option<SpaceDetails>,
     /// The room was closed with a tombstone (upgraded, or replaced otherwise).
     pub tombstoned: bool,
+    /// Whoever leaves the room leaves older versions of it, too (see `leaving::older_rooms`).
+    pub older_rooms: bool,
     /// The room's version (`"10"`), cleaned for the screen, if known.
     pub version: Option<String>,
     /// The room's permissions (its power levels, or its creation, which names its
@@ -1489,6 +1495,9 @@ impl Manager {
                     left: self.left.clone(),
                 };
                 let room_fail = room_id.clone();
+                let there = RoomId::parse(&room_id).ok();
+                let there = there.and_then(|room_id| client.get_room(&room_id));
+                let was = map_room_state(there.map(|room| room.state()));
                 let limit = Limit::changes(TASK_BUDGET, "you left the room");
                 self.spawn_guarded_task(
                     "manage::leave",
@@ -1496,10 +1505,15 @@ impl Manager {
                     async move {
                         let result = leave(&client, &direct, &leaving, &room_id).await;
                         let result = result.map_err(|err| limit.told(err));
-                        emit(ManageEvent::Left { room_id, result });
+                        emit(ManageEvent::Left {
+                            room_id,
+                            was,
+                            result,
+                        });
                     },
                     ManageEvent::Left {
                         room_id: room_fail,
+                        was,
                         result: Err("Could not leave the room.".to_owned()),
                     },
                 );
@@ -3580,7 +3594,7 @@ async fn head(
     let joined = room.state() == RoomState::Joined;
     let own = room.own_user_id();
     let can = |check: &dyn Fn(&RoomPowerLevels) -> bool| levels.is_some_and(check);
-    let name = super::room_display_name(room);
+    let name = super::names::room_name(room).await;
     let encrypted = if joined {
         on_server::encrypted(room).await
     } else {
@@ -3658,6 +3672,7 @@ async fn head(
         },
         newcomers_read_past,
         tombstoned: room.is_tombstoned(),
+        older_rooms: !leaving::older_rooms(room).is_empty(),
         version: room
             .version()
             .map(|version| truncate(&sanitize_line(version.as_str()), 32)),
@@ -3782,7 +3797,7 @@ async fn joined_ancestor_space_names(
         if space.state() != RoomState::Joined || left.gone(&space) {
             continue;
         }
-        let raw = super::room_display_name(&space);
+        let raw = super::names::room_display_name(&space);
         let name = sanitize_line(raw.trim());
         if crate::text::is_blank(&name) || names.contains(&name) {
             continue;
@@ -6435,7 +6450,9 @@ pub(super) mod tests {
 
     async fn left(events: &mut crate::matrix::MatrixEventRx, wanted: &str) {
         loop {
-            if let ManageEvent::Left { room_id, result } = next_manage(events).await
+            if let ManageEvent::Left {
+                room_id, result, ..
+            } = next_manage(events).await
                 && room_id == wanted
             {
                 result.unwrap();
@@ -6812,7 +6829,10 @@ pub(super) mod tests {
                 room_id: id.clone(),
             });
             loop {
-                if let ManageEvent::Left { room_id, result } = next_manage(&mut events).await {
+                if let ManageEvent::Left {
+                    room_id, result, ..
+                } = next_manage(&mut events).await
+                {
                     assert_eq!(&room_id, id);
                     result.unwrap();
                     break;

@@ -2928,6 +2928,22 @@ mod tests {
             let note = missing_keys_note(&security).unwrap();
             assert!(words(&screen).contains(note), "{screen}");
             assert!(drain(&mut commands).is_empty(), "{what}");
+
+            app.modal = None;
+            app.perform(Action::Doctor);
+            let screen = redraw(&mut app, &mut terminal);
+            assert!(words(&screen).contains(GONE), "{screen}");
+            let Some(Modal::Doctor(doctor)) = &app.modal else {
+                panic!("{what}: no report");
+            };
+            let first = &doctor.report.sections[0];
+            assert_eq!(first.title, "Encryption");
+            let [line] = first.lines.as_slice() else {
+                panic!("{what}: {first:?}");
+            };
+            assert_eq!((line.label, line.value.as_str()), rows[0]);
+            assert_eq!(line.hint.as_deref(), Some(note));
+            assert_eq!(line.level, crate::doctor::Level::Missing);
         }
     }
 

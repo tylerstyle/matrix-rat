@@ -2293,7 +2293,11 @@ impl App {
                     }
                 }
             }
-            ManageEvent::Left { room_id, result } => {
+            ManageEvent::Left {
+                room_id,
+                was,
+                result,
+            } => {
                 let shown = match &mut self.modal {
                     Some(Modal::RoomInfo(info)) if info.room_id == room_id => {
                         info.answered(Pending::Leave);
@@ -2315,10 +2319,7 @@ impl App {
                         if shown {
                             self.close_manage();
                         }
-                        self.show_toast(match name {
-                            Some(name) => format!("Left {name}"),
-                            None => "Left the room".to_owned(),
-                        });
+                        self.show_toast(crate::manage::left_text(was, name.as_deref()));
                     }
                     Err(error) => match &mut self.modal {
                         Some(Modal::RoomInfo(info)) if shown => info.error = Some(error),
@@ -6417,6 +6418,7 @@ mod tests {
             &mut app,
             ManageEvent::Left {
                 room_id: ROOM.into(),
+                was: PreviewMembership::Joined,
                 result: Err("Could not leave: the server could not be reached".into()),
             },
         );
@@ -6429,6 +6431,7 @@ mod tests {
             &mut app,
             ManageEvent::Left {
                 room_id: ROOM.into(),
+                was: PreviewMembership::Joined,
                 result: Ok(()),
             },
         );
@@ -6445,6 +6448,69 @@ mod tests {
             RoomCategory::Person,
         )]));
         assert_eq!(app.room().unwrap().id, CHAT);
+    }
+
+    #[test]
+    fn the_notice_says_declined_of_an_invitation_and_withdrawn_of_a_request_to_join() {
+        use PreviewMembership::{Banned, Invited, Joined, Knocked, None as NotThere};
+        let gave_up = |was, answered: &dyn Fn(&mut App)| {
+            let (mut app, _terminal, mut commands) = connected();
+            app.on_matrix(MatrixEvent::Rooms(vec![
+                summary(ROOM, "Rats", RoomCategory::Room),
+                summary("!inv:example.org", "Party", RoomCategory::Invite),
+                summary("!ask:example.org", "Party", RoomCategory::Knock),
+            ]));
+            let id = match was {
+                Invited => "!inv:example.org",
+                Knocked => "!ask:example.org",
+                Joined | Banned | NotThere => ROOM,
+            };
+            let at = app.rooms.iter().position(|room| room.id == id).unwrap();
+            app.perform(Action::OpenRoom(at));
+            app.perform(Action::LeaveRoom);
+            app.on_event(key(KeyCode::Enter));
+            app.is_seen();
+            app.on_event(key(KeyCode::Enter));
+            assert!(matches!(
+                sent(&mut commands).last(),
+                Some(ManageCmd::Leave { room_id }) if room_id == id
+            ));
+            answered(&mut app);
+            answer(
+                &mut app,
+                ManageEvent::Left {
+                    room_id: id.into(),
+                    was,
+                    result: Ok(()),
+                },
+            );
+            assert!(app.modal.is_none());
+            app.toast.take().unwrap().0
+        };
+        let closes = |app: &mut App| app.on_event(key(KeyCode::Esc));
+        // The window was closed, and the list has dropped the room before the answer came.
+        let gone = |app: &mut App| {
+            app.on_event(key(KeyCode::Esc));
+            app.on_matrix(MatrixEvent::Rooms(Vec::new()));
+        };
+        for (was, named, nameless) in [
+            (Joined, "Left Rats", "Left the room"),
+            (Invited, "Declined Party", "Invitation declined"),
+            (
+                Knocked,
+                "Join request withdrawn: Party",
+                "Join request withdrawn",
+            ),
+            // Out of it already, as from another device.
+            (NotThere, "Left Rats", "Left the room"),
+            (Banned, "Left Rats", "Left the room"),
+        ] {
+            assert_eq!(gave_up(was, &|_| {}), named);
+            assert_eq!(gave_up(was, &closes), named);
+            assert_eq!(gave_up(was, &gone), nameless);
+            // A name that shows nothing is none.
+            assert_eq!(crate::manage::left_text(was, Some("\u{200b}")), nameless);
+        }
     }
 
     #[test]
@@ -7149,6 +7215,7 @@ mod tests {
             &mut app,
             ManageEvent::Left {
                 room_id: CHAT.into(),
+                was: PreviewMembership::Joined,
                 result: Ok(()),
             },
         );
@@ -7359,6 +7426,7 @@ mod tests {
             &mut app,
             ManageEvent::Left {
                 room_id: leaving,
+                was: PreviewMembership::Joined,
                 result: Ok(()),
             },
         );
@@ -7706,6 +7774,115 @@ mod tests {
         );
         app.on_event(key(KeyCode::Enter));
         assert_eq!(sent(&mut commands).len(), 1);
+    }
+
+    /// The words in the window of `screen`, whose lines wrap: of each line the longest part.
+    fn in_the_window(screen: &str) -> String {
+        let lines = screen.lines().map(|line| {
+            let parts = line.split('│').map(str::trim);
+            parts.max_by_key(|part| part.chars().count()).unwrap_or("")
+        });
+        let words: Vec<&str> = lines.flat_map(str::split_whitespace).collect();
+        words.join(" ")
+    }
+
+    /// `/leave` asks before the room's details are there: an Enter that answers that does not
+    /// leave older versions of which nothing was said.
+    #[test]
+    fn a_question_to_leave_is_asked_again_when_older_versions_turn_out_to_go_along() {
+        const OLDER: &str = "· its older versions are left, too ·";
+        for older_rooms in [false, true] {
+            let clock = GivenClock::start();
+            let (mut app, mut terminal, mut commands) = connected();
+            app.focus = Pane::Composer;
+            app.composer.set_text("/leave");
+            app.on_event(key(KeyCode::Enter));
+            assert!(matches!(
+                sent(&mut commands).as_slice(),
+                [ManageCmd::Info { .. }]
+            ));
+            let words = in_the_window(&screen(&mut app, &mut terminal));
+            assert!(words.contains("again to leave, Esc to stay"), "{words}");
+            assert!(!words.contains(OLDER), "{words}");
+            let details = RoomDetails {
+                older_rooms,
+                ..details()
+            };
+            answer(
+                &mut app,
+                ManageEvent::Info {
+                    room_id: ROOM.into(),
+                    result: Ok(Box::new(details)),
+                },
+            );
+            screen(&mut app, &mut terminal);
+            clock.pass(GUARD);
+            app.on_event(key(KeyCode::Enter));
+            // Where nothing else is left than was said, that was the answer.
+            assert_eq!(sent(&mut commands).len(), usize::from(!older_rooms));
+            if older_rooms {
+                let words = in_the_window(&screen(&mut app, &mut terminal));
+                assert!(words.contains(OLDER), "{words}");
+                assert_eq!(app.window_asks(), Some(About::Row(Confirm::Leave)));
+                app.on_event(key(KeyCode::Enter));
+                assert!(matches!(
+                    sent(&mut commands).as_slice(),
+                    [ManageCmd::Leave { .. }]
+                ));
+            }
+        }
+    }
+
+    /// Only where there are such versions, and whole in the smallest window.
+    #[test]
+    fn the_question_before_leaving_says_that_older_versions_go_along() {
+        const OLDER: &str = "· its older versions are left, too ·";
+        for (width, height) in [(41, 12), (80, 24)] {
+            for (older_rooms, space) in [(false, false), (true, false), (false, true), (true, true)]
+            {
+                let (mut app, _terminal, mut commands) = connected();
+                with_info(&mut app, &mut commands);
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                if let Some(Modal::RoomInfo(info)) = &mut app.modal {
+                    info.space = space;
+                }
+                let details = RoomDetails {
+                    older_rooms,
+                    ..details()
+                };
+                answer(
+                    &mut app,
+                    ManageEvent::Info {
+                        room_id: ROOM.into(),
+                        result: Ok(Box::new(details)),
+                    },
+                );
+                if let Some(Modal::RoomInfo(info)) = &mut app.modal {
+                    info.select(InfoRow::Leave);
+                }
+                screen(&mut app, &mut terminal);
+                app.on_event(key(KeyCode::Enter));
+                let text = screen(&mut app, &mut terminal);
+                let what = format!("{width}x{height}, {older_rooms}, {space}: {text}");
+                assert_eq!(
+                    app.window_asks(),
+                    Some(About::Row(Confirm::Leave)),
+                    "{what}"
+                );
+                let words = in_the_window(&text);
+                assert!(
+                    words.contains("Enter again to leave, Esc to stay ·"),
+                    "{what}"
+                );
+                assert_eq!(words.contains(OLDER), older_rooms, "{what}");
+                let more = if space {
+                    "the rooms in it are not left"
+                } else {
+                    "this device forgets the room"
+                };
+                assert!(words.contains(more), "{what}");
+            }
+        }
     }
 
     #[test]

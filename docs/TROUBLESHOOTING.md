@@ -12,6 +12,9 @@ understand. There are two ways to ask:
 - In a shell: `matrix-rat doctor`. It needs no login, and also works while matrix-rat runs. Run it in the terminal you use, since it asks
   that terminal what it can do.
 
+In the app, the report begins with **Encryption** when others cannot encrypt for this device. What to do then is
+[here](ENCRYPTION.md#when-the-server-lost-this-devices-keys).
+
 Lines marked `!` need seeing to. `~` marks a limit worth knowing. Nothing private is in the report: no account, server, room, path or
 file name. So you can paste it into a bug report.
 

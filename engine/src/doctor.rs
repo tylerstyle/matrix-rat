@@ -16,10 +16,12 @@
 #[cfg(not(target_family = "wasm"))]
 mod here;
 
+use crate::action::Action;
 use crate::config::ImageMode;
 use crate::images::{Graphics, Protocol};
-use crate::keymap::Keymap;
-use crate::matrix::SecretStoreMode;
+use crate::input::{KeyCode, KeyEvent, KeyModifiers};
+use crate::keymap::{Context, Keymap};
+use crate::matrix::{SecretStoreMode, Security};
 use crate::notify::NotifyMode;
 use crate::platform::Platform;
 
@@ -91,6 +93,8 @@ pub struct Facts {
     /// The terminal tells `Shift-Enter` from `Enter` (the kitty keyboard protocol);
     /// `None`: the terminal was not asked.
     pub keyboard_enhanced: Option<bool>,
+    /// What it means for the bound keys when it does not ([`enter_here`]).
+    pub enter_here: String,
     /// The terminal has said that its window went to the front or behind; `None` on
     /// the command line, where nothing listens for that.
     pub focus_reports: Option<bool>,
@@ -137,6 +141,9 @@ pub struct Facts {
     pub secret_store: SecretStoreMode,
     /// The theme in use comes from a file of the user's own (never named here).
     pub own_theme: bool,
+    /// How this device stands with its account; `None` where no session is asked
+    /// (`matrix-rat doctor` needs no login), and before it is known.
+    pub security: Option<Security>,
     /// The key preset, and whether it is edited (`Keymap::preset_summary`).
     pub key_preset: String,
     pub key_problems: usize,
@@ -258,6 +265,7 @@ impl Facts {
             multiplexer: false,
             ssh: false,
             keyboard_enhanced: None,
+            enter_here: String::new(),
             focus_reports: None,
             mouse: true,
             image_mode: ImageMode::Auto,
@@ -284,6 +292,7 @@ impl Facts {
             editor_set: false,
             secret_store: SecretStoreMode::File,
             own_theme: false,
+            security: None,
             key_preset: String::new(),
             key_problems: 0,
             unbound: Vec::new(),
@@ -409,6 +418,42 @@ pub fn unbound_with_voice(
         }
     }
     out
+}
+
+/// What becomes of the keys bound in the message box in a terminal without the extended
+/// keyboard, where `Enter` with Shift or Ctrl comes as `Enter` alone: which of them that takes
+/// away, and what makes a new line all the same.
+pub fn enter_here(keymap: &Keymap) -> String {
+    let unheard = KeyModifiers::SHIFT | KeyModifiers::CONTROL;
+    let does = |code, mods| keymap.lookup(Context::Composer, KeyEvent::new(code, mods));
+    let enter = does(KeyCode::Enter, KeyModifiers::NONE);
+    let mut lost = Vec::new();
+    let mut new_line = None;
+    for key in keymap.bindings() {
+        if !matches!(key.context, Context::Composer | Context::Global)
+            || does(key.code, key.mods) != Some(key.action)
+        {
+            continue;
+        }
+        let label = key.label.as_ref();
+        if key.code == KeyCode::Enter && key.mods.intersects(unheard) {
+            if !key.mods.contains(KeyModifiers::ALT)
+                && Some(key.action) != enter
+                && !lost.contains(&label)
+            {
+                lost.push(label);
+            }
+        } else if key.action == Action::Newline {
+            new_line.get_or_insert(label);
+        }
+    }
+    let lost = if lost.is_empty() {
+        "Enter with Shift or Ctrl comes as Enter here".to_owned()
+    } else {
+        format!("{} cannot be told from Enter here", join_and(&lost))
+    };
+    let new_line = new_line.unwrap_or("Line break in the command palette");
+    format!("{lost}; {new_line} makes a new line")
 }
 
 /// The `secret_store` setting as it is written in the config.
@@ -552,6 +597,9 @@ impl Report {
             Platform::Terminal => vec![terminal(facts), pictures(facts), desktop(facts)],
             Platform::Browser => vec![browser(facts)],
         };
+        if let Some(gone) = facts.security.as_ref().and_then(encryption) {
+            sections.insert(0, gone);
+        }
         if let Some(measured) = facts.caches.as_ref() {
             sections.push(caches(facts.platform, measured));
         }
@@ -694,6 +742,21 @@ fn browser(facts: &Facts) -> Section {
     }
 }
 
+/// That nobody can encrypt for this device, in the words of the encryption settings. (What
+/// else there is to say of the encryption, they say: this is what is broken.)
+fn encryption(security: &Security) -> Option<Section> {
+    use crate::verify::{Standing, describe, missing_keys_note};
+    if security.standing() != Standing::OwnKeysGone {
+        return None;
+    }
+    let [(label, value), ..] = describe(security);
+    let note = missing_keys_note(security)?;
+    Some(Section {
+        title: "Encryption",
+        lines: vec![with(label, value, Level::Missing, note)],
+    })
+}
+
 fn terminal(facts: &Facts) -> Section {
     let mut lines = vec![fine("matrix-rat", version_value(facts))];
     if let Some(build) = &facts.build {
@@ -729,12 +792,7 @@ fn terminal(facts: &Facts) -> Section {
     });
     lines.push(match facts.keyboard_enhanced {
         Some(true) => fine("Keyboard", "extended"),
-        Some(false) => with(
-            "Keyboard",
-            "basic",
-            Level::Note,
-            "Shift-Enter cannot be told from Enter here; Alt-Enter makes a new line",
-        ),
+        Some(false) => with("Keyboard", "basic", Level::Note, &facts.enter_here),
         None => with("Keyboard", "not asked", Level::Note, NOT_ASKED),
     });
     lines.push(match facts.text_sizing {
@@ -1376,6 +1434,7 @@ pub(crate) fn sample() -> Facts {
         multiplexer: false,
         ssh: false,
         keyboard_enhanced: Some(true),
+        enter_here: enter_here(&Keymap::default()),
         focus_reports: Some(true),
         mouse: true,
         image_mode: ImageMode::Auto,
@@ -1411,6 +1470,7 @@ pub(crate) fn sample() -> Facts {
         editor_set: true,
         secret_store: SecretStoreMode::File,
         own_theme: false,
+        security: None,
         key_preset: "default".to_owned(),
         key_problems: 0,
         unbound: Vec::new(),
@@ -1914,6 +1974,50 @@ mod tests {
         assert!(!has_line(&report, "Window focus reports"));
         // Nothing is missing for that: it was only not looked at.
         assert_eq!(report.missing(), 0);
+    }
+
+    #[test]
+    fn a_basic_keyboard_is_told_with_the_keys_that_are_bound() {
+        for (keys, says) in [
+            (
+                "",
+                "Shift-Enter cannot be told from Enter here; Alt-Enter makes a new line",
+            ),
+            (
+                "newline = [\"ctrl-n\", \"shift-enter\"]",
+                "Shift-Enter cannot be told from Enter here; Ctrl-N makes a new line",
+            ),
+            (
+                "newline = \"shift-enter\"",
+                "Shift-Enter cannot be told from Enter here; Line break in the command palette \
+                 makes a new line",
+            ),
+            (
+                "newline = \"ctrl-n\"",
+                "Enter with Shift or Ctrl comes as Enter here; Ctrl-N makes a new line",
+            ),
+            // The other way round it is the sending that takes a key which is not told.
+            (
+                "newline = \"enter\"\nsend = \"ctrl-enter\"",
+                "Ctrl-Enter cannot be told from Enter here; Enter makes a new line",
+            ),
+            // With Alt it comes as something else, and what sends just as Enter loses nothing.
+            (
+                "newline = [\"alt-shift-enter\", \"f9\"]\nsend = [\"enter\", \"ctrl-enter\"]",
+                "Enter with Shift or Ctrl comes as Enter here; F9 makes a new line",
+            ),
+        ] {
+            let config = Config::parse(&format!("[keys.composer]\n{keys}\n")).unwrap();
+            let (keymap, problems) = Keymap::from_config(&config);
+            assert!(problems.is_empty(), "{keys}: {problems:?}");
+            let mut facts = kitty_desktop();
+            facts.enter_here = enter_here(&keymap);
+            facts.keyboard_enhanced = Some(false);
+            let report = Report::new(&facts);
+            let keyboard = line(&report, "Keyboard");
+            assert_eq!(keyboard.hint.as_deref(), Some(says), "{keys}");
+            assert_eq!(keyboard.level, Level::Note);
+        }
     }
 
     #[test]

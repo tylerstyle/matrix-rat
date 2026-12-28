@@ -703,6 +703,12 @@ pub struct SidebarState {
 }
 
 impl SidebarState {
+    /// Whether the filter is being typed into: it has text, or was opened for some. The
+    /// letters are the filter's then, and else the list's.
+    pub(crate) fn typing_in_filter(&self) -> bool {
+        self.filter_opened || !self.filter.is_empty()
+    }
+
     /// The session ended: what was looked for in the list, and the place in it, are not the
     /// next one's. The look of the list stays.
     fn reset_session(&mut self) {
@@ -8960,6 +8966,17 @@ impl App {
         }
     }
 
+    /// What `key` is bound to where the focus is, if to anything. A letter or another character
+    /// is text while the room list's filter is typed into, as it always is in the message box.
+    fn bound_key(&self, key: KeyEvent) -> Option<Action> {
+        let (code, mods) = keymap::normalize(key);
+        let character = mods.is_empty() && matches!(code, KeyCode::Char(_));
+        if character && self.focus == Pane::Sidebar && self.sidebar.typing_in_filter() {
+            return None;
+        }
+        self.keymap.lookup(self.focus_context(), key)
+    }
+
     /// Whether this key has a meaning in the current screen on [`self.platform`], so the
     /// browser shell should call `preventDefault` and hand it to [`Self::on_event`]
     /// instead of leaving it to the browser (docs/developers/WEB-PHASE-2.md §2, "Keys and mouse").
@@ -8982,7 +8999,6 @@ impl App {
         {
             return true;
         }
-        let context = self.focus_context();
         if let Some(modal) = &self.modal {
             // The other chords with an arrow or the like are the browser's.
             let moves = matches!(code, KeyCode::Char(_)) && self.list_move(key).is_some();
@@ -9063,7 +9079,7 @@ impl App {
                 || !self.attachments().is_empty()
                 || Action::Quit.available_on(self.platform);
         }
-        if let Some(action) = self.keymap.lookup(context, key) {
+        if let Some(action) = self.bound_key(key) {
             return action.available_with_voice(self.platform, self.browser_voice_enabled());
         }
         match self.focus {
@@ -9205,7 +9221,7 @@ impl App {
             self.cancel_pending_jump();
             return;
         }
-        if let Some(mut action) = self.keymap.lookup(context, key) {
+        if let Some(mut action) = self.bound_key(key) {
             // The key bar's `↵` is Enter, but where Enter would send from the message box
             // it does what the phone keyboard's Enter does there: a line break, unless
             // "Enter on phones" says send. Everything before this step (a popup, a
@@ -11243,6 +11259,70 @@ mod tests {
         app.on_event(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL));
         assert_eq!(app.compose_mode, ComposeMode::Normal);
         assert!(app.composer.is_empty());
+    }
+
+    #[test]
+    fn a_letter_is_text_while_the_room_filter_is_typed_into_whatever_it_is_bound_to() {
+        const LETTERS: &str = "jkgGGli/??";
+        let vim = "preset = \"vim\"\n";
+        let own = "[keys.global]\nfocus_composer = \"j\"\n[keys.sidebar]\nsidebar_up = \"k\"\n";
+        let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        for keys in [vim, own] {
+            let config = crate::config::Config::parse(keys).unwrap();
+            let (mut app, mut terminal, mut commands) = connected();
+            app.keymap = Keymap::from_config(&config).0;
+            let list = |app: &mut App| {
+                app.set_focus(Pane::Composer);
+                app.sidebar.filter.clear();
+                app.set_focus(Pane::Sidebar);
+            };
+            type Opens<'a> = &'a dyn Fn(&mut App, &mut Terminal<TestBackend>);
+            let open: [(&str, Opens); 3] = [
+                ("", &|app, _| app.perform(Action::FocusRoomFilter)),
+                ("", &|app, terminal| {
+                    redraw(app, terminal);
+                    let (column, row) = find(terminal, "type to filter");
+                    app.on_event(click(column, row));
+                }),
+                // A letter that the list has no use for opens it, too.
+                ("e", &|app, _| app.on_event(key(KeyCode::Char('e')))),
+            ];
+            for (before, open) in open {
+                list(&mut app);
+                open(&mut app, &mut terminal);
+                // (With Shift and without, as a terminal and a browser hand them over.)
+                let mut shift = false;
+                for letter in LETTERS.chars() {
+                    shift = "G?".contains(letter) && !shift;
+                    let mut letter = press(KeyCode::Char(letter));
+                    if shift {
+                        letter.modifiers = KeyModifiers::SHIFT;
+                    }
+                    // (A browser hands it over all the same.)
+                    assert!(app.binds(letter), "{letter:?}");
+                    app.on_event(InputEvent::Key(letter));
+                }
+                assert_eq!(app.sidebar.filter.as_str(), format!("{before}{LETTERS}"));
+                assert_eq!(app.focus, Pane::Sidebar);
+                assert!(app.modal.is_none() && !app.help_open);
+                // The other keys do what they always do.
+                assert!(app.binds(press(KeyCode::Down)));
+                app.on_event(key_mod(KeyCode::Char('2'), KeyModifiers::ALT));
+                assert_eq!(app.focus, Pane::Timeline);
+            }
+            // Emptied, it gives the letters back to the list.
+            list(&mut app);
+            type_text(&mut app, "e");
+            app.on_event(key(KeyCode::Esc));
+            assert!(app.binds(press(KeyCode::Char('j'))));
+            app.sidebar.cursor = 1;
+            app.on_event(key(KeyCode::Char('k')));
+            assert_eq!(app.sidebar.cursor, 0);
+            assert!(app.sidebar.filter.is_empty());
+            app.on_event(key(KeyCode::Char('?')));
+            assert!(app.help_open);
+            drop(commands_sent(&mut commands));
+        }
     }
 
     #[test]

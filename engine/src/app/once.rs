@@ -63,7 +63,7 @@ impl App {
     pub(super) fn goes_on(&self, key: KeyEvent) -> bool {
         // (The arrow that leads from the message box to the messages goes on through these.)
         if self.moved_by == Some((key.code, key.modifiers)) {
-            let bound = self.keymap.lookup(self.focus_context(), key);
+            let bound = self.bound_key(key);
             return self.enter_place() == Place::Pane(self.focus)
                 && !self.video_open()
                 && bound.is_some_and(Action::goes_on_while_held);

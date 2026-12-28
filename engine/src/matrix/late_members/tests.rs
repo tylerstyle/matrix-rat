@@ -228,6 +228,50 @@ async fn who_went_is_gone_from_the_list_the_next_message_is_encrypted_for() {
     assert_eq!(lists_asked_for(&server), 2);
 }
 
+/// What somebody is told who waits for it: the room, once somebody was saved, and not before.
+#[tokio::test]
+async fn who_waits_is_told_at_once_of_a_room_whose_people_changed() {
+    let (_server, room, late) = stage(true, 2, |_| {
+        fake::Reply::Json(list(&[(fake::ME, "join"), (BOB, "join")]))
+    })
+    .await;
+    let waits = tokio::spawn({
+        let late = late.clone();
+        async move { late.saved().await }
+    });
+    // Bob is in the store as the answer tells of him: there is nothing to save.
+    hear(&late, &room, &answer(&[member_event(BOB, "join")], &[])).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!waits.is_finished());
+    hear(&late, &room, &answer(&[member_event(EVE, "invite")], &[])).await;
+    let told = tokio::time::timeout(Duration::from_secs(10), waits).await;
+    let told = told.expect("nobody was told").unwrap();
+    assert_eq!(told.rooms, HashSet::from([room.room_id().to_owned()]));
+    assert!(!told.others);
+    // Told once.
+    assert!(late.known().saved.rooms.is_empty());
+}
+
+/// So many rooms are remembered and no more, but whoever asks hears that there were others.
+#[tokio::test]
+async fn a_room_too_many_is_told_as_another_one() {
+    let (_server, room, late) =
+        stage(true, 1, |_| fake::Reply::Json(list(&[(fake::ME, "join")]))).await;
+    let rooms = (0..ROOMS).map(|n| format!("!r{n}:localhost").try_into().unwrap());
+    late.known().saved.rooms = rooms.collect();
+    for (person, told) in [(BOB, (ROOMS, true)), (EVE, (1, false))] {
+        hear(
+            &late,
+            &room,
+            &answer(&[member_event(person, "invite")], &[]),
+        )
+        .await;
+        let saved = tokio::time::timeout(Duration::from_secs(10), late.saved()).await;
+        let saved = saved.expect("nobody was told");
+        assert_eq!((saved.rooms.len(), saved.others), told);
+    }
+}
+
 /// The list was asked for before bob came, a message waits for it, and it arrives after him.
 /// The next message has a new one asked for: from the old one the SDK does not know that it is to
 /// follow bob's devices, and would ask for them with each message.

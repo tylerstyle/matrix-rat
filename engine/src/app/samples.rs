@@ -1044,6 +1044,7 @@ samples! {
     }];
     Left => |_| vec![ManageEvent::Left {
         room_id: text(OTHER_ROOM),
+        was: PreviewMembership::Joined,
         result: Err(text("The server did not answer")),
     }];
     Done => |asked| vec![ManageEvent::Done {

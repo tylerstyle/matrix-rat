@@ -403,9 +403,7 @@ impl App {
                 ) || (target == LineTarget::RoomFilter && self.sidebar.filter_active),
                 one_row: field.is_message(),
                 place: match target {
-                    LineTarget::RoomFilter
-                        if field.as_str().is_empty() && !self.sidebar.filter_opened =>
-                    {
+                    LineTarget::RoomFilter if !self.sidebar.typing_in_filter() => {
                         TextPlace::RoomList
                     }
                     LineTarget::RoomFilter => TextPlace::RoomFilter,
