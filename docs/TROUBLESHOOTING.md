@@ -34,7 +34,7 @@ file name. So you can paste it into a bug report.
 | **`matrix-rat is already running with profile …`** | It is open in another window, or `matrix-rat serve` runs on that profile. For a second account use [another profile](SETTINGS.md#several-accounts). |
 | **A message cannot be decrypted** | It says why. See [Encryption](ENCRYPTION.md#in-place-of-a-message). |
 | **A message says `✕ not sent`** | Select it: `Enter` tries again, `Del` discards it and gives you its text back. See [When a message does not go out](GUIDE.md#when-a-message-does-not-go-out). |
-| **I was logged out** | Your session ended, on your server or from another device of yours. Log in again with the same account. Your drafts are there again. Texts that still waited to be sent go out then, or come back as drafts. |
+| **I was logged out** | Your session ended, on your server or from another device of yours. Log in again with the same account. Your [drafts](GUIDE.md#drafts) are there again. Texts that still waited to be sent go out then, or come back as drafts. |
 
 ## When it is stuck
 

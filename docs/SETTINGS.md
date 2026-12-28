@@ -282,7 +282,8 @@ profile's folder, as `store.previous.1` (then `.2`, up to 20). To use it again:
 2. Move `store` and `session.json` out of the profile's folder into a folder of their own. Do not delete them.
 3. Move `store` and `session.json` from `store.previous.1` to their place.
 
-Messages that waited to be sent in that login go out then, also those that came back to you as drafts meanwhile.
+Messages that waited to be sent in that login go out then, also those that came back to you as drafts meanwhile. Your
+drafts are the ones that login had when it ended.
 
 **Log out** deletes the set-aside logins of the same account. Those of other accounts stay. The browser app sets logins aside as well,
 but cannot open one again. All but the newest of each account are deleted there after 30 days at the earliest.
