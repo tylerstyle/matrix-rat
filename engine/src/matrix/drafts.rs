@@ -266,7 +266,7 @@ pub(super) async fn write_in(store: &DynStateStore, place: &Place, text: String)
     #[cfg(test)]
     testing::asked(store, "write", &place.0).await?;
     let key = StateStoreDataKey::ComposerDraft(&room, root.as_deref());
-    if text.is_empty() {
+    if text.trim().is_empty() {
         store.remove_kv_data(key).await?;
     } else {
         let draft = StateStoreDataValue::ComposerDraft(of_text(text));
@@ -304,7 +304,7 @@ fn thread_root(thread: Option<&str>) -> Result<Option<OwnedEventId>> {
 /// Empty text removes what is stored.
 pub async fn save(room: &Room, thread: Option<&str>, text: String) -> Result<()> {
     let root = thread_root(thread)?;
-    if text.is_empty() {
+    if text.trim().is_empty() {
         room.clear_composer_draft(root.as_deref()).await.sdk()?;
     } else {
         room.save_composer_draft(of_text(text), root.as_deref())
@@ -407,6 +407,35 @@ mod tests {
         assert_eq!(below_stored("old", "old"), "old");
         // It is not, where the stored one only ends with the same letters.
         assert_eq!(below_stored("renew", "new"), "renew\n\nnew");
+    }
+
+    /// Blanks alone are no draft for whoever looks for one, so none is stored.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn blanks_are_not_stored_as_a_draft() {
+        const ROOM: &str = "!room:localhost";
+        let server = Server {
+            joined: vec![ROOM],
+            ..Server::default()
+        };
+        let client = server.client().await;
+        let store = client.state_store();
+        let place = (ROOM.to_owned(), None);
+        let room = RoomId::parse(ROOM).unwrap();
+        let there = async || {
+            let key = StateStoreDataKey::ComposerDraft(&room, None);
+            store.get_kv_data(key).await.unwrap().is_some()
+        };
+        let joined = client.get_room(&room).unwrap();
+        for through_the_room in [false, true] {
+            write_in(store, &place, "begun".to_owned()).await.unwrap();
+            assert!(there().await);
+            let blanks = " \n".to_owned();
+            match through_the_room {
+                true => save(&joined, None, blanks).await.unwrap(),
+                false => write_in(store, &place, blanks).await.unwrap(),
+            }
+            assert!(!there().await, "{through_the_room}");
+        }
     }
 
     /// What is stored was still read for the opening of a conversation as the UI wrote there
