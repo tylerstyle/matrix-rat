@@ -544,8 +544,8 @@ pub(crate) fn write_whole(path: &Path, bytes: &[u8], readers: Readers) -> io::Re
 }
 
 #[cfg(not(target_family = "wasm"))]
-/// Removes what [`write_whole`] left of `file` when it was cut short
-/// (`<name>.<pid>-<n>.new`): files only, no link and no folder, and none this program is
+/// Removes what [`write_whole`] left of `file`, or of a numbered one beside it
+/// ([`aside_names`]), when it was cut short (`<name>.<pid>-<n>.new`): files only, no link and no folder, and none this program is
 /// writing now. Another program's number says nothing: after a restart of the system any
 /// program may have it. So this is for files one program at a time writes, as the lock
 /// has it for a profile's, or for a file that is going away. Best effort.
@@ -576,7 +576,7 @@ pub(crate) fn remove_written_halves(file: &Path) {
 
 #[cfg(not(target_family = "wasm"))]
 /// The program's and the write's number in the name [`write_whole`] gives a new file of
-/// `name`; `None` for any other name.
+/// `name`, or of `name.1`, `name.2`…; `None` for any other name.
 fn written_half<'a>(name: &str, found: &'a str) -> Option<(&'a str, &'a str)> {
     let (pid, n) = found
         .strip_prefix(name)?
@@ -584,6 +584,10 @@ fn written_half<'a>(name: &str, found: &'a str) -> Option<(&'a str, &'a str)> {
         .strip_suffix(".new")?
         .split_once('-')?;
     let number = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    let pid = match pid.split_once('.') {
+        Some((beside, pid)) if number(beside) => pid,
+        _ => pid,
+    };
     (number(pid) && number(n)).then_some((pid, n))
 }
 
@@ -1059,15 +1063,20 @@ mod tests {
         // The number of a program that surely runs, and of this one from an earlier run.
         let parent = format!("session.json.{}-0.new", std::os::unix::process::parent_id());
         let earlier = format!("session.json.{own}-{}.new", u64::MAX);
-        for name in [&now, &parent, &earlier, "session.json.4242-7.new"] {
+        // Of a file beside it, which has a number itself.
+        let beside = "session.json.1.4242-7.new";
+        for name in [&now, &parent, &earlier, "session.json.4242-7.new", beside] {
             std::fs::write(dir.0.join(name), b"half").unwrap();
         }
         let stays = [
             "other.json.4242-7.new",
             "session.json",
+            "session.json..4242-7.new",
+            "session.json.1.2.4242-7.new",
             "session.json.4242-.new",
             "session.json.4242-7.new.mine",
             "session.json.4242-7a.new",
+            "session.json.mine.4242-7.new",
             "session.json.new",
             "session.jsonx.4242-7.new",
         ];
