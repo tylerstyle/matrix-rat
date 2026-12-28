@@ -283,7 +283,7 @@ pub(super) async fn space_details(
         let (mut name, joined, is_space) = match client.get_room(&event.id) {
             // A room that was left long ago is only an id here; the server knows more.
             Some(room) if room.state() != RoomState::Left => {
-                let name = super::room_display_name(&room);
+                let name = super::names::room_name(&room).await;
                 // Not one left here, which can look joined while it is not (see
                 // `super::left`): it is offered the way in, as any room we are not
                 // in. Its name stays the one known here, from when it was ours.

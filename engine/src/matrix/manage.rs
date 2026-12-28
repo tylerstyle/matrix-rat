@@ -3592,7 +3592,7 @@ async fn head(
     let joined = room.state() == RoomState::Joined;
     let own = room.own_user_id();
     let can = |check: &dyn Fn(&RoomPowerLevels) -> bool| levels.is_some_and(check);
-    let name = super::room_display_name(room);
+    let name = super::names::room_name(room).await;
     let encrypted = if joined {
         on_server::encrypted(room).await
     } else {
@@ -3794,7 +3794,7 @@ async fn joined_ancestor_space_names(
         if space.state() != RoomState::Joined || left.gone(&space) {
             continue;
         }
-        let raw = super::room_display_name(&space);
+        let raw = super::names::room_display_name(&space);
         let name = sanitize_line(raw.trim());
         if crate::text::is_blank(&name) || names.contains(&name) {
             continue;

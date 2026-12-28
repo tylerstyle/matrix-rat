@@ -49,6 +49,7 @@ pub(crate) use media::Checked;
 #[cfg(any(target_family = "wasm", test))]
 mod media_store;
 mod moderation;
+mod names;
 mod notify;
 mod on_server;
 mod own_keys;
@@ -153,6 +154,7 @@ pub use manage::{
     RoomHistory, RoomImagePackInfo, RoomJoinRule, RoomKnockRequest, RoomMember, RoomPermissions,
     RoomRetention,
 };
+pub(crate) use names::UNNAMED_ROOM;
 pub use notify::{FRESH as NOTICE_FRESH, Notice};
 pub use push::{PushCmd, PushEvent};
 pub use qr_login::{Left, QrLoginEnd, QrLoginStep};
@@ -3993,6 +3995,7 @@ impl Worker {
             left.clone(),
         );
         let mut previews = Previews::default();
+        let mut names = names::Names::default();
         let mut verifier = verify::Verifier::start(client, &active.crypto, self.events.clone())
             .with_direct_chats(direct_chats.clone());
         if caught_up_at_start {
@@ -4290,7 +4293,7 @@ impl Worker {
                     () = rooms_now => {
                         rooms_due.made();
                         self.emit(MatrixEvent::Rooms(
-                            summarize(&rooms, &previews, &ignored, left, &notification_settings, &own_members).await,
+                            summarize(&rooms, &previews, &names, &ignored, left, &notification_settings, &own_members).await,
                         ));
                     }
                     () = timelines_idle => timelines.drop_idle(crate::time::Instant::now()),
@@ -4357,7 +4360,7 @@ impl Worker {
                         if rooms_due.rooms_came(crate::time::Instant::now()) {
                             rooms_due.made();
                             self.emit(MatrixEvent::Rooms(
-                                summarize(&rooms, &previews, &ignored, left, &notification_settings, &own_members).await,
+                                summarize(&rooms, &previews, &names, &ignored, left, &notification_settings, &own_members).await,
                             ));
                         }
                         let more_own = own_members.ensure(&rooms, left);
@@ -4366,6 +4369,7 @@ impl Worker {
                         // preview lines in bounded background batches (top rooms first).
                         previews.listen(client, &rooms, left);
                         let more_previews = previews.hydrate(&rooms, left, &ignored);
+                        names.look(rooms.iter().map(|room| &***room), true);
                         if more_own || more_previews {
                             rooms_due.soon(crate::time::Instant::now());
                         }
@@ -4382,9 +4386,17 @@ impl Worker {
                     }
                     recount = own_members.finished() => {
                         let more = own_members.ensure(&rooms, left);
+                        // With our membership came everybody's: a room may be called after them.
+                        names.look(rooms.iter().map(|room| &***room), true);
                         // Our membership in a room with unread messages came: what came
                         // before it is counted now (see `OwnMembers::compute_late_counts`).
                         if recount || more {
+                            rooms_due.soon(crate::time::Instant::now());
+                        }
+                    }
+                    named = names.finished() => {
+                        names.look(rooms.iter().map(|room| &***room), false);
+                        if named {
                             rooms_due.soon(crate::time::Instant::now());
                         }
                     }
@@ -7026,31 +7038,6 @@ impl Previews {
     }
 }
 
-/// What the SDK calls a room of which it knows neither a name nor another member: so may one
-/// that has just come into the list, for a moment.
-pub(crate) const UNNAMED_ROOM: &str = "Empty Room";
-
-/// The room's name as the SDK knows it, without mutating its cache.
-///
-/// Returns `room.cached_display_name()` when present. Otherwise computes a provisional
-/// name purely from a single `RoomInfo` snapshot via
-/// [`matrix_sdk_base::Room::compute_display_name_with_fields`], never calling
-/// `Room::display_name()` (whose read-await-write races sync's `update_for_rooms` and
-/// can overwrite a freshly-synced `Named(..)` with `Empty`).
-fn room_display_name(room: &matrix_sdk_base::Room) -> String {
-    if let Some(name) = room.cached_display_name() {
-        return name.to_string();
-    }
-    let info = room.clone_info();
-    matrix_sdk_base::Room::compute_display_name_with_fields(
-        info.name().map(str::to_owned),
-        info.canonical_alias(),
-        info.heroes().to_vec(),
-        info.active_members_count(),
-    )
-    .to_string()
-}
-
 /// [`summarize_rooms`], made on the heap here: what it waits for comes to a future of
 /// some 9 KB, and the session loop waits for it at seven places. Each would hold that
 /// much in the loop's future and, in a build without optimisation, again on its stack,
@@ -7059,6 +7046,7 @@ fn room_display_name(room: &matrix_sdk_base::Room) -> String {
 fn summarize<'a>(
     rooms: &'a Vector<RoomListItem>,
     previews: &'a Previews,
+    names: &'a names::Names,
     ignored: &'a tokio::sync::watch::Receiver<safety::IgnoredSet>,
     left: &'a left::LeftRooms,
     notify_settings: &'a matrix_sdk::notification_settings::NotificationSettings,
@@ -7067,6 +7055,7 @@ fn summarize<'a>(
     Box::pin(summarize_rooms(
         rooms,
         previews,
+        names,
         ignored,
         left,
         notify_settings,
@@ -7077,6 +7066,7 @@ fn summarize<'a>(
 async fn summarize_rooms(
     rooms: &Vector<RoomListItem>,
     previews: &Previews,
+    names: &names::Names,
     ignored: &tokio::sync::watch::Receiver<safety::IgnoredSet>,
     left: &left::LeftRooms,
     notify_settings: &matrix_sdk::notification_settings::NotificationSettings,
@@ -7117,7 +7107,7 @@ async fn summarize_rooms(
         } else {
             RoomCategory::Room
         };
-        let name = room_display_name(room);
+        let name = names.of(room);
         // No picture for invitations or unaccepted knocks: fetching one would tell
         // a stranger's server that it was seen, before joining.
         let avatar = if invited || knocked {
@@ -7213,6 +7203,7 @@ fn lineage_of(room: &matrix_sdk::Room) -> crate::replaced::Lineage {
 
 #[cfg(test)]
 mod tests {
+    use super::names::room_display_name;
     use super::*;
 
     /// A token the server no longer takes ends the session, softly or for good; other
@@ -7652,7 +7643,16 @@ mod tests {
 
         // First summary emits immediately from in-memory metadata without awaiting any
         // preview store read, even when previews are already enabled.
-        let first = summarize(&rooms, &previews, &ignored, &left, &settings, &own_members).await;
+        let first = summarize(
+            &rooms,
+            &previews,
+            &names::Names::default(),
+            &ignored,
+            &left,
+            &settings,
+            &own_members,
+        )
+        .await;
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].id, "!chat:localhost");
         assert_eq!(first[0].preview, None);
@@ -7669,7 +7669,16 @@ mod tests {
         assert!(previews.took(done, &rooms, &left));
         assert!(previews.in_flight.is_empty());
 
-        let second = summarize(&rooms, &previews, &ignored, &left, &settings, &own_members).await;
+        let second = summarize(
+            &rooms,
+            &previews,
+            &names::Names::default(),
+            &ignored,
+            &left,
+            &settings,
+            &own_members,
+        )
+        .await;
         assert_eq!(second[0].preview.as_deref(), Some("bob: hello from sync"));
     }
 
@@ -7715,14 +7724,32 @@ mod tests {
 
         // Before the background pass finishes, the room keeps showing its previous line
         // rather than blinking blank.
-        let before = summarize(&rooms, &previews, &ignored, &left, &settings, &own_members).await;
+        let before = summarize(
+            &rooms,
+            &previews,
+            &names::Names::default(),
+            &ignored,
+            &left,
+            &settings,
+            &own_members,
+        )
+        .await;
         assert_eq!(before[0].preview.as_deref(), Some("alice: earlier"));
 
         // Hydrating the new stamp replaces it with the new message's line.
         let _ = previews.hydrate(&rooms, &left, &ignored);
         let done = previews.finished().await;
         assert!(previews.took(done, &rooms, &left));
-        let after = summarize(&rooms, &previews, &ignored, &left, &settings, &own_members).await;
+        let after = summarize(
+            &rooms,
+            &previews,
+            &names::Names::default(),
+            &ignored,
+            &left,
+            &settings,
+            &own_members,
+        )
+        .await;
         assert_eq!(after[0].preview.as_deref(), Some("bob: newest message"));
     }
 
@@ -9936,6 +9963,7 @@ mod tests {
         let mut listed: Vec<(String, RoomCategory)> = summarize(
             &rooms,
             &Previews::default(),
+            &names::Names::default(),
             &ignored,
             &left::LeftRooms::default(),
             &settings,
@@ -10126,6 +10154,7 @@ mod tests {
         let summaries = summarize(
             &rooms,
             &Previews::default(),
+            &names::Names::default(),
             &ignored,
             &left::LeftRooms::default(),
             &settings,

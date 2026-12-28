@@ -216,7 +216,7 @@ async fn notice(
         .actions
         .iter()
         .any(|action| action.is_highlight());
-    let room_name = super::room_display_name(room);
+    let room_name = super::names::room_name(room).await;
     let mut thread = None;
     let (sender, body) = match &notification.event {
         RawAnySyncOrStrippedTimelineEvent::Sync(raw) => {

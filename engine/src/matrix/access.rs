@@ -248,7 +248,7 @@ pub(super) async fn allowed(
             return None;
         }
         let name = truncate(
-            sanitize_line(&super::room_display_name(&room)).trim(),
+            sanitize_line(&super::names::room_display_name(&room)).trim(),
             NAME_MAX,
         );
         Some(if crate::text::is_blank(&name) {
