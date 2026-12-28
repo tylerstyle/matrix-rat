@@ -1412,14 +1412,12 @@ async fn open_queue_with<K: KeyringBackend>(
 ) -> Result<Option<std::sync::Arc<matrix_sdk_base::store::DynStateStore>>> {
     let files = left.files.clone();
     let (there, saved) = on_disk(move |disk| {
-        let database = files
-            .store_dir()
-            .join(matrix_sdk::STATE_STORE_DATABASE_NAME);
-        (database.is_file(), read_saved(disk, &files))
+        let there = has_state_store(&files.store_dir());
+        (there, read_saved(disk, &files))
     })
     .await;
     // (Nobody is asked for the passphrase of what is not there.)
-    if !there {
+    if !there? {
         return Ok(None);
     }
     let saved = saved.ok_or_else(|| anyhow!("its session file cannot be read"))?;
@@ -1433,18 +1431,26 @@ async fn open_queue_with<K: KeyringBackend>(
     open_state_store(&left.files, &zeroize::Zeroizing::new(passphrase)).await
 }
 
+/// Whether there is a state store in the folder. Where nobody can tell it is an error: something
+/// may wait in it.
+fn has_state_store(dir: &Path) -> std::io::Result<bool> {
+    match std::fs::metadata(dir.join(matrix_sdk::STATE_STORE_DATABASE_NAME)) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
 /// The state store in these folders, and only that. `None` if it is not there.
 pub(super) async fn open_state_store(
     files: &Paths,
     passphrase: &str,
 ) -> Result<Option<std::sync::Arc<matrix_sdk_base::store::DynStateStore>>> {
     let dir = files.store_dir();
-    let database = dir.join(matrix_sdk::STATE_STORE_DATABASE_NAME);
-    // (Opened all the same, it would be made.) Where nobody can tell, it is not "not there".
-    match on_disk(move |_| std::fs::metadata(&database)).await {
-        Ok(_) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err.into()),
+    // (Opened all the same, it would be made.)
+    let looked_in = dir.clone();
+    if !on_disk(move |_| has_state_store(&looked_in)).await? {
+        return Ok(None);
     }
     let config = store_config_in(&dir, passphrase);
     let store = matrix_sdk::SqliteStateStore::open_with_config(&config).await?;

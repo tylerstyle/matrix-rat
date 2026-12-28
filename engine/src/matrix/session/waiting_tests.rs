@@ -709,6 +709,15 @@ async fn the_queue_of_an_old_store_opens_with_the_passphrase_of_that_store() {
         queue.close().await.unwrap();
         drop(queue);
 
+        // Its folder cannot be looked into: something may wait there. (Gone, nothing does.)
+        let (store, aside) = (left.files.store_dir(), paths.data_dir.join("aside"));
+        std::fs::rename(&store, &aside).unwrap();
+        assert!(open_queue_with(left, &keyring).await.unwrap().is_none());
+        std::fs::write(&store, "").unwrap();
+        assert!(open_queue_with(left, &keyring).await.is_err());
+        std::fs::remove_file(&store).unwrap();
+        std::fs::rename(&aside, &store).unwrap();
+
         keyring.locked = true;
         let locked = open_queue_with(left, &keyring).await;
         assert_eq!(locked.is_ok(), mode == SecretStoreMode::File);
