@@ -185,7 +185,7 @@ impl Silence {
         let Some(due) = self.due.filter(|due| *due <= now) else {
             return false;
         };
-        if now > due + GRACE {
+        if slept(due, now) {
             self.since = Some(now);
             self.due = Some(now + GRACE);
             return false;
@@ -199,6 +199,14 @@ impl Silence {
         self.since = Some(now);
         self.due = Some(now + self.patience + self.late);
     }
+}
+
+/// Whether a timer that was set for `due` and is looked at only at `now` comes so late that the
+/// computer must have slept meanwhile. On Linux the clock stands still in a sleep, and the timer comes
+/// in time after it. On Windows and in some browsers it goes on. (A page in the background whose
+/// timers the browser holds back looks the same.)
+pub(super) fn slept(due: Instant, now: Instant) -> bool {
+    now > due + GRACE
 }
 
 /// See the module's documentation.

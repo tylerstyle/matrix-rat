@@ -52,15 +52,21 @@
 //!
 //! # Where to find what
 //!
-//! [`rules`] has the facts and what follows from them. It has no clock, asks nobody and waits for
-//! nothing, so that every order of events can be tried in a test. `LateMembers` still decides how
-//! the members of a room are looked at, and what of it is remembered. The rules only say when a
-//! look is due.
+//! - [`handle`]: what the rest of the worker has of the owner. Whoever wants to use this begins there.
+//! - [`rules`]: the facts, and what follows from them. They have no clock, ask nobody and wait for
+//!   nothing, so that every order of events can be tried in a test.
+//! - [`owner`]: the task that hears what happens, asks the rules, and does what they say. What there
+//!   is when it breaks down stands there, too.
+//! - [`gate`]: the switches themselves, and how all of them go off at once.
+//! - [`looks`]: how it is looked up what waits, and who the people are.
+//!
+//! What the rules count on in the SDK is tried in `sdk_tests`. `LateMembers` decides how the members
+//! of a room are looked at, and what of it is remembered. The rules only say when a look is due.
 #![cfg_attr(
     not(test),
     expect(
         dead_code,
-        reason = "the rules come first, with their tests; the owner that turns the switches by them is next"
+        reason = "all of it comes first, with its tests; that the session loop leaves the switches to it is next"
     )
 )]
 
@@ -72,6 +78,10 @@ use matrix_sdk::ruma::OwnedRoomId;
 use crate::logsafe;
 use crate::time::Instant;
 
+mod gate;
+mod handle;
+mod looks;
+mod owner;
 mod rules;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod sdk_tests;

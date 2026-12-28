@@ -78,6 +78,14 @@ impl Session {
         }
     }
 
+    pub(in crate::matrix) fn is_over(&self) -> bool {
+        self.over
+    }
+
+    pub(in crate::matrix) fn outage(&self) -> u64 {
+        self.outage
+    }
+
     /// What holds every room, for as long as it takes.
     pub(super) fn held_with_all(&self, fenced: bool) -> Option<Hold> {
         if self.over {

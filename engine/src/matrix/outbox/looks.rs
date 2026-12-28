@@ -1,0 +1,187 @@
+//! What the owner has looked up ([`Question`]), and that there is always an answer.
+//!
+//! Reading the store and asking the server take a while, so it is done in tasks beside the owner. The
+//! rules wait for what comes of it: without an answer about the queues they would never ask for them
+//! again, and a room without one about its people waits for as long as it may. So whatever goes wrong
+//! here, a store that cannot be read or a panic, ends in an answer that says so.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use matrix_sdk::ruma::{OwnedRoomId, RoomId};
+use matrix_sdk::{Client, RoomState, SendOutsideWasm, SyncOutsideWasm};
+use matrix_sdk_base::store::{
+    DependentQueuedRequest, DependentQueuedRequestKind, DynStateStore, StoreError,
+};
+
+use super::gate::Gate;
+use super::{Devices, Input, Question, Queue};
+use crate::crash::catch_unwind_future;
+
+/// Who finds out about the people in rooms.
+pub(in crate::matrix) trait AsksForPeople:
+    Clone + SendOutsideWasm + SyncOutsideWasm + 'static
+{
+    /// What lies in the queues of `rooms`, and with `everywhere` of any other room where a message
+    /// waits. `None` if the store could not be read. (Here, so that a test can count the looks and
+    /// hold one up.)
+    fn queues(
+        self,
+        client: Client,
+        rooms: Vec<OwnedRoomId>,
+        everywhere: bool,
+    ) -> impl Future<Output = Option<BTreeMap<OwnedRoomId, Queue>>> + SendOutsideWasm {
+        what_waits(client, rooms, everywhere)
+    }
+
+    /// Asks the server for the devices of the people in `rooms`. Says of which rooms it got to know
+    /// what.
+    fn devices(
+        self,
+        rooms: Vec<OwnedRoomId>,
+    ) -> impl Future<Output = Vec<(Vec<OwnedRoomId>, Devices)>> + SendOutsideWasm;
+
+    /// Sees to it that the next message in each of `rooms` is for everybody who is in there. `number`
+    /// is that of the question, and `blind` whether what is known here of the members proves nothing.
+    fn members(
+        self,
+        rooms: Vec<OwnedRoomId>,
+        number: u64,
+        blind: bool,
+    ) -> impl Future<Output = ()> + SendOutsideWasm;
+}
+
+/// The answers to `question`.
+pub(super) async fn answer(
+    question: Question,
+    client: Client,
+    gate: Arc<Gate>,
+    people: impl AsksForPeople,
+) -> Vec<Input> {
+    match question {
+        Question::Waiting {
+            number,
+            rooms,
+            on,
+            everywhere,
+        } => {
+            let looks = catch_unwind_future(people.queues(client, rooms, everywhere));
+            let found = looks.await.ok().flatten();
+            if found.is_none() {
+                tracing::warn!("what waits to be sent could not be looked up");
+            }
+            let still = gate.went_off(&on);
+            vec![Input::Waiting {
+                number,
+                found,
+                still,
+            }]
+        }
+        Question::Devices { number, rooms } => {
+            let asks = catch_unwind_future(people.devices(rooms.clone())).await;
+            let mut answers = asks.unwrap_or_default();
+            // Whoever is not named was not asked for.
+            let named: BTreeSet<_> = answers.iter().flat_map(|(rooms, _)| rooms).collect();
+            let others = rooms.iter().filter(|room| !named.contains(room));
+            let others: Vec<_> = others.cloned().collect();
+            answers.push((others, Devices::LeftOut));
+            let answers = answers.into_iter().filter(|(rooms, _)| !rooms.is_empty());
+            let input = |(rooms, answer)| Input::Devices {
+                number,
+                rooms,
+                answer,
+            };
+            answers.map(input).collect()
+        }
+        Question::Members {
+            number,
+            rooms,
+            blind,
+        } => {
+            // (The message goes all the same if that panics.)
+            let _panicked = catch_unwind_future(people.members(rooms.clone(), number, blind)).await;
+            vec![Input::Members { number, rooms }]
+        }
+    }
+}
+
+/// See [`AsksForPeople::queues`].
+pub(super) async fn what_waits(
+    client: Client,
+    rooms: Vec<OwnedRoomId>,
+    everywhere: bool,
+) -> Option<BTreeMap<OwnedRoomId, Queue>> {
+    let store = client.state_store();
+    let mut all = BTreeSet::from_iter(rooms);
+    if everywhere {
+        all.extend(store.load_rooms_with_unsent_requests().await.ok()?);
+    }
+    let mut found = BTreeMap::new();
+    for room in all {
+        let queue = queue_of(store, &room).await.ok()?;
+        found.insert(room, queue);
+    }
+    // Last of all: that a room was left meanwhile is told of those only that the rules know.
+    found.retain(|room, _| {
+        let room = client.get_room(room);
+        room.is_some_and(|room| room.state() == RoomState::Joined)
+    });
+    Some(found)
+}
+
+/// How often it is looked again where something is just being made ready.
+const AGAIN: usize = 5;
+
+/// What lies in the queue of `room`.
+///
+/// What is to be sent after something else (the file after its small version, an edit of a message
+/// that was on its way) lies apart from the queue, as a *dependent* one, and comes into it once the
+/// other is with the server. Nobody is told of that. So both are looked at, and it must not be missed
+/// between the two.
+async fn queue_of(store: &DynStateStore, room: &RoomId) -> Result<Queue, StoreError> {
+    let mut dependents = store.load_dependent_queued_requests(room).await?;
+    for _ in 0..AGAIN {
+        let requests = store.load_send_queue_requests(room).await?;
+        let first = requests.first();
+        // These go before anything else that waits, also before what was refused.
+        if dependents.iter().any(is_ready) || first.is_some_and(|first| !first.is_wedged()) {
+            return Ok(Queue::Ready);
+        }
+        if first.is_some() {
+            return Ok(Queue::Blocked);
+        }
+        if !dependents.iter().any(goes_through_the_queue) {
+            return Ok(Queue::Empty);
+        }
+        // Something waits for another that is not there. Either that was sent this very moment, and
+        // then the store says so by now, or it is gone for good.
+        let before = std::mem::replace(
+            &mut dependents,
+            store.load_dependent_queued_requests(room).await?,
+        );
+        let number = |one: &DependentQueuedRequest| one.own_transaction_id.clone();
+        if !dependents.iter().any(is_ready)
+            && before.iter().map(number).eq(dependents.iter().map(number))
+        {
+            return Ok(Queue::Empty);
+        }
+    }
+    Ok(Queue::Ready)
+}
+
+/// Whether what it was to be sent after is with the server.
+fn is_ready(dependent: &DependentQueuedRequest) -> bool {
+    dependent.parent_key.is_some() && goes_through_the_queue(dependent)
+}
+
+/// Not so a deletion: the SDK sends that itself, past the queue. One that failed stays where it is,
+/// and would keep the room on for good.
+fn goes_through_the_queue(dependent: &DependentQueuedRequest) -> bool {
+    !matches!(
+        dependent.kind,
+        DependentQueuedRequestKind::RedactEventWithReason { .. }
+    )
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests;

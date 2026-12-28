@@ -353,12 +353,28 @@ impl Rules {
         go_off
     }
 
-    /// `room` was not switched on after all: the fence came up before the owner got to it.
+    /// `room` was not switched on after all: the fence came up, or the app was paused, before the owner
+    /// got to it.
     /// (Otherwise it would be switched off next, and that makes the SDK begin its work there.)
     pub(super) fn skipped(&mut self, room: &RoomId) {
         if let Some(room) = self.rooms.get_mut(room) {
             room.on = None;
         }
+    }
+
+    /// The facts that are the same for every room.
+    pub(super) fn session(&self) -> &Session {
+        &self.session
+    }
+
+    /// The rooms that wait after a failure.
+    pub(super) fn rooms_that_failed(&self) -> Vec<OwnedRoomId> {
+        let waits = |room: &Room| {
+            let failed = room.failed.as_ref();
+            failed.is_some_and(|failed| failed.until.is_some())
+        };
+        let rooms = self.rooms.iter().filter(|(_, room)| waits(room));
+        rooms.map(|(id, _)| id.clone()).collect()
     }
 
     /// What to tell the user of a message that waits in `room` at `now`. `None` as well while the
