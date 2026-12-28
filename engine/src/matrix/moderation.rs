@@ -1725,6 +1725,64 @@ mod tests {
         assert_eq!(server.requests().len(), asked, "something was fetched");
     }
 
+    /// What the server says to that is written down, so the page that has the place now would find
+    /// its store written to.
+    #[tokio::test]
+    async fn nobody_waits_behind_the_write_fence_to_hear_whether_a_room_is_encrypted() {
+        use super::super::search::testing::Came::InTheClear;
+        use super::super::search::testing::{event, keep, message};
+        use super::super::spaces::fake;
+        use matrix_sdk::ruma::room_id;
+        use serde_json::json;
+
+        for (id, kind, what) in [
+            ("$picture", "m.room.message", "media"),
+            ("$sticker", "m.sticker", "sticker"),
+        ] {
+            let asks = |request: &fake::Request| request.path.contains("/state/m.room.encryption");
+            let rooms = json!({ "join": {
+                "!from:localhost": fake::joined(false, vec![]),
+                "!to:localhost": fake::joined(false, vec![]),
+            } });
+            let silent = Box::new(move |request: &_| asks(request).then_some(fake::Reply::Never));
+            let server = fake::Server::answering(rooms, silent).await;
+            let client = fake::waiting_client(&server).await;
+            let from = client.get_room(room_id!("!from:localhost")).unwrap();
+            let to = client.get_room(room_id!("!to:localhost")).unwrap();
+            let info = json!({ "mimetype": "image/png", "size": 5, "w": 1, "h": 1 });
+            let mut picture = message(
+                id,
+                json!({
+                    "msgtype": "m.image", "body": "a.png", "url": "mxc://localhost/a", "info": info,
+                }),
+            );
+            picture["type"] = json!(kind);
+            keep(&from, &[event(&picture, InTheClear)]).await;
+
+            let fence = tokio::sync::watch::Sender::new(false);
+            let way = super::Way {
+                door: super::super::direct::Door::behind(&fence),
+                ..way()
+            };
+            let forward = super::forward_message(&client, &from, &to, id, None, way);
+            let mut forward = std::pin::pin!(forward);
+            let is_asked = async {
+                while !server.requests().iter().any(asks) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::select! {
+                ended = &mut forward => panic!("{id}: {:?}", ended.map_err(|e| e.text)),
+                () = is_asked => {}
+            }
+            fence.send_replace(true);
+            let ended = crate::wakers::now(forward).await;
+            let not_sent = ended.expect("it is given up at once").unwrap_err();
+            let why = format!("Could not forward that {what}: another tab is in use");
+            assert_eq!(not_sent.text, why);
+        }
+    }
+
     /// A picture or a sticker goes as it is into a room that is not encrypted, and nowhere while
     /// nobody says whether that one is. (Of a text the SDK asks it, and once.)
     #[tokio::test]
