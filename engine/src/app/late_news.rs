@@ -11,14 +11,15 @@ use crate::matrix::{
     Archived, BigUploadState, BigUploadUpdate, CollectEvent, DateJumpError, DetachedTimeline,
     DevicesEvent, DirectoryPage, EditHistory, EmoteCatalog, EmotePack, EventSource, HistoryRun,
     Hold, IdentityEvent, Interrupted, KeywordsEvent, ManageEvent, MatrixCmd, MatrixEvent,
-    MatrixHandle, Notice, OwnKeys, OwnProfile, OwnProfileAction, PreviewMembership, PushEvent,
-    QrLoginStep, ReauthKind, ReauthTarget, Recovered, RecoveryStatus, Retried, RingingCall,
-    RoomCategory, RoomSummary, SavedEvent, Security, SetUpOutcome, SourceKind, SpaceSummary,
-    SyncStatus, SyncTrouble, ThreadPage, UserProfile, VerifyStage, VerifyUpdate,
+    MatrixHandle, Notice, OwnKeys, OwnProfile, OwnProfileAction, PushEvent, QrLoginStep,
+    ReauthKind, ReauthTarget, Recovered, RecoveryStatus, Retried, RingingCall, RoomCategory,
+    RoomSummary, SavedEvent, Security, SetUpOutcome, SourceKind, SpaceSummary, SyncStatus,
+    SyncTrouble, ThreadPage, UserProfile, VerifyStage, VerifyUpdate,
 };
 use crate::modal::{Modal, Setting};
 use crate::model::Message;
 use crate::platform::Platform;
+use crate::way_out::WayOut;
 
 type Started = (App, Terminal<TestBackend>, UnboundedReceiver<MatrixCmd>);
 
@@ -347,7 +348,7 @@ fn late(generation: u64) -> Vec<MatrixEvent> {
         }),
         MatrixEvent::Manage(ManageEvent::Left {
             room_id: a(),
-            was: PreviewMembership::Joined,
+            way: WayOut::Leave,
             result: refused(),
         }),
         MatrixEvent::SearchHistory(HistoryRun::Waiting),

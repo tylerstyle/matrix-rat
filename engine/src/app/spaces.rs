@@ -773,6 +773,7 @@ mod tests {
         RoomCategory, RoomPreview, RoomSummary,
     };
     use crate::ui;
+    use crate::way_out::WayOut;
 
     const SPACE: &str = "!work:example.org";
     const FUN: &str = "!fun:example.org";
@@ -1613,7 +1614,7 @@ mod tests {
             },
         );
         if let Some(Modal::RoomInfo(info)) = &mut app.modal {
-            info.wait_for(Pending::Leave, "Leaving…");
+            info.wait_for(Pending::Leave, WayOut::Leave.busy());
         }
         answer(
             &mut app,
