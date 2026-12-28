@@ -610,15 +610,18 @@ impl World {
             found: RefCell::default(),
         };
         let taken = bring_back(&shelf).now_or_never();
-        let came_back = taken.expect("nothing here waits").came_back;
+        let taken = taken.expect("nothing here waits");
+        let (came_back, note) = (taken.came_back, taken.note);
         let (unreadable, found) = (shelf.unreadable.take(), shelf.found.take());
         self.waiting = Some(dice);
         // (None: it cannot say where.)
         let places = came_back.clone().unwrap_or_else(|| Self::scopes().into());
         if !places.is_empty() {
             self.come_above_what_is_kept(&places);
-            let event = MatrixEvent::DraftsCameBack(came_back.clone());
-            self.events.push_back(event);
+            self.events.push_back(MatrixEvent::DraftsCameBack {
+                places: came_back.clone(),
+                note,
+            });
         }
         self.come_again(&unreadable, &found);
         let left: Vec<_> = self.left_aside().map(|aside| &aside.name).collect();
@@ -1158,7 +1161,7 @@ impl World {
     fn beside_what_came_back(&mut self, scope: &Scope, gone: &[String]) {
         let app = &self.app;
         let unheard = self.events.iter().any(|event| {
-            matches!(event, MatrixEvent::DraftsCameBack(places)
+            matches!(event, MatrixEvent::DraftsCameBack { places, .. }
                 if places.as_ref().is_none_or(|places| places.contains(scope)))
         });
         let untold = app.offline_drafts.is_new(scope) && !app.drafts.told.contains(scope);
@@ -1252,7 +1255,7 @@ impl World {
         self.queue.clear();
         // (What it says of its store before all else is heard, however soon the end comes.)
         for event in std::mem::take(&mut self.events) {
-            if matches!(event, MatrixEvent::DraftsCameBack(_)) {
+            if matches!(event, MatrixEvent::DraftsCameBack { .. }) {
                 self.told(event);
             }
         }

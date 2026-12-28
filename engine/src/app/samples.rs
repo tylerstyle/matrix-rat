@@ -318,7 +318,7 @@ samples! {
     NewLogin => |_| vec![MatrixEvent::NewLogin];
     LoggedIn => |_| vec![MatrixEvent::LoggedIn { user_id: text(ME) }];
     EarlierStores => |_| vec![MatrixEvent::EarlierStores(2)];
-    DraftsCameBack => |_| vec![MatrixEvent::DraftsCameBack(Some(vec![(text("!waited:example.org"), None)]))];
+    DraftsCameBack => |_| vec![MatrixEvent::DraftsCameBack { places: Some(vec![(text("!waited:example.org"), None)]), note: Some(1) }];
     DraftsKept => |_| vec![MatrixEvent::DraftsKept {
         user_id: text(ME),
         places: vec![(text("!waited:example.org"), None)],

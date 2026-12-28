@@ -1354,8 +1354,15 @@ pub enum MatrixEvent {
     /// Before `LoggedIn`: the store has got drafts for these rooms and threads, of texts that
     /// waited when an earlier session ended ([`Waited`]). Whatever is kept for them, here or in
     /// the drafts file, was written before anybody knew of that: it goes below, and takes the
-    /// place of nothing there. None: there may be some anywhere, the store could not tell.
-    DraftsCameBack(Option<Vec<(String, Option<String>)>>),
+    /// place of nothing there.
+    DraftsCameBack {
+        /// None: there may be some anywhere, the store could not tell.
+        places: Option<Vec<(String, Option<String>)>>,
+        /// The number of the note in the store that names all of them. Until the user was told,
+        /// every start of the worker says it again: with a number that the app has heard it is no
+        /// news, and what the user has done there since is newer. None: no note has them all.
+        note: Option<u64>,
+    },
     /// Of the drafts in [`MatrixCmd::KeepDrafts`] the store of the session that has ended has
     /// these for certain, and gives them to the next one: the app lets go of its own. Those that
     /// could not be written are not named, and stay the app's.
@@ -2082,7 +2089,7 @@ impl MatrixEvent {
             ),
             // Neither the rooms nor how much it was.
             Self::Waited(_) => ("Waited", vec![]),
-            Self::DraftsCameBack(_) => ("DraftsCameBack", vec![]),
+            Self::DraftsCameBack { .. } => ("DraftsCameBack", vec![]),
             Self::DraftsKept { places, .. } => {
                 ("DraftsKept", vec![Some(format!("{} places", places.len()))])
             }
@@ -3920,7 +3927,10 @@ impl Worker {
                 .as_ref()
                 .is_none_or(|places| !places.is_empty())
             {
-                self.emit(MatrixEvent::DraftsCameBack(taken.came_back));
+                self.emit(MatrixEvent::DraftsCameBack {
+                    places: taken.came_back,
+                    note: taken.note,
+                });
             }
             waited = taken.untold;
         }
@@ -8908,7 +8918,10 @@ mod tests {
         );
         let place = ("!room:example.org".into(), Some("$root".into()));
         for places in [None, Some(vec![place])] {
-            let event = MatrixEvent::DraftsCameBack(places);
+            let event = MatrixEvent::DraftsCameBack {
+                places,
+                note: Some(1),
+            };
             assert_eq!(format!("{event:?}"), "DraftsCameBack");
             assert_eq!(event.describe(), "DraftsCameBack");
         }

@@ -3302,8 +3302,10 @@ fn what_comes_back_at_a_later_start_of_the_worker_is_not_written_over() {
         }
         run.store.first.clear();
         run.store.held.insert(run.scope.clone(), above(OLD));
-        run.app
-            .on_matrix(MatrixEvent::DraftsCameBack(Some(vec![run.scope.clone()])));
+        run.app.on_matrix(MatrixEvent::DraftsCameBack {
+            places: Some(vec![run.scope.clone()]),
+            note: Some(1),
+        });
         if asked_again {
             run.log_in();
         } else {
@@ -3337,7 +3339,8 @@ fn a_drafts_file_from_before_drafts_came_back_replaces_nothing() {
         run.must_log_in_again();
         // (Or the store cannot tell where.)
         let places = known.then(|| vec![run.scope.clone()]);
-        run.app.on_matrix(MatrixEvent::DraftsCameBack(places));
+        run.app
+            .on_matrix(MatrixEvent::DraftsCameBack { places, note: None });
         run.log_in();
         if answered_first {
             run.answer();

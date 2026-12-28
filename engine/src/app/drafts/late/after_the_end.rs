@@ -45,8 +45,10 @@ impl Run {
         self.app.modal = None;
         let places = self.store.held.keys().cloned().collect();
         self.store.first.clear();
-        self.app
-            .on_matrix(MatrixEvent::DraftsCameBack(Some(places)));
+        self.app.on_matrix(MatrixEvent::DraftsCameBack {
+            places: Some(places),
+            note: None,
+        });
         self.log_in();
     }
 
@@ -330,8 +332,10 @@ fn a_draft_is_there_once_after_a_quit_at_the_login_screen() {
         assert_eq!(file.is_some(), !answered);
         let places = vec![run.scope.clone()];
         let mut next = Run::on(std::mem::take(&mut run.store), run.scope.clone());
-        next.app
-            .on_matrix(MatrixEvent::DraftsCameBack(Some(places)));
+        next.app.on_matrix(MatrixEvent::DraftsCameBack {
+            places: Some(places),
+            note: None,
+        });
         if read_first && let Some(kept) = &file {
             next.read_file(&kept.text, kept.below_stored);
         }
@@ -408,9 +412,10 @@ fn a_text_that_only_the_file_had_is_there_once_as_well() {
 
         let mut next = Run::on(std::mem::take(&mut run.store), run.scope.clone());
         let places = for_good.then(|| run.scope.clone());
-        next.app.on_matrix(MatrixEvent::DraftsCameBack(Some(
-            places.into_iter().collect(),
-        )));
+        next.app.on_matrix(MatrixEvent::DraftsCameBack {
+            places: Some(places.into_iter().collect()),
+            note: None,
+        });
         next.answer();
         next.read_file("of the file", !is_newer);
         next.pause();
@@ -420,6 +425,35 @@ fn a_text_that_only_the_file_had_is_there_once_as_well() {
         };
         assert_eq!((next.composer(), next.held()), (&*now, &*now), "{case}");
         assert_eq!(next.after_a_restart(), now, "{case}");
+    }
+}
+
+/// Until the user was told what came back, every start of the worker says it once more. What they
+/// have done there since is newer than that. But something more may have come back meanwhile, and
+/// that nobody has seen.
+#[test]
+fn a_draft_that_was_deleted_after_it_came_back_is_not_told_anew() {
+    for (note, now) in [(Some(1), ""), (Some(2), OLD), (None, OLD)] {
+        let mut run = Run::new(false);
+        let mut heard = Some(1);
+        for deleted in [false, true] {
+            run.crash();
+            run.app.on_matrix(MatrixEvent::DraftsCameBack {
+                places: Some(vec![run.scope.clone()]),
+                note: heard,
+            });
+            run.worker_is_back();
+            run.answer();
+            assert_eq!(run.composer(), if deleted { now } else { OLD }, "{note:?}");
+            run.pause();
+            run.key(KeyCode::Left);
+            if !deleted {
+                run.clear();
+                heard = note;
+            }
+        }
+        run.pause();
+        assert_eq!(run.held(), now, "{note:?}");
     }
 }
 

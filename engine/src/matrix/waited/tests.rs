@@ -937,6 +937,31 @@ async fn the_older_stores_wait_for_one_that_took_too_long_and_for_no_other() {
     }
 }
 
+/// Each start says that once more, by the same number. It is another one whenever the store has
+/// got something, also after somebody was told. And there is none where no note names all of it:
+/// the next start cannot say it by that.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_came_back_has_another_number_once_the_store_has_got_more() {
+    let folder = Folder::new("number");
+    let client = session_in(&[ROOM]).await;
+    let start = || async { take(&client, &folder.paths, ME, &|| false).await.note };
+    folder.old(1, ME).await.text(ROOM, "one").await;
+    let first = start().await;
+    assert!(first.is_some());
+    assert_eq!(start().await, first);
+
+    folder.old(2, ME).await.text(ROOM, "two").await;
+    let mut stores = failing(&client, &folder);
+    stores.note = true;
+    assert_eq!(bring_back(&stores).await.note, None);
+    let second = start().await;
+    assert!(second > first);
+
+    told(&client, &AtomicBool::new(false)).await;
+    folder.old(3, ME).await.text(ROOM, "three").await;
+    assert!(start().await > second);
+}
+
 /// The app is told where there are drafts it knows nothing of, as long as nobody was told what
 /// waited, and not any more after that. A store that cannot say so may have some anywhere.
 #[tokio::test(flavor = "multi_thread")]

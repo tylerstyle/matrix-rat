@@ -220,6 +220,8 @@ pub(crate) struct Note {
     /// Of these stores, though they are among `taken`, the rooms after that one could not be
     /// asked in time whether they have a draft ([`list::Ask::After`]): they get no mark yet.
     pub(crate) rest: BTreeMap<String, String>,
+    /// How often something was written here from an older store.
+    pub(crate) brought: u64,
 }
 
 impl Note {
@@ -349,6 +351,8 @@ pub(crate) struct Taken {
     /// Where the store has drafts that nobody knows of ([`MatrixEvent::DraftsCameBack`]). None
     /// if that cannot be told: there may be some anywhere.
     pub(crate) came_back: Option<Vec<Place>>,
+    /// [`Note::brought`] of the note that names all of these, if one does.
+    pub(crate) note: Option<u64>,
     /// What the user is to be told ([`tell`]).
     pub(crate) untold: Option<Untold>,
 }
@@ -382,11 +386,13 @@ pub(crate) async fn bring_back(stores: &impl Stores) -> Taken {
             tracing::warn!(why = %logsafe::kind_any(&err), "could not read the note of what waited");
             return Taken {
                 came_back: None,
+                note: None,
                 untold: None,
             };
         }
     };
     let mut came_back = Vec::new();
+    let mut noted = true;
     // From the newest to the oldest, each above what is there: so the texts stand in the order
     // they were written, and what the user has begun since stands below them.
     for aside in stores.asides().await.into_iter().rev() {
@@ -404,6 +410,7 @@ pub(crate) async fn bring_back(stores: &impl Stores) -> Taken {
             };
             // Until the note is written the store counts as not looked into: the next start
             // does all of it again.
+            noted = false;
             let next = match put_all(stores, &note, name, found, &mut came_back).await {
                 Ok(next) => next,
                 Err(err) => {
@@ -419,6 +426,7 @@ pub(crate) async fn bring_back(stores: &impl Stores) -> Taken {
                 break;
             }
             note = next;
+            noted = true;
         }
         if stores.fenced() {
             break;
@@ -427,6 +435,7 @@ pub(crate) async fn bring_back(stores: &impl Stores) -> Taken {
             stores.mark(&aside).await;
         }
     }
+    let number = noted.then_some(note.brought);
     let untold = note
         .untold
         .filter(|untold| !untold.is_empty() && !stores.fenced());
@@ -440,6 +449,7 @@ pub(crate) async fn bring_back(stores: &impl Stores) -> Taken {
     came_back.dedup();
     Taken {
         came_back: Some(came_back),
+        note: number,
         untold,
     }
 }
@@ -509,6 +519,7 @@ async fn put_all(
     if !untold.is_empty() {
         next.untold.get_or_insert_default().add(untold);
     }
+    next.brought = next.brought.saturating_add(1);
     Ok(next)
 }
 

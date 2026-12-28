@@ -222,6 +222,8 @@ pub struct OfflineDrafts {
     store_is_new: bool,
     /// Where the store there was has got drafts since: see [`Self::drafts_came_back`].
     came_back: HashSet<Scope>,
+    /// The number of the note by which that was said last ([`App::on_drafts_came_back`]).
+    note_heard: Option<u64>,
     /// What the new stores of each account had of their own.
     new_stores: HashMap<String, NewStore>,
     /// The account whose session has ended, and the drafts that its store was given last
@@ -265,6 +267,7 @@ impl std::fmt::Debug for OfflineDrafts {
             .field("file_is_last", &self.file_is_last)
             .field("store_is_new", &self.store_is_new)
             .field("came_back", &self.came_back.len())
+            .field("note_heard", &self.note_heard.is_some())
             .field("new_stores", &self.new_stores.len())
             .field(
                 "given",
@@ -291,6 +294,7 @@ impl OfflineDrafts {
         self.file_is_last = false;
         self.store_is_new = false;
         self.came_back.clear();
+        self.note_heard = None;
         self.new_stores.clear();
         self.given = None;
         self.no_file_due();
@@ -461,6 +465,7 @@ impl OfflineDrafts {
     pub(super) fn a_new_store_comes(&mut self) {
         self.store_is_new = true;
         self.came_back.clear();
+        self.note_heard = None;
         for store in self.new_stores.values_mut() {
             store.told.clear();
         }
@@ -2800,15 +2805,20 @@ impl App {
     /// The store has got drafts for `places` that nobody knows of, before the session that begins
     /// with it says anything ([`MatrixEvent::DraftsCameBack`]). What it told before is not all it
     /// has there any more: it tells again, and until then whatever is written goes below it.
-    /// (None: nobody knows where, so it is as with a new store.)
+    /// (None: nobody knows where, so it is as with a new store.) By a `note` that the app has
+    /// heard, a worker that began anew only says the same once more. The store has got nothing
+    /// since: were it told anew, a draft that the user has just sent or deleted would be back.
     ///
     /// [`MatrixEvent::DraftsCameBack`]: crate::matrix::MatrixEvent::DraftsCameBack
-    pub(super) fn on_drafts_came_back(&mut self, places: Option<Vec<Scope>>) {
+    pub(super) fn on_drafts_came_back(&mut self, places: Option<Vec<Scope>>, note: Option<u64>) {
         let Some(places) = places else {
             self.drafts.told.clear();
             self.offline_drafts.a_new_store_comes();
             return;
         };
+        if std::mem::replace(&mut self.offline_drafts.note_heard, note) == note && note.is_some() {
+            return;
+        }
         for scope in &places {
             self.drafts.told.remove(scope);
         }
@@ -3182,6 +3192,7 @@ crate::app::fresh::fields!(OfflineDrafts {
     file_is_last,
     store_is_new,
     came_back,
+    note_heard,
     new_stores,
     given,
     file_locked,

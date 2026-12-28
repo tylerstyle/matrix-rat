@@ -7731,7 +7731,7 @@ impl App {
                 | MatrixEvent::LoggedOut
                 | MatrixEvent::EarlierStores(_)
                 // What the store of the login that comes has.
-                | MatrixEvent::DraftsCameBack(_)
+                | MatrixEvent::DraftsCameBack { .. }
                 | MatrixEvent::Queued { request: None, .. }
                 // The worker's own state. (`Error`: a login went well, and its session does
                 // not start.)
@@ -7838,7 +7838,7 @@ impl App {
                 }
             }
             MatrixEvent::EarlierStores(count) => self.earlier_stores = count,
-            MatrixEvent::DraftsCameBack(places) => self.on_drafts_came_back(places),
+            MatrixEvent::DraftsCameBack { places, note } => self.on_drafts_came_back(places, note),
             MatrixEvent::DraftsKept { user_id, places } => self.on_drafts_kept(&user_id, places),
             MatrixEvent::Queued {
                 request,

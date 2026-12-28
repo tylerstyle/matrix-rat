@@ -203,7 +203,7 @@ impl Person {
     }
 
     fn takes(&mut self, event: MatrixEvent) {
-        if let MatrixEvent::DraftsCameBack(places) = &event {
+        if let MatrixEvent::DraftsCameBack { places, .. } = &event {
             self.came_back.push(places.clone());
         }
         self.app.on_matrix(event);

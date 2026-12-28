@@ -372,10 +372,10 @@ mod tests {
         for in_file in [None, Some(false), Some(true)] {
             let (mut app, mut commands) = app();
             app.offline_drafts.file_due_for("@alice:x");
-            app.on_matrix(MatrixEvent::DraftsCameBack(Some(vec![(
-                "!a".to_owned(),
-                None,
-            )])));
+            app.on_matrix(MatrixEvent::DraftsCameBack {
+                places: Some(vec![("!a".to_owned(), None)]),
+                note: Some(1),
+            });
             app.on_matrix(MatrixEvent::Rooms(vec![room("!a", "Ann")]));
             app.on_matrix(MatrixEvent::Waited(in_rooms(&[("!a", 1)])));
             frame(&mut app);
