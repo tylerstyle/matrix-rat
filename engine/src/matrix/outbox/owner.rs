@@ -46,6 +46,8 @@ pub(super) enum Told {
     Input(Input),
     /// The pause with this number is over.
     Resumed(u64),
+    /// A timer of the session loop was due at this moment, and came long after it.
+    Overdue(Instant),
     /// The user is back, and wants to see it go on: what has failed is tried now, in every room.
     TryAll,
 }
@@ -177,6 +179,8 @@ struct Run<'a, People, Lists, List> {
     now: Instant,
     nap: Nap,
     pace: Pace,
+    #[cfg(all(test, not(target_family = "wasm")))]
+    beside: beside::Beside,
 }
 
 impl<'a, People, Lists, List> Run<'a, People, Lists, List>
@@ -201,6 +205,8 @@ where
             now,
             nap: Nap::new(now, wall),
             pace: Pace::new(now),
+            #[cfg(all(test, not(target_family = "wasm")))]
+            beside: beside::Beside::new(now),
         }
     }
 
@@ -231,8 +237,17 @@ where
         self.now = now;
         self.pace.turns(now, matches!(heard, Heard::Time(_)));
         // Before what was heard: it is of the time after the sleep.
-        if self.has_slept(wall) {
+        let overdue = if let Heard::Told(Told::Overdue(due)) = &heard {
+            Some(*due)
+        } else {
+            None
+        };
+        if self.has_slept(wall, overdue) {
             self.rules.hear(Input::Slept, now);
+        }
+        #[cfg(all(test, not(target_family = "wasm")))]
+        if self.owner.gate.only_notes() {
+            self.beside.hears(&heard, now);
         }
         match heard {
             Heard::Time(_) | Heard::Fence => {}
@@ -259,6 +274,11 @@ where
             }
         }
         self.turns_switches();
+        #[cfg(all(test, not(target_family = "wasm")))]
+        if self.owner.gate.only_notes() {
+            let (client, fenced) = (&self.owner.client, self.fenced);
+            self.beside.turned(client, &self.rules, now, fenced);
+        }
         // Before anybody is asked by one of its numbers: if the owner breaks down after that, the next
         // one must know them.
         self.owner.session.send_if_modified(|told| {
@@ -278,8 +298,9 @@ where
         self.rules.session().is_over().then_some(Ended::Over)
     }
 
-    /// Whether the computer slept since the last turn.
-    fn has_slept(&mut self, wall: SystemTime) -> bool {
+    /// Whether the computer slept since the last turn. `overdue`: a timer that the loop has seen come
+    /// too late. (It may have set the next one meanwhile.)
+    fn has_slept(&mut self, wall: SystemTime, overdue: Option<Instant>) -> bool {
         let gate = &self.owner.gate;
         if self.fenced || gate.is_fenced() || gate.pause_number().is_some() {
             // The session loop waits for nothing then. It may not have come to taking its timer back.
@@ -287,7 +308,7 @@ where
         }
         let timer = self.owner.timer.lock();
         let timer = *timer.unwrap_or_else(PoisonError::into_inner);
-        self.nap.is_over(self.now, wall, timer)
+        self.nap.is_over(self.now, wall, overdue.or(timer))
     }
 
     fn takes_in(&mut self, told: Told) {
@@ -301,6 +322,8 @@ where
                     self.list = (self.owner.lists)().fuse();
                 }
             }
+            // (Seen to at the beginning of the turn.)
+            Told::Overdue(_) => {}
             Told::Resumed(number) => {
                 if self.owner.gate.resume(number) {
                     self.rules.hear(Input::Resumed, self.now);
@@ -474,5 +497,7 @@ impl Pace {
     }
 }
 
+#[cfg(all(test, not(target_family = "wasm")))]
+mod beside;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests;

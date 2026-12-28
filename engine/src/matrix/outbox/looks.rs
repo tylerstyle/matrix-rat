@@ -49,6 +49,18 @@ pub(in crate::matrix) trait AsksForPeople:
     ) -> impl Future<Output = ()> + SendOutsideWasm;
 }
 
+/// Asks nobody, and says at once that all is known: `send_retry` still asks.
+#[derive(Clone)]
+pub(in crate::matrix) struct AsksNobody;
+
+impl AsksForPeople for AsksNobody {
+    async fn devices(self, rooms: Vec<OwnedRoomId>) -> Vec<(Vec<OwnedRoomId>, Devices)> {
+        vec![(rooms, Devices::Known)]
+    }
+
+    async fn members(self, _: Vec<OwnedRoomId>, _: u64, _: bool) {}
+}
+
 /// The answers to `question`. (Which of the rooms that are on went off, the owner sees for itself when
 /// it hears them.)
 pub(super) async fn answer(

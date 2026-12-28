@@ -3939,8 +3939,16 @@ impl Worker {
                 .await
                 .sdk_context("could not set up sync")?,
         );
+        // Works out which rooms may send, beside what turns the send queues so far (`send_retry`).
+        // Everything that has to do with sending is told to it: see `outbox`.
+        // (On the heap: see `the_future_of_the_session_loop_stays_small`.)
+        let (patience, pauses) = (self.options.list_patience, self.options.send_retry_pauses);
+        let manner = outbox::Manner::new(patience, pauses).that_only_notes();
+        let fence_is_up = self.fence_is_up.subscribe();
+        let keeper = outbox::Keeper::new(client.clone(), fence_is_up, self.events.clone(), manner);
+        let mut keeper = Box::new(Box::pin(keeper).await);
         // When the sync was last started: a stop waits a moment after it (`stop_sync`).
-        let sync_started = SyncStarted::now();
+        let sync_started = SyncStarted::telling(keeper.outbox());
         // Ensures `sync.stop()` still runs if `run_session` exits early (`?`) or unwinds
         // on panic, so `SyncService`'s background tasks drop their strong `Client` clones
         // instead of becoming zombies over the SingleProcess SQLite stores.
@@ -3979,7 +3987,8 @@ impl Worker {
         let late_members = late_members::LateMembers::new(
             std::sync::Arc::clone(&self.fenced),
             sync.room_list_service(),
-        );
+        )
+        .telling(keeper.outbox());
         let late_devices =
             late_devices::LateDevices::new(active.crypto.clone(), self.fenced.clone());
         // What does not go through the send queue asks here before it goes out.
@@ -4074,6 +4083,10 @@ impl Worker {
 
         // Before the start: with the first sync of a new login they go up.
         let keys_went_up = own_keys::went_up_before(client, &active.crypto).await;
+        // Not before what waited is taken back above: it would go out and come back as a draft, too.
+        let list = sync.room_list_service();
+        let lists = move || outbox::is_up_to_date(&list);
+        keeper.begin(client.clone(), outbox::AsksNobody, lists);
         start_sync(&sync, &sync_started).await;
         send_ops.enqueue(send_starter.clone().every_queue());
         #[cfg(test)]
@@ -4160,7 +4173,8 @@ impl Worker {
         .with_door(door.clone())
         .with_unfenced(Unfenced::of(&self.fence_is_up))
         .with_read_here(read_here)
-        .with_queues(send_retries.asks());
+        .with_queues(send_retries.asks())
+        .with_outbox(keeper.outbox());
         // On the heap: whatever this loop holds itself is on the stack below every command it
         // handles.
         let mut timelines = Box::new(timelines);
@@ -4344,9 +4358,11 @@ impl Worker {
             let client = client.clone();
             let late_members = late_members.clone();
             crate::reply_guard::SupervisedTask::new("late_members::follow", move |set, _| {
-                let updates = initial
-                    .take()
-                    .unwrap_or_else(|| client.subscribe_to_all_room_updates());
+                let updates = initial.take().unwrap_or_else(|| {
+                    let updates = client.subscribe_to_all_room_updates();
+                    late_members.missed_some();
+                    updates
+                });
                 set.spawn(late_members.clone().follow(client.clone(), updates));
             })
         };
@@ -4436,6 +4452,8 @@ impl Worker {
                 sync_paused = true;
                 invitations.pause();
                 door.pause();
+                keeper.pause();
+                retry.silence.over();
                 // A start or send-queue enable still on its way would write after the fence.
                 sync_ops.end().await;
                 hold_queues(client, &mut send_ops).await;
@@ -4452,10 +4470,16 @@ impl Worker {
                 let mut recv_cmd: Option<Option<MatrixCmd>> = None;
                 // A room's timeline left unused for long goes (see `rooms::IDLE_TIMELINE`).
                 let timelines_idle = timelines.idle_due();
-                let retry_due = rt::until(retry.next_due());
-                let silence_due = rt::until(retry.silence.next_due());
+                let (retry_at, silence_at) = (retry.next_due(), retry.silence.next_due());
+                let stall_at = Some(last_sync_response + self.options.sync_stall);
+                let retry_due = rt::until(retry_at);
+                let silence_due = rt::until(silence_at);
                 let rooms_now = rt::until(rooms_due.at);
-                let stall_due = rt::until(Some(last_sync_response + self.options.sync_stall));
+                let stall_due = rt::until(stall_at);
+                // (While the sync fails nobody waits for the second.)
+                let silence_at = silence_at.filter(|_| !retry.down());
+                let wakes_at = [retry_at, silence_at, stall_at].into_iter().flatten().min();
+                keeper.wakes_at(wakes_at.filter(|_| !sync_paused && !self.is_fenced()));
                 tokio::select! {
                         () = wait_panic_abandon() => {
                             self.put_fence_up();
@@ -4467,6 +4491,8 @@ impl Worker {
                                 sync_paused = true;
                                 invitations.pause();
                                 door.pause();
+                                keeper.pause();
+                                retry.silence.over();
                                 sync_ops.end().await;
                                 hold_queues(client, &mut send_ops).await;
                                 stop_for_pause(stop_sync(&sync, &sync_started), "fence").await;
@@ -4630,6 +4656,9 @@ impl Worker {
                         retry.answered(now);
                         let running = matches!(sync.state().get(), State::Running);
                         let came = running && retry.silence.answered(now);
+                        if running && retry.has_answered() {
+                            keeper.outbox().tell(outbox::Input::Answered);
+                        }
                         if (came || first) && running && !retry.down() {
                             self.emit(MatrixEvent::Sync(SyncStatus::Synced));
                         }
@@ -4663,7 +4692,9 @@ impl Worker {
                     () = silence_due,
                         if !sync_paused && !self.is_fenced() && !retry.down() =>
                     {
+                        keeper.timer_comes(silence_at);
                         if retry.silence.noticed(crate::time::Instant::now()) {
+                            keeper.outbox().tell(outbox::Input::NoAnswer);
                             tracing::info!("the sync gets no answer");
                             self.emit(MatrixEvent::Sync(SyncStatus::NoAnswer));
                         }
@@ -4678,7 +4709,11 @@ impl Worker {
                         let now = crate::time::Instant::now();
                         last_sync_response = now;
                         let running = matches!(sync.state().get(), State::Running);
+                        if !sync_paused && !self.is_fenced() {
+                            keeper.timer_comes(stall_at);
+                        }
                         if restarts_stalled(running, sync_paused, self.is_fenced()) {
+                            keeper.outbox().tell(outbox::Input::Restarts);
                             let failed = retry.stalled(now);
                             tracing::warn!(in_a_row = failed.in_a_row, "the sync stalled");
                             if failed.went_down {
@@ -4714,6 +4749,7 @@ impl Worker {
                         sync_ops.enqueue(invitations.join_again(client.clone(), rooms));
                     }
                     () = retry_due, if !sync_paused && !self.is_fenced() => {
+                        keeper.timer_comes(retry_at);
                         let due = retry.due(crate::time::Instant::now());
                         if due.start {
                             // A sync that runs is left as it is, and what it answered since
@@ -4745,6 +4781,10 @@ impl Worker {
                             // A failure that came with this timer is the next branch's to
                             // tell (through `retry`), never as "sync error".
                             let state = sync.state().get();
+                            if matches!(state, State::Running) {
+                                // Its answer may have come while the state did not say so yet.
+                                keeper.outbox().tell(outbox::Input::Answered);
+                            }
                             if !matches!(state, State::Error(_)) {
                                 self.emit(MatrixEvent::Sync(sync_status(
                                     &state,
@@ -4778,6 +4818,7 @@ impl Worker {
                             }
                             break SessionEnd::Expired;
                         } else if let State::Error(err) = &state {
+                            keeper.outbox().tell(outbox::Input::Restarts);
                             let why = sync_why(err);
                             let failed = retry.failed(why, crate::time::Instant::now());
                             tracing::warn!(
@@ -4931,6 +4972,8 @@ impl Worker {
                             sync_paused = true;
                             invitations.pause();
                             door.pause();
+                            keeper.pause();
+                            retry.silence.over();
                             // A start or send-queue enable still on its way would undo the pause.
                             sync_ops.end().await;
                             hold_queues(client, &mut send_ops).await;
@@ -4955,6 +4998,7 @@ impl Worker {
                             }
                             if was_paused {
                                 door.resume(retry.starts());
+                                keeper.resume();
                             }
                             let sync = sync.clone();
                             let started = sync_started.clone();
@@ -5042,6 +5086,8 @@ impl Worker {
                                     sync_paused = true;
                                     invitations.pause();
                                     door.pause();
+                                    keeper.pause();
+                                    retry.silence.over();
                                     sync_ops.end().await;
                                     hold_queues(client, &mut send_ops).await;
                                     stop_for_pause(stop_sync(&sync, &sync_started), "fence").await;
@@ -5090,7 +5136,11 @@ impl Worker {
                             // loop in a single-slot cancellable task with per-step timeouts so
                             // a stalled `sync.stop()`/`start()` never blocks `Shutdown` or
                             // user commands (`A4-8`).
-                            if retry.nudged() || !matches!(current, State::Running) {
+                            let runs = matches!(current, State::Running);
+                            if retry.nudged() || !runs {
+                                if !runs {
+                                    keeper.outbox().tell(outbox::Input::Restarts);
+                                }
                                 retry.started();
                                 last_sync_response = crate::time::Instant::now();
                                 let sync = sync.clone();
@@ -5110,6 +5160,7 @@ impl Worker {
                             } else if network_back
                                 || should_restart_running_sync(last_sync_response.elapsed(), stale)
                             {
+                                keeper.outbox().tell(outbox::Input::Restarts);
                                 retry.started();
                                 last_sync_response = crate::time::Instant::now();
                                 let sync = sync.clone();
@@ -5133,6 +5184,7 @@ impl Worker {
                                 });
                             } else {
                                 send_ops.enqueue(send_starter.clone().every_queue());
+                                keeper.outbox().try_all();
                             }
                         }
                     }
@@ -5141,6 +5193,7 @@ impl Worker {
                     // resume starts the sync, and that fails at once without a network.
                     Some(MatrixCmd::NetworkGone) => {
                         if !sync_paused && !self.is_fenced() {
+                            keeper.outbox().tell(outbox::Input::NetworkGone);
                             let went_down = !retry.down();
                             if retry.network_gone(crate::time::Instant::now()) {
                                 self.emit(MatrixEvent::Sync(SyncStatus::Offline));
@@ -5282,6 +5335,7 @@ impl Worker {
         };
         if !matches!(end, SessionEnd::Shutdown) {
             door.end();
+            Box::pin(keeper.end()).await;
         }
         sync_ops.end().await;
         send_ops.end().await;
@@ -5342,6 +5396,8 @@ impl Worker {
         if !matches!(end, SessionEnd::Abandoned) {
             let _ = rt::timeout(Duration::from_secs(2), stop_sync(&sync, &sync_started)).await;
         }
+        // (Until here, for a file sent right before quitting.)
+        Box::pin(keeper.end()).await;
         sync_guard.disarm();
         // It begins no save after this. One whose file is being written goes on: what is
         // next done with the session file waits for it ([`TokenWrites`]).
@@ -6415,18 +6471,32 @@ impl RoomsDue {
 /// session's loop starts the sync, and so do the tasks of [`SyncOpRunner`], so it is shared;
 /// [`start_sync`] sets it.
 #[derive(Clone)]
-struct SyncStarted(std::sync::Arc<std::sync::Mutex<crate::time::Instant>>);
+struct SyncStarted {
+    at: std::sync::Arc<std::sync::Mutex<crate::time::Instant>>,
+    /// Who hears of each start, in a session.
+    outbox: Option<outbox::Outbox>,
+}
 
 impl SyncStarted {
     /// As if started now.
     fn now() -> Self {
-        Self(std::sync::Arc::new(std::sync::Mutex::new(
-            crate::time::Instant::now(),
-        )))
+        let now = crate::time::Instant::now();
+        Self {
+            at: std::sync::Arc::new(std::sync::Mutex::new(now)),
+            outbox: None,
+        }
+    }
+
+    /// The same, and this `outbox` hears of each start.
+    fn telling(outbox: outbox::Outbox) -> Self {
+        Self {
+            outbox: Some(outbox),
+            ..Self::now()
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, crate::time::Instant> {
-        self.0
+        self.at
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -6451,6 +6521,15 @@ impl SyncStarted {
 /// Starts the sync, and notes when in `started`: every start of the worker goes through
 /// here, so that [`stop_sync`] knows how long ago the last one was.
 async fn start_sync(sync: &SyncService, started: &SyncStarted) {
+    // (One that runs is left as it is, and does not begin.) Told before the start: its first answer
+    // may come at once, and one that comes before the word that it began is taken for one of the
+    // sync before.
+    if let Some(outbox) = &started.outbox
+        && !matches!(sync.state().get(), State::Running)
+    {
+        outbox.tell(outbox::Input::Restarts);
+        outbox.tell(outbox::Input::Began);
+    }
     sync.start().await;
     // The start has spawned the sync's task by now, and awaits nothing after it, so this
     // comes in the same turn: a task aborted later has noted its start all the same. A

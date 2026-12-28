@@ -66,7 +66,7 @@
     not(test),
     expect(
         dead_code,
-        reason = "all of it comes first, with its tests; that the session loop leaves the switches to it is next"
+        reason = "it only notes so far what it would do, beside `send_retry`; that the session loop leaves the switches to it is next"
     )
 )]
 
@@ -87,6 +87,9 @@ mod rules;
 mod sdk_tests;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod stage;
+
+pub(super) use handle::{Keeper, Manner, Outbox, is_up_to_date};
+pub(super) use looks::AsksNobody;
 
 /// Why a room may not send now. Of several reasons it is the first in this order.
 ///

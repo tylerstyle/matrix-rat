@@ -5,10 +5,11 @@ use super::*;
 const A_MINUTE: Duration = Duration::from_secs(60);
 
 impl World {
-    /// The session loop has a timer that comes in `wait`.
-    fn the_loop_waits(&self, wait: Duration) {
+    /// The session loop has a timer that comes in `wait`. Says when that is.
+    fn the_loop_waits(&self, wait: Duration) -> Option<Instant> {
         let now = Instant::now() + *self.clocks.measured.lock().unwrap();
         self.keeper.wakes_at(Some(now + wait));
+        Some(now + wait)
     }
 
     /// Two messages: they wait for an answer of the sync, and then go. Says how many outages that
@@ -73,18 +74,40 @@ async fn an_overdue_timer_of_the_session_loop_is_a_sleep_and_only_one() {
     assert_eq!(world.outage(), before + 1);
 }
 
+/// Nothing has happened since then but that the loop's own timers come, one after the other. It has
+/// set the next one by the time that the owner hears of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_session_loop_tells_of_a_timer_that_came_too_late_and_that_is_one_sleep() {
+    let world = World::all_is_well().await;
+    let before = world.outage();
+    let timers = [40, 41, 50].map(|wait| world.the_loop_waits(Duration::from_secs(wait)));
+    world.keeper.wakes_at(None);
+    let come = || timers.iter().for_each(|due| world.keeper.timer_comes(*due));
+    come();
+    world.it_was_heard().await;
+    assert_eq!(world.outage(), before, "they are in time");
+    world.time_goes_on(A_MINUTE, A_MINUTE);
+    world.it_was_heard().await;
+    assert_eq!(world.outage(), before, "nobody could know of it yet");
+    come();
+    world.it_was_heard().await;
+    assert_eq!(world.outage(), before + 1);
+}
+
 /// The loop has no timer while the app is paused. That it goes on is an outage by itself, and not one
-/// more because of the time.
+/// more because of the time. Nor does a timer count that was due before that.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_long_pause_is_no_sleep() {
     let mut outages = Vec::new();
     for how_long in [Duration::ZERO, A_MINUTE] {
         let world = World::all_is_well().await;
         let before = world.outage();
-        world.the_loop_waits(Duration::from_secs(40));
+        let due = world.the_loop_waits(Duration::from_secs(40));
         world.keeper.pause();
         world.time_goes_on(how_long, how_long);
         world.keeper.resume();
+        world.keeper.wakes_at(due);
+        world.keeper.timer_comes(due);
         world.it_was_heard().await;
         world.two_messages_wait_for_an_answer().await;
         outages.push(world.outage() - before);

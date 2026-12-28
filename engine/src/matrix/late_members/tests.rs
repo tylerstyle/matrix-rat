@@ -15,6 +15,7 @@ use crate::matrix::calls::Calls;
 use crate::matrix::direct::Door;
 use crate::matrix::fence::Unfenced;
 use crate::matrix::left::testing::BOB;
+use crate::matrix::outbox;
 use crate::matrix::rooms::tests::{
     fake_client_with_cache, in_memory, live_timelines_of, timeline_where,
 };
@@ -851,4 +852,41 @@ async fn the_people_of_one_answer_are_bounded() {
     let (people, _) = late.told(&room, &answer(&[member_event(BOB, "join")], &many));
     assert_eq!(people.len(), PEOPLE);
     assert!(people.contains_key(user_id!("@bob:localhost")));
+}
+
+/// Whoever turns the send queues hears of it, and has the members of a room looked at once more. Of an
+/// answer that was heard it hears nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn that_news_of_the_members_were_missed_is_told_to_the_owner_of_the_send_queues() {
+    let (_server, room, late) =
+        stage(true, 1, |_| fake::Reply::Json(list(&[(fake::ME, "join")]))).await;
+    let client = room.client();
+    let (_fence, is_up) = tokio::sync::watch::channel(false);
+    let (events, _events) = crate::matrix::matrix_event_channel();
+    let manner = outbox::Manner::new(Duration::from_secs(10), &[]).that_only_notes();
+    let mut keeper = outbox::Keeper::new(client.clone(), is_up, events, manner).await;
+    let mut session = keeper.outbox().session();
+    keeper.begin(client.clone(), outbox::AsksNobody, || {
+        futures::stream::pending::<bool>()
+    });
+    let within = Duration::from_secs(5);
+    // It has begun.
+    let begins = tokio::time::timeout(within, session.changed()).await;
+    assert!(matches!(begins, Ok(Ok(()))));
+
+    let (tells, updates) = broadcast::channel(1);
+    for _ in 0..2 {
+        assert!(tells.send(RoomUpdates::default()).is_ok());
+    }
+    let late = late.telling(keeper.outbox());
+    let following = tokio::spawn(late.follow(client, updates));
+    let hears = tokio::time::timeout(within, session.changed()).await;
+    assert!(matches!(hears, Ok(Ok(()))));
+    assert!(tells.send(RoomUpdates::default()).is_ok());
+    drop(tells);
+    // (It ends when all of them were heard.)
+    following.await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!session.has_changed().unwrap());
+    keeper.end().await;
 }

@@ -367,6 +367,15 @@ impl Rules {
         }
     }
 
+    /// The rooms with a message that can go.
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(super) fn waiting(&self) -> Vec<OwnedRoomId> {
+        let ready = |(id, room): (&OwnedRoomId, &Room)| {
+            matches!(room.queue, Queue::Ready).then(|| id.clone())
+        };
+        self.rooms.iter().filter_map(ready).collect()
+    }
+
     /// The facts that are the same for every room.
     pub(super) fn session(&self) -> &Session {
         &self.session

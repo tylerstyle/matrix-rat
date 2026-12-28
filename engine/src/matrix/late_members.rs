@@ -52,6 +52,7 @@ use matrix_sdk_ui::room_list_service::State as ListState;
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
 
+use super::outbox::{Input, Outbox};
 use crate::{logsafe, rt};
 
 /// The rooms at a time whose next list is looked at once more, as many as
@@ -82,6 +83,8 @@ pub(super) struct LateMembers {
     list: Option<Arc<RoomListService>>,
     /// Somebody was saved ([`Self::saved`]).
     news: Arc<tokio::sync::Notify>,
+    /// Whoever turns the send queues, in a session.
+    outbox: Option<Outbox>,
     /// How long the next that looks at a room is held up ([`Self::hold_next`]).
     #[cfg(test)]
     holds: Arc<Mutex<Option<Duration>>>,
@@ -242,9 +245,27 @@ impl LateMembers {
             fenced,
             list: Some(list),
             news: Arc::default(),
+            outbox: None,
             #[cfg(test)]
             holds: Arc::default(),
         }
+    }
+
+    /// Has this `outbox` hear when news of the members were missed, and which rooms were left.
+    pub(super) fn telling(mut self, outbox: Outbox) -> Self {
+        self.outbox = Some(outbox);
+        self
+    }
+
+    fn tell(&self, input: Input) {
+        if let Some(outbox) = &self.outbox {
+            outbox.tell(input);
+        }
+    }
+
+    /// Nobody listened for a while, so who came or went meanwhile was not heard of.
+    pub(super) fn missed_some(&self) {
+        self.tell(Input::MembersUnsure);
     }
 
     /// For a worker with this write fence, and no room list.
@@ -299,11 +320,15 @@ impl LateMembers {
                                 looking.spawn(self.clone().look_again(room));
                             }
                         }
+                        for room_id in rooms.left.keys() {
+                            self.tell(Input::Left(room_id.clone()));
+                        }
                     }
                     // Who came in the answers missed shows in the counts.
                     Err(RecvError::Lagged(_)) => {
-                        let mut known = self.known();
-                        known.compared.values_mut().for_each(|counts| *counts = None);
+                        let forgets = |counts: &mut Option<_>| *counts = None;
+                        self.known().compared.values_mut().for_each(forgets);
+                        self.missed_some();
                     }
                     Err(RecvError::Closed) => return,
                 },

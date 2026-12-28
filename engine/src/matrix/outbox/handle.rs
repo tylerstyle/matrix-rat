@@ -6,8 +6,10 @@
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
-use futures::stream::Stream;
+use futures::stream::{self, Stream, StreamExt as _};
 use matrix_sdk::{Client, SendOutsideWasm, SyncOutsideWasm};
+use matrix_sdk_ui::RoomListService;
+use matrix_sdk_ui::room_list_service::State as ListState;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
 
@@ -16,10 +18,11 @@ use super::gate::{Gate, Shut};
 use super::looks::AsksForPeople;
 use super::owner::{Clock, Ended, Owner, Timer, Told};
 use super::rules::session::Session;
-use crate::matrix::{MatrixEvent, MatrixEventTx};
+use crate::matrix::{MatrixEvent, MatrixEventTx, sync_retry};
 use crate::reply_guard::TASK_RESTART_BACKOFFS;
 use crate::rt::{self, JoinHandle};
 use crate::time::{Instant, SystemTime};
+use crate::wakers::Woken;
 
 /// What the user is told when the owner has broken down for good.
 pub(super) const NOTHING_GOES: &str = if cfg!(target_family = "wasm") {
@@ -87,6 +90,8 @@ pub(in crate::matrix) struct Manner {
     pub(in crate::matrix) pauses: &'static [Duration],
     pub(super) restarts: &'static [Duration],
     pub(super) clock: Clock,
+    /// See [`Self::that_only_notes`].
+    pub(super) only_notes: bool,
 }
 
 impl Manner {
@@ -96,8 +101,27 @@ impl Manner {
             pauses,
             restarts: &TASK_RESTART_BACKOFFS,
             clock: Arc::new(|| (Instant::now(), SystemTime::now())),
+            only_notes: false,
         }
     }
+
+    /// The owner turns no switch, and notes only what it would do ([`Gate::that_only_notes`]).
+    pub(in crate::matrix) fn that_only_notes(self) -> Self {
+        Self {
+            only_notes: true,
+            ..self
+        }
+    }
+}
+
+/// Whether the room list is up to date, now and each time that changes: for [`Keeper::begin`].
+pub(in crate::matrix) fn is_up_to_date(
+    list: &RoomListService,
+) -> impl Stream<Item = bool> + Unpin + use<> {
+    let is_so = |state| matches!(state, ListState::Running);
+    let mut states = list.state();
+    let now = is_so(states.next_now());
+    stream::iter([now]).chain(Woken::new(states).map(is_so))
 }
 
 /// The session loop's part. Once it is dropped nothing goes any more, whatever the loop came to.
@@ -130,7 +154,12 @@ impl Keeper {
         let (told, waits) = unbounded_channel();
         let now = (manner.clock)().0;
         let (session, sees) = watch::channel(Session::new(now, manner.patience));
-        let gate = Arc::new(Gate::new(client, fence.clone()).await);
+        let gate = if manner.only_notes {
+            Gate::that_only_notes(client, fence.clone())
+        } else {
+            Gate::new(client, fence.clone()).await
+        };
+        let gate = Arc::new(gate);
         Self {
             outbox: Outbox(Arc::new(Shared {
                 gate,
@@ -208,6 +237,15 @@ impl Keeper {
     /// hears of something, the computer slept. (So there must be none while the fence is up.)
     pub(in crate::matrix) fn wakes_at(&self, due: Option<Instant>) {
         *self.timer.lock().unwrap_or_else(PoisonError::into_inner) = due;
+    }
+
+    /// The timer of the session loop that was set for `due` comes now. If that is much too late the
+    /// computer slept, and perhaps nothing has happened since that the owner would hear of.
+    pub(in crate::matrix) fn timer_comes(&self, due: Option<Instant>) {
+        let now = (self.manner.clock)().0;
+        if let Some(due) = due.filter(|due| sync_retry::slept(*due, now)) {
+            self.outbox.send(Told::Overdue(due));
+        }
     }
 
     /// The session is over. Nothing goes from now on, and once this is done the owner has let go of

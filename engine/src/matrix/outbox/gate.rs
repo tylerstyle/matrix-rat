@@ -34,6 +34,8 @@ pub(super) struct Gate {
     state: Mutex<State>,
     /// Whether the session is over, for one who waits for it.
     over: watch::Sender<bool>,
+    /// It notes which rooms would be on, and turns no switch: `send_retry` still does.
+    only_notes: bool,
 }
 
 struct State {
@@ -48,8 +50,9 @@ struct State {
     /// How many pauses there were.
     pauses: u64,
     broken: Broken,
-    /// Every room that is on. (Nobody else turns one on, so there are no others.)
-    on: BTreeMap<OwnedRoomId, RoomSendQueue>,
+    /// Every room that is on. (Nobody else turns one on, so there are no others.) `None` where that
+    /// is only noted.
+    on: BTreeMap<OwnedRoomId, Option<RoomSendQueue>>,
 }
 
 /// Whether the owner has broken down.
@@ -87,6 +90,18 @@ impl Gate {
     /// Turns everything off. The gate lets nobody through before [`Self::begin`].
     pub(super) async fn new(client: Client, fence: watch::Receiver<bool>) -> Self {
         client.send_queue().set_enabled(false).await;
+        Self::over_all(client, fence)
+    }
+
+    /// Notes only which rooms would be on.
+    pub(super) fn that_only_notes(client: Client, fence: watch::Receiver<bool>) -> Self {
+        Self {
+            only_notes: true,
+            ..Self::over_all(client, fence)
+        }
+    }
+
+    fn over_all(client: Client, fence: watch::Receiver<bool>) -> Self {
         Self {
             fence,
             state: Mutex::new(State {
@@ -98,6 +113,7 @@ impl Gate {
                 on: BTreeMap::new(),
             }),
             over: watch::Sender::new(false),
+            only_notes: false,
         }
     }
 
@@ -157,9 +173,13 @@ impl Gate {
         let Some(known) = known else {
             return Opened::NoSuchRoom;
         };
+        if self.only_notes {
+            state.on.insert(room.to_owned(), None);
+            return Opened::Yes;
+        }
         let queue = known.send_queue();
         // Noted first, so that whoever shuts the gate next misses none.
-        state.on.insert(room.to_owned(), queue.clone());
+        state.on.insert(room.to_owned(), Some(queue.clone()));
         // Also if the SDK should have it on already: after a failure nobody can say.
         queue.set_enabled(true);
         Opened::Yes
@@ -168,7 +188,7 @@ impl Gate {
     /// Switches `room` off. (One that is not on here is left alone: to ask the SDK for its queue makes
     /// it begin its work there.)
     pub(super) fn close(&self, room: &RoomId) {
-        if let Some(queue) = self.lock().on.remove(room) {
+        if let Some(Some(queue)) = self.lock().on.remove(room) {
             queue.set_enabled(false);
         }
     }
@@ -180,7 +200,10 @@ impl Gate {
     pub(super) fn went_off(&self, mut rooms: Vec<OwnedRoomId>) -> Vec<OwnedRoomId> {
         let state = self.lock();
         let is_open = self.why_shut_in(&state).is_none();
-        rooms.retain(|room| is_open && state.on.get(room).is_none_or(|on| !on.is_enabled()));
+        rooms.retain(|room| {
+            let on = state.on.get(room).map(Option::as_ref);
+            is_open && on.is_none_or(|on| on.is_some_and(|on| !on.is_enabled()))
+        });
         rooms
     }
 
@@ -253,6 +276,11 @@ impl Gate {
     }
 
     #[cfg(test)]
+    pub(super) fn only_notes(&self) -> bool {
+        self.only_notes
+    }
+
+    #[cfg(test)]
     pub(super) fn on(&self) -> Vec<OwnedRoomId> {
         self.lock().on.keys().cloned().collect()
     }
@@ -261,7 +289,7 @@ impl Gate {
 impl State {
     /// (What is on its way to the server arrives all the same.)
     fn turn_all_off(&mut self) {
-        for queue in std::mem::take(&mut self.on).into_values() {
+        for queue in std::mem::take(&mut self.on).into_values().flatten() {
             queue.set_enabled(false);
         }
     }

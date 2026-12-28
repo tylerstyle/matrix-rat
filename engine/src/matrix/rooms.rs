@@ -293,7 +293,7 @@ pub struct Timelines {
     /// How far the user has read, for what is announced late.
     read_here: super::notify::ReadHere,
     /// Has a room's send queue started once more, by the session loop.
-    queues: super::send_retry::Asks,
+    queues: Tries,
     /// Polls that were ended here.
     ended_polls: polls::Ended,
 }
@@ -359,7 +359,10 @@ impl Timelines {
             door: Door::default(),
             read_here: Default::default(),
             // (Nobody listens before `with_queues`.)
-            queues: unbounded_channel().0,
+            queues: Tries {
+                asks: unbounded_channel().0,
+                outbox: None,
+            },
             ended_polls: polls::Ended::default(),
             events,
         }
@@ -405,7 +408,12 @@ impl Timelines {
     }
 
     pub(super) fn with_queues(mut self, queues: super::send_retry::Asks) -> Self {
-        self.queues = queues;
+        self.queues.asks = queues;
+        self
+    }
+
+    pub(super) fn with_outbox(mut self, outbox: super::outbox::Outbox) -> Self {
+        self.queues.outbox = Some(outbox);
         self
     }
 
@@ -3041,8 +3049,19 @@ where
 /// Has the send queue of the timeline's room started by the session loop, after something in
 /// it was tried again or taken back: not while the session is paused, nor before the room list
 /// is up to date (see `send_retry::Starter`).
-fn start_queue(queues: &super::send_retry::Asks, timeline: &Timeline) {
-    let _ = queues.send(vec![timeline.room().room_id().to_owned()]);
+fn start_queue(queues: &Tries, timeline: &Timeline) {
+    let room = timeline.room().room_id();
+    let _ = queues.asks.send(vec![room.to_owned()]);
+    if let Some(outbox) = &queues.outbox {
+        outbox.tell(super::outbox::Input::TryAgain(room.to_owned()));
+    }
+}
+
+/// Who hears that the user tried something in a room again, or took it back.
+#[derive(Clone)]
+struct Tries {
+    asks: super::send_retry::Asks,
+    outbox: Option<super::outbox::Outbox>,
 }
 
 /// Why nothing is sent in a room that was left, or that we are not in yet.
