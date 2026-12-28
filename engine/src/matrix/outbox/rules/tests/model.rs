@@ -35,6 +35,10 @@ impl Event {
             _ => false,
         }
     }
+
+    fn is_look_everywhere(&self) -> bool {
+        matches!(self, Event::Asked(Question::Waiting { everywhere, .. }) if *everywhere)
+    }
 }
 
 pub(super) struct Model {
@@ -214,6 +218,13 @@ impl Model {
         }
     }
 
+    /// Where in the history news were first lost after `from`.
+    fn lost_news(&self, from: usize) -> Option<usize> {
+        let mut events = self.events().skip(from + 1);
+        let lost = events.find(|(_, _, event)| matches!(event, Event::Heard(Input::NewsLost)));
+        lost.map(|(index, ..)| index)
+    }
+
     /// What lies in the queue of `room`, whether that is to be looked up, and whether there were
     /// ever news of it.
     fn queue(&self, room: &RoomId) -> (Queue, bool, bool) {
@@ -250,17 +261,12 @@ impl Model {
                     let Some((asked, _)) = looks.iter().find(|(_, heard)| *heard == index) else {
                         continue;
                     };
-                    let is_everywhere = matches!(
-                        self.history[*asked].1,
-                        Event::Asked(Question::Waiting {
-                            everywhere: true,
-                            ..
-                        })
-                    );
+                    let is_everywhere = self.history[*asked].1.is_look_everywhere();
                     if last_news < *asked && (unsure || is_everywhere && !known) {
                         queue = found.get(room).copied().unwrap_or_default();
-                        unsure = false;
                         known |= queue != Queue::Empty;
+                        // (Of a room that was not known then, the news that were lost may be, too.)
+                        unsure = known && self.lost_news(*asked).is_some_and(|lost| lost < index);
                     }
                 }
                 Event::Forgotten(id) if id == room => known = false,

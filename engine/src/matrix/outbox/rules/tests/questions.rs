@@ -602,3 +602,27 @@ fn a_look_into_the_queues_counts_however_long_it_takes() {
     world.people_are_known();
     assert!(world.is_on(&here()));
 }
+
+/// The first look is still under way when news are lost. What it says of a room that nobody knew
+/// until then may be out of date: here the message that was refused has been thrown away since.
+#[test]
+fn a_room_that_only_an_older_look_knows_of_is_looked_at_again() {
+    let mut world = World::new();
+    world.hear(Input::Began);
+    world.hear(Input::Answered);
+    world.hear(Input::List(true));
+    for (queue, asked) in [(Queue::Blocked, vec![]), (Queue::Ready, vec![here()])] {
+        let (number, rooms) = world.asked_what_waits().remove(0);
+        assert_eq!(rooms, asked);
+        if queue == Queue::Blocked {
+            world.hear(Input::NewsLost);
+        }
+        world.hear(Input::Waiting {
+            number,
+            found: Some(BTreeMap::from([(here(), queue)])),
+            still: vec![],
+        });
+    }
+    world.people_are_known();
+    assert!(world.is_on(&here()));
+}

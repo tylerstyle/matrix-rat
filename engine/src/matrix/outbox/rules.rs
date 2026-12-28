@@ -736,6 +736,8 @@ impl Rules {
                 Room {
                     queue,
                     news: number,
+                    // News were lost since this look was asked for. They may have been of this room.
+                    unsure: self.look.everywhere,
                     ..Room::default()
                 },
             );
