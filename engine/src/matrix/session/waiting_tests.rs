@@ -1,6 +1,7 @@
 //! What waits in the send queue when the session ends for good: the app with the real worker,
 //! at a stand-in for a server with the sliding sync.
 
+mod drafts;
 mod on_a_server;
 
 use std::path::{Path, PathBuf};
@@ -53,6 +54,8 @@ struct Turns {
     ended: Mutex<Option<Ended>>,
     /// The next login is refused.
     refuses: AtomicBool,
+    /// A login again gets another device than the one it asks for.
+    forgets_devices: AtomicBool,
     logins: AtomicUsize,
     /// The messages it took, in order.
     taken: Mutex<Vec<String>>,
@@ -105,7 +108,8 @@ impl Stage {
                 }
                 let made = now.logins.fetch_add(1, Ordering::SeqCst) + 1;
                 let asked: Value = serde_json::from_str(&request.body).unwrap_or_default();
-                let device = match asked["device_id"].as_str() {
+                let forgotten = now.forgets_devices.load(Ordering::SeqCst);
+                let device = match asked["device_id"].as_str().filter(|_| !forgotten) {
                     Some(device) => device.to_owned(),
                     None => format!("DEVICE{made}"),
                 };
@@ -199,7 +203,7 @@ impl Person {
     }
 
     fn takes(&mut self, event: MatrixEvent) {
-        if let MatrixEvent::DraftsCameBack(places) = &event {
+        if let MatrixEvent::DraftsCameBack { places, .. } = &event {
             self.came_back.push(places.clone());
         }
         self.app.on_matrix(event);
@@ -290,6 +294,19 @@ impl Person {
         self.app.on_event(key(KeyCode::Enter));
     }
 
+    fn types(&mut self, text: &str) {
+        for c in text.chars() {
+            self.app.on_event(key(KeyCode::Char(c)));
+        }
+    }
+
+    /// `text` is in the composer of the room.
+    async fn has_drafted(&mut self, room: &str, text: &str) {
+        self.opens(room);
+        self.until("the draft", |app| app.composer.text() == text)
+            .await;
+    }
+
     /// [`WRITTEN`] is in the send queue, and could not be sent.
     async fn until_it_waits(&mut self) {
         self.until("the message to wait", |app| {
@@ -313,8 +330,9 @@ impl Person {
             .join("\n")
     }
 
+    /// As the app does it: what is in the composer goes to the store before the worker stops.
     async fn quits(mut self) {
-        self.worker.send(MatrixCmd::Shutdown);
+        self.app.shut_down_worker();
         while self.events.recv().await.is_some() {}
     }
 }

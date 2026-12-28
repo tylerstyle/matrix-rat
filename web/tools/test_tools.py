@@ -1181,26 +1181,75 @@ _RUST_TOKEN_RE = re.compile(
     r"|'(?:([^'\\])|\\(['\"\\nrt0]|x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}))'"
 )
 
+_INLINE_TESTS_RE = re.compile(
+    r"^\s*#\[cfg\(test\)\]\s*\n\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+tests\s*\{",
+    re.MULTILINE,
+)
+_MOD_DECL_RE = re.compile(
+    r"^((?:[ \t]*(?:#\[[^\n]*\]|//[^\n]*)\n)*)"
+    r"[ \t]*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;",
+    re.MULTILINE,
+)
+_TEST_OR_FUZZ_ANY_RE = re.compile(
+    r'any\(\s*(?:test\s*,\s*feature\s*=\s*"fuzzing"|feature\s*=\s*"fuzzing"\s*,\s*test)\s*\)'
+)
 
-def scan_engine_ui_non_ascii_glyphs() -> set[str]:
-    """Scans non-test UI string/char literals in `engine/src/{ui/,keybar,images/store,manage,modal}`."""
-    src_root = REPO_ROOT / "engine" / "src"
-    paths = sorted((src_root / "ui").glob("*.rs")) + [
-        src_root / "keybar.rs",
-        src_root / "images" / "store.rs",
-        src_root / "manage.rs",
-        src_root / "modal.rs",
-    ]
-    glyphs: set[str] = set()
-    for path in paths:
+
+def _is_test_only_cfg(attrs: str) -> bool:
+    for cfg in re.findall(r"#\[cfg\(([^\n]*)\)\]", attrs):
+        c = cfg.strip()
+        if c == "test" or _TEST_OR_FUZZ_ANY_RE.fullmatch(c):
+            return True
+        if c.startswith("all(") and c.endswith(")"):
+            inner = re.sub(r"(?:not|any)\([^)]*\)", "", c[4:-1])
+            if re.search(r"\btest\b", inner):
+                return True
+    return False
+
+
+def _test_only_modules_in(ui_dir: Path) -> tuple[set[Path], set[Path]]:
+    """Finds `.rs` files and module directories under `ui_dir` whose parent declares them only for tests/fuzzing."""
+    skip_files: set[Path] = set()
+    skip_dirs: set[Path] = set()
+    for path in sorted(ui_dir.rglob("*.rs")):
         src = path.read_text(encoding="utf-8")
-        # The test module may be visible to the crate (`pub(crate) mod tests`: its fixtures
+        inline_tests = _INLINE_TESTS_RE.search(src)
+        if inline_tests:
+            src = src[: inline_tests.start()]
+        home = path.parent if path.name == "mod.rs" else path.with_suffix("")
+        seen: dict[str, list[bool]] = {}
+        for attrs, name in _MOD_DECL_RE.findall(src):
+            seen.setdefault(name, []).append(_is_test_only_cfg(attrs))
+        for name, test_flags in seen.items():
+            if all(test_flags):
+                skip_files.add(home / f"{name}.rs")
+                skip_dirs.add(home / name)
+    return skip_files, skip_dirs
+
+
+def _ui_production_files(ui_dir: Path, extra_files: tuple[Path, ...] = ()) -> list[Path]:
+    """Takes every `*.rs` below `ui_dir` and excludes only test/fuzz modules (and their sub-trees).
+
+    Walking all files and subtracting test modules fails loudly on a missed rule (a test glyph
+    shows up as missing from the font) rather than silently checking fewer production files.
+    """
+    skip_files, skip_dirs = _test_only_modules_in(ui_dir)
+    paths = [
+        p
+        for p in sorted(ui_dir.rglob("*.rs"))
+        if p not in skip_files and not any(parent in skip_dirs for parent in p.parents)
+    ]
+    return paths + list(extra_files)
+
+
+def scan_ui_non_ascii_glyphs(ui_dir: Path, extra_files: tuple[Path, ...] = ()) -> set[str]:
+    """Scans non-test UI string/char literals across `ui_dir` (all sub-folders) and `extra_files`."""
+    glyphs: set[str] = set()
+    for path in _ui_production_files(ui_dir, extra_files):
+        src = path.read_text(encoding="utf-8")
+        # The inline test module may be visible to the crate (`pub(crate) mod tests`: its fixtures
         # serve other modules' tests).
-        test_mod = re.search(
-            r"^\s*#\[cfg\(test\)\]\s*\n\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+tests\b",
-            src,
-            re.MULTILINE,
-        )
+        test_mod = _INLINE_TESTS_RE.search(src)
         if test_mod:
             src = src[: test_mod.start()]
         for tok in _RUST_TOKEN_RE.finditer(src):
@@ -1214,6 +1263,20 @@ def scan_engine_ui_non_ascii_glyphs() -> set[str]:
                 if ord(ch) >= 128 and unicodedata.category(ch) not in ("Cf", "Mn", "Zs"):
                     glyphs.add(ch)
     return glyphs
+
+
+def scan_engine_ui_non_ascii_glyphs() -> set[str]:
+    """Scans non-test UI string/char literals in `engine/src/{ui/,keybar,images/store,manage,modal}`."""
+    src_root = REPO_ROOT / "engine" / "src"
+    return scan_ui_non_ascii_glyphs(
+        src_root / "ui",
+        (
+            src_root / "keybar.rs",
+            src_root / "images" / "store.rs",
+            src_root / "manage.rs",
+            src_root / "modal.rs",
+        ),
+    )
 
 
 class BundledFontGlyphTests(unittest.TestCase):
@@ -1241,10 +1304,81 @@ class BundledFontGlyphTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_sfnt_cmap(b"not-a-font")
 
+    def test_ui_glyph_scan_follows_subfolders_and_skips_cfg_test_modules(self) -> None:
+        with tempfile.TemporaryDirectory() as td_str:
+            ui_dir = Path(td_str) / "ui"
+            (ui_dir / "timeline").mkdir(parents=True)
+            (ui_dir / "roominfo" / "deep").mkdir(parents=True)
+            (ui_dir / "tests" / "sub").mkdir(parents=True)
+            (ui_dir / "mod.rs").write_text(
+                'mod timeline;\n'
+                'mod roominfo;\n'
+                '#[cfg(test)]\n'
+                'pub(crate) mod dual;\n'
+                '#[cfg(not(test))]\n'
+                'mod dual;\n'
+                '#[cfg(test)]\n'
+                'mod secret_helper;\n'
+                '#[cfg(all(not(target_family = "wasm"), test))]\n'
+                'mod desktop_only_checks;\n'
+                '#[cfg(any(test, feature = "fuzzing"))]\n'
+                'mod fuzz_only;\n'
+                '#[cfg(any(test, target_family = "wasm"))]\n'
+                'mod wasm_prod;\n'
+                '#[cfg(all(any(test, target_family = "wasm"), unix))]\n'
+                'mod wasm_or_test_unix;\n'
+                '#[cfg(test)]\n'
+                'mod tests;\n',
+                encoding="utf-8",
+            )
+            (ui_dir / "timeline.rs").write_text("mod notes;\n", encoding="utf-8")
+            (ui_dir / "timeline" / "notes.rs").write_text(
+                'const BAR: &str = "┊ ";\n'
+                '#[cfg(test)]\n'
+                'mod tests {\n'
+                '    const TEST_ONLY: &str = "☃";\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            (ui_dir / "roominfo" / "mod.rs").write_text(
+                "mod deep;\n#[cfg(test)]\nmod fixtures;\n",
+                encoding="utf-8",
+            )
+            (ui_dir / "roominfo" / "deep" / "mod.rs").write_text(
+                'const LEAF: &str = "◈";\n',
+                encoding="utf-8",
+            )
+            (ui_dir / "roominfo" / "fixtures.rs").write_text(
+                'const SKIP: &str = "☠";\n',
+                encoding="utf-8",
+            )
+            # Files below a #[cfg(test)] module (declared without #[cfg] inside ui/tests/mod.rs)
+            # must be skipped too.
+            (ui_dir / "tests" / "mod.rs").write_text("mod popups;\nmod sub;\n", encoding="utf-8")
+            (ui_dir / "tests" / "popups.rs").write_text('const NOPE_POPUP: &str = "♜";\n', encoding="utf-8")
+            (ui_dir / "tests" / "sub" / "mod.rs").write_text('const NOPE_SUB: &str = "♞";\n', encoding="utf-8")
+            (ui_dir / "dual.rs").write_text('const DUAL: &str = "◇";\n', encoding="utf-8")
+            (ui_dir / "secret_helper.rs").write_text('const NOPE: &str = "☢";\n', encoding="utf-8")
+            (ui_dir / "desktop_only_checks.rs").write_text(
+                'const NOPE2: &str = "☣";\n',
+                encoding="utf-8",
+            )
+            (ui_dir / "fuzz_only.rs").write_text('const NOPE3: &str = "☤";\n', encoding="utf-8")
+            (ui_dir / "wasm_prod.rs").write_text('const WASM: &str = "◉";\n', encoding="utf-8")
+            (ui_dir / "wasm_or_test_unix.rs").write_text(
+                'const WASM_UNIX: &str = "◎";\n',
+                encoding="utf-8",
+            )
+
+            glyphs = scan_ui_non_ascii_glyphs(ui_dir)
+            self.assertEqual(glyphs, {"┊", "◈", "◇", "◉", "◎"})
+
     def test_bundled_fonts_cover_ui_glyphs(self) -> None:
         fonts_dir = REPO_ROOT / "web" / "assets" / "fonts"
         scanned = scan_engine_ui_non_ascii_glyphs()
         self.assertTrue(scanned, "expected non-ASCII glyphs scanned from engine UI sources")
+        self.assertIn("┊", scanned, "expected U+250A from engine/src/ui/timeline/notes.rs")
+        self.assertNotIn("漢", scanned, "cfg(test) ui/jumbo/tests.rs must not be scanned")
 
         unexpected_fallbacks = scanned & self.KNOWN_SYSTEM_FALLBACK_GLYPHS
         self.assertTrue(unexpected_fallbacks, "expected known fallback glyphs in engine UI scan")
@@ -2095,6 +2229,7 @@ class ScenarioDriverTests(unittest.TestCase):
         others = "403 M_FORBIDDEN, 403 M_FORBIDDEN, 403 M_FORBIDDEN, 200 ok"
         for scenario, told in (
             ("waits-as-the-session-ends", "401 M_UNKNOWN_TOKEN"),
+            ("drafts-as-the-session-ends", "401 M_UNKNOWN_TOKEN"),
             ("joins-a-lively-room", "403 M_FORBIDDEN"),
         ):
             with self.subTest(scenario=scenario):

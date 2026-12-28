@@ -106,6 +106,7 @@ mod upload;
 mod verify;
 mod video;
 mod wakers;
+mod way_out;
 // The worker's scenarios, for a server test and for a real browser (web/check/scenarios.sh turns
 // the feature on).
 #[cfg(any(test, all(feature = "worker-scenarios", target_family = "wasm")))]

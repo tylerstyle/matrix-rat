@@ -15,7 +15,8 @@ use crate::matrix::keyring::KeyringError;
 use crate::matrix::saving::{Through, see_through};
 use crate::matrix::spaces::fake::{self, Reply};
 use crate::matrix::{
-    ActiveClientSlot, LoginNext, MatrixCmd, MatrixEventRx, Secret, Worker, matrix_event_channel,
+    ActiveClientSlot, LoginNext, MatrixCmd, MatrixEventRx, Secret, Unfenced, Worker,
+    matrix_event_channel,
 };
 
 pub(super) const LONG: Duration = Duration::from_secs(20);
@@ -57,8 +58,9 @@ pub(super) fn worker(paths: &Paths) -> (Worker, UnboundedSender<MatrixCmd>, Matr
         events,
         fenced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
-        unfenced: std::sync::Arc::new(tokio::sync::Notify::new()),
+        unfenced: Unfenced::never(),
         client_slot: ActiveClientSlot::default(),
+        ended: Default::default(),
     };
     (worker, commands, events_rx)
 }

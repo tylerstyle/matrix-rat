@@ -8,10 +8,10 @@
 //! as `"◌ waiting"` stand-ins (also cancellable with Del). Text written meanwhile goes out
 //! at once; the files land in pick order as each finishes.
 //!
-//! The terminal app has no such files, but sends that wait in the same way ([`DeferredSend`]):
-//! while the worker reads files of [as many sends as it may](App::pump_turns) from the disk,
-//! a further one waits for its turn. Once that has come its stand-ins say `"◌ sending"` until
-//! each file is read and in the send queue.
+//! The terminal app has no such files. There the worker gets every send at once, so that what
+//! is written after it goes out after it, but reads the files of a few at a time only. The
+//! files of a further one have stand-ins as well, which say `"◌ sending"` until each is read
+//! and in the send queue.
 //!
 //! Each upload is a small state machine: queued (waiting for any preceding `SendFiles` run
 //! or active upload) -> running (encrypting, then uploading) until the worker says it was
@@ -53,22 +53,14 @@ pub(super) struct DeferredFile {
     pub(super) outgoing: crate::matrix::OutgoingFile,
 }
 
-/// What a [`DeferredSend`] waits for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum WaitsFor {
-    /// The end of the big upload of this number, picked before it.
-    Upload(u64),
-    /// Its turn: the worker reads the files of as many sends from the disk as it may.
-    Turn,
-}
-
-/// A `SendFiles` group that waits. In the browser an in-memory one that appeared *after* a
-/// `Source::Picked` file (in the same mixed send or a later Send in the same scope): until
-/// that preceding big upload finishes, so files arrive in the room in pick order (`H3-2`,
-/// `uploads N1`, `N3`, `N4`). In the terminal app one with files on the disk, until its turn
-/// to be read.
+/// A `SendFiles` group with stand-ins. In the browser an in-memory one that appeared *after* a
+/// `Source::Picked` file (in the same mixed send or a later Send in the same scope): it waits
+/// until that preceding big upload finishes, so files arrive in the room in pick order (`H3-2`,
+/// `uploads N1`, `N3`, `N4`). In the terminal app one with files on the disk, handed to the
+/// worker while that reads as many as it can at a time.
 pub(super) struct DeferredSend {
-    pub(super) waits_for: WaitsFor,
+    /// The big upload picked before it, whose end it waits for.
+    pub(super) waits_for: Option<u64>,
     pub(super) send_id: u64,
     pub(super) scope: Scope,
     pub(super) thread_root: Option<String>,
@@ -160,8 +152,8 @@ impl DeferredSend {
     }
 }
 
-/// A send that waited for its turn and is with the worker now: the stand-ins of its files
-/// that are not in the send queue yet.
+/// A send that is with the worker, behind as many as that reads at a time: the stand-ins of its
+/// files that are not in the send queue yet.
 struct ReadNow {
     send_id: u64,
     scope: Scope,
@@ -308,28 +300,11 @@ impl BigUploads {
         !self.deferred.is_empty() || !self.read_now.is_empty()
     }
 
-    /// How many sends wait for their turn.
-    pub(super) fn waiting_turns(&self) -> usize {
-        let turns = self.deferred.iter();
-        turns
-            .filter(|send| send.waits_for == WaitsFor::Turn)
-            .count()
-    }
-
-    /// Takes the send whose turn is next.
-    pub(super) fn take_next_turn(&mut self) -> Option<DeferredSend> {
-        let next = self
-            .deferred
-            .iter()
-            .position(|send| send.waits_for == WaitsFor::Turn)?;
-        Some(self.deferred.remove(next))
-    }
-
-    /// The turn of `send` has come: its files are shown as on their way until the worker has
-    /// told of each ([`Self::read_file_of`]). One that waited behind a big upload is in the
-    /// browser's memory, and in the send queue a moment later.
+    /// `send` goes to the worker behind others: its files are shown as on their way until the
+    /// worker has told of each ([`Self::read_file_of`]). One that waited behind a big upload is
+    /// in the browser's memory, and in the send queue a moment later.
     pub(super) fn show_as_read(&mut self, send: &DeferredSend) {
-        if send.waits_for != WaitsFor::Turn {
+        if send.waits_for.is_some() {
             return;
         }
         let shown = send.messages(true).enumerate();
@@ -679,20 +654,21 @@ impl App {
             .deferred
             .iter()
             .rev()
-            .find(|item| item.waits_for == WaitsFor::Upload(upload_id))
+            .find(|item| item.waits_for == Some(upload_id))
             .map(|item| item.send_id)
     }
 
-    /// Registers a deferred `SendFiles` run that waits (`waits_for`)
-    /// with visible, cancellable `"◌ waiting"` stand-ins (`H3-2`, `uploads N1`, `N3`).
-    /// Its caption's text is held as the draft (`Hand::Files(send_id)`) by the caller.
+    /// A `SendFiles` run with stand-ins. Behind a big upload (`waits_for`) it waits, and they
+    /// say `"◌ waiting"` and can be cancelled (`H3-2`, `uploads N1`, `N3`); else the worker
+    /// gets it now. Its caption's text is held as the draft (`Hand::Files(send_id)`) by the
+    /// caller.
     #[expect(
         clippy::too_many_arguments,
         reason = "mirrors send_attachments payload fields for deferred dispatch"
     )]
     pub(super) fn defer_small_send(
         &mut self,
-        waits_for: WaitsFor,
+        waits_for: Option<u64>,
         send_id: u64,
         scope: &Scope,
         files: Vec<Chosen>,
@@ -730,7 +706,7 @@ impl App {
                 }
             })
             .collect();
-        self.big_uploads.deferred.push(DeferredSend {
+        let send = DeferredSend {
             waits_for,
             send_id,
             scope: scope.clone(),
@@ -744,20 +720,23 @@ impl App {
             files: entries,
             caption,
             reply_to,
-        });
+        };
         // Each is noted as under way: a page closed before they go has them told at the
         // next start.
-        if let Some(send) = self.big_uploads.deferred.last() {
-            let files = send
-                .files
-                .iter()
-                .map(|file| WaitingFile {
-                    upload: WAITING_FILE + file.id,
-                    name: file.chosen.name.clone(),
-                    size: file.chosen.size,
-                })
-                .collect();
-            self.note_waiting(scope, files);
+        let files = send
+            .files
+            .iter()
+            .map(|file| WaitingFile {
+                upload: WAITING_FILE + file.id,
+                name: file.chosen.name.clone(),
+                size: file.chosen.size,
+            })
+            .collect();
+        self.note_waiting(scope, files);
+        if send.waits_for.is_some() {
+            self.big_uploads.deferred.push(send);
+        } else {
+            self.dispatch_deferred_send(send);
         }
     }
 
@@ -904,18 +883,16 @@ impl App {
 
     /// Called when `MatrixEvent::FilesSent` or `FilesNotSent` settles `send_id`: unblocks
     /// any queued big uploads that followed it in the same mixed batch and pumps the queue.
-    /// The sends that wait for their turn may go on, too.
     pub(super) fn on_big_upload_send_finished(&mut self, send_id: u64) {
         // Files of it that waited behind a big upload are in the send queue now, or were
         // not sent: the worker forgot their notes as waiting. Not for the app to say: at
         // the end of a session the answer comes first, and the worker would have left
         // the session by the time it heard.
         self.big_uploads.dispatched.remove(&send_id);
-        let turns = self.big_uploads.waiting_turns() > 0 || !self.big_uploads.read_now.is_empty();
+        let shown = !self.big_uploads.read_now.is_empty();
         self.big_uploads
             .read_now
             .retain(|read| read.send_id != send_id);
-        self.pump_turns();
         let mut unblocked = false;
         for upload in &mut self.big_uploads.list {
             if upload.wait_for_send == Some(send_id) {
@@ -926,7 +903,7 @@ impl App {
         if unblocked {
             self.pump_big_uploads();
         }
-        if unblocked || turns {
+        if unblocked || shown {
             self.show_big_uploads();
         }
     }
@@ -943,8 +920,8 @@ impl App {
             .map(|earlier| earlier.id)
         {
             for item in &mut self.big_uploads.deferred {
-                if item.waits_for == WaitsFor::Upload(upload.id) {
-                    item.waits_for = WaitsFor::Upload(prev_id);
+                if item.waits_for == Some(upload.id) {
+                    item.waits_for = Some(prev_id);
                 }
             }
         } else {
@@ -957,7 +934,7 @@ impl App {
         let mut ready = Vec::new();
         let mut rest = Vec::new();
         for item in std::mem::take(&mut self.big_uploads.deferred) {
-            if item.waits_for == WaitsFor::Upload(upload_id) {
+            if item.waits_for == Some(upload_id) {
                 ready.push(item);
             } else {
                 rest.push(item);

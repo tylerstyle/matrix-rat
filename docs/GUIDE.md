@@ -219,8 +219,14 @@ back in the message box, not sent yet.
 What you have not sent stays with its room or thread, also after a restart. A reply comes back as its text
 alone, without what it answered. `Ctrl-C` clears the box.
 
+If your session ends without a logout of yours, because you signed it out from another device, say, your drafts
+are back in their rooms and threads after the next login with the same account. As many as 500 of them come
+back; if there are more, or one is far too long for a message, matrix-rat tells you how many texts are not
+there. It does this for sessions that end while version 1.9.5 or a later one runs. A draft that an older version
+left in a thread is found once you have opened that thread.
+
 Drafts are kept in the encrypted store. **There is one exception:** if the terminal app ends while it cannot
-reach that store, because the connection had stopped, the session had ended or the disk was full, it writes
+reach that store, because the connection had stopped or the disk was full, it writes
 them to `pending-drafts.json` in the profile's data folder. That is **plain text**, readable by your user
 only. The next start with the same account puts the drafts back and removes the file. Logging out removes
 it, too. The file holds one account: if another one has to write it first, the drafts in it are lost.
@@ -229,6 +235,18 @@ If the screen changes by itself while you type, because your session ended, say,
 goes nowhere until you pause for two seconds or click. That way it does not end up in the wrong place.
 
 ### When a message does not go out
+
+What you send in a room goes out in the order you sent it, whatever it is: a text behind a picture waits until
+the picture is read. Other rooms do not wait for it. If something takes longer than a second before it is in the
+chat, the lower edge of the message box says so, and why: `2 messages wait: reading holiday.jpg`.
+
+It does not wait forever. A file that cannot be read any further for 15 seconds, and an answer whose original does
+not come from the server within 10 seconds, are given back to you, and what is behind them goes on.
+A change of a message that could not be sent comes back into the message box as a change, once the box is empty and
+the message is on the screen. It is kept until you log out or close matrix-rat.
+
+If the connection stops while something is being sent, matrix-rat may not know whether it went. It gives you the
+text or the file back and says so: look in the chat before you send it again.
 
 | Behind the message | Means |
 |---|---|
@@ -251,8 +269,8 @@ tells you how many there were. If the session had only expired and you log in ag
 usual. (On a Tuwunel server up to version 2.1.1, a session you signed out counts as expired, too.)
 
 **Logging out drops what has not been sent**, in every room, and your drafts with it. The question before it
-says how many messages wait, also in rooms you have not opened since the start. If matrix-rat cannot tell, it
-says that some may wait.
+says how many messages wait and how many drafts there are, also in rooms you have not opened since the start.
+If matrix-rat cannot tell, it says that some messages may wait.
 
 Others see that you are typing only while you really type. Typing notices and read receipts can be turned
 off in the [settings](SETTINGS.md).
@@ -332,6 +350,9 @@ says so at its end.
 
 The files wait above the message box. Add a caption if you like, then press `Enter`. The `✕` on a file, or
 `Backspace` in an empty box, takes it off again.
+
+You can go on writing at once: what you send next goes out after the files, in the
+[order you sent it](#when-a-message-does-not-go-out).
 
 A file can be as large as your server allows, and up to 100 MiB in the browser. If you close the
 browser page during a large upload, you have to attach the file again. The caption is kept, and the next start

@@ -17,8 +17,9 @@ use matrix_sdk_ui::timeline::AttachmentSource;
 use tokio::sync::OwnedSemaphorePermit;
 
 use super::super::upload;
-use super::single;
+use super::{number, single};
 use crate::agent::filetype;
+use crate::agent::retry::RetryKey;
 use crate::picture_metadata::Metadata;
 use crate::rt;
 use crate::text::truncate;
@@ -37,6 +38,8 @@ pub struct FileToSend {
     pub signature: Option<String>,
     pub caption: Option<String>,
     pub reply_to: Option<String>,
+    /// The client may send the same file again, and it is to be there once ([`number`]).
+    pub key: Option<RetryKey>,
     /// The place it takes among the files under way: given back when the bytes are.
     pub place: OwnedSemaphorePermit,
 }
@@ -57,6 +60,7 @@ pub(super) async fn send(room: &Room, file: FileToSend, metadata: Metadata) -> R
         signature,
         caption,
         reply_to,
+        key,
         place,
     } = file;
     // Before the server gets anything of the file.
@@ -95,6 +99,9 @@ pub(super) async fn send(room: &Room, file: FileToSend, metadata: Metadata) -> R
         caption,
         mentions,
         reply,
+        // (At a second try the file is uploaded once more. The message is the first one, and
+        // names the first upload.)
+        txn_id: Some(number::of(room.room_id(), key.as_ref())),
         ..Default::default()
     };
     let sent = rt::timeout(

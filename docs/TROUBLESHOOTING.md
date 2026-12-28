@@ -12,6 +12,9 @@ understand. There are two ways to ask:
 - In a shell: `matrix-rat doctor`. It needs no login, and also works while matrix-rat runs. Run it in the terminal you use, since it asks
   that terminal what it can do.
 
+In the app, the report begins with **Encryption** when others cannot encrypt for this device. What to do then is
+[here](ENCRYPTION.md#when-the-server-lost-this-devices-keys).
+
 Lines marked `!` need seeing to. `~` marks a limit worth knowing. Nothing private is in the report: no account, server, room, path or
 file name. So you can paste it into a bug report.
 
@@ -34,7 +37,7 @@ file name. So you can paste it into a bug report.
 | **`matrix-rat is already running with profile …`** | It is open in another window, or `matrix-rat serve` runs on that profile. For a second account use [another profile](SETTINGS.md#several-accounts). |
 | **A message cannot be decrypted** | It says why. See [Encryption](ENCRYPTION.md#in-place-of-a-message). |
 | **A message says `✕ not sent`** | Select it: `Enter` tries again, `Del` discards it and gives you its text back. See [When a message does not go out](GUIDE.md#when-a-message-does-not-go-out). |
-| **I was logged out** | Your session ended, on your server or from another device of yours. Log in again with the same account. Texts that still waited to be sent go out then, or come back as drafts. |
+| **I was logged out** | Your session ended, on your server or from another device of yours. Log in again with the same account. Your [drafts](GUIDE.md#drafts) are there again. Texts that still waited to be sent go out then, or come back as drafts. |
 
 ## When it is stuck
 

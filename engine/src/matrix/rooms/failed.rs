@@ -173,6 +173,7 @@ impl Stage {
 
     async fn edit_mine(&mut self, text: &str) {
         self.handle(MatrixCmd::Edit {
+            send: 0,
             room_id: ROOM.to_owned(),
             item: ItemRef::Event(MINE.to_owned()),
             message: text_of(text),
@@ -812,6 +813,7 @@ async fn failed_changes_can_be_retried_or_discarded() {
     set_level(50).await;
     let edited = format!("edited {pid}");
     handle.send(MatrixCmd::Edit {
+        send: 0,
         room_id: room_id.clone(),
         item: mine.clone(),
         message: text(&edited),

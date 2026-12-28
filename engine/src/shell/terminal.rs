@@ -2088,6 +2088,7 @@ async fn drain_at_close(
             MatrixEvent::LoggedOut
                 | MatrixEvent::DraftSaved { .. }
                 | MatrixEvent::DraftNotSaved { .. }
+                | MatrixEvent::DraftsKept { .. }
         ) {
             app.on_matrix(event);
         }
@@ -4288,6 +4289,97 @@ mod tests {
                 }
                 Missing => assert!(stored),
                 _ => panic!("the file is gone, or readable"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The session has ended, and the app is closed at the login screen before the worker has
+    /// said what the store has. It says so as the app closes: then no text is left in a file that
+    /// anybody can read. If it does not, the file has it.
+    #[tokio::test]
+    async fn a_quit_at_the_login_screen_leaves_only_drafts_the_store_does_not_have() {
+        use super::{App, Config};
+        use crate::app::PendingDraftsLoad::{Missing, Ready};
+        use crate::matrix::{
+            MatrixCmd, MatrixEvent, MatrixHandle, RoomCategory, RoomSummary, matrix_event_channel,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "matrix-rat-pending-drafts-login-quit-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("pending-drafts.json");
+        for kept in [false, true] {
+            let (matrix, mut commands) = MatrixHandle::for_test();
+            let mut app = App::new_in_scheme(
+                &Config::default(),
+                Box::new(crate::storage::MemStorage::default()),
+                Box::new(crate::probes::TestProbes::default()),
+                Some(matrix.clone()),
+                crate::theme::ColorScheme::Dark,
+            );
+            let me = "@alice:x".to_owned();
+            app.on_matrix(MatrixEvent::LoggedIn {
+                user_id: me.clone(),
+            });
+            app.no_pending_drafts_file(&me);
+            app.on_matrix(MatrixEvent::Rooms(vec![RoomSummary {
+                id: "!a:x".to_owned(),
+                name: "Ann".to_owned(),
+                category: RoomCategory::Room,
+                notifications: 0,
+                preview: None,
+                server_notifications: 0,
+                mention: false,
+                mentions: 0,
+                unread: false,
+                marked_unread: false,
+                avatar: None,
+                alias: None,
+                direct: false,
+                muted: false,
+                encrypted: true,
+                call_participants: 0,
+                lineage: Default::default(),
+            }]));
+            app.perform(crate::action::Action::OpenRoom(0));
+            app.perform(crate::action::Action::Focus(crate::action::Pane::Composer));
+            app.on_event(crate::input::InputEvent::Paste("begun".to_owned()));
+            app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+            let (events, received) = matrix_event_channel();
+            while let Ok(command) = commands.try_recv() {
+                if let MatrixCmd::KeepDrafts { user_id, drafts } = command {
+                    assert_eq!(drafts.len(), 1);
+                    let places = drafts.into_iter().map(|it| (it.room_id, it.thread));
+                    let places = places.collect();
+                    if kept {
+                        let _ = events.send(MatrixEvent::DraftsKept { user_id, places });
+                    }
+                }
+            }
+            drop(events);
+            let worker = super::WorkerLoopState {
+                matrix: Some(matrix),
+                events: Some(received),
+                alive: true,
+                held: super::external_editor::HeldEvents::default(),
+                budget: super::WorkerRestartBudget::default(),
+                restart_at: None,
+                dying_client: None,
+                fence_deadline: None,
+            };
+            let io = super::PendingDraftsIo::new(file.clone());
+            super::finish_drafts_and_worker_at_quit(&mut app, worker, io, &file, false).await;
+            match crate::app::load_pending_drafts_for_user(&file, &me) {
+                Ready(drafts) => {
+                    assert!(!kept);
+                    assert_eq!((drafts.len(), &*drafts[0].text), (1, "begun"));
+                }
+                Missing => assert!(kept),
+                _ => panic!("the file can be read"),
             }
         }
         let _ = std::fs::remove_dir_all(&dir);

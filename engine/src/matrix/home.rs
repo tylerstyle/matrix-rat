@@ -27,7 +27,8 @@ impl MatrixCmd {
             | Self::CancelLogin
             | Self::RetryRestore
             | Self::ReauthPassword { .. }
-            | Self::ReauthBrowser => Home::Login,
+            | Self::ReauthBrowser
+            | Self::KeepDrafts { .. } => Home::Login,
             Self::Recover { .. }
             | Self::EnsureEmotePacks { .. }
             | Self::SetImagePackEnabledGlobally { .. }
@@ -276,6 +277,7 @@ mod tests {
         },
         MatrixCmd::Send { .. } => send(1),
         MatrixCmd::Edit { .. } => MatrixCmd::Edit {
+            send: 1,
             room_id: ROOM.into(),
             item: item(),
             message: crate::format::parse("hello"),
@@ -413,6 +415,10 @@ mod tests {
         },
         MatrixCmd::BigUpload(_) => MatrixCmd::BigUpload(BigUploadCmd::Told),
         MatrixCmd::FetchMembers { .. } => MatrixCmd::FetchMembers { room_id: ROOM.into() },
+        MatrixCmd::KeepDrafts { .. } => MatrixCmd::KeepDrafts {
+            user_id: "@alice:localhost".into(),
+            drafts: Vec::new(),
+        },
         MatrixCmd::SaveDraft { .. } => MatrixCmd::SaveDraft {
             room_id: ROOM.into(),
             text: "hello".into(),

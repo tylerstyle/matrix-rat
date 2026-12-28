@@ -271,6 +271,7 @@ fields!(App {
     is_demo,
     session_restarting,
     worker_crashing,
+    crash_unsure,
     worker_state,
     worker_restarted,
     worker_restart_requested,
@@ -408,6 +409,8 @@ fields!(App {
     offline_drafts,
     waited,
     queued,
+    sends_wait,
+    edits,
     explicit_logout,
     #[cfg(not(target_family = "wasm"))]
     pending_drafts_load_user,
@@ -1778,6 +1781,12 @@ const STAYS: &[Stays] = &[
               which is older, may take the place of what came back there",
         fields: &["offline_drafts.new_stores"],
     },
+    Stays {
+        when: When::ForItsAccount,
+        why: "what the store of the session that has just ended was given last: what of it that \
+              has kept is said after this",
+        fields: &["offline_drafts.given"],
+    },
 ];
 
 /// Fields that nothing here fills: whether they stay is not seen.
@@ -1963,6 +1972,7 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
             "complete.marks",
             "complete.thread_marks",
             "composer.selection",
+            "crash_unsure",
             "devices.catch_again",
             "devices.grant",
             "devices.leave_asked",
@@ -1973,6 +1983,7 @@ const NEVER_FILLED: &[(&str, &[&str])] = &[
             "devices.retried",
             "drafts.late",
             "drafts.unseen_elsewhere",
+            "edits",
             "fs_queries.avatar_prepare",
             "fs_queries.default_export",
             "fs_queries.drop_single_file",

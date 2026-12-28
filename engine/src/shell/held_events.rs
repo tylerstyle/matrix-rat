@@ -112,10 +112,19 @@ fn snapshot_of(event: &MatrixEvent) -> Option<Snapshot<'_>> {
         | MatrixEvent::FilesPartlySent { .. }
         | MatrixEvent::TextQueued(_)
         | MatrixEvent::TextNotSent { .. }
+        | MatrixEvent::TextUnsure(_)
+        | MatrixEvent::EditQueued(_)
+        | MatrixEvent::EditNotSent { .. }
+        | MatrixEvent::EditUnsure(_)
+        | MatrixEvent::MessageWent { .. }
+        | MatrixEvent::FilesUnsure { .. }
+        | MatrixEvent::NotSent(_)
+        | MatrixEvent::SendsWait { .. }
         | MatrixEvent::BigUpload(_)
         | MatrixEvent::BigUploadsInterrupted { .. }
         | MatrixEvent::Waited(_)
-        | MatrixEvent::DraftsCameBack(_)
+        | MatrixEvent::DraftsCameBack { .. }
+        | MatrixEvent::DraftsKept { .. }
         | MatrixEvent::RoomMembers { .. }
         | MatrixEvent::Manage(_)
         | MatrixEvent::NeedReauth { .. }

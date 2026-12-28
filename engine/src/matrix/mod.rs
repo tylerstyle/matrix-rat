@@ -25,6 +25,7 @@ mod devices;
 mod directory;
 mod drafts;
 mod emotes;
+mod ended;
 #[cfg(any(test, feature = "fuzzing"))]
 pub(crate) mod fuzzing;
 mod grant;
@@ -34,6 +35,7 @@ mod invite;
 #[cfg(not(target_family = "wasm"))]
 mod keyring;
 mod keywords;
+mod lanes;
 mod late_devices;
 mod late_members;
 mod latest;
@@ -49,6 +51,7 @@ pub(crate) use media::Checked;
 #[cfg(any(target_family = "wasm", test))]
 mod media_store;
 mod moderation;
+mod names;
 mod notify;
 mod on_server;
 mod outbox;
@@ -86,6 +89,7 @@ mod still_joined;
 mod stores;
 mod sync_retry;
 mod threads;
+mod unfenced;
 mod unwedge;
 mod upload;
 mod verify;
@@ -130,11 +134,13 @@ pub use devices::{
 #[cfg(any(test, feature = "fuzzing"))]
 pub use directory::PreviewJoinRule;
 pub use directory::{DirectoryPage, PreviewMembership, PublicRoom, RoomPreview};
+pub use drafts::last::LastDraft;
 pub(crate) use drafts::{below_stored, holds};
 #[cfg(any(test, feature = "fuzzing"))]
 pub use emotes::EmotePack;
 pub(crate) use emotes::clean_shortcode;
 pub use emotes::{CustomEmoji, EmoteCatalog, MAX_SHORTCODE_LEN, StickerItem, is_valid_mxc};
+use ended::Ended;
 #[cfg(any(test, feature = "fuzzing"))]
 pub use grant::CodeData;
 pub use grant::{GrantEnd, GrantStep, GrantSupport};
@@ -147,6 +153,7 @@ pub use recovery::{Recovered, RecoveryKey, RecoveryOutcome};
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use keyring::KeyringError;
 pub use keywords::{KeywordsCmd, KeywordsEvent, MAX_KEYWORDS, shown_keywords};
+pub use lanes::{Step as LaneStep, Waiting};
 #[cfg(any(test, feature = "fuzzing"))]
 pub use manage::RoomSettingsPower;
 pub use manage::{
@@ -154,6 +161,7 @@ pub use manage::{
     RoomHistory, RoomImagePackInfo, RoomJoinRule, RoomKnockRequest, RoomMember, RoomPermissions,
     RoomRetention,
 };
+pub(crate) use names::UNNAMED_ROOM;
 pub use notify::{FRESH as NOTICE_FRESH, Notice};
 pub use push::{PushCmd, PushEvent};
 pub use qr_login::{Left, QrLoginEnd, QrLoginStep};
@@ -172,6 +180,7 @@ pub(crate) use sdk_error::CopiedError;
 use sdk_error::SdkResult;
 pub use search::SearchHit;
 pub use search_history::HistoryRun;
+use unfenced::Unfenced;
 // For the log's word for it (`crate::logsafe`).
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use session::PlainHttp;
@@ -333,8 +342,9 @@ pub enum MatrixCmd {
         generation: u64,
     },
     /// A new message (or a reply). Answered with [`MatrixEvent::TextQueued`] once the
-    /// send queue holds it, or with [`MatrixEvent::TextNotSent`] if it never got there:
-    /// until then its text is still the draft of its conversation.
+    /// send queue holds it, with [`MatrixEvent::TextNotSent`] if it never got there, or with
+    /// [`MatrixEvent::TextUnsure`] if that is not known: until then its text is still the
+    /// draft of its conversation.
     Send {
         /// The app's number for this send; the answer carries it.
         send: u64,
@@ -343,7 +353,11 @@ pub enum MatrixCmd {
         /// Event id of the message being replied to.
         reply_to: Option<String>,
     },
+    /// A change of a message of ours. Answered as a [`MatrixCmd::Send`] is, with
+    /// [`MatrixEvent::EditQueued`], [`MatrixEvent::EditNotSent`] or [`MatrixEvent::EditUnsure`].
     Edit {
+        /// The app's number for this change, among those of its messages.
+        send: u64,
         room_id: String,
         item: ItemRef,
         message: Outgoing,
@@ -664,6 +678,15 @@ pub enum MatrixCmd {
         /// Say [`MatrixEvent::DraftSaved`] once it is stored: until then `text` is kept
         /// elsewhere too.
         tell: bool,
+    },
+    /// The server has ended the session of `user_id` ([`MatrixEvent::NeedLogin`],
+    /// [`MatrixEvent::NeedReauth`]): the last the app has of the drafts it knows, for the
+    /// store of that session, which may lack what was typed or sent just before. From there
+    /// they come back after a login on a new device ([`MatrixEvent::DraftsCameBack`]). Answered
+    /// with [`MatrixEvent::DraftsKept`], before the next login.
+    KeepDrafts {
+        user_id: String,
+        drafts: Vec<LastDraft>,
     },
     /// The room is gone from the room list: remove its stored draft and those of
     /// these threads (by the event they start at), unless the account is still in
@@ -1001,6 +1024,9 @@ impl MatrixCmd {
                 "SaveDraft",
                 vec![id(room_id), Some(format!("{} bytes", text.len()))],
             ),
+            Self::KeepDrafts { drafts, .. } => {
+                ("KeepDrafts", vec![Some(format!("{} drafts", drafts.len()))])
+            }
             Self::ForgetDrafts { room_id, threads } => (
                 "ForgetDrafts",
                 vec![id(room_id), Some(format!("{} threads", threads.len()))],
@@ -1340,8 +1366,22 @@ pub enum MatrixEvent {
     /// Before `LoggedIn`: the store has got drafts for these rooms and threads, of texts that
     /// waited when an earlier session ended ([`Waited`]). Whatever is kept for them, here or in
     /// the drafts file, was written before anybody knew of that: it goes below, and takes the
-    /// place of nothing there. None: there may be some anywhere, the store could not tell.
-    DraftsCameBack(Option<Vec<(String, Option<String>)>>),
+    /// place of nothing there.
+    DraftsCameBack {
+        /// None: there may be some anywhere, the store could not tell.
+        places: Option<Vec<(String, Option<String>)>>,
+        /// The number of the note in the store that names all of them. Until the user was told,
+        /// every start of the worker says it again: with a number that the app has heard it is no
+        /// news, and what the user has done there since is newer. None: no note has them all.
+        note: Option<u64>,
+    },
+    /// Of the drafts in [`MatrixCmd::KeepDrafts`] the store of the session that has ended has
+    /// these for certain, and gives them to the next one: the app lets go of its own. Those that
+    /// could not be written are not named, and stay the app's.
+    DraftsKept {
+        user_id: String,
+        places: Vec<(String, Option<String>)>,
+    },
     /// After `LoggedIn`: how many stores set aside at earlier logins of the same account
     /// are kept here. A logout deletes them with the session, so its confirmation says
     /// so; those of other accounts stay.
@@ -1351,6 +1391,8 @@ pub enum MatrixEvent {
     Queued {
         request: Option<u64>,
         queued: Queued,
+        /// The rooms and threads that have a draft in the store. None with `Unknown`.
+        drafts: Vec<(String, Option<String>)>,
     },
     /// The user logged out (`MatrixCmd::Logout`) and the session's files here are
     /// gone. What the account kept in the app's storage (saved messages, kept notes)
@@ -1563,7 +1605,8 @@ pub enum MatrixEvent {
     /// which keeps its own copy (a later file that could not be was told of by
     /// [`MatrixEvent::FileOfSend`]): none of them is needed on disk any more. Every
     /// `SendFiles` is answered by
-    /// this, by [`MatrixEvent::FilesNotSent`] or by [`MatrixEvent::FilesPartlySent`].
+    /// this, by [`MatrixEvent::FilesNotSent`], by [`MatrixEvent::FilesPartlySent`] or by
+    /// [`MatrixEvent::FilesUnsure`].
     FilesSent(u64),
     /// A [`MatrixCmd::SendFiles`] stopped part-way (the session ended) after its first
     /// file, with the caption and the reply, was in the send queue: what is there goes
@@ -1583,6 +1626,41 @@ pub enum MatrixEvent {
     TextNotSent {
         send: u64,
         reason: String,
+    },
+    /// The session ended while the message of a [`MatrixCmd::Send`] was being put into the send
+    /// queue, and that took too long to wait for: it may go out with the next session. Its text
+    /// goes back to its conversation all the same.
+    TextUnsure(u64),
+    /// The change of a [`MatrixCmd::Edit`] (by its number) is in the send queue.
+    EditQueued(u64),
+    /// It was not sent, and why: what was written goes back, as a change of that message.
+    EditNotSent {
+        send: u64,
+        reason: String,
+    },
+    /// The session ended while it was being put into the send queue: it may go out all the same.
+    EditUnsure(u64),
+    /// A message of ours, known by its `number` in the send queue until then, is with the server,
+    /// which calls it `event_id`.
+    MessageWent {
+        number: String,
+        event_id: String,
+    },
+    /// As [`Self::TextUnsure`], for a [`MatrixCmd::SendFiles`]: its file at `from`, counted from the
+    /// first, was being put into the send queue. Those before it are there, and those after it are not.
+    FilesUnsure {
+        send: u64,
+        from: usize,
+    },
+    /// The session ended before something was in the send queue that has no text to go back to a
+    /// conversation (a vote, say), and this says so. What failed for another reason is an
+    /// [`Self::ActionFailed`].
+    NotSent(String),
+    /// What was sent in a room waits for longer than a moment before it is in the send queue,
+    /// and for what; or (`None`) no longer. The last one counts.
+    SendsWait {
+        room_id: String,
+        waiting: Option<Waiting>,
     },
     /// How a [`MatrixCmd::BigUpload`] goes.
     BigUpload(BigUploadUpdate),
@@ -2047,6 +2125,21 @@ impl MatrixEvent {
                 "TextNotSent",
                 vec![Some(format!("send {send}")), text(reason)],
             ),
+            Self::TextUnsure(send) => ("TextUnsure", vec![Some(format!("send {send}"))]),
+            Self::EditQueued(send) => ("EditQueued", vec![Some(format!("send {send}"))]),
+            Self::EditNotSent { send, reason } => (
+                "EditNotSent",
+                vec![Some(format!("send {send}")), text(reason)],
+            ),
+            Self::EditUnsure(send) => ("EditUnsure", vec![Some(format!("send {send}"))]),
+            Self::MessageWent { number, event_id } => {
+                ("MessageWent", vec![id(number), id(event_id)])
+            }
+            Self::FilesUnsure { from, .. } => ("FilesUnsure", vec![Some(format!("from {from}"))]),
+            Self::NotSent(said) => ("NotSent", vec![text(said)]),
+            Self::SendsWait { room_id, waiting } => {
+                ("SendsWait", vec![id(room_id), Some(format!("{waiting:?}"))])
+            }
             // A failure's reason may be the server's words: its `Debug` leaves it out.
             Self::BigUpload(update) => ("BigUpload", vec![Some(format!("{update:?}"))]),
             // The rooms and the names are the user's.
@@ -2059,7 +2152,10 @@ impl MatrixEvent {
             ),
             // Neither the rooms nor how much it was.
             Self::Waited(_) => ("Waited", vec![]),
-            Self::DraftsCameBack(_) => ("DraftsCameBack", vec![]),
+            Self::DraftsCameBack { .. } => ("DraftsCameBack", vec![]),
+            Self::DraftsKept { places, .. } => {
+                ("DraftsKept", vec![Some(format!("{} places", places.len()))])
+            }
             // Member display names and user ids are omitted from the log.
             Self::RoomMembers {
                 room_id,
@@ -2360,8 +2456,8 @@ pub struct MatrixHandle {
     /// `UnknownToken`, and shutdown cannot write to shared stores or `mr.session`.
     fenced: std::sync::Arc<std::sync::atomic::AtomicBool>,
     fence_notify: std::sync::Arc<tokio::sync::Notify>,
-    /// The fence came down ([`Self::disarm_write_fence`]): for the session's `token_saver`.
-    unfenced: std::sync::Arc<tokio::sync::Notify>,
+    /// The fence came down ([`Self::disarm_write_fence`]): for everyone with an [`Unfenced`].
+    unfenced: tokio::sync::watch::Sender<()>,
     #[cfg(not(target_family = "wasm"))]
     client_slot: ActiveClientSlot,
 }
@@ -2376,7 +2472,7 @@ impl MatrixHandle {
                 commands,
                 fenced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
-                unfenced: std::sync::Arc::new(tokio::sync::Notify::new()),
+                unfenced: tokio::sync::watch::Sender::new(()),
                 #[cfg(not(target_family = "wasm"))]
                 client_slot: ActiveClientSlot::default(),
             },
@@ -2424,7 +2520,7 @@ impl MatrixHandle {
             .store(false, std::sync::atomic::Ordering::SeqCst);
         #[cfg(target_family = "wasm")]
         session::set_browser_write_fenced(false);
-        self.unfenced.notify_one();
+        self.unfenced.send_replace(());
     }
 
     /// Whether this handle's write fence is currently armed.
@@ -2664,8 +2760,8 @@ pub fn spawn_with(paths: Paths, options: WorkerOptions) -> (MatrixHandle, Matrix
     let fence_notify = std::sync::Arc::new(tokio::sync::Notify::new());
     let worker_fenced = std::sync::Arc::clone(&fenced);
     let worker_notify = std::sync::Arc::clone(&fence_notify);
-    let unfenced = std::sync::Arc::new(tokio::sync::Notify::new());
-    let worker_unfenced = std::sync::Arc::clone(&unfenced);
+    let unfenced = tokio::sync::watch::Sender::new(());
+    let worker_unfenced = Unfenced::of(&unfenced);
     let active_guard = WorkerActiveGuard::enter();
     #[cfg(not(target_family = "wasm"))]
     let client_slot = ActiveClientSlot::default();
@@ -2684,6 +2780,7 @@ pub fn spawn_with(paths: Paths, options: WorkerOptions) -> (MatrixHandle, Matrix
                 fenced: worker_fenced,
                 fence_notify: worker_notify,
                 unfenced: worker_unfenced,
+                ended: Ended::default(),
                 client_slot: worker_slot,
             }
             .run()
@@ -2711,6 +2808,7 @@ pub fn spawn_with(paths: Paths, options: WorkerOptions) -> (MatrixHandle, Matrix
             fenced: worker_fenced,
             fence_notify: worker_notify,
             unfenced: worker_unfenced,
+            ended: Ended::default(),
         }
         .run()
         .await;
@@ -2978,8 +3076,9 @@ struct Worker {
     events: crate::matrix::MatrixEventTx,
     fenced: std::sync::Arc<std::sync::atomic::AtomicBool>,
     fence_notify: std::sync::Arc<tokio::sync::Notify>,
-    /// [`MatrixHandle::disarm_write_fence`] was called.
-    unfenced: std::sync::Arc<tokio::sync::Notify>,
+    unfenced: Unfenced,
+    /// The session that the server ended last.
+    ended: Ended,
     #[cfg(not(target_family = "wasm"))]
     client_slot: ActiveClientSlot,
 }
@@ -3119,10 +3218,8 @@ impl Worker {
                     self.emit(MatrixEvent::EarlierStores(earlier));
                     // And what waits to be sent. (A daemon has no form.)
                     if self.options.take_waited {
-                        let fenced = self.is_fenced();
-                        let queued = Queued::of_ended(&self.paths, &passphrase, fenced).await;
-                        let request = None;
-                        self.emit(MatrixEvent::Queued { request, queued });
+                        let (paths, events) = (&self.paths, &self.events);
+                        Queued::tell_of_ended(paths, &passphrase, &self.fenced, events).await;
                     }
                     let first = browser_login_back(&self.events, true);
                     match self
@@ -3179,6 +3276,7 @@ impl Worker {
     ) -> bool {
         #[cfg(not(target_family = "wasm"))]
         self.client_slot.set(&active.client);
+        self.ended = Ended::default();
         // Rooms left in this session, which a late sync answer must not bring back.
         let left = left::LeftRooms::default();
         let token_writes = TokenWrites::default();
@@ -3199,12 +3297,16 @@ impl Worker {
                 return false;
             }
             Ok(SessionEnd::SoftLogout) => {
-                *pending = Some(self.end_soft_logout(active, &left).await);
+                self.ended.note(&active);
+                let (auth, marked) = self.end_soft_logout(active, &left).await;
+                self.ended.gives_drafts = marked;
+                *pending = Some(auth);
             }
             Ok(SessionEnd::Expired) => {
+                self.ended.note(&active);
                 let target = active.target.clone();
                 end_session_for_good(&self.paths, active).await;
-                session::forget(&self.paths, Some(&target)).await;
+                self.ended.gives_drafts = session::forget(&self.paths, Some(&target)).await;
                 *pending = Some(PendingAuth::Fresh {
                     reason: Some("Your session has expired. Please log in again.".to_owned()),
                 });
@@ -3359,31 +3461,35 @@ impl Worker {
     /// A session the server ended softly (its device may log in again): recorded as
     /// such, closed (not for good: a login again opens its stores again), and the
     /// folders of the rooms it left pruned from the search index; then what the
-    /// re-authenticate form waits with.
+    /// re-authenticate form waits with, and whether it could be recorded.
     async fn end_soft_logout(
         &self,
         active: session::ActiveSession,
         left: &left::LeftRooms,
-    ) -> PendingAuth {
+    ) -> (PendingAuth, bool) {
         let target = active.target.clone();
         let passphrase = active.passphrase.clone();
         let in_keyring = active.in_keyring;
         let keyring_profile = active.keyring_profile.clone().filter(|_| in_keyring);
-        if let Err(err) = session::mark_soft_logout(&self.paths, &active).await {
-            tracing::warn!(why = %crate::logsafe::kind_any(&err), "could not record soft logout state");
+        let marked = session::mark_soft_logout(&self.paths, &active).await;
+        if let Err(err) = &marked {
+            tracing::warn!(why = %crate::logsafe::kind_any(err), "could not record soft logout state");
         }
+        // (A page that may not write any more records nothing, and that is no error.)
+        let marked = marked.is_ok() && !self.is_fenced();
         let joined = search::joined_room_ids(&active.client, left);
         let held = active.client.downgrade();
         end_session(&self.paths, active).await;
         search::prune_search_dir_off_loop(&self.paths.search_dir(), joined).await;
-        PendingAuth::Reauth {
+        let auth = PendingAuth::Reauth {
             target,
             passphrase,
             in_keyring,
             keyring_profile,
             reason: "Your session expired (soft logout). Log in again to keep this device and its verification.".to_owned(),
             held: Some(held),
-        }
+        };
+        (auth, marked)
     }
 
     /// Handles login (and soft-logout re-authentication) commands until one succeeds,
@@ -3406,6 +3512,8 @@ impl Worker {
             options,
             commands,
             events,
+            fenced,
+            ended,
             #[cfg(not(target_family = "wasm"))]
             client_slot,
             ..
@@ -3491,6 +3599,7 @@ impl Worker {
                             close_held_index_for_good(paths, held, Duration::from_secs(3)).await;
                         }
                         session::clear(paths, Some(&target)).await;
+                        *ended = Ended::default();
                         keep_note_over_reload(auth::LOGGED_OUT_EXPIRED);
                         let _ = events.send(MatrixEvent::LoggedOut);
                         let _ = events.send(MatrixEvent::NeedLogin {
@@ -3506,6 +3615,20 @@ impl Worker {
                 | MatrixCmd::BigUpload(BigUploadCmd::Start { .. })
                 | MatrixCmd::InThread { .. }) => {
                     refuse_send(events, &command, NOT_CONNECTED);
+                    continue;
+                }
+                MatrixCmd::KeepDrafts { user_id, drafts } => {
+                    let places = ended.keep(paths, &user_id, drafts, fenced).await;
+                    if places.is_empty() {
+                        continue;
+                    }
+                    let _ = events.send(MatrixEvent::DraftsKept { user_id, places });
+                    // What the form's "Log out" loses was counted before the store had these.
+                    if let Some((_, passphrase, ..)) =
+                        reauth.as_ref().filter(|_| options.take_waited)
+                    {
+                        Queued::tell_of_ended(paths, passphrase, fenced, events).await;
+                    }
                     continue;
                 }
                 // No login is under way that they could be for, and nothing to try again.
@@ -3731,7 +3854,7 @@ impl Worker {
             };
             let fenced = std::sync::Arc::clone(&self.fenced);
             let events = self.events.clone();
-            let again = std::sync::Arc::clone(&self.unfenced);
+            let again = self.unfenced.clone();
             crate::reply_guard::SupervisedTask::new("session::token_saver", move |set, save_now| {
                 let changes = client.subscribe_to_session_changes();
                 let saving = saving.clone();
@@ -3740,7 +3863,7 @@ impl Worker {
                 set.spawn(keep_tokens_saved_with_initial(
                     changes,
                     save_now,
-                    std::sync::Arc::clone(&again),
+                    again.clone(),
                     move || {
                         let saving = saving.clone();
                         let fenced = std::sync::Arc::clone(&fenced);
@@ -3866,7 +3989,10 @@ impl Worker {
                 .as_ref()
                 .is_none_or(|places| !places.is_empty())
             {
-                self.emit(MatrixEvent::DraftsCameBack(taken.came_back));
+                self.emit(MatrixEvent::DraftsCameBack {
+                    places: taken.came_back,
+                    note: taken.note,
+                });
             }
             waited = taken.untold;
         }
@@ -3972,7 +4098,7 @@ impl Worker {
             self.emit(MatrixEvent::BigUploadsInterrupted { uploads, more });
         }
         let direct_chats = own_lists::DirectChats::default();
-        let mut timelines = rooms::Timelines::new(
+        let timelines = rooms::Timelines::new(
             client.clone(),
             self.events.clone(),
             ignored.clone(),
@@ -3984,8 +4110,12 @@ impl Worker {
         .with_write_fence(std::sync::Arc::clone(&self.fenced))
         .with_bridges(bridges.clone(), bridge_fetcher.clone())
         .with_late_members(late_members.clone())
+        .with_unfenced(self.unfenced.clone())
         .with_read_here(read_here)
         .with_queues(send_retries.asks());
+        // On the heap: whatever this loop holds itself is on the stack below every command it
+        // handles.
+        let mut timelines = Box::new(timelines);
         let mut people_mgr = people::People::start(
             client.clone(),
             self.events.clone(),
@@ -3994,6 +4124,8 @@ impl Worker {
             left.clone(),
         );
         let mut previews = Previews::default();
+        // (On the heap, for the size of this loop's future.)
+        let mut names = Box::new(names::Names::default());
         let mut verifier = verify::Verifier::start(client, &active.crypto, self.events.clone())
             .with_direct_chats(direct_chats.clone());
         if caught_up_at_start {
@@ -4291,7 +4423,7 @@ impl Worker {
                     () = rooms_now => {
                         rooms_due.made();
                         self.emit(MatrixEvent::Rooms(
-                            summarize(&rooms, &previews, &ignored, left, &notification_settings, &own_members).await,
+                            summarize(&rooms, &previews, &names, &ignored, left, &notification_settings, &own_members).await,
                         ));
                     }
                     () = timelines_idle => timelines.drop_idle(crate::time::Instant::now()),
@@ -4331,6 +4463,7 @@ impl Worker {
                         let _ = own_members.ensure(&rooms, left);
                         previews.listen(client, &rooms, left);
                         let _ = previews.hydrate(&rooms, left, &ignored);
+                        names.look(names::still_there(&rooms, left), true);
                         rooms_due.soon(crate::time::Instant::now());
                         spaces_summarizer.request(client, &space_filters, left);
                     }
@@ -4358,7 +4491,7 @@ impl Worker {
                         if rooms_due.rooms_came(crate::time::Instant::now()) {
                             rooms_due.made();
                             self.emit(MatrixEvent::Rooms(
-                                summarize(&rooms, &previews, &ignored, left, &notification_settings, &own_members).await,
+                                summarize(&rooms, &previews, &names, &ignored, left, &notification_settings, &own_members).await,
                             ));
                         }
                         let more_own = own_members.ensure(&rooms, left);
@@ -4367,6 +4500,7 @@ impl Worker {
                         // preview lines in bounded background batches (top rooms first).
                         previews.listen(client, &rooms, left);
                         let more_previews = previews.hydrate(&rooms, left, &ignored);
+                        names.look(names::still_there(&rooms, left), true);
                         if more_own || more_previews {
                             rooms_due.soon(crate::time::Instant::now());
                         }
@@ -4383,9 +4517,23 @@ impl Worker {
                     }
                     recount = own_members.finished() => {
                         let more = own_members.ensure(&rooms, left);
+                        // With our membership came everybody's: a room may be called after them.
+                        names.look(names::still_there(&rooms, left), true);
                         // Our membership in a room with unread messages came: what came
                         // before it is counted now (see `OwnMembers::compute_late_counts`).
                         if recount || more {
+                            rooms_due.soon(crate::time::Instant::now());
+                        }
+                    }
+                    // Who came in a timeline is in the store now: the SDK's name is older.
+                    // (On the heap as the names are.)
+                    told = Box::pin(late_members.saved()) => {
+                        names.told(told);
+                        names.look(names::still_there(&rooms, left), false);
+                    }
+                    named = names.finished() => {
+                        names.look(names::still_there(&rooms, left), false);
+                        if named {
                             rooms_due.soon(crate::time::Instant::now());
                         }
                     }
@@ -4973,12 +5121,20 @@ impl Worker {
                     Some(MatrixCmd::WaitedTold) => waited::told(client, &self.fenced).await,
                     Some(MatrixCmd::AskQueued { request }) => {
                         let (client, events) = (client.clone(), self.events.clone());
+                        let listed = timelines.listed_drafts();
+                        // (Asked before the send queue is: what goes over from one to the other
+                        // meanwhile is found in both, not in none.)
+                        let before = timelines.alone_waits();
                         // (It comes each second while the question stands.)
                         while session_tasks.try_join_next().is_some() {}
                         session_tasks.spawn(async move {
-                            let queued = Queued::of_session(&client).await;
-                            let request = Some(request);
-                            let _ = events.send(MatrixEvent::Queued { request, queued });
+                            let look = Queued::of_session(&client, &listed);
+                            let (queued, drafts) = look.await;
+                            let _ = events.send(MatrixEvent::Queued {
+                                request: Some(request),
+                                queued: queued.or_before(before),
+                                drafts,
+                            });
                         });
                     }
                     Some(MatrixCmd::CancelSearch) => searcher.cancel(),
@@ -5118,6 +5274,8 @@ impl Worker {
             // persistent store before tearing timelines down.
             timelines.finish_uploads(upload::SHUTDOWN_WAIT).await;
         }
+        // (Nothing is stored any more: this loop did it.)
+        self.ended.firsts = timelines.first_drafts();
         timelines.stop().await;
         // Do not hang on exit if the server is unreachable (already stopped above on Abandoned).
         if !matches!(end, SessionEnd::Abandoned) {
@@ -5503,6 +5661,13 @@ fn refuse_command_during_restart(command: MatrixCmd, events: &crate::matrix::Mat
                 reason: RESTARTING.to_owned(),
             });
         }
+        // And a change to its message (`App::on_edit_not_sent`).
+        MatrixCmd::Edit { send, .. } => {
+            let _ = events.send(MatrixEvent::EditNotSent {
+                send,
+                reason: RESTARTING.to_owned(),
+            });
+        }
         MatrixCmd::Collect(cmd) => match cmd {
             CollectCmd::Archive { request, .. } => {
                 let _ = events.send(MatrixEvent::Collect(CollectEvent::Archived {
@@ -5528,8 +5693,7 @@ fn refuse_command_during_restart(command: MatrixCmd, events: &crate::matrix::Mat
             }
             CollectCmd::Cancel => {}
         },
-        MatrixCmd::Edit { .. }
-        | MatrixCmd::Redact { .. }
+        MatrixCmd::Redact { .. }
         | MatrixCmd::ToggleReaction { .. }
         | MatrixCmd::Retry { .. }
         | MatrixCmd::Discard { .. }
@@ -5583,6 +5747,7 @@ fn refuse_command_during_restart(command: MatrixCmd, events: &crate::matrix::Mat
         | MatrixCmd::EnsureEmotePacks { .. }
         | MatrixCmd::FetchMembers { .. }
         | MatrixCmd::SaveDraft { .. }
+        | MatrixCmd::KeepDrafts { .. }
         | MatrixCmd::ForgetDrafts { .. }
         | MatrixCmd::CancelSearch
         | MatrixCmd::WaitedTold
@@ -6076,7 +6241,7 @@ async fn keep_tokens_saved<F: Future<Output = TokensSave>>(
     tell: impl Fn(bool),
     retry: Duration,
 ) {
-    let again = std::sync::Arc::default();
+    let again = Unfenced::never();
     keep_tokens_saved_with_initial(changes, false, again, save, tell, retry).await;
 }
 
@@ -6091,7 +6256,7 @@ async fn keep_tokens_saved<F: Future<Output = TokensSave>>(
 async fn keep_tokens_saved_with_initial<F: Future<Output = TokensSave>>(
     mut changes: tokio::sync::broadcast::Receiver<SessionChange>,
     mut save_now: bool,
-    again: std::sync::Arc<tokio::sync::Notify>,
+    mut again: Unfenced,
     mut save: impl FnMut() -> F,
     tell: impl Fn(bool),
     retry: Duration,
@@ -6116,7 +6281,7 @@ async fn keep_tokens_saved_with_initial<F: Future<Output = TokensSave>>(
             // at the same moment, and one save answers both.
             let change = tokio::select! {
                 biased;
-                () = again.notified() => {
+                () = again.again() => {
                     if !owed {
                         continue;
                     }
@@ -6422,9 +6587,15 @@ impl Owed {
         }
     }
 
-    fn give(mut self, answer: MatrixEvent) {
+    /// Of something that says by itself what becomes of it: it is only counted.
+    fn nothing(events: crate::matrix::MatrixEventTx) -> Self {
+        events.answer_owed();
+        Self { events, owed: None }
+    }
+
+    /// From here on, stopping the work answers nothing.
+    fn owe_nothing(&mut self) {
         self.owed = None;
-        let _ = self.events.send(answer);
     }
 
     /// From here on, stopping the work answers with `answer`.
@@ -6538,8 +6709,8 @@ async fn log_in_by_code(
 /// A message or files handed over while there is no session to send them in (before a
 /// login, while one is under way, or while a failed session waits to start again) are
 /// answered at once, so that they go back to their conversation (see
-/// [`MatrixEvent::TextNotSent`], [`MatrixEvent::FilesNotSent`]; a big upload fails, to
-/// be tried again). Other commands are left alone: whether `command` was answered.
+/// [`MatrixEvent::TextNotSent`], [`MatrixEvent::EditNotSent`], [`MatrixEvent::FilesNotSent`];
+/// a big upload fails, to be tried again). Other commands are left alone: whether `command` was answered.
 fn refuse_send(events: &crate::matrix::MatrixEventTx, command: &MatrixCmd, reason: &str) -> bool {
     let inner = if let MatrixCmd::InThread { command, .. } = command {
         command.as_ref()
@@ -6549,6 +6720,11 @@ fn refuse_send(events: &crate::matrix::MatrixEventTx, command: &MatrixCmd, reaso
     // Only what sends is answered; the rest waits for nothing.
     let answer = if let MatrixCmd::Send { send, .. } = inner {
         MatrixEvent::TextNotSent {
+            send: *send,
+            reason: reason.to_owned(),
+        }
+    } else if let MatrixCmd::Edit { send, .. } = inner {
+        MatrixEvent::EditNotSent {
             send: *send,
             reason: reason.to_owned(),
         }
@@ -7027,31 +7203,6 @@ impl Previews {
     }
 }
 
-/// What the SDK calls a room of which it knows neither a name nor another member: so may one
-/// that has just come into the list, for a moment.
-pub(crate) const UNNAMED_ROOM: &str = "Empty Room";
-
-/// The room's name as the SDK knows it, without mutating its cache.
-///
-/// Returns `room.cached_display_name()` when present. Otherwise computes a provisional
-/// name purely from a single `RoomInfo` snapshot via
-/// [`matrix_sdk_base::Room::compute_display_name_with_fields`], never calling
-/// `Room::display_name()` (whose read-await-write races sync's `update_for_rooms` and
-/// can overwrite a freshly-synced `Named(..)` with `Empty`).
-fn room_display_name(room: &matrix_sdk_base::Room) -> String {
-    if let Some(name) = room.cached_display_name() {
-        return name.to_string();
-    }
-    let info = room.clone_info();
-    matrix_sdk_base::Room::compute_display_name_with_fields(
-        info.name().map(str::to_owned),
-        info.canonical_alias(),
-        info.heroes().to_vec(),
-        info.active_members_count(),
-    )
-    .to_string()
-}
-
 /// [`summarize_rooms`], made on the heap here: what it waits for comes to a future of
 /// some 9 KB, and the session loop waits for it at seven places. Each would hold that
 /// much in the loop's future and, in a build without optimisation, again on its stack,
@@ -7060,6 +7211,7 @@ fn room_display_name(room: &matrix_sdk_base::Room) -> String {
 fn summarize<'a>(
     rooms: &'a Vector<RoomListItem>,
     previews: &'a Previews,
+    names: &'a names::Names,
     ignored: &'a tokio::sync::watch::Receiver<safety::IgnoredSet>,
     left: &'a left::LeftRooms,
     notify_settings: &'a matrix_sdk::notification_settings::NotificationSettings,
@@ -7068,6 +7220,7 @@ fn summarize<'a>(
     Box::pin(summarize_rooms(
         rooms,
         previews,
+        names,
         ignored,
         left,
         notify_settings,
@@ -7078,6 +7231,7 @@ fn summarize<'a>(
 async fn summarize_rooms(
     rooms: &Vector<RoomListItem>,
     previews: &Previews,
+    names: &names::Names,
     ignored: &tokio::sync::watch::Receiver<safety::IgnoredSet>,
     left: &left::LeftRooms,
     notify_settings: &matrix_sdk::notification_settings::NotificationSettings,
@@ -7118,13 +7272,16 @@ async fn summarize_rooms(
         } else {
             RoomCategory::Room
         };
-        let name = room_display_name(room);
+        let name = names.of(room);
         // No picture for invitations or unaccepted knocks: fetching one would tell
         // a stranger's server that it was seen, before joining.
         let avatar = if invited || knocked {
             None
         } else if let Some(avatar) = room.avatar_url() {
             Some(avatar)
+        } else if let Some(known) = names.known(room).filter(|_| direct) {
+            // Somebody who has not accepted yet: the summary does not have them.
+            known.picture.clone()
         } else if direct {
             // The other person's picture, known from the room's summary: no members
             // have to be loaded for it.
@@ -7214,6 +7371,7 @@ fn lineage_of(room: &matrix_sdk::Room) -> crate::replaced::Lineage {
 
 #[cfg(test)]
 mod tests {
+    use super::names::room_display_name;
     use super::*;
 
     /// A token the server no longer takes ends the session, softly or for good; other
@@ -7346,9 +7504,10 @@ mod tests {
             events,
             fenced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
-            unfenced: std::sync::Arc::new(tokio::sync::Notify::new()),
+            unfenced: Unfenced::never(),
             #[cfg(not(target_family = "wasm"))]
             client_slot: ActiveClientSlot::default(),
+            ended: Ended::default(),
         };
         let active = session::ActiveSession {
             client,
@@ -7653,7 +7812,16 @@ mod tests {
 
         // First summary emits immediately from in-memory metadata without awaiting any
         // preview store read, even when previews are already enabled.
-        let first = summarize(&rooms, &previews, &ignored, &left, &settings, &own_members).await;
+        let first = summarize(
+            &rooms,
+            &previews,
+            &names::Names::default(),
+            &ignored,
+            &left,
+            &settings,
+            &own_members,
+        )
+        .await;
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].id, "!chat:localhost");
         assert_eq!(first[0].preview, None);
@@ -7670,7 +7838,16 @@ mod tests {
         assert!(previews.took(done, &rooms, &left));
         assert!(previews.in_flight.is_empty());
 
-        let second = summarize(&rooms, &previews, &ignored, &left, &settings, &own_members).await;
+        let second = summarize(
+            &rooms,
+            &previews,
+            &names::Names::default(),
+            &ignored,
+            &left,
+            &settings,
+            &own_members,
+        )
+        .await;
         assert_eq!(second[0].preview.as_deref(), Some("bob: hello from sync"));
     }
 
@@ -7716,14 +7893,32 @@ mod tests {
 
         // Before the background pass finishes, the room keeps showing its previous line
         // rather than blinking blank.
-        let before = summarize(&rooms, &previews, &ignored, &left, &settings, &own_members).await;
+        let before = summarize(
+            &rooms,
+            &previews,
+            &names::Names::default(),
+            &ignored,
+            &left,
+            &settings,
+            &own_members,
+        )
+        .await;
         assert_eq!(before[0].preview.as_deref(), Some("alice: earlier"));
 
         // Hydrating the new stamp replaces it with the new message's line.
         let _ = previews.hydrate(&rooms, &left, &ignored);
         let done = previews.finished().await;
         assert!(previews.took(done, &rooms, &left));
-        let after = summarize(&rooms, &previews, &ignored, &left, &settings, &own_members).await;
+        let after = summarize(
+            &rooms,
+            &previews,
+            &names::Names::default(),
+            &ignored,
+            &left,
+            &settings,
+            &own_members,
+        )
+        .await;
         assert_eq!(after[0].preview.as_deref(), Some("bob: newest message"));
     }
 
@@ -8153,7 +8348,7 @@ mod tests {
                 set.spawn(keep_tokens_saved_with_initial(
                     rx,
                     save_now,
-                    Arc::default(),
+                    Unfenced::never(),
                     move || {
                         let saves = Arc::clone(&saves);
                         let attempts = Arc::clone(&attempts);
@@ -8704,6 +8899,23 @@ mod tests {
             event.describe(),
             "TextNotSent(send 3, Could not send: refused by example.org)"
         );
+        let command = MatrixCmd::Edit {
+            send: 4,
+            room_id: "!room:example.org".into(),
+            item: crate::model::ItemRef::Event("$event:example.org".into()),
+            message: crate::format::parse("secret words"),
+        };
+        assert_eq!(format!("{command:?}"), "Edit");
+        let event = MatrixEvent::EditNotSent {
+            send: 4,
+            reason: "Could not edit: refused by example.org".into(),
+        };
+        assert_eq!(format!("{event:?}"), "EditNotSent(send 4)");
+        let event = MatrixEvent::MessageWent {
+            number: "a number".into(),
+            event_id: "$event:example.org".into(),
+        };
+        assert_eq!(format!("{event:?}"), "MessageWent");
         let event = MatrixEvent::DraftNotSaved {
             room_id: "!room:example.org".into(),
             thread: Some("$root:example.org".into()),
@@ -8784,6 +8996,19 @@ mod tests {
             reason: "notes.txt: stopped".into(),
         };
         assert_eq!(format!("{event:?}"), "FilesPartlySent(from 1)");
+        let event = MatrixEvent::FilesUnsure { send: 3, from: 1 };
+        assert_eq!(format!("{event:?}"), "FilesUnsure(from 1)");
+        let event = MatrixEvent::SendsWait {
+            room_id: "!secret:example.org".to_owned(),
+            waiting: Some(Waiting {
+                messages: vec![(None, 2), (Some("$secret".to_owned()), 1)],
+                first: Some("$secret".to_owned()),
+                step: LaneStep::Reading("secret.jpg".to_owned()),
+            }),
+        };
+        let shown = format!("{event:?}");
+        assert!(shown.contains("3 for Reading"), "{shown}");
+        assert!(!shown.contains("secret"), "{shown}");
         // One file of a send: which place, and whether it goes, never its name.
         for (result, told) in [
             (Ok(()), "ok: true"),
@@ -8817,9 +9042,25 @@ mod tests {
         assert_eq!(format!("{event:?}"), "Waited");
         assert_eq!(event.describe(), "Waited");
         assert_eq!(format!("{:?}", MatrixCmd::WaitedTold), "WaitedTold");
+        let last = LastDraft {
+            room_id: "!room:example.org".into(),
+            thread: Some("$root".into()),
+            text: "secret plans".into(),
+            below_stored: true,
+        };
+        assert_eq!(
+            format!("{last:?}"),
+            "LastDraft { in_thread: true, bytes: 12, below_stored: true, .. }"
+        );
+        let command = MatrixCmd::KeepDrafts {
+            user_id: "@alice:example.org".into(),
+            drafts: vec![last],
+        };
+        assert_eq!(format!("{command:?}"), "KeepDrafts(1 drafts)");
         let event = MatrixEvent::Queued {
             request: Some(7),
             queued: Queued::Something(4711),
+            drafts: vec![("!room:example.org".into(), Some("$root".into()))],
         };
         assert_eq!(format!("{event:?}"), "Queued(Something)");
         assert_eq!(event.describe(), "Queued(Something)");
@@ -8829,10 +9070,19 @@ mod tests {
         );
         let place = ("!room:example.org".into(), Some("$root".into()));
         for places in [None, Some(vec![place])] {
-            let event = MatrixEvent::DraftsCameBack(places);
+            let event = MatrixEvent::DraftsCameBack {
+                places,
+                note: Some(1),
+            };
             assert_eq!(format!("{event:?}"), "DraftsCameBack");
             assert_eq!(event.describe(), "DraftsCameBack");
         }
+        let event = MatrixEvent::DraftsKept {
+            user_id: "@alice:example.org".into(),
+            places: vec![("!room:example.org".into(), Some("$root".into()))],
+        };
+        assert_eq!(format!("{event:?}"), "DraftsKept(1 places)");
+        assert_eq!(event.describe(), "DraftsKept(1 places)");
         let bridges_ev = MatrixEvent::RoomBridges {
             room_id: "!room:example.org".into(),
             networks: vec!["Signal".into()],
@@ -9182,11 +9432,14 @@ mod tests {
         });
         assert_eq!(format!("{late:?}"), "LateNotice(highlight: true)");
         assert_eq!(late.describe(), "LateNotice(highlight: true)");
-        // What `serve` asks for and is told: no room, no text, no event, no reason.
+        // What `serve` asks for and is told: no room, no text, no event, no reason, and
+        // nothing of the key with which a client may repeat it.
+        let key = || crate::agent::retry::RetryKey::parse("key", "secret-plan").ok();
         let command = MatrixCmd::Agent(AgentCmd::Send {
             request: 4,
             room_id: "!room:example.org".into(),
             text: "the secret plan for example.org".into(),
+            key: key(),
         });
         assert_eq!(format!("{command:?}"), "Agent(Send(request 4))");
         assert_eq!(
@@ -9203,6 +9456,7 @@ mod tests {
             event_id: "$event:example.org".into(),
             signature: "[builder of example.org] ".into(),
             text: "[builder of example.org] the secret plan".into(),
+            key: key(),
         });
         assert_eq!(format!("{command:?}"), "Agent(Edit(request 5))");
         let place = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
@@ -9215,6 +9469,7 @@ mod tests {
                 signature: Some("[builder of example.org] ".into()),
                 caption: Some("[builder of example.org] the secret plan".into()),
                 reply_to: Some("$event:example.org".into()),
+                key: key(),
                 place: place.try_acquire_owned().unwrap(),
             }),
         });
@@ -9937,6 +10192,7 @@ mod tests {
         let mut listed: Vec<(String, RoomCategory)> = summarize(
             &rooms,
             &Previews::default(),
+            &names::Names::default(),
             &ignored,
             &left::LeftRooms::default(),
             &settings,
@@ -10127,6 +10383,7 @@ mod tests {
         let summaries = summarize(
             &rooms,
             &Previews::default(),
+            &names::Names::default(),
             &ignored,
             &left::LeftRooms::default(),
             &settings,
@@ -10926,7 +11183,7 @@ mod tests {
         fenced: std::sync::Arc<std::sync::atomic::AtomicBool>,
         saves: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         told: std::sync::Arc<std::sync::Mutex<Vec<bool>>>,
-        again: std::sync::Arc<tokio::sync::Notify>,
+        again: tokio::sync::watch::Sender<()>,
         saver: tokio::task::JoinHandle<()>,
     }
 
@@ -10939,11 +11196,11 @@ mod tests {
             let fenced = Arc::new(AtomicBool::new(true));
             let saves = Arc::new(AtomicUsize::new(0));
             let told = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let again = Arc::new(tokio::sync::Notify::new());
+            let again = tokio::sync::watch::Sender::new(());
             let saver = tokio::spawn(keep_tokens_saved_with_initial(
                 changes,
                 false,
-                again.clone(),
+                Unfenced::of(&again),
                 {
                     let (fenced, saves) = (fenced.clone(), saves.clone());
                     move || {
@@ -11004,7 +11261,7 @@ mod tests {
 
             saver.fence_down();
             if asked {
-                saver.again.notify_one();
+                saver.again.send_replace(());
                 tokio::time::sleep(Duration::from_millis(1)).await;
             } else {
                 tokio::time::sleep(TOKENS_RETRY).await;
@@ -11025,7 +11282,7 @@ mod tests {
             let saver = FencedSaver::start();
             tokio::time::sleep(TOKENS_RETRY * 5).await;
             saver.fence_down();
-            saver.again.notify_one();
+            saver.again.send_replace(());
             tokio::time::sleep(TOKENS_RETRY * 5).await;
             assert_eq!(saver.saves(), 1);
             saver.end().await;
@@ -11040,7 +11297,7 @@ mod tests {
         saver.fence_down();
         tokio::time::sleep(TOKENS_RETRY * 2).await;
         assert_eq!(saver.saves(), 1, "the refreshed tokens");
-        saver.again.notify_one();
+        saver.again.send_replace(());
         tokio::time::sleep(TOKENS_RETRY * 5).await;
         assert_eq!(saver.saves(), 1, "nothing was put off");
         // The next news is saved as ever.
@@ -13427,6 +13684,7 @@ mod tests {
                             signature: None,
                             caption: None,
                             reply_to: None,
+                            key: None,
                             place: places.try_acquire_owned().unwrap(),
                         }),
                     }));
@@ -13811,7 +14069,8 @@ mod tests {
                 events,
                 fenced: fenced.clone(),
                 fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
-                unfenced: std::sync::Arc::new(tokio::sync::Notify::new()),
+                unfenced: Unfenced::never(),
+                ended: Ended::default(),
                 client_slot: ActiveClientSlot::default(),
             };
             let asked = || {
@@ -14600,7 +14859,8 @@ mod tests {
             events: events_tx,
             fenced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
-            unfenced: std::sync::Arc::new(tokio::sync::Notify::new()),
+            unfenced: Unfenced::never(),
+            ended: Ended::default(),
             client_slot: slot.clone(),
         };
         let active = session::ActiveSession {
@@ -14763,9 +15023,10 @@ mod tests {
             events: events_tx,
             fenced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
-            unfenced: std::sync::Arc::new(tokio::sync::Notify::new()),
+            unfenced: Unfenced::never(),
             #[cfg(not(target_family = "wasm"))]
             client_slot: ActiveClientSlot::default(),
+            ended: Ended::default(),
         };
         let active = session::ActiveSession {
             client,
@@ -14850,7 +15111,7 @@ mod tests {
         let saver = tokio::spawn(keep_tokens_saved_with_initial(
             changes,
             true,
-            Arc::default(),
+            Unfenced::never(),
             || std::future::ready(TokensSave::Saved),
             move |saved| told_clone.lock().unwrap().push(saved),
             Duration::from_millis(20),
@@ -14986,7 +15247,8 @@ mod tests {
             events: events_tx,
             fenced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
-            unfenced: std::sync::Arc::new(tokio::sync::Notify::new()),
+            unfenced: Unfenced::never(),
+            ended: Ended::default(),
             client_slot: ActiveClientSlot::default(),
         };
         let active = session::ActiveSession {
@@ -15178,14 +15440,16 @@ mod tests {
             events,
             fenced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
-            unfenced: std::sync::Arc::new(tokio::sync::Notify::new()),
+            unfenced: Unfenced::never(),
+            ended: Ended::default(),
             client_slot: ActiveClientSlot::default(),
         };
 
         // The server ended the session softly; the form waits.
-        let pending = worker
+        let (pending, marked) = worker
             .end_soft_logout(active, &left::LeftRooms::default())
             .await;
+        assert!(marked, "its store gives its drafts");
         let PendingAuth::Reauth {
             target,
             passphrase,

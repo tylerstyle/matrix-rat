@@ -1,5 +1,7 @@
 //! Unsent text that survives a restart. It is kept in the SDK's state store (which is
-//! encrypted like the rest of the session), one draft per room and one per thread.
+//! encrypted like the rest of the session), one draft per room and one per thread, and beside
+//! them the list of where there are any ([`list`]). What is written there once the server has
+//! ended the session is in [`last`].
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -8,14 +10,18 @@ use std::sync::atomic::AtomicU8;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Result, anyhow};
-use matrix_sdk::ruma::RoomId;
-use matrix_sdk::ruma::{EventId, OwnedEventId};
+use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedRoomId, RoomId};
 use matrix_sdk::{Client, ComposerDraft, ComposerDraftType, Room};
-use matrix_sdk_base::StateStoreDataKey;
+use matrix_sdk_base::store::DynStateStore;
+use matrix_sdk_base::{StateStoreDataKey, StateStoreDataValue};
 use tokio::sync::OnceCell;
 
+use super::waited::Place;
 use super::{SdkResult, threads};
 use crate::logsafe;
+
+pub(super) mod last;
+pub(super) mod list;
 
 /// How often a stored draft that cannot be read keeps what is written below it out of
 /// the store (the UI tries again after a pause that grows): after that it is given up.
@@ -116,6 +122,8 @@ impl Conversation {
 #[derive(Default)]
 pub struct StoredDrafts {
     conversations: HashMap<String, Conversation>,
+    /// Where there are any.
+    pub listed: list::Listed,
     /// [`First::failing`] of all conversations.
     #[cfg(test)]
     pub failing: Arc<AtomicU8>,
@@ -169,6 +177,18 @@ impl StoredDrafts {
         text: String,
         below: bool,
     ) -> Result<()> {
+        let listed = self.listed.clone();
+        let place = (room.room_id().to_string(), thread.map(str::to_owned));
+        let save = async |text: String| {
+            let store = room.client();
+            let store = store.state_store();
+            if text.trim().is_empty() {
+                return listed
+                    .without(store, &place, save(room, thread, text))
+                    .await;
+            }
+            listed.with(store, &place, save(room, thread, text)).await
+        };
         let conversation = self.conversation(room.room_id().as_str(), thread);
         if !below {
             // The UI knows better from here on: there is nothing to tell it.
@@ -176,7 +196,7 @@ impl StoredDrafts {
                 told: true.into(),
                 ..First::default()
             });
-            return save(room, thread, text).await;
+            return save(text).await;
         }
         let first = conversation.first.clone();
         let text = match first.read(room, thread).await {
@@ -195,7 +215,15 @@ impl StoredDrafts {
                 text
             }
         };
-        save(room, thread, text).await
+        save(text).await
+    }
+
+    /// What was read for each conversation and what the UI wrote went below: the store of a
+    /// session that ends has both, and nobody else can tell them apart ([`last::put`]).
+    pub fn firsts(&self) -> Firsts {
+        let read = self.conversations.iter();
+        let read = read.filter_map(|(key, it)| Some((key.clone(), it.first.text.get()?.clone())));
+        Firsts(read.collect())
     }
 
     /// The room is gone: what is stored for it is told again, should it come back, by a new
@@ -212,6 +240,60 @@ impl StoredDrafts {
     }
 }
 
+/// See [`StoredDrafts::firsts`].
+#[derive(Clone, Default)]
+pub struct Firsts(HashMap<String, String>);
+
+fn ids((room, thread): &Place) -> Result<(OwnedRoomId, Option<OwnedEventId>)> {
+    let room = RoomId::parse(room).map_err(|_| anyhow!("invalid room id"))?;
+    Ok((room, thread_root(thread.as_deref())?))
+}
+
+/// The draft of `place` in a store that has no client; empty if there is none.
+pub(super) async fn read_in(store: &DynStateStore, place: &Place) -> Result<String> {
+    let (room, root) = ids(place)?;
+    #[cfg(test)]
+    testing::asked(store, "read", &place.0).await?;
+    let key = StateStoreDataKey::ComposerDraft(&room, root.as_deref());
+    let draft = store.get_kv_data(key).await?;
+    let draft = draft.and_then(StateStoreDataValue::into_composer_draft);
+    Ok(draft.map(as_text).unwrap_or_default())
+}
+
+/// Stores `text` there as the draft of `place`, as [`save`] does.
+pub(super) async fn write_in(store: &DynStateStore, place: &Place, text: String) -> Result<()> {
+    let (room, root) = ids(place)?;
+    #[cfg(test)]
+    testing::asked(store, "write", &place.0).await?;
+    let key = StateStoreDataKey::ComposerDraft(&room, root.as_deref());
+    if text.trim().is_empty() {
+        store.remove_kv_data(key).await?;
+    } else {
+        let draft = StateStoreDataValue::ComposerDraft(of_text(text));
+        store.set_kv_data(key, draft).await?;
+    }
+    Ok(())
+}
+
+/// Always a new message: an edit is never stored, and of a reply only the text is (the UI does
+/// not restore what it answered).
+fn of_text(text: String) -> ComposerDraft {
+    ComposerDraft {
+        plain_text: text,
+        html_text: None,
+        draft_type: ComposerDraftType::NewMessage,
+        attachments: Vec::new(),
+    }
+}
+
+/// We never store an edit; one would not be text for a new message.
+fn as_text(draft: ComposerDraft) -> String {
+    match draft.draft_type {
+        ComposerDraftType::Edit { .. } => String::new(),
+        ComposerDraftType::NewMessage | ComposerDraftType::Reply { .. } => draft.plain_text,
+    }
+}
+
 fn thread_root(thread: Option<&str>) -> Result<Option<OwnedEventId>> {
     thread
         .map(|root| EventId::parse(root).map_err(|_| anyhow!("invalid event id")))
@@ -222,18 +304,10 @@ fn thread_root(thread: Option<&str>) -> Result<Option<OwnedEventId>> {
 /// Empty text removes what is stored.
 pub async fn save(room: &Room, thread: Option<&str>, text: String) -> Result<()> {
     let root = thread_root(thread)?;
-    if text.is_empty() {
+    if text.trim().is_empty() {
         room.clear_composer_draft(root.as_deref()).await.sdk()?;
     } else {
-        // Always a new message: an edit is never stored, and of a reply only the text
-        // is (the UI does not restore what it answered).
-        let draft = ComposerDraft {
-            plain_text: text,
-            html_text: None,
-            draft_type: ComposerDraftType::NewMessage,
-            attachments: Vec::new(),
-        };
-        room.save_composer_draft(draft, root.as_deref())
+        room.save_composer_draft(of_text(text), root.as_deref())
             .await
             .sdk()?;
     }
@@ -244,36 +318,65 @@ pub async fn save(room: &Room, thread: Option<&str>, text: String) -> Result<()>
 pub async fn load(room: &Room, thread: Option<&str>) -> Result<String> {
     let root = thread_root(thread)?;
     let draft = room.load_composer_draft(root.as_deref()).await.sdk()?;
-    Ok(draft
-        // We never store an edit; one would not be text for a new message.
-        .filter(|draft| !matches!(draft.draft_type, ComposerDraftType::Edit { .. }))
-        .map(|draft| draft.plain_text)
-        .unwrap_or_default())
+    Ok(draft.map(as_text).unwrap_or_default())
 }
 
-/// Removes the stored drafts of a room and of these threads. Forgetting a room does
-/// not remove them, and afterwards the client has no room to ask; so this goes to
-/// the store itself, and works before and after.
-pub async fn forget(client: &Client, room_id: &str, threads: &[String]) -> Result<()> {
-    let room_id = RoomId::parse(room_id).map_err(|_| anyhow!("invalid room id"))?;
+/// Removes the stored drafts of a room and of these threads, and of those of its threads that
+/// are `listed`. Forgetting a room does not remove them, and afterwards the client has no room to
+/// ask; so this goes to the store itself, and works before and after.
+pub async fn forget(
+    client: &Client,
+    listed: &list::Listed,
+    room_id: &str,
+    threads: &[String],
+) -> Result<()> {
+    let room = &RoomId::parse(room_id).map_err(|_| anyhow!("invalid room id"))?;
     let store = client.state_store();
-    store
-        .remove_kv_data(StateStoreDataKey::ComposerDraft(&room_id, None))
-        .await?;
-    for thread in threads {
-        // One that is no event id was never stored.
-        if let Some(root) = thread_root(Some(thread)).ok().flatten() {
-            store
-                .remove_kv_data(StateStoreDataKey::ComposerDraft(&room_id, Some(&root)))
-                .await?;
+    let remove = |also: Vec<String>| async move {
+        store
+            .remove_kv_data(StateStoreDataKey::ComposerDraft(room, None))
+            .await?;
+        for thread in threads.iter().chain(&also) {
+            // One that is no event id was never stored.
+            if let Some(root) = thread_root(Some(thread)).ok().flatten() {
+                store
+                    .remove_kv_data(StateStoreDataKey::ComposerDraft(room, Some(&root)))
+                    .await?;
+            }
         }
-    }
-    Ok(())
+        Ok(())
+    };
+    listed.without_room(store, room_id, remove).await
 }
 
 #[cfg(test)]
-mod testing {
-    use super::{AtomicU8, Ordering, Result, anyhow};
+pub(super) mod testing {
+    use super::{AtomicU8, DynStateStore, Ordering, Result, anyhow};
+
+    const REFUSES: &[u8] = b"matrix-rat.test.refuses";
+
+    /// From now on `store` refuses what `refuses` names, each as what is done and to what:
+    /// "read" or "write" a room (its threads too) or the "list". After "hang" it never answers.
+    pub async fn refuse(store: &DynStateStore, refuses: &[(&str, &str)]) {
+        let refuses = serde_json::to_vec(refuses).expect("a list");
+        let kept = store.set_custom_value_no_read(REFUSES, refuses).await;
+        kept.expect("saved");
+    }
+
+    pub async fn asked(store: &DynStateStore, does: &str, to: &str) -> Result<()> {
+        let Some(refuses) = store.get_custom_value(REFUSES).await? else {
+            return Ok(());
+        };
+        let refuses: Vec<(String, String)> = serde_json::from_slice(&refuses)?;
+        let is = |does: &str| refuses.iter().any(|one| *one == (does.into(), to.into()));
+        if does == "write" && is("hang") {
+            std::future::pending::<()>().await;
+        }
+        match is(does) {
+            true => Err(anyhow!("refused")),
+            false => Ok(()),
+        }
+    }
 
     /// Fails as long as `failing` says so.
     pub fn fail(failing: &AtomicU8) -> Result<()> {
@@ -306,12 +409,40 @@ mod tests {
         assert_eq!(below_stored("renew", "new"), "renew\n\nnew");
     }
 
+    /// Blanks alone are no draft for whoever looks for one, so none is stored.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn blanks_are_not_stored_as_a_draft() {
+        const ROOM: &str = "!room:localhost";
+        let server = Server {
+            joined: vec![ROOM],
+            ..Server::default()
+        };
+        let client = server.client().await;
+        let store = client.state_store();
+        let place = (ROOM.to_owned(), None);
+        let room = RoomId::parse(ROOM).unwrap();
+        let there = async || {
+            let key = StateStoreDataKey::ComposerDraft(&room, None);
+            store.get_kv_data(key).await.unwrap().is_some()
+        };
+        let joined = client.get_room(&room).unwrap();
+        for through_the_room in [false, true] {
+            write_in(store, &place, "begun".to_owned()).await.unwrap();
+            assert!(there().await);
+            let blanks = " \n".to_owned();
+            match through_the_room {
+                true => save(&joined, None, blanks).await.unwrap(),
+                false => write_in(store, &place, blanks).await.unwrap(),
+            }
+            assert!(!there().await, "{through_the_room}");
+        }
+    }
+
     /// What is stored was still read for the opening of a conversation as the UI wrote there
     /// what replaces it, or as it was given up, or as the room went and came back: that read
     /// tells nothing any more, for it finds the UI's own text.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_read_that_is_overtaken_tells_nothing() {
-        const ROOM: &str = "!drafts:localhost";
         let server = Server {
             joined: vec![ROOM],
             ..Server::default()
@@ -367,7 +498,6 @@ mod tests {
     /// knows, what it writes replaces everything. In a room as in a thread.
     #[tokio::test(flavor = "multi_thread")]
     async fn drafts_written_before_the_ui_was_told_stay_below_the_stored_one() {
-        const ROOM: &str = "!drafts:localhost";
         let server = Server {
             joined: vec![ROOM],
             ..Server::default()
@@ -409,12 +539,12 @@ mod tests {
         }
     }
 
+    const ROOM: &str = "!drafts:localhost";
     /// A stored draft that cannot be read is not written over at once: the next try may
     /// read it. It does not keep what the user writes out of the store for good. Given up, it
     /// is told as none: the user's own text is never taken for one from before.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_stored_draft_that_cannot_be_read_is_given_up_after_a_few_tries() {
-        const ROOM: &str = "!drafts:localhost";
         let server = Server {
             joined: vec![ROOM],
             ..Server::default()

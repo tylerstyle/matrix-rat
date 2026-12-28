@@ -579,6 +579,7 @@ fn client_command(
                 signature: None,
                 caption: caption.as_deref(),
                 reply_to: reply_to.as_deref(),
+                key: None,
             };
             runtime.block_on(client::send_file(&socket, &room, with, file, &mut out))
         }

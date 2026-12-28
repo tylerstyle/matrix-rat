@@ -313,9 +313,11 @@ impl App {
     pub(super) fn here(&self) -> Option<Here> {
         let mut number = DefaultHasher::new();
         match &self.modal {
-            // ("Decline" is another question than "Leave", or "Withdraw request".)
+            // ("Decline" is another question than "Leave", or "Withdraw request", and so is
+            // leaving older versions, too: the details may say so only after it was asked.)
             Some(Modal::RoomInfo(info)) => {
-                (info.typed(), info.invited(), info.knocked()).hash(&mut number);
+                let older = info.details.as_ref().is_some_and(|it| it.older_rooms);
+                (info.typed(), info.invited(), info.knocked(), older).hash(&mut number);
             }
             Some(Modal::Keywords(popup)) => popup.input.as_str().hash(&mut number),
             // (Once no chat is being made any more, it is typed there for another try.)
@@ -1054,6 +1056,7 @@ mod tests {
             app.on_matrix(MatrixEvent::Queued {
                 request: None,
                 queued: Queued::Nothing,
+                drafts: Vec::new(),
             });
             app.after_a_pause();
             app.is_seen();
@@ -1204,7 +1207,11 @@ mod tests {
         let [_, (words, mut app, mut commands)] = asking_windows();
         let request = None;
         let hears = |app: &mut App, queued| {
-            app.on_matrix(MatrixEvent::Queued { request, queued });
+            app.on_matrix(MatrixEvent::Queued {
+                request,
+                queued,
+                drafts: Vec::new(),
+            });
             on_screen(app, SIZE)
         };
         hears(&mut app, Queued::Something(2));
@@ -1221,6 +1228,45 @@ mod tests {
         hears(&mut app, Queued::Nothing);
         enter(&mut app);
         assert!(done(&mut commands));
+    }
+
+    /// The same with drafts. But one that is only being stored is the same one, and nobody has
+    /// to read anything again for that.
+    #[test]
+    fn a_draft_that_is_stored_while_a_logout_asks_is_no_news() {
+        let clock = GivenClock::start();
+        for more in [false, true] {
+            let [_, (words, mut app, mut commands)] = asking_windows();
+            let open = (app.open_room_id().unwrap().to_owned(), None);
+            let mut drafts = Vec::new();
+            let hears = |app: &mut App, drafts: &[(String, Option<String>)]| {
+                app.on_matrix(MatrixEvent::Queued {
+                    request: None,
+                    queued: Queued::Nothing,
+                    drafts: drafts.to_vec(),
+                });
+                on_screen(app, SIZE)
+            };
+            app.composer.set_text("half a sentence");
+            hears(&mut app, &drafts);
+            enter(&mut app);
+            let screen = on_screen(&mut app, SIZE);
+            assert!(screen.contains(words) && screen.contains("1 draft is not"));
+            clock.pass(GUARD);
+            drafts.push(open);
+            if more {
+                drafts.push(("!another:x".to_owned(), None));
+            }
+            let screen = hears(&mut app, &drafts);
+            assert_eq!(screen.contains("2 drafts are not"), more, "{screen}");
+            enter(&mut app);
+            assert_eq!(done(&mut commands), !more);
+            clock.pass(GUARD);
+            if more {
+                enter(&mut app);
+                assert!(done(&mut commands), "it was read");
+            }
+        }
     }
 
     #[test]

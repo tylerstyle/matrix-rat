@@ -5,6 +5,8 @@
 // cannot panic inside a letter, not sliced; a slice that is sure to fit says why.
 #![cfg_attr(not(test), warn(clippy::string_slice))]
 
+use std::collections::HashMap;
+
 use matrix_sdk::ruma::matrix_uri::MatrixId;
 use matrix_sdk::ruma::{EventId, MatrixToUri, MatrixUri, RoomAliasId, RoomId, ServerName, UserId};
 
@@ -2440,6 +2442,9 @@ pub struct InfoPopup {
     pub busy: Option<&'static str>,
     /// Which answer ends `busy`.
     pub pending: Option<Pending>,
+    /// By room of this space: the number of the newest request known here to suggest it, or
+    /// no longer.
+    pub suggested: HashMap<String, u64>,
     /// A row to select once it is there: some only exist when the details are in.
     pub wanted: Option<InfoRow>,
     /// Counts replacements of the room details so the row list knows when to rebuild.
@@ -2486,6 +2491,7 @@ impl InfoPopup {
             guests: Asked::default(),
             busy: None,
             pending: None,
+            suggested: HashMap::new(),
             wanted: None,
             details_rev: 0,
             rows_cache: std::cell::RefCell::new(None),
@@ -2774,6 +2780,29 @@ impl InfoPopup {
             .as_ref()
             .and_then(|details| details.space.as_ref())
             .map_or(&[], |space| space.children.as_slice())
+    }
+
+    /// The server answered `request`: `taken`, and then the room `child_id` of this space is
+    /// suggested from now on, or no longer. Not if something newer is known of that room: the
+    /// answer to what an earlier window on the space asked for may come after it.
+    pub fn suggest(&mut self, request: u64, child_id: &str, on: bool, taken: bool) {
+        let newest = self.suggested.get(child_id).copied().unwrap_or_default();
+        if request < newest {
+            return;
+        }
+        if !taken {
+            // An earlier one that the server takes counts again, even if its answer comes after
+            // the details were fetched anew. They may be older than somebody else's change then,
+            // until they are fetched the next time.
+            self.suggested.remove(child_id);
+            return;
+        }
+        self.suggested.insert(child_id.to_owned(), request);
+        let space = self.details.as_mut().and_then(|it| it.space.as_mut());
+        let children = space.map_or(&mut [][..], |space| &mut space.children[..]);
+        if let Some(child) = children.iter_mut().find(|child| child.room_id == child_id) {
+            child.suggested = on;
+        }
     }
 
     /// We may put rooms into this space and take them out.
@@ -3278,16 +3307,24 @@ impl InfoPopup {
     /// The question before leaving: the keys first, so that a narrow window cuts the
     /// explanation and not them. `Self::confirm_keys` is the part that must fit.
     pub fn leave_confirm(&self, touch: bool) -> String {
-        let ask = if self.invited() {
-            "to decline, Esc to keep it"
-        } else if self.knocked() {
-            "to withdraw, Esc to keep waiting"
-        } else if self.space {
-            "to leave, Esc to stay · the rooms in it are not left"
-        } else {
-            "to leave, Esc to stay · this device forgets the room"
+        let again = enter_or_tap(touch);
+        if self.invited() {
+            return format!("{again} again to decline, Esc to keep it");
+        }
+        if self.knocked() {
+            return format!("{again} again to withdraw, Esc to keep waiting");
+        }
+        // What else is left stands before what is good to know.
+        let older = match &self.details {
+            Some(details) if details.older_rooms => " · its older versions are left, too",
+            Some(_) | None => "",
         };
-        format!("{} again {ask}", enter_or_tap(touch))
+        let more = if self.space {
+            "the rooms in it are not left"
+        } else {
+            "this device forgets the room"
+        };
+        format!("{again} again to leave, Esc to stay{older} · {more}")
     }
 
     /// The user opens or closes "Room settings". What stands below has other numbers then.
@@ -3379,6 +3416,7 @@ pub fn notify_label(level: NotifyLevel) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::way_out::WayOut;
 
     fn room(target: &str, via: &[&str]) -> Result<Address, String> {
         Ok(Address::Room {
@@ -4112,7 +4150,7 @@ mod tests {
         // It is about the row that is selected, and only while nothing is under way.
         popup.select(InfoRow::Leave);
         assert!(popup.question_stands(&Confirm::Leave));
-        popup.wait_for(Pending::Leave, "Leaving…");
+        popup.wait_for(Pending::Leave, WayOut::Leave.busy());
         assert!(!popup.question_stands(&Confirm::Leave));
         assert!(popup.answered(Pending::Leave));
         popup.select(InfoRow::Favourite);

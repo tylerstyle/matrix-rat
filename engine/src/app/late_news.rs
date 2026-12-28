@@ -19,6 +19,7 @@ use crate::matrix::{
 use crate::modal::{Modal, Setting};
 use crate::model::Message;
 use crate::platform::Platform;
+use crate::way_out::WayOut;
 
 type Started = (App, Terminal<TestBackend>, UnboundedReceiver<MatrixCmd>);
 
@@ -315,6 +316,27 @@ fn late(generation: u64) -> Vec<MatrixEvent> {
             send: 1,
             reason: "the session ended".into(),
         },
+        MatrixEvent::TextUnsure(1),
+        MatrixEvent::EditQueued(1),
+        MatrixEvent::EditNotSent {
+            send: 1,
+            reason: "the session ended".into(),
+        },
+        MatrixEvent::EditUnsure(1),
+        MatrixEvent::MessageWent {
+            number: "1".into(),
+            event_id: "$1".into(),
+        },
+        MatrixEvent::FilesUnsure { send: 1, from: 0 },
+        MatrixEvent::NotSent("Could not vote: the connection stopped before it was sent".into()),
+        MatrixEvent::SendsWait {
+            room_id: a(),
+            waiting: Some(crate::matrix::Waiting {
+                messages: vec![(None, 2)],
+                first: None,
+                step: crate::matrix::LaneStep::Members,
+            }),
+        },
         MatrixEvent::BigUpload(BigUploadUpdate {
             upload: 1,
             attempt: 1,
@@ -347,6 +369,7 @@ fn late(generation: u64) -> Vec<MatrixEvent> {
         }),
         MatrixEvent::Manage(ManageEvent::Left {
             room_id: a(),
+            way: WayOut::Leave,
             result: refused(),
         }),
         MatrixEvent::SearchHistory(HistoryRun::Waiting),
@@ -888,6 +911,13 @@ fn what_a_login_needs_is_heard_after_a_session_has_ended() {
                 thread: None,
             },
             |app| format!("{:?}", app.offline_drafts).contains("file_waits: 0"),
+        ),
+        (
+            MatrixEvent::DraftsKept {
+                user_id: "@me:example.org".into(),
+                places: vec![("!a".into(), None)],
+            },
+            |app| app.drafts_here(Some("@me:example.org")).is_empty(),
         ),
         (
             MatrixEvent::Collect(CollectEvent::Archived {

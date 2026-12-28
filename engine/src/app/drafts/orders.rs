@@ -2,9 +2,10 @@
 //! drafts file and the end of a session take turns by the dice. Every word that is written is
 //! one of its own, so that it can be told what became of it.
 //!
-//! What is not in it: a second account, a logout, a room that is left (its drafts go with it),
-//! files that are attached, a drafts file that cannot be read, and a process that is killed
-//! (but for what an earlier one has left).
+//! What is not in it: a logout, a room that is left (its drafts go with it), files that are
+//! attached, a drafts file that cannot be read, and a process that is killed (but for what an
+//! earlier one has left). Another account writes one draft, and is seen to have nothing of all
+//! this.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -31,6 +32,8 @@ use crate::model::{ItemRef, Message};
 
 const ROOMS: [&str; 2] = ["!a:x", "!b:x"];
 const ROOT: &str = "$e0";
+/// What another account writes.
+const OF_BOB: &str = "of another account";
 
 /// Numbers that are the same at every run (splitmix64).
 struct Dice(u64);
@@ -80,12 +83,34 @@ enum End {
     ForGood,
 }
 
+/// What becomes of the store of a session that ends.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ends {
+    /// Nothing waits in it, and what it has is gone with it.
+    WithNothing,
+    /// See [`World::waiting`].
+    WhatWaits,
+    /// So it is, and see [`World::devices`].
+    OnNewDevices,
+}
+
 /// What the worker knows of the stored draft of a conversation (`matrix::drafts::First`).
 #[derive(Default)]
 struct First {
     text: Option<String>,
+    /// All that was there as the session read it first, whosever it is.
+    read: String,
     told: bool,
     asked: bool,
+}
+
+impl First {
+    fn reads(&mut self, held: String) {
+        if self.text.is_none() {
+            self.read.clone_from(&held);
+            self.text = Some(held);
+        }
+    }
 }
 
 /// The store of a session that has ended for good, set aside at the next login.
@@ -93,24 +118,43 @@ struct Aside {
     name: String,
     /// What waited in it to be sent.
     waited: Vec<(Scope, String)>,
-    /// Its drafts.
+    /// Its drafts, and the places it names as those that have one.
     store: HashMap<Scope, String>,
+    list: HashSet<Scope>,
     note: Note,
+    /// It says of itself that its drafts are the last there were. (It may be of an older build,
+    /// or that could not be written.)
+    gives_drafts: bool,
     marked: bool,
 }
 
 impl Aside {
-    /// The drafts it has of what it had taken over itself, as far as there still is something.
+    /// The drafts it gives, in the order of their places. (That of a thread nobody finds that is
+    /// not named.)
     fn drafts(&self) -> impl Iterator<Item = (Scope, String)> {
-        let places = self.note.places.iter();
-        let drafts = places.filter_map(|place| Some((place.clone(), self.store.get(place)?)));
-        let drafts = drafts.filter(|(_, draft)| !draft.trim().is_empty());
-        drafts.map(|(place, draft)| (place, draft.clone()))
+        let found = |scope: &Scope| {
+            let listed = scope.1.is_none() || self.list.contains(scope);
+            self.gives_drafts && listed || self.note.places.contains(scope)
+        };
+        let places = World::scopes()
+            .into_iter()
+            .filter(move |scope| found(scope));
+        let drafts = places.filter_map(|scope| {
+            let draft = self.store.get(&scope)?.clone();
+            Some((scope, draft))
+        });
+        drafts.filter(|(_, draft)| !draft.trim().is_empty())
     }
 
     /// Everything that comes back from it.
     fn texts(&self) -> Vec<(Scope, String)> {
         self.waited.iter().cloned().chain(self.drafts()).collect()
+    }
+
+    /// The drafts it does not name: with very many rooms a start may not come to them.
+    fn unnamed(&self) -> Vec<(Scope, String)> {
+        let named = |scope: &Scope| self.list.contains(scope) || self.note.places.contains(scope);
+        self.drafts().filter(|(scope, _)| !named(scope)).collect()
     }
 }
 
@@ -122,6 +166,7 @@ struct Shelf<'a> {
     asides: RefCell<&'a mut Vec<Aside>>,
     note: RefCell<&'a mut Note>,
     store: RefCell<&'a mut HashMap<Scope, String>>,
+    list: RefCell<&'a mut HashSet<Scope>>,
     /// Which stores this start could not read, and which it did.
     unreadable: RefCell<Vec<String>>,
     found: RefCell<Vec<String>>,
@@ -146,7 +191,7 @@ impl Stores for Shelf<'_> {
         name
     }
 
-    async fn look_into(&self, (at, _): &(usize, String)) -> Look {
+    async fn look_into(&self, (at, _): &(usize, String), rest: Option<&str>) -> Look {
         if self.fails(12) {
             return Look::TookTooLong;
         }
@@ -156,9 +201,26 @@ impl Stores for Shelf<'_> {
             return Look::Unreadable;
         }
         self.found.borrow_mut().push(aside.name.clone());
+        let texts = aside.waited.clone();
+        if rest.is_some() {
+            return Look::Found(Box::new(Found {
+                texts,
+                drafts: aside.unnamed(),
+                only_drafts: true,
+                ..Found::default()
+            }));
+        }
+        let mut drafts: Vec<(Scope, String)> = aside.drafts().collect();
+        let asked_to = self.fails(8).then(String::new);
+        if asked_to.is_some() {
+            let unnamed = aside.unnamed();
+            drafts.retain(|draft| !unnamed.contains(draft));
+        }
         Look::Found(Box::new(Found {
-            texts: aside.waited.clone(),
-            drafts: aside.drafts().collect(),
+            texts,
+            drafts,
+            asked_to,
+            rest: aside.note.rest.clone(),
             untold: aside.note.untold.clone(),
             taken: aside.note.taken.clone(),
             ..Found::default()
@@ -190,10 +252,20 @@ impl Stores for Shelf<'_> {
         Ok(self.store.borrow().get(place).cloned().unwrap_or_default())
     }
 
+    async fn list(&self, places: &[&Place]) -> Result<()> {
+        if self.full || self.fails(12) {
+            return Err(anyhow!("no"));
+        }
+        let places = places.iter().map(|place| (*place).clone());
+        self.list.borrow_mut().extend(places);
+        Ok(())
+    }
+
     async fn write_draft(&self, place: &Place, text: String) -> Result<()> {
         if self.full || self.fails(12) {
             return Err(anyhow!("no"));
         }
+        assert!(self.list.borrow().contains(place), "it is not named yet");
         self.store.borrow_mut().insert(place.clone(), text);
         Ok(())
     }
@@ -215,6 +287,9 @@ struct World {
     /// the next one, by `matrix::waited` itself, as soon as that finds nothing in its way. With
     /// dice of their own.
     waiting: Option<Dice>,
+    /// The password for a session that has ended may give another one, on a new device: that has a
+    /// store of its own, and nobody says so to the app. With dice of their own, too.
+    devices: Option<Dice>,
     /// The user misses what waited, sessions end for good more often, and the drafts file is
     /// read late.
     misses: bool,
@@ -224,6 +299,10 @@ struct World {
     note: Note,
     /// The messages of this session that went into the send queue.
     sent: Vec<(Scope, Vec<String>)>,
+    /// The drafts that the store of the session that ended last has for certain, as the app had
+    /// them: of these there is no other copy, so none of their words may ever be there twice. And
+    /// whether the same session goes on with what each was put below.
+    confirmed: HashMap<Scope, (String, bool)>,
     /// What the store holds is in the drafts file as well. That is read soon, and the store
     /// tells its draft late, and takes nothing at first.
     from_both: bool,
@@ -245,6 +324,8 @@ struct World {
     /// Stored drafts that were read for the app, each by a task of its own.
     on_the_way: Vec<MatrixEvent>,
     store: HashMap<Scope, String>,
+    /// The places it names as those that have a draft (`matrix::drafts::list`).
+    list: HashSet<Scope>,
     firsts: HashMap<Scope, First>,
     /// The store takes nothing.
     full: bool,
@@ -268,6 +349,11 @@ struct World {
     /// has a text with them as well, or they are in the store below a draft that the app was
     /// not told before the worker went, so that it cannot know they are.
     may_double: HashSet<String>,
+    /// What the drafts file had as the session ended, if that was not read yet: another version of
+    /// one of them, perhaps.
+    in_file: HashSet<String>,
+    /// The app has kept these though the store had them, for nobody had said so.
+    unsaid: HashSet<String>,
     /// The last kind of them by itself ([`Self::below_the_unknown`]): of these alone the copy at
     /// the top of the composer may go ([`Self::older_ones_go`]).
     below_unknown: HashSet<String>,
@@ -320,18 +406,20 @@ fn new_app() -> (App, UnboundedReceiver<MatrixCmd>) {
 }
 
 impl World {
-    fn new(seed: u64, tell: bool, field: bool, waiting: bool) -> Self {
+    fn new(seed: u64, tell: bool, field: bool, ends: Ends) -> Self {
         let (app, commands) = new_app();
         let mut dice = Dice(seed);
         let mut world = Self {
-            // (By dice of their own, `field` and `waiting` change nothing else.)
+            // (By dice of their own, `field` and `ends` change nothing else.)
             quick: dice.one_in(2),
             field,
-            waiting: waiting.then_some(Dice(!seed)),
+            waiting: (ends != Ends::WithNothing).then_some(Dice(!seed)),
+            devices: (ends == Ends::OnNewDevices).then_some(Dice(seed.rotate_left(32))),
             misses: false,
             asides: Vec::new(),
             note: Note::default(),
             sent: Vec::new(),
+            confirmed: HashMap::new(),
             commands_often: false,
             from_both: false,
             dice,
@@ -346,6 +434,7 @@ impl World {
             events: VecDeque::new(),
             on_the_way: Vec::new(),
             store: HashMap::new(),
+            list: HashSet::new(),
             firsts: HashMap::new(),
             full: false,
             known: Vec::new(),
@@ -358,6 +447,8 @@ impl World {
             in_view: HashSet::new(),
             changed: HashSet::new(),
             may_double: HashSet::new(),
+            in_file: HashSet::new(),
+            unsaid: HashSet::new(),
             below_unknown: HashSet::new(),
             may_return: HashSet::new(),
             twice: HashSet::new(),
@@ -370,7 +461,13 @@ impl World {
         world.earlier_runs();
         // A session of a build that knew nothing of this, or a store that did not open yet.
         if world.waiting_rolls(3) {
-            world.set_aside(HashMap::new());
+            // (That has a draft which was sent since.)
+            let scope = &Self::scopes()[0];
+            let sent = world.word(scope);
+            world.words.get_mut(&sent).expect("a word").1 = Fate::Sent;
+            let list = std::mem::replace(&mut world.list, [scope.clone()].into());
+            world.set_aside([(scope.clone(), sent)].into(), false);
+            world.list = list;
         }
         world.misses = world.waiting_rolls(4);
         world.log_in(false);
@@ -411,6 +508,10 @@ impl World {
         }
         if !file.is_empty() {
             self.file = Some(PendingDraftsFile::new(ME.to_owned(), file));
+        }
+        // (Or a build that kept no list had stored them.)
+        if !self.waiting_rolls(4) {
+            self.list = self.store.keys().cloned().collect();
         }
         let store = &self.store;
         self.steps.push(format!("the store: {store:?}"));
@@ -459,7 +560,7 @@ impl World {
     }
 
     /// The store of a session that has ended for good is set aside, and messages wait in it.
-    fn set_aside(&mut self, store: HashMap<Scope, String>) {
+    fn set_aside(&mut self, store: HashMap<Scope, String>, gives_drafts: bool) {
         let mut waited = Vec::new();
         for scope in Self::scopes() {
             while self.waiting_rolls(2) {
@@ -488,27 +589,34 @@ impl World {
             name: format!("aside {}", self.asides.len()),
             waited,
             store,
+            list: std::mem::take(&mut self.list),
             note: std::mem::take(&mut self.note),
+            gives_drafts,
             marked: false,
         };
-        // It was sent, and is in the draft as well, which was to be stored without it.
         let drafts: Vec<(Scope, String)> = aside.drafts().collect();
-        for (_, text) in &aside.waited {
-            for word in words_of(text) {
-                if drafts
-                    .iter()
-                    .any(|(_, draft)| words_of(draft).any(|it| it == word))
-                {
-                    self.may_double.insert(word.to_owned());
-                    self.may_return.insert(word.to_owned());
-                }
-            }
-        }
         self.steps
             .push(format!("  waited: {}", listing(&aside.waited)));
         self.steps
             .push(format!("  drafts set aside: {}", listing(&drafts)));
         self.asides.push(aside);
+    }
+
+    /// It was sent, and is in the draft of the store set aside last as well, which was to be
+    /// stored without it, and could not be.
+    fn sent_and_still_a_draft(&mut self) {
+        let Some(aside) = self.asides.last() else {
+            return;
+        };
+        let drafts = aside.drafts();
+        let drafts = drafts.filter(|(scope, _)| !self.confirmed.contains_key(scope));
+        let drafts: Vec<String> = drafts.map(|(_, text)| text).collect();
+        let drafts: HashSet<&str> = drafts.iter().flat_map(|text| words_of(text)).collect();
+        let waited = aside.waited.iter().flat_map(|(_, text)| words_of(text));
+        let both = waited.filter(|word| drafts.contains(word));
+        let both: Vec<String> = both.map(str::to_owned).collect();
+        self.may_double.extend(both.iter().cloned());
+        self.may_return.extend(both);
     }
 
     /// The start of a session, before the app hears of it.
@@ -523,19 +631,23 @@ impl World {
             asides: RefCell::new(&mut self.asides),
             note: RefCell::new(&mut self.note),
             store: RefCell::new(&mut self.store),
+            list: RefCell::new(&mut self.list),
             unreadable: RefCell::default(),
             found: RefCell::default(),
         };
         let taken = bring_back(&shelf).now_or_never();
-        let came_back = taken.expect("nothing here waits").came_back;
+        let taken = taken.expect("nothing here waits");
+        let (came_back, note) = (taken.came_back, taken.note);
         let (unreadable, found) = (shelf.unreadable.take(), shelf.found.take());
         self.waiting = Some(dice);
         // (None: it cannot say where.)
         let places = came_back.clone().unwrap_or_else(|| Self::scopes().into());
         if !places.is_empty() {
             self.come_above_what_is_kept(&places);
-            let event = MatrixEvent::DraftsCameBack(came_back.clone());
-            self.events.push_back(event);
+            self.events.push_back(MatrixEvent::DraftsCameBack {
+                places: came_back.clone(),
+                note,
+            });
         }
         self.come_again(&unreadable, &found);
         let left: Vec<_> = self.left_aside().map(|aside| &aside.name).collect();
@@ -556,9 +668,21 @@ impl World {
         }
     }
 
+    /// What is still to come from a store set aside.
+    fn still_to_come(&self, aside: &Aside) -> Vec<(Scope, String)> {
+        let of = |note: &Note| note.rest.contains_key(&aside.name);
+        let rest = of(&self.note) || self.asides.iter().any(|other| of(&other.note));
+        match rest {
+            true => aside.unnamed(),
+            false => aside.texts(),
+        }
+    }
+
     /// The stores that a start still looks into, if nothing is in its way.
     fn left_aside(&self) -> impl Iterator<Item = &Aside> {
-        let taken = |by: &Note, aside: &Aside| by.taken.contains(&aside.name);
+        let taken = |by: &Note, aside: &Aside| {
+            by.taken.contains(&aside.name) && !by.rest.contains_key(&aside.name)
+        };
         self.asides.iter().filter(move |aside| {
             let others = self.asides.iter();
             let mut others = others.filter(|other| !other.marked && !taken(&self.note, other));
@@ -572,6 +696,8 @@ impl World {
     fn come_above_what_is_kept(&mut self, places: &[Place]) {
         for scope in places {
             let stored = self.store.get(scope).cloned().unwrap_or_default();
+            // The app has let go of it, or does as it hears that, which it does before this.
+            let confirmed = self.confirmed.get(scope).map(|(text, _)| text);
             let read = match &self.read {
                 Some((_, PendingDraftsLoad::Ready(drafts))) => &drafts[..],
                 _ => &[],
@@ -581,13 +707,18 @@ impl World {
             let files = files.flat_map(|file| &file.drafts).chain(read);
             let files = files.chain(unmerged.iter().flat_map(|(_, drafts)| drafts));
             let files = files.filter(|it| (&it.room_id, &it.thread) == (&scope.0, &scope.1));
-            let files: Vec<String> = files.map(|it| it.text.clone()).collect();
-            let kept = self.texts_of(scope).into_iter().chain(files);
+            let files = files.map(|it| self.but_confirmed(scope, &it.text));
+            let files: Vec<String> = files.collect();
+            let kept = self.texts_of(scope).into_iter();
+            let kept = kept.filter(|text| Some(text) != confirmed).chain(files);
             let others = kept.filter(|text| below_stored(&stored, text) != stored);
             let others: Vec<String> = others.collect();
             for word in words_of(&stored) {
-                let gone =
-                    [Fate::Sent, Fate::Deleted, Fate::Replaced].contains(&self.words[word].1);
+                let gone = match self.words[word].1 {
+                    Fate::Sent | Fate::Deleted => confirmed.is_none(),
+                    Fate::Replaced => true,
+                    Fate::Written | Fate::Open => false,
+                };
                 let twice = others
                     .iter()
                     .any(|text| words_of(text).any(|it| it == word));
@@ -601,14 +732,37 @@ impl World {
         }
     }
 
+    /// `text`, which the app or its file has for `scope`, without the draft that only the store has
+    /// from now on, where that is above or below a text of its own. If it is in there all the same,
+    /// it must not come back twice. (Another version of it may, beside it.)
+    fn but_confirmed(&self, scope: &Scope, text: &str) -> String {
+        let older = |whole: &str| words_of(whole).any(|word| self.in_file.contains(word));
+        let confirmed = self.confirmed.get(scope);
+        let Some((whole, _)) = confirmed.filter(|(it, _)| !it.is_empty() && !older(it)) else {
+            return text.to_owned();
+        };
+        let mut own: Vec<&str> = text.split("\n\n").collect();
+        let whole: Vec<&str> = whole.split("\n\n").collect();
+        if own.starts_with(&whole) {
+            own.drain(..whole.len());
+        } else if own.ends_with(&whole) {
+            own.truncate(own.len() - whole.len());
+        }
+        own.join("\n\n")
+    }
+
     /// What a start could not finish the next one does again: until then the user has some of
     /// it here already, to change it, to send it or to delete it. `unreadable` and `found`: the
     /// stores this start could not read, and those it did.
     fn come_again(&mut self, unreadable: &[String], found: &[String]) {
         let mut again: Vec<String> = Vec::new();
-        let left = |aside: &&Aside| !aside.marked && !self.note.taken.contains(&aside.name);
+        let taken = |aside: &Aside| {
+            let note = &self.note;
+            note.taken.contains(&aside.name) && !note.rest.contains_key(&aside.name)
+        };
+        let left = |aside: &&Aside| !aside.marked && !taken(aside);
         for aside in self.asides.iter().filter(left) {
-            for (scope, text) in aside.texts() {
+            for (scope, text) in self.still_to_come(aside) {
                 let mut here = self.texts_of(&scope);
                 here.extend(self.store.get(&scope).cloned());
                 let files = self.file.iter().chain(&self.change);
@@ -713,10 +867,14 @@ impl World {
 
     fn tell_draft(&mut self, scope: Scope) {
         let held = self.store.get(&scope).cloned().unwrap_or_default();
+        if !held.trim().is_empty() {
+            self.list.insert(scope.clone());
+        }
         let first = self.firsts.entry(scope.clone()).or_default();
         first.asked = true;
         if !std::mem::replace(&mut first.told, true) {
-            let text = first.text.get_or_insert(held).clone();
+            first.reads(held);
+            let text = first.text.clone().unwrap_or_default();
             let (room_id, thread) = scope;
             self.on_the_way.push(MatrixEvent::Draft {
                 room_id,
@@ -733,12 +891,13 @@ impl World {
             let held = self.store.get(&scope).cloned().unwrap_or_default();
             let first = self.firsts.entry(scope.clone()).or_default();
             let text = if below {
-                below_stored(first.text.get_or_insert(held), &text)
+                first.reads(held);
+                below_stored(first.text.as_deref().unwrap_or_default(), &text)
             } else {
                 *first = First {
                     told: true,
                     asked: first.asked,
-                    text: None,
+                    ..First::default()
                 };
                 text
             };
@@ -754,6 +913,9 @@ impl World {
                 });
             }
             if !self.full {
+                if !text.trim().is_empty() {
+                    self.list.insert(scope.clone());
+                }
                 self.store.insert(scope, text);
             }
         }
@@ -772,6 +934,12 @@ impl World {
     fn hear(&mut self, event: MatrixEvent) {
         let mut sent = Vec::new();
         match &event {
+            // (From here on the store is not the only one that has it.)
+            MatrixEvent::Draft {
+                room_id, thread, ..
+            } => {
+                self.confirmed.remove(&(room_id.clone(), thread.clone()));
+            }
             MatrixEvent::LoggedIn { .. } => self.session = true,
             MatrixEvent::TextQueued(send) => {
                 sent = self.out.remove(send).unwrap_or_default();
@@ -902,47 +1070,57 @@ impl World {
         }
     }
 
-    /// The worker ends where it is: some of what it was told is done, the rest never.
-    fn worker_ends(&mut self, store_stays: bool) {
+    /// The worker ends where it is: some of what it was told is done, the rest never. Gives what
+    /// it knew of the stored drafts.
+    fn worker_ends(&mut self) -> HashMap<Scope, First> {
         for _ in 0..self.dice.below(self.queue.len() + 1) {
             self.work();
         }
         self.queue.clear();
-        // It was in the middle of the last one.
-        if self.dice.one_in(3) {
-            self.events.pop_back();
+        // It was in the middle of the last one, and nobody hears what became of that.
+        let unsaid = match self.dice.one_in(3) {
+            true => self.events.pop_back(),
+            false => None,
+        };
+        if matches!(unsaid, Some(MatrixEvent::DraftsKept { .. })) {
+            self.nobody_hears_what_is_kept();
         }
         while !self.on_the_way.is_empty() && self.dice.one_in(2) {
             let event = self.on_the_way.swap_remove(0);
             self.hear_a_draft(event);
         }
         while self.hear_next() {}
-        if store_stays {
-            self.below_the_unknown();
-        }
         self.queue.clear();
         self.on_the_way.clear();
-        self.firsts.clear();
         self.out.clear();
+        std::mem::take(&mut self.firsts)
     }
 
     /// The session ends as a stored draft is on its way to the app: it cannot tell then what it
     /// wrote below that from the draft itself, neither when the next one has both, nor when
-    /// what it wrote was sent or deleted since.
-    fn below_the_unknown(&mut self) {
-        for (scope, first) in &self.firsts {
-            if let Some(first) = &first.text
-                && !self.app.drafts.told.contains(scope)
-            {
-                let above: HashSet<&str> = words_of(first).collect();
-                let held = self.store.get(scope).map(String::as_str);
-                let ours = words_of(held.unwrap_or_default()).filter(|word| !above.contains(word));
-                let ours: Vec<String> = ours.map(str::to_owned).collect();
-                self.may_return.extend(ours.iter().cloned());
-                self.below_unknown.extend(ours.iter().cloned());
-                self.may_double.extend(ours);
-            }
+    /// what it wrote was sent or deleted since. (Only of what this session has written: what
+    /// was there before it, also of the user's own, is known.)
+    fn below_the_unknown(&mut self, firsts: &HashMap<Scope, First>) {
+        for scope in self.untold(firsts) {
+            self.below_an_unknown(&scope, &firsts[&scope]);
         }
+    }
+
+    fn untold(&self, firsts: &HashMap<Scope, First>) -> Vec<Scope> {
+        let untold = firsts.iter().filter(|(scope, first)| {
+            first.text.is_some() && !self.app.drafts.told.contains(*scope)
+        });
+        untold.map(|(scope, _)| scope.clone()).collect()
+    }
+
+    fn below_an_unknown(&mut self, scope: &Scope, first: &First) {
+        let above: HashSet<&str> = words_of(&first.read).collect();
+        let held = self.store.get(scope).map(String::as_str);
+        let ours = words_of(held.unwrap_or_default()).filter(|word| !above.contains(word));
+        let ours: Vec<String> = ours.map(str::to_owned).collect();
+        self.may_return.extend(ours.iter().cloned());
+        self.below_unknown.extend(ours.iter().cloned());
+        self.may_double.extend(ours);
     }
 
     /// Everything the app has of the conversation `scope`, each text by itself.
@@ -989,9 +1167,13 @@ impl World {
             }
             let stored = self.store.get(&scope).cloned();
             if draft.below_stored && !self.app.drafts.told.contains(&scope) {
-                // (Nor does the app know then that the store has it already.)
+                // (Nor does the app know then that the store has it already. What a store has
+                // for certain is in no file.)
+                let confirmed = self.confirmed.get(&scope).map(|(text, _)| text.as_str());
+                let confirmed: HashSet<&str> = words_of(confirmed.unwrap_or_default()).collect();
                 let twice = words_of(stored.as_deref().unwrap_or_default());
                 let twice = twice.filter(|word| words_of(&draft.text).any(|it| it == *word));
+                let twice = twice.filter(|word| !confirmed.contains(word));
                 let twice: Vec<String> = twice.map(str::to_owned).collect();
                 self.may_return.extend(twice.iter().cloned());
                 self.may_double.extend(twice);
@@ -1037,7 +1219,7 @@ impl World {
     fn beside_what_came_back(&mut self, scope: &Scope, gone: &[String]) {
         let app = &self.app;
         let unheard = self.events.iter().any(|event| {
-            matches!(event, MatrixEvent::DraftsCameBack(places)
+            matches!(event, MatrixEvent::DraftsCameBack { places, .. }
                 if places.as_ref().is_none_or(|places| places.contains(scope)))
         });
         let untold = app.offline_drafts.is_new(scope) && !app.drafts.told.contains(scope);
@@ -1056,6 +1238,7 @@ impl World {
         let there = self.queue.iter().filter_map(saved).map(str::to_owned);
         let there = there.chain(file.map(|it| it.text.clone()));
         let there = there.chain(self.texts_of(scope));
+        let there = there.map(|text| self.but_confirmed(scope, &text));
         let others: Vec<String> = there
             .filter(|text| below_stored(stored, text) != *stored)
             .collect();
@@ -1100,6 +1283,19 @@ impl World {
         }
     }
 
+    /// The worker crashes, or begins anew.
+    fn worker_goes(&mut self) {
+        let firsts = self.worker_ends();
+        self.below_the_unknown(&firsts);
+        self.up = false;
+        self.restarting = self.app.worker_live() && self.dice.one_in(3);
+        if self.restarting {
+            self.told(MatrixEvent::SessionRestarting);
+        } else {
+            self.may_give_back(|app| app.on_worker_crashed(true));
+        }
+    }
+
     fn worker_is_back(&mut self) {
         self.worker_begins();
         self.log_in(false);
@@ -1116,19 +1312,30 @@ impl World {
     }
 
     /// The session ends by itself, also right after the worker came back. If it did for good
-    /// (`NeedLogin`), its store goes with it.
+    /// (`NeedLogin`), its store goes with it. So it does if the password gives a new device.
     fn must_log_in_again(&mut self, end: End) {
-        let for_good = end == End::ForGood;
+        let new_device = |dice: &mut Dice| end == End::Password && dice.one_in(2);
+        let new_device = self.devices.as_mut().is_some_and(new_device);
+        let new_store = new_device || end == End::ForGood;
+        let mut firsts = HashMap::new();
         if !self.up {
             self.worker_begins();
         } else if self.app.worker_live() {
-            self.worker_ends(!for_good);
+            firsts = self.worker_ends();
         }
+        let untold = self.untold(&firsts);
+        // What it says of its own end cannot always be written.
+        let marked = !self.waiting_rolls(8);
         self.queue.clear();
-        self.events.clear();
+        // (What it says of its store before all else is heard, however soon the end comes.)
+        for event in std::mem::take(&mut self.events) {
+            if matches!(event, MatrixEvent::DraftsCameBack { .. }) {
+                self.told(event);
+            }
+        }
         self.on_the_way.clear();
         self.firsts.clear();
-        if for_good {
+        if new_store {
             let app = Self::scopes().map(|scope| self.texts_of(&scope));
             let stored = self.app.drafts.stored.values();
             let has: HashSet<&str> = app
@@ -1137,9 +1344,12 @@ impl World {
                 .chain(stored)
                 .flat_map(|text| words_of(text))
                 .collect();
-            // (The places where something came back go on to the next session.)
-            let goes_on =
-                |scope: &Scope| self.waiting.is_some() && self.note.places.contains(scope);
+            // (They go on to the next session, but for a thread that no list names.)
+            let named = |scope: &Scope| {
+                let listed = scope.1.is_none() || self.list.contains(scope);
+                marked && listed || self.note.places.contains(scope)
+            };
+            let goes_on = |scope: &Scope| self.waiting.is_some() && named(scope);
             for (_, text) in self.store.iter().filter(|(scope, _)| !goes_on(scope)) {
                 for word in words_of(text).filter(|word| !has.contains(word)) {
                     // The app was never told of it.
@@ -1151,8 +1361,11 @@ impl World {
             }
             let store = std::mem::take(&mut self.store);
             if self.waiting.is_some() {
-                self.set_aside(store);
+                self.set_aside(store, marked);
             }
+        }
+        if new_device {
+            self.steps.push("  on a new device".to_owned());
         }
         self.told(match end {
             End::ForGood => MatrixEvent::NeedLogin {
@@ -1174,11 +1387,245 @@ impl World {
             },
         });
         self.drain();
+        if new_device {
+            self.the_old_store_gives_nothing();
+        }
+        self.confirmed.clear();
+        if end != End::Blocked {
+            self.last_drafts(new_store, marked, &firsts);
+        }
         self.queue.clear();
+        for scope in untold {
+            if !new_store && !self.confirmed.contains_key(&scope) {
+                self.below_an_unknown(&scope, &firsts[&scope]);
+            }
+        }
+        if new_store && self.waiting.is_some() {
+            self.sent_and_still_a_draft();
+        }
         self.app.modal = None;
         self.session = false;
         // The rooms come anew.
         self.listed.clear();
+        if end == End::ForGood && self.waiting_rolls(6) {
+            self.another_account();
+        }
+    }
+
+    /// The app is told that the password is asked for, not that the store is gone: so it keeps for
+    /// certain only what was not stored yet. (What was stored last it may have still, but writes it
+    /// into no file.) What the store does not give, for it could not be written there that it is to,
+    /// is lost.
+    fn the_old_store_gives_nothing(&mut self) {
+        let Some(aside) = self.asides.last() else {
+            return;
+        };
+        let given: HashSet<Scope> = aside.drafts().map(|(scope, _)| scope).collect();
+        let lost = aside.store.iter().filter(|(it, _)| !given.contains(*it));
+        let lost: Vec<(Scope, String)> =
+            lost.map(|(it, text)| (it.clone(), text.clone())).collect();
+        for (scope, text) in lost {
+            let kept = self.app.offline_drafts.by_owner.values();
+            let kept = kept.filter_map(|bucket| bucket.dirty.get(&scope));
+            let kept = kept.map(|draft| draft.text.clone()).collect::<String>();
+            for word in words_of(&text).filter(|word| !words_of(&kept).any(|it| it == *word)) {
+                let fate = &mut self.words.get_mut(word).expect("a word").1;
+                if *fate == Fate::Written {
+                    *fate = Fate::Open;
+                }
+            }
+        }
+    }
+
+    /// Somebody else logs in here in between, and begins a message: nothing of all this is theirs,
+    /// and nothing of it goes because of what their store has.
+    fn another_account(&mut self) {
+        const BOB: &str = "@bob:x";
+        self.steps.push("another account".to_owned());
+        // (The worker's answer comes before any login. Later it is no other.)
+        let late = self.waiting_rolls(2);
+        while !late && self.hear_next() {}
+        // (Nobody reads the drafts file for the first one any more, if that was not done yet, nor
+        // tells it what became of a draft it has.)
+        if !self.app.offline_drafts.is_file_applied_for(ME) {
+            let drafts = self.file.iter().flat_map(|file| &file.drafts);
+            let words = drafts.clone().flat_map(|draft| words_of(&draft.text));
+            let gone = words.filter(|word| self.words[*word].1 != Fate::Written);
+            self.may_return.extend(gone.map(str::to_owned));
+            // (Nor does the app know then what the first one was shown before that file: what it
+            // keeps of it is as if it was theirs, and stays beside the file's.)
+            for draft in drafts {
+                let scope = (draft.room_id.clone(), draft.thread.clone());
+                let kept = self.kept_of(&scope);
+                let kept: HashSet<&str> = kept.iter().flat_map(|text| words_of(text)).collect();
+                let twice = words_of(&draft.text).filter(|word| kept.contains(word));
+                self.may_double.extend(twice.map(str::to_owned));
+            }
+        }
+        self.told(MatrixEvent::LoggedIn {
+            user_id: BOB.to_owned(),
+        });
+        let rooms = ROOMS.iter().map(|id| listed(id)).collect();
+        self.told(MatrixEvent::Rooms(rooms));
+        self.app.after_a_pause();
+        for scope in Self::scopes() {
+            self.open(&scope);
+            let here = [
+                self.app.composer.text().to_owned(),
+                self.app.waiting_draft(&scope).unwrap_or_default(),
+                self.app.attach.stashed(&scope).to_owned(),
+            ];
+            if let Some(word) = here.iter().flat_map(|text| words_of(text)).next() {
+                self.fail(&format!("{word} is shown to another account"));
+            }
+        }
+        self.type_text(OF_BOB);
+        self.app.save_idle_draft(Duration::ZERO);
+        while self.hear_next() {}
+        self.told(MatrixEvent::NeedLogin { reason: None });
+        self.drain();
+        let queue = std::mem::take(&mut self.queue);
+        if !queue.iter().filter_map(saved).any(|text| text == OF_BOB) {
+            self.fail("the other account's draft is not stored");
+        }
+        for command in queue {
+            let last = match &command {
+                MatrixCmd::KeepDrafts { drafts, .. } => &drafts[..],
+                _ => &[],
+            };
+            let texts = last.iter().map(|draft| &*draft.text).chain(saved(&command));
+            if let Some(word) = texts.flat_map(words_of).next() {
+                self.fail(&format!("{word} is stored for another account"));
+            }
+        }
+        self.told(MatrixEvent::DraftsKept {
+            user_id: BOB.to_owned(),
+            places: Self::scopes().into(),
+        });
+        self.queue.clear();
+        self.app.modal = None;
+    }
+
+    /// The worker writes the last of the drafts into the store of the session that has just
+    /// ended, as far as it can, and says which that has for certain (`matrix::drafts::last::put`,
+    /// `matrix::ended`).
+    fn last_drafts(&mut self, new_store: bool, marked: bool, firsts: &HashMap<Scope, First>) {
+        let last = self.queue.iter().find_map(|command| match command {
+            MatrixCmd::KeepDrafts { drafts, .. } => Some(drafts.clone()),
+            _ => None,
+        });
+        let last = last.unwrap_or_default();
+        self.in_file.clear();
+        if !self.app.offline_drafts.is_file_applied_for(ME) {
+            let files = self.file.iter().chain(&self.change);
+            let drafts = files.flat_map(|file| &file.drafts);
+            let words = drafts.flat_map(|draft| words_of(&draft.text));
+            self.in_file = words.map(str::to_owned).collect();
+        }
+        if new_store && self.waiting.is_none() {
+            return;
+        }
+        let list_fails = self.full || self.waiting_rolls(12);
+        let refused: Vec<bool> = last
+            .iter()
+            .map(|_| self.full || self.waiting_rolls(12))
+            .collect();
+        // (The time may be up as one of them is being written.)
+        let slow = self.waiting_rolls(8);
+        let in_time = match self.waiting.as_mut().filter(|_| slow) {
+            Some(dice) => dice.below(last.len() + 1),
+            None => last.len(),
+        };
+        let (store, list) = match (new_store, self.asides.last_mut()) {
+            (true, Some(aside)) => (&mut aside.store, &mut aside.list),
+            _ => (&mut self.store, &mut self.list),
+        };
+        let mut texts = Vec::new();
+        let mut now = list.clone();
+        for draft in last {
+            let scope = (draft.room_id.clone(), draft.thread.clone());
+            let there = store.get(&scope).cloned().unwrap_or_default();
+            let first = firsts.get(&scope).and_then(|first| first.text.as_ref());
+            let (told, below) = (draft.text.clone(), draft.below_stored);
+            let text = draft.stored(first.unwrap_or(&there));
+            match text.trim().is_empty() {
+                true => now.remove(&scope),
+                false => now.insert(scope.clone()),
+            };
+            texts.push((scope, told, text, below));
+        }
+        let listed = now == *list || !list_fails;
+        if listed {
+            *list = now;
+        }
+        let mut confirmed = HashMap::new();
+        let mut not_said = Vec::new();
+        for (at, (scope, told, text, below)) in texts.into_iter().enumerate() {
+            let gone = text.trim().is_empty();
+            let as_told = store.get(&scope) == Some(&text);
+            // (What the app has kept since an earlier end is below what came back from there. If
+            // the user has changed it before that was told, it is there in both forms.)
+            if below && !as_told {
+                let there = store.get(&scope).map_or("", String::as_str);
+                let there: HashSet<&str> = words_of(there).collect();
+                let twice = words_of(&told).filter(|word| there.contains(word));
+                let twice = twice.filter(|word| self.unsaid.contains(*word));
+                let twice: Vec<String> = twice.map(str::to_owned).collect();
+                self.may_return.extend(twice.iter().cloned());
+                self.may_double.extend(twice);
+            }
+            let written = as_told || at <= in_time && !refused[at];
+            if written && !as_told {
+                store.insert(scope.clone(), text);
+            }
+            if written && at < in_time && marked && (gone || listed) {
+                confirmed.insert(scope, (told, below && !new_store));
+            } else {
+                let there = store.get(&scope).cloned().unwrap_or_default();
+                not_said.push((there, (told, below && !new_store)));
+            }
+        }
+        for (there, told) in not_said {
+            self.is_kept_unsaid(&there, &told);
+        }
+        self.steps.push(format!("  the store has: {confirmed:?}"));
+        if !confirmed.is_empty() {
+            self.events.push_back(MatrixEvent::DraftsKept {
+                user_id: ME.to_owned(),
+                places: confirmed.keys().cloned().collect(),
+            });
+        }
+        self.confirmed = confirmed;
+    }
+
+    /// The store has `there`, and the app does not hear what became of what it `told` last: so it
+    /// keeps that too. Below what the same store has (`goes_on`) it may be there twice, as soon as
+    /// the user changes it; what goes in the place of that is there once. And what the user has
+    /// sent or deleted comes back, if the store still has it.
+    fn is_kept_unsaid(&mut self, there: &str, (told, goes_on): &(String, bool)) {
+        self.unsaid.extend(words_of(told).map(str::to_owned));
+        let told = words_of(told).filter(|_| *goes_on);
+        let told: HashSet<&str> = told.collect();
+        for word in words_of(there) {
+            let gone = [Fate::Sent, Fate::Deleted].contains(&self.words[word].1);
+            if gone || told.contains(word) {
+                self.may_return.insert(word.to_owned());
+            }
+            if told.contains(word) {
+                self.may_double.insert(word.to_owned());
+            }
+        }
+    }
+
+    /// The worker's answer to the last drafts is lost: it is as if it had not been able to say
+    /// that the store has them.
+    fn nobody_hears_what_is_kept(&mut self) {
+        for (scope, told) in std::mem::take(&mut self.confirmed) {
+            let old = self.asides.last().map(|aside| &aside.store);
+            let there = self.store.get(&scope);
+            let there = there.or_else(|| old?.get(&scope)).cloned();
+            self.is_kept_unsaid(&there.unwrap_or_default(), &told);
+        }
     }
 
     /// The app is closed (`finish_drafts_and_worker_at_quit`), and started again.
@@ -1214,14 +1661,19 @@ impl World {
             if self.session {
                 while self.work() {}
             }
-            self.below_the_unknown();
+            let firsts = std::mem::take(&mut self.firsts);
+            self.below_the_unknown(&firsts);
             while let Some(event) = self.events.pop_front() {
-                let of_a_draft = matches!(
-                    event,
-                    MatrixEvent::DraftSaved { .. } | MatrixEvent::DraftNotSaved { .. }
-                );
-                if of_a_draft {
-                    self.app.on_matrix(event);
+                match event {
+                    MatrixEvent::DraftSaved { .. } | MatrixEvent::DraftNotSaved { .. } => {
+                        self.app.on_matrix(event);
+                    }
+                    // (Unless the worker took too long: then it is as if nothing was kept.)
+                    MatrixEvent::DraftsKept { .. } => match self.waiting_rolls(4) {
+                        true => self.nobody_hears_what_is_kept(),
+                        false => self.app.on_matrix(event),
+                    },
+                    _ => {}
                 }
             }
         }
@@ -1329,6 +1781,9 @@ impl World {
     /// was not read yet, has something newer.
     fn see(&mut self) {
         let text = self.app.composer.text();
+        if text.contains(OF_BOB) {
+            self.fail("another account's draft is shown");
+        }
         if let Some(word) = words_of(text).find(|word| !self.words.contains_key(*word)) {
             self.fail(&format!("{word} is there, and was never written"));
         }
@@ -1822,6 +2277,49 @@ impl World {
         self.changed.extend(changed.map(|(_, scope)| scope));
     }
 
+    /// The session ends, and the app is closed at the login screen: mostly before it has heard
+    /// what became of the last drafts, and before it has read the drafts file, which may have a
+    /// text of its own beside each of them.
+    fn end_and_quit(&mut self) {
+        if self.up && self.waiting_rolls(2) {
+            self.write_what_only_the_file_has();
+        }
+        let end = match self.waiting_rolls(2) {
+            true => End::ForGood,
+            false => End::Password,
+        };
+        self.steps.push("the session ends, and quit".to_owned());
+        self.must_log_in_again(end);
+        if self.waiting_rolls(4) {
+            while self.hear_next() {}
+        }
+        self.tell_all();
+        self.quit(false);
+    }
+
+    /// The worker was gone as the app was closed, so what was written last is in the drafts file
+    /// alone. At the next start the store tells its draft, and that file is not read yet.
+    fn write_what_only_the_file_has(&mut self) {
+        self.steps.push("only the file has it".to_owned());
+        self.quit(false);
+        while self.hear_next() {}
+        let at = self.dice.below(3);
+        if !self.open(&Self::scopes()[at]) {
+            return;
+        }
+        self.see();
+        self.worker_goes();
+        let before = self.drafts();
+        self.type_word();
+        self.changed_since(before);
+        self.quit(false);
+        while self.hear_next() {}
+        if self.open(&Self::scopes()[at]) {
+            while self.work() | self.hear_next() | self.hear_of_a_draft() {}
+            self.see();
+        }
+    }
+
     /// The session ends for good, and the user logs in again. They miss what waited, and write
     /// it once more before the store has told it; or they see it there. Then they may send it,
     /// so that it waits once more should this session end as well, or take it away, which the
@@ -1873,7 +2371,10 @@ impl World {
     fn step(&mut self) {
         // While the login form is open the keys are its own.
         if self.session && self.misses && self.waiting_rolls(6) {
-            self.miss_what_waited();
+            match self.waiting_rolls(4) {
+                true => self.end_and_quit(),
+                false => self.miss_what_waited(),
+            }
         } else if self.session && self.dice.one_in(2) {
             self.user();
         } else {
@@ -1933,14 +2434,7 @@ impl World {
                 34 => self.full = !self.full && self.dice.one_in(2),
                 35 => {
                     if self.up {
-                        self.worker_ends(true);
-                        self.up = false;
-                        self.restarting = self.app.worker_live() && self.dice.one_in(3);
-                        if self.restarting {
-                            self.told(MatrixEvent::SessionRestarting);
-                        } else {
-                            self.may_give_back(|app| app.on_worker_crashed(true));
-                        }
+                        self.worker_goes();
                     }
                 }
                 36 | 37 => {
@@ -1984,7 +2478,8 @@ impl World {
         places.extend(self.queue.iter().filter_map(saved));
         let out = self.app.drafts.handed.values();
         places.extend(out.map(|it| it.text.as_str()));
-        let aside: Vec<_> = self.left_aside().flat_map(Aside::texts).collect();
+        let aside = self.left_aside();
+        let aside: Vec<_> = aside.flat_map(|aside| self.still_to_come(aside)).collect();
         places.extend(aside.iter().map(|(_, text)| text.as_str()));
         let there: HashSet<&str> = places.into_iter().flat_map(words_of).collect();
         let mut words = self.words.iter();
@@ -2088,7 +2583,8 @@ impl World {
         places.extend(drafts.chain(unmerged).map(|draft| draft.text.clone()));
         places.extend(self.store.values().cloned());
         places.extend(self.queue.iter().filter_map(saved).map(str::to_owned));
-        let aside = self.left_aside().flat_map(Aside::texts);
+        let aside = self.left_aside();
+        let aside = aside.flat_map(|aside| self.still_to_come(aside));
         places.extend(aside.map(|(_, text)| text));
         let there: HashSet<&str> = places.iter().flat_map(|text| words_of(text)).collect();
         let lost = self
@@ -2187,16 +2683,16 @@ impl World {
 }
 
 /// Goes through an order of up to 60 steps for each number. `field`: typed in the browser.
-/// (Nothing else is another then: each number stands for the same order as ever.) `waiting`:
-/// see [`World::waiting`]; each number is another order then.
-fn go_through(seeds: impl ExactSizeIterator<Item = u64>, field: bool, waiting: bool) {
+/// (Nothing else is another then: each number stands for the same order as ever.) With another one
+/// of `ends` each number is another order.
+fn go_through(seeds: impl ExactSizeIterator<Item = u64>, field: bool, ends: Ends) {
     let orders = seeds.len();
     let begun = Instant::now();
     // The shortest of each kind of failure (what, and after which step), and how many.
     let mut failed: BTreeMap<String, (usize, u64, String)> = BTreeMap::new();
     let go = |seed: u64, tell: bool| {
         std::panic::catch_unwind(|| {
-            let mut world = World::new(seed, tell, field, waiting);
+            let mut world = World::new(seed, tell, field, ends);
             for _ in 0..10 + world.dice.below(50) {
                 world.step();
             }
@@ -2250,7 +2746,7 @@ const ORDERS: u32 = 200;
 #[test]
 fn a_draft_survives_whatever_order_things_happen_in() {
     for field in [false, true] {
-        go_through((0..ORDERS).map(u64::from), field, false);
+        go_through((0..ORDERS).map(u64::from), field, Ends::WithNothing);
     }
 }
 
@@ -2260,27 +2756,39 @@ fn a_draft_survives_whatever_order_things_happen_in() {
 #[test]
 fn what_waited_at_the_end_of_a_session_survives_whatever_order_things_happen_in() {
     for field in [false, true] {
-        go_through((0..ORDERS).map(u64::from), field, true);
+        go_through((0..ORDERS).map(u64::from), field, Ends::WhatWaits);
+    }
+}
+
+/// Nor are the drafts of a session whose password was asked for again, and gave a new device: its
+/// store is new, and the app hears of that only by what came back there.
+#[test]
+fn a_draft_survives_a_password_that_gives_a_new_device() {
+    for field in [false, true] {
+        go_through((0..ORDERS).map(u64::from), field, Ends::OnNewDevices);
     }
 }
 
 /// Orders that lost a word, doubled one or sent it unseen, at one time or another. (A change of
 /// what is done here makes other orders of the same numbers.)
-const FAILED_ONCE: [u64; 97] = [
+const FAILED_ONCE: [u64; 113] = [
     77, 109, 200, 206, 346, 376, 406, 530, 649, 901, 1_060, 1_835, 2_559, 2_951, 3_226, 3_258,
     3_391, 3_624, 4_007, 4_185, 4_925, 4_942, 5_095, 5_099, 5_140, 5_485, 5_584, 5_669, 6_360,
     6_375, 8_735, 10_102, 10_385, 10_443, 10_462, 10_871, 11_899, 12_052, 12_412, 12_685, 14_391,
-    14_767, 17_060, 19_729, 20_379, 20_591, 22_214, 22_639, 23_095, 23_223, 25_488, 25_628, 25_960,
-    26_190, 27_062, 28_239, 28_825, 29_489, 33_566, 36_823, 38_925, 44_690, 55_594, 75_699, 76_388,
-    91_809, 97_162, 105_938, 107_921, 109_227, 118_362, 119_674, 129_812, 149_328, 154_876,
+    14_767, 17_060, 17_718, 19_729, 20_379, 20_591, 22_214, 22_639, 23_095, 23_223, 25_488, 25_628,
+    25_960, 26_190, 27_062, 28_239, 28_825, 29_489, 33_566, 36_823, 38_925, 44_690, 55_594, 75_699,
+    76_388, 91_809, 97_162, 105_938, 107_921, 109_227, 118_362, 119_674, 129_812, 149_328, 154_876,
     203_447, 232_329, 265_024, 271_673, 291_336, 2_048_389, 2_053_775, 2_071_950, 2_093_948,
     10_017_655, 10_036_072, 10_037_850, 10_042_466, 10_045_085, 10_047_505, 20_005_206, 20_021_819,
-    20_030_259, 20_083_117, 700050601, 1100061764, 1400009310,
+    20_030_259, 20_083_117, 700050601, 1100061764, 1400009310, 6_762, 15_430, 17_401, 19_337,
+    23_401, 31_133, 38_821, 51_331, 19_919, 94_440, 82_778, 95_854, 77_543, 66_030, 16_877,
 ];
 
 #[test]
 fn a_draft_survives_the_orders_that_lost_one_before() {
-    for (field, waiting) in [(false, false), (false, true), (true, false), (true, true)] {
-        go_through(FAILED_ONCE.into_iter(), field, waiting);
+    for ends in [Ends::WithNothing, Ends::WhatWaits, Ends::OnNewDevices] {
+        for field in [false, true] {
+            go_through(FAILED_ONCE.into_iter(), field, ends);
+        }
     }
 }

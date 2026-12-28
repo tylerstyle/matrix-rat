@@ -246,6 +246,7 @@ impl App {
             return self.reason_refused(self.offline_or_demo_reason().to_owned());
         }
         self.modal = None;
+        self.edits.forget(&item);
         self.send_matrix(MatrixCmd::Redact {
             room_id,
             item,

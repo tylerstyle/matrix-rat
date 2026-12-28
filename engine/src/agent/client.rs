@@ -21,6 +21,7 @@ use super::keep::{Folder, NotKept};
 use super::proto::{
     self, Item, LineReader, Msg, Page, Read, Refusal, Request, RoomInfo, Standing, Trust, Upload,
 };
+use super::retry::RetryKey;
 use super::socket;
 use super::take::{self, Folders, Taken};
 
@@ -62,6 +63,8 @@ pub enum ClientError {
     Refused(Refusal),
     /// The `serve` that runs is older than what it was asked for.
     Outdated,
+    /// The `serve` that runs is from before the [`RetryKey`]s, and was given one.
+    NoRetryKeys,
     /// The message is not one whose file is taken: why, without a word of it.
     TurnedDown(String),
     /// The file came and could not be put into its folder.
@@ -77,7 +80,9 @@ impl ClientError {
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::NotRunning => exit::NOT_RUNNING,
-            Self::Refused(_) | Self::Outdated | Self::TurnedDown(_) => exit::REFUSED,
+            Self::Refused(_) | Self::Outdated | Self::NoRetryKeys | Self::TurnedDown(_) => {
+                exit::REFUSED
+            }
             Self::NotKept(_) | Self::Unsure | Self::Protocol(_) | Self::Io(_) => exit::FAILED,
         }
     }
@@ -96,6 +101,11 @@ impl ClientError {
                 "the running `matrix-rat serve` is older than this matrix-rat and cannot do \
                  this. Restart serve with version 1.9 or newer: matrix-rat --profile \
                  {profile} serve"
+            ),
+            Self::NoRetryKeys => format!(
+                "the running `matrix-rat serve` is too old for a retry key; nothing was sent. \
+                 Send without one, or restart serve with version 1.9.5 or newer: matrix-rat \
+                 --profile {profile} serve"
             ),
             Self::TurnedDown(why) => why.clone(),
             Self::NotKept(why) => why.message(),
@@ -185,7 +195,11 @@ impl Conn {
                 if refusal.code == proto::Code::BadRequest
                     && refusal.message.starts_with(proto::UNKNOWN_OP) =>
             {
-                Err(ClientError::Outdated)
+                Err(if request.has_key() {
+                    ClientError::NoRetryKeys
+                } else {
+                    ClientError::Outdated
+                })
             }
             Some(Err(refusal)) => Err(ClientError::Refused(refusal)),
             None => Err(ClientError::Protocol(UNREADABLE)),
@@ -240,11 +254,18 @@ impl Conn {
             .collect())
     }
 
-    /// Sends `text` to `room`; the id of the event it became.
-    pub async fn send(&mut self, room: &str, text: &str) -> Result<String, ClientError> {
+    /// Sends `text` to `room`; the id of the event it became. With a `key` the same may be
+    /// sent again with the same key, and is there once: so it is with all that takes one.
+    pub async fn send(
+        &mut self,
+        room: &str,
+        text: &str,
+        key: Option<&RetryKey>,
+    ) -> Result<String, ClientError> {
         self.sent(&Request::Send {
             room: room.to_owned(),
             text: text.to_owned(),
+            key: key.cloned(),
         })
         .await
     }
@@ -256,11 +277,13 @@ impl Conn {
         room: &str,
         event_id: &str,
         text: &str,
+        key: Option<&RetryKey>,
     ) -> Result<String, ClientError> {
         self.sent(&Request::Reply {
             room: room.to_owned(),
             event_id: event_id.to_owned(),
             text: text.to_owned(),
+            key: key.cloned(),
         })
         .await
     }
@@ -282,6 +305,7 @@ impl Conn {
         event_id: &str,
         signature: &str,
         text: &str,
+        key: Option<&RetryKey>,
     ) -> Result<String, ClientError> {
         let header = self
             .ask(&Request::Edit {
@@ -289,6 +313,7 @@ impl Conn {
                 event_id: event_id.to_owned(),
                 signature: signature.to_owned(),
                 text: text.to_owned(),
+                key: key.cloned(),
             })
             .await?;
         room_of(&header)
@@ -570,6 +595,8 @@ pub struct With<'a> {
     pub caption: Option<&'a str>,
     /// The message of the room that the file answers.
     pub reply_to: Option<&'a str>,
+    /// The same file may be sent again with the same key, and is there once.
+    pub key: Option<&'a RetryKey>,
 }
 
 /// Hand-written: what is said is private.
@@ -579,6 +606,7 @@ impl std::fmt::Debug for With<'_> {
             .field("signature", &self.signature.is_some())
             .field("caption", &self.caption.is_some())
             .field("reply_to", &self.reply_to.is_some())
+            .field("key", &self.key.is_some())
             .finish()
     }
 }
@@ -602,6 +630,7 @@ pub async fn give(
             signature: with.signature.map(str::to_owned),
             caption: with.caption.map(str::to_owned),
             reply_to: with.reply_to.map(str::to_owned),
+            key: with.key.cloned(),
         });
         let header = conn.ask(&request).await?;
         let room_id = room_of(&header)?;
@@ -856,7 +885,7 @@ pub async fn send(
     text: &str,
     out: &mut impl Write,
 ) -> Result<(), ClientError> {
-    let event_id = Conn::open(socket).await?.send(room, text).await?;
+    let event_id = Conn::open(socket).await?.send(room, text, None).await?;
     let line = serde_json::json!({ "event_id": event_id }).to_string();
     print_line(out, &line)
 }
@@ -1647,10 +1676,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out, b"{\"event_id\":\"$file-1\"}\n");
+        let key = RetryKey::parse("key", "launch-codes").unwrap();
         let with = With {
             signature: Some("[builder] "),
             caption: Some("[builder] this"),
             reply_to: Some("$1"),
+            key: Some(&key),
         };
         let sent = give(&world.socket(), ROOM, with, file_arg(&path).unwrap()).await;
         assert_eq!(sent.unwrap(), (ROOM.to_owned(), "$file-2".to_owned()));
@@ -1663,8 +1694,8 @@ mod tests {
         assert_eq!(files[1].reply_to.as_deref(), Some("$1"));
         assert_eq!(
             format!("{with:?} {:?}", With::default()),
-            "With { signature: true, caption: true, reply_to: true } \
-             With { signature: false, caption: false, reply_to: false }"
+            "With { signature: true, caption: true, reply_to: true, key: true } \
+             With { signature: false, caption: false, reply_to: false, key: false }"
         );
         world.stop().await;
     }
@@ -1754,7 +1785,7 @@ mod tests {
         let mut failed = Vec::new();
         let (socket, serve) = old();
         let mut conn = Conn::open(&socket).await.unwrap();
-        failed.push(conn.reply(ROOM, "$e", "x").await.map(drop));
+        failed.push(conn.reply(ROOM, "$e", "x", None).await.map(drop));
         let told = serve.await.unwrap();
         assert!(!told[0].contains("\"op\":\"send\""), "{told:?}");
         let (socket, _serve) = old();
@@ -1762,7 +1793,7 @@ mod tests {
         failed.push(conn.page(ROOM, "$e", 5).await.map(drop));
         let (socket, _serve) = old();
         let mut conn = Conn::open(&socket).await.unwrap();
-        failed.push(conn.edit(ROOM, "$e", "[a] ", "[a] x").await.map(drop));
+        failed.push(conn.edit(ROOM, "$e", "[a] ", "[a] x", None).await.map(drop));
         let (socket, _serve) = old();
         let mut conn = Conn::open(&socket).await.unwrap();
         failed.push(conn.react(ROOM, "$e", "ok").await.map(drop));
@@ -1787,6 +1818,44 @@ mod tests {
                 "{told}"
             );
             assert!(!told.contains("bad_request"), "{told}");
+        }
+        // With a retry key even a plain text is more than it knows: it would have sent it
+        // twice. Whoever has a `serve` of 1.9 is told that this is not enough.
+        let key = RetryKey::parse("key", "k").unwrap();
+        let mut failed = Vec::new();
+        let (socket, serve) = old();
+        let mut conn = Conn::open(&socket).await.unwrap();
+        failed.push(conn.send(ROOM, "x", Some(&key)).await.map(drop));
+        let told = serve.await.unwrap();
+        assert!(told[0].contains("\"op\":\"send_once\""), "{told:?}");
+        let (socket, _serve) = old();
+        let mut conn = Conn::open(&socket).await.unwrap();
+        failed.push(conn.reply(ROOM, "$e", "x", Some(&key)).await.map(drop));
+        let (socket, _serve) = old();
+        let mut conn = Conn::open(&socket).await.unwrap();
+        let edit = conn.edit(ROOM, "$e", "[a] ", "[a] x", Some(&key)).await;
+        failed.push(edit.map(drop));
+        let (socket, serve) = old();
+        let file = Taken {
+            name: "a.txt".into(),
+            bytes: b"abc\n".to_vec(),
+        };
+        let with = With {
+            key: Some(&key),
+            ..With::default()
+        };
+        failed.push(give(&socket, ROOM, with, file).await.map(drop));
+        assert_eq!(serve.await.unwrap().len(), 1);
+        for failed in failed {
+            let failed = failed.unwrap_err();
+            assert!(matches!(failed, ClientError::NoRetryKeys), "{failed:?}");
+            assert_eq!(failed.exit_code(), exit::REFUSED);
+            let told = failed.message("bot");
+            assert!(
+                told.contains("too old for a retry key; nothing was sent")
+                    && told.contains("restart serve with version 1.9.5 or newer"),
+                "{told}"
+            );
         }
         // Any other refusal of a request stays what it is.
         let refusal = Refusal::bad("\"key\" must be one emoji").line();

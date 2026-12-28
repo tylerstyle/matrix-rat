@@ -1,10 +1,12 @@
-//! Whether something still waits to be sent, for the question before a logout, which deletes the
-//! send queue with the rest. The app sees the open room; what waits in the others, also since
-//! before the start, the worker has to say.
+//! Whether something still waits to be sent, and how many drafts there are, for the question
+//! before a logout, which deletes the send queue and the drafts with the rest. The app sees the
+//! open room; what waits in the others, also since before the start, the worker has to say.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use super::App;
+use super::attach::Scope;
 use super::question::About;
 use crate::matrix::{MatrixCmd, Queued};
 use crate::model::{Message, Room, SendState};
@@ -17,12 +19,26 @@ const AGAIN: Duration = Duration::from_secs(1);
 const UNANSWERED: Duration = Duration::from_secs(5);
 
 /// What the worker said last, and what it was asked since.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Default, PartialEq)]
 pub(crate) struct Seen {
     said: Queued,
+    /// The rooms and threads that have a draft in the store.
+    drafts: HashSet<Scope>,
+    /// The account whose session waits for a login again.
+    ended: Option<String>,
     /// Not answered yet.
     request: Option<u64>,
     asked_at: Option<Instant>,
+}
+
+/// Hand-written: neither where there are drafts nor how many.
+impl std::fmt::Debug for Seen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Seen")
+            .field("said", &self.said)
+            .field("asked", &self.request.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 #[cfg(test)]
@@ -32,11 +48,22 @@ impl Seen {
     }
 }
 
+impl Seen {
+    /// The worker has written that draft, or its deletion, since it said where there are any.
+    pub(super) fn draft_is_kept(&mut self, scope: Scope, is_one: bool) {
+        match is_one {
+            true => self.drafts.insert(scope),
+            false => self.drafts.remove(&scope),
+        };
+    }
+}
+
 impl App {
     /// As the settings open. What was said when they were open last may be long ago, and
     /// something may wait since: until the answer is there, nobody knows.
     pub(super) fn ask_queued_anew(&mut self) {
         self.queued.said = Queued::Unknown;
+        self.queued.drafts.clear();
         self.ask_queued();
     }
 
@@ -53,10 +80,22 @@ impl App {
         self.send_matrix(MatrixCmd::AskQueued { request });
     }
 
+    /// The session of `user_id` has ended, and the login form says what its logout loses.
+    pub(super) fn note_whose_login_ended(&mut self, user_id: &str) {
+        self.queued.ended = Some(user_id.to_owned());
+    }
+
+    /// The account whose session waits for a login again, while its form is there.
+    pub(super) fn whose_login_ended(&self) -> Option<&str> {
+        let ended = self.queued.ended.as_deref();
+        ended.filter(|_| self.user_id.is_none())
+    }
+
     /// Without a request it is of the session that waits for a login again.
-    pub(super) fn on_queued(&mut self, request: Option<u64>, queued: Queued) {
+    pub(super) fn on_queued(&mut self, request: Option<u64>, queued: Queued, drafts: Vec<Scope>) {
         if request.is_none() || request == self.queued.request {
             self.queued.said = queued;
+            self.queued.drafts = drafts.into_iter().collect();
             self.queued.request = None;
         }
     }
@@ -72,20 +111,76 @@ impl App {
         }
     }
 
-    /// What waits to be sent, for the beginning of a sentence, and how the sentence goes on
-    /// about it. (Where nobody knows, it does not say that nothing does.)
+    /// What waits to be sent and what is only begun, for the beginning of a sentence, and how
+    /// the sentence goes on about it. (Where nobody knows, it does not say that nothing does.)
     pub(super) fn unsent_words(&self) -> Option<(String, &'static str)> {
-        Some(match self.unsent() {
-            Queued::Nothing => return None,
-            Queued::Unknown => ("Some messages may not be sent yet".to_owned(), "them"),
-            Queued::Something(0) => ("Some messages are not sent yet".to_owned(), "them"),
-            Queued::Something(1) => ("1 message is not sent yet".to_owned(), "it"),
-            Queued::Something(n) => (format!("{n} messages are not sent yet"), "them"),
+        let drafts = self.drafts_words();
+        let one_draft = self.drafts_unsent() == 1;
+        let (messages, one) = match self.unsent() {
+            Queued::Nothing => {
+                let (is, it) = if one_draft {
+                    ("is", "it")
+                } else {
+                    ("are", "them")
+                };
+                return Some((format!("{} {is} not sent yet", drafts?), it));
+            }
+            Queued::Unknown => {
+                let words = match drafts {
+                    Some(drafts) => format!("{drafts} and maybe some messages are not sent yet"),
+                    None => "Some messages may not be sent yet".to_owned(),
+                };
+                return Some((words, "them"));
+            }
+            Queued::Something(0) => ("Some messages".to_owned(), false),
+            Queued::Something(1) => ("1 message".to_owned(), true),
+            Queued::Something(n) => (format!("{n} messages"), false),
+        };
+        Some(match drafts {
+            Some(drafts) => (format!("{messages} and {drafts} are not sent yet"), "them"),
+            None if one => (format!("{messages} is not sent yet"), "it"),
+            None => (format!("{messages} are not sent yet"), "them"),
         })
     }
 
-    /// The same, in few words.
+    /// How many drafts there are, if any.
+    fn drafts_words(&self) -> Option<String> {
+        match self.drafts_unsent() {
+            0 => None,
+            1 => Some("1 draft".to_owned()),
+            n => Some(format!("{n} drafts")),
+        }
+    }
+
+    /// In how many rooms and threads something is written and not sent: what the app has there
+    /// counts, and elsewhere what the worker said. So a draft that is only being stored is no
+    /// news to anybody who reads the question.
+    fn drafts_unsent(&self) -> usize {
+        if self.is_demo() {
+            return 0;
+        }
+        let here = self.drafts_here(self.whose_login_ended());
+        let mut all: HashSet<&Scope> = self.queued.drafts.iter().collect();
+        for (scope, is_one) in &here {
+            match is_one {
+                true => all.insert(scope),
+                false => all.remove(scope),
+            };
+        }
+        all.len()
+    }
+
+    /// The same, in few words. (With drafts in fewer still: where these stand there is room for
+    /// two lines, on a phone with its keyboard open.)
     pub(super) fn unsent_in_short(&self) -> Option<String> {
+        if let Some(drafts) = self.drafts_words() {
+            return Some(match self.unsent() {
+                Queued::Nothing => drafts,
+                Queued::Unknown => format!("{drafts}, maybe more"),
+                Queued::Something(0) => format!("some unsent, {drafts}"),
+                Queued::Something(n) => format!("{n} unsent, {drafts}"),
+            });
+        }
         Some(match self.unsent() {
             Queued::Nothing => return None,
             Queued::Unknown => "maybe unsent messages".to_owned(),
@@ -116,8 +211,9 @@ impl App {
             false => self.queued.said,
         };
         match said {
-            // Not in the queue yet, and in no number.
-            _ if self.sends_out() => Queued::Something(0),
+            // Not in the queue yet, and in no number. (Nor a change that comes back into the
+            // message box.)
+            _ if self.sends_out() || self.edits.any() => Queued::Something(0),
             Queued::Something(_) => said,
             _ if here => Queued::Something(0),
             // Of a room that is not open the app has what it saw there last.
@@ -168,7 +264,11 @@ mod tests {
 
     fn answer(app: &mut App, request: u64, queued: Queued) {
         let request = Some(request);
-        app.on_matrix(MatrixEvent::Queued { request, queued });
+        app.on_matrix(MatrixEvent::Queued {
+            request,
+            queued,
+            drafts: Vec::new(),
+        });
     }
 
     fn warns(app: &App) -> bool {
@@ -260,7 +360,11 @@ mod tests {
                 "12 unsent messages",
             ),
         ] {
-            app.on_matrix(MatrixEvent::Queued { request, queued });
+            app.on_matrix(MatrixEvent::Queued {
+                request,
+                queued,
+                drafts: Vec::new(),
+            });
             assert_eq!(app.logout_losses().as_deref(), Some(long));
             let lost = app.logout_losses_in_short();
             assert_eq!(lost.unwrap(), format!("Lost: {short}"));
@@ -274,7 +378,11 @@ mod tests {
             ..Security::default()
         }));
         let queued = Queued::Something(1);
-        app.on_matrix(MatrixEvent::Queued { request, queued });
+        app.on_matrix(MatrixEvent::Queued {
+            request,
+            queued,
+            drafts: Vec::new(),
+        });
         assert_eq!(
             app.logout_losses().as_deref(),
             Some(
@@ -282,6 +390,175 @@ mod tests {
                  encrypted messages read here may not open again."
             )
         );
+    }
+
+    fn hears(app: &mut App, queued: Queued, drafts: Vec<Scope>) {
+        app.on_matrix(MatrixEvent::Queued {
+            request: None,
+            queued,
+            drafts,
+        });
+    }
+
+    /// `n` drafts of which the app has seen nothing.
+    fn elsewhere(n: usize) -> Vec<Scope> {
+        let root = |n: usize| (n % 2 == 1).then(|| format!("$root{n}"));
+        (0..n).map(|n| ("!unseen:x".to_owned(), root(n))).collect()
+    }
+
+    /// The drafts in the store go with it. They are named beside what waits, in full and in
+    /// short, at the settings and at the login.
+    #[test]
+    fn a_logout_says_how_many_drafts_it_drops() {
+        let (mut app, _commands) = connected();
+        for (queued, drafts, long, short) in [
+            (
+                Queued::Nothing,
+                1,
+                "1 draft is not sent yet: logging out drops it.",
+                "1 draft",
+            ),
+            (
+                Queued::Nothing,
+                2,
+                "2 drafts are not sent yet: logging out drops them.",
+                "2 drafts",
+            ),
+            (
+                Queued::Something(1),
+                1,
+                "1 message and 1 draft are not sent yet: logging out drops them.",
+                "1 unsent, 1 draft",
+            ),
+            (
+                Queued::Something(3),
+                2,
+                "3 messages and 2 drafts are not sent yet: logging out drops them.",
+                "3 unsent, 2 drafts",
+            ),
+            (
+                Queued::Something(0),
+                2,
+                "Some messages and 2 drafts are not sent yet: logging out drops them.",
+                "some unsent, 2 drafts",
+            ),
+            (
+                Queued::Unknown,
+                2,
+                "2 drafts and maybe some messages are not sent yet: logging out drops them.",
+                "2 drafts, maybe more",
+            ),
+        ] {
+            hears(&mut app, queued, elsewhere(drafts));
+            assert_eq!(app.logout_losses().as_deref(), Some(long));
+            let lost = app.logout_losses_in_short();
+            assert_eq!(lost.unwrap(), format!("Lost: {short}"));
+            assert_eq!(app.losses_at_login().as_deref(), Some(long));
+            let offer = app.logout_offer_in_short();
+            assert!(offer.ends_with(&format!(", {short}")), "{offer}");
+        }
+        app.on_matrix(MatrixEvent::Security(Security {
+            backup: BackupStatus::Inactive,
+            ..Security::default()
+        }));
+        hears(&mut app, Queued::Nothing, elsewhere(2));
+        assert_eq!(
+            app.logout_losses().as_deref(),
+            Some(
+                "2 drafts are not sent yet, and key backup is not on: logging out drops them, \
+                 and encrypted messages read here may not open again."
+            )
+        );
+        // What was said when the settings were open last does not hold.
+        app.perform(Action::OpenSettings);
+        assert!(may_warn(&app) && !app.logout_losses().unwrap().contains("draft"));
+        // The demo stores none.
+        hears(&mut app, Queued::Nothing, elsewhere(2));
+        (app.is_demo, app.matrix) = (true, None);
+        assert!(!app.logout_losses().unwrap_or_default().contains("draft"));
+    }
+
+    /// Where the app has seen the draft, or has one, what it has now counts: the store hears
+    /// of that a moment later, which is no other number. Of the other rooms and threads the
+    /// store knows, and of one whose draft is still on its way to the app.
+    #[test]
+    fn a_draft_counts_once_and_as_it_is_in_the_app() {
+        let (mut app, _commands) = connected();
+        let open = (app.open_room_id().unwrap().to_owned(), None);
+        let says = |app: &mut App, stored: &[&Scope]| {
+            let mut drafts = elsewhere(1);
+            drafts.extend(stored.iter().map(|scope| (*scope).clone()));
+            hears(app, Queued::Nothing, drafts);
+            app.drafts_unsent()
+        };
+        assert_eq!(says(&mut app, &[]), 1);
+        assert_eq!(says(&mut app, &[&open]), 2, "it is on its way");
+        app.on_matrix(MatrixEvent::Draft {
+            room_id: open.0.clone(),
+            thread: None,
+            text: "begun".to_owned(),
+        });
+        for stored in [vec![], vec![&open]] {
+            assert_eq!(says(&mut app, &stored), 2);
+        }
+        // It is deleted.
+        app.composer.set_text("");
+        for stored in [vec![&open], vec![]] {
+            assert_eq!(says(&mut app, &stored), 1);
+        }
+        // A thread there, with a text in both.
+        app.composer.set_text("another");
+        app.rooms[app.active].messages[0].item =
+            Some(crate::model::ItemRef::Event("$root:x".to_owned()));
+        app.open_thread(0);
+        assert!(app.thread_open());
+        app.composer.set_text("an answer");
+        let thread = (open.0.clone(), Some("$root:x".to_owned()));
+        for stored in [vec![], vec![&open], vec![&open, &thread]] {
+            assert_eq!(says(&mut app, &stored), 3);
+        }
+        // Another room is opened: the two stay where they are.
+        let other = (0..app.rooms.len()).find(|room| *room != app.active);
+        app.perform(Action::OpenRoom(other.unwrap()));
+        for stored in [vec![], vec![&open], vec![&open, &thread]] {
+            assert_eq!(says(&mut app, &stored), 3);
+        }
+    }
+
+    /// At the login screen as well: what was begun or deleted just as the session ended is
+    /// counted so, whatever its store has heard of that.
+    #[test]
+    fn the_logout_of_the_login_form_counts_the_drafts_as_they_were_last() {
+        let (mut app, _commands) = connected();
+        let ids: Vec<String> = app.rooms.iter().map(|room| room.id.clone()).collect();
+        let is_told = |app: &mut App, room: usize, text: &str| {
+            app.perform(Action::OpenRoom(room));
+            app.on_matrix(MatrixEvent::Draft {
+                room_id: ids[room].clone(),
+                thread: None,
+                text: text.to_owned(),
+            });
+        };
+        is_told(&mut app, 0, "deleted in a moment");
+        app.composer.set_text("");
+        is_told(&mut app, 1, "");
+        app.composer.set_text("begun just now");
+        app.on_matrix(MatrixEvent::NeedReauth {
+            target: ReauthTarget {
+                homeserver: "https://matrix.example.org".to_owned(),
+                user_id: "@alice:example.org".to_owned(),
+                device_id: "DEVICE".to_owned(),
+                kind: ReauthKind::Password,
+                client_id: None,
+            },
+            reason: "Log in again.".to_owned(),
+        });
+        let mut stored = elsewhere(1);
+        stored.push((ids[0].clone(), None));
+        hears(&mut app, Queued::Nothing, stored);
+        let offer = app.logout_offer();
+        assert!(offer.contains("2 drafts are not sent yet"), "{offer}");
+        assert!(app.logout_offer_in_short().ends_with(", 2 drafts"));
     }
 
     /// The store cannot be read: the user hears of messages that may be lost.
@@ -321,6 +598,7 @@ mod tests {
         app.on_matrix(MatrixEvent::Queued {
             request: None,
             queued: Queued::Nothing,
+            drafts: Vec::new(),
         });
         let open = app.active;
         app.rooms[open].messages[0].state = SendState::Sending;
@@ -388,11 +666,19 @@ mod tests {
             (Queued::Something(2), "2 messages are not sent yet"),
             (Queued::Unknown, "may not be sent yet"),
         ] {
-            app.on_matrix(MatrixEvent::Queued { request, queued });
+            app.on_matrix(MatrixEvent::Queued {
+                request,
+                queued,
+                drafts: Vec::new(),
+            });
             assert!(app.logout_offer().contains(says), "{queued:?}");
         }
         let queued = Queued::Nothing;
-        app.on_matrix(MatrixEvent::Queued { request, queued });
+        app.on_matrix(MatrixEvent::Queued {
+            request,
+            queued,
+            drafts: Vec::new(),
+        });
         assert_eq!(app.logout_offer(), LoginForm::LOGOUT_OFFER);
     }
 }

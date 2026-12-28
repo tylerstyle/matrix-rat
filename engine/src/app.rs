@@ -15,6 +15,7 @@ mod details;
 mod devices;
 mod doctor;
 mod drafts;
+mod edits_out;
 mod emoji_browser;
 mod emotes;
 mod external_editor;
@@ -69,6 +70,7 @@ mod samples;
 mod saved;
 pub mod search;
 mod selected;
+mod sends_wait;
 mod spaces;
 mod text_field;
 mod thread;
@@ -78,6 +80,7 @@ mod transcode;
 mod twice;
 mod typed;
 mod unread;
+mod unsure;
 mod verify;
 mod video;
 mod voice;
@@ -703,6 +706,12 @@ pub struct SidebarState {
 }
 
 impl SidebarState {
+    /// Whether the filter is being typed into: it has text, or was opened for some. The
+    /// letters are the filter's then, and else the list's.
+    pub(crate) fn typing_in_filter(&self) -> bool {
+        self.filter_opened || !self.filter.is_empty()
+    }
+
     /// The session ended: what was looked for in the list, and the place in it, are not the
     /// next one's. The look of the list stays.
     fn reset_session(&mut self) {
@@ -899,6 +908,8 @@ pub struct App {
     /// answers that sends were not sent are left to the crash's rescue, which gives all
     /// back at once, until the crash is told.
     worker_crashing: bool,
+    /// Of something that the crashing worker was sending it is not known whether it went.
+    crash_unsure: bool,
     /// Current lifecycle state of the background Matrix worker (`A4-1`).
     pub(crate) worker_state: WorkerState,
     /// Set once a worker crash occurs so the next `LoggedIn` always runs restart recovery.
@@ -1176,6 +1187,10 @@ pub struct App {
     pub(crate) waited: waited::ToTell,
     /// What waits to be sent now, in whichever room.
     pub(crate) queued: queued::Seen,
+    /// What waits before it is in the send queue, for longer than a moment.
+    pub(crate) sends_wait: sends_wait::SendsWait,
+    /// Changes of messages that the worker has, or that were not sent.
+    edits: edits_out::EditsOut,
     /// What of the unsent text is in the store, to have it back after a restart.
     drafts: drafts::Drafts,
     /// Offline drafts held outside `Drafts` so session resets (`NeedReauth`, `NeedLogin`,
@@ -1607,6 +1622,7 @@ impl App {
             is_demo: true,
             session_restarting: false,
             worker_crashing: false,
+            crash_unsure: false,
             worker_state: WorkerState::Running,
             worker_restarted: false,
             worker_restart_requested: false,
@@ -1751,6 +1767,8 @@ impl App {
             big_uploads: Default::default(),
             waited: Default::default(),
             queued: Default::default(),
+            sends_wait: Default::default(),
+            edits: Default::default(),
             drafts: Default::default(),
             offline_drafts: Default::default(),
             explicit_logout: false,
@@ -3749,7 +3767,7 @@ impl App {
     }
 
     /// What a logout at the login screen loses beside what it always says there: what
-    /// still waits to be sent, and the stores of earlier logins.
+    /// still waits to be sent, drafts, and the stores of earlier logins.
     pub(crate) fn losses_at_login(&self) -> Option<String> {
         let unsent = self.unsent_words();
         let unsent = unsent.map(|(some, them)| format!("{some}: logging out drops {them}."));
@@ -3781,7 +3799,7 @@ impl App {
     }
 
     /// What a logout loses that the user may not know of, for its confirmation:
-    /// messages not sent yet (or a change to one, or a file on its way), where key
+    /// messages not sent yet (or a change to one, or a file on its way), drafts, where key
     /// backup is known not to be on, the keys of what can be read here, and the stores
     /// set aside at earlier logins of the account. None when it loses only what the
     /// setting's hint says.
@@ -4188,6 +4206,7 @@ impl App {
         self.stash_sent_drafts_for_restart();
         let rescue = self.by_itself(Self::clear_in_flight_for_restart);
         self.worker_crashing = false;
+        let unsure = self.take_crash_unsure();
         self.worker_restarted = true;
         self.worker_restart_requested = false;
         if auto_restarting {
@@ -4205,11 +4224,20 @@ impl App {
                 }
                 (false, false) => "Connection stopped unexpectedly; restarting…",
             };
-            self.show_toast(msg);
+            if let Some(look) = unsure {
+                self.show_toast(format!(
+                    "Connection stopped unexpectedly; restarting. {look}"
+                ));
+            } else {
+                self.show_toast(msg);
+            }
         } else {
             self.worker_state = WorkerState::Stopped;
             self.sync = Some(SyncStatus::Stopped);
             match (rescue.returned_files, rescue.restored_text) {
+                _ if let Some(look) = unsure => {
+                    self.show_toast(format!("Connection stopped. {look}"));
+                }
                 (true, true) => {
                     self.show_toast("Connection stopped; attached files and unsent message kept");
                 }
@@ -4235,11 +4263,16 @@ impl App {
         self.stash_sent_drafts_for_restart();
         let _ = self.by_itself(Self::clear_in_flight_for_restart);
         self.worker_crashing = false;
+        let unsure = self.take_crash_unsure();
         self.worker_restarted = true;
         self.worker_restart_requested = false;
         self.worker_state = WorkerState::Stopped;
         self.sync = Some(SyncStatus::Stopped);
-        self.show_toast(toast);
+        if let Some(look) = unsure {
+            self.show_toast(format!("{toast} {look}"));
+        } else {
+            self.show_toast(toast);
+        }
         self.dirty = true;
     }
 
@@ -4252,6 +4285,7 @@ impl App {
         self.matrix = Some(handle);
         self.session_restarting = false;
         self.worker_crashing = false;
+        self.crash_unsure = false;
         self.worker_state = WorkerState::Restarting;
         self.worker_restart_requested = false;
         self.sync = Some(SyncStatus::Connecting);
@@ -4311,6 +4345,7 @@ impl App {
     /// modals). Returns which unsent work (files and/or text) was rescued.
     pub(crate) fn clear_in_flight_for_restart(&mut self) -> RestartRescue {
         self.saving.clear();
+        self.sends_wait.clear();
         self.confirm_large = None;
         self.timeline.loading_older = false;
         self.timeline.loading_newer = false;
@@ -4326,7 +4361,8 @@ impl App {
         self.pending_date_jump = None;
         self.complete.clear_pending_member_fetch();
         let returned_files = self.return_handed_files_on_restart();
-        let restored_text = self.give_sends_back_on_restart();
+        let restored_edit = self.keep_edits_on_restart();
+        let restored_text = self.give_sends_back_on_restart() || restored_edit;
         if self.big_uploads.fail_running_on_restart() {
             self.timeline_rev += 1;
         }
@@ -4636,6 +4672,8 @@ impl App {
             big_uploads,
             waited,
             queued,
+            sends_wait,
+            edits,
             drafts,
             offline_drafts,
             #[cfg(not(target_family = "wasm"))]
@@ -4787,8 +4825,9 @@ impl App {
 
             // Set by a logout and by the worker's end, and taken back by the next login
             // (`explicit_logout`) or by the next worker ([`Self::attach_worker`]).
-            explicit_logout: _,
+            explicit_logout,
             worker_crashing: _,
+            crash_unsure,
             worker_restart_requested: _,
 
             // For the login to come: what the user named at the start of the program.
@@ -4871,6 +4910,9 @@ impl App {
         big_uploads.clear();
         *waited = Default::default();
         *queued = Default::default();
+        *crash_unsure = false;
+        sends_wait.clear();
+        edits.end(*explicit_logout);
         drafts.clear();
         offline_drafts.clear_owner_if_empty();
         *unread = Default::default();
@@ -5360,7 +5402,7 @@ impl App {
 
     fn send(&mut self) {
         // Nothing is sent from under a recording: it is ended first, on purpose.
-        if self.recording_refuses_send() {
+        if self.recording_refuses_send() || self.edit_back_refuses_send() {
             return;
         }
         // Nor a stored draft that came into the composer in this very moment.
@@ -5441,6 +5483,7 @@ impl App {
                 }
                 ComposeMode::Edit(i) => match self.messages().get(i).and_then(|m| m.item.clone()) {
                     Some(item) => MatrixCmd::Edit {
+                        send,
                         room_id,
                         item,
                         message: outgoing,
@@ -5455,6 +5498,9 @@ impl App {
                 let text = self.composer.text().to_owned();
                 self.hand_draft(drafts::Hand::Text(send), scope, text);
                 handed = true;
+            }
+            if let MatrixCmd::Edit { item, .. } = &command {
+                self.hand_edit(send, item.clone());
             }
             self.composer.take();
             self.clear_completion_marks();
@@ -6276,11 +6322,7 @@ impl App {
 
     /// Starts editing: the unsent draft is put aside and comes back afterwards.
     fn begin_edit(&mut self, index: usize, text: &str) {
-        let already_editing = matches!(self.compose_mode, ComposeMode::Edit(_));
-        if !already_editing {
-            self.edit_stash = Some(self.composer.take());
-        }
-        let (marks, had_mentions) = self
+        let marks = self
             .messages()
             .get(index)
             .map(|msg| {
@@ -6293,10 +6335,25 @@ impl App {
                 (marks, had)
             })
             .unwrap_or_default();
+        self.edit_in_composer(index, text, marks);
+        self.set_focus(Pane::Composer);
+    }
+
+    /// Puts `text` into the composer as a change of the message at `index`, with whom it
+    /// mentions, and whether that message mentioned somebody.
+    fn edit_in_composer(
+        &mut self,
+        index: usize,
+        text: &str,
+        (marks, had_mentions): (Vec<crate::complete::MentionMark>, bool),
+    ) {
+        let already_editing = matches!(self.compose_mode, ComposeMode::Edit(_));
+        if !already_editing {
+            self.edit_stash = Some(self.composer.take());
+        }
         self.stash_marks_for_edit(marks, had_mentions, already_editing);
         self.composer.set_text(text);
         self.compose_mode = ComposeMode::Edit(index);
-        self.set_focus(Pane::Composer);
     }
 
     /// Ends an edit (sent, cancelled or impossible) and brings the draft back.
@@ -6435,6 +6492,7 @@ impl App {
                 // Del again on it before the timeline shows it gone puts nothing back
                 // a second time.
                 let first = self.drafts.discard_once(&item);
+                self.edits.forget(&item);
                 self.send_matrix(MatrixCmd::Redact {
                     room_id,
                     item,
@@ -7731,7 +7789,7 @@ impl App {
                 | MatrixEvent::LoggedOut
                 | MatrixEvent::EarlierStores(_)
                 // What the store of the login that comes has.
-                | MatrixEvent::DraftsCameBack(_)
+                | MatrixEvent::DraftsCameBack { .. }
                 | MatrixEvent::Queued { request: None, .. }
                 // The worker's own state. (`Error`: a login went well, and its session does
                 // not start.)
@@ -7740,8 +7798,9 @@ impl App {
                 | MatrixEvent::WorkerCrashing
                 | MatrixEvent::WorkerCrashed
                 | MatrixEvent::WorkerNeedsRestart
-                // The file of drafts need not hold this one any more.
+                // The file of drafts need not hold this one any more, nor the app that one.
                 | MatrixEvent::DraftSaved { .. }
+                | MatrixEvent::DraftsKept { .. }
                 // An archive that was written is a room in plain text: the user is told
                 // where it is, whatever became of the session (`on_archived`).
                 | MatrixEvent::Collect(crate::matrix::CollectEvent::Archived { .. })
@@ -7760,7 +7819,8 @@ impl App {
             MatrixEvent::NeedLogin { reason } => {
                 self.composer.set_selection(None);
                 let untold = self.qr_login_to_tell();
-                self.stash_for_session_reset(false);
+                let last = self.stash_for_session_reset(false);
+                self.tell_last_drafts(last);
                 self.offline_drafts.a_new_store_comes();
                 self.reset_session();
                 self.remove_notes_file();
@@ -7798,10 +7858,12 @@ impl App {
                 // recovery key on screen is shown again then, as it cannot be later.
                 let shown_key = self.take_shown_recovery_key();
                 let room_open = self.open_room_id().is_some();
-                self.stash_for_session_reset(true);
+                let last = self.stash_for_session_reset(true);
+                self.tell_last_drafts(last);
                 self.reset_session();
                 self.first_room.login_again_asked(room_open);
                 self.devices.pending_key = shown_key;
+                self.note_whose_login_ended(&target.user_id);
                 let form = LoginForm::reauth(target, reason).browser_login(self.browser_login);
                 self.open_modal(Modal::Login(form));
             }
@@ -7834,8 +7896,13 @@ impl App {
                 }
             }
             MatrixEvent::EarlierStores(count) => self.earlier_stores = count,
-            MatrixEvent::DraftsCameBack(places) => self.on_drafts_came_back(places),
-            MatrixEvent::Queued { request, queued } => self.on_queued(request, queued),
+            MatrixEvent::DraftsCameBack { places, note } => self.on_drafts_came_back(places, note),
+            MatrixEvent::DraftsKept { user_id, places } => self.on_drafts_kept(&user_id, places),
+            MatrixEvent::Queued {
+                request,
+                queued,
+                drafts,
+            } => self.on_queued(request, queued, drafts),
             MatrixEvent::SessionSaved(saved) => {
                 if !saved && !self.session_unsaved {
                     self.show_toast(SESSION_UNSAVED_LONG);
@@ -8280,7 +8347,7 @@ impl App {
             MatrixEvent::Verification(update) => self.on_verification(update),
             MatrixEvent::CrossSigningSetUp(result) => self.on_cross_signing_set_up(result),
             MatrixEvent::UploadLimit(bytes) => self.attach.limit = Some(bytes),
-            MatrixEvent::FilesNotSent { send, reason } => self.on_files_not_sent(send, reason),
+            MatrixEvent::FilesNotSent { send, reason } => self.on_files_not_sent(send, &reason),
             MatrixEvent::FileOfSend { send, at, result } => {
                 self.on_file_of_send(send, at, result);
             }
@@ -8288,12 +8355,24 @@ impl App {
             MatrixEvent::FilesPartlySent { send, from, reason } => {
                 self.on_files_partly_sent(send, from, &reason);
             }
+            MatrixEvent::FilesUnsure { send, from } => self.on_files_unsure(send, from),
             MatrixEvent::TextQueued(send) => self.draft_queued(drafts::Hand::Text(send)),
             // While the worker crashes, the crash's rescue gives it back with the others.
             MatrixEvent::TextNotSent { .. } if self.worker_crashing => {}
             MatrixEvent::TextNotSent { send, reason } => {
                 self.draft_not_sent(drafts::Hand::Text(send), &reason);
             }
+            MatrixEvent::TextUnsure(send) => self.on_text_unsure(send),
+            MatrixEvent::EditQueued(send) => self.on_edit_queued(send),
+            MatrixEvent::EditNotSent { send, reason } => self.on_edit_not_sent(send, &reason),
+            MatrixEvent::EditUnsure(send) => self.on_edit_unsure(send),
+            MatrixEvent::MessageWent { number, event_id } => {
+                self.on_message_went(&number, &event_id);
+            }
+            // Whoever logged out was asked before, and the login form is there by now.
+            MatrixEvent::NotSent(_) if self.logged_out => {}
+            MatrixEvent::NotSent(said) => self.show_toast(said),
+            MatrixEvent::SendsWait { room_id, waiting } => self.on_sends_wait(room_id, waiting),
             MatrixEvent::BigUpload(update) => self.on_big_upload(update),
             MatrixEvent::BigUploadsInterrupted { uploads, more } => {
                 self.on_big_uploads_interrupted(uploads, more);
@@ -8600,6 +8679,7 @@ impl App {
             let replaced = self.is_left_out(room_id);
             if !replaced {
                 self.forget_room_drafts(room_id);
+                self.edits.forget_room(room_id);
                 self.unread.forget(room_id);
             }
             self.end_work_in(room_id, replaced);
@@ -8801,6 +8881,7 @@ impl App {
         let before = self.keys_place();
         self.look_at_unseen_draft(input);
         self.look_at_files_back(input);
+        self.look_at_edit_back(input);
         self.show_open_field(&event);
         self.typing_from = Some(self.composer_mark());
         self.first_room_used(&event);
@@ -8960,6 +9041,17 @@ impl App {
         }
     }
 
+    /// What `key` is bound to where the focus is, if to anything. A letter or another character
+    /// is text while the room list's filter is typed into, as it always is in the message box.
+    fn bound_key(&self, key: KeyEvent) -> Option<Action> {
+        let (code, mods) = keymap::normalize(key);
+        let character = mods.is_empty() && matches!(code, KeyCode::Char(_));
+        if character && self.focus == Pane::Sidebar && self.sidebar.typing_in_filter() {
+            return None;
+        }
+        self.keymap.lookup(self.focus_context(), key)
+    }
+
     /// Whether this key has a meaning in the current screen on [`self.platform`], so the
     /// browser shell should call `preventDefault` and hand it to [`Self::on_event`]
     /// instead of leaving it to the browser (docs/developers/WEB-PHASE-2.md §2, "Keys and mouse").
@@ -8982,7 +9074,6 @@ impl App {
         {
             return true;
         }
-        let context = self.focus_context();
         if let Some(modal) = &self.modal {
             // The other chords with an arrow or the like are the browser's.
             let moves = matches!(code, KeyCode::Char(_)) && self.list_move(key).is_some();
@@ -9063,7 +9154,7 @@ impl App {
                 || !self.attachments().is_empty()
                 || Action::Quit.available_on(self.platform);
         }
-        if let Some(action) = self.keymap.lookup(context, key) {
+        if let Some(action) = self.bound_key(key) {
             return action.available_with_voice(self.platform, self.browser_voice_enabled());
         }
         match self.focus {
@@ -9205,7 +9296,7 @@ impl App {
             self.cancel_pending_jump();
             return;
         }
-        if let Some(mut action) = self.keymap.lookup(context, key) {
+        if let Some(mut action) = self.bound_key(key) {
             // The key bar's `↵` is Enter, but where Enter would send from the message box
             // it does what the phone keyboard's Enter does there: a line break, unless
             // "Enter on phones" says send. Everything before this step (a popup, a
@@ -10228,6 +10319,7 @@ impl App {
         self.release_count_notices(COUNT_NOTICE_WAIT);
         self.hear_late_drafts();
         self.save_idle_draft(drafts::IDLE);
+        self.edits_tick();
         self.first_room_tick();
         self.settle_unread_line();
         let over = self.toast.as_ref().is_some_and(|(text, since)| {
@@ -11243,6 +11335,70 @@ mod tests {
         app.on_event(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL));
         assert_eq!(app.compose_mode, ComposeMode::Normal);
         assert!(app.composer.is_empty());
+    }
+
+    #[test]
+    fn a_letter_is_text_while_the_room_filter_is_typed_into_whatever_it_is_bound_to() {
+        const LETTERS: &str = "jkgGGli/??";
+        let vim = "preset = \"vim\"\n";
+        let own = "[keys.global]\nfocus_composer = \"j\"\n[keys.sidebar]\nsidebar_up = \"k\"\n";
+        let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        for keys in [vim, own] {
+            let config = crate::config::Config::parse(keys).unwrap();
+            let (mut app, mut terminal, mut commands) = connected();
+            app.keymap = Keymap::from_config(&config).0;
+            let list = |app: &mut App| {
+                app.set_focus(Pane::Composer);
+                app.sidebar.filter.clear();
+                app.set_focus(Pane::Sidebar);
+            };
+            type Opens<'a> = &'a dyn Fn(&mut App, &mut Terminal<TestBackend>);
+            let open: [(&str, Opens); 3] = [
+                ("", &|app, _| app.perform(Action::FocusRoomFilter)),
+                ("", &|app, terminal| {
+                    redraw(app, terminal);
+                    let (column, row) = find(terminal, "type to filter");
+                    app.on_event(click(column, row));
+                }),
+                // A letter that the list has no use for opens it, too.
+                ("e", &|app, _| app.on_event(key(KeyCode::Char('e')))),
+            ];
+            for (before, open) in open {
+                list(&mut app);
+                open(&mut app, &mut terminal);
+                // (With Shift and without, as a terminal and a browser hand them over.)
+                let mut shift = false;
+                for letter in LETTERS.chars() {
+                    shift = "G?".contains(letter) && !shift;
+                    let mut letter = press(KeyCode::Char(letter));
+                    if shift {
+                        letter.modifiers = KeyModifiers::SHIFT;
+                    }
+                    // (A browser hands it over all the same.)
+                    assert!(app.binds(letter), "{letter:?}");
+                    app.on_event(InputEvent::Key(letter));
+                }
+                assert_eq!(app.sidebar.filter.as_str(), format!("{before}{LETTERS}"));
+                assert_eq!(app.focus, Pane::Sidebar);
+                assert!(app.modal.is_none() && !app.help_open);
+                // The other keys do what they always do.
+                assert!(app.binds(press(KeyCode::Down)));
+                app.on_event(key_mod(KeyCode::Char('2'), KeyModifiers::ALT));
+                assert_eq!(app.focus, Pane::Timeline);
+            }
+            // Emptied, it gives the letters back to the list.
+            list(&mut app);
+            type_text(&mut app, "e");
+            app.on_event(key(KeyCode::Esc));
+            assert!(app.binds(press(KeyCode::Char('j'))));
+            app.sidebar.cursor = 1;
+            app.on_event(key(KeyCode::Char('k')));
+            assert_eq!(app.sidebar.cursor, 0);
+            assert!(app.sidebar.filter.is_empty());
+            app.on_event(key(KeyCode::Char('?')));
+            assert!(app.help_open);
+            drop(commands_sent(&mut commands));
+        }
     }
 
     #[test]

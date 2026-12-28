@@ -9,7 +9,8 @@
 //! So a poll is shown as ended once the server has taken the end ([`Ended`]), and an end that
 //! fails is said. What goes past the queue can overtake what waits there, and a vote of ours
 //! that reaches the server after the end does not count: the end waits for those
-//! ([`until_sent`]).
+//! ([`until_sent`]), first for their turn in the lane of the room (`lanes`). It does not wait in
+//! that lane itself, which would hold up what is written after it.
 
 use std::collections::HashSet;
 
@@ -21,7 +22,7 @@ use matrix_sdk::ruma::events::poll::unstable_start::UnstablePollStartEventConten
 use matrix_sdk::send_queue::{LocalEcho, LocalEchoContent, RoomSendQueueUpdate};
 use matrix_sdk_ui::Timeline;
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 use super::super::late_members::LateMembers;
 use super::super::requests::{STEP, TOO_SLOW};
@@ -33,28 +34,6 @@ use crate::rt;
 /// Said when a vote or an edit is still to be sent, and the poll is not ended for it.
 const STILL_WAITING: &str =
     "your last vote or edit in it has not reached the server yet; try again later";
-
-/// Our votes in polls, and edits of them, from the command to the send queue: each runs in a
-/// task of its own, and may not be in the queue yet when an end given after it looks there.
-#[derive(Default)]
-pub(super) struct Changes(Vec<(String, watch::Receiver<()>)>);
-
-impl Changes {
-    /// A change of `poll` on its way to the send queue: it is there, or will not be, once
-    /// what this returns is dropped.
-    pub(super) fn begin(&mut self, poll: &str) -> watch::Sender<()> {
-        self.0.retain(|(_, change)| change.has_changed().is_ok());
-        let (on_its_way, change) = watch::channel(());
-        self.0.push((poll.to_owned(), change));
-        on_its_way
-    }
-
-    /// Those of `poll` that were given so far.
-    pub(super) fn of(&self, poll: &str) -> Vec<watch::Receiver<()>> {
-        let changes = self.0.iter().filter(|(of, _)| of == poll);
-        changes.map(|(_, change)| change.clone()).collect()
-    }
-}
 
 /// The polls that were ended here in this session, from the server's answer on. The end comes
 /// back with a sync, but the SDK's timeline around an older message hears of no sync.
@@ -96,11 +75,12 @@ impl EndedRx {
     }
 }
 
-/// Ends the poll `poll` in the room of `timeline`, after `before` ([`Changes::of`]).
+/// Ends the poll `poll` in the room of `timeline`, once `before` was told: what was sent in the
+/// room before the end is in the send queue.
 pub(super) async fn end(
     timeline: &Timeline,
     poll: &EventId,
-    before: Vec<watch::Receiver<()>>,
+    before: oneshot::Receiver<()>,
     late_members: &LateMembers,
 ) -> anyhow::Result<()> {
     let room = timeline.room();
@@ -119,17 +99,16 @@ pub(super) async fn end(
     Ok(())
 }
 
-/// Waits until the server has our votes in the poll `poll` and our edits of it: first those on
-/// their way to the send queue (`before`), then those in it. One that the server refused for
-/// good stays in the queue, and is not waited for.
+/// Waits until the server has our votes in the poll `poll` and our edits of it: first until those
+/// given before the end are in the send queue (`before`), then for those in it. One that the
+/// server refused for good stays in the queue, and is not waited for.
 async fn until_sent(
     room: &Room,
     poll: &EventId,
-    before: Vec<watch::Receiver<()>>,
+    before: oneshot::Receiver<()>,
 ) -> anyhow::Result<()> {
-    for mut change in before {
-        // An error says that it was dropped.
-        while change.changed().await.is_ok() {}
+    if before.await.is_err() {
+        anyhow::bail!(STILL_WAITING);
     }
     let queue = room.send_queue();
     // Listened to before the queue is read: what goes out in between is not missed.
@@ -199,7 +178,8 @@ mod tests {
     use tokio::sync::Semaphore;
 
     use super::super::tests::{fake_client_with_cache, live_timelines_of, timeline_where};
-    use super::{Changes, Message, STILL_WAITING, UnstablePollStartEventContent, until_sent};
+    use super::{Message, STILL_WAITING, UnstablePollStartEventContent};
+    use crate::matrix::lanes::{Answer, Turn};
     use crate::matrix::spaces::fake;
     use crate::matrix::{MatrixCmd, MatrixEvent};
     use crate::model::PollInfo;
@@ -546,12 +526,6 @@ mod tests {
         let permits = Arc::new(Semaphore::new(0));
         *stage.given.votes.lock().unwrap() = Does::Hold(permits.clone());
         stage.vote("b").await;
-        let on_their_way = stage.timelines.poll_changes.of(POLL);
-        assert_eq!(
-            on_their_way.len(),
-            1,
-            "the vote is known before its task runs"
-        );
         stage.end().await;
         stage.until_asked("response", 1).await;
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -565,24 +539,26 @@ mod tests {
         assert!(poll.answers[1].own);
     }
 
-    /// The vote's task may be slower than the end's: what is not in the queue yet is waited
-    /// for too.
+    /// The vote may still wait for its turn, behind a file that is read, say: it is not in the
+    /// queue yet then, and is waited for too.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_end_of_a_poll_waits_for_a_vote_on_its_way_to_the_queue() {
-        let stage = Stage::new(0).await;
-        let (room, poll) = (stage.room(), <&EventId>::try_from(POLL).unwrap());
-        let mut changes = Changes::default();
-        let _elsewhere = changes.begin("$other:localhost");
-        let vote = changes.begin(POLL);
-        let waits = until_sent(&room, poll, changes.of(POLL));
-        tokio::pin!(waits);
-        let early = tokio::time::timeout(Duration::from_millis(200), &mut waits).await;
-        assert!(early.is_err(), "it waits for the vote");
-        drop(vote);
-        let done = tokio::time::timeout(Duration::from_secs(5), waits).await;
-        done.expect("the vote is there").unwrap();
-        changes.begin("$other:localhost");
-        assert!(changes.of(POLL).is_empty(), "nothing is kept of the vote");
+        let mut stage = Stage::new(0).await;
+        let long = Duration::from_millis(500);
+        let file = Answer::elsewhere(stage.timelines.events.clone());
+        let reads = move |mut turn: Turn, _file| async move {
+            turn.ready(tokio::time::sleep(long)).await;
+        };
+        let room = <&RoomId>::try_from(ROOM).unwrap();
+        stage.timelines.lanes.push(room, None, 1, file, reads);
+        stage.vote("b").await;
+        stage.end().await;
+        tokio::time::sleep(long / 2).await;
+        assert_eq!(stage.asked("response") + stage.asked("end"), 0);
+        stage.until_taken("end").await;
+        let poll = stage.poll_after("ended").await;
+        assert!(poll.ended);
+        assert_eq!(votes(&poll), [0, 2]);
     }
 
     /// So that nobody reads other answers in a poll that has ended.

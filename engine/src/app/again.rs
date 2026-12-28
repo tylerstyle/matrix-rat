@@ -65,10 +65,14 @@ struct Screen {
     commands: UnboundedReceiver<MatrixCmd>,
 }
 
-/// The worker says whether something waits to be sent.
-fn hears(app: &mut App, queued: Queued) {
-    let request = None;
-    app.on_matrix(MatrixEvent::Queued { request, queued });
+/// The worker says whether something waits to be sent, and that there are so many drafts.
+fn hears(app: &mut App, queued: Queued, drafts: usize) {
+    let drafts = (0..drafts).map(|n| (format!("!begun{n}:x"), None));
+    app.on_matrix(MatrixEvent::Queued {
+        request: None,
+        queued,
+        drafts: drafts.collect(),
+    });
 }
 
 fn click((column, row): (u16, u16)) -> MouseEvent {
@@ -93,7 +97,7 @@ impl Screen {
         app.user_id = Some("@alice:example.org".into());
         app.set_platform(platform);
         app.set_key_bar(width < 60 || height <= 12);
-        hears(&mut app, Queued::Nothing);
+        hears(&mut app, Queued::Nothing, 0);
         let mut screen = Self {
             app,
             terminal: Terminal::new(TestBackend::new(width, height)).unwrap(),
@@ -1247,18 +1251,20 @@ fn log_out_stays_in_sight_with_its_question_when_the_window_gets_low() {
     assert!(asked >= 25, "{asked}");
 }
 
-/// What a logout loses: messages that wait to be sent, the keys without a backup, and the stores
-/// of earlier logins.
+/// What a logout loses: messages that wait to be sent, drafts, the keys without a backup, and
+/// the stores of earlier logins.
 #[derive(Clone, Copy, Debug)]
 struct Loses {
     unsent: Queued,
+    drafts: usize,
     keys: bool,
     stores: usize,
 }
 
-const LOSES: [Loses; 8] = {
+const LOSES: [Loses; 11] = {
     let nothing = Loses {
         unsent: Queued::Nothing,
+        drafts: 0,
         keys: false,
         stores: 0,
     };
@@ -1278,12 +1284,13 @@ const LOSES: [Loses; 8] = {
         Loses {
             unsent: Queued::Something(0),
             keys: true,
-            stores: 0,
+            ..nothing
         },
         Loses {
             unsent: Queued::Something(0),
             keys: true,
             stores: 2,
+            ..nothing
         },
         Loses {
             unsent: Queued::Unknown,
@@ -1295,6 +1302,23 @@ const LOSES: [Loses; 8] = {
         },
         Loses {
             unsent: Queued::Unknown,
+            keys: true,
+            stores: 2,
+            ..nothing
+        },
+        Loses {
+            drafts: 12,
+            ..nothing
+        },
+        Loses {
+            unsent: Queued::Something(12),
+            drafts: 12,
+            keys: true,
+            stores: 2,
+        },
+        Loses {
+            unsent: Queued::Unknown,
+            drafts: 2,
             keys: true,
             stores: 2,
         },
@@ -1309,8 +1333,11 @@ fn with_losses(size: (u16, u16), bar: bool, setting: Setting, loses: Loses) -> S
         Queued::Something(0) => {
             let room = screen.app.active;
             screen.app.rooms[room].messages[0].state = SendState::Sending;
+            if loses.drafts > 0 {
+                hears(&mut screen.app, Queued::Nothing, loses.drafts);
+            }
         }
-        queued => hears(&mut screen.app, queued),
+        queued => hears(&mut screen.app, queued, loses.drafts),
     }
     screen.app.on_matrix(MatrixEvent::Security(Security {
         backup: match loses.keys {
@@ -1508,7 +1535,7 @@ fn the_mark_for_more_settings_covers_no_word_of_the_question() {
 fn log_out_can_be_answered_over_a_phones_keyboard_whatever_is_lost() {
     for size in [(100, 8), (100, 14), (41, 12)] {
         for tapped in [false, true] {
-            for stores in 0..3 {
+            for (stores, drafts) in (0..3).flat_map(|n| [(n, 0), (n, 1), (n, 12)]) {
                 for (unsent, keys) in [
                     Queued::Nothing,
                     Queued::Something(0),
@@ -1520,6 +1547,7 @@ fn log_out_can_be_answered_over_a_phones_keyboard_whatever_is_lost() {
                 {
                     let loses = Loses {
                         unsent,
+                        drafts,
                         keys,
                         stores,
                     };
@@ -1536,10 +1564,12 @@ fn log_out_can_be_answered_over_a_phones_keyboard_whatever_is_lost() {
 fn log_out_can_be_answered_in_three_rows_where_one_thing_is_lost() {
     let nothing = Loses {
         unsent: Queued::Nothing,
+        drafts: 0,
         keys: false,
         stores: 0,
     };
-    for loses in [nothing, LOSES[0], LOSES[1], LOSES[2], LOSES[5], LOSES[6]] {
+    let one_thing = [0, 1, 2, 5, 6, 8].map(|at| LOSES[at]);
+    for loses in [nothing].into_iter().chain(one_thing) {
         for width in [34, 36, 38, 40, 41] {
             for height in [8, 11, 13, 14, 15] {
                 for tapped in [false, true] {
@@ -1555,6 +1585,7 @@ fn what_a_logout_loses_is_said_in_few_words_too() {
     let words = |unsent, keys, stores| {
         let loses = Loses {
             unsent,
+            drafts: 0,
             keys,
             stores,
         };
@@ -3179,7 +3210,7 @@ fn everything_that_asks() -> Vec<(&'static str, Screen, KeyEvent)> {
     all.push(("log out at the login", again(LOGIN_AGAIN[0], 0), enter));
     all.push(("log out, old stores too", again(LOGIN_AGAIN[1], 2), enter));
     let mut unsent = again(LOGIN_AGAIN[0], 2);
-    hears(&mut unsent.app, Queued::Something(1));
+    hears(&mut unsent.app, Queued::Something(1), 1);
     unsent.draw();
     all.push(("log out, unsent messages too", unsent, enter));
     all
@@ -3312,18 +3343,24 @@ fn the_login_asks_with_all_that_is_lost_and_with_log_out_beside_it() {
                 .into_iter()
                 .flat_map(|platform| LOGIN_AGAIN.map(|window| (platform, window)))
             {
-                for (stores, queued) in [
+                for (stores, drafts, queued) in [
                     Queued::Nothing,
                     Queued::Something(1),
                     Queued::Something(12),
                     Queued::Unknown,
                 ]
                 .into_iter()
-                .flat_map(|queued| [(0, queued), (2, queued)])
-                {
+                .flat_map(|queued| {
+                    [
+                        (0, 0, queued),
+                        (2, 0, queued),
+                        (0, 12, queued),
+                        (2, 12, queued),
+                    ]
+                }) {
                     for by in [By::Esc, By::Tab, By::Press] {
                         let mut screen = login_again_on(platform, window, stores);
-                        hears(&mut screen.app, queued);
+                        hears(&mut screen.app, queued, drafts);
                         turn_to(&mut screen, size, bar);
                         match by {
                             By::Esc => screen.key(KeyCode::Esc),
@@ -3350,10 +3387,10 @@ fn the_login_asks_with_all_that_is_lost_and_with_log_out_beside_it() {
                             not += 1;
                             assert!(!words.contains("Log out here?"), "{what}");
                             // (Asked by Esc, the focus stays where it was, in a row of its own.
-                            // The low window then has no room for a message that waits and the
-                            // stores, nor for the message alone below a password.)
+                            // The low window then has no room for a message or a draft and the
+                            // stores, nor for the one or the other alone below a password.)
                             let too_much = size == (41, 12)
-                                && queued != none
+                                && (queued != none || drafts > 0)
                                 && (stores > 0 || window.ends_with("password"))
                                 && by == By::Esc;
                             assert!(too_much || !named.contains(&(size, bar)), "{what}");
@@ -3373,9 +3410,11 @@ fn the_login_asks_with_all_that_is_lost_and_with_log_out_beside_it() {
                         }
                         let old = words.contains("2 stores") || words.contains("2 old stores");
                         assert_eq!(old, stores == 2, "{what}");
-                        let waits = ["sent yet", "unsent message"];
+                        assert_eq!(words.contains("12 drafts"), drafts > 0, "{what}");
+                        let waits = ["sent yet", " unsent", "maybe more"];
                         let waits = waits.iter().any(|it| words.contains(it));
-                        assert_eq!(waits, queued != none, "{what}");
+                        // (In full, drafts are "not sent yet" as well.)
+                        assert!(waits == (queued != none) || drafts > 0, "{what}");
                         let at = screen.app.hits.rect_of(button);
                         let at = at.unwrap_or_else(|| panic!("no button: {what}"));
                         let label: String = (at.left()..at.right())
@@ -3797,26 +3836,32 @@ fn the_login_s_logout_that_comes_to_lose_more_has_to_be_read_again() {
 }
 
 /// So it is with the messages that wait, also where nobody knew whether some do, and where it
-/// turns out that there are more.
+/// turns out that there are more; and with drafts.
 #[test]
 fn the_login_s_logout_that_comes_to_lose_messages_has_to_be_read_again() {
     let clock = GivenClock::start();
+    let none = (Queued::Nothing, 0);
     for (before, after, at_once) in [
-        (Queued::Nothing, Queued::Something(1), false),
-        (Queued::Unknown, Queued::Something(1), false),
-        (Queued::Something(1), Queued::Something(2), false),
-        (Queued::Something(2), Queued::Something(1), false),
-        (Queued::Something(1), Queued::Nothing, true),
+        (none, (Queued::Something(1), 0), false),
+        ((Queued::Unknown, 0), (Queued::Something(1), 0), false),
+        ((Queued::Something(1), 0), (Queued::Something(2), 0), false),
+        ((Queued::Something(2), 0), (Queued::Something(1), 0), false),
+        ((Queued::Something(1), 0), none, true),
+        (none, (Queued::Nothing, 1), false),
+        ((Queued::Nothing, 1), (Queued::Nothing, 2), false),
+        ((Queued::Nothing, 2), (Queued::Nothing, 1), false),
+        ((Queued::Something(1), 1), (Queued::Nothing, 1), false),
+        ((Queued::Nothing, 2), none, true),
     ] {
         let mut screen = login_again(LOGIN_AGAIN[0], 0);
-        hears(&mut screen.app, before);
+        hears(&mut screen.app, before.0, before.1);
         screen.key(KeyCode::BackTab);
         clock.pass(GUARD);
-        hears(&mut screen.app, after);
+        hears(&mut screen.app, after.0, after.1);
         screen.draw();
         let what = format!("{before:?} to {after:?}\n{}", screen.text());
         let says = words_in_window(&screen).contains("not sent yet");
-        assert_eq!(says, after != Queued::Nothing, "{what}");
+        assert_eq!(says, after != none, "{what}");
         screen.key(KeyCode::Enter);
         assert_eq!(logs_out(&screen.sent()), at_once, "{what}");
         if !at_once {

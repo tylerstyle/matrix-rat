@@ -123,7 +123,9 @@ impl Stage {
         let left = room.to_owned();
         self.alice.manage(ManageCmd::Leave { room_id: left });
         loop {
-            if let Some(ManageEvent::Left { room_id, result }) = self.told().await
+            if let Some(ManageEvent::Left {
+                room_id, result, ..
+            }) = self.told().await
                 && room_id == room
             {
                 break result.unwrap();
